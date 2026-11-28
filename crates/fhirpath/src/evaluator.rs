@@ -179,9 +179,14 @@ pub struct EvaluationContext {
     /// Stores full EvaluationResult values to support different data types
     pub variables: HashMap<String, EvaluationResult>,
 
-    /// The 'this' context for direct evaluation (primarily used in tests)
-    /// When set, this overrides the current item passed to the evaluate function
-    pub this: Option<EvaluationResult>,
+    /// The root focus of the evaluation, set with [`set_this`](Self::set_this).
+    /// When set, it is the focus wherever no current item is passed to `evaluate`.
+    ///
+    /// Shared, not owned: every clone and every child context (one per
+    /// `where()`/`select()`/`aggregate()` scope) points at the same value, so
+    /// a lambda nested in another lambda does not copy the resource once per
+    /// outer item.
+    pub this: Option<Arc<EvaluationResult>>,
 
     /// Flag to enable strict mode evaluation
     /// When enabled, operations on non-existent members produce errors instead of Empty
@@ -305,7 +310,9 @@ impl EvaluationContext {
         });
 
         // Set 'this' to the first resource if available
-        let this = resources.first().map(convert_resource_to_result);
+        let this = resources
+            .first()
+            .map(|resource| Arc::new(convert_resource_to_result(resource)));
 
         Self {
             resources: Arc::new(resources),
@@ -341,7 +348,9 @@ impl EvaluationContext {
     /// A new `EvaluationContext` instance with the provided resources and version
     pub fn new_with_version(resources: Vec<FhirResource>, fhir_version: FhirVersion) -> Self {
         // Set 'this' to the first resource if available
-        let this = resources.first().map(convert_resource_to_result);
+        let this = resources
+            .first()
+            .map(|resource| Arc::new(convert_resource_to_result(resource)));
 
         Self {
             resources: Arc::new(resources),
@@ -488,7 +497,7 @@ impl EvaluationContext {
     ///
     /// * `value` - The value to set as the 'this' context
     pub fn set_this(&mut self, value: EvaluationResult) {
-        self.this = Some(value);
+        self.this = Some(Arc::new(value));
     }
 
     /// Adds a resource to the context
@@ -975,7 +984,7 @@ pub fn evaluate(
             // (`id`, `meta.source`, `code`, ...) passes through here, and
             // cloning the whole resource tree just to compare one string
             // was the single largest cost of evaluating such expressions.
-            if let Some(this_item) = &context.this {
+            if let Some(this_item) = context.this.as_deref() {
                 if let EvaluationResult::Object { map: obj_map, .. } = this_item
                     && let Some(EvaluationResult::String(ctx_type, _, _)) =
                         obj_map.get("resourceType")
@@ -1068,8 +1077,8 @@ pub fn evaluate(
                             // Find the parent object
                             if let Some(EvaluationResult::Object { map, .. }) = current_item {
                                 parent_obj = Some(map.clone());
-                            } else if let Some(EvaluationResult::Object { ref map, .. }) =
-                                context.this
+                            } else if let Some(EvaluationResult::Object { map, .. }) =
+                                context.this.as_deref()
                             {
                                 parent_obj = Some(map.clone());
                             }
@@ -1154,7 +1163,7 @@ pub fn evaluate(
             if current_item.is_none()
                 && let Expression::Term(Term::Invocation(Invocation::Member(initial_name))) =
                     left_expr.as_ref()
-                && let Some(this_item) = context.this.as_ref()
+                && let Some(this_item) = context.this.as_deref()
                 && let EvaluationResult::Object { map: this_map, .. } = this_item
                 && let Some(EvaluationResult::String(ctx_type, _, _)) = this_map.get("resourceType")
                 && leading_type_matches(initial_name, ctx_type)
@@ -1627,7 +1636,7 @@ fn evaluate_with_context(
     // Check if the expression is a simple type name that matches a resource in context
     if let Expression::Term(Term::Invocation(Invocation::Member(initial_name))) = expr {
         // Try to find a matching resource in context
-        let global_context_item = if let Some(this_item) = &context.this {
+        let global_context_item = if let Some(this_item) = context.this.as_deref() {
             this_item.clone()
         } else if !context.resources.is_empty() {
             convert_resource_to_result(&context.resources[0])
@@ -1789,7 +1798,7 @@ fn evaluate_term(
             if *invocation == Invocation::This {
                 return Ok(if let Some(item) = current_item.cloned() {
                     item // Return the item if Some
-                } else if let Some(this_context) = &context.this {
+                } else if let Some(this_context) = context.this.as_deref() {
                     // Use the explicitly set 'this' context if available (for testing)
                     this_context.clone()
                 } else {
@@ -1880,7 +1889,7 @@ fn evaluate_term(
             // `evaluate_invocation` to take a reference to the copy.
             let base_context: std::borrow::Cow<'_, EvaluationResult> = match current_item {
                 Some(item) => std::borrow::Cow::Borrowed(item),
-                None => match &context.this {
+                None => match context.this.as_deref() {
                     Some(this_item) => std::borrow::Cow::Borrowed(this_item),
                     None => std::borrow::Cow::Owned({
                         // Fallback to resources if context.this is also None
