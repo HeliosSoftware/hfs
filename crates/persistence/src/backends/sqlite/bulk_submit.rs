@@ -2210,11 +2210,12 @@ impl SubmitClaimStrategy for SqliteBackend {
             String,
             Option<String>,
             Option<String>,
+            i64,
         );
         let row: Option<Candidate> = conn
             .query_row(
                 "SELECT m.tenant_id, m.submitter, m.submission_id, m.manifest_id, m.fencing_token,
-                        m.status, m.worker_id, m.lease_expiry
+                        m.status, m.worker_id, m.lease_expiry, m.attempts
                  FROM bulk_manifests m
                  JOIN bulk_submissions s
                    ON s.tenant_id = m.tenant_id AND s.submitter = m.submitter
@@ -2251,6 +2252,7 @@ impl SubmitClaimStrategy for SqliteBackend {
                         row.get::<_, String>(5)?,
                         row.get::<_, Option<String>>(6)?,
                         row.get::<_, Option<String>>(7)?,
+                        row.get::<_, i64>(8)?,
                     ))
                 },
             )
@@ -2265,15 +2267,18 @@ impl SubmitClaimStrategy for SqliteBackend {
             previous_status,
             previous_worker,
             previous_expiry,
+            attempts,
         )) = row
         else {
             return Ok(None);
         };
         let new_token = fencing_token + 1;
+        let attempt = attempts.max(0) + 1;
 
         conn.execute(
             "UPDATE bulk_manifests
-             SET status = 'processing', worker_id = ?1, lease_expiry = ?2, fencing_token = ?3
+             SET status = 'processing', worker_id = ?1, lease_expiry = ?2, fencing_token = ?3,
+                 attempts = ?8
              WHERE tenant_id = ?4 AND submitter = ?5 AND submission_id = ?6 AND manifest_id = ?7",
             params![
                 worker_id.as_str(),
@@ -2282,7 +2287,8 @@ impl SubmitClaimStrategy for SqliteBackend {
                 tenant_id,
                 submitter,
                 submission_id,
-                manifest_id
+                manifest_id,
+                attempt
             ],
         )
         .map_err(|e| internal_error(format!("Failed to claim manifest: {}", e)))?;
@@ -2309,6 +2315,7 @@ impl SubmitClaimStrategy for SqliteBackend {
             lease_expiry,
             lease_duration,
             fencing_token: new_token as u64,
+            attempt: u32::try_from(attempt).unwrap_or(u32::MAX),
         }))
     }
 
@@ -2366,7 +2373,8 @@ impl SubmitClaimStrategy for SqliteBackend {
         let released = conn
             .execute(
                 "UPDATE bulk_manifests
-                 SET status = 'pending', worker_id = NULL, lease_expiry = NULL
+                 SET status = 'pending', worker_id = NULL, lease_expiry = NULL,
+                     attempts = MAX(attempts - 1, 0)
                  WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
                    AND manifest_id = ?4 AND worker_id = ?5 AND fencing_token = ?6
                    AND status = 'processing'",
@@ -3146,13 +3154,7 @@ impl SubmitWorkerStorage for SqliteBackend {
             return Ok(token);
         }
         let token = Uuid::new_v4().to_string();
-        conn.execute(
-            "UPDATE bulk_submissions SET poll_token = ?1
-             WHERE tenant_id = ?2 AND submitter = ?3 AND submission_id = ?4",
-            params![token, tenant_id, id.submitter, id.submission_id],
-        )
-        .map_err(|e| internal_error(format!("set poll token: {e}")))?;
-        Ok(token)
+        store_poll_token_if_unset(&conn, tenant_id, id, &token)
     }
 
     async fn list_expired_submissions(
@@ -3961,6 +3963,34 @@ fn publish_manifest_artifacts_in_tx(
     Ok(Some(ManifestPublicationResult::Published))
 }
 
+/// Stores `minted` as the submission's poll token unless one is already set,
+/// and returns the stored token. Two first calls can both read no token; the
+/// one whose write lands second keeps the first one's token instead of
+/// overwriting it, so every caller returns the same status URL.
+fn store_poll_token_if_unset(
+    conn: &rusqlite::Connection,
+    tenant_id: &str,
+    id: &SubmissionId,
+    minted: &str,
+) -> StorageResult<String> {
+    conn.execute(
+        "UPDATE bulk_submissions SET poll_token = ?1
+         WHERE tenant_id = ?2 AND submitter = ?3 AND submission_id = ?4
+           AND poll_token IS NULL",
+        params![minted, tenant_id, id.submitter, id.submission_id],
+    )
+    .map_err(|e| internal_error(format!("set poll token: {e}")))?;
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT poll_token FROM bulk_submissions
+             WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3",
+            params![tenant_id, id.submitter, id.submission_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .map_err(|e| internal_error(format!("read poll token: {e}")))?;
+    Ok(stored.unwrap_or_else(|| minted.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3990,6 +4020,29 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/bulk_submit/claim_contract.rs"
         ));
+    }
+
+    /// A caller that read no token before another one stored its token keeps
+    /// the stored one rather than overwriting it (#2702).
+    #[tokio::test]
+    async fn a_stored_poll_token_wins_over_a_concurrent_mint() {
+        let backend = SqliteBackend::in_memory().unwrap();
+        backend.init_schema().unwrap();
+        let tenant = TenantContext::new(TenantId::new("t"), TenantPermissions::full_access());
+        let id = SubmissionId::generate("sys");
+        backend.create_submission(&tenant, &id, None).await.unwrap();
+
+        let first = backend.ensure_poll_token(&tenant, &id).await.unwrap();
+        let conn = backend.get_connection().unwrap();
+        let raced =
+            store_poll_token_if_unset(&conn, tenant.tenant_id().as_str(), &id, "late-minted")
+                .unwrap();
+        assert_eq!(raced, first);
+        drop(conn);
+        assert_eq!(
+            backend.ensure_poll_token(&tenant, &id).await.unwrap(),
+            first
+        );
     }
 
     mod publication {
@@ -7052,6 +7105,7 @@ mod tests {
             lease_expiry: Utc::now(),
             lease_duration: StdDuration::from_secs(60),
             fencing_token: 1,
+            attempt: 1,
         };
         assert_eq!(lease_retry_budget(&lease), StdDuration::from_secs(30));
         assert!(lease_retry_budget(&lease) < lease.lease_duration);
