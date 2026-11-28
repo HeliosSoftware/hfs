@@ -251,7 +251,7 @@ fn resolve_focus<'a>(
     relative: &str,
     context: &'a EvaluationContext,
 ) -> Result<Focus<'a>, ConstraintOutcome> {
-    let Some(root) = context.this.as_ref() else {
+    let Some(root) = context.this.as_deref() else {
         return evaluate_focus(relative, context, None);
     };
 
@@ -607,7 +607,7 @@ mod tests {
         let typed = parse_typed(&patient, FhirVersion::R4).unwrap();
         let context = helios_fhirpath::EvaluationContext::new(vec![typed]);
 
-        let Some(EvaluationResult::Object { map, .. }) = context.this.as_ref() else {
+        let Some(EvaluationResult::Object { map, .. }) = context.this.as_deref() else {
             panic!("the resource converts to an object");
         };
         let Some(EvaluationResult::Collection { items, .. }) = map.get("contact") else {

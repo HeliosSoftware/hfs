@@ -108,6 +108,7 @@ fn server() -> (TestServer, CollectorSink, tempfile::TempDir) {
         audit_exclusion_filter: ExclusionFilter::new(vec![]),
         tenant_url_routing: false,
         sessions: None,
+        public_base_url: "http://localhost:8080".to_string(),
     });
     let audit = Arc::new(AuditMiddlewareState {
         sink: Arc::new(sink.clone()),
