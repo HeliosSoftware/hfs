@@ -56,6 +56,11 @@ pub(super) struct SchemaSet {
     /// Identity dedup (`Arc` pointer): the same schema reachable under
     /// several aliases (name and canonical URL) is added once.
     seen: HashSet<usize>,
+    /// Registry targets of the `elementReference`s already followed, by
+    /// `Arc` pointer. The schema added for a reference is a fresh copy
+    /// without cardinality, so `seen` cannot recognise it; this set ends a
+    /// reference that leads back to one already followed.
+    followed: HashSet<usize>,
 }
 
 impl SchemaSet {
@@ -229,13 +234,17 @@ pub(super) fn add_schemas_to_set(
 
     // `elementReference` pulls another element's schema into the set —
     // the mechanism behind recursive structures like Questionnaire.item.
-    // Cycles terminate via the identity dedup above.
+    // Each target is followed once per set, keyed on its registry `Arc`:
+    // the copy added for it is new every time, so a reference cycle is
+    // ended here rather than by the identity dedup above.
     if let Some(segments) = schema.element_reference.clone() {
         let ref_key = segments.join(".");
         match resolve_element_reference(ctx.resolver, &segments) {
             Some(target) => {
-                let stripped = Arc::new(target.without_cardinality());
-                add_schemas_to_set(ctx, set, stripped, &ref_key);
+                if set.followed.insert(Arc::as_ptr(&target) as usize) {
+                    let stripped = Arc::new(target.without_cardinality());
+                    add_schemas_to_set(ctx, set, stripped, &ref_key);
+                }
             }
             None => ctx.error(
                 ErrorKind::UnknownSchema,
@@ -280,14 +289,19 @@ pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value
             .any(|s| s.type_.as_deref() == Some(RESOURCE_TYPE_NAME))
     {
         extended = set.clone();
-        if let Some(rt) = data.get("resourceType").and_then(Value::as_str) {
-            match ctx.resolver.resolve(rt) {
+        match data.get("resourceType") {
+            Some(Value::String(rt)) => match ctx.resolver.resolve(rt) {
                 Some(schema) => add_schemas_to_set(ctx, &mut extended, schema, rt),
                 None => ctx.error(ErrorKind::UnknownSchema, errors::msg_unknown_schema(rt)),
-            }
+            },
+            // Not a string: the base `Resource` layer reports the type.
+            Some(_) => {}
+            // An inline resource has to say what it is. Without the type
+            // there is no schema to check it against, and the typed model
+            // cannot load the resource that holds it. The static layers
+            // (e.g. the base `Resource` schema) still apply.
+            None => ctx.error(ErrorKind::Required, errors::msg_required("resourceType")),
         }
-        // No resourceType on a Resource-typed node: nothing to resolve; the
-        // static layers (e.g. the base `Resource` schema) still apply.
         &extended
     } else {
         set
