@@ -5133,6 +5133,29 @@ mod tests {
         let mut streamed = Vec::new();
         write_csv_header(&columns, &mut streamed).unwrap();
         assert_eq!(String::from_utf8(streamed).unwrap(), expected);
+
+        // The row encoder behind the streamed `$sql-run` response.
+        let mut encoder = RowStreamEncoder::new(ContentType::CsvWithHeader).unwrap();
+        let mut row = serde_json::Map::new();
+        for column in &columns {
+            row.insert(column.clone(), serde_json::Value::Null);
+        }
+        let row_columns: Vec<String> = row.keys().cloned().collect();
+        encoder.push_row(serde_json::Value::Object(row)).unwrap();
+        let encoded = String::from_utf8(encoder.finish().unwrap()).unwrap();
+        let header = String::from_utf8(
+            format_csv(
+                ProcessedResult {
+                    columns: row_columns,
+                    rows: Vec::new(),
+                },
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(header.contains("'=HYPERLINK") && header.contains("'@c"));
+        assert_eq!(encoded.lines().next(), header.lines().next());
     }
 
     #[test]
