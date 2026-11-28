@@ -57,6 +57,25 @@ let seededLibraryIds: string[] = [];
 let seededPatientIds: string[] = [];
 let seededPatientPrefixes: string[] = [];
 
+// The stable name prefixes of the in-progress test's load rows (below); each
+// run appends its own `Date.now()` stamp.
+const LOAD_VIEW_DEFINITION_PREFIX = "e2e_sql_export_slow_";
+const LOAD_PATIENT_PREFIX = "E2eSqlExportLoad";
+
+// Backstop for a load test that timed out. Playwright does not stop a test
+// function at its timeout: the body keeps running while `afterEach` cleans
+// up, so a timeout during `seedLoadPatients` lets it go on to create its 64
+// load ViewDefinitions (and more Patients) *after* the sweep below already
+// ran. They then sit in every later subjects table: the #837 test expects
+// "2 of 3 selected" and read "2 of 71" or "2 of 131" on the nightly ES legs.
+// A failed test always gets a fresh worker, and the old one (with that
+// still-running body) is fully stopped first (`workers: 1`), so sweeping the
+// stable prefixes once per worker here catches whatever it left behind.
+test.beforeAll(async ({ request }) => {
+  await deleteByNamePrefix(request, "ViewDefinition", LOAD_VIEW_DEFINITION_PREFIX);
+  await deleteLoadPatients(request, LOAD_PATIENT_PREFIX);
+});
+
 test.afterEach(async ({ request }) => {
   // Stop any job the test left running before its source data is deleted.
   await cancelSqlExportJobs(request);
@@ -123,17 +142,19 @@ test.describe.serial("Active SQL Exports", () => {
     request,
     sqlExport,
   }) => {
-    test.setTimeout(60_000);
+    // Seeding `LOAD_PATIENTS` Patients alone takes ~35s on the ES composites,
+    // so 60s timed out there (the nojs twin already allows 120s).
+    test.setTimeout(120_000);
     // Real subject rows for each load ViewDefinition to run over, so the
     // completion manifest carries actual download links too.
-    const patientPrefix = `E2eSqlExportLoad${Date.now()}x`;
+    const patientPrefix = `${LOAD_PATIENT_PREFIX}${Date.now()}x`;
     seededPatientPrefixes.push(patientPrefix);
     const lastPatientId = await seedLoadPatients(request, patientPrefix, (chunkIds) =>
       seededPatientIds.push(...chunkIds),
     );
     await waitSearchable(request, "Patient", lastPatientId);
 
-    const prefix = `e2e_sql_export_slow_${Date.now()}`;
+    const prefix = `${LOAD_VIEW_DEFINITION_PREFIX}${Date.now()}`;
     // Registered before the batch starts and per chunk as it lands, so a
     // failure partway through still leaves `afterEach` able to clean up
     // every load ViewDefinition that did (or may yet) commit.
