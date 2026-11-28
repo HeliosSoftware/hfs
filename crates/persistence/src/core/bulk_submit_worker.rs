@@ -3456,10 +3456,15 @@ const MAX_QUOTED_TYPE_CHARS: usize = 64;
 /// be ingested: the `type` the manifest declares for it must be, exactly, a
 /// resource type of the submission's FHIR version. Every entry of the file
 /// must carry that type, so an unknown one would otherwise be stored as a
-/// resource type of its own. A file that declares no type is not judged
-/// here.
+/// resource type of its own. A file that declares no type is refused too: a
+/// Bulk Data manifest requires one, and the ingest would otherwise read the
+/// file as the abstract type `Resource` and store entries that name it.
 fn refused_file_type(file: &RemoteFile, fhir_version: FhirVersion) -> Option<String> {
-    let declared = file.resource_type.as_deref()?;
+    let Some(declared) = file.resource_type.as_deref() else {
+        return Some(format!(
+            "it declares no type; an output file must declare a FHIR {fhir_version} resource type"
+        ));
+    };
     if crate::search::ResourceTypeScope::version(fhir_version).contains(declared) {
         return None;
     }
@@ -9485,10 +9490,25 @@ mod tests {
     struct RecordingOpens {
         inner: Arc<MockFetcher>,
         opened: std::sync::Mutex<Vec<String>>,
+        /// URLs asked for their size, in order.
+        probed: std::sync::Mutex<Vec<String>>,
     }
 
     #[async_trait]
     impl SubmitInputFetcher for RecordingOpens {
+        async fn file_size(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+            requires_token: bool,
+            oauth: &[String],
+        ) -> StorageResult<Option<u64>> {
+            self.probed.lock().unwrap().push(url.to_string());
+            self.inner
+                .file_size(url, headers, requires_token, oauth)
+                .await
+        }
+
         async fn fetch_manifest(
             &self,
             url: &str,
@@ -9515,9 +9535,10 @@ mod tests {
     }
 
     /// An output file whose declared `type` is not, exactly, a resource type
-    /// of the submission's FHIR version is refused without a request: no
-    /// probe, no download. It fails the manifest with a file-level error that
-    /// quotes the type, and the other files are ingested.
+    /// of the submission's FHIR version, or that declares no type, is refused
+    /// without a request: no probe, no download. It fails the manifest with a
+    /// file-level error that quotes the type, and the other files are
+    /// ingested.
     #[tokio::test]
     async fn test_worker_refuses_an_output_file_of_an_unknown_type_without_fetching_it() {
         let backend = Arc::new(SqliteBackend::in_memory().unwrap());
@@ -9544,6 +9565,12 @@ mod tests {
                 b"{\"resourceType\":\"<script>\",\"id\":\"x\"}\n".to_vec(),
             );
         }
+        // Without a declared type the ingest reads a file as `Resource`, so
+        // this entry would be stored under that abstract type.
+        files.insert(
+            "http://provider/untyped.ndjson".to_string(),
+            b"{\"resourceType\":\"Resource\",\"id\":\"r1\"}\n".to_vec(),
+        );
         let remote = |resource_type: &str, url: &str| RemoteFile {
             resource_type: Some(resource_type.to_string()),
             url: url.to_string(),
@@ -9558,11 +9585,17 @@ mod tests {
                         remote("Patient", "http://provider/patients.ndjson"),
                         remote("<script>", "http://provider/script.ndjson"),
                         remote("patient", "http://provider/lower.ndjson"),
+                        RemoteFile {
+                            resource_type: None,
+                            url: "http://provider/untyped.ndjson".to_string(),
+                            count: None,
+                        },
                     ],
                     deleted: vec![],
                 },
             }),
             opened: std::sync::Mutex::new(Vec::new()),
+            probed: std::sync::Mutex::new(Vec::new()),
         });
         let lease = backend
             .claim_next_manifest(&WorkerId::new("w"), StdDuration::from_secs(60))
@@ -9582,6 +9615,11 @@ mod tests {
             vec!["http://provider/patients.ndjson".to_string()],
             "a file of a refused type is never opened"
         );
+        assert_eq!(
+            *fetcher.probed.lock().unwrap(),
+            vec!["http://provider/patients.ndjson".to_string()],
+            "a file of a refused type is never asked for its size"
+        );
         let manifests = backend.list_manifests(&tenant, &sub_id).await.unwrap();
         assert_eq!(manifests[0].status, ManifestStatus::Failed);
         assert!(
@@ -9591,6 +9629,14 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "the file of a known type is ingested"
+        );
+        assert!(
+            backend
+                .read(&tenant, "Resource", "r1")
+                .await
+                .unwrap()
+                .is_none(),
+            "an entry of a file that declares no type is not stored"
         );
 
         let mut artifacts = String::new();
@@ -9605,6 +9651,10 @@ mod tests {
                 }
             }
         }
+        assert!(
+            artifacts.contains("untyped.ndjson: it declares no type"),
+            "{artifacts}"
+        );
         for declared in [r#"\"<script>\""#, r#"\"patient\""#] {
             assert!(
                 artifacts.contains(&format!(
@@ -9660,6 +9710,7 @@ mod tests {
                     },
                 }),
                 opened: std::sync::Mutex::new(Vec::new()),
+                probed: std::sync::Mutex::new(Vec::new()),
             });
 
             // Stands in for an earlier run that finished file a and died in b.
