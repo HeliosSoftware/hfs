@@ -144,6 +144,7 @@ fn write_parsed_bundle(
             Ok(())
         };
         if let Err(error) = ownership {
+            stats.count_owner_refusal(&error);
             stats
                 .errors
                 .push(format!("CodeSystem '{url}' import failed: {error}"));
@@ -156,7 +157,7 @@ fn write_parsed_bundle(
              WHERE s.url = ?1)",
             [url], |row| row.get::<_, bool>(0),
         ).map_err(|error| HtsError::StorageError(error.to_string()))?;
-        match write_code_system(conn, cs, stats, parsed.fresh_load) {
+        match write_code_system(conn, cs, stats, parsed.fresh_load, parsed.defer_closure) {
             Ok(()) if needs_closure => {
                 systems_needing_closure.push((cs.url.clone(), cs.version.clone()))
             }
@@ -179,6 +180,9 @@ fn write_parsed_bundle(
         } else {
             Ok(())
         };
+        if let Err(e) = &ownership {
+            stats.count_owner_refusal(e);
+        }
         if let Err(e) = ownership.and_then(|()| write_value_set(conn, vs, stats)) {
             stats
                 .errors
@@ -198,6 +202,9 @@ fn write_parsed_bundle(
         } else {
             Ok(())
         };
+        if let Err(e) = &ownership {
+            stats.count_owner_refusal(e);
+        }
         if let Err(e) = ownership.and_then(|()| write_concept_map(conn, cm, stats)) {
             stats
                 .errors
@@ -219,6 +226,10 @@ fn write_code_system(
     // pre-existing rows and the delete-before-reinsert is skipped (fast path for
     // first-time bulk loads). See [`ParsedBundle::fresh_load`].
     skip_child_delete: bool,
+    // When `true` this write is one chunk of a bulk load: a closure the system
+    // already has is kept and marked stale instead of dropped. See
+    // [`ParsedBundle::defer_closure`].
+    defer_closure: bool,
 ) -> Result<(), HtsError> {
     let now = utc_now();
 
@@ -490,14 +501,24 @@ fn write_code_system(
         stats.concepts += 1;
     }
 
-    // Invalidate stale closure rows so that migrate_concept_closure at server
-    // startup knows to (re)build the full closure once all batches are loaded.
-    // Without this, a previous partial closure (from a re-import or an earlier
-    // batch in the same session) would be mistakenly treated as complete.
-    let _ = conn.execute(
-        "DELETE FROM concept_closure WHERE system_id = ?1",
-        rusqlite::params![system_id],
-    );
+    // A plain write drops the closure; the caller rebuilds it as soon as the
+    // transaction commits. A deferred (chunked) write keeps the closure the
+    // system already has and marks it stale: readers keep answering from it
+    // until the load's finalize or the next startup rebuilds it, instead of
+    // answering not-subsumed for every pair while the load is in flight.
+    if defer_closure {
+        // Not ignored: a kept closure with no marker would never be rebuilt.
+        conn.execute(
+            "INSERT OR IGNORE INTO concept_closure_stale (system_id) VALUES (?1)",
+            rusqlite::params![system_id],
+        )
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    } else {
+        let _ = conn.execute(
+            "DELETE FROM concept_closure WHERE system_id = ?1",
+            rusqlite::params![system_id],
+        );
+    }
 
     // Invalidate this system's concept FTS so a later filtered $expand rebuilds
     // it from the freshly-imported concepts/designations instead of serving
@@ -710,29 +731,89 @@ fn write_concept_map(
     cm: &ParsedConceptMap,
     stats: &mut ImportStats,
 ) -> Result<(), HtsError> {
-    let resource_json = serde_json::to_string(&cm.resource_json).ok();
     let now = utc_now();
 
-    conn.prepare_cached(
-        "INSERT OR REPLACE INTO concept_maps
-         (id, url, version, name, title, source_uri, target_uri, status, resource_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-    )
-    .and_then(|mut s| {
-        s.execute(rusqlite::params![
-            cm.id,
-            cm.url,
-            cm.version,
-            cm.name,
-            cm.title,
-            cm.source_uri,
-            cm.target_uri,
-            cm.status,
-            resource_json,
-            now
-        ])
-    })
-    .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    // `concept_maps.url` is UNIQUE: one row per canonical. The row is found by
+    // URL, never by `id` alone, so a bundle that only shares a stored map's
+    // `id` cannot replace a map stored under another URL; it gets a fresh id.
+    let existing: Option<(String, Option<i32>)> = conn
+        .query_row(
+            "SELECT id, authority_rank FROM concept_maps WHERE url = ?1",
+            [&cm.url],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    if let Some((_, Some(existing_rank))) = &existing {
+        bundle_parser::check_authority(
+            "ConceptMap",
+            &cm.url,
+            cm.version.as_deref(),
+            *existing_rank,
+            cm.authority_rank,
+        )?;
+    }
+    let map_id = match existing {
+        Some((id, _)) => id,
+        None => {
+            let id_taken: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM concept_maps WHERE id = ?1)",
+                    [&cm.id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| HtsError::StorageError(e.to_string()))?;
+            if id_taken {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                cm.id.clone()
+            }
+        }
+    };
+    let mut stored_resource = cm.resource_json.clone();
+    stored_resource["id"] = serde_json::Value::String(map_id.clone());
+    let resource_json = serde_json::to_string(&stored_resource)
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+
+    // authority_rank keeps the strongest claim ever asserted, as for
+    // CodeSystems (see `write_code_system`).
+    let upsert = format!(
+        "INSERT INTO concept_maps
+         (id, url, version, name, title, source_uri, target_uri, status, resource_json, created_at,
+          authority_rank)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(id) DO UPDATE SET
+           version        = excluded.version,
+           name           = excluded.name,
+           title          = excluded.title,
+           source_uri     = excluded.source_uri,
+           target_uri     = excluded.target_uri,
+           status         = excluded.status,
+           resource_json  = excluded.resource_json,
+           authority_rank = MIN(COALESCE(concept_maps.authority_rank, {unclaimed}),
+                                excluded.authority_rank)",
+        unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
+    );
+    conn.prepare_cached(&upsert)
+        .and_then(|mut s| {
+            s.execute(rusqlite::params![
+                map_id,
+                cm.url,
+                cm.version,
+                cm.name,
+                cm.title,
+                cm.source_uri,
+                cm.target_uri,
+                cm.status,
+                resource_json,
+                now,
+                cm.authority_rank
+            ])
+        })
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    conn.prepare_cached("DELETE FROM concept_map_elements WHERE map_id = ?1")
+        .and_then(|mut s| s.execute([&map_id]))
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
     const INSERT_ELEMENT_SQL: &str = "INSERT OR IGNORE INTO concept_map_elements
          (map_id, source_system, source_code, target_system, target_code, equivalence)
@@ -741,7 +822,7 @@ fn write_concept_map(
         conn.prepare_cached(INSERT_ELEMENT_SQL)
             .and_then(|mut s| {
                 s.execute(rusqlite::params![
-                    cm.id,
+                    map_id,
                     el.source_system,
                     el.source_code,
                     el.target_system,
@@ -840,6 +921,11 @@ pub(crate) fn delete_code_system(conn: &Connection, id: &str) -> Result<(), HtsE
     for sid in &system_ids {
         conn.execute("DELETE FROM concept_closure WHERE system_id = ?1", [sid])
             .map_err(|error| HtsError::StorageError(error.to_string()))?;
+        conn.execute(
+            "DELETE FROM concept_closure_stale WHERE system_id = ?1",
+            [sid],
+        )
+        .map_err(|error| HtsError::StorageError(error.to_string()))?;
         for table in [
             "concepts_fts",
             "concepts_word_fts",
@@ -951,7 +1037,7 @@ pub(crate) fn write_resource_in_transaction(
     }
     let mut stats = ImportStats::default();
     for cs in &parsed.code_systems {
-        write_code_system(conn, cs, &mut stats, false)?;
+        write_code_system(conn, cs, &mut stats, false, false)?;
         let sid: String = conn
             .query_row(
                 "SELECT id FROM code_systems WHERE url = ?1 AND \
@@ -1496,9 +1582,59 @@ mod tests {
         );
     }
 
-    /// A deferred batch of an existing system leaves the rebuild to
-    /// `finalize_after_bootstrap`, which the chunked CLI / bootstrap loads run
-    /// once at the end.
+    /// A deferred batch that removes the system's last hierarchy edge must
+    /// still be rebuilt on finalize. The rebuild used to select only systems
+    /// that still had edges, so the kept closure went on answering `subsumes`
+    /// for the removed edge through every later finalize and restart. The
+    /// expansions persisted from the kept closure go with it.
+    #[tokio::test]
+    async fn deferred_reimport_dropping_last_edge_rebuilds_on_finalize() {
+        use crate::types::SubsumptionOutcome;
+        let b = backend();
+        b.import_bundle(&ctx(), hierarchical_cs_bundle().as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(subsumes_a_a0(&b).await, SubsumptionOutcome::Subsumes);
+
+        // A.0 again, now with no parent: the only edge is gone.
+        let mut cs = hierarchical_cs();
+        cs["concept"] = serde_json::json!([{ "code": "A.0" }]);
+        let flat = serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [{ "resource": cs }]
+        })
+        .to_string();
+        b.import_bundle_deferred(&ctx(), flat.as_bytes())
+            .await
+            .unwrap();
+        // An `is-a` expansion answered from the kept closure, as persisted.
+        b.pool()
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO implicit_expansion_cache (url, system_url, code, display)
+                 VALUES ('http://ex.org/s3?fhir_vs=isa/A', 'http://ex.org/s3', 'A.0', NULL)",
+                [],
+            )
+            .unwrap();
+
+        b.finalize_after_bootstrap().unwrap();
+        let count = |sql: &str| -> i64 {
+            b.pool()
+                .get()
+                .unwrap()
+                .query_row(sql, [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("SELECT COUNT(*) FROM concept_closure_stale"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM implicit_expansion_cache"), 0);
+        assert_eq!(subsumes_a_a0(&b).await, SubsumptionOutcome::NotSubsumed);
+    }
+
+    /// A deferred batch of an existing system keeps the closure it has, marks
+    /// it stale, and leaves the rebuild to `finalize_after_bootstrap`, which
+    /// the chunked CLI / bootstrap loads run once at the end.
     #[tokio::test]
     async fn deferred_reimport_rebuilds_on_finalize() {
         use crate::types::SubsumptionOutcome;
@@ -1509,15 +1645,26 @@ mod tests {
         b.import_bundle_deferred(&ctx(), bundle.as_bytes())
             .await
             .unwrap();
-        let closure_rows: i64 = b
-            .pool()
-            .get()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM concept_closure", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(closure_rows, 0, "a deferred batch must not rebuild");
+        let count = |sql: &str| -> i64 {
+            b.pool()
+                .get()
+                .unwrap()
+                .query_row(sql, [], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(
+            count("SELECT COUNT(*) FROM concept_closure") > 0,
+            "a deferred batch keeps the closure it found"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM concept_closure_stale"),
+            1,
+            "a deferred batch marks the closure stale"
+        );
+        assert_eq!(subsumes_a_a0(&b).await, SubsumptionOutcome::Subsumes);
 
         b.finalize_after_bootstrap().unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM concept_closure_stale"), 0);
         assert_eq!(subsumes_a_a0(&b).await, SubsumptionOutcome::Subsumes);
     }
 

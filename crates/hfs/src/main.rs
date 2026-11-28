@@ -20,6 +20,7 @@
 
 use std::sync::Arc;
 
+mod env_names;
 mod worker_shutdown;
 
 use helios_audit::{
@@ -1928,18 +1929,20 @@ async fn init_auth_with_audit(
     // The web UI's browser login (#1449) shares one session store between the
     // REST auth layer (which turns the session cookie into a bearer) and the
     // UI (which establishes sessions). Built here, before either is mounted.
+    let provider: Arc<dyn helios_auth::AuthProvider> = Arc::new(provider);
     let sessions = init_login_sessions(&auth_config, public_base_url).await?;
     #[cfg(feature = "ui")]
     if let Some(sessions) = &sessions {
         helios_ui::set_interactive_login(helios_ui::LoginRuntime {
             sessions: Arc::clone(sessions),
+            provider: Arc::clone(&provider),
         });
     }
     #[cfg(feature = "ui")]
     helios_ui::set_bearer_only_auth(sessions.is_none());
 
     let auth_state = Arc::new(AuthMiddlewareState {
-        provider: Arc::new(provider),
+        provider,
         config: Arc::new(auth_config.clone()),
         audit_sink,
         audit_source_observer: audit_config.source_observer.clone(),
@@ -2154,6 +2157,12 @@ async fn main() -> anyhow::Result<()> {
     // backed by the reqlog ring buffer, so it opts into recording. Servers that
     // don't (hts, sof-server, fhirpath-server) leave it off and skip the cost.
     helios_observability::reqlog::enable();
+
+    for warning in env_names::unknown_variable_warnings(
+        std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()),
+    ) {
+        warn!("{warning}");
+    }
 
     if let Some(message) = config.loopback_public_base_warning() {
         warn!(
@@ -3460,12 +3469,25 @@ async fn build_bulk_submit(
     // go (HFS_BULK_SUBMIT_TRUSTED_PROVIDERS); empty permits every origin.
     let trusted_providers =
         helios_rest::bulk_submit_oauth::TrustedProviders::parse(&cfg.trusted_providers)
-            .map_err(|e| anyhow::anyhow!("HFS_BULK_SUBMIT_TRUSTED_PROVIDERS is invalid: {e}"))?;
-    if trusted_providers.is_empty() {
+            .map_err(|e| anyhow::anyhow!("HFS_BULK_SUBMIT_TRUSTED_PROVIDERS is invalid: {e}"))?
+            .allowing_private_networks(cfg.allow_private_networks);
+    if !trusted_providers.is_empty() {
+        if cfg.allow_private_networks {
+            tracing::info!(
+                "HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS has no effect: HFS_BULK_SUBMIT_TRUSTED_PROVIDERS already confines $bulk-submit to the listed origins"
+            );
+        }
+    } else if cfg.allow_private_networks {
+        tracing::warn!(
+            "HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS is set: $bulk-submit fetches from any origin a submitter names, loopback, private and link-local addresses included (local development and CI only); list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS instead"
+        );
+    } else {
         tracing::info!(
-            "$bulk-submit fetches from any origin a submitter names; list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS to confine it"
+            "$bulk-submit fetches from any public origin a submitter names; list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS to confine it"
         );
     }
+    #[cfg(feature = "ui")]
+    helios_ui::set_bulk_submit_trusted_providers(&cfg.trusted_providers);
     let token_provider: Option<Arc<dyn helios_persistence::core::FileTokenProvider>> = match (
         cfg.client_id.as_deref(),
         cfg.private_key.as_deref(),
@@ -3502,6 +3524,9 @@ async fn build_bulk_submit(
         .with_read_timeout(std::time::Duration::from_secs(cfg.fetch_read_timeout_secs))
         .with_decryption_keys(decryption_keys)
         .with_body_limits(cfg.max_manifest_bytes, cfg.max_encrypted_file_bytes)
+        .with_encrypted_file_fetch_timeout(std::time::Duration::from_secs(
+            cfg.encrypted_file_fetch_timeout_secs,
+        ))
         .with_trusted_providers(trusted_providers),
     );
 
@@ -3582,6 +3607,7 @@ fn spawn_submit_workers(
     }
     let batch_size = cfg.batch_size;
     let manifest_fetch_timeout = std::time::Duration::from_secs(cfg.manifest_fetch_timeout_secs);
+    let max_attempts = cfg.max_attempts;
     let max_line_bytes = cfg.max_line_bytes;
     // Batches of one file written concurrently; the engine caps it (SQLite
     // keeps one, PostgreSQL half its pool), and the stream driver keeps the
@@ -3667,6 +3693,7 @@ fn spawn_submit_workers(
                     .with_file_concurrency(file_concurrency)
                     .with_batch_size(batch_size)
                     .with_manifest_fetch_timeout(manifest_fetch_timeout)
+                    .with_max_attempts(max_attempts)
                     .with_batch_writers(batch_writers)
                     .with_max_line_bytes(max_line_bytes)
                     .with_skip_unchanged(skip_unchanged)
