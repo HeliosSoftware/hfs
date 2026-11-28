@@ -370,8 +370,29 @@ fn hop_cap(cap: usize) -> usize {
 
 /// The error for a hop whose matches pass its ceiling: the search is refused
 /// (`422`) rather than answered from a truncated hop.
-fn hop_too_large(count: usize, max: usize) -> StorageError {
+pub(crate) fn hop_too_large(count: usize, max: usize) -> StorageError {
     StorageError::Search(SearchError::TooManyResults { count, max })
+}
+
+/// The id ceiling of one hop, for a provider's
+/// [`SearchProvider::search_reference_values`]: that read answers a `_has`
+/// hop in one pass, without [`search_all_ids`] or [`search_all_pages`], so it
+/// holds the ceiling itself. Read it on the calling task, before any
+/// `spawn_blocking`: a test lowers it with a task-local.
+pub(crate) fn max_hop_ids() -> usize {
+    hop_cap(MAX_HOP_IDS)
+}
+
+/// Refuses a hop that has collected `count` ids or references, more than
+/// [`max_hop_ids`]. [`search_all_ids`] bounds one search; a hop is the union
+/// of several (one per chunk of the previous hop, per candidate type), and
+/// this bounds the union.
+fn check_hop_ids(count: usize) -> StorageResult<()> {
+    let max = max_hop_ids();
+    if count > max {
+        return Err(hop_too_large(count, max));
+    }
+    Ok(())
 }
 
 /// Maximum number of reference values passed to a single intermediate hop
@@ -695,6 +716,7 @@ where
     for (terminal_target, terminal_query) in options.confine_candidates(terminal_queries)? {
         let ids = search_all_ids(storage, tenant, terminal_query).await?;
         current_refs.extend(ids.into_iter().map(|id| format!("{terminal_target}/{id}")));
+        check_hop_ids(current_refs.len())?;
     }
     if current_refs.is_empty() {
         return Ok(Some(Vec::new()));
@@ -914,6 +936,7 @@ where
                         next_refs.push(r);
                     }
                 }
+                check_hop_ids(next_refs.len())?;
             }
         }
         current_refs = next_refs;
@@ -1077,6 +1100,9 @@ where
         .search_reference_values(tenant, &source_query, &reverse_chain.reference_param)
         .await?
     {
+        // The provider holds the ceiling as it reads; this is for one that
+        // does not.
+        check_hop_ids(references.len())?;
         references.iter().for_each(|reference| keep(reference));
         return Ok(Some(ids));
     }
@@ -3562,6 +3588,105 @@ mod tests {
                 .unwrap();
             assert_eq!(drained, ["a", "b", "c"], "ids_only={ids_only}");
         }
+    }
+
+    fn too_many(result: &StorageResult<SearchQuery>) -> Option<(usize, usize)> {
+        match result {
+            Err(StorageError::Search(SearchError::TooManyResults { count, max })) => {
+                Some((*count, *max))
+            }
+            _ => None,
+        }
+    }
+
+    /// A `_has` hop the provider answers from its reference index
+    /// (`search_reference_values`) never reaches `search_all_pages`, and has
+    /// the hop's ceiling all the same.
+    #[tokio::test]
+    async fn a_has_hop_read_from_the_reference_index_has_the_ceiling() {
+        let b = backend();
+        let t = tenant();
+        for i in 0..5 {
+            b.create(
+                &t,
+                "Observation",
+                json!({ "resourceType": "Observation", "id": format!("o{i}"), "status": "final",
+                        "subject": { "reference": format!("Patient/p{i}") } }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        }
+        let query = has("Patient", "Observation", "subject", "status", "final");
+
+        let refused = HOP_CAP_OVERRIDE
+            .scope(4, resolve_chains(&b, &t, &query))
+            .await;
+        assert_eq!(too_many(&refused), Some((5, 4)), "{refused:?}");
+
+        let resolved = HOP_CAP_OVERRIDE
+            .scope(5, resolve_chains(&b, &t, &query))
+            .await
+            .unwrap();
+        assert_positive_id_rewrite(&resolved, &["p0", "p1", "p2", "p3", "p4"]);
+    }
+
+    /// The ceiling is the hop's, not one search's: a hop is searched in
+    /// chunks of the previous hop's references, and every chunk here stays
+    /// under the ceiling while their union passes it.
+    #[tokio::test]
+    async fn a_hop_whose_chunks_together_pass_the_ceiling_is_refused() {
+        let b = backend();
+        let t = tenant();
+        const PATIENTS: usize = 300;
+        // 350 Observations: one per patient, and a second for 50 of them. No
+        // chunk of 250 patients has more than 300.
+        for i in 0..PATIENTS {
+            b.create(
+                &t,
+                "Patient",
+                json!({ "resourceType": "Patient", "id": format!("p{i}"), "gender": "female" }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+            for j in 0..(if i < 50 { 2 } else { 1 }) {
+                b.create(
+                    &t,
+                    "Observation",
+                    json!({ "resourceType": "Observation", "id": format!("o{i}-{j}"),
+                            "status": "final",
+                            "subject": { "reference": format!("Patient/p{i}") } }),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let query = forward(
+            "Observation",
+            &[("subject", "Patient", "gender")],
+            &["female"],
+        );
+
+        let refused = HOP_CAP_OVERRIDE
+            .scope(PATIENTS, resolve_chains(&b, &t, &query))
+            .await;
+        let (count, max) = too_many(&refused).unwrap_or_else(|| panic!("{refused:?}"));
+        assert_eq!(max, PATIENTS);
+        assert!(count > PATIENTS && count <= 350, "{count}");
+
+        let resolved = HOP_CAP_OVERRIDE
+            .scope(350, resolve_chains(&b, &t, &query))
+            .await
+            .unwrap();
+        let ids: usize = resolved
+            .parameters
+            .iter()
+            .filter(|p| p.name == "_id")
+            .map(|p| p.values.len())
+            .sum();
+        assert_eq!(ids, 350);
     }
 
     #[tokio::test]
