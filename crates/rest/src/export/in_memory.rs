@@ -1217,7 +1217,14 @@ impl TextShardEncoder {
                         .map(|o| o.keys().cloned().collect())
                         .unwrap_or_default();
                     if self.header {
-                        self.buf.extend_from_slice(self.cols.join(",").as_bytes());
+                        // Column names are the artifact author's text: write
+                        // them as string cells, neutralised and quoted.
+                        let header: Vec<String> = self
+                            .cols
+                            .iter()
+                            .map(|c| csv_cell(&serde_json::Value::String(c.clone())))
+                            .collect();
+                        self.buf.extend_from_slice(header.join(",").as_bytes());
                         self.buf.push(b'\n');
                     }
                 }
@@ -1797,7 +1804,11 @@ fn format_csv(rows: &[serde_json::Value], include_header: bool) -> Result<Vec<u8
 
     // Header (only when caller opts in, per the SoF `header` parameter).
     if include_header {
-        out.extend_from_slice(cols.join(",").as_bytes());
+        let header: Vec<String> = cols
+            .iter()
+            .map(|c| csv_cell(&serde_json::Value::String(c.clone())))
+            .collect();
+        out.extend_from_slice(header.join(",").as_bytes());
         out.push(b'\n');
     }
 
@@ -3350,6 +3361,55 @@ mod tests {
         assert_eq!(
             String::from_utf8(view.clone()).unwrap(),
             "a,b\n'=1+2,-5\n-5,'@SUM(A1)\n\"'=x,y\",+3.5\n"
+        );
+        let query =
+            helios_sof::format_csv(helios_sof::rows_to_processed_result(rows.clone()), true)
+                .unwrap();
+        assert_eq!(view, query);
+    }
+
+    /// `TextShardEncoder` is what a `$sql-export` view job writes with;
+    /// `format_csv` above is only the tests' oracle. Every shard's header
+    /// goes through the same neutralisation and quoting as a data cell.
+    #[test]
+    fn text_shard_encoder_neutralizes_and_quotes_formula_column_names() {
+        use serde_json::json;
+        let rows = vec![
+            json!({"=1+2": "x", "b,c": "y", "@d": "z"}),
+            json!({"=1+2": "p", "b,c": "q", "@d": "r"}),
+        ];
+        let mut enc = TextShardEncoder::new("csv", true);
+        let mut shards = Vec::new();
+        for row in &rows {
+            enc.push(row).unwrap();
+            shards.push(String::from_utf8(enc.take_shard().unwrap().0).unwrap());
+        }
+        assert_eq!(
+            shards,
+            ["'=1+2,\"b,c\",'@d\nx,y,z\n", "'=1+2,\"b,c\",'@d\np,q,r\n"]
+        );
+        for (shard, row) in shards.iter().zip(&rows) {
+            let oracle = format_rows(std::slice::from_ref(row), "csv", true).unwrap();
+            assert_eq!(shard.as_bytes(), oracle);
+            let query = helios_sof::format_csv(
+                helios_sof::rows_to_processed_result(vec![row.clone()]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(shard.as_bytes(), query);
+        }
+    }
+
+    #[test]
+    fn view_and_query_csv_writers_agree_on_formula_column_names() {
+        use serde_json::json;
+        let rows = vec![json!({"=1+2": "x", "b,c": "y"})];
+        let view = format_csv(&rows, true).unwrap();
+        assert_eq!(
+            String::from_utf8(view.clone()).unwrap(),
+            "'=1+2,\"b,c\"
+x,y
+"
         );
         let query =
             helios_sof::format_csv(helios_sof::rows_to_processed_result(rows.clone()), true)

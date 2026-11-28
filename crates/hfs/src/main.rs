@@ -1949,6 +1949,7 @@ async fn init_auth_with_audit(
         audit_exclusion_filter: ExclusionFilter::new(audit_config.exclusions.clone()),
         tenant_url_routing,
         sessions,
+        public_base_url: public_base_url.to_string(),
     });
 
     Ok((auth_config, Some(auth_state)))

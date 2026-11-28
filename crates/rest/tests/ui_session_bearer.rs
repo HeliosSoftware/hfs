@@ -92,11 +92,15 @@ fn server(sessions: Option<Arc<SessionStore>>) -> TestServer {
         audit_exclusion_filter: ExclusionFilter::new(vec![]),
         tenant_url_routing: false,
         sessions,
+        public_base_url: "https://hfs.example.com".to_string(),
     });
     let app = Router::new()
         .route(
             "/Patient",
             get(|Extension(principal): Extension<Principal>| async move {
+                principal.subject().to_string()
+            })
+            .post(|Extension(principal): Extension<Principal>| async move {
                 principal.subject().to_string()
             }),
         )
@@ -151,6 +155,79 @@ async fn a_cross_site_request_never_rides_the_session_cookie() {
         .add_header(SEC_FETCH_SITE, HeaderValue::from_static("cross-site"))
         .await;
     response.assert_status(StatusCode::UNAUTHORIZED);
+}
+
+/// `SameSite=Lax` sends the cookie on a sibling subdomain's POST; a write
+/// must come from this origin to ride it. Reads are unaffected.
+#[tokio::test]
+async fn a_write_from_a_sibling_site_never_rides_the_session_cookie() {
+    let (store, id) = store_with_session();
+    let server = server(Some(store));
+    let cookie = HeaderValue::from_str(&format!("hfs_session={id}")).unwrap();
+
+    server
+        .post("/Patient")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(SEC_FETCH_SITE, HeaderValue::from_static("same-site"))
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+    server
+        .post("/Patient")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://sibling.example.com"),
+        )
+        .add_header(
+            axum::http::header::HOST,
+            HeaderValue::from_static("hfs.example.com"),
+        )
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+
+    let same_origin = server
+        .post("/Patient")
+        .add_header(COOKIE, cookie.clone())
+        .add_header(SEC_FETCH_SITE, HeaderValue::from_static("same-origin"))
+        .await;
+    same_origin.assert_status(StatusCode::OK);
+    assert_eq!(same_origin.text(), "demo-sub");
+    server
+        .get("/Patient")
+        .add_header(COOKIE, cookie)
+        .add_header(SEC_FETCH_SITE, HeaderValue::from_static("same-site"))
+        .await
+        .assert_status(StatusCode::OK);
+}
+
+/// A browser on a plain-HTTP origin sends no `Sec-Fetch-Site`, and a reverse
+/// proxy may rewrite `Host`. The page's own write then names the public base
+/// URL in `Origin`, and still rides the cookie; another origin's does not.
+#[tokio::test]
+async fn a_write_from_the_public_origin_rides_the_cookie_behind_a_host_rewriting_proxy() {
+    let (store, id) = store_with_session();
+    let server = server(Some(store));
+    let cookie = HeaderValue::from_str(&format!("hfs_session={id}")).unwrap();
+    let post = |origin: &'static str| {
+        server
+            .post("/Patient")
+            .add_header(COOKIE, cookie.clone())
+            .add_header(axum::http::header::ORIGIN, HeaderValue::from_static(origin))
+            .add_header(
+                axum::http::header::HOST,
+                HeaderValue::from_static("10.0.0.5:8080"),
+            )
+    };
+
+    let own = post("https://hfs.example.com").await;
+    own.assert_status(StatusCode::OK);
+    assert_eq!(own.text(), "demo-sub");
+    post("https://sibling.example.com")
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
+    post("http://hfs.example.com")
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
