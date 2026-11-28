@@ -57,6 +57,10 @@ pub struct AuthMiddlewareState {
     /// authenticated with no change to the validation, scope or audit path.
     /// `None` when the interactive login is not configured.
     pub sessions: Option<Arc<helios_auth::SessionStore>>,
+    /// The server's public base URL (`HFS_BASE_URL`). Behind a reverse proxy
+    /// that rewrites `Host`, a browser's `Origin` names this, not `Host`, so
+    /// the session cookie's same-origin check accepts either.
+    pub public_base_url: String,
 }
 
 /// Paths that are exempt from authentication.
@@ -89,7 +93,9 @@ async fn session_bearer(
     headers: &axum::http::HeaderMap,
 ) -> Option<String> {
     let sessions = auth_state.sessions.as_ref()?;
-    if helios_auth::is_cross_site(headers) || helios_auth::is_foreign_write(method, headers) {
+    if helios_auth::is_cross_site(headers)
+        || helios_auth::is_foreign_write(method, headers, &auth_state.public_base_url)
+    {
         return None;
     }
     let session_id = helios_auth::cookie_value(headers, helios_auth::SESSION_COOKIE)?;
