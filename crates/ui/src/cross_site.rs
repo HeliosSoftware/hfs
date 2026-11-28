@@ -10,58 +10,18 @@
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, Method, StatusCode, Uri, header},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 
 use crate::WebState;
 
-/// Whether a request was sent by a page served from another origin.
-///
-/// `Sec-Fetch-Site` decides when the browser sends it (`same-site` counts as
-/// cross-site: a sibling subdomain is a different origin). Otherwise `Origin`
-/// has to match the `Host` the request arrived on, or the origin of the
-/// configured public base URL (a proxy that rewrites `Host`). Both are
-/// forbidden request headers, so a page cannot set them from script. A request
-/// with neither header is not a browser form post from another site.
+/// Whether a request was sent by a page served from another origin: the
+/// rule the REST layer applies before a session cookie authorizes a write
+/// ([`helios_auth::is_cross_origin`]).
 pub(crate) fn is_cross_site(headers: &HeaderMap, public_base_url: &str) -> bool {
-    match headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-    {
-        Some("same-origin") | Some("none") => false,
-        Some(_) => true,
-        None => match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            None => false,
-            Some(origin) => {
-                let Some(origin) = origin.trim().parse::<Uri>().ok() else {
-                    return true;
-                };
-                let Some(authority) = origin.authority().map(|a| a.as_str().to_ascii_lowercase())
-                else {
-                    // `Origin: null` (sandboxed frame, data: URL, …).
-                    return true;
-                };
-                let host = headers
-                    .get(header::HOST)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|h| h.trim().to_ascii_lowercase());
-                if host.as_deref() == Some(authority.as_str()) {
-                    return false;
-                }
-                let public = public_base_url.parse::<Uri>().ok().and_then(|uri| {
-                    Some((
-                        uri.scheme_str()?.to_ascii_lowercase(),
-                        uri.authority()?.as_str().to_ascii_lowercase(),
-                    ))
-                });
-                let origin_scheme = origin.scheme_str().map(str::to_ascii_lowercase);
-                public != origin_scheme.map(|scheme| (scheme, authority))
-            }
-        },
-    }
+    helios_auth::is_cross_origin(headers, public_base_url)
 }
 
 /// Middleware: answers `403` to a cross-site request with an unsafe method on
