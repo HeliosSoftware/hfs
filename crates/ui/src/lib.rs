@@ -74,7 +74,7 @@ mod vd_complete;
 
 pub use bulk_import::set_bulk_submit_trusted_providers;
 pub use login::{LoginRuntime, SignedIn, set_interactive_login};
-pub use tenants::register_tenant_purge_output;
+pub use tenants::{register_tenant_purge_export_jobs, register_tenant_purge_output};
 
 #[doc(hidden)]
 pub use conformance::{
@@ -3867,6 +3867,7 @@ fn invalid_form_pane(
         // faithful to the caller's own host nonetheless.
         legend,
         needs_js: true, // #843: every caller's own inline render, always needs-js
+        too_large: false,
     }
 }
 
@@ -5260,6 +5261,11 @@ async fn resolve_terminology_reference(
     Some((target, concept_map))
 }
 
+/// The most distinct `depends-on` references one render of a Library's
+/// Tables card resolves: the number `$sql-run` accepts per Library by default
+/// (4 × the default `HFS_SOF_SQLQUERY_MAX_VDS` of 16).
+const MAX_RESOLVED_DEPENDENCIES: usize = 64;
+
 /// Resolves every dependency in `deps` via [`resolve_table_reference`],
 /// memoizing by `resource` so a dependency repeated under two labels — or
 /// two dependencies naming the same canonical URL — is only ever resolved
@@ -5268,6 +5274,11 @@ async fn resolve_terminology_reference(
 /// artifact's raw JSON (#842/04) — *Reads from*'s own render only needs the
 /// former; [`resolve_column_sources`] turns the pair into the table schemas
 /// the Columns card needs.
+///
+/// At most [`MAX_RESOLVED_DEPENDENCIES`] distinct references are looked up;
+/// each costs a read or search on the FHIR API and possibly the terminology
+/// server, so a Library declaring thousands would cost thousands of calls on
+/// every render of its page. The rest are shown as not looked up.
 async fn resolve_table_rows(
     state: &WebState,
     version: helios_fhir::FhirVersion,
@@ -5282,8 +5293,11 @@ async fn resolve_table_rows(
     let mut rows = Vec::with_capacity(deps.len());
     for dep in deps {
         if !cache.contains_key(&dep.resource) {
-            let resolved =
-                resolve_table_reference(state, version, tenant, &dep.resource, libraries).await;
+            let resolved = if cache.len() < MAX_RESOLVED_DEPENDENCIES {
+                resolve_table_reference(state, version, tenant, &dep.resource, libraries).await
+            } else {
+                (sql_libraries::TableTarget::Unresolved, None)
+            };
             cache.insert(dep.resource.clone(), resolved);
         }
         let (target, doc) = cache
@@ -5518,6 +5532,18 @@ fn table_row_view(i18n: &I18n, row: sql_libraries::TableRow, origin: &str) -> Ta
             link_href: None,
             link_label: None,
             detail: Some(i18n.t("lib-tables-target-not-a-table-detail")),
+            label: row.label,
+        },
+        sql_libraries::TableTarget::Unresolved => TableRowView {
+            chip: i18n.t("lib-tables-target-unresolved"),
+            chip_class: "failed",
+            link_href: None,
+            link_label: None,
+            detail: Some(i18n.t_arg(
+                "lib-tables-target-unresolved-detail",
+                "max",
+                MAX_RESOLVED_DEPENDENCIES as i64,
+            )),
             label: row.label,
         },
     }
@@ -8954,9 +8980,23 @@ async fn history_diff(locale: RequestLocale, axum::Form(form): axum::Form<DiffFo
         });
     };
 
+    // Diffing two posted documents is CPU work sized by the caller; keep it
+    // off the runtime's worker threads.
+    let diff = tokio::task::spawn_blocking(move || history::diff(&from, &to, show_metadata)).await;
+    let Ok(diff) = diff else {
+        return render(HistoryDiffFragment {
+            i18n,
+            diff: history::diff(&serde_json::Value::Null, &serde_json::Value::Null, true),
+            from_label: form.from_label,
+            to_label: form.to_label,
+            show_metadata,
+            deleted,
+            parse_error: true,
+        });
+    };
     render(HistoryDiffFragment {
         i18n,
-        diff: history::diff(&from, &to, show_metadata),
+        diff,
         from_label: form.from_label,
         to_label: form.to_label,
         show_metadata,
@@ -9575,6 +9615,26 @@ const CHART_MAX_SERIES: usize = 6;
 /// re-fits the focused series so a small type is legible next to a large one;
 /// the other series stay plotted at their true values, receded, and the plot
 /// clip-path cuts them where they exceed the focused scale.
+/// `value` as JSON that is safe as the raw text of a `<script>` element.
+///
+/// serde_json escapes only quotes, backslashes and control characters, so a
+/// string holding `</script>` would end the element and let the rest be read
+/// as markup. `<`, `>` and `&` are written as `<`, `>` and
+/// `&`, which `JSON.parse` reads back unchanged.
+fn json_for_script_element(value: &serde_json::Value) -> String {
+    let json = value.to_string();
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn build_chart(
     all: &[DashboardSeries],
     window: DashboardWindow,
@@ -9733,7 +9793,7 @@ fn build_chart(
 
     // Everything the tooltip script needs, precomputed: it does no scaling of
     // its own beyond mapping the pointer to the nearest bucket x.
-    let tip_json = serde_json::json!({
+    let tip_json = json_for_script_element(&serde_json::json!({
         "labels": points
             .iter()
             .map(|p| axis_time_label(p.bucket_start, window))
@@ -9756,8 +9816,7 @@ fn build_chart(
                     .collect::<Vec<_>>(),
             }))
             .collect::<Vec<_>>(),
-    })
-    .to_string();
+    }));
 
     ChartView {
         has_data,
@@ -11519,6 +11578,31 @@ mod tests {
         assert!(!chart.series[0].partial);
         assert_eq!(chart.series[0].polyline.split(' ').count(), 3);
         assert_eq!(chart.table[0].values[0], "7,699,987");
+    }
+
+    /// A series name cannot end the chart's `<script type="application/json">`
+    /// element: type names come from stored data, which a bulk submission can
+    /// fill with any string.
+    #[test]
+    fn a_series_name_is_escaped_for_the_script_element() {
+        let name = "</script><img src=x onerror=alert(1)>&amp;";
+        let series = DashboardSeries {
+            resource_type: name.to_string(),
+            total: 3,
+            points: vec![point_at(1_752_503_400, 0, 3), point_at(1_752_503_460, 0, 3)],
+            recorded_from: None,
+        };
+        let chart = build_chart(
+            std::slice::from_ref(&series),
+            DashboardWindow::LastHour,
+            None,
+            "en",
+        );
+        for raw in ['<', '>', '&'] {
+            assert!(!chart.tip_json.contains(raw), "{raw} in {}", chart.tip_json);
+        }
+        let tip: serde_json::Value = serde_json::from_str(&chart.tip_json).expect("json");
+        assert_eq!(tip["series"][0]["type"], name);
     }
 
     /// A `recorded_from` past the last bucket (a skewed clock) still plots

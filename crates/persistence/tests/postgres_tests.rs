@@ -2366,6 +2366,41 @@ mod postgres_integration {
         .await;
     }
 
+    /// Concurrent first calls all return the token one of them stored
+    /// (#2702): a second write used to overwrite the first, and the status
+    /// URL handed to the first caller then answered 404.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn postgres_bulk_submit_concurrent_first_poll_token_calls_agree() {
+        use helios_persistence::core::{BulkSubmitProvider, SubmissionId, SubmitWorkerStorage};
+
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = std::sync::Arc::new(create_backend().await);
+        let tenant = create_tenant("poll-token-race");
+        for _ in 0..8 {
+            let id = SubmissionId::generate("sys");
+            backend.create_submission(&tenant, &id, None).await.unwrap();
+            let calls = (0..16).map(|_| {
+                let backend = std::sync::Arc::clone(&backend);
+                let tenant = tenant.clone();
+                let id = id.clone();
+                tokio::spawn(async move { backend.ensure_poll_token(&tenant, &id).await.unwrap() })
+            });
+            let tokens: Vec<String> = futures::future::join_all(calls)
+                .await
+                .into_iter()
+                .map(|joined| joined.unwrap())
+                .collect();
+            assert!(
+                tokens.windows(2).all(|pair| pair[0] == pair[1]),
+                "{tokens:?}"
+            );
+            assert_eq!(
+                backend.ensure_poll_token(&tenant, &id).await.unwrap(),
+                tokens[0]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn postgres_bulk_submit_worker_exact_artifacts_across_pages() {
         let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
@@ -22847,6 +22882,35 @@ mod postgres_integration {
             }
         }
         panic!("never claimed the expected job");
+    }
+
+    #[tokio::test]
+    async fn postgres_integration_purge_tenant_exports_removes_only_that_tenants_jobs() {
+        let _guard = BULK_EXPORT_TEST_LOCK.lock().await;
+        let backend = create_backend().await;
+        let gone_tenant = create_tenant("export-purge-gone");
+        let kept_tenant = create_tenant("export-purge-kept");
+        let gone = backend
+            .start_export(&gone_tenant, export_input(ExportRequest::system()))
+            .await
+            .unwrap();
+        let kept = backend
+            .start_export(&kept_tenant, export_input(ExportRequest::system()))
+            .await
+            .unwrap();
+
+        let removed = backend
+            .purge_tenant_exports(gone_tenant.tenant_id().as_str())
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            backend
+                .get_export_status(&gone_tenant, &gone)
+                .await
+                .is_err()
+        );
+        assert!(backend.get_export_status(&kept_tenant, &kept).await.is_ok());
     }
 
     #[tokio::test]

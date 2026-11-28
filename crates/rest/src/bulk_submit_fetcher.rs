@@ -18,11 +18,12 @@
 //! the submitter reads in the manifest's `error` artifact carry the detail:
 //! the HTTP status, the transport error, or what was wrong with the body
 //! (a manifest that does not parse, a file that is not the JWE its key
-//! promises, a body above its ceiling). Unset, any origin is accepted, as a
-//! Data Provider on the same host needs, and those messages say only that the
-//! fetch failed: the detail of a request HFS made on the submitter's behalf
-//! goes to the log at `warn`, so `$bulk-submit` cannot be used to map what
-//! the network around HFS answers.
+//! promises, a body above its ceiling). Unset, any public origin is accepted
+//! (a loopback, private or link-local address only with
+//! `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`, see [`crate::bulk_submit_egress`]),
+//! and those messages say only that the fetch failed: the detail of a request
+//! HFS made on the submitter's behalf goes to the log at `warn`, so
+//! `$bulk-submit` cannot be used to map what the network around HFS answers.
 //!
 //! NDJSON bodies are streamed to the ingestion engine rather than buffered, so a
 //! manifest referencing multi-gigabyte files costs a fixed amount of memory per
@@ -118,6 +119,10 @@ pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 /// (`HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES`).
 pub const DEFAULT_MAX_ENCRYPTED_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Default wall-clock budget for downloading one JWE-encrypted file
+/// (`HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`).
+pub const DEFAULT_ENCRYPTED_FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// How many times one file may be re-requested after its transfer broke.
 pub const MAX_BODY_RETRIES: u32 = 3;
 
@@ -171,20 +176,23 @@ pub struct HttpSubmitInputFetcher {
     max_manifest_bytes: u64,
     /// Ceiling on a JWE file body; encrypted files are read whole.
     max_encrypted_file_bytes: u64,
+    /// Wall-clock budget for reading one JWE file whole, retries included.
+    encrypted_file_fetch_timeout: Duration,
 }
 
-/// Builds the decoding and the non-decoding client with the same timeouts.
-/// With trusted providers listed, a redirect is followed only to a listed
-/// origin; otherwise reqwest's default policy applies.
+/// Builds the decoding and the non-decoding client with the same timeouts,
+/// on [`TrustedProviders::client_builder`]: with trusted providers listed a
+/// redirect is followed only to a listed origin, and without them neither a
+/// redirect nor a resolved name reaches a private address.
 fn build_clients(
     read_timeout: Duration,
     trusted_providers: &TrustedProviders,
 ) -> (reqwest::Client, reqwest::Client) {
     let base = || {
-        reqwest::Client::builder()
+        trusted_providers
+            .client_builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(read_timeout)
-            .redirect(trusted_providers.redirect_policy())
     };
     // `Client::new()` panics the same way when the TLS backend cannot start.
     let client = base()
@@ -213,6 +221,7 @@ impl HttpSubmitInputFetcher {
             trusted_providers,
             max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
             max_encrypted_file_bytes: DEFAULT_MAX_ENCRYPTED_FILE_BYTES,
+            encrypted_file_fetch_timeout: DEFAULT_ENCRYPTED_FILE_FETCH_TIMEOUT,
         }
     }
 
@@ -264,15 +273,13 @@ impl HttpSubmitInputFetcher {
         !self.trusted_providers.is_empty()
     }
 
-    /// Refuses a URL outside the trusted providers before any request is sent.
+    /// Refuses a URL outside the trusted providers, or a literal private
+    /// address, before any request is sent.
     fn check_source(&self, url: &str) -> StorageResult<()> {
-        if self.trusted_providers.permits_url(url) {
-            return Ok(());
+        match self.trusted_providers.refusal(url) {
+            None => Ok(()),
+            Some(reason) => Err(Self::err(format!("{} {reason}", redact_url(url)))),
         }
-        Err(Self::err(format!(
-            "{} is not at a trusted Data Provider origin; list it in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS",
-            redact_url(url)
-        )))
     }
 
     /// The error for a request that failed, worded for the submitter.
@@ -292,6 +299,15 @@ impl HttpSubmitInputFetcher {
     ) -> Self {
         self.max_manifest_bytes = max_manifest_bytes;
         self.max_encrypted_file_bytes = max_encrypted_file_bytes;
+        self
+    }
+
+    /// The wall-clock budget for downloading one JWE-encrypted file
+    /// (`HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`). The idle read timeout
+    /// resets on every chunk, so without it a body that drips a byte at a
+    /// time holds a worker for as long as the provider likes.
+    pub fn with_encrypted_file_fetch_timeout(mut self, timeout: Duration) -> Self {
+        self.encrypted_file_fetch_timeout = timeout;
         self
     }
 
@@ -437,7 +453,7 @@ impl HttpSubmitInputFetcher {
         if !jwe::looks_like_jwe(&bytes) {
             return Err("fileEncryptionKey was supplied but the file is not a JWE".to_string());
         }
-        jwe::decrypt(&bytes, keys)
+        jwe::decrypt_with_limit(&bytes, keys, self.max_encrypted_file_bytes)
     }
 
     /// Downloads a whole file, re-fetching it from the start when the
@@ -693,11 +709,12 @@ impl FileRequest {
             .await
             .map_err(|e| Retry::Fatal(e.to_string()))?;
         rb.send().await.map_err(|e| {
-            Retry::Transient(format!(
-                "file GET {} failed: {}",
-                self.shown_url,
-                error_chain(&e)
-            ))
+            let message = format!("file GET {} failed: {}", self.shown_url, error_chain(&e));
+            if crate::bulk_submit_egress::is_blocked_resolution(&e) {
+                Retry::Fatal(message)
+            } else {
+                Retry::Transient(message)
+            }
         })
     }
 }
@@ -1149,8 +1166,11 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         // a plaintext *file* is rejected outright.
         let keys = self.resolve_keys(encryption_key)?;
         let bytes = match &keys {
-            Some(keys) if jwe::looks_like_jwe(&bytes) => jwe::decrypt(&bytes, keys)
-                .map_err(|e| self.failure(&shown, format!("decrypting manifest {shown}: {e}")))?,
+            Some(keys) if jwe::looks_like_jwe(&bytes) => {
+                jwe::decrypt_with_limit(&bytes, keys, self.max_manifest_bytes).map_err(|e| {
+                    self.failure(&shown, format!("decrypting manifest {shown}: {e}"))
+                })?
+            }
             Some(_) => {
                 tracing::warn!(
                     manifest_url = %shown,
@@ -1196,8 +1216,21 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
                 requires_access_token,
                 oauth_metadata_urls,
             );
-            let bytes = self.fetch_whole_file(&request).await?;
             let shown = &request.shown_url;
+            // Final, like a file past its byte ceiling: fetching it again
+            // would only hold the worker for another budget.
+            let bytes = tokio::time::timeout(
+                self.encrypted_file_fetch_timeout,
+                self.fetch_whole_file(&request),
+            )
+            .await
+            .map_err(|_| {
+                Self::err(format!(
+                    "encrypted file {shown} was not downloaded within {} s \
+                     (HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT)",
+                    self.encrypted_file_fetch_timeout.as_secs()
+                ))
+            })??;
             let bytes = self
                 .decrypt_file(bytes, Some(keys))
                 .map_err(|e| self.failure(shown, format!("decrypting file {shown}: {e}")))?;
@@ -1353,8 +1386,11 @@ mod tests {
         }
     }
 
+    /// The scripted servers listen on `127.0.0.1`, which a fetcher refuses
+    /// unless private networks are allowed.
     fn fetcher() -> HttpSubmitInputFetcher {
         HttpSubmitInputFetcher::new(None, "system/*.rs".to_string())
+            .with_trusted_providers(TrustedProviders::default().allowing_private_networks(true))
     }
 
     /// Builds a `dir` + A256GCM compact JWE over `plaintext`.
@@ -1449,7 +1485,8 @@ mod tests {
         let fetcher = HttpSubmitInputFetcher::new(
             Some(provider.clone() as Arc<dyn FileTokenProvider>),
             "system/*.rs".to_string(),
-        );
+        )
+        .with_trusted_providers(TrustedProviders::default().allowing_private_networks(true));
         (fetcher, provider)
     }
 
@@ -2156,6 +2193,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_private_address_is_refused_without_trusted_providers() {
+        let (base, requests) = scripted_server(vec![Scripted::ok(br#"{"output":[]}"#)]).await;
+        let port = base.rsplit(':').next().unwrap();
+        let fetcher = HttpSubmitInputFetcher::new(None, "system/*.rs".to_string());
+
+        let err = fetcher
+            .fetch_manifest(
+                &format!("{base}/manifest.json?sig=secret123"),
+                &[],
+                &[],
+                None,
+            )
+            .await
+            .expect_err("a literal loopback address is refused")
+            .to_string();
+        assert!(err.contains("is not a permitted destination"), "{err}");
+        assert!(!err.contains("secret123"), "{err}");
+        for url in [
+            "http://169.254.169.254/latest/meta-data/".to_string(),
+            "http://[::ffff:10.0.0.1]/file.ndjson".to_string(),
+            format!("{base}/file.ndjson"),
+        ] {
+            let err = stream_err(fetcher.open_file_stream(&url, &[], false, &[], None).await);
+            assert!(
+                err.contains("is not a permitted destination"),
+                "{url}: {err}"
+            );
+        }
+        assert_eq!(
+            fetcher
+                .file_size(&format!("{base}/file.ndjson"), &[], false, &[])
+                .await
+                .unwrap(),
+            None
+        );
+
+        // A name that resolves to loopback is refused when the client
+        // connects, and is not retried.
+        let named = format!("http://localhost:{port}/file.ndjson");
+        let err = stream_err(
+            fetcher
+                .open_file_stream(&named, &[], false, &[], None)
+                .await,
+        );
+        assert!(
+            err.contains("localhost is not a permitted destination"),
+            "{err}"
+        );
+        assert!(requests.lock().unwrap().is_empty(), "no request was sent");
+
+        fetcher
+            .with_trusted_providers(TrustedProviders::default().allowing_private_networks(true))
+            .fetch_manifest(&format!("{base}/manifest.json"), &[], &[], None)
+            .await
+            .expect("private networks allowed");
+    }
+
+    #[tokio::test]
     async fn test_a_redirect_to_an_untrusted_origin_is_not_followed() {
         let (elsewhere, elsewhere_requests) = scripted_server(vec![Scripted::ok(b"{}")]).await;
         let redirect = Scripted {
@@ -2412,6 +2507,53 @@ mod tests {
             requests.lock().unwrap().len(),
             1,
             "a file that is too large is not fetched again"
+        );
+    }
+
+    /// A JWE body that keeps dripping bytes inside the idle read timeout
+    /// fails at the wall-clock budget, naming the setting (#2726).
+    #[tokio::test]
+    async fn test_a_dripping_encrypted_file_fails_at_its_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+                .await;
+            while socket.write_all(b"a").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+
+        let key = [7u8; 32];
+        let enc_key = json!({"coding": {"code": "jwe"}, "value": B64URL.encode(key)});
+        let fetcher = quick_fetcher().with_encrypted_file_fetch_timeout(Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        let err = match fetcher
+            .open_file_stream(
+                &format!("http://{addr}/f.ndjson.jwe"),
+                &[],
+                false,
+                &[],
+                Some(&enc_key),
+            )
+            .await
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("a dripping file opens no stream"),
+        };
+        assert!(
+            err.contains("HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT"),
+            "{err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the budget, not the idle timeout, ended the read"
         );
     }
 
