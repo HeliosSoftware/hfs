@@ -166,16 +166,23 @@ pub(crate) fn decode_tenant_segment(segment: &str) -> Option<String> {
 
 /// Builds the index name for one tenant and resource type.
 ///
-/// `resource_type` is lowercased rather than escaped. That is safe — and, unlike
-/// the tenant id, *forced*: Elasticsearch index names must be lowercase, and FHIR
-/// resource types are a closed, fixed set whose members never differ only by
-/// case, so lowercasing is injective over the actual domain.
+/// `resource_type` is lowercased: Elasticsearch index names must be lowercase,
+/// and FHIR resource types are a closed, fixed set whose members never differ
+/// only by case, so lowercasing is injective over the actual domain.
+///
+/// It is then passed through the tenant encoder, which is the identity on a
+/// lowercased resource type. The result is used as an index *expression*, in
+/// which `*` is a wildcard and `,` starts a second expression that carries
+/// neither the prefix nor the tenant. Callers are expected to pass a real
+/// resource type, but some take it from a request or from stored data (#2923);
+/// escaping here means a value that is not one names a single index that does
+/// not exist, whatever the caller checked.
 pub(crate) fn index_name(index_prefix: &str, tenant_id: &str, resource_type: &str) -> String {
     format!(
         "{}_{}_{}",
         index_prefix,
         encode_tenant_segment(tenant_id),
-        resource_type.to_lowercase()
+        encode_tenant_segment(&resource_type.to_lowercase())
     )
 }
 
@@ -384,6 +391,34 @@ mod tests {
 
     /// The other half of #384: a hierarchical id used to produce a string
     /// Elasticsearch rejects, so every write 500'd.
+    /// #2923: the name is used as an index expression, so a resource type
+    /// that is not one must not be able to widen it.
+    #[test]
+    fn a_resource_type_cannot_widen_the_index_expression() {
+        for resource_type in [
+            "*",
+            "Pat*",
+            "zz*,*",
+            "a,hfs_other_patient",
+            "<x>",
+            "a b",
+            "Ä",
+        ] {
+            let name = index_name("hfs", "acme", resource_type);
+            assert!(name.starts_with("hfs_acme_"), "{name}");
+            assert!(
+                name.bytes().all(|b| is_safe_byte(b) || b == ESCAPE),
+                "{resource_type} -> {name}"
+            );
+        }
+        assert_eq!(index_name("hfs", "acme", "*"), "hfs_acme_+2a");
+        // Real resource types are unchanged.
+        assert_eq!(
+            index_name("hfs", "acme", "MedicationRequest"),
+            "hfs_acme_medicationrequest"
+        );
+    }
+
     #[test]
     fn hierarchical_tenant_ids_produce_a_legal_index_name() {
         let name = index_name("hfs", "acme/research", "Patient");

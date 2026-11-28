@@ -153,7 +153,7 @@ fn build_query(
     // Process _include directives
     for include in params.include() {
         if let Some(directive) = parse_include_directive(include, IncludeType::Include) {
-            check_include_types("_include", include, &directive)?;
+            check_include_types("_include", include, &directive, types)?;
             query.includes.push(directive);
         }
     }
@@ -161,7 +161,7 @@ fn build_query(
     // Process _revinclude directives
     for revinclude in params.revinclude() {
         if let Some(directive) = parse_include_directive(revinclude, IncludeType::Revinclude) {
-            check_include_types("_revinclude", revinclude, &directive)?;
+            check_include_types("_revinclude", revinclude, &directive, types)?;
             query.includes.push(directive);
         }
     }
@@ -1004,22 +1004,26 @@ fn parse_include_directive(directive: &str, include_type: IncludeType) -> Option
 }
 
 /// Refuses an `_include` / `_revinclude` whose source or target type is not
-/// a FHIR resource type. Backends build storage names from these types (an
-/// Elasticsearch index name, for one), where a `,` or `*` would widen the
-/// index expression beyond the one type.
+/// a resource type in `types` — the rule, and its case-sensitivity, that the
+/// `:[type]` qualifier and `_has` follow (#1339). Backends build storage names
+/// from these types (an Elasticsearch index name, for one), where a `*` would
+/// widen the index expression beyond the one type (#2923).
 fn check_include_types(
     param: &str,
     raw: &str,
     directive: &IncludeDirective,
+    types: TypeScope,
 ) -> Result<(), RestError> {
     let invalid = std::iter::once(directive.source_type.as_str())
         .chain(directive.target_type.as_deref())
-        .find(|t| !crate::fhir_types::is_valid_resource_type(t));
+        .find(|t| !types.contains(t));
     match invalid {
         Some(resource_type) => Err(RestError::InvalidParameter {
             param: param.to_string(),
             message: format!(
-                "{param} '{raw}' names '{resource_type}', which is not a resource type"
+                "{param} '{raw}' names '{resource_type}', which is not a resource type{}{}",
+                types.version_clause(),
+                types.case_hint(resource_type)
             ),
         }),
         None => Ok(()),

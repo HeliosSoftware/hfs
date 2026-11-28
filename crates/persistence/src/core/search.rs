@@ -876,6 +876,8 @@ where
     }
 
     let mut included: Vec<StoredResource> = Vec::new();
+    // Stored references may name a type of any enabled FHIR version.
+    let known_types = crate::search::ResourceTypeScope::any_enabled();
 
     // No prior pass: behave exactly like the original single-entry-point
     // function (hop 1 applies every directive). A prior pass: hop 1 was
@@ -921,6 +923,17 @@ where
                                     ..
                                 } = v.value
                                 {
+                                    // The type is whatever precedes the `/` in
+                                    // the stored `Reference.reference`: data,
+                                    // not a checked name. A backend builds a
+                                    // storage name from the type it is asked
+                                    // to search (an Elasticsearch index
+                                    // expression, where `*` and `,` select
+                                    // other indices), so only a real resource
+                                    // type is followed (#2923).
+                                    if !known_types.contains(&t) {
+                                        continue;
+                                    }
                                     if let Some(target) = &directive.target_type {
                                         if &t != target {
                                             continue;
