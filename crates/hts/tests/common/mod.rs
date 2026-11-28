@@ -56,7 +56,12 @@ async fn start_http_postgres_for_test()
         // postgres:11, which is EOL and predates `plan_cache_mode` — a GUC
         // the backend sends as a startup option, so PG 11 rejects every
         // connection FATAL. The rest of the repo runs 16.
+        //
+        // The default 60 s startup timeout is too short on a loaded CI Docker
+        // host: all three attempts once timed out while the MongoDB lane was
+        // saturating it. 120 s matches the other testcontainer suites.
         match container_cleanup::with_cleanup_label(Postgres::default().with_tag("16-alpine"))
+            .with_startup_timeout(std::time::Duration::from_secs(120))
             .start()
             .await
         {
