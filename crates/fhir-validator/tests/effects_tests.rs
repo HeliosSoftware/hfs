@@ -187,6 +187,42 @@ async fn constraint_failure_shapes_and_severities() {
     assert_eq!(errors[1].severity, Severity::Warning);
 }
 
+/// Constraints the evaluator ran out of time for are one error for the
+/// resource, after the issues of the constraints it did evaluate.
+#[tokio::test]
+async fn constraints_not_reached_are_one_error_with_their_count() {
+    let evaluator = ScriptedConstraints {
+        outcome: |c| match c.id {
+            "pat-x" => ConstraintOutcome::Failed,
+            _ => ConstraintOutcome::BudgetExhausted("the time budget ran out".to_string()),
+        },
+        seen: Mutex::new(Vec::new()),
+    };
+    let handlers = EffectHandlers {
+        constraints: Some(&evaluator),
+        ..Default::default()
+    };
+    let resource = json!({ "resourceType": "Patient" });
+    let errors = validator()
+        .validate(
+            &resource,
+            FhirVersion::R4,
+            &ValidationOptions::default(),
+            &handlers,
+        )
+        .await;
+
+    // pat-x failed; pat-w was not reached.
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert_eq!(errors[0].extra.get("constraint"), Some(&json!("pat-x")));
+    assert_eq!(errors[1].path, "Patient");
+    assert_eq!(errors[1].severity, Severity::Error);
+    assert_eq!(
+        errors[1].message,
+        "1 of 2 FHIRPath constraints were not evaluated: the time budget ran out"
+    );
+}
+
 /// A resource the evaluator could not load is one error, not a warning per
 /// constraint: nothing was checked, so it must not pass as valid.
 #[tokio::test]

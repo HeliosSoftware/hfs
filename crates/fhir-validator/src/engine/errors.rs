@@ -307,6 +307,12 @@ pub(crate) fn msg_constraints_not_run(detail: &str) -> String {
     format!("FHIRPath constraints were not evaluated: {detail}")
 }
 
+/// [helios] the evaluator ran out of its time budget for the resource
+/// before reaching `count` of its `total` FHIRPath constraints.
+pub(crate) fn msg_constraints_not_reached(count: usize, total: usize, detail: &str) -> String {
+    format!("{count} of {total} FHIRPath constraints were not evaluated: {detail}")
+}
+
 /// [helios] a schema reference could not be resolved (reference validator
 /// throws `could not resolve ["…"]`; we report and continue).
 pub(crate) fn msg_unknown_schema(reference: &str) -> String {
