@@ -1405,6 +1405,7 @@ mod tests {
         let bound = [BoundParam {
             name: "t".to_string(),
             value: rusqlite::types::Value::Text("simple".to_string()),
+            fhir_type: "string".to_string(),
         }];
         assert!(matches!(
             engine.execute_select("SELECT fts3_tokenizer(:t)", &bound, 10),
