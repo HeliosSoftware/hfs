@@ -243,6 +243,66 @@ async fn missing_checks_totals_equal_the_single_aggregation_for_any_batch_size()
     fixture.close().await;
 }
 
+/// The commands on `resources` the profiler saw since the last
+/// [`restart_profiling`], as text.
+async fn resource_commands(db: &mongodb::Database) -> Vec<String> {
+    db.run_command(doc! { "profile": 0 }).await.unwrap();
+    collect_documents(
+        db.collection::<Document>("system.profile")
+            .find(doc! { "ns": format!("{}.resources", db.name()) })
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| format!("{:?}", row.get("command")))
+    .collect()
+}
+
+/// The count behind a parameter sort over the id cap (`ParamSortOverCap`)
+/// keeps the single aggregation and sends no population count, for a pure
+/// and a mixed query; `search_count` of the same queries sends three.
+#[tokio::test]
+async fn over_cap_counts_send_no_population_count() {
+    let Some(fixture) = Fixture::new("missing-checks-over-cap-guard", ROWS).await else {
+        return;
+    };
+    prepare(&fixture).await;
+    let pure = Shape {
+        label: "method:missing=true",
+        params: vec![missing("method", "true")],
+        keeps: |_, _| true,
+    };
+    for shape in [pure, shapes().remove(0)] {
+        let query = query(&shape);
+        let want = expected(&fixture, &shape);
+        for (origin, populations) in [
+            (CountOrigin::ParamSortOverCap, 0usize),
+            (CountOrigin::Query, 3),
+        ] {
+            restart_profiling(&fixture.db, 32 * 1024 * 1024).await;
+            let total = fixture
+                .backend
+                .count_standard(&fixture.tenant, &query, origin)
+                .await
+                .unwrap();
+            let commands = resource_commands(&fixture.db).await;
+            assert_eq!(total, want, "{} {origin:?}", shape.label);
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|command| command.contains("\"missing_params\": Null"))
+                    .count(),
+                populations,
+                "{} {origin:?}: population counts: {commands:?}",
+                shape.label
+            );
+        }
+    }
+    fixture.close().await;
+}
+
 /// A total whose membership check is blocked past the search deadline
 /// (batches of 7 ids) answers the timeout, never a number, only after that
 /// check finished, with the admission permit back, and the same total is
@@ -485,9 +545,29 @@ impl CommandsInFlight {
                         name => name,
                     };
                     let collection = event.command.get_str(field).unwrap_or("").to_owned();
+                    // A count on `resources` is named by what it counts: the
+                    // guard's population (`missing_params: null`) or the
+                    // unstamped side (the pending marker).
+                    let first = format!(
+                        "{:?}",
+                        event
+                            .command
+                            .get_array("pipeline")
+                            .ok()
+                            .and_then(|pipeline| pipeline.first())
+                    );
+                    let kind = if event.command_name != "aggregate" || collection != "resources" {
+                        ""
+                    } else if first.contains("\"missing_params\": Null") {
+                        ":population"
+                    } else if first.contains("search_rows_pending") {
+                        ":unstamped"
+                    } else {
+                        ":other"
+                    };
                     state
                         .sequence
-                        .push(format!("{}:{collection}", event.command_name));
+                        .push(format!("{}:{collection}{kind}", event.command_name));
                     state.started.push(event.command_name.clone());
                     state.running.insert(event.request_id, event.command_name);
                     state.max = state.max.max(state.running.len());
@@ -622,14 +702,38 @@ async fn missing_checks_total_has_one_command_in_flight() {
                 .all(|pair| pair != ["getMore:resources", "getMore:resources"]),
             "pool {pool:?}: two stream reads without a check between: {sequence:?}"
         );
-        let unstamped: Vec<usize> = (0..tail.len())
-            .filter(|at| tail[*at] == "aggregate:resources")
+        // Before the stream: exactly one count on resources, the guard's
+        // first population count.
+        let before: Vec<&str> = sequence[..stream]
+            .iter()
+            .copied()
+            .filter(|command| command.starts_with("aggregate:resources"))
             .collect();
         assert_eq!(
-            unstamped,
-            vec![tail.len() - 1],
-            "pool {pool:?}: the unstamped count is the last command and the only \
-             aggregate on resources after the stream: {sequence:?}"
+            before,
+            ["aggregate:resources:population"],
+            "pool {pool:?}: the population is counted once before the stream: {sequence:?}"
+        );
+        // After it: the population count, the unstamped count and the
+        // population count again are the last three commands and the only
+        // aggregates on resources.
+        let counts: Vec<usize> = (0..tail.len())
+            .filter(|at| tail[*at].starts_with("aggregate:resources"))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![tail.len() - 3, tail.len() - 2, tail.len() - 1],
+            "pool {pool:?}: the unstamped count and the two population counts are the last \
+             commands and the only aggregates on resources after the stream: {sequence:?}"
+        );
+        assert_eq!(
+            tail[tail.len() - 3..],
+            [
+                "aggregate:resources:population",
+                "aggregate:resources:unstamped",
+                "aggregate:resources:population"
+            ],
+            "pool {pool:?}: {sequence:?}"
         );
     }
     fixture.close().await;

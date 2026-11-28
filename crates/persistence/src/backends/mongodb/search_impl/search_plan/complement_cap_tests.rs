@@ -1237,7 +1237,35 @@ async fn over_cap_param_sort_missing_total_keeps_the_single_aggregation() {
         .unwrap();
     let counts = resource_counts(&fixture.db).await;
     assert_eq!(total, pure);
-    assert_eq!(counts.len(), 2, "search_count splits: {counts:?}");
+    // The two split counts, with the guard's population count (no
+    // `missing_params` array, `missing_params: null`) before, between and
+    // after them.
+    let kinds: Vec<&str> = counts
+        .iter()
+        .map(|count| {
+            let text = format!("{count:?}");
+            if text.contains("$or") {
+                "single"
+            } else if text.contains("\"missing_params\": Null") {
+                "population"
+            } else if text.contains("search_rows_pending") {
+                "unstamped"
+            } else {
+                "stamped"
+            }
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "population",
+            "stamped",
+            "population",
+            "unstamped",
+            "population"
+        ],
+        "search_count splits: {counts:?}"
+    );
     fixture.close().await;
 }
 

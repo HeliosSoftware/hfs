@@ -1488,6 +1488,76 @@ async fn count_split_side(db: &mongodb::Database, pipeline: Vec<Document>) -> St
     }
 }
 
+/// The count pipeline of the resources a split total watches (#2233): the
+/// unstamped side's filter with its unstamped conjunct (no `missing_params`,
+/// no pending marker) replaced by `{missing_params: null}`. Tenant, type,
+/// `is_deleted: false`, `_id` and `_lastUpdated` stay as the unstamped side
+/// has them; the pending marker is dropped, so a pending resource is watched
+/// too. `None` when `unstamped_filter` does not carry exactly one unstamped
+/// conjunct, and the caller then answers with the single aggregation.
+fn unstamped_population_pipeline(unstamped_filter: &Document) -> Option<Vec<Document>> {
+    let unstamped = doc! {
+        "missing_params": { "$exists": false },
+        SEARCH_ROWS_PENDING_FIELD: { "$exists": false },
+    };
+    let mut replaced = 0usize;
+    let conditions: Vec<Bson> = unstamped_filter
+        .get_array("$and")
+        .ok()?
+        .iter()
+        .map(|condition| {
+            if condition.as_document() == Some(&unstamped) {
+                replaced += 1;
+                Bson::Document(doc! { "missing_params": Bson::Null })
+            } else {
+                condition.clone()
+            }
+        })
+        .collect();
+    (replaced == 1).then(|| {
+        vec![
+            doc! { "$match": { "$and": conditions } },
+            doc! { "$count": "total" },
+        ]
+    })
+}
+
+/// How many resources in the scope of a split total have no `missing_params`
+/// array ([`unstamped_population_pipeline`]), read before its first side,
+/// between the two sides and after the second. A resource the split counts
+/// twice lost its array between the stamped read and the unstamped read, and
+/// one it misses gained it: either moves this number, so a total whose three
+/// readings differ is discarded and the single aggregation answers instead.
+/// Each reading is one `COUNT_SCAN` on `idx_resources_missing_params` (or an
+/// index scan with an `_id` condition) that reads no document. The check
+/// cannot see changes that cancel out inside one total: as many resources
+/// entering the no-array state (an array removed, an unstamped resource
+/// created) as leaving it (an array written, an unstamped resource deleted).
+struct UnstampedPopulation {
+    pipeline: Vec<Document>,
+    first: u64,
+}
+
+impl UnstampedPopulation {
+    /// The first reading, or `None` when the filter has no unstamped conjunct.
+    async fn read(
+        db: &mongodb::Database,
+        unstamped_filter: &Document,
+    ) -> StorageResult<Option<Self>> {
+        let Some(pipeline) = unstamped_population_pipeline(unstamped_filter) else {
+            debug_assert!(false, "split total without an unstamped conjunct");
+            return Ok(None);
+        };
+        let first = count_split_side(db, pipeline.clone()).await?;
+        Ok(Some(Self { pipeline, first }))
+    }
+
+    /// Reads the number again: whether it still equals the first reading.
+    async fn unchanged(&self, db: &mongodb::Database) -> StorageResult<bool> {
+        Ok(count_split_side(db, self.pipeline.clone()).await? == self.first)
+    }
+}
+
 /// A mixed `:missing` total the split counts can answer (#2233 Stage 2): a
 /// metadata `:missing=true` with `:not`, a metadata-supported
 /// `:missing=false` or an unsupported `:missing=true`, and no other criterion.
@@ -3409,8 +3479,11 @@ impl MongoBackend {
             return Ok(plan.execute(db, filter, None, selection).await?.count);
         }
         // The split counts serve only the request's own query, and only when
-        // all of their commands read from the primary.
+        // all of their commands read from the primary. A split total whose
+        // watched population moved while it ran (`None`) is discarded, and the
+        // single aggregation below answers.
         let split = origin == CountOrigin::Query && reads_from_primary(db.selection_criteria());
+        let mut split_total = None;
         if split
             && let Some(fallback_stages) = split_missing_stages(
                 filter_plan.as_ref(),
@@ -3420,17 +3493,17 @@ impl MongoBackend {
             )
         {
             record_total_strategy("exact_missing_split");
-            return self
-                .count_missing_split(
+            split_total = Some(
+                self.count_missing_split(
                     db,
                     tenant_id,
                     query,
                     missing_support,
                     fallback_stages.to_vec(),
                 )
-                .await;
-        }
-        if split
+                .await?,
+            );
+        } else if split
             && let Some(checks) = split_missing_checks(
                 filter_plan.as_ref(),
                 matched_ids.as_ref(),
@@ -3439,9 +3512,13 @@ impl MongoBackend {
             )
         {
             record_total_strategy("exact_missing_checks");
-            return self
-                .count_missing_checks(db, tenant_id, query, missing_support, checks)
-                .await;
+            split_total = Some(
+                self.count_missing_checks(db, tenant_id, query, missing_support, checks)
+                    .await?,
+            );
+        }
+        if let Some(Some(total)) = split_total {
+            return Ok(total);
         }
         if let Some(plan) = filter_plan {
             record_total_strategy("exact_aggregation");
@@ -3483,13 +3560,14 @@ impl MongoBackend {
     /// check (`fallback_stages`) over the few unstamped resources.
     ///
     /// The two counts are separate commands read one after the other. A
-    /// resource that gains or loses `missing_params` between them can be
-    /// missed or counted twice in that request; the single aggregation this
-    /// replaces runs for seconds and is not a snapshot either. It runs only
-    /// when the database handle reads from the primary (no read preference,
-    /// or `primary`), so both commands are read from the primary; any other
-    /// read preference, `primaryPreferred` included, keeps the single
-    /// aggregation. No session is added.
+    /// resource that gains or loses `missing_params` between them would be
+    /// missed or counted twice, so the resources without an array are counted
+    /// before, between and after them ([`UnstampedPopulation`]); when the
+    /// three numbers differ the result is `None`, and the caller runs the
+    /// single aggregation. It runs only when the database handle reads from
+    /// the primary (no read preference, or `primary`), so every command is
+    /// read from the primary; any other read preference, `primaryPreferred`
+    /// included, keeps the single aggregation. No session is added.
     async fn count_missing_split(
         &self,
         db: &mongodb::Database,
@@ -3497,7 +3575,7 @@ impl MongoBackend {
         query: &SearchQuery,
         missing_support: &MissingSupport,
         fallback_stages: Vec<Document>,
-    ) -> StorageResult<u64> {
+    ) -> StorageResult<Option<u64>> {
         let filter_for = |missing| {
             self.build_resource_filter_with(
                 tenant_id,
@@ -3509,16 +3587,23 @@ impl MongoBackend {
                 missing,
             )
         };
+        let unstamped_filter = filter_for(MissingCondition::Unstamped)?;
+        let Some(population) = UnstampedPopulation::read(db, &unstamped_filter).await? else {
+            return Ok(None);
+        };
         let (stamped, unstamped) = split_missing_pipelines(
             filter_for(MissingCondition::Stamped)?,
-            filter_for(MissingCondition::Unstamped)?,
+            unstamped_filter,
             fallback_stages,
         );
         let mut total = 0u64;
         for pipeline in [stamped, unstamped] {
             total += count_split_side(db, pipeline).await?;
+            if !population.unchanged(db).await? {
+                return Ok(None);
+            }
         }
-        Ok(total)
+        Ok(Some(total))
     }
 
     /// Exact total of a mixed `:missing` search ([`split_missing_checks`]),
@@ -3532,9 +3617,13 @@ impl MongoBackend {
     ///   aggregation, as the single aggregation ran them.
     ///
     /// The commands are read one after the other and are not a snapshot: a
-    /// row or a stamp that changes between the stream and a check is judged
-    /// when it is checked, as the single aggregation judged each lookup when
-    /// it ran.
+    /// row that changes between the stream and a check is judged when it is
+    /// checked, as the single aggregation judged each lookup when it ran. A
+    /// stamp that changes while the total runs is caught as in
+    /// [`Self::count_missing_split`]: the resources without an array are
+    /// counted before the stream, after its last check and after the
+    /// unstamped count, and any difference gives `None` (the caller runs the
+    /// single aggregation). Every command, these counts included, runs alone.
     async fn count_missing_checks(
         &self,
         db: &mongodb::Database,
@@ -3542,7 +3631,7 @@ impl MongoBackend {
         query: &SearchQuery,
         missing_support: &MissingSupport,
         checks: MissingChecks,
-    ) -> StorageResult<u64> {
+    ) -> StorageResult<Option<u64>> {
         let filter_for = |missing| {
             self.build_resource_filter_with(
                 tenant_id,
@@ -3554,6 +3643,10 @@ impl MongoBackend {
                 missing,
             )
         };
+        let unstamped_filter = filter_for(MissingCondition::Unstamped)?;
+        let Some(population) = UnstampedPopulation::read(db, &unstamped_filter).await? else {
+            return Ok(None);
+        };
         let stamped = search_plan::count_checked_stamped(
             db,
             filter_for(MissingCondition::Stamped)?,
@@ -3561,12 +3654,15 @@ impl MongoBackend {
             &checks.checks,
         )
         .await?;
-        let unstamped = count_split_side(
-            db,
-            unstamped_pipeline(filter_for(MissingCondition::Unstamped)?, checks.stages),
-        )
-        .await?;
-        Ok(stamped + unstamped)
+        if !population.unchanged(db).await? {
+            return Ok(None);
+        }
+        let unstamped =
+            count_split_side(db, unstamped_pipeline(unstamped_filter, checks.stages)).await?;
+        if !population.unchanged(db).await? {
+            return Ok(None);
+        }
+        Ok(Some(stamped + unstamped))
     }
 
     /// Builds every component's scoped `search_index_contained` filter for a
@@ -13283,6 +13379,68 @@ mod build_resource_filter_identity_tests {
         expected.extend(fallback());
         expected.push(doc! { "$count": "total" });
         assert_eq!(unstamped, expected);
+    }
+
+    /// The population the split totals watch is the unstamped side's filter
+    /// with exactly its unstamped conjunct replaced by `missing_params: null`:
+    /// scope, `_id` and `_lastUpdated` kept, no pending marker, no `$or`, no
+    /// lookup. A filter without that conjunct (or with two) has none.
+    #[test]
+    fn unstamped_population_is_the_unstamped_filter_without_the_marker() {
+        let q = SearchQuery::new("Observation")
+            .with_parameter(missing_param("specimen"))
+            .with_parameter(missing_param("value-quantity"))
+            .with_parameter(plain(
+                "_lastUpdated",
+                SearchParamType::Date,
+                None,
+                &["lt2020"],
+            ))
+            .with_parameter(plain(
+                "_id",
+                SearchParamType::Token,
+                Some(SearchModifier::Not),
+                &["a"],
+            ));
+        let with = |m| {
+            backend()
+                .build_resource_filter_with("t", "Observation", &q, &support(), None, None, m)
+                .unwrap()
+        };
+        let unstamped = with(MissingCondition::Unstamped);
+        let mut conditions = unstamped.get_array("$and").unwrap().clone();
+        assert_eq!(
+            conditions[1],
+            Bson::Document(doc! {
+                "missing_params": { "$exists": false },
+                "search_rows_pending": { "$exists": false },
+            })
+        );
+        conditions[1] = Bson::Document(doc! { "missing_params": Bson::Null });
+        assert!(conditions.len() >= 4, "{conditions:?}");
+        assert_eq!(
+            unstamped_population_pipeline(&unstamped),
+            Some(vec![
+                doc! { "$match": { "$and": conditions } },
+                doc! { "$count": "total" },
+            ])
+        );
+        let text = format!("{:?}", unstamped_population_pipeline(&unstamped));
+        assert!(!text.contains("search_rows_pending") && !text.contains("$lookup"));
+        assert!(!text.contains("$or"));
+
+        assert_eq!(
+            unstamped_population_pipeline(&with(MissingCondition::Stamped)),
+            None
+        );
+        assert_eq!(
+            unstamped_population_pipeline(&with(MissingCondition::Either)),
+            None
+        );
+        let mut doubled = unstamped.clone();
+        let extra = doubled.get_array("$and").unwrap()[1].clone();
+        doubled.get_array_mut("$and").unwrap().push(extra);
+        assert_eq!(unstamped_population_pipeline(&doubled), None);
     }
 
     /// Stage 2: the gate accepts a metadata `:missing=true` with `:not`, a

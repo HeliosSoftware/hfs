@@ -159,6 +159,84 @@ fn is_unstamped_count(command: &Document) -> bool {
     format!("{:?}", command.get_array("pipeline").unwrap()[0]).contains("search_rows_pending")
 }
 
+/// The guard's count of the resources without a `missing_params` array: a
+/// `$match` with `missing_params: null` and a `$count`, nothing else. (No
+/// other count of a total has `missing_params: null`; what else its `$match`
+/// holds is asserted by the cells, not by this name.)
+fn is_population_count(command: &Document) -> bool {
+    command.get_array("pipeline").is_ok_and(|pipeline| {
+        pipeline.len() == 2 && format!("{:?}", pipeline[0]).contains("\"missing_params\": Null")
+    })
+}
+
+/// What a `$count` on `resources` of a total is: `single` (today's single
+/// aggregation, its `$or` `$match`), `population` ([`is_population_count`]),
+/// `unstamped` or `stamped`.
+fn count_kind(command: &Document) -> &'static str {
+    let first = format!("{:?}", command.get_array("pipeline").unwrap()[0]);
+    if first.contains("$or") {
+        "single"
+    } else if is_population_count(command) {
+        "population"
+    } else if is_unstamped_count(command) {
+        "unstamped"
+    } else {
+        "stamped"
+    }
+}
+
+/// A pure total: the population count before, between and after the two
+/// sides.
+const PURE_SEQUENCE: [&str; 5] = [
+    "population",
+    "stamped",
+    "population",
+    "unstamped",
+    "population",
+];
+
+/// Checks the three population counts of a split total with `explain`: each
+/// is hinted onto the missing-params index, has one candidate plan bounded
+/// `[null, null]` on `missing_params`, is a `COUNT_SCAN` that reads no
+/// document and runs no `$lookup`, and all three are the same command.
+async fn check_population_counts(label: &str, db: &mongodb::Database, commands: &[Document]) {
+    let counts: Vec<&Document> = commands
+        .iter()
+        .filter(|command| is_population_count(command))
+        .collect();
+    assert_eq!(counts.len(), 3, "{label}: three population counts");
+    for command in &counts {
+        assert_eq!(
+            command.get_array("pipeline"),
+            counts[0].get_array("pipeline"),
+            "{label}: the population counts differ"
+        );
+        assert!(
+            format!("{:?}", command.get("hint")).contains(MISSING_INDEX),
+            "{label}: population count without the missing_params hint: {command:?}"
+        );
+    }
+    let population = inspect(
+        &format!("{label} population"),
+        &explain(db, counts[0]).await,
+    );
+    assert!(
+        population
+            .stages
+            .iter()
+            .any(|stage| stage.get_str("stage") == Ok("COUNT_SCAN")),
+        "{label}: population count is not a COUNT_SCAN: {:?}",
+        population.stages
+    );
+    assert_eq!(population.docs_examined, 0, "{label}: population documents");
+    assert!(population.lookups.is_empty(), "{label}: population lookups");
+    assert!(
+        population.bounds.iter().all(|bound| bound == "Null..Null"),
+        "{label}: population bound is not [null, null]: {:?}",
+        population.bounds
+    );
+}
+
 /// The count commands a search issues, read from the profiler.
 async fn captured_counts(
     backend: &MongoBackend,
@@ -335,13 +413,22 @@ async fn check_query(
         expected_total(names, narrow_c),
         "{label}: total differs from the rows"
     );
+    // Two counts, with the population count of the guard before, between and
+    // after them.
     assert_eq!(
-        commands.len(),
-        2,
-        "{label}: the exact total is two count commands: {commands:?}"
+        commands.iter().map(count_kind).collect::<Vec<_>>(),
+        PURE_SEQUENCE,
+        "{label}: the exact total is two counts and three population counts: {commands:?}"
     );
-    let stamped_command = commands.iter().find(|c| !is_unstamped_count(c)).unwrap();
-    let unstamped_command = commands.iter().find(|c| is_unstamped_count(c)).unwrap();
+    check_population_counts(&label, db, &commands).await;
+    let stamped_command = commands
+        .iter()
+        .find(|c| count_kind(c) == "stamped")
+        .unwrap();
+    let unstamped_command = commands
+        .iter()
+        .find(|c| count_kind(c) == "unstamped")
+        .unwrap();
     for command in [stamped_command, unstamped_command] {
         assert!(
             format!("{:?}", command.get("hint")).contains(MISSING_INDEX),
@@ -948,14 +1035,40 @@ async fn mongodb_missing_checks_commands_have_bounded_single_plans() {
         "no membership check of the date :not: {params:?}"
     );
 
-    // Unstamped count: the only count on resources, all plan stages.
-    let counts: Vec<&Document> = commands
+    // Counts on resources: the unstamped count, with all plan stages, and the
+    // guard's population count before the stream, after its last check and
+    // after the unstamped count.
+    let counts: Vec<Document> = commands
         .iter()
         .filter(|c| is_count_on_resources(c))
+        .cloned()
         .collect();
-    assert_eq!(counts.len(), 1, "one unstamped count: {counts:?}");
-    assert!(is_unstamped_count(counts[0]));
-    let unstamped = inspect("unstamped", &explain(&db, counts[0]).await);
+    assert_eq!(
+        counts.iter().map(count_kind).collect::<Vec<_>>(),
+        ["population", "population", "unstamped", "population"],
+        "one unstamped count and three population counts: {counts:?}"
+    );
+    check_population_counts("mixed", &db, &counts).await;
+    let population_at: Vec<usize> = (0..commands.len())
+        .filter(|at| is_count_on_resources(&commands[*at]) && is_population_count(&commands[*at]))
+        .collect();
+    let stream_at = commands
+        .iter()
+        .position(|c| {
+            c.get_str("find") == Ok("resources")
+                && c.get_document("projection").ok() == Some(&doc! { "_id": 0, "id": 1 })
+        })
+        .unwrap();
+    let last_check = commands
+        .iter()
+        .rposition(|c| memberships.contains(&c))
+        .unwrap();
+    assert!(
+        population_at[0] < stream_at && stream_at < last_check && last_check < population_at[1],
+        "the first population count precedes the stream and the second follows its last \
+         check: {population_at:?}, stream {stream_at}, last check {last_check}"
+    );
+    let unstamped = inspect("unstamped", &explain(&db, &counts[2]).await);
     assert!(
         unstamped.bounds.iter().all(|bound| bound.contains("null")),
         "unstamped bound is not [null, null]: {:?}",
@@ -969,4 +1082,602 @@ async fn mongodb_missing_checks_commands_have_bounded_single_plans() {
     for executed in &unstamped.lookups {
         assert!(*executed <= unstamped_resources, "{executed} lookups");
     }
+}
+
+// ---------------------------------------------------------------------------
+// #2233: the population check of the split totals
+// ---------------------------------------------------------------------------
+
+/// How long each held `aggregate` on `resources` waits on the server before
+/// it runs.
+const HOLD_MS: i64 = 800;
+
+/// A write a held total makes ([`held_total`]).
+type Write = std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>;
+
+/// When the `nth` (from 1) held `$count` of `kind` is seen waiting on the
+/// server, `write` runs; the held command runs after it.
+struct Step {
+    kind: &'static str,
+    nth: usize,
+    write: Write,
+}
+
+/// What a held total answered and sent.
+struct Held {
+    total: u64,
+    strategies: Vec<String>,
+    /// The `$count`s on `resources` ([`count_kind`]) and the stamped stream
+    /// (`stream`), in the order they ran.
+    sequence: Vec<&'static str>,
+    steps_run: usize,
+}
+
+/// The `$count` commands on `resources` of `app_name` running on the server.
+async fn running_counts(admin: &mongodb::Database, app_name: &str) -> Vec<(String, Document)> {
+    let cursor = admin
+        .aggregate(vec![
+            doc! { "$currentOp": { "allUsers": true, "idleConnections": false } },
+            doc! { "$match": { "appName": app_name, "command.aggregate": "resources" } },
+        ])
+        .await
+        .unwrap();
+    let operations: Vec<Document> = futures::TryStreamExt::try_collect(cursor).await.unwrap();
+    operations
+        .into_iter()
+        .filter_map(|operation| {
+            let command = operation.get_document("command").ok()?.clone();
+            is_count_on_resources(&command)
+                .then(|| (format!("{:?}", operation.get("opid")), command))
+        })
+        .collect()
+}
+
+fn sequence_of(operations: &[Document]) -> Vec<&'static str> {
+    operations
+        .iter()
+        .filter_map(|operation| {
+            let command = composite_plan::command_of(operation);
+            match operation.get_str("op") {
+                Ok("command") if is_count_on_resources(command) => Some(count_kind(command)),
+                Ok("query")
+                    if command.get_str("find") == Ok("resources")
+                        && command.get_document("projection").ok()
+                            == Some(&doc! { "_id": 0, "id": 1 }) =>
+                {
+                    Some("stream")
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// `search_count` of `query` on `backend`. With `steps`, every `aggregate`
+/// on `resources` of the backend's `appName` is held [`HOLD_MS`] on the
+/// server (`failCommand`), and each step's write runs while its command
+/// waits; the failpoint is turned off after the last step. `None` when the
+/// server has no `failCommand`.
+async fn held_total(
+    backend: &MongoBackend,
+    db: &mongodb::Database,
+    tenant: &TenantContext,
+    query: &SearchQuery,
+    steps: Vec<Step>,
+) -> Option<Held> {
+    let app_name = backend.config().app_name.clone().unwrap();
+    let mut failpoint = if steps.is_empty() {
+        None
+    } else {
+        Some(
+            bulk_submit::FailPoint::enable(
+                &app_name,
+                doc! { "failCommands": ["aggregate"],
+                "namespace": format!("{}.resources", db.name()),
+                "blockConnection": true, "blockTimeMS": HOLD_MS },
+                doc! { "times": 1_000_i32 },
+            )
+            .await?,
+        )
+    };
+    let admin = db.client().database("admin");
+    pin_tracing_interest();
+    let strategies = TotalStrategies::default();
+    let dispatch = tracing::Dispatch::new(strategies.clone());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let total = composite_plan::profiled(db, backend.search_count(tenant, query));
+    tokio::pin!(total);
+    let mut steps: std::collections::VecDeque<Step> = steps.into();
+    let mut seen = std::collections::HashSet::new();
+    let mut seen_kinds: std::collections::HashMap<&'static str, usize> = Default::default();
+    let mut steps_run = 0;
+    let (result, operations) = loop {
+        tokio::select! {
+            done = &mut total => break done,
+            () = tokio::time::sleep(std::time::Duration::from_millis(10)), if !steps.is_empty() => {
+                for (opid, command) in running_counts(&admin, &app_name).await {
+                    if !seen.insert(opid) {
+                        continue;
+                    }
+                    let kind = count_kind(&command);
+                    let nth = seen_kinds.entry(kind).or_default();
+                    *nth += 1;
+                    let nth = *nth;
+                    if let Some(step) =
+                        steps.pop_front_if(|step| step.kind == kind && step.nth == nth)
+                    {
+                        step.write.await;
+                        steps_run += 1;
+                    }
+                }
+                if steps.is_empty()
+                    && let Some(failpoint) = failpoint.take()
+                {
+                    failpoint.off().await;
+                }
+            }
+        }
+    };
+    if let Some(failpoint) = failpoint.take() {
+        failpoint.off().await;
+    }
+    Some(Held {
+        total: result.unwrap(),
+        strategies: strategies.0.lock().unwrap().clone(),
+        sequence: sequence_of(&operations),
+        steps_run,
+    })
+}
+
+/// Stamped resources of [`seed`] that lack `sp-a` (every fifth one is
+/// absent and none of them is unstamped): the split counts them twice when
+/// their stamp is removed between its two sides.
+fn victims(k: usize) -> Vec<String> {
+    (0..DOCS)
+        .filter(|n| !rows(*n, false)[0] && !unstamped(*n))
+        .take(k)
+        .map(id_of)
+        .collect()
+}
+
+/// The `missing_params` arrays of `ids`, to write them back.
+async fn stamps_of(
+    db: &mongodb::Database,
+    tenant: &TenantContext,
+    ids: &[String],
+) -> Vec<Document> {
+    let cursor = db
+        .collection::<Document>("resources")
+        .find(
+            doc! { "tenant_id": tenant.tenant_id().as_str(), "resource_type": "Observation",
+            "id": { "$in": ids } },
+        )
+        .projection(doc! { "_id": 0, "id": 1, "missing_params": 1, "missing_params_fp": 1 })
+        .await
+        .unwrap();
+    let stamps: Vec<Document> = futures::TryStreamExt::try_collect(cursor).await.unwrap();
+    assert_eq!(stamps.len(), ids.len());
+    assert!(
+        stamps
+            .iter()
+            .all(|stamp| stamp.contains_key("missing_params"))
+    );
+    stamps
+}
+
+/// Removes the arrays of `ids` and sets `last_updated` to now, as a
+/// re-import with deferred indexing writes the new version (its new
+/// `version_id` and history are left out: no count reads them).
+fn remove_stamps(db: &mongodb::Database, tenant: &TenantContext, ids: Vec<String>) -> Write {
+    let resources = db.collection::<Document>("resources");
+    let tenant_id = tenant.tenant_id().as_str().to_owned();
+    Box::pin(async move {
+        let result = resources
+            .update_many(
+                doc! { "tenant_id": tenant_id, "resource_type": "Observation", "id": { "$in": &ids } },
+                doc! { "$unset": { "missing_params": "", "missing_params_fp": "" },
+                    "$set": { "last_updated": mongodb::bson::DateTime::now() } },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.modified_count as usize, ids.len());
+    })
+}
+
+/// Writes `stamps` back and clears any pending marker, as the reindex (or
+/// the deferred batch) does.
+fn write_stamps(db: &mongodb::Database, tenant: &TenantContext, stamps: Vec<Document>) -> Write {
+    let resources = db.collection::<Document>("resources");
+    let tenant_id = tenant.tenant_id().as_str().to_owned();
+    Box::pin(async move {
+        for stamp in stamps {
+            let mut set = doc! { "missing_params": stamp.get("missing_params").unwrap().clone() };
+            if let Some(fp) = stamp.get("missing_params_fp") {
+                set.insert("missing_params_fp", fp.clone());
+            }
+            let result = resources
+                .update_one(
+                    doc! { "tenant_id": &tenant_id, "resource_type": "Observation",
+                    "id": stamp.get_str("id").unwrap() },
+                    doc! { "$set": set, "$unset": { "search_rows_pending": "" } },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.modified_count, 1);
+        }
+    })
+}
+
+/// The split totals of [`seed`] with the guard: `sp-a:missing=true` (pure),
+/// the same with `_lastUpdated=ge2020-01-01` (a resource condition every
+/// count carries; a re-imported resource stays inside it), and
+/// `sp-a:missing=true&sp-c:missing=false` (mixed), all 60, with their route
+/// and their commands.
+fn guarded_cases() -> [(&'static str, SearchQuery, &'static str, Vec<&'static str>); 3] {
+    let mut mixed = missing_true(&[0]);
+    mixed.parameters.push(modified(
+        NAMES[2],
+        SearchParamType::String,
+        SearchModifier::Missing,
+        "false",
+    ));
+    let mut since = missing_true(&[0]);
+    since.parameters.push(SearchParameter {
+        name: "_lastUpdated".to_owned(),
+        param_type: SearchParamType::Date,
+        modifier: None,
+        values: vec![SearchValue::parse("ge2020-01-01")],
+        chain: vec![],
+        components: vec![],
+    });
+    [
+        (
+            "pure",
+            missing_true(&[0]),
+            "exact_missing_split",
+            PURE_SEQUENCE.to_vec(),
+        ),
+        (
+            "pure _lastUpdated",
+            since,
+            "exact_missing_split",
+            PURE_SEQUENCE.to_vec(),
+        ),
+        (
+            "mixed",
+            mixed,
+            "exact_missing_checks",
+            vec![
+                "population",
+                "stream",
+                "population",
+                "unstamped",
+                "population",
+            ],
+        ),
+    ]
+}
+
+/// [`seed`] (2% unstamped) with three backends on it: the seeding one, one
+/// whose `appName` a failpoint can hold (`held`), and a `secondaryPreferred`
+/// one that always answers with the single aggregation (`single`).
+async fn guard_fixture(
+    label: &str,
+) -> Option<(
+    MongoBackend,
+    MongoBackend,
+    MongoBackend,
+    mongodb::Database,
+    TenantContext,
+)> {
+    let backend = create_backend(label).await?;
+    let tenant = create_tenant(&label.replace("_", "-"));
+    let db = raw_test_client(&backend.config().connection_string)
+        .await
+        .unwrap()
+        .database(&backend.config().database_name);
+    seed(&backend, &db, &tenant, false, true).await;
+    let mut config = backend.config().clone();
+    config.app_name = Some(format!("hfs-2233-guard-{}", uuid::Uuid::new_v4().simple()));
+    let held = build_backend(config).await?;
+    let mut config = backend.config().clone();
+    config.connection_string = with_uri_option(
+        &config.connection_string,
+        "readPreference=secondaryPreferred",
+    );
+    let single = build_backend(config).await?;
+    Some((backend, held, single, db, tenant))
+}
+
+/// Five stamps removed while the count between the sides waits, and
+/// written back while the count after them would wait. The split alone
+/// counts them twice, and its first and last counts agree again, so only
+/// the count between the sides shows the change: the total is discarded
+/// there and the write-back never runs. Its own test, so that a total
+/// which ignores the count between the sides fails here on the number
+/// (65 instead of 60), for every shape of [`guarded_cases`].
+#[tokio::test]
+async fn mongodb_missing_split_population_check_sees_stamps_removed_and_written_back() {
+    let Some((_backend, held, single, db, tenant)) =
+        guard_fixture("missing_split_guard_back").await
+    else {
+        return;
+    };
+    let truth = expected_total(&[0], false);
+    assert_eq!(truth, 60);
+    for (shape, query, strategy, sequence) in guarded_cases() {
+        let mut discarded_between = sequence[..3].to_vec();
+        discarded_between.push("single");
+        let ids = victims(5);
+        let stamps = stamps_of(&db, &tenant, &ids).await;
+        let label = format!("{shape}: 5 stamps removed between the sides and written back");
+        let Some(run) = held_total(
+            &held,
+            &db,
+            &tenant,
+            &query,
+            vec![
+                Step {
+                    kind: "population",
+                    nth: 2,
+                    write: remove_stamps(&db, &tenant, ids.clone()),
+                },
+                Step {
+                    kind: "population",
+                    nth: 3,
+                    write: write_stamps(&db, &tenant, stamps.clone()),
+                },
+            ],
+        )
+        .await
+        else {
+            return;
+        };
+        let (reference, _, _) = routed_total(&single, &db, &tenant, &query).await;
+        assert_eq!(run.total, reference, "{label}: the single aggregation's");
+        assert_eq!(run.total, truth, "{label}: rows");
+        assert_eq!(run.steps_run, 1, "{label}: discarded before the write-back");
+        assert_eq!(
+            run.strategies,
+            [strategy.to_owned(), "exact_aggregation".to_owned()],
+            "{label}"
+        );
+        assert_eq!(run.sequence, discarded_between, "{label}");
+        write_stamps(&db, &tenant, stamps).await;
+    }
+}
+
+/// The population check, deterministically: each total is held on the
+/// server (`failCommand` on its `aggregate`s on `resources`) and the test
+/// writes while one chosen count waits, then compares the total with the
+/// single aggregation run afterwards (a `secondaryPreferred` backend on the
+/// same data) and with the rows.
+///
+/// * five stamps, and one stamp, removed while the unstamped side waits (the
+///   split alone counts them twice): discarded by the count after it;
+/// * five stamps removed while the count between the sides waits (that
+///   count and the last one agree; only the first one differs): discarded;
+/// * five stamps removed and written back: its own test,
+///   [`mongodb_missing_split_population_check_sees_stamps_removed_and_written_back`];
+/// * a pending resource stamped while the unstamped side waits (the split
+///   alone counts it on neither side): discarded, since pending resources
+///   are watched too.
+///
+/// * no change (last): the split answers, with exactly its commands.
+///
+/// A discarded total records `exact_aggregation` after its split strategy,
+/// and its last command is the single aggregation.
+#[tokio::test]
+async fn mongodb_missing_split_population_check_discards_moved_totals() {
+    let Some((_backend, held, single, db, tenant)) = guard_fixture("missing_split_guard").await
+    else {
+        return;
+    };
+    let truth = expected_total(&[0], false);
+    assert_eq!(truth, 60);
+
+    for (shape, query, strategy, sequence) in guarded_cases() {
+        let mut discarded = sequence.clone();
+        discarded.push("single");
+        let mut discarded_between = sequence[..3].to_vec();
+        discarded_between.push("single");
+        for k in [5usize, 1] {
+            let ids = victims(k);
+            let stamps = stamps_of(&db, &tenant, &ids).await;
+            let label = format!("{shape}: {k} stamps removed while the unstamped side waits");
+            let Some(run) = held_total(
+                &held,
+                &db,
+                &tenant,
+                &query,
+                vec![Step {
+                    kind: "unstamped",
+                    nth: 1,
+                    write: remove_stamps(&db, &tenant, ids),
+                }],
+            )
+            .await
+            else {
+                return;
+            };
+            let (reference, reference_strategies, _) =
+                routed_total(&single, &db, &tenant, &query).await;
+            assert_eq!(reference_strategies, ["exact_aggregation".to_owned()]);
+            assert_eq!(run.total, reference, "{label}: the single aggregation's");
+            assert_eq!(run.total, truth, "{label}: rows");
+            assert_eq!(run.steps_run, 1, "{label}");
+            assert_eq!(
+                run.strategies,
+                [strategy.to_owned(), "exact_aggregation".to_owned()],
+                "{label}"
+            );
+            assert_eq!(run.sequence, discarded, "{label}");
+            write_stamps(&db, &tenant, stamps).await;
+        }
+
+        // Removed while the count between the sides waits: that count is
+        // already moved, so only the first reading shows the change.
+        let ids = victims(5);
+        let stamps = stamps_of(&db, &tenant, &ids).await;
+        let label = format!("{shape}: 5 stamps removed while the count between the sides waits");
+        let Some(run) = held_total(
+            &held,
+            &db,
+            &tenant,
+            &query,
+            vec![Step {
+                kind: "population",
+                nth: 2,
+                write: remove_stamps(&db, &tenant, ids.clone()),
+            }],
+        )
+        .await
+        else {
+            return;
+        };
+        let (reference, _, _) = routed_total(&single, &db, &tenant, &query).await;
+        assert_eq!(run.total, reference, "{label}: the single aggregation's");
+        assert_eq!(run.total, truth, "{label}: rows");
+        assert_eq!(run.steps_run, 1, "{label}");
+        assert_eq!(
+            run.strategies,
+            [strategy.to_owned(), "exact_aggregation".to_owned()],
+            "{label}"
+        );
+        assert_eq!(run.sequence, discarded_between, "{label}");
+        write_stamps(&db, &tenant, stamps).await;
+
+        // A pending resource that lacks `sp-a` is counted by nobody until
+        // its batch stamps it.
+        let ids = victims(1);
+        let stamps = stamps_of(&db, &tenant, &ids).await;
+        db.collection::<Document>("resources")
+            .update_one(
+                doc! { "tenant_id": tenant.tenant_id().as_str(), "resource_type": "Observation",
+                "id": &ids[0] },
+                doc! { "$unset": { "missing_params": "", "missing_params_fp": "" },
+                "$set": { "search_rows_pending": "bundle-1" } },
+            )
+            .await
+            .unwrap();
+        let (before, _, _) = routed_total(&single, &db, &tenant, &query).await;
+        assert_eq!(
+            before,
+            truth - 1,
+            "{shape}: the pending resource is left out"
+        );
+        let label = format!("{shape}: a pending resource stamped while the unstamped side waits");
+        let Some(run) = held_total(
+            &held,
+            &db,
+            &tenant,
+            &query,
+            vec![Step {
+                kind: "unstamped",
+                nth: 1,
+                write: write_stamps(&db, &tenant, stamps),
+            }],
+        )
+        .await
+        else {
+            return;
+        };
+        let (reference, _, _) = routed_total(&single, &db, &tenant, &query).await;
+        assert_eq!(run.total, reference, "{label}: the single aggregation's");
+        assert_eq!(run.total, truth, "{label}: rows");
+        assert_eq!(run.steps_run, 1, "{label}");
+        assert_eq!(
+            run.strategies,
+            [strategy.to_owned(), "exact_aggregation".to_owned()],
+            "{label}"
+        );
+        assert_eq!(run.sequence, discarded, "{label}");
+
+        // No change (last, so that a split without the check fails on a
+        // number in the first case above): the split answers with exactly
+        // its commands.
+        let run = held_total(&held, &db, &tenant, &query, vec![])
+            .await
+            .unwrap();
+        assert_eq!(run.total, truth, "{shape}: no change");
+        assert_eq!(run.strategies, [strategy.to_owned()], "{shape}: no change");
+        assert_eq!(run.sequence, sequence, "{shape}: no change");
+    }
+}
+
+/// The population counts and the fallback keep the search deadline: every
+/// `aggregate` on `resources` is held 1 s and the deadline is 4.5 s. The
+/// first four commands of the pure total (population, stamped, population,
+/// unstamped) end at about 4 s; a stamp removed while the unstamped side
+/// waits makes the total fall back; the last population count is sent before
+/// the deadline and ends after it, so the total answers the timeout and the
+/// single aggregation is never sent: five commands reach the failpoint, not
+/// six.
+#[tokio::test]
+async fn mongodb_missing_split_fallback_keeps_the_deadline() {
+    let Some(backend) = create_backend("missing_split_guard_deadline").await else {
+        return;
+    };
+    let tenant = create_tenant("missing-split-guard-deadline");
+    let db = raw_test_client(&backend.config().connection_string)
+        .await
+        .unwrap()
+        .database(&backend.config().database_name);
+    seed(&backend, &db, &tenant, false, true).await;
+    let app_name = format!("hfs-2233-guard-deadline-{}", uuid::Uuid::new_v4().simple());
+    let mut config = backend.config().clone();
+    config.app_name = Some(app_name.clone());
+    config.search_timeout_ms = Some(4_500);
+    let Some(held) = build_backend(config).await else {
+        return;
+    };
+    let Some(failpoint) = bulk_submit::FailPoint::enable(
+        &app_name,
+        doc! { "failCommands": ["aggregate"], "namespace": format!("{}.resources", db.name()),
+        "blockConnection": true, "blockTimeMS": 1_000_i64 },
+        doc! { "times": 1_000_i32 },
+    )
+    .await
+    else {
+        return;
+    };
+    let admin = db.client().database("admin");
+    let query = missing_true(&[0]);
+    let total = held.search_count(&tenant, &query);
+    tokio::pin!(total);
+    let mut seen = std::collections::HashSet::new();
+    let mut removed = false;
+    let started = std::time::Instant::now();
+    let result = loop {
+        tokio::select! {
+            done = &mut total => break done,
+            () = tokio::time::sleep(std::time::Duration::from_millis(10)), if !removed => {
+                for (opid, command) in running_counts(&admin, &app_name).await {
+                    if seen.insert(opid) && count_kind(&command) == "unstamped" {
+                        remove_stamps(&db, &tenant, victims(1)).await;
+                        removed = true;
+                    }
+                }
+            }
+        }
+    };
+    let elapsed = started.elapsed();
+    let hits = failpoint.off_and_count().await;
+    assert!(removed, "the unstamped side was held");
+    assert!(
+        matches!(
+            result,
+            Err(StorageError::Backend(BackendError::Timeout { .. }))
+        ),
+        "expected the timeout, never a number: {result:?}"
+    );
+    assert_eq!(
+        hits, 5,
+        "population, stamped, population, unstamped and the last population count reached \
+         MongoDB; the single aggregation was not sent past the deadline"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(5_900),
+        "returned after {elapsed:?}: a sixth held command ran"
+    );
 }
