@@ -586,6 +586,14 @@ every kick-off that names an `oauthMetadataUrl` is refused with `403`, and
 the server logs a startup warning saying so. To upgrade, list each Data Provider
 origin with the tenants that pull from it.
 
+A server that does not use multi-tenancy has one tenant, the default one
+(`HFS_DEFAULT_TENANT`, `default` unless set), so its providers are mapped to
+that id:
+
+```bash
+HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://ehr.example.org=default"
+```
+
 The `oauthMetadataUrl`, the `manifestUrl` and the file URLs all come from the
 submitter, so the token never leaves for a host the submitter chose: it is
 attached only to a request whose origin is the token endpoint's own, or one

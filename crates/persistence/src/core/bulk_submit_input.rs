@@ -128,7 +128,8 @@ impl std::fmt::Display for FileTokenError {
             ),
             Self::UnboundProvider { origin, tenant } => write!(
                 f,
-                "{origin} is not a Data Provider of tenant '{tenant}': map it in                  HFS_BULK_SUBMIT_PROVIDER_TENANTS ({origin}={tenant})"
+                "{origin} is not a Data Provider of tenant '{tenant}': map it in \
+                 HFS_BULK_SUBMIT_PROVIDER_TENANTS ({origin}={tenant})"
             ),
             Self::Unavailable(reason) => write!(f, "no token could be obtained: {reason}"),
         }

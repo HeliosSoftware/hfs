@@ -1922,6 +1922,7 @@ mod tests {
         assert!(err.contains("HFS_BULK_SUBMIT_PROVIDER_TENANTS"), "{err}");
         assert!(err.contains("'t1'"), "{err}");
         assert!(!err.contains("secret123"), "{err}");
+        assert!(!err.contains("  "), "one sentence, single-spaced: {err}");
 
         let mapped = outbound(&["https://auth.example=t1|t2"]);
         assert_eq!(refusal(&mapped, "t1"), None);

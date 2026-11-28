@@ -301,7 +301,9 @@ impl ProviderTenants {
         match origin_of(url) {
             Some(origin) if self.permits(&origin, tenant) => None,
             Some(origin) => Some(format!(
-                "names {origin}, which is not a Data Provider of tenant '{tenant}': the server                  operator maps providers to tenants in HFS_BULK_SUBMIT_PROVIDER_TENANTS                  ({origin}={tenant})"
+                "names {origin}, which is not a Data Provider of tenant '{tenant}': the server \
+                 operator maps providers to tenants in HFS_BULK_SUBMIT_PROVIDER_TENANTS \
+                 ({origin}={tenant})"
             )),
             None => Some("has no origin".to_string()),
         }
