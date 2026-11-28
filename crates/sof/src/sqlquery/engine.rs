@@ -1,7 +1,10 @@
-//! In-memory SQLite engine used by `$sqlquery-run`.
+//! Embedded SQLite engine for SQL Queries on storage backends that have no
+//! SQL engine of their own (MongoDB, S3).
 //!
-//! One connection per request. Each depends-on ViewDefinition is materialized
-//! into a named table; the user's SQL then runs against those tables.
+//! One in-memory database per request. Each depends-on ViewDefinition is
+//! materialized into a named table; the user's SQL then runs against those
+//! tables. SQLite and PostgreSQL backends do not use it: they run the query
+//! inside the primary database (see [`super::native`], #2902).
 
 use futures::Stream;
 use futures::StreamExt;
@@ -538,15 +541,19 @@ impl InMemorySqlEngine {
         bindings: &[BoundParam],
         max_rows: usize,
     ) -> Result<QueryResult, SqlQueryError> {
-        let refused: Arc<OnceLock<&'static str>> = Arc::default();
+        let refused: Arc<OnceLock<Refusal>> = Arc::default();
         let record = Arc::clone(&refused);
         let read_only = move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Function { function_name } if is_refused_function(function_name) => {
+                let _ = record.set(Refusal::Function(REFUSED_FUNCTION));
+                Authorization::Deny
+            }
             AuthAction::Select
             | AuthAction::Read { .. }
             | AuthAction::Function { .. }
             | AuthAction::Recursive => Authorization::Allow,
             other => {
-                let _ = record.set(refused_statement_keyword(&other));
+                let _ = record.set(Refusal::Statement(refused_statement_keyword(&other)));
                 Authorization::Deny
             }
         };
@@ -557,7 +564,10 @@ impl InMemorySqlEngine {
             .conn
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         match refused.get() {
-            Some(keyword) => Err(not_select(keyword)),
+            Some(Refusal::Statement(keyword)) => Err(not_select(keyword)),
+            Some(Refusal::Function(name)) => Err(SqlQueryError::NotSelect(format!(
+                "the SQL function {name}() is not permitted"
+            ))),
             None => result.and_then(|r| removed.map(|()| r).map_err(Into::into)),
         }
     }
@@ -589,48 +599,56 @@ impl InMemorySqlEngine {
             }
         }
 
-        let columns: Vec<String> = stmt.column_names().map(String::from).collect();
-        // Pre-seed with String to be overwritten per row.
-        let mut column_types: Vec<ColumnFhirType> = columns
-            .iter()
-            .map(|_| ColumnFhirType::String("string".to_string()))
-            .collect();
-        let mut rows_out: Vec<Vec<Option<Value>>> = Vec::new();
-
-        let mut rows_iter = stmt.raw_query();
-        while let Some(row) = rows_iter.next()? {
-            if rows_out.len() >= max_rows {
-                // SoF v2: the server's hard cap silently truncates the
-                // result set instead of erroring (spec PR #353: "Servers
-                // MAY enforce a maximum value, silently capping
-                // client-supplied limits at a smaller server-defined
-                // maximum"). Caller-supplied `_limit` is also a silent
-                // cap and is enforced at the handler. Source-row caps
-                // applied during `insert_rows` remain hard errors
-                // because truncating a depends-on table would silently
-                // change query semantics (JOINs, aggregates).
-                break;
-            }
-            let mut row_vals: Vec<Option<Value>> = Vec::with_capacity(columns.len());
-            for (i, _) in columns.iter().enumerate() {
-                let v: rusqlite::types::Value = row.get(i)?;
-                let (json_val, inferred) = sqlite_value_to_json(v);
-                if matches!(column_types[i], ColumnFhirType::String(_))
-                    && let Some(ft) = inferred
-                {
-                    column_types[i] = ft;
-                }
-                row_vals.push(json_val);
-            }
-            rows_out.push(row_vals);
-        }
-
-        Ok(QueryResult {
-            columns,
-            column_types,
-            rows: rows_out,
-        })
+        read_query_result(&mut stmt, max_rows)
     }
+}
+
+/// Steps a prepared, already bound SELECT and collects at most `max_rows`
+/// rows, with each column's FHIR type inferred from its values (a column of
+/// NULLs or text is `string`).
+///
+/// A result longer than `max_rows` is cut, not an error: SoF v2 (spec PR
+/// #353) lets a server silently cap a result at a server-defined maximum.
+/// Caller-supplied `_limit` is also a silent cap, enforced by the handler.
+///
+/// Shared by the embedded engine and by the SQLite backend, which runs a SQL
+/// Query in the primary database with the same value mapping.
+pub fn read_query_result(
+    stmt: &mut rusqlite::Statement<'_>,
+    max_rows: usize,
+) -> Result<QueryResult, SqlQueryError> {
+    let columns: Vec<String> = stmt.column_names().map(String::from).collect();
+    // Pre-seed with String to be overwritten per row.
+    let mut column_types: Vec<ColumnFhirType> = columns
+        .iter()
+        .map(|_| ColumnFhirType::String("string".to_string()))
+        .collect();
+    let mut rows_out: Vec<Vec<Option<Value>>> = Vec::new();
+
+    let mut rows_iter = stmt.raw_query();
+    while let Some(row) = rows_iter.next()? {
+        if rows_out.len() >= max_rows {
+            break;
+        }
+        let mut row_vals: Vec<Option<Value>> = Vec::with_capacity(columns.len());
+        for (i, _) in columns.iter().enumerate() {
+            let v: rusqlite::types::Value = row.get(i)?;
+            let (json_val, inferred) = sqlite_value_to_json(v);
+            if matches!(column_types[i], ColumnFhirType::String(_))
+                && let Some(ft) = inferred
+            {
+                column_types[i] = ft;
+            }
+            row_vals.push(json_val);
+        }
+        rows_out.push(row_vals);
+    }
+
+    Ok(QueryResult {
+        columns,
+        column_types,
+        rows: rows_out,
+    })
 }
 
 /// Name the statement kind behind the first action the read-only authorizer
@@ -649,6 +667,24 @@ fn refused_statement_keyword(action: &AuthAction<'_>) -> &'static str {
         AuthAction::Detach { .. } => "DETACH",
         _ => "non-SELECT",
     }
+}
+
+/// What the read-only authorizer refused first.
+enum Refusal {
+    /// A statement that is not a read, by its keyword.
+    Statement(&'static str),
+    /// A function a read may not call, by its name.
+    Function(&'static str),
+}
+
+/// The SQL function a query may not call. `fts3_tokenizer(name)` returns the
+/// address of a tokenizer module inside the server process, and with a second
+/// argument registers one at a caller-given address; neither belongs in a
+/// read-only query.
+const REFUSED_FUNCTION: &str = "fts3_tokenizer";
+
+fn is_refused_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case(REFUSED_FUNCTION)
 }
 
 fn not_select(keyword: &str) -> SqlQueryError {
@@ -963,6 +999,7 @@ mod tests {
         let bindings = vec![BoundParam {
             name: "min".to_string(),
             value: rusqlite::types::Value::Integer(3),
+            fhir_type: "integer".to_string(),
         }];
         let result = engine
             .execute_select("SELECT n FROM t WHERE n >= :min ORDER BY n", &bindings, 100)
@@ -1344,6 +1381,36 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// `fts3_tokenizer` returns a server-internal pointer, with its argument
+    /// literal or bound, and is refused whatever its case.
+    #[test]
+    fn execute_select_refuses_fts3_tokenizer() {
+        let mut engine = InMemorySqlEngine::open().unwrap();
+        for sql in [
+            "SELECT fts3_tokenizer('simple')",
+            "SELECT FTS3_Tokenizer('porter')",
+            "SELECT length(fts3_tokenizer('simple'))",
+        ] {
+            match engine.execute_select(sql, &[], 10) {
+                Err(SqlQueryError::NotSelect(message)) => assert_eq!(
+                    message, "the SQL function fts3_tokenizer() is not permitted",
+                    "{sql}"
+                ),
+                Err(other) => panic!("{sql}: expected NotSelect, got {other}"),
+                Ok(_) => panic!("{sql}: expected NotSelect, but the query ran"),
+            }
+        }
+        let bound = [BoundParam {
+            name: "t".to_string(),
+            value: rusqlite::types::Value::Text("simple".to_string()),
+        }];
+        assert!(matches!(
+            engine.execute_select("SELECT fts3_tokenizer(:t)", &bound, 10),
+            Err(SqlQueryError::NotSelect(_))
+        ));
+        assert!(engine.execute_select("SELECT upper('ok')", &[], 10).is_ok());
     }
 
     /// `VACUUM INTO` has no authorizer action and would write a file on the
