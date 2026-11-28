@@ -3417,8 +3417,10 @@ async fn a_restore_runs_again_only_after_its_failed_attempt_is_aborted() {
 // one. So 246 and 24 stand in for the class here, and the real catalog text is
 // covered by the unit tests of `replay_aborted_writes` in `storage.rs`. No test
 // below asserts how long a write took. The tests that must commit past the old
-// budget assume an attempt takes well under 2 s; a write already near the 12 s
-// budget at its fourth abort stops there.
+// budget assume an attempt takes well under 2 s; on a host slow enough that the
+// 12 s budget stops the write after its fifth attempt they accept that stop
+// instead ([`stopped_by_the_budget_on_a_slow_host`]), since the fifth attempt
+// already shows the write went past four.
 
 /// Attempts a write makes before it gives up when the server keeps aborting it
 /// with a catalog change or a lock timeout (`CATALOG_OR_LOCK_ABORT_RETRY`).
@@ -3427,6 +3429,42 @@ const CATALOG_OR_LOCK_ABORT_ATTEMPTS: i64 = 12;
 /// One abort more than the old budget ([`WRITE_ABORT_ATTEMPTS`]) lets a write
 /// survive.
 const PAST_THE_OLD_BUDGET: i64 = WRITE_ABORT_ATTEMPTS + 1;
+
+/// The least time a write past its fourth abort can have taken when the 12 s
+/// budget refuses it another attempt: the refusal needs `elapsed + pause +
+/// last attempt > 12 s`, the pause before a sixth attempt is at least 400 ms
+/// and the last attempt is part of `elapsed`, so `elapsed` is above 5.8 s.
+const SLOWEST_BUDGET_STOP: std::time::Duration = std::time::Duration::from_millis(5_800);
+
+/// True when a write that should commit after [`PAST_THE_OLD_BUDGET`] aborts
+/// was instead stopped by the 12 s budget because the host is slow: it did run
+/// its fifth attempt (so it went past the old four), and the call took long
+/// enough that the budget, not the attempt count, ended it. A loaded CI runner
+/// has taken 6.8 s over one attempt. Anything else is left to the caller's
+/// `expect`, so a write that stops at four attempts still fails the test.
+fn stopped_by_the_budget_on_a_slow_host<T>(
+    result: &helios_persistence::error::StorageResult<T>,
+    entered: i64,
+    took: std::time::Duration,
+    what: &str,
+) -> bool {
+    let Err(StorageError::Backend(BackendError::Unavailable { message, .. })) = result else {
+        return false;
+    };
+    let stopped = entered == PAST_THE_OLD_BUDGET
+        && took >= SLOWEST_BUDGET_STOP
+        && *message
+            == format!(
+                "The {what} was aborted by the database {PAST_THE_OLD_BUDGET} times; retry the request"
+            );
+    if stopped {
+        eprintln!(
+            "the {what} went past four attempts but the 12 s budget stopped it after {took:?} \
+             on a slow host; the commit is not checked"
+        );
+    }
+    stopped
+}
 
 /// [`write_conflict_on_insert_into`] for a `LockTimeout` (24) labelled
 /// `TransientTransactionError`: the server's answer to a write that waited for
@@ -3462,6 +3500,7 @@ async fn an_update_aborted_by_a_catalog_change_past_the_old_budget_commits() {
     let rows_before = index_rows(&backend, "obs-1").await;
     assert!(rows_before > 0);
 
+    let started = std::time::Instant::now();
     let result = backend
         .create_or_update(
             &tenant,
@@ -3471,8 +3510,12 @@ async fn an_update_aborted_by_a_catalog_change_past_the_old_budget_commits() {
             FhirVersion::default(),
         )
         .await;
+    let took = started.elapsed();
     let entered = fail_point.off_and_count().await;
 
+    if stopped_by_the_budget_on_a_slow_host(&result, entered, took, "update") {
+        return;
+    }
     let (stored, created) =
         result.expect("a write aborted by a catalog change is run again past four attempts");
     assert!(!created);
@@ -3504,6 +3547,7 @@ async fn a_create_aborted_by_a_lock_timeout_past_the_old_budget_commits() {
         return;
     };
 
+    let started = std::time::Instant::now();
     let result = backend
         .create(
             &tenant,
@@ -3512,8 +3556,12 @@ async fn a_create_aborted_by_a_lock_timeout_past_the_old_budget_commits() {
             FhirVersion::default(),
         )
         .await;
+    let took = started.elapsed();
     let entered = fail_point.off_and_count().await;
 
+    if stopped_by_the_budget_on_a_slow_host(&result, entered, took, "create") {
+        return;
+    }
     let stored = result.expect("a lock timeout is run again past four attempts");
     assert_eq!(stored.version_id(), "1");
     assert_eq!(entered, PAST_THE_OLD_BUDGET);
@@ -3541,9 +3589,14 @@ async fn a_plain_delete_aborted_by_a_catalog_change_past_the_old_budget_commits(
     };
     assert!(index_rows(&backend, "obs-1").await > 0);
 
+    let started = std::time::Instant::now();
     let result = backend.delete(&tenant, "Observation", "obs-1").await;
+    let took = started.elapsed();
     let entered = fail_point.off_and_count().await;
 
+    if stopped_by_the_budget_on_a_slow_host(&result, entered, took, "delete") {
+        return;
+    }
     result.expect("a delete aborted by a catalog change is run again past four attempts");
     assert_eq!(entered, PAST_THE_OLD_BUDGET);
     assert!(

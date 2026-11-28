@@ -30,11 +30,13 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use helios_fhir::FhirVersion;
+use helios_fhirpath::TerminologySession;
 use helios_fhirpath::evaluator::{EvaluationContext, evaluate};
 use helios_fhirpath::parser::{Expression, Invocation, Literal, Term};
 use helios_fhirpath_support::EvaluationResult;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
+use std::sync::Arc;
 use thiserror::Error;
 
 use super::PatchFormat;
@@ -456,10 +458,15 @@ fn apply_fhirpath_patch(
         resource.get("resourceType").cloned(),
         resource.get("id").cloned(),
     ];
+    // One terminology session for the whole patch: every where() predicate of
+    // every operation shares one answer cache and one
+    // FHIRPATH_TERMINOLOGY_MAX_CALLS budget, instead of each candidate node
+    // starting its own.
+    let terminology = Arc::new(TerminologySession::default());
     for operation in parse_operations(parameters)? {
         let expression = helios_fhirpath::parse_expression(&operation.path)
             .map_err(|e| malformed(format!("Invalid FHIRPath path: {e}")))?;
-        let selected = locate(resource, &expression, version)?;
+        let selected = locate(resource, &expression, version, &terminology)?;
         match operation.kind.as_str() {
             "add" => {
                 let node = exactly_one(selected.nodes, "add parent")?;
@@ -612,6 +619,7 @@ fn locate(
     resource: &Value,
     expression: &Expression,
     version: FhirVersion,
+    terminology: &Arc<TerminologySession>,
 ) -> Result<Selection, PatchError> {
     if contains_resolve(expression) {
         return Err(failed("PATCH path cannot traverse resolve()"));
@@ -626,7 +634,7 @@ fn locate(
         }],
         arrays: vec![],
     };
-    locate_from(resource, expression, version, root)
+    locate_from(resource, expression, version, root, terminology)
 }
 
 fn contains_resolve(expression: &Expression) -> bool {
@@ -664,6 +672,7 @@ fn locate_from(
     expression: &Expression,
     version: FhirVersion,
     root: Selection,
+    terminology: &Arc<TerminologySession>,
 ) -> Result<Selection, PatchError> {
     match expression {
         Expression::Term(Term::Invocation(Invocation::Member(name))) => {
@@ -673,20 +682,22 @@ fn locate_from(
                 select_member(resource, root, name, version)
             }
         }
-        Expression::Term(Term::Parenthesized(inner)) => locate_from(resource, inner, version, root),
+        Expression::Term(Term::Parenthesized(inner)) => {
+            locate_from(resource, inner, version, root, terminology)
+        }
         Expression::Invocation(base, Invocation::Member(name)) => {
-            let parents = locate_from(resource, base, version, root)?;
+            let parents = locate_from(resource, base, version, root, terminology)?;
             select_member(resource, parents, name, version)
         }
         Expression::Invocation(base, Invocation::Function(name, args)) => {
-            let mut selected = locate_from(resource, base, version, root)?;
+            let mut selected = locate_from(resource, base, version, root, terminology)?;
             match (name.as_str(), args.as_slice()) {
                 ("where", [predicate]) => {
                     let mut kept = Vec::new();
                     for node in selected.nodes {
                         let value = get(resource, &node.path)
                             .ok_or_else(|| failed("where target disappeared"))?;
-                        if predicate_true(value, predicate, version)? {
+                        if predicate_true(value, predicate, version, terminology)? {
                             kept.push(node);
                         }
                     }
@@ -730,7 +741,7 @@ fn locate_from(
             }
         }
         Expression::Indexer(base, index) => {
-            let mut selected = locate_from(resource, base, version, root)?;
+            let mut selected = locate_from(resource, base, version, root, terminology)?;
             let index = match index.as_ref() {
                 Expression::Term(Term::Literal(Literal::Integer(n))) if *n >= 0 => *n as usize,
                 _ => {
@@ -897,9 +908,11 @@ fn predicate_true(
     value: &Value,
     predicate: &Expression,
     version: FhirVersion,
+    terminology: &Arc<TerminologySession>,
 ) -> Result<bool, PatchError> {
     let item = json_evaluation_result(value);
     let mut context = EvaluationContext::new_empty(version);
+    context.set_terminology_session(Arc::clone(terminology));
     context.set_this(item.clone());
     let result = evaluate(predicate, &context, Some(&item))
         .map_err(|e| failed(format!("Cannot evaluate where() predicate: {e}")))?;

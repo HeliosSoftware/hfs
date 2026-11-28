@@ -133,6 +133,34 @@ mod tests {
     }
 
     #[test]
+    fn test_aggregate_sees_variables_of_enclosing_scopes() {
+        // aggregate() runs in a child of the caller's context, so a variable
+        // of the root context or of an enclosing lambda scope resolves in the
+        // aggregator, also when the aggregate() is itself inside a lambda.
+        let mut context = EvaluationContext::new_empty(FhirVersion::R4);
+        context.set_variable_result("%v", EvaluationResult::integer(100));
+
+        for (expr, expected) in [
+            ("(1 | 2).aggregate($total + %v, 0)", "200"),
+            (
+                "(1 | 2).select((1 | 2 | 3).aggregate($total + %v, 0))",
+                "[300, 300]",
+            ),
+            (
+                "defineVariable('k', 10).select((1 | 2).aggregate($total + %k, 0))",
+                "20",
+            ),
+            // The accumulator of one iteration is the $total of the next.
+            ("(1 | 2 | 3).aggregate($total + $this)", "6"),
+        ] {
+            let parsed = parser().parse(expr).into_result().unwrap();
+            let result =
+                evaluate(&parsed, &context, None).unwrap_or_else(|e| panic!("{expr} failed: {e}"));
+            assert_eq!(result.to_string_value(), expected, "{expr}");
+        }
+    }
+
+    #[test]
     fn test_context_inheritance_through_nested_children() {
         // A child's parent link carries only the variable chain, not a copy of
         // `this`, so a grandchild must still resolve a grandparent's variable,
@@ -157,9 +185,16 @@ mod tests {
         );
         assert!(grandchild.lookup_variable("%missing").is_none());
         assert_eq!(
-            grandchild.this,
-            Some(EvaluationResult::string("root-this".to_string()))
+            grandchild.this.as_deref(),
+            Some(&EvaluationResult::string("root-this".to_string()))
         );
+        // `this` is shared, not copied: a lambda nested in another lambda
+        // builds a child per outer item, and a copy each time made such
+        // expressions quadratic in the size of the resource.
+        assert!(std::sync::Arc::ptr_eq(
+            root.this.as_ref().unwrap(),
+            grandchild.this.as_ref().unwrap()
+        ));
         // The parent link is a variables-only snapshot: no second copy of the
         // context item rides along with every lambda scope.
         let parent_link = grandchild
