@@ -90,7 +90,11 @@ pub(crate) fn is_refused_delivery_header(name: &str) -> bool {
     ]
     .iter()
     .any(|refused| name.eq_ignore_ascii_case(refused))
-        || name.len() >= 6 && name[..6].eq_ignore_ascii_case("proxy-")
+        // By bytes: a `str` slice panics when byte 6 is inside a character.
+        || name
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"proxy-"))
 }
 
 /// Inspect the receiver URL and return a rejection reason if it does not
@@ -255,6 +259,10 @@ mod tests {
             "X-Proxy-Hint",
             "Accept",
             "Hostname",
+            "Proxy",
+            // Byte 6 is inside the `é`: this must not panic.
+            "abcde\u{e9}",
+            "proxy\u{e9}-x",
         ] {
             assert!(!is_refused_delivery_header(name), "{name}");
         }
