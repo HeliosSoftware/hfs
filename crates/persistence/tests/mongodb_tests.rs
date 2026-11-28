@@ -16967,10 +16967,16 @@ mod bulk_submit {
                 .await
                 .unwrap()
         );
-        // A TTL later it is purged.
+        // A TTL later it is purged. The cutoff is taken after the abort: `now`
+        // was taken before the listing and the abort, and on a loaded host the
+        // abort's `updated_at` can land more than a second past it.
         assert!(
             backend
-                .purge_submission(&tenant, &abandoned, now)
+                .purge_submission(
+                    &tenant,
+                    &abandoned,
+                    chrono::Utc::now() + chrono::Duration::seconds(1)
+                )
                 .await
                 .unwrap()
         );
