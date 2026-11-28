@@ -3,29 +3,162 @@
 //! `$sql-run` and `$sql-export` are mounted at the system level, so the
 //! authorization middleware cannot name the resource types a request reads:
 //! they are whatever the resolved subject names — a ViewDefinition's
-//! `resource`, or the `resource` of every leaf ViewDefinition in a Library's
-//! dependency graph. Each of those types needs the same Search grant a plain
-//! search on it would, judged by [`SmartScopePolicy`] exactly as the
+//! `resource`, the `resource` of every leaf ViewDefinition in a Library's
+//! dependency graph, and `ValueSet` or `ConceptMap` for each of its
+//! terminology dependencies. Each of those types needs the same Search grant
+//! a plain search on it would, judged by [`SmartScopePolicy`] exactly as the
 //! middleware judges `GET /{type}`. A grant that rests on a `patient/` scope
 //! is refused: a view cannot be confined to the launch patient's compartment.
+//!
+//! Which of the two a terminology dependency is, is only known once it is
+//! resolved, from the persisted table or from the terminology server. So a
+//! token that may search neither is refused before either is consulted
+//! ([`check_terminology_reachable`]), and the resolved kind is checked with
+//! the rest of the plan ([`plan_resource_types`]).
 
+use std::borrow::Cow;
+
+use helios_audit::{AuditAction, AuditEventBuilder};
 use helios_auth::{AccessScope, FhirOperation, Principal, SmartScopePolicy};
+use helios_persistence::tenant::TenantContext;
 use serde_json::Value;
 
 use super::graph::{GraphPlan, PlanNode};
+use crate::audit::AttributeToPrincipal;
 use crate::error::RestError;
+use crate::state::AppState;
 
 /// The resource type a ViewDefinition reads, when it names one.
 pub(super) fn view_resource_type(view: &Value) -> Option<&str> {
     view.get("resource").and_then(|v| v.as_str())
 }
 
-/// The resource type of every leaf ViewDefinition a resolved plan reads.
+/// The resource type of every node a resolved plan reads: the `resource` of
+/// a leaf ViewDefinition, and `ValueSet` or `ConceptMap` for a terminology
+/// dependency.
 pub(super) fn plan_resource_types(plan: &GraphPlan) -> impl Iterator<Item = &str> {
     plan.nodes.iter().filter_map(|node| match node {
         PlanNode::Leaf { view, .. } => view_resource_type(view),
-        PlanNode::SqlView { .. } | PlanNode::Terminology { .. } => None,
+        PlanNode::Terminology { relation, .. } => Some(relation.kind.as_str()),
+        PlanNode::SqlView { .. } => None,
     })
+}
+
+/// The resource types a terminology dependency may turn out to be.
+const TERMINOLOGY_TYPES: [&str; 2] = ["ValueSet", "ConceptMap"];
+
+/// Refuses, before terminology dependency `url` is resolved, a token that
+/// could not read it whichever kind it turns out to be: one with no
+/// unrestricted Search grant on `ValueSet` nor on `ConceptMap`. Neither the
+/// persisted table nor the terminology server is consulted for such a token.
+/// With authentication disabled there is no principal and nothing to check.
+pub(super) fn check_terminology_reachable(
+    principal: Option<&Principal>,
+    operation: &str,
+    url: &str,
+) -> Result<(), RestError> {
+    let Some(principal) = principal else {
+        return Ok(());
+    };
+    let granted = TERMINOLOGY_TYPES.iter().any(|resource_type| {
+        matches!(
+            SmartScopePolicy::check(principal, resource_type, FhirOperation::Search),
+            Ok(AccessScope::Unrestricted)
+        )
+    });
+    if granted {
+        Ok(())
+    } else {
+        Err(RestError::Forbidden {
+            message: format!(
+                "{operation} depends on '{url}', which is not a stored ViewDefinition or Library. \
+                 Resolving it as a ValueSet or ConceptMap needs an unrestricted search grant on \
+                 one of the two, and this token has neither"
+            ),
+        })
+    }
+}
+
+/// [`check_read_scopes`] for `subject`, with the decision recorded as an
+/// `AuditEvent` when an audit sink is configured: outcome `0` naming every
+/// resource type the operation reads, or `8` for a refusal.
+///
+/// Neither middleware records these operations. The authorization middleware
+/// leaves them to their handler, and the audit middleware leaves every `POST`
+/// without a resource type to the batch handler. So this event is their only
+/// trace in the audit trail.
+pub(super) async fn authorize_reads<'a, S>(
+    state: &AppState<S>,
+    tenant: &TenantContext,
+    principal: Option<&Principal>,
+    operation: &str,
+    subject: &Value,
+    resource_types: impl IntoIterator<Item = &'a str>,
+) -> Result<(), RestError>
+where
+    S: helios_persistence::core::ResourceStorage,
+{
+    let mut types: Vec<&str> = resource_types.into_iter().collect();
+    types.sort_unstable();
+    types.dedup();
+    let decision = check_read_scopes(principal, operation, types.iter().copied());
+    let Some(sink) = state.audit_sink() else {
+        return decision;
+    };
+    // The types and the subject's name come from the request body, an inline
+    // subject's included, and are recorded for a refused caller too. So each is
+    // capped: one request cannot write an event the size of its body.
+    let types: Vec<Cow<'_, str>> = types.into_iter().map(audit_label).collect();
+    let reads = if types.is_empty() {
+        "no resource type".to_string()
+    } else {
+        types.join(", ")
+    };
+    let (outcome, verdict) = match &decision {
+        Ok(()) => ("0", "Granted"),
+        Err(_) => ("8", "Forbidden"),
+    };
+    let mut event = AuditEventBuilder::new(state.audit_source_observer())
+        .action(AuditAction::Execute)
+        .outcome(outcome)
+        .outcome_desc(format!("{verdict}: {operation} reading {reads}"))
+        .tenant(tenant.tenant_id().as_str())
+        .detail("audit-operation", operation.trim_start_matches('$'));
+    for resource_type in &types {
+        event = event.detail("resource-type", resource_type.as_ref());
+    }
+    if let Some(label) = subject_label(subject) {
+        event = event.detail("subject", audit_label(&label));
+    }
+    if let Some(principal) = principal {
+        event = event.principal(principal);
+    }
+    sink.record(event.build()).await;
+    decision
+}
+
+/// The most characters of a caller-supplied value an audit event records.
+/// Longer than any resource type name and than a canonical in practical use.
+const MAX_AUDIT_LABEL_CHARS: usize = 256;
+
+/// `value` as an audit event records it: whole when it fits in
+/// [`MAX_AUDIT_LABEL_CHARS`], else its first characters and an ellipsis.
+fn audit_label(value: &str) -> Cow<'_, str> {
+    match value.char_indices().nth(MAX_AUDIT_LABEL_CHARS) {
+        None => Cow::Borrowed(value),
+        Some((end, _)) => Cow::Owned(format!("{}…", &value[..end])),
+    }
+}
+
+/// How an audit event names a subject: its canonical `url`, else
+/// `{resourceType}/{id}`; `None` for an inline subject with neither.
+fn subject_label(subject: &Value) -> Option<String> {
+    if let Some(url) = subject.get("url").and_then(Value::as_str) {
+        return Some(url.to_string());
+    }
+    let resource_type = subject.get("resourceType")?.as_str()?;
+    let id = subject.get("id")?.as_str()?;
+    Some(format!("{resource_type}/{id}"))
 }
 
 /// Requires an unrestricted Search grant on every resource type `operation`
@@ -65,6 +198,7 @@ pub(super) fn check_read_scopes<'a>(
 mod tests {
     use super::*;
     use helios_auth::ScopeSet;
+    use helios_sof::sqlquery::{TerminologyKind, TerminologyRelation};
     use serde_json::json;
 
     fn principal(scopes: &str) -> Principal {
@@ -120,6 +254,110 @@ mod tests {
     fn one_ungranted_type_refuses_the_whole_set() {
         let p = principal("user/Observation.rs");
         assert!(check_read_scopes(Some(&p), "$sql-run", ["Observation", "Patient"]).is_err());
+    }
+
+    fn plan(nodes: Vec<PlanNode>) -> GraphPlan {
+        GraphPlan {
+            nodes,
+            subject_edges: Vec::new(),
+        }
+    }
+
+    fn terminology_node(kind: TerminologyKind) -> PlanNode {
+        PlanNode::Terminology {
+            internal_name: "t0".to_string(),
+            relation: TerminologyRelation {
+                kind,
+                rows: Vec::new(),
+            },
+            name: "http://example.org/terminology".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_terminology_dependency_reads_its_kind() {
+        let p = plan(vec![
+            PlanNode::Leaf {
+                internal_name: "v0".to_string(),
+                view: json!({"resourceType": "ViewDefinition", "resource": "Patient"}),
+            },
+            terminology_node(TerminologyKind::ValueSet),
+            terminology_node(TerminologyKind::ConceptMap),
+        ]);
+        assert_eq!(
+            plan_resource_types(&p).collect::<Vec<_>>(),
+            ["Patient", "ValueSet", "ConceptMap"]
+        );
+    }
+
+    #[test]
+    fn a_plan_of_terminology_alone_still_needs_a_grant() {
+        let p = plan(vec![terminology_node(TerminologyKind::ValueSet)]);
+        let openid = principal("openid");
+        let err =
+            check_read_scopes(Some(&openid), "$sql-run", plan_resource_types(&p)).unwrap_err();
+        assert!(
+            matches!(err, RestError::Forbidden { ref message } if message.contains("ValueSet"))
+        );
+        let concept_maps = principal("user/ConceptMap.rs");
+        assert!(
+            check_read_scopes(Some(&concept_maps), "$sql-run", plan_resource_types(&p)).is_err(),
+            "a ConceptMap grant does not read a ValueSet"
+        );
+        let value_sets = principal("user/ValueSet.rs");
+        assert!(check_read_scopes(Some(&value_sets), "$sql-run", plan_resource_types(&p)).is_ok());
+    }
+
+    #[test]
+    fn a_terminology_dependency_is_reached_only_with_a_grant_on_either_kind() {
+        let url = "http://example.org/vs";
+        assert!(check_terminology_reachable(None, "$sql-run", url).is_ok());
+        for scopes in ["user/ValueSet.rs", "user/ConceptMap.rs", "system/*.rs"] {
+            assert!(
+                check_terminology_reachable(Some(&principal(scopes)), "$sql-run", url).is_ok(),
+                "{scopes}"
+            );
+        }
+        for scopes in [
+            "openid",
+            "user/Observation.rs",
+            "patient/*.rs",
+            "user/ValueSet.c",
+        ] {
+            let err = check_terminology_reachable(Some(&principal(scopes)), "$sql-export", url)
+                .unwrap_err();
+            assert!(
+                matches!(err, RestError::Forbidden { ref message }
+                    if message.contains("$sql-export") && message.contains(url)),
+                "{scopes}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_subject_is_named_by_its_canonical_then_its_id() {
+        assert_eq!(
+            subject_label(&json!({"resourceType": "Library", "id": "q", "url": "http://x/q"}))
+                .as_deref(),
+            Some("http://x/q")
+        );
+        assert_eq!(
+            subject_label(&json!({"resourceType": "ViewDefinition", "id": "v"})).as_deref(),
+            Some("ViewDefinition/v")
+        );
+        assert_eq!(
+            subject_label(&json!({"resourceType": "ViewDefinition"})),
+            None
+        );
+    }
+
+    #[test]
+    fn an_audit_label_is_cut_at_the_cap_on_a_character_boundary() {
+        assert_eq!(audit_label("Observation"), "Observation");
+        let at_cap = "é".repeat(MAX_AUDIT_LABEL_CHARS);
+        assert_eq!(audit_label(&at_cap), at_cap);
+        let over = format!("{at_cap}é");
+        assert_eq!(audit_label(&over), format!("{at_cap}…"));
     }
 
     #[test]

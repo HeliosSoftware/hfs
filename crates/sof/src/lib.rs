@@ -2130,7 +2130,7 @@ impl<R: BufRead> Iterator for NdjsonChunkIterator<R> {
 /// Write CSV header row.
 fn write_csv_header<W: Write>(columns: &[String], writer: &mut W) -> Result<(), SofError> {
     let mut wtr = csv::Writer::from_writer(writer);
-    wtr.write_record(columns)?;
+    wtr.write_record(csv_header_cells(columns).iter().map(|c| c.as_ref()))?;
     wtr.flush()?;
     Ok(())
 }
@@ -3850,6 +3850,17 @@ where
     Ok(new_combinations)
 }
 
+/// Deepest `repeat` traversal accepted. JSON input nests at most 128 levels,
+/// and every repeat level is at least an array and an object, so data alone
+/// never goes deeper; a path that does (`$this`, `%resource`, the resource's
+/// own type name) would otherwise recurse until the stack overflows.
+pub const MAX_REPEAT_DEPTH: usize = 64;
+
+/// Most nodes one `repeat` traversal may collect. Repeat paths that reach the
+/// same children (or one path listed twice) visit each node once per path at
+/// every level, so the list can grow exponentially with the data's depth.
+pub const MAX_REPEAT_NODES: usize = 10_000;
+
 /// Flatten a `repeat` recursive traversal into a pre-order list of descendant nodes.
 ///
 /// Mirrors the reference implementation's `recursiveTraverse`: starting from `context`'s node,
@@ -3857,12 +3868,31 @@ where
 /// then traversed in turn (the starting node itself is never included). Non-object results are
 /// ignored, matching the reference's `typeof childNode === 'object'` guard. The resulting order is
 /// what `%rowIndex` enumerates over.
+///
+/// A traversal deeper than [`MAX_REPEAT_DEPTH`] or longer than [`MAX_REPEAT_NODES`] is an
+/// [`SofError::InvalidViewDefinition`].
 fn collect_repeat_nodes(
     context: &EvaluationContext,
     repeat_paths: &[&str],
     variables: &HashMap<String, EvaluationResult>,
     out: &mut Vec<EvaluationResult>,
 ) -> Result<(), SofError> {
+    collect_repeat_nodes_at(context, repeat_paths, variables, out, 0)
+}
+
+fn collect_repeat_nodes_at(
+    context: &EvaluationContext,
+    repeat_paths: &[&str],
+    variables: &HashMap<String, EvaluationResult>,
+    out: &mut Vec<EvaluationResult>,
+    depth: usize,
+) -> Result<(), SofError> {
+    if depth >= MAX_REPEAT_DEPTH {
+        return Err(SofError::InvalidViewDefinition(format!(
+            "repeat traversal is deeper than {MAX_REPEAT_DEPTH} levels; \
+             check that its paths only descend"
+        )));
+    }
     for repeat_path in repeat_paths {
         let repeat_result = evaluate_expression(repeat_path, context).map_err(|e| {
             SofError::FhirPathError(format!(
@@ -3876,9 +3906,14 @@ fn collect_repeat_nodes(
             if !matches!(child_item, EvaluationResult::Object { .. }) {
                 continue;
             }
+            if out.len() >= MAX_REPEAT_NODES {
+                return Err(SofError::InvalidViewDefinition(format!(
+                    "repeat traversal collected more than {MAX_REPEAT_NODES} nodes"
+                )));
+            }
             let child_context = create_iteration_context(&child_item, variables, context);
             out.push(child_item);
-            collect_repeat_nodes(&child_context, repeat_paths, variables, out)?;
+            collect_repeat_nodes_at(&child_context, repeat_paths, variables, out, depth + 1)?;
         }
     }
     Ok(())
@@ -4006,7 +4041,7 @@ fn evaluate_path_on_item(
             // Convert the iteration item to a resource-like structure for FHIRPath evaluation
             // For simplicity, we'll create a basic context where the item is available for evaluation
             let mut context = EvaluationContext::new(vec![]);
-            context.this = Some(item.clone());
+            context.set_this(item.clone());
             context
         }
         _ => EvaluationContext::new(vec![]),
@@ -4016,6 +4051,7 @@ fn evaluate_path_on_item(
     // then a column that resolves a nested reference) can still reach sibling
     // resources, and terminology lookups share the run's cache and call budget.
     temp_context.set_resolution_scope(std::sync::Arc::clone(&parent.resources));
+    temp_context.inherit_resolution_root(parent);
     temp_context.set_terminology_session(parent.terminology_session());
 
     // Add variables to the temporary context
@@ -4057,11 +4093,12 @@ fn create_iteration_context(
 ) -> EvaluationContext {
     // Create a new context with the iteration item as the root
     let mut context = EvaluationContext::new(vec![]);
-    context.this = Some(item.clone());
+    context.set_this(item.clone());
     // Keep the run's resolution pool available to nested selects/columns evaluated
     // against this iteration item, so `resolve()` still works here, and share the
     // run's terminology session so lookups use one cache and call budget.
     context.set_resolution_scope(std::sync::Arc::clone(&parent.resources));
+    context.inherit_resolution_root(parent);
     context.set_terminology_session(parent.terminology_session());
 
     // Preserve variables from the parent context
@@ -4250,6 +4287,17 @@ pub fn neutralize_csv_formula(cell: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The CSV header cells for `columns`, each through [`neutralize_csv_formula`]
+/// as a string cell is. Column names come from the ViewDefinition or Library
+/// author, so a name such as `=HYPERLINK(...)` would otherwise reach other
+/// users' spreadsheets as a formula.
+pub fn csv_header_cells(columns: &[String]) -> Vec<std::borrow::Cow<'_, str>> {
+    columns
+        .iter()
+        .map(|column| neutralize_csv_formula(column))
+        .collect()
+}
+
 /// Renders one CSV cell from a row value (shared by the buffered and chunk writers).
 fn csv_field(v: Option<&serde_json::Value>) -> String {
     match v {
@@ -4273,7 +4321,7 @@ pub fn format_csv(result: ProcessedResult, include_header: bool) -> Result<Vec<u
     let mut wtr = csv::Writer::from_writer(vec![]);
 
     if include_header {
-        wtr.write_record(&result.columns)?;
+        wtr.write_record(csv_header_cells(&result.columns).iter().map(|c| c.as_ref()))?;
     }
 
     for row in result.rows {
@@ -4411,7 +4459,7 @@ impl RowStreamEncoder {
                 ..
             } = &mut self.kind
             {
-                writer.write_record(&columns)?;
+                writer.write_record(csv_header_cells(&columns).iter().map(|c| c.as_ref()))?;
             }
             self.columns = Some(columns);
         }
@@ -5100,6 +5148,51 @@ mod tests {
         };
         let csv = String::from_utf8(format_csv(result, true).unwrap()).unwrap();
         assert_eq!(csv, "a,b\n\"'=HYPERLINK(\"\"x\"\")\",-5\n-5,'@x\n");
+    }
+
+    #[test]
+    fn every_csv_header_writer_neutralizes_formula_column_names() {
+        let columns = vec![
+            "=HYPERLINK(\"x\")".to_string(),
+            "b".to_string(),
+            "@c".to_string(),
+        ];
+        let expected = "\"'=HYPERLINK(\"\"x\"\")\",b,'@c
+";
+
+        let result = ProcessedResult {
+            columns: columns.clone(),
+            rows: Vec::new(),
+        };
+        let buffered = String::from_utf8(format_csv(result, true).unwrap()).unwrap();
+        assert_eq!(buffered, expected);
+
+        let mut streamed = Vec::new();
+        write_csv_header(&columns, &mut streamed).unwrap();
+        assert_eq!(String::from_utf8(streamed).unwrap(), expected);
+
+        // The row encoder behind the streamed `$sql-run` response.
+        let mut encoder = RowStreamEncoder::new(ContentType::CsvWithHeader).unwrap();
+        let mut row = serde_json::Map::new();
+        for column in &columns {
+            row.insert(column.clone(), serde_json::Value::Null);
+        }
+        let row_columns: Vec<String> = row.keys().cloned().collect();
+        encoder.push_row(serde_json::Value::Object(row)).unwrap();
+        let encoded = String::from_utf8(encoder.finish().unwrap()).unwrap();
+        let header = String::from_utf8(
+            format_csv(
+                ProcessedResult {
+                    columns: row_columns,
+                    rows: Vec::new(),
+                },
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(header.contains("'=HYPERLINK") && header.contains("'@c"));
+        assert_eq!(encoded.lines().next(), header.lines().next());
     }
 
     #[test]

@@ -20,6 +20,7 @@
 
 use std::sync::Arc;
 
+mod env_names;
 mod worker_shutdown;
 
 use helios_audit::{
@@ -1948,6 +1949,7 @@ async fn init_auth_with_audit(
         audit_exclusion_filter: ExclusionFilter::new(audit_config.exclusions.clone()),
         tenant_url_routing,
         sessions,
+        public_base_url: public_base_url.to_string(),
     });
 
     Ok((auth_config, Some(auth_state)))
@@ -2156,6 +2158,12 @@ async fn main() -> anyhow::Result<()> {
     // backed by the reqlog ring buffer, so it opts into recording. Servers that
     // don't (hts, sof-server, fhirpath-server) leave it off and skip the cost.
     helios_observability::reqlog::enable();
+
+    for warning in env_names::unknown_variable_warnings(
+        std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()),
+    ) {
+        warn!("{warning}");
+    }
 
     if let Some(message) = config.loopback_public_base_warning() {
         warn!(
@@ -2997,9 +3005,13 @@ where
     };
 
     spawn_export_workers(jobs.clone(), data, output.clone(), &cfg);
-    // A tenant purge from the web UI deletes this store's files too (#2279).
+    // A tenant purge from the web UI deletes this store's files too (#2279),
+    // and this store's job rows, which may sit outside the primary.
     #[cfg(feature = "ui")]
-    helios_ui::register_tenant_purge_output(output.clone());
+    {
+        helios_ui::register_tenant_purge_output(output.clone());
+        helios_ui::register_tenant_purge_export_jobs(jobs.clone());
+    }
 
     Ok(Some(helios_rest::BulkExportBundle {
         jobs,
@@ -3539,6 +3551,9 @@ async fn build_bulk_submit(
         .with_read_timeout(std::time::Duration::from_secs(cfg.fetch_read_timeout_secs))
         .with_decryption_keys(decryption_keys)
         .with_body_limits(cfg.max_manifest_bytes, cfg.max_encrypted_file_bytes)
+        .with_encrypted_file_fetch_timeout(std::time::Duration::from_secs(
+            cfg.encrypted_file_fetch_timeout_secs,
+        ))
         .with_trusted_providers(trusted_providers),
     );
 
@@ -3619,6 +3634,7 @@ fn spawn_submit_workers(
     }
     let batch_size = cfg.batch_size;
     let manifest_fetch_timeout = std::time::Duration::from_secs(cfg.manifest_fetch_timeout_secs);
+    let max_attempts = cfg.max_attempts;
     let max_line_bytes = cfg.max_line_bytes;
     // Batches of one file written concurrently; the engine caps it (SQLite
     // keeps one, PostgreSQL half its pool), and the stream driver keeps the
@@ -3704,6 +3720,7 @@ fn spawn_submit_workers(
                     .with_file_concurrency(file_concurrency)
                     .with_batch_size(batch_size)
                     .with_manifest_fetch_timeout(manifest_fetch_timeout)
+                    .with_max_attempts(max_attempts)
                     .with_batch_writers(batch_writers)
                     .with_max_line_bytes(max_line_bytes)
                     .with_skip_unchanged(skip_unchanged)

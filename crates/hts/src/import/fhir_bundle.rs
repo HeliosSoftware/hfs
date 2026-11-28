@@ -731,29 +731,96 @@ fn write_concept_map(
     cm: &ParsedConceptMap,
     stats: &mut ImportStats,
 ) -> Result<(), HtsError> {
-    let resource_json = serde_json::to_string(&cm.resource_json).ok();
     let now = utc_now();
 
-    conn.prepare_cached(
-        "INSERT OR REPLACE INTO concept_maps
-         (id, url, version, name, title, source_uri, target_uri, status, resource_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-    )
-    .and_then(|mut s| {
-        s.execute(rusqlite::params![
-            cm.id,
-            cm.url,
-            cm.version,
-            cm.name,
-            cm.title,
-            cm.source_uri,
-            cm.target_uri,
-            cm.status,
-            resource_json,
-            now
-        ])
-    })
-    .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    // `concept_maps.url` is UNIQUE: one row per canonical. The row is found by
+    // URL, never by `id` alone, so a bundle that only shares a stored map's
+    // `id` cannot replace a map stored under another URL.
+    let existing: Option<(String, Option<i32>)> = conn
+        .query_row(
+            "SELECT id, authority_rank FROM concept_maps WHERE url = ?1",
+            [&cm.url],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    if let Some((_, Some(existing_rank))) = &existing {
+        bundle_parser::check_authority(
+            "ConceptMap",
+            &cm.url,
+            cm.version.as_deref(),
+            *existing_rank,
+            cm.authority_rank,
+        )?;
+    }
+    // The stored id follows the strongest source. A map keeps the id it
+    // already has unless this import outranks whoever chose it, so an
+    // unattributed bundle that arrived first cannot keep an owning package
+    // off its own id (or leave the package's map under the bundle's id).
+    let map_id = match existing {
+        Some((id, _)) if id == cm.id => id,
+        Some((id, rank)) => {
+            if bundle_parser::claims_id(cm.authority_rank, rank)
+                && release_concept_map_id(conn, &cm.id, cm.authority_rank)?
+            {
+                rekey_concept_map(conn, &id, &cm.id)?;
+                cm.id.clone()
+            } else {
+                id
+            }
+        }
+        None => {
+            if release_concept_map_id(conn, &cm.id, cm.authority_rank)? {
+                cm.id.clone()
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            }
+        }
+    };
+    let mut stored_resource = cm.resource_json.clone();
+    stored_resource["id"] = serde_json::Value::String(map_id.clone());
+    let resource_json = serde_json::to_string(&stored_resource)
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+
+    // authority_rank keeps the strongest claim ever asserted, as for
+    // CodeSystems (see `write_code_system`).
+    let upsert = format!(
+        "INSERT INTO concept_maps
+         (id, url, version, name, title, source_uri, target_uri, status, resource_json, created_at,
+          authority_rank)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(id) DO UPDATE SET
+           version        = excluded.version,
+           name           = excluded.name,
+           title          = excluded.title,
+           source_uri     = excluded.source_uri,
+           target_uri     = excluded.target_uri,
+           status         = excluded.status,
+           resource_json  = excluded.resource_json,
+           authority_rank = MIN(COALESCE(concept_maps.authority_rank, {unclaimed}),
+                                excluded.authority_rank)",
+        unclaimed = bundle_parser::AUTHORITY_UNCLAIMED
+    );
+    conn.prepare_cached(&upsert)
+        .and_then(|mut s| {
+            s.execute(rusqlite::params![
+                map_id,
+                cm.url,
+                cm.version,
+                cm.name,
+                cm.title,
+                cm.source_uri,
+                cm.target_uri,
+                cm.status,
+                resource_json,
+                now,
+                cm.authority_rank
+            ])
+        })
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    conn.prepare_cached("DELETE FROM concept_map_elements WHERE map_id = ?1")
+        .and_then(|mut s| s.execute([&map_id]))
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
     const INSERT_ELEMENT_SQL: &str = "INSERT OR IGNORE INTO concept_map_elements
          (map_id, source_system, source_code, target_system, target_code, equivalence)
@@ -762,7 +829,7 @@ fn write_concept_map(
         conn.prepare_cached(INSERT_ELEMENT_SQL)
             .and_then(|mut s| {
                 s.execute(rusqlite::params![
-                    cm.id,
+                    map_id,
                     el.source_system,
                     el.source_code,
                     el.target_system,
@@ -774,6 +841,67 @@ fn write_concept_map(
     }
 
     stats.concept_maps += 1;
+    Ok(())
+}
+
+/// Make `id` available to an import of rank `incoming_rank`. `true` when no
+/// map holds it, or when its holder is a weaker source: that map keeps its
+/// content and moves to a fresh id. `false` when the holder ranks at least as
+/// high, so the import must take another id.
+#[cfg(feature = "sqlite")]
+fn release_concept_map_id(
+    conn: &Connection,
+    id: &str,
+    incoming_rank: i32,
+) -> Result<bool, HtsError> {
+    let holder: Option<Option<i32>> = conn
+        .query_row(
+            "SELECT authority_rank FROM concept_maps WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| HtsError::StorageError(e.to_string()))?;
+    match holder {
+        None => Ok(true),
+        Some(rank) if bundle_parser::claims_id(incoming_rank, rank) => {
+            rekey_concept_map(conn, id, &uuid::Uuid::new_v4().to_string())?;
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+    }
+}
+
+/// Move a stored map, with its elements, from `old_id` to the unused `new_id`.
+/// `concept_map_elements.map_id` has no `ON UPDATE CASCADE`, so the elements
+/// wait on a placeholder row while the map's primary key changes.
+#[cfg(feature = "sqlite")]
+fn rekey_concept_map(conn: &Connection, old_id: &str, new_id: &str) -> Result<(), HtsError> {
+    let parked = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let run = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
+        conn.execute(sql, params)
+            .map_err(|e| HtsError::StorageError(e.to_string()))
+    };
+    run(
+        "INSERT INTO concept_maps (id, url, created_at) VALUES (?1, ?1, '')",
+        &[&parked],
+    )?;
+    run(
+        "UPDATE concept_map_elements SET map_id = ?1 WHERE map_id = ?2",
+        &[&parked, &old_id],
+    )?;
+    run(
+        "UPDATE concept_maps SET id = ?1,
+           resource_json = CASE WHEN resource_json IS NULL THEN NULL
+                                ELSE json_set(resource_json, '$.id', ?1) END
+         WHERE id = ?2",
+        &[&new_id, &old_id],
+    )?;
+    run(
+        "UPDATE concept_map_elements SET map_id = ?1 WHERE map_id = ?2",
+        &[&new_id, &parked],
+    )?;
+    run("DELETE FROM concept_maps WHERE id = ?1", &[&parked])?;
     Ok(())
 }
 
