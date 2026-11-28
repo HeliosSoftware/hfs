@@ -3,6 +3,14 @@
 //! before the server reads it as a bind message, rather than buffered up to
 //! the library's 64 MiB default, and the peer is told why with close code
 //! 1009.
+//!
+//! The oversized messages below are sent as a frame header alone, announcing
+//! a payload the client never writes. The server refuses a frame on its
+//! header, leaving any payload unread, and a socket closed with unread data
+//! is reset rather than shut down: Windows then discards the close frame the
+//! client has not read yet, so a test that writes the payload sees no close
+//! frame there. Without the payload nothing is left unread and the close
+//! frame arrives on every platform.
 #![cfg(feature = "subscriptions")]
 
 use std::sync::Arc;
@@ -18,6 +26,7 @@ use helios_subscriptions::{
     ResourceEvent, ResourceEventType, SubscriptionConfig, SubscriptionEngine,
 };
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
@@ -85,6 +94,20 @@ async fn closed(socket: &mut Client) -> Closed {
     })
     .await
     .expect("the server ends the connection")
+}
+
+/// Writes the header of a masked text frame announcing an 8 KiB payload, and
+/// none of the payload (see the module docs for why).
+async fn send_oversized_frame_header(socket: &mut Client) {
+    let len: u16 = 8 * 1024;
+    let mut header = vec![0x81, 0x80 | 126];
+    header.extend_from_slice(&len.to_be_bytes());
+    header.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    let MaybeTlsStream::Plain(stream) = socket.get_mut() else {
+        panic!("the test server is plain TCP");
+    };
+    stream.write_all(&header).await.expect("send frame header");
+    stream.flush().await.expect("flush frame header");
 }
 
 fn too_big() -> Closed {
@@ -182,8 +205,7 @@ async fn an_oversized_bind_message_is_not_read_as_a_bind_message() {
     );
 
     let mut socket = connect(addr).await;
-    let oversized = format!("bind-with-token {}", "a".repeat(8 * 1024));
-    let _ = socket.send(Message::Text(oversized.into())).await;
+    send_oversized_frame_header(&mut socket).await;
     assert_eq!(
         closed(&mut socket).await,
         too_big(),
@@ -196,21 +218,23 @@ async fn a_message_of_small_fragments_is_held_to_the_same_limit() {
     let (addr, _engine) = serve().await;
     let mut socket = connect(addr).await;
 
-    // Four 1.5 KiB frames: each is under the frame limit, the message is not.
-    for index in 0..4 {
+    // Three 1.5 KiB frames: each is under the frame limit, the message they
+    // start is not. It is refused at the third, so no final fragment follows
+    // that the server would leave unread (see the module docs).
+    for index in 0..3 {
         let opcode = if index == 0 {
             OpCode::Data(Data::Text)
         } else {
             OpCode::Data(Data::Continue)
         };
-        let fragment = Frame::message(vec![b'a'; 1500], opcode, index == 3);
+        let fragment = Frame::message(vec![b'a'; 1500], opcode, false);
         let _ = socket.send(Message::Frame(fragment)).await;
     }
 
     assert_eq!(
         closed(&mut socket).await,
         too_big(),
-        "a 6 KiB message of 1.5 KiB fragments is refused, not read as a bind message"
+        "a message past 4 KiB in 1.5 KiB fragments is refused, not read as a bind message"
     );
 }
 
@@ -241,9 +265,7 @@ async fn a_bound_client_is_held_to_the_limit_too() {
         .send(Message::Text("still here".into()))
         .await
         .expect("send small message");
-    let _ = socket
-        .send(Message::Text("a".repeat(8 * 1024).into()))
-        .await;
+    send_oversized_frame_header(&mut socket).await;
 
     assert_eq!(closed(&mut socket).await, too_big());
 }
