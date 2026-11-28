@@ -2367,6 +2367,42 @@ async fn editor_page_renders_the_shell() {
     assert!(html.contains(r#"data-type="Patient""#));
 }
 
+/// #2942: the editor's script fetches `/{type}/{id}`, so a link whose type or
+/// id is anything else gets the not-found page and no editor shell.
+#[tokio::test]
+async fn editor_page_refuses_a_type_or_id_that_is_not_one() {
+    for request in [
+        "/ui/editor?type=%2Fexample.invalid%2Fx&id=y",
+        "/ui/editor?type=%5Cexample.invalid%5Cx&id=y",
+        "/ui/editor?type=Patient%2Fabc%2F_history&id=1",
+        "/ui/editor?type=patient&id=abc",
+        "/ui/editor?type=Patient&id=..",
+        "/ui/editor?type=Patient&id=.",
+        "/ui/editor?type=Patient&id=a%2F..%2Fb",
+        "/ui/editor?type=Patient&id=%24export%3Fx%3D",
+    ] {
+        let response = app()
+            .oneshot(Request::get(request).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{request}");
+        let html = body_text(response).await;
+        assert!(!html.contains(r#"id="editor""#), "{request}");
+        assert!(!html.contains("example.invalid"), "{request}");
+    }
+    // Ids that only look unusual still open.
+    for request in [
+        "/ui/editor?type=Patient&id=.a",
+        "/ui/editor?type=Patient&id=1.2-b",
+    ] {
+        let response = app()
+            .oneshot(Request::get(request).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{request}");
+    }
+}
+
 #[tokio::test]
 async fn editor_navigation_uses_safe_origins_and_type_defaults() {
     for (request, expected) in [

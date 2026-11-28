@@ -17,9 +17,11 @@
 })(typeof window !== "undefined" ? window : null, function () {
   "use strict";
 
-  /* A FHIR id as the server accepts it. */
+  /* A FHIR id as the server accepts it, and as a path segment keeps it: the
+   * browser removes "." and ".." from a path, so "/Patient/.." would fetch
+   * "/". */
   function isValidId(id) {
-    return typeof id === "string" && /^[A-Za-z0-9.-]{1,64}$/.test(id);
+    return typeof id === "string" && /^[A-Za-z0-9.-]{1,64}$/.test(id) && !/^\.+$/.test(id);
   }
 
   /* A FHIR resource type name: what may stand in the first segment of a

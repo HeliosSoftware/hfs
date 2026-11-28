@@ -330,15 +330,46 @@ pub async fn page(
         "CompartmentDefinition" => "/ui/compartments",
         _ => "/ui/resources",
     };
+    let status = crate::current_status(&state, rv.0, &rt);
+    let i18n = I18n::new(locale);
+    let return_to = crate::navigation::safe_ui_return(query.return_to.as_deref())
+        .unwrap_or_else(|| fallback.to_string());
+    let resource_id = query.id.unwrap_or_default();
+    // The page's script fetches `/{type}/{id}`: a link naming anything but a
+    // resource type and an id has no editor to open (#2942). The script
+    // checks again before it fetches.
+    if !is_resource_type_name(&resource_type)
+        || !(resource_id.is_empty() || is_resource_id(&resource_id))
+    {
+        return crate::render_not_found(status, i18n, "editor", return_to, i18n.t("nav-resources"));
+    }
     render(EditorPage {
-        status: crate::current_status(&state, rv.0, &rt),
-        i18n: I18n::new(locale),
+        status,
+        i18n,
         active_page: "editor",
         resource_type,
-        resource_id: query.id.unwrap_or_default(),
-        return_to: crate::navigation::safe_ui_return(query.return_to.as_deref())
-            .unwrap_or_else(|| fallback.to_string()),
+        resource_id,
+        return_to,
     })
+}
+
+/// A FHIR resource type name, as `save-target.js`'s `isValidType` reads it:
+/// an upper-case letter, then letters, 64 at most.
+fn is_resource_type_name(value: &str) -> bool {
+    value.len() <= 64
+        && value.starts_with(|c: char| c.is_ascii_uppercase())
+        && value.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// A FHIR id that is also one path segment, as `save-target.js`'s
+/// `isValidId` reads it: `[A-Za-z0-9.-]{1,64}`, and not `.` or `..`, which a
+/// browser removes from a path.
+fn is_resource_id(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        && !value.chars().all(|c| c == '.')
 }
 
 /// Applies a mutation and re-renders. One endpoint for every structural edit:

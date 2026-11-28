@@ -110,7 +110,7 @@
   }
   function confirmIdentity(resource) {
     if (!resource || resource.resourceType !== resourceType ||
-        !/^[A-Za-z0-9.-]{1,64}$/.test(resource.id || "")) return;
+        !window.HfsSaveTarget.isValidId(resource.id)) return;
     confirmed = { type: resourceType, id: resource.id, url: resource.url, code: resource.code };
     resourceId = resource.id;
     subject.classList.remove("subject--target");
