@@ -344,6 +344,7 @@ StructureDefinitions (per tenant) become validatable profiles on write.
 | `HFS_VALIDATION_META_PROFILES` | `true` | Validate against `meta.profile` claims |
 | `HFS_VALIDATION_UNKNOWN_PROFILE` | `warn` | Unresolvable profiles: `warn`, `error`, or `ignore` |
 | `HFS_VALIDATION_CONSTRAINTS` | `true` | Evaluate FHIRPath invariants |
+| `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | `10000` | Time one resource's FHIRPath invariants may take; the ones not reached are reported as one error (`0` = no limit) |
 | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | `dom-6` | Comma-separated constraint ids to skip |
 | `HFS_VALIDATION_TERMINOLOGY` | `off` | Required-binding checks: `off` or `remote` (`ValueSet/$validate-code` against `HFS_TERMINOLOGY_SERVER`) |
 | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | `3000` | Per-check terminology timeout |

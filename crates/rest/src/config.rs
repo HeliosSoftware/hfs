@@ -37,6 +37,7 @@
 //! | `HFS_VALIDATION_META_PROFILES` | true | Validate against `meta.profile` claims |
 //! | `HFS_VALIDATION_UNKNOWN_PROFILE` | warn | Unresolvable profiles: warn, error, or ignore |
 //! | `HFS_VALIDATION_CONSTRAINTS` | true | Evaluate FHIRPath invariants |
+//! | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | 10000 | Time one resource's FHIRPath invariants may take; the ones not reached are reported as one error (0 = no limit) |
 //! | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | dom-6 | Comma-separated constraint ids to skip |
 //! | `HFS_VALIDATION_TERMINOLOGY` | embedded | Required-binding checks: embedded (offline FHIR core value sets), remote (`$validate-code` against `HFS_TERMINOLOGY_SERVER`), or off |
 //! | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | 3000 | Per-check terminology timeout |
@@ -598,6 +599,11 @@ pub struct ValidationConfig {
     pub unknown_profile: String,
     /// Evaluate FHIRPath invariant constraints.
     pub constraints: bool,
+    /// How long one resource's FHIRPath invariants may take, in
+    /// milliseconds; `0` is no limit. Invariants not reached in that time
+    /// are reported as a single error issue, so under `enforce` a resource
+    /// that runs out the budget is rejected, not stored unchecked.
+    pub constraint_budget_ms: u64,
     /// Constraint ids never evaluated (comma-separated in the env var).
     pub suppress_constraints: Vec<String>,
     /// Terminology binding checking: `embedded` (default — offline checks
@@ -621,6 +627,7 @@ impl Default for ValidationConfig {
             meta_profiles: true,
             unknown_profile: "warn".to_string(),
             constraints: true,
+            constraint_budget_ms: 10_000,
             suppress_constraints: vec!["dom-6".to_string()],
             terminology: "embedded".to_string(),
             terminology_timeout_ms: 3000,
@@ -647,6 +654,10 @@ impl ValidationConfig {
                 .string("HFS_VALIDATION_UNKNOWN_PROFILE")
                 .unwrap_or(d.unknown_profile),
             constraints: env.flag("HFS_VALIDATION_CONSTRAINTS", d.constraints),
+            constraint_budget_ms: env.u64(
+                "HFS_VALIDATION_CONSTRAINT_BUDGET_MS",
+                d.constraint_budget_ms,
+            ),
             suppress_constraints: env
                 .string("HFS_VALIDATION_SUPPRESS_CONSTRAINTS")
                 .map(|s| {
@@ -3477,6 +3488,7 @@ mod tests {
             ("HFS_BULK_EXPORT_WORKER_CONCURRENCY", "3"),
             ("HFS_BULK_EXPORT_ENABLED", "0"),
             ("HFS_VALIDATION_CONSTRAINTS", "FALSE"),
+            ("HFS_VALIDATION_CONSTRAINT_BUDGET_MS", "0"),
             ("HFS_TENANT_STRICT_VALIDATION", "True"),
             ("HFS_TENANT_ROUTING_MODE", "url_path"),
         ]);
@@ -3486,6 +3498,7 @@ mod tests {
         assert_eq!(config.bulk_export.worker_concurrency, 3);
         assert!(!config.bulk_export.enabled);
         assert!(!config.validation.constraints);
+        assert_eq!(config.validation.constraint_budget_ms, 0);
         assert!(config.multitenancy.strict_validation);
         assert_eq!(config.multitenancy.routing_mode, TenantRoutingMode::UrlPath);
         assert_eq!(
