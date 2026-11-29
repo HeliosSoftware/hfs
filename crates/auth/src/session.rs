@@ -1208,6 +1208,65 @@ pub fn is_cross_site(headers: &http::HeaderMap) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
 }
 
+/// Whether a page on another origin sent this request.
+///
+/// `Sec-Fetch-Site` decides when the browser sends it: only `same-origin`, or
+/// `none` for a request the user started, is this origin. `same-site` is not:
+/// a sibling subdomain may be run by someone else. A browser sends that
+/// header only to an HTTPS or loopback URL, so without it the `Origin` has to
+/// name the `Host` the request arrived on, or the origin of
+/// `public_base_url` (a reverse proxy that rewrites `Host`). A page cannot
+/// set any of these headers from script. A request with neither
+/// `Sec-Fetch-Site` nor `Origin` did not come from a page on another origin.
+pub fn is_cross_origin(headers: &http::HeaderMap, public_base_url: &str) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let site = site.trim();
+        return !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"));
+    }
+    let Some(origin) = headers
+        .get(http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let Ok(origin) = origin.trim().parse::<http::Uri>() else {
+        return true;
+    };
+    // `Origin: null` (sandboxed frame, `data:` URL, ...) has no authority.
+    let Some(authority) = origin.authority().map(|a| a.as_str().to_ascii_lowercase()) else {
+        return true;
+    };
+    let host = headers
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| h.trim().to_ascii_lowercase());
+    if host.as_deref() == Some(authority.as_str()) {
+        return false;
+    }
+    let public = public_base_url.parse::<http::Uri>().ok().and_then(|uri| {
+        Some((
+            uri.scheme_str()?.to_ascii_lowercase(),
+            uri.authority()?.as_str().to_ascii_lowercase(),
+        ))
+    });
+    let origin_scheme = origin.scheme_str().map(str::to_ascii_lowercase);
+    public != origin_scheme.map(|scheme| (scheme, authority))
+}
+
+/// Whether a state-changing request (any method but `GET`, `HEAD`,
+/// `OPTIONS`, `TRACE`) came from another origin ([`is_cross_origin`]), so a
+/// session cookie must not authorize it.
+///
+/// [`is_cross_site`] alone is not enough for writes: `SameSite=Lax` sends
+/// the cookie on a sibling subdomain's `POST` (`same-site`).
+pub fn is_foreign_write(
+    method: &http::Method,
+    headers: &http::HeaderMap,
+    public_base_url: &str,
+) -> bool {
+    !method.is_safe() && is_cross_origin(headers, public_base_url)
+}
+
 /// A URL-safe random token of `bytes` random bytes.
 pub fn random_token(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
@@ -1441,6 +1500,72 @@ mod tests {
             Some("abc123")
         );
         assert_eq!(cookie_value(&headers, PENDING_COOKIE), None);
+    }
+
+    #[test]
+    fn a_write_is_foreign_unless_it_comes_from_this_origin() {
+        use http::Method;
+        const PUBLIC: &str = "https://fhir.example/fhir";
+        let is_foreign_write =
+            |method: &Method, headers: &http::HeaderMap| is_foreign_write(method, headers, PUBLIC);
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = http::HeaderMap::new();
+            for (name, value) in pairs {
+                map.insert(*name, value.parse().unwrap());
+            }
+            map
+        };
+        let same_site = headers(&[("sec-fetch-site", "same-site")]);
+        assert!(is_foreign_write(&Method::POST, &same_site));
+        assert!(!is_foreign_write(&Method::GET, &same_site));
+        assert!(is_foreign_write(
+            &Method::DELETE,
+            &headers(&[("sec-fetch-site", "cross-site")])
+        ));
+        assert!(!is_foreign_write(
+            &Method::PUT,
+            &headers(&[("sec-fetch-site", "same-origin")])
+        ));
+        assert!(!is_foreign_write(
+            &Method::POST,
+            &headers(&[("sec-fetch-site", "none")])
+        ));
+        assert!(!is_foreign_write(
+            &Method::POST,
+            &headers(&[("origin", "https://hfs.example"), ("host", "hfs.example")])
+        ));
+        assert!(is_foreign_write(
+            &Method::POST,
+            &headers(&[
+                ("origin", "https://evil.hfs.example"),
+                ("host", "hfs.example")
+            ])
+        ));
+        assert!(is_foreign_write(
+            &Method::POST,
+            &headers(&[("origin", "null"), ("host", "hfs.example")])
+        ));
+        assert!(!is_foreign_write(&Method::POST, &headers(&[])));
+        // A proxy that rewrites `Host`: the public base URL's origin
+        // qualifies, scheme included.
+        assert!(!is_foreign_write(
+            &Method::POST,
+            &headers(&[
+                ("origin", "https://fhir.example"),
+                ("host", "10.0.0.5:8080")
+            ])
+        ));
+        assert!(is_foreign_write(
+            &Method::POST,
+            &headers(&[("origin", "http://fhir.example"), ("host", "10.0.0.5:8080")])
+        ));
+        assert!(is_foreign_write(
+            &Method::POST,
+            &headers(&[
+                ("origin", "https://evil.example"),
+                ("host", "10.0.0.5:8080")
+            ])
+        ));
     }
 
     #[test]
