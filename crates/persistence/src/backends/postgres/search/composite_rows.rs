@@ -201,7 +201,8 @@ pub(crate) fn fold_composites(
     (plain, rows)
 }
 
-/// Whether a token value carries no code, and so can be no composite axis.
+/// Whether a token value carries neither a code nor a system, and so can be
+/// no composite axis.
 ///
 /// `ValueConverter` indexes a `CodeableConcept.text` that no coding's `display`
 /// already carries as a token with an empty code — a row that exists purely so
@@ -219,11 +220,20 @@ pub(crate) fn fold_composites(
 /// `code-value-concept` wrote 2 x 2 = 4 rows per complete instance where 1 does
 /// the same work, and `combo-code-value-quantity` wrote 2 x 1 where 1 x 1 does.
 ///
-/// A group whose *only* value on some axis was code-less loses that axis and is
-/// then dropped by the arity check below — correctly, because that instance has
-/// no code for a composite search to name.
+/// A group whose *only* value on some axis was such a text row loses that axis
+/// and is then dropped by the arity check below — correctly, because that
+/// instance has nothing for a composite search to name.
+///
+/// A token with an empty code and a *system* is a different row: an Identifier
+/// with a system and no value, or a Coding with a system and no code (#2965).
+/// A `system|` component names it (`code-value-quantity=http://loinc.org|$gt5`),
+/// so it stays an axis.
 fn is_codeless_token(value: &IndexValue) -> bool {
-    matches!(value, IndexValue::Token { code, .. } if code.is_empty())
+    matches!(
+        value,
+        IndexValue::Token { system, code, .. }
+            if code.is_empty() && system.as_deref().is_none_or(str::is_empty)
+    )
 }
 
 /// The column family a value lands in — the axis identity for the cross-product.
@@ -518,6 +528,49 @@ mod tests {
         ]);
         assert_eq!(rows.len(), 1, "1 real code x 1 quantity = 1 row");
         assert_eq!(rows[0].value_token_code.as_deref(), Some("8480-6"));
+        assert_eq!(rows[0].value_quantity_value, Some(140.0));
+    }
+
+    /// #2965: a token with a system and no code is what a `system|` component
+    /// matches, so it is an axis, unlike a text row.
+    #[test]
+    fn a_system_only_token_is_a_composite_axis() {
+        let system_only = IndexValue::Token {
+            system: Some("http://loinc.org".to_string()),
+            code: String::new(),
+            display: None,
+            identifier_type_system: None,
+            identifier_type_code: None,
+        };
+        let (_, rows) = fold_composites(vec![
+            component(
+                "code-value-quantity",
+                SearchParamType::Token,
+                system_only,
+                0,
+                1,
+            ),
+            component(
+                "code-value-quantity",
+                SearchParamType::Token,
+                text_token("Systolic blood pressure"),
+                0,
+                1,
+            ),
+            component(
+                "code-value-quantity",
+                SearchParamType::Quantity,
+                quantity(140.0),
+                0,
+                1,
+            ),
+        ]);
+        assert_eq!(rows.len(), 1, "1 system-only coding x 1 quantity = 1 row");
+        assert_eq!(
+            rows[0].value_token_system.as_deref(),
+            Some("http://loinc.org")
+        );
+        assert_eq!(rows[0].value_token_code.as_deref(), Some(""));
         assert_eq!(rows[0].value_quantity_value, Some(140.0));
     }
 

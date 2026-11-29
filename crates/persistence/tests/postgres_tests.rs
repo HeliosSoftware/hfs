@@ -3301,8 +3301,9 @@ mod postgres_integration {
 
     /// Creates a PostgresBackend connected to the shared testcontainers PostgreSQL instance.
     ///
-    /// Schema is initialized once when the shared container starts; `init_schema()` is
-    /// idempotent (uses CREATE TABLE IF NOT EXISTS).
+    /// Schema is initialized once when the shared container starts; the backend
+    /// then reads the `search_index` layout that run recorded, so it queries
+    /// and writes the layout a server on a fresh database does.
     async fn create_backend() -> PostgresBackend {
         create_backend_with_max_connections(5).await
     }
@@ -3327,9 +3328,18 @@ mod postgres_integration {
             ..Default::default()
         };
 
-        PostgresBackend::new(config)
+        let backend = PostgresBackend::new(config)
             .await
-            .expect("Failed to create PostgresBackend")
+            .expect("Failed to create PostgresBackend");
+        // `shared_pg` initialized the schema on another instance, and only
+        // that instance learned the `search_index` layout. Without this the
+        // backend would read as the legacy layout and no test here would run
+        // the denormalized composite rows a fresh database uses (#2965).
+        backend
+            .load_index_layout()
+            .await
+            .expect("Failed to read the search_index layout");
+        backend
     }
 
     /// Default-sized pools share half of the server's `max_connections` (100 on
@@ -25396,9 +25406,15 @@ mod postgres_integration {
             data_dir: Some(data_dir),
             ..Default::default()
         };
-        PostgresBackend::new(config)
+        let backend = PostgresBackend::new(config)
             .await
-            .expect("Failed to create PostgresBackend")
+            .expect("Failed to create PostgresBackend");
+        // As in `create_backend`: follow the layout the shared schema records.
+        backend
+            .load_index_layout()
+            .await
+            .expect("Failed to read the search_index layout");
+        backend
     }
 
     /// Forces `count` physical connections into existence and back into the
