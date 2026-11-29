@@ -4,7 +4,7 @@
 #
 #   test-rust.sh build   compile every test target (`--no-run`), with
 #                        `--timings` and a memory sampler
-#   test-rust.sh run     run the tests in two lanes: all of them, or the ones
+#   test-rust.sh run     run the tests in parallel lanes: all of them, or the ones
 #                        HFS_TEST_PLAN selects (a pull request; see
 #                        select-tests.py)
 #
@@ -176,8 +176,8 @@ plan_value() {
 run() {
 	# `cargo test` runs test binaries one at a time, and `mongodb_tests` alone
 	# took 13-17 of the ~28-35 test minutes, holding up the other ~390
-	# binaries. Lane A runs it on its own while lane B runs everything else,
-	# the same split as the coverage job.
+	# binaries. Lane A runs it on its own while lane B runs everything else (less
+	# lane C, below), the same split as the coverage job.
 	#
 	# Lane B names every other test target rather than excluding one, since
 	# cargo has no `--exclude-test`. `--doc` can't be mixed with other target
@@ -185,7 +185,16 @@ run() {
 	# `mongodb_tests` fails lane A ("no test target named") instead of passing
 	# vacuously, and a new test file is picked up by lane B automatically.
 	#
-	# `cargo test` releases the build-dir lock before it runs tests, so the two
+	# Lane C runs the in-crate MongoDB tests (`backends::mongodb::`, in the
+	# helios-persistence lib) beside lane B. On the macOS nightly that binary
+	# took 9-14 minutes on 2026-11-25/26 and 58 on 2026-11-28 (7 on Linux), and
+	# lane B, serial, ran into the step's 150-minute bound (run 46117623539).
+	# Lanes B and C run the same targets with complementary name filters
+	# (`-- PATTERN` / `-- --skip PATTERN`), so together they run what lane B
+	# alone used to. Lane C fails if its filter matches nothing, so a module
+	# rename can't make it pass vacuously.
+	#
+	# `cargo test` releases the build-dir lock before it runs tests, so the
 	# lanes don't block each other.
 	local others
 	# Plain grep/sed rather than python or jq, which the Windows agents may
@@ -231,6 +240,16 @@ run() {
 		lane_a=$!
 	fi
 
+	# Lane C needs containers, so not when the plan skips the modules that
+	# start them ($skips); lane B then runs the rest of backends::mongodb too.
+	local lane_c="" lane_c_filter='backends::mongodb::'
+	if [ -z "$skips" ]; then
+		# shellcheck disable=SC2086 # $others is a list of `--test NAME` args
+		cargo test "${features[@]}" --lib --bins $others -- "$lane_c_filter" \
+			>mongodb-lib-tests.log 2>&1 &
+		lane_c=$!
+	fi
+
 	local lane_b_status=0
 	if [ -n "$skips" ]; then
 		# No selected target starts a container, so the library modules that do
@@ -245,7 +264,8 @@ run() {
 		fi
 	else
 		# shellcheck disable=SC2086 # $others is a list of `--test NAME` args
-		cargo test "${features[@]}" --lib --bins $others || lane_b_status=$?
+		cargo test "${features[@]}" --lib --bins $others -- --skip "$lane_c_filter" ||
+			lane_b_status=$?
 	fi
 	cargo test "${features[@]}" --doc || lane_b_status=$?
 
@@ -257,8 +277,23 @@ run() {
 		echo "::endgroup::"
 	fi
 
-	if [ "$lane_a_status" -ne 0 ] || [ "$lane_b_status" -ne 0 ]; then
-		echo "::error::Tests failed (mongodb_tests lane: $lane_a_status, other tests lane: $lane_b_status)"
+	local lane_c_status=0
+	if [ -n "$lane_c" ]; then
+		wait "$lane_c" || lane_c_status=$?
+		echo "::group::in-crate MongoDB tests, ${lane_c_filter} (lane C)"
+		# Only the binaries the filter matched; the ~400 others print "running 0 tests".
+		grep -vE '^(running 0 tests|test result: ok\. 0 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out.*)?$' \
+			mongodb-lib-tests.log || true
+		echo "::endgroup::"
+		if [ "$lane_c_status" -eq 0 ] &&
+			! grep -qE 'test result: ok\. [1-9][0-9]* passed' mongodb-lib-tests.log; then
+			echo "::error::Lane C ran no tests: no test name contains '${lane_c_filter}'. Update lane_c_filter in .github/scripts/test-rust.sh."
+			lane_c_status=1
+		fi
+	fi
+
+	if [ "$lane_a_status" -ne 0 ] || [ "$lane_b_status" -ne 0 ] || [ "$lane_c_status" -ne 0 ]; then
+		echo "::error::Tests failed (mongodb_tests lane: $lane_a_status, other tests lane: $lane_b_status, in-crate MongoDB lane: $lane_c_status)"
 		exit 1
 	fi
 }
