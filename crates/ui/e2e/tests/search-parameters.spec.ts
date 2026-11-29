@@ -44,12 +44,17 @@ test("selecting a row opens its detail", async ({ page, searchParameters }) => {
 test("clicking a non-link cell of a row opens its detail", async ({ page, searchParameters }) => {
   await searchParameters.goto();
   await page.evaluate(() => { (document as any).hfs1771Original = true; });
+  // Each rail item is an hx-boost link, and `networkidle` was already
+  // reached on load, so `waitForLoadState` returns before the boosted swap
+  // even starts. Wait for the swapped-in rail to mark the clicked item
+  // current instead; otherwise the row click below lands on a table the
+  // pending swap then replaces (nightly ui-tests-matrix, postgres leg).
   for (const type of ["Observation", "Patient"]) {
     await searchParameters.railItem(type).click();
-    await page.waitForLoadState("networkidle");
+    await expect(searchParameters.railItem(type)).toHaveAttribute("aria-current", "true");
   }
   await searchParameters.allTypesLink.click();
-  await page.waitForLoadState("networkidle");
+  await expect(searchParameters.allTypesLink).toHaveAttribute("aria-current", "true");
   expect(await page.evaluate(() => (document as any).hfs1771Original)).toBe(true);
   await page.evaluate(() => {
     (document as any).hfs1771RowActivations = 0;
