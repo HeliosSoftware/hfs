@@ -872,7 +872,11 @@ impl ConformanceSource for HttpConformanceSource {
         version: FhirVersion,
         tenant: &str,
     ) -> Result<SearchPage, String> {
-        let url = format!("{}/{resource_type}", self.base_url);
+        let url = format!(
+            "{}/{}",
+            self.base_url,
+            segment("resource type", resource_type)?
+        );
         let mut query: Vec<(String, String)> = params.to_vec();
         // One more than the page: whether a further page exists is read off
         // the overflow row, not only the Bundle's `next` link — MongoDB
@@ -927,7 +931,12 @@ impl ConformanceSource for HttpConformanceSource {
         version: FhirVersion,
         tenant: &str,
     ) -> Result<Value, String> {
-        let url = format!("{}/{resource_type}/{id}", self.base_url);
+        let url = format!(
+            "{}/{}/{}",
+            self.base_url,
+            segment("resource type", resource_type)?,
+            segment("resource id", id)?
+        );
         let request = self.client.get(&url).header(
             "Accept",
             format!(
@@ -962,7 +971,16 @@ impl ConformanceSource for HttpConformanceSource {
         version: FhirVersion,
         tenant: &str,
     ) -> Result<bool, String> {
-        let url = format!("{}/{resource_type}/{id}", self.base_url);
+        // An id with no path-segment form names no resource: a definitive
+        // "does not exist", not an outage.
+        let Some(id) = helios_ui_chrome::path_segment(id) else {
+            return Ok(false);
+        };
+        let url = format!(
+            "{}/{}/{id}",
+            self.base_url,
+            segment("resource type", resource_type)?
+        );
         let request = self.client.get(&url).header(
             "Accept",
             format!(
@@ -993,8 +1011,13 @@ impl ConformanceSource for HttpConformanceSource {
         version: FhirVersion,
         tenant: &str,
     ) -> Result<Value, String> {
+        let resource_type = segment("resource type", resource_type)?;
         let url = match id {
-            Some(id) => format!("{}/{resource_type}/{id}", self.base_url),
+            Some(id) => format!(
+                "{}/{resource_type}/{}",
+                self.base_url,
+                segment("resource id", id)?
+            ),
             None => format!("{}/{resource_type}", self.base_url),
         };
         let accept = format!(
@@ -1123,6 +1146,10 @@ impl HttpConformanceSource {
     /// alone is still a perfectly good answer from a server that predates
     /// this extension.
     async fn export_status(&self, job_id: &str, caller: &Caller) -> SqlExportStatus {
+        let job_id = match segment("export job id", job_id) {
+            Ok(job_id) => job_id,
+            Err(e) => return SqlExportStatus::Unavailable(e),
+        };
         let url = format!("{}/export/{job_id}/status", self.base_url);
         let request = match self.authorized_for(self.client.get(&url), caller).await {
             Ok(r) => r,
@@ -1163,6 +1190,7 @@ impl HttpConformanceSource {
     }
 
     async fn export_cancel(&self, job_id: &str, caller: &Caller) -> Result<(), String> {
+        let job_id = segment("export job id", job_id)?;
         let url = format!("{}/export/{job_id}/status", self.base_url);
         let response = self
             .authorized_for(self.client.delete(&url), caller)
@@ -1182,6 +1210,7 @@ impl HttpConformanceSource {
         job_id: &str,
         caller: &Caller,
     ) -> Result<Value, SqlExportFailure> {
+        let job_id = segment("export job id", job_id)?;
         let url = format!("{}/export/{job_id}/result", self.base_url);
         let response = self
             .authorized_for(self.client.get(&url), caller)
@@ -1313,6 +1342,14 @@ fn next_link(bundle: &Value) -> Option<String> {
         .get("url")?
         .as_str()
         .map(String::from)
+}
+
+/// `value` as one path segment of a self-call URL, or an error naming `what`.
+/// The ids these calls take come from query strings and forms: written in as
+/// they are, `../Patient/1` would read another resource
+/// ([`helios_ui_chrome::path_segment`]).
+fn segment(what: &str, value: &str) -> Result<String, String> {
+    helios_ui_chrome::path_segment(value).ok_or_else(|| format!("{value:?} is not a valid {what}"))
 }
 
 /// Points a server-advertised link at `base_url`, keeping its path and query.
@@ -2290,6 +2327,122 @@ mod tests {
             .await
             .expect_err("404 surfaces as an Err");
         assert!(missing.contains("404"), "{missing}");
+    }
+
+    /// An id is one path segment of the self-call, whatever it contains:
+    /// `?vd=../Patient/1` used to read `/Patient/1` and show it as a
+    /// ViewDefinition. Dot segments, which no encoding keeps, are refused
+    /// before any request.
+    #[tokio::test]
+    async fn http_self_calls_keep_an_id_inside_its_path_segment() {
+        use axum::Router;
+        use axum::http::{StatusCode, Uri};
+        use std::sync::{Arc, Mutex};
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = seen.clone();
+        let app = Router::new().fallback(move |uri: Uri| {
+            let record = record.clone();
+            async move {
+                record.lock().unwrap().push(uri.to_string());
+                StatusCode::NOT_FOUND
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let source = HttpConformanceSource::new(
+            format!("http://{addr}"),
+            std::sync::Arc::new(helios_auth::outbound::NoOpOutboundAuthProvider),
+            FhirVersion::R4,
+            None,
+        );
+        let caller = Caller {
+            tenant: String::new(),
+            authorization: None,
+        };
+
+        for id in [
+            "../Patient/1",
+            "x?_format=json&y=",
+            "a/b",
+            "%2e%2e/Patient/1",
+        ] {
+            let _ = source
+                .read_resource("ViewDefinition", id, FhirVersion::R4, "")
+                .await;
+            let _ = source
+                .resource_exists("ViewDefinition", id, FhirVersion::R4, "")
+                .await;
+            let _ = source
+                .save_resource(
+                    "ViewDefinition",
+                    Some(id),
+                    serde_json::json!({}),
+                    FhirVersion::R4,
+                    "",
+                )
+                .await;
+            let _ = source.export_status(id, &caller).await;
+            let _ = source.export_cancel(id, &caller).await;
+            let _ = source.export_manifest(id, &caller).await;
+        }
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 24, "{seen:?}");
+            for uri in seen.iter() {
+                let rest = uri
+                    .strip_prefix("/ViewDefinition/")
+                    .or_else(|| uri.strip_prefix("/export/"))
+                    .unwrap_or_else(|| panic!("left its route: {uri}"));
+                let id = rest
+                    .strip_suffix("/status")
+                    .or_else(|| rest.strip_suffix("/result"))
+                    .unwrap_or(rest);
+                assert!(!id.contains(['/', '?', '#']), "{uri}");
+            }
+            assert!(seen.contains(&"/ViewDefinition/..%2FPatient%2F1".to_string()));
+        }
+
+        seen.lock().unwrap().clear();
+        for id in ["", ".", ".."] {
+            assert!(
+                source
+                    .read_resource("ViewDefinition", id, FhirVersion::R4, "")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                source
+                    .resource_exists("ViewDefinition", id, FhirVersion::R4, "")
+                    .await,
+                Ok(false)
+            );
+            assert!(
+                source
+                    .save_resource(
+                        "ViewDefinition",
+                        Some(id),
+                        serde_json::json!({}),
+                        FhirVersion::R4,
+                        ""
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(source.export_cancel(id, &caller).await.is_err());
+            assert!(source.export_manifest(id, &caller).await.is_err());
+            assert!(matches!(
+                source.export_status(id, &caller).await,
+                SqlExportStatus::Unavailable(_)
+            ));
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
     }
 
     /// #1014: `resource_exists` maps a 2xx to `Ok(true)`, a definitive

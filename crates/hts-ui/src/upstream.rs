@@ -1084,6 +1084,40 @@ impl UpstreamClient {
     /// Emits [`UpstreamError::NotFound`] when no page contains a match, so
     /// the detail handlers render an OperationOutcome page shell (design doc
     /// §7.3.1 / §7.4.1 / §7.5 invariant #5) rather than a raw HTTP 404.
+    /// `{base}/{resource_type}/{id}/{operation}`, with `id` as one path
+    /// segment. The id comes from the page's own path parameter: written in
+    /// as it is, `../ValueSet/x` or `x?url=…` would address another
+    /// resource ([`helios_ui_chrome::path_segment`]). An id with no segment
+    /// form names nothing, which is [`UpstreamError::NotFound`].
+    fn instance_operation_url(
+        &self,
+        op: &'static str,
+        resource_type: &'static str,
+        id: &str,
+        operation: &'static str,
+    ) -> Result<String, OpFailure> {
+        match helios_ui_chrome::path_segment(id) {
+            Some(id) => Ok(format!(
+                "{}/{resource_type}/{id}/{operation}",
+                self.base_url
+            )),
+            None => {
+                let url = format!("{}/{resource_type}", self.base_url);
+                Err(OpFailure::new(
+                    UpstreamError::NotFound {
+                        op,
+                        url: url.clone(),
+                    },
+                    RawExchange {
+                        request_url: url,
+                        request_body: String::new(),
+                        response_body: String::new(),
+                    },
+                ))
+            }
+        }
+    }
+
     async fn resolve_canonical_url(
         &self,
         resource_type: &'static str,
@@ -1294,7 +1328,7 @@ impl UpstreamClient {
             "resourceType": "Parameters",
             "parameter": parameters,
         });
-        let url = format!("{}/CodeSystem/{}/$lookup", self.base_url, id);
+        let url = self.instance_operation_url("cs-lookup", "CodeSystem", id, "$lookup")?;
         let (raw, parsed) = self.post_parameters("cs-lookup", &url, &body).await?;
         let mut result = LookupResult {
             raw_body: raw,
@@ -2256,7 +2290,7 @@ impl UpstreamClient {
             "resourceType": "Parameters",
             "parameter": parameters,
         });
-        let url = format!("{}/ValueSet/{}/$expand", self.base_url, id);
+        let url = self.instance_operation_url("vs-expand", "ValueSet", id, "$expand")?;
         let (raw, parsed) = self
             .post_parameters_with_headers(
                 "vs-expand",
@@ -3158,7 +3192,7 @@ impl UpstreamClient {
             "resourceType": "Parameters",
             "parameter": parameters,
         });
-        let url = format!("{}/ConceptMap/{}/$translate", self.base_url, id);
+        let url = self.instance_operation_url("cm-translate", "ConceptMap", id, "$translate")?;
         let (raw, parsed) = self.post_parameters("cm-translate", &url, &body).await?;
 
         let mut out = TranslateResult {
@@ -3645,7 +3679,7 @@ impl UpstreamClient {
         // inline shapes go on the type-level route with a parameter.
         let (url, source_id) = match source {
             VsValidateSource::Instance(id) => (
-                format!("{}/ValueSet/{}/$validate-code", self.base_url, id),
+                self.instance_operation_url("vs-validate-code", "ValueSet", id, "$validate-code")?,
                 None,
             ),
             VsValidateSource::Canonical(canonical) => {
@@ -4669,6 +4703,33 @@ mod tests {
             paging: SearchPaging::default(),
         };
         assert_eq!(page.showing_count(), 34);
+    }
+
+    /// The id is a page path parameter: it stays one segment of the upstream
+    /// URL, and a dot segment names nothing.
+    #[test]
+    fn instance_operation_url_keeps_the_id_inside_its_segment() {
+        let client = UpstreamClient::new("http://hts.invalid").unwrap();
+        let url = |id| client.instance_operation_url("vs-expand", "ValueSet", id, "$expand");
+        assert_eq!(
+            url("my-vs.1").unwrap(),
+            "http://hts.invalid/ValueSet/my-vs.1/$expand"
+        );
+        assert_eq!(
+            url("../CodeSystem/x").unwrap(),
+            "http://hts.invalid/ValueSet/..%2FCodeSystem%2Fx/$expand"
+        );
+        assert_eq!(
+            url("x?url=y#z").unwrap(),
+            "http://hts.invalid/ValueSet/x%3Furl%3Dy%23z/$expand"
+        );
+        for bad in ["", ".", ".."] {
+            let failure = url(bad).expect_err("no segment form");
+            assert!(
+                matches!(failure.error, UpstreamError::NotFound { .. }),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
