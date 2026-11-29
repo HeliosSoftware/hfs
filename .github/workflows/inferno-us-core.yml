@@ -355,8 +355,10 @@ jobs:
 
           echo "Waiting for MongoDB replica set primary..."
           for i in {1..60}; do
-            PRIMARY_STATE=$(docker exec "$MONGO_CONTAINER" mongosh --quiet --eval 'try { rs.status().myState } catch (e) { 0 }' | tr -d '\r\n ')
-            if [ "$PRIMARY_STATE" = "1" ]; then
+            # isWritablePrimary, not rs.status().myState: myState turns 1 a
+            # moment before "database writes are now permitted", and HFS exits
+            # on the NotWritablePrimary it gets in that gap (run 46224288860).
+            if docker exec "$MONGO_CONTAINER" mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | grep -q true; then
               MONGO_PORT=$(docker port "$MONGO_CONTAINER" 27017 | head -1 | sed 's/.*://')
               echo "MongoDB replica set is ready on port $MONGO_PORT"
               echo "MONGO_PORT=$MONGO_PORT" >> $GITHUB_ENV
@@ -522,6 +524,13 @@ jobs:
           # of every synchronous write: at the 1s default a 473-entry batch
           # Bundle (entries synced one at a time, 16-wide) ran into the 30s
           # request timeout; 200ms keeps it to a few seconds.
+          #
+          # HFS_REQUEST_TIMEOUT is raised on the same legs because the seed
+          # transaction Bundles are bounded by the Docker host, not by HFS:
+          # the whole load step takes ~21s on an idle host, and single Bundles
+          # passed the 30s default (HTTP 408) when HFS CI runs shared the host
+          # (run 46224288860). Same setting as
+          # inferno-us-quality-core.yml.
           if [ "${{ matrix.backend }}" = "sqlite-elasticsearch" ]; then
             HFS_BASE_URL="$HFS_BASE_URL" \
             HFS_STORAGE_BACKEND=sqlite-elasticsearch \
@@ -529,6 +538,7 @@ jobs:
             HFS_COMPOSITE_SYNC_MODE=synchronous \
             HFS_ELASTICSEARCH_WRITE_REFRESH=wait_for \
             HFS_ELASTICSEARCH_REFRESH_INTERVAL=200ms \
+            HFS_REQUEST_TIMEOUT=300 \
             ./target/debug/hfs --database-url :memory: --log-level info --port $HFS_PORT --host 0.0.0.0 > "$HFS_LOG" 2>&1 &
           elif [ "${{ matrix.backend }}" = "postgres" ]; then
             HFS_BASE_URL="$HFS_BASE_URL" \
@@ -551,6 +561,7 @@ jobs:
             HFS_COMPOSITE_SYNC_MODE=synchronous \
             HFS_ELASTICSEARCH_WRITE_REFRESH=wait_for \
             HFS_ELASTICSEARCH_REFRESH_INTERVAL=200ms \
+            HFS_REQUEST_TIMEOUT=300 \
             ./target/debug/hfs --log-level info --port $HFS_PORT --host 0.0.0.0 > "$HFS_LOG" 2>&1 &
           elif [ "${{ matrix.backend }}" = "mongodb" ]; then
             MONGO_HOST="$DOCKER_HOST_IP"
@@ -569,6 +580,7 @@ jobs:
             HFS_COMPOSITE_SYNC_MODE=synchronous \
             HFS_ELASTICSEARCH_WRITE_REFRESH=wait_for \
             HFS_ELASTICSEARCH_REFRESH_INTERVAL=200ms \
+            HFS_REQUEST_TIMEOUT=300 \
             ./target/debug/hfs --log-level info --port $HFS_PORT --host 0.0.0.0 > "$HFS_LOG" 2>&1 &
           elif [ "${{ matrix.backend }}" = "s3-elasticsearch" ]; then
             HFS_BASE_URL="$HFS_BASE_URL" \
@@ -580,6 +592,7 @@ jobs:
             HFS_COMPOSITE_SYNC_MODE=synchronous \
             HFS_ELASTICSEARCH_WRITE_REFRESH=wait_for \
             HFS_ELASTICSEARCH_REFRESH_INTERVAL=200ms \
+            HFS_REQUEST_TIMEOUT=300 \
             ./target/debug/hfs --log-level info --port $HFS_PORT --host 0.0.0.0 > "$HFS_LOG" 2>&1 &
           else
             HFS_BASE_URL="$HFS_BASE_URL" \
@@ -591,7 +604,10 @@ jobs:
       - name: Wait for HFS to be ready
         run: |
           echo "Waiting for HFS to start..."
-          for i in {1..30}; do
+          # 180s: the postgres leg needs ~40s on an idle host (schema migrations
+          # plus seeding 1,372 SearchParameters in a debug build) and passed
+          # 60s when HFS CI runs shared the Docker host (run 46224288860).
+          for i in {1..90}; do
             # Check if the HFS process is still alive
             if ! kill -0 $HFS_PID 2>/dev/null; then
               echo "HFS process ($HFS_PID) has exited!"
@@ -604,7 +620,7 @@ jobs:
               echo "HFS is ready"
               exit 0
             fi
-            echo "Attempt $i/30: HFS not ready yet..."
+            echo "Attempt $i/90: HFS not ready yet..."
             sleep 2
           done
           echo "HFS failed to start (process still running but not responding)"

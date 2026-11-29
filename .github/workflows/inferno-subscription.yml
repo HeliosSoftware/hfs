@@ -317,7 +317,7 @@ jobs:
 
           echo "Waiting for MongoDB replica set primary..."
           for i in {1..60}; do
-            PRIMARY_STATE=$(docker exec "$MONGO_CONTAINER" mongosh --quiet --eval 'try { rs.status().myState } catch (e) { 0 }' | tr -d '\r\n ')
+            PRIMARY_STATE=$(docker exec "$MONGO_CONTAINER" mongosh --quiet --eval 'try { db.hello().isWritablePrimary ? 1 : 0 } catch (e) { 0 }' | tr -d '\r\n ')
             if [ "$PRIMARY_STATE" = "1" ]; then
               MONGO_PORT=$(docker port "$MONGO_CONTAINER" 27017 | head -1 | sed 's/.*://')
               echo "MongoDB replica set is ready on port $MONGO_PORT"
