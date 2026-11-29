@@ -107,7 +107,7 @@ fn try_resolve_reference<'a>(
     None
 }
 
-/// Resolve a CodeableConcept field to a set of system|code tokens.
+/// Resolve a CodeableConcept field to the tokens of its codings.
 fn resolve_codeable_concept<'a>(
     resource: &'a serde_json::Value,
     field_name: &str,
@@ -115,26 +115,17 @@ fn resolve_codeable_concept<'a>(
     let cc = resource.get(field_name)?;
 
     // Could be a single CodeableConcept or an array of them.
-    let concepts = if cc.is_array() {
-        cc.as_array().unwrap().iter().collect::<Vec<_>>()
-    } else {
-        vec![cc]
+    let concepts = match cc.as_array() {
+        Some(items) => items.iter().collect::<Vec<_>>(),
+        None => vec![cc],
     };
 
-    let mut tokens = Vec::new();
-    for concept in concepts {
-        if let Some(codings) = concept.get("coding").and_then(|v| v.as_array()) {
-            for coding in codings {
-                let system = coding.get("system").and_then(|v| v.as_str()).unwrap_or("");
-                let code = coding.get("code").and_then(|v| v.as_str()).unwrap_or("");
-                tokens.push(format!("{system}|{code}"));
-                // Also match just the code.
-                if !code.is_empty() {
-                    tokens.push(code.to_string());
-                }
-            }
-        }
-    }
+    let tokens: Vec<Token<'a>> = concepts
+        .into_iter()
+        .filter_map(|concept| concept.get("coding").and_then(|v| v.as_array()))
+        .flatten()
+        .filter_map(|coding| Token::of(coding, "code"))
+        .collect();
 
     if tokens.is_empty() {
         None
@@ -148,21 +139,63 @@ fn resolve_identifier<'a>(
     resource: &'a serde_json::Value,
     field_name: &str,
 ) -> Option<FieldValue<'a>> {
-    let identifiers = resource.get(field_name)?.as_array()?;
-    let mut tokens = Vec::new();
-    for id in identifiers {
-        let system = id.get("system").and_then(|v| v.as_str()).unwrap_or("");
-        let value = id.get("value").and_then(|v| v.as_str()).unwrap_or("");
-        tokens.push(format!("{system}|{value}"));
-        if !value.is_empty() {
-            tokens.push(value.to_string());
-        }
-    }
+    let tokens: Vec<Token<'a>> = resource
+        .get(field_name)?
+        .as_array()?
+        .iter()
+        .filter_map(|identifier| Token::of(identifier, "value"))
+        .collect();
 
     if tokens.is_empty() {
         None
     } else {
         Some(FieldValue::Tokens(tokens))
+    }
+}
+
+/// The system and code of one Coding, or the system and value of one
+/// Identifier. Either may be absent; an empty string counts as absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Token<'a> {
+    system: Option<&'a str>,
+    code: Option<&'a str>,
+}
+
+impl<'a> Token<'a> {
+    /// The token of `element`, whose code is its `code_member` (`code` for a
+    /// Coding, `value` for an Identifier). `None` when it has neither a system
+    /// nor a code: there is nothing to match.
+    fn of(element: &'a serde_json::Value, code_member: &str) -> Option<Self> {
+        let member = |name: &str| {
+            element
+                .get(name)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        };
+        let token = Token {
+            system: member("system"),
+            code: member(code_member),
+        };
+        (token.system.is_some() || token.code.is_some()).then_some(token)
+    }
+
+    /// Whether this token matches `filter_value`, read as FHIR token search
+    /// reads it (search.html#token):
+    ///
+    /// - `code`: the code, whatever the system;
+    /// - `system|code`: the system and the code;
+    /// - `system|`: the system, with or without a code (#2965);
+    /// - `|code`: the code, on an element with no system.
+    ///
+    /// `|` alone names nothing and matches nothing.
+    fn matches(&self, filter_value: &str) -> bool {
+        match filter_value.split_once('|') {
+            None => !filter_value.is_empty() && self.code == Some(filter_value),
+            Some(("", "")) => false,
+            Some(("", code)) => self.system.is_none() && self.code == Some(code),
+            Some((system, "")) => self.system == Some(system),
+            Some((system, code)) => self.system == Some(system) && self.code == Some(code),
+        }
     }
 }
 
@@ -172,7 +205,7 @@ enum FieldValue<'a> {
     /// A simple string value.
     String(&'a str),
     /// A set of token values (from CodeableConcept, Identifier, etc.).
-    Tokens(Vec<String>),
+    Tokens(Vec<Token<'a>>),
     /// A raw JSON value.
     Json(&'a serde_json::Value),
 }
@@ -191,7 +224,7 @@ impl<'a> FieldValue<'a> {
 fn value_matches_eq(field: &FieldValue<'_>, filter_value: &str) -> bool {
     match field {
         FieldValue::String(s) => *s == filter_value,
-        FieldValue::Tokens(tokens) => tokens.iter().any(|t| t == filter_value),
+        FieldValue::Tokens(tokens) => tokens.iter().any(|t| t.matches(filter_value)),
         FieldValue::Json(val) => {
             // Try numeric, boolean, or string comparison.
             if let Some(s) = val.as_str() {
@@ -350,6 +383,94 @@ mod tests {
             value: "http://example.org/mrn|MRN-001".to_string(),
         }];
         assert!(matches_filters(&resource, "Patient", &filters));
+    }
+
+    fn token_filter(parameter: &str, comparator: &str, value: &str) -> Vec<SubscriptionFilter> {
+        vec![SubscriptionFilter {
+            resource_type: None,
+            filter_parameter: parameter.to_string(),
+            comparator: comparator.to_string(),
+            value: value.to_string(),
+        }]
+    }
+
+    /// `system|` matches by the system alone, with or without a value or
+    /// code, as token search does (#2965).
+    #[test]
+    fn test_system_pipe_matches_by_system_alone() {
+        const MRN: &str = "http://example.org/mrn";
+        let with_value = json!({
+            "resourceType": "Patient",
+            "identifier": [{"system": MRN, "value": "MRN-001"}]
+        });
+        let system_only = json!({
+            "resourceType": "Patient",
+            "identifier": [{"system": MRN}]
+        });
+        let other = json!({
+            "resourceType": "Patient",
+            "identifier": [{"system": "http://example.org/other", "value": "MRN-001"}]
+        });
+        let matches = |resource: &serde_json::Value, comparator: &str, value: &str| {
+            matches_filters(
+                resource,
+                "Patient",
+                &token_filter("identifier", comparator, value),
+            )
+        };
+        let system_pipe = format!("{MRN}|");
+        assert!(matches(&with_value, "eq", &system_pipe));
+        assert!(matches(&system_only, "eq", &system_pipe));
+        assert!(!matches(&other, "eq", &system_pipe));
+        assert!(!matches(&with_value, "ne", &system_pipe));
+        assert!(matches(&other, "ne", &system_pipe));
+        assert!(matches(&system_only, "in", &format!("x,{MRN}|")));
+        // A value still has to match, and a system-only element has none.
+        assert!(matches(&with_value, "eq", &format!("{MRN}|MRN-001")));
+        assert!(!matches(&system_only, "eq", &format!("{MRN}|MRN-001")));
+        assert!(matches(&with_value, "eq", "MRN-001"));
+        assert!(!matches(&system_only, "eq", "MRN-001"));
+
+        let coded = json!({
+            "resourceType": "Observation",
+            "code": {"coding": [{"system": "http://loinc.org", "code": "1234-5"}]}
+        });
+        let code_less = json!({
+            "resourceType": "Observation",
+            "code": {"coding": [{"system": "http://loinc.org", "display": "Heart rate"}]}
+        });
+        for resource in [&coded, &code_less] {
+            assert!(matches_filters(
+                resource,
+                "Observation",
+                &token_filter("code", "eq", "http://loinc.org|")
+            ));
+        }
+    }
+
+    /// `|code` matches only an element with no system, and `|` alone nothing.
+    #[test]
+    fn test_pipe_code_requires_no_system() {
+        let no_system = json!({
+            "resourceType": "Patient",
+            "identifier": [{"value": "MRN-001"}]
+        });
+        let with_system = json!({
+            "resourceType": "Patient",
+            "identifier": [{"system": "http://example.org/mrn", "value": "MRN-001"}]
+        });
+        let matches = |resource: &serde_json::Value, value: &str| {
+            matches_filters(
+                resource,
+                "Patient",
+                &token_filter("identifier", "eq", value),
+            )
+        };
+        assert!(matches(&no_system, "|MRN-001"));
+        assert!(!matches(&with_system, "|MRN-001"));
+        assert!(matches(&no_system, "MRN-001"));
+        assert!(!matches(&no_system, "|"));
+        assert!(!matches(&with_system, "|"));
     }
 
     #[test]
