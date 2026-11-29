@@ -14,11 +14,16 @@ use axum::routing::get;
 use base64::Engine;
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
+use helios_persistence::TenantId;
 use helios_persistence::core::SubmitInputFetcher;
 use helios_rest::bulk_submit_fetcher::HttpSubmitInputFetcher;
 use helios_rest::bulk_submit_oauth::TrustedProviders;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
+
+fn tenant() -> TenantId {
+    TenantId::new("t")
+}
 
 const B64URL: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -87,6 +92,7 @@ fn fetcher(addr: &SocketAddr, manifest: u64, file: u64) -> HttpSubmitInputFetche
 async fn open(f: &HttpSubmitInputFetcher, addr: SocketAddr) -> Result<usize, String> {
     match f
         .open_file_stream(
+            &tenant(),
             &format!("http://{addr}/f1.ndjson"),
             &[],
             false,
@@ -130,6 +136,7 @@ async fn manifest_bomb_is_refused_at_the_manifest_ceiling() {
     let addr = serve(jwe, String::new()).await;
     let got = fetcher(&addr, 64 * 1024, 1024 * 1024)
         .fetch_manifest(
+            &tenant(),
             &format!("http://{addr}/manifest.json"),
             &[],
             &[],
