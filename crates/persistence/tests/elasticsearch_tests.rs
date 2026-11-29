@@ -8321,6 +8321,102 @@ mod es_integration {
         );
     }
 
+    /// #2923: a resource type becomes part of an Elasticsearch index
+    /// expression, where `*` is a wildcard and `,` starts a second expression
+    /// outside the prefix and the tenant. Neither a stored reference's type
+    /// (`_include` follows whatever precedes the `/`) nor a directive's source
+    /// type may widen the search beyond one type's index.
+    #[tokio::test]
+    async fn es_integration_a_type_that_is_not_one_cannot_widen_an_include() {
+        use helios_persistence::core::{IncludeProvider, RevincludeProvider, SearchProvider};
+        use helios_persistence::types::{IncludeDirective, IncludeType, SearchQuery};
+
+        let backend = create_backend().await;
+        let tenant = create_tenant("include-2923");
+        seed_include_fixture(&backend, &tenant).await;
+
+        let mut sources = Vec::new();
+        for (id, reference) in [
+            ("enc-wild", "*/pat-1"),
+            ("enc-prefix", "Pat*/pat-1"),
+            ("enc-comma", "zz*,*/org-1"),
+        ] {
+            sources.push(
+                backend
+                    .create(
+                        &tenant,
+                        "Encounter",
+                        json!({
+                            "resourceType": "Encounter",
+                            "id": id,
+                            "status": "finished",
+                            "class": {"code": "AMB"},
+                            "subject": {"reference": reference}
+                        }),
+                        FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // Forward: the reference's "type" is data, and is not followed.
+        let subject = IncludeDirective {
+            include_type: IncludeType::Include,
+            source_type: "Encounter".to_string(),
+            search_param: "subject".to_string(),
+            target_type: None,
+            iterate: false,
+        };
+        let included = backend
+            .resolve_includes(&tenant, &sources, std::slice::from_ref(&subject))
+            .await
+            .unwrap();
+        assert!(
+            included.is_empty(),
+            "followed a reference to something that is not a resource type: {:?}",
+            include_type_ids(&included)
+        );
+
+        // The index name itself: a search of such a "type" finds nothing,
+        // whatever its caller checked.
+        for resource_type in ["*", "Enc*", "zz*,*"] {
+            let found = backend
+                .search(&tenant, &SearchQuery::new(resource_type))
+                .await
+                .unwrap();
+            assert!(
+                found.resources.items.is_empty(),
+                "a search of '{resource_type}' returned {} resources",
+                found.resources.items.len()
+            );
+        }
+
+        // Reverse: a directive whose source type is a wildcard.
+        let patient = backend
+            .read(&tenant, "Patient", "pat-1")
+            .await
+            .unwrap()
+            .expect("pat-1 must exist");
+        let wildcard = IncludeDirective {
+            include_type: IncludeType::Revinclude,
+            source_type: "*".to_string(),
+            search_param: "subject".to_string(),
+            target_type: None,
+            iterate: false,
+        };
+        let revincluded = backend
+            .resolve_revincludes(&tenant, std::slice::from_ref(&patient), &[wildcard])
+            .await
+            .unwrap();
+        assert!(
+            revincluded.is_empty(),
+            "a wildcard source type returned: {:?}",
+            include_type_ids(&revincluded)
+        );
+    }
+
     /// `:iterate` follows references transitively through the same shared
     /// resolver: `Encounter:subject` finds the Patient on the first hop, and
     /// `Patient:organization` (marked `iterate`) then follows that Patient to
