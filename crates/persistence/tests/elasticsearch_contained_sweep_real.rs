@@ -64,6 +64,12 @@ mod container_cleanup;
 const ES_IMAGE_TAG: &str = "7.17.29";
 const ES_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// The client timeout for backends on the shared node, the same as
+/// `SHARED_NODE_REQUEST_TIMEOUT_MS` in `elasticsearch_tests.rs`: Elasticsearch
+/// applies index creations one at a time, so on a loaded host a create can wait
+/// past the 30 s default.
+const SHARED_NODE_REQUEST_TIMEOUT_MS: u64 = 120_000;
+
 struct SharedEs {
     /// `host:port` of the cluster.
     addr: String,
@@ -286,6 +292,7 @@ fn tenant(id: &str) -> TenantContext {
 async fn backend_via(via: &str, prefix: &str, sweep_concurrency: usize) -> ElasticsearchBackend {
     let config = ElasticsearchConfig {
         nodes: vec![format!("http://{via}")],
+        request_timeout_ms: SHARED_NODE_REQUEST_TIMEOUT_MS,
         index_prefix: prefix.to_string(),
         number_of_replicas: 0,
         refresh_interval: "1ms".to_string(),
