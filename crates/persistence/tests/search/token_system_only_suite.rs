@@ -60,14 +60,21 @@ type Case = (
 ///   system, LOINC.
 /// - `ob-coded`: `code` is LOINC `1234-5` — the control.
 /// - `ob-tag-sysonly` / `ob-tag-empty` / `ob-tag-coded`: a bare `meta.tag`
-///   Coding of `TAGS` with no code, with `"code": ""` (what `$meta-add`
-///   stores), and with code `t1`. None of them has a `code`.
+///   Coding of `TAGS` with no code, with `"code": ""` (which only the
+///   storage API can pass: REST drops empty strings), and with code `t1`. None of them has a `code`.
 /// - `ob-cq-sysonly` / `ob-cq-coded`: `code` of `COMPOSITE` with no code, and
 ///   with code `c1`; both have `valueQuantity` 6 mg, for `code-value-quantity`.
+/// - `pr-phone`: a phone ContactPoint with a value, and an Identifier whose
+///   `type.text` is "Medical record number"; `pr-phone-empty`: a phone
+///   ContactPoint with no value; `pr-typed-sysonly`: an Identifier with a
+///   system, a `type.text` and no value.
+/// - `cd-display`: `code` is a CodeableConcept whose only Coding has ONLY a
+///   display; `cd-coded`: the control.
 fn cases() -> Vec<Case> {
     let none = None;
     let not = Some(SearchModifier::Not);
     let missing = Some(SearchModifier::Missing);
+    let text = Some(SearchModifier::Text);
     vec![
         // Identifier.
         (
@@ -165,6 +172,67 @@ fn cases() -> Vec<Case> {
             none.clone(),
             format!("{TAGS}|t1"),
             &["ob-tag-coded"],
+        ),
+        // A ContactPoint: the `[system]|` portion is not used, so it is
+        // matched by its value whatever system the search names, and never by
+        // `phone|` alone. One with no value has nothing to match.
+        (
+            "Practitioner",
+            "telecom",
+            none.clone(),
+            "555-0100".into(),
+            &["pr-phone"],
+        ),
+        (
+            "Practitioner",
+            "telecom",
+            none.clone(),
+            "phone|555-0100".into(),
+            &["pr-phone"],
+        ),
+        (
+            "Practitioner",
+            "telecom",
+            none.clone(),
+            "phone|".into(),
+            &[],
+        ),
+        (
+            "Practitioner",
+            "telecom",
+            missing.clone(),
+            "false".into(),
+            &["pr-phone"],
+        ),
+        // `:text` searches `Identifier.type.text`, with or without a value.
+        (
+            "Practitioner",
+            "identifier",
+            text.clone(),
+            "medical record".into(),
+            &["pr-phone"],
+        ),
+        (
+            "Practitioner",
+            "identifier",
+            text.clone(),
+            "employee".into(),
+            &["pr-typed-sysonly"],
+        ),
+        // ... and the display of a Coding that has nothing else.
+        (
+            "Condition",
+            "code",
+            text.clone(),
+            "heart".into(),
+            &["cd-display"],
+        ),
+        (
+            "Condition",
+            "code",
+            missing.clone(),
+            "false".into(),
+            &["cd-coded", "cd-display"],
         ),
     ]
 }
@@ -276,6 +344,43 @@ where
             "Observation",
             quantified("ob-cq-coded", json!({"system": COMPOSITE, "code": "c1"})),
         ),
+        (
+            "Practitioner",
+            json!({
+                "id": "pr-phone",
+                "telecom": [{"system": "phone", "value": "555-0100"}],
+                "identifier": [{
+                    "type": {
+                        "coding": [{
+                            "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                            "code": "MR"
+                        }],
+                        "text": "Medical record number"
+                    },
+                    "system": MRN,
+                    "value": "77"
+                }],
+            }),
+        ),
+        (
+            "Practitioner",
+            json!({"id": "pr-phone-empty", "telecom": [{"system": "phone"}]}),
+        ),
+        (
+            "Practitioner",
+            json!({
+                "id": "pr-typed-sysonly",
+                "identifier": [{"type": {"text": "Employee badge"}, "system": OTHER}],
+            }),
+        ),
+        (
+            "Condition",
+            json!({"id": "cd-display", "code": {"coding": [{"display": "Heart murmur"}]}}),
+        ),
+        (
+            "Condition",
+            json!({"id": "cd-coded", "code": {"coding": [{"system": LOINC, "code": "c-coded"}]}}),
+        ),
     ];
     for (resource_type, resource) in resources {
         let id = resource["id"].as_str().unwrap_or_default().to_string();
@@ -298,6 +403,8 @@ where
         ),
         ("Observation", "code", "1234-5", &["ob-coded"][..]),
         ("Observation", "code", "c1", &["ob-cq-coded"][..]),
+        ("Practitioner", "identifier", "77", &["pr-phone"][..]),
+        ("Condition", "code", "c-coded", &["cd-coded"][..]),
         (
             "Observation",
             "_tag",
