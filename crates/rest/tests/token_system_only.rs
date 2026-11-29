@@ -12,7 +12,7 @@
 //! `crates/persistence/tests/search/token_system_only_suite.rs` and runs on
 //! all four backends; this file pins the same behaviour over HTTP on SQLite,
 //! including what the REST write paths do to empty strings first: a `PUT`
-//! drops `"code": ""`, while `$meta-add` keeps it (#2554).
+//! and `$meta-add` both drop `"code": ""` (#2554), leaving the system alone.
 
 use axum::http::StatusCode;
 use axum_test::TestServer;
@@ -31,8 +31,8 @@ const TAGS: &str = "http://example.org/tags";
 ///   system with value `123`, the control; `p-none`: no identifier.
 /// - `o-sysonly` (subject `p-sysonly`): a Coding with ONLY a system, LOINC;
 ///   `o-coded` (subject `p-sysvalue`): LOINC `1234-5`, the control.
-/// - `o-tag`: a bare `meta.tag` Coding of `TAGS` with `"code": ""`, added
-///   by `$meta-add`.
+/// - `o-tag`: a bare `meta.tag` Coding of `TAGS`, sent to `$meta-add` with
+///   `"code": ""` and stored with the system alone.
 async fn seeded_server() -> TestServer {
     let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
     let backend = SqliteBackend::with_config(
@@ -85,8 +85,8 @@ async fn seeded_server() -> TestServer {
     let stored: Value = server.get("/Observation/o-tag").await.json();
     assert_eq!(
         stored["meta"]["tag"],
-        json!([{"system": TAGS, "code": ""}]),
-        "$meta-add keeps the empty code this test relies on"
+        json!([{"system": TAGS}]),
+        "$meta-add drops the empty code, like every other write path (#2554)"
     );
     server
 }
