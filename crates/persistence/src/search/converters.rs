@@ -47,9 +47,13 @@ pub enum IndexValue {
     Token {
         /// Code system URI (e.g., "http://loinc.org").
         system: Option<String>,
-        /// Code value.
+        /// Code value. Empty for display-only text (`CodeableConcept.text`, or
+        /// the display of a Coding that has nothing else), and for an
+        /// Identifier with a system and no value or a Coding with a system and
+        /// no code, which only `[system]|` matches (#2965).
         code: String,
-        /// Display text (Coding.display or CodeableConcept.text) for :text modifier.
+        /// Display text (Coding.display, CodeableConcept.text or
+        /// Identifier.type.text) for :text modifier.
         display: Option<String>,
         /// Identifier type system (for :of-type modifier).
         identifier_type_system: Option<String>,
@@ -535,6 +539,16 @@ impl ValueConverter {
                         .map(String::from);
                     if !code.is_empty() {
                         results.push(IndexValue::token_with_display(system, code, display));
+                    } else if let Some(system) = named_system(obj) {
+                        // `"code": ""` reaches here only through the storage
+                        // API: every REST write path drops empty strings
+                        // (#2554). `[system]|` matches the Coding by its
+                        // system alone (#2965).
+                        results.push(IndexValue::token_with_display(Some(system), "", display));
+                    } else if let Some(display) = named_display(obj) {
+                        // Only a display: nothing for a code or system search
+                        // to match, but `:text` searches `Coding.display`.
+                        results.push(IndexValue::token_display_only(display));
                     }
                 }
 
@@ -542,11 +556,18 @@ impl ValueConverter {
                 if let Some(coding) = obj.get("coding").and_then(|v| v.as_array()) {
                     let first_coding_row = results.len();
                     for c in coding {
+                        let display = c.get("display").and_then(|v| v.as_str()).map(String::from);
                         if let Some(code) = c.get("code").and_then(|v| v.as_str()) {
                             let system = c.get("system").and_then(|v| v.as_str()).map(String::from);
-                            let display =
-                                c.get("display").and_then(|v| v.as_str()).map(String::from);
                             results.push(IndexValue::token_with_display(system, code, display));
+                        } else if let Some(system) = c.as_object().and_then(named_system) {
+                            // A Coding with a system and no code matches
+                            // `[system]|` (#2965).
+                            results.push(IndexValue::token_with_display(Some(system), "", display));
+                        } else if let Some(display) = c.as_object().and_then(named_display) {
+                            // A Coding with only a display: `:text` searches
+                            // `Coding.display` (search.html#token).
+                            results.push(IndexValue::token_display_only(display));
                         }
                     }
                     // Also index CodeableConcept.text for :text modifier searches —
@@ -560,8 +581,10 @@ impl ValueConverter {
                     }
                 }
 
-                // Identifier (has value, may have system and type)
-                if obj.contains_key("value")
+                // Identifier (has a value or a system, may have type). A bare
+                // Coding with a system and no `code` key and a ContactPoint
+                // have the same shape and land here too.
+                if (obj.contains_key("value") || obj.contains_key("system"))
                     && !obj.contains_key("code")
                     && !obj.contains_key("coding")
                 {
@@ -590,30 +613,68 @@ impl ValueConverter {
                             )
                         })
                         .unwrap_or((None, None));
+                    // `:text` on an Identifier searches `Identifier.type.text`
+                    // (search.html#token), so the row carries it as its
+                    // display.
+                    let type_text = obj
+                        .get("type")
+                        .and_then(|t| t.get("text"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
 
-                    if !value.is_empty() {
-                        results.push(IndexValue::identifier_with_type(
+                    if system.as_deref().is_some_and(is_contact_point_system) {
+                        // A ContactPoint: "the URI portion ([system]|) is not
+                        // used (only the [code] portion)" (search.html#token),
+                        // so its `system` (`phone`, `email`, ...) is not the
+                        // row's system. The value is indexed like a `code`
+                        // element: `value`, `|value` and `anything|value`
+                        // match it, and `phone|` does not. One with no value
+                        // has nothing to match and gets no row.
+                        //
+                        // The converter sees no datatype, so it goes by the
+                        // system's value: an Identifier or Coding whose system
+                        // is literally a ContactPointSystem code is indexed
+                        // this way too. That is a valid string, but not the
+                        // URL `Identifier.system` and `Coding.system` are
+                        // defined as.
+                        if !value.is_empty() {
+                            results.push(IndexValue::token_implicit_system(value));
+                        }
+                    } else if !value.is_empty() {
+                        results.push(IndexValue::Token {
                             system,
-                            value,
-                            type_system,
-                            type_code,
-                        ));
-                    }
-                }
-
-                // ContactPoint (for email/phone searches)
-                if let Some(val) = obj.get("value").and_then(|v| v.as_str()) {
-                    if obj.contains_key("system")
-                        && obj
-                            .get("system")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s == "phone" || s == "email")
-                            .unwrap_or(false)
+                            code: value.to_string(),
+                            display: type_text,
+                            identifier_type_system: type_system,
+                            identifier_type_code: type_code,
+                        });
+                    } else if obj.get("value").is_none_or(|v| v.as_str() == Some(""))
+                        && let Some(system) = named_system(obj)
                     {
-                        let system_type =
-                            obj.get("system").and_then(|v| v.as_str()).map(String::from);
-                        results.push(IndexValue::token(system_type, val));
+                        // `[system]|` is "any element where the value of
+                        // [system] matches the system property of the
+                        // Identifier or Coding" (search.html#token), and
+                        // `Identifier.value` and `Coding.code` are 0..1, so a
+                        // system alone is enough to match (#2965). The row's
+                        // code is empty: no `code`, `|code` or `system|code`
+                        // form can match it. A non-string `value` is not an
+                        // Identifier's.
+                        results.push(IndexValue::Token {
+                            system: Some(system),
+                            code: String::new(),
+                            display: named_display(obj).map(String::from).or(type_text),
+                            identifier_type_system: type_system,
+                            identifier_type_code: type_code,
+                        });
                     }
+                } else if !obj.contains_key("code")
+                    && !obj.contains_key("coding")
+                    && let Some(display) = named_display(obj)
+                {
+                    // A bare Coding with only a display (as in `meta.tag`):
+                    // `:text` searches `Coding.display`.
+                    results.push(IndexValue::token_display_only(display));
                 }
             }
             _ => {}
@@ -839,6 +900,34 @@ impl ValueConverter {
             _ => Ok(Vec::new()),
         }
     }
+}
+
+/// The `system` of a Coding or Identifier, when it names one: a non-empty
+/// string (#2965).
+fn named_system(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    obj.get("system")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// The `display` of a Coding, when it has one: a non-empty string.
+fn named_display(obj: &serde_json::Map<String, Value>) -> Option<&str> {
+    obj.get("display")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// Whether `system` is a `ContactPoint.system` code (the required
+/// ContactPointSystem value set, the same in R4, R4B and R5), so an object
+/// with that system is taken for a ContactPoint rather than an Identifier or
+/// Coding (#2965). An Identifier or Coding whose system is literally one of
+/// these codes is taken for one too.
+fn is_contact_point_system(system: &str) -> bool {
+    matches!(
+        system,
+        "phone" | "fax" | "email" | "pager" | "url" | "sms" | "other"
+    )
 }
 
 /// Places a `CodeableConcept.text` onto one of the concept's own coding rows,
@@ -1213,6 +1302,257 @@ mod tests {
             assert_eq!(system.as_ref().unwrap(), "http://hospital.org/mrn");
             assert_eq!(code, "12345");
         }
+    }
+
+    /// A token row as `(system, code, display, type system, type code)`.
+    type TokenRow = (
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
+    /// The token rows `value` converts to.
+    fn token_rows(value: Value) -> Vec<TokenRow> {
+        ValueConverter::convert(&value, SearchParamType::Token, "identifier")
+            .unwrap()
+            .into_iter()
+            .map(|v| match v {
+                IndexValue::Token {
+                    system,
+                    code,
+                    display,
+                    identifier_type_system,
+                    identifier_type_code,
+                } => (
+                    system,
+                    code,
+                    display,
+                    identifier_type_system,
+                    identifier_type_code,
+                ),
+                other => panic!("expected a token, got {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The row of a system with an empty code and nothing else.
+    fn system_row(system: &str) -> TokenRow {
+        (Some(system.to_string()), String::new(), None, None, None)
+    }
+
+    /// #2965: `[system]|` matches an Identifier by its system alone, so one
+    /// with a system and no value keeps a row, with an empty code.
+    #[test]
+    fn an_identifier_with_a_system_and_no_value_keeps_its_system() {
+        const MRN: &str = "http://hospital.example/mrn";
+        assert_eq!(token_rows(json!({"system": MRN})), vec![system_row(MRN)]);
+        // `"value": ""` reaches the converter only through the storage API:
+        // REST drops empty strings before indexing (#2554).
+        assert_eq!(
+            token_rows(json!({"system": MRN, "value": ""})),
+            vec![system_row(MRN)]
+        );
+        assert_eq!(
+            token_rows(json!({"use": "official", "system": MRN})),
+            vec![system_row(MRN)]
+        );
+        // Its type still serves `:of-type`.
+        assert_eq!(
+            token_rows(json!({
+                "type": {"coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                    "code": "MR"
+                }]},
+                "system": MRN
+            })),
+            vec![(
+                Some(MRN.to_string()),
+                String::new(),
+                None,
+                Some("http://terminology.hl7.org/CodeSystem/v2-0203".to_string()),
+                Some("MR".to_string()),
+            )]
+        );
+        // The control: a value is indexed as before.
+        assert_eq!(
+            token_rows(json!({"system": MRN, "value": "123"})),
+            vec![(Some(MRN.to_string()), "123".to_string(), None, None, None)]
+        );
+    }
+
+    /// #2965: the same for a Coding with a system and no code, bare (as in
+    /// `meta.tag`) or inside a CodeableConcept.
+    #[test]
+    fn a_coding_with_a_system_and_no_code_keeps_its_system() {
+        const TAGS: &str = "http://example.org/tags";
+        const LOINC: &str = "http://loinc.org";
+        assert_eq!(token_rows(json!({"system": TAGS})), vec![system_row(TAGS)]);
+        // `"code": ""` reaches the converter only through the storage API.
+        assert_eq!(
+            token_rows(json!({"system": TAGS, "code": ""})),
+            vec![system_row(TAGS)]
+        );
+        assert_eq!(
+            token_rows(json!({"system": TAGS, "code": "", "display": "Tag"})),
+            vec![(
+                Some(TAGS.to_string()),
+                String::new(),
+                Some("Tag".to_string()),
+                None,
+                None
+            )]
+        );
+        assert_eq!(
+            token_rows(json!({"coding": [{"system": LOINC}, {"system": LOINC, "code": "1234-5"}]})),
+            vec![
+                system_row(LOINC),
+                (
+                    Some(LOINC.to_string()),
+                    "1234-5".to_string(),
+                    None,
+                    None,
+                    None
+                ),
+            ]
+        );
+        // The concept's text rides on the code-less coding, as on any coding
+        // without a display of its own.
+        assert_eq!(
+            token_rows(json!({"coding": [{"system": LOINC}], "text": "Heart rate"})),
+            vec![(
+                Some(LOINC.to_string()),
+                String::new(),
+                Some("Heart rate".to_string()),
+                None,
+                None
+            )]
+        );
+    }
+
+    /// #2965 changes nothing for an element with no system to match, nor for a
+    /// ContactPoint, whose `system` is not a token's URI portion.
+    #[test]
+    fn no_system_row_without_a_named_system() {
+        for value in [
+            json!({"use": "official"}),
+            json!({"system": ""}),
+            json!({"system": "", "value": ""}),
+            json!({"code": ""}),
+            json!({"coding": [{"system": ""}]}),
+            json!({"coding": [{"display": ""}]}),
+            // Not an Identifier's value.
+            json!({"system": "http://unitsofmeasure.org", "value": 5}),
+            // ContactPoints without a value.
+            json!({"system": "phone"}),
+            json!({"system": "email", "use": "home"}),
+            json!({"system": "url", "rank": 1}),
+        ] {
+            assert_eq!(token_rows(value.clone()), vec![], "{value}");
+        }
+    }
+
+    /// A ContactPoint's `system` is not a token's URI portion
+    /// (search.html#token: "the URI portion ([system]|) is not used"), so its
+    /// value is indexed like a `code` element, once.
+    #[test]
+    fn a_contact_point_is_indexed_by_its_value_alone() {
+        let implicit = |value: &str| {
+            (
+                Some(IMPLICIT_TOKEN_SYSTEM.to_string()),
+                value.to_string(),
+                None,
+                None,
+                None,
+            )
+        };
+        for system in ["phone", "fax", "email", "pager", "url", "sms", "other"] {
+            assert_eq!(
+                token_rows(json!({"system": system, "value": "555-0100", "use": "home"})),
+                vec![implicit("555-0100")],
+                "{system}"
+            );
+        }
+        // An Identifier's system is a URL and stays the row's system.
+        assert_eq!(
+            token_rows(json!({"system": "http://example.org/phone", "value": "555-0100"})),
+            vec![(
+                Some("http://example.org/phone".to_string()),
+                "555-0100".to_string(),
+                None,
+                None,
+                None
+            )]
+        );
+    }
+
+    /// `:text` on an Identifier searches `Identifier.type.text`
+    /// (search.html#token), so the row carries it as its display.
+    #[test]
+    fn an_identifier_row_carries_its_type_text() {
+        const MRN: &str = "http://hospital.example/mrn";
+        const V2_0203: &str = "http://terminology.hl7.org/CodeSystem/v2-0203";
+        let typed = |with_value: bool| {
+            let mut identifier = json!({
+                "type": {
+                    "coding": [{"system": V2_0203, "code": "MR"}],
+                    "text": "Medical record number"
+                },
+                "system": MRN
+            });
+            if with_value {
+                identifier["value"] = json!("123");
+            }
+            identifier
+        };
+        for (identifier, code) in [(typed(true), "123"), (typed(false), "")] {
+            assert_eq!(
+                token_rows(identifier),
+                vec![(
+                    Some(MRN.to_string()),
+                    code.to_string(),
+                    Some("Medical record number".to_string()),
+                    Some(V2_0203.to_string()),
+                    Some("MR".to_string()),
+                )]
+            );
+        }
+        // No type text, no display.
+        assert_eq!(
+            token_rows(json!({"type": {"text": ""}, "system": MRN, "value": "123"})),
+            vec![(Some(MRN.to_string()), "123".to_string(), None, None, None)]
+        );
+    }
+
+    /// A Coding with only a display has no code or system to match, but
+    /// `:text` searches `Coding.display`, so it keeps a display-only row.
+    #[test]
+    fn a_coding_with_only_a_display_keeps_a_text_row() {
+        let text_row = |display: &str| (None, String::new(), Some(display.to_string()), None, None);
+        // Inside a CodeableConcept, bare (as in `meta.tag`), and with the
+        // empty code the storage API can pass.
+        for value in [
+            json!({"coding": [{"display": "Heart rate"}]}),
+            json!({"display": "Heart rate"}),
+            json!({"code": "", "display": "Heart rate"}),
+        ] {
+            assert_eq!(
+                token_rows(value.clone()),
+                vec![text_row("Heart rate")],
+                "{value}"
+            );
+        }
+        // The concept's text is already carried when it equals the display,
+        // and keeps a row of its own when it differs.
+        assert_eq!(
+            token_rows(json!({"coding": [{"display": "Heart rate"}], "text": "heart rate"})),
+            vec![text_row("Heart rate")]
+        );
+        assert_eq!(
+            token_rows(json!({"coding": [{"display": "Heart rate"}], "text": "Pulse"})),
+            vec![text_row("Heart rate"), text_row("Pulse")]
+        );
     }
 
     #[test]

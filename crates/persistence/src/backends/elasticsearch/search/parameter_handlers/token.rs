@@ -166,10 +166,17 @@ fn build_of_type_clause(name: &str, value: &str) -> Option<Value> {
     let type_code = parts[1];
     let identifier_value = parts[2];
 
-    let mut must_conditions = vec![
-        json!({ "term": { "search_params.token.name": name } }),
-        json!({ "term": { "search_params.token.code": identifier_value } }),
-    ];
+    // An empty part is not compared, the value included, as on SQLite,
+    // PostgreSQL and MongoDB: `system|MR|` is every Identifier of that type.
+    // A value naming no part at all matches nothing.
+    if parts.iter().all(|part| part.is_empty()) {
+        return Some(super::date::match_none());
+    }
+
+    let mut must_conditions = vec![json!({ "term": { "search_params.token.name": name } })];
+    if !identifier_value.is_empty() {
+        must_conditions.push(json!({ "term": { "search_params.token.code": identifier_value } }));
+    }
 
     if !type_system.is_empty() {
         must_conditions
@@ -286,6 +293,28 @@ mod tests {
         )
         .unwrap();
         assert!(full["nested"]["query"]["bool"]["must"].is_array());
+    }
+
+    /// An empty part is not compared, the value part included: the other
+    /// backends read `system|MR|` as every Identifier of that type.
+    #[test]
+    fn test_of_type_does_not_compare_an_empty_value_part() {
+        let param = make_param("identifier", Some(SearchModifier::OfType));
+        let clause =
+            build_clause(&param, "http://terminology.hl7.org/CodeSystem/v2-0203|MR|").unwrap();
+        let must = clause["nested"]["query"]["bool"]["must"]
+            .as_array()
+            .unwrap();
+        assert_eq!(must.len(), 3, "name, type system and type code: {must:?}");
+        assert!(
+            must.iter()
+                .all(|c| c["term"].get("search_params.token.code").is_none()),
+            "the empty value must not be compared: {must:?}"
+        );
+        assert_eq!(
+            build_clause(&param, "||"),
+            Some(json!({ "match_none": {} }))
+        );
     }
 
     #[test]

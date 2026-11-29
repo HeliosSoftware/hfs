@@ -1317,6 +1317,27 @@ impl PostgresBackend {
         Ok(())
     }
 
+    /// Reads the `search_index` layout of a database that another backend
+    /// instance has already initialized, without running the migrations.
+    ///
+    /// [`init_schema`](Self::init_schema) records the layout on the instance it
+    /// is called on. A second instance over the same database that never calls
+    /// it reads as [`IndexLayout::Legacy`](super::schema::IndexLayout::Legacy):
+    /// correct against either layout, but not the composite rows and query
+    /// form a fresh database runs in production. Call this on such an instance
+    /// to make it follow the database's marker. It does nothing when the
+    /// layout is already known.
+    pub async fn load_index_layout(&self) -> StorageResult<()> {
+        if self.index_layout.get().is_some() {
+            return Ok(());
+        }
+        let client = self.get_client().await?;
+        let _ = self
+            .index_layout
+            .set(super::schema::read_index_layout(&client).await);
+        Ok(())
+    }
+
     /// Whether patient-scoped export may use the indexed candidate predicate.
     pub(crate) fn has_patient_export_index(&self) -> bool {
         self.patient_export_index_ready.load(Ordering::Acquire)

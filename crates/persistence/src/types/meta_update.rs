@@ -106,8 +106,17 @@ enum CodingKey<'a> {
 }
 
 fn coding_key(coding: &Value) -> CodingKey<'_> {
-    let system = coding.get("system").and_then(Value::as_str);
-    let code = coding.get("code").and_then(Value::as_str);
+    // An empty string is no value (#2554), so a label stored as
+    // `"code": ""` before `$meta-add` dropped empty strings is the same label
+    // as one with no `code`.
+    let member = |name: &str| {
+        coding
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let system = member("system");
+    let code = member("code");
     if system.is_none() && code.is_none() {
         CodingKey::Whole(coding)
     } else {
@@ -135,6 +144,14 @@ pub enum MetaOperation {
 /// absent are not errors — they change nothing. A list that a delete empties is
 /// removed, and so is a `meta` left with no members.
 ///
+/// Empty representations in `meta` (`"code": ""`, `{}`, `[]`, `null`) are
+/// dropped before it is applied, as on every other write path
+/// ([`drop_empty_elements`](crate::core::drop_empty_elements), #2554): a
+/// label sent as `{"system": "s", "code": ""}` is stored as `{"system": "s"}`.
+/// When the operation changes something, the resource's `meta` is cleaned the
+/// same way, so a label stored with an empty string before this was done
+/// loses it on the next change.
+///
 /// # Errors
 ///
 /// A description of the problem when `meta` is not a `Meta`-shaped object:
@@ -160,6 +177,15 @@ pub fn apply_meta_operation(
             return Err(format!("meta.{member} entries must be Codings, got {bad}"));
         }
     }
+
+    // The shape was checked on what the client sent; apply the cleaned form.
+    let mut cleaned = Value::Object(meta.clone());
+    crate::core::drop_empty_elements(&mut cleaned);
+    let empty = Map::new();
+    let meta = cleaned.as_object().unwrap_or(&empty);
+    let profiles = list(meta, "profile")?;
+    let tags = list(meta, "tag")?;
+    let security = list(meta, "security")?;
 
     let Some(resource) = content.as_object_mut() else {
         return Err("the stored resource is not a JSON object".to_string());
@@ -187,6 +213,12 @@ pub fn apply_meta_operation(
             if target.is_empty() {
                 resource.remove("meta");
             }
+        }
+    }
+    if changed && let Some(stored_meta) = resource.get_mut("meta") {
+        crate::core::drop_empty_elements(stored_meta);
+        if stored_meta.as_object().is_some_and(Map::is_empty) {
+            resource.remove("meta");
         }
     }
     Ok(changed)
@@ -424,6 +456,86 @@ mod tests {
             Ok(false),
             "deleting what is absent is not an error"
         );
+    }
+
+    /// #2554: an empty string is no value, on `$meta-add` as on every other
+    /// write path.
+    #[test]
+    fn meta_add_drops_empty_representations() {
+        let mut content = json!({"resourceType": "Patient", "id": "p"});
+        let changed = apply_meta_operation(
+            &mut content,
+            &json!({
+                "tag": [
+                    {"system": "http://example.org/tags", "code": "", "display": ""},
+                    {"code": ""},
+                    {}
+                ],
+                "security": [],
+                "profile": [""]
+            }),
+            MetaOperation::Add,
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(
+            content["meta"],
+            json!({"tag": [{"system": "http://example.org/tags"}]})
+        );
+
+        // The same label again, with or without the empty code, adds nothing.
+        for again in [
+            json!({"tag": [{"system": "http://example.org/tags", "code": ""}]}),
+            json!({"tag": [{"system": "http://example.org/tags"}]}),
+        ] {
+            assert!(!apply_meta_operation(&mut content, &again, MetaOperation::Add).unwrap());
+        }
+    }
+
+    /// A label stored with `"code": ""` before empty strings were dropped is
+    /// the label with no code: it is not added twice, it loses the empty
+    /// string on the next change, and `$meta-delete` removes it either way.
+    #[test]
+    fn a_label_stored_with_an_empty_code_is_the_label_without_one() {
+        let stored = || {
+            json!({
+                "resourceType": "Patient",
+                "id": "p",
+                "meta": {"tag": [{"system": "http://example.org/tags", "code": ""}]}
+            })
+        };
+        let system_only = json!({"tag": [{"system": "http://example.org/tags"}]});
+
+        let mut content = stored();
+        assert!(!apply_meta_operation(&mut content, &system_only, MetaOperation::Add).unwrap());
+        assert_eq!(
+            content,
+            stored(),
+            "nothing changed, so nothing is rewritten"
+        );
+
+        let mut content = stored();
+        assert!(
+            apply_meta_operation(
+                &mut content,
+                &json!({"tag": [tag("a")]}),
+                MetaOperation::Add
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            content["meta"]["tag"],
+            json!([{"system": "http://example.org/tags"}, tag("a")])
+        );
+
+        for named in [
+            system_only.clone(),
+            json!({"tag": [{"system": "http://example.org/tags", "code": ""}]}),
+        ] {
+            let mut content = stored();
+            assert!(apply_meta_operation(&mut content, &named, MetaOperation::Delete).unwrap());
+            assert!(content.get("meta").is_none());
+        }
     }
 
     #[test]

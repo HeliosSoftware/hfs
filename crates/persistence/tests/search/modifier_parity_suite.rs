@@ -209,6 +209,15 @@ fn cases() -> Vec<Case> {
             format!("{V2_0203}||12345"),
             Ids(&["p1", "p2"]),
         ),
+        // The value part too: every Identifier of the type.
+        case(
+            "Patient",
+            "identifier",
+            T::Token,
+            M::OfType,
+            format!("{V2_0203}|MR|"),
+            Ids(&["p1"]),
+        ),
         // The grammar has three parts; fewer name nothing.
         case(
             "Patient",

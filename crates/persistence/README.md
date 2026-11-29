@@ -337,6 +337,19 @@ let query_with_include = SearchQuery::new("Observation")
     });
 ```
 
+### Token indexing and upgrading from a build before #2965
+
+What a token parameter indexes for each element (the same on every backend; the rows come from `ValueConverter::convert_to_token`):
+
+- An **Identifier with a system and no value**, and a **Coding with a system and no code**, are indexed by their system with an empty code. `[system]|`, `:missing` and `:not=[system]|` see them; no `code`, `|code` or `system|code` search can match an empty code. As the token component of a composite, `system|` matches them too (`code-value-quantity=http://loinc.org|$gt5`).
+- An Identifier's `type.text`, and the display of a **Coding that has only a display**, are searched by `:text`.
+- A **ContactPoint** (`telecom`, `phone`, `email`) is indexed by its value alone: FHIR does not use the `[system]|` portion for ContactPoints. `telecom=555-0100`, `telecom=|555-0100` and `telecom=phone|555-0100` match it; `telecom=phone|` does not. The converter reads schema-less JSON, so it takes an element whose `system` is a ContactPointSystem code (`phone`, `fax`, `email`, `pager`, `url`, `sms`, `other`) for a ContactPoint.
+- `:of-type` does not compare an empty part, on every backend: `system|MR|` is every Identifier of that type. A value with fewer than three parts matches nothing.
+
+**Upgrading from a build before #2965.** Index rows are written when a resource is written; an upgrade does not rewrite them. Until a resource is next written or reindexed, a search answers from its old rows: `[system]|` misses a value-less Identifier or code-less Coding, `:missing=true` still returns it, `:text` does not find an Identifier's `type.text` or a display-only Coding, and `telecom=phone|` still matches a ContactPoint. Run `POST /$reindex` once per tenant after upgrading (poll `GET /$reindex-status/{job_id}`) to bring every backend's index in line. Nothing is lost in the meantime, and resources written after the upgrade are indexed the new way at once.
+
+Searches that guard a write read the same index, so they change with it: a conditional create, update, patch or delete whose criteria use `[system]|`, `:missing` or `:not=[system]|` can now resolve to a resource it did not match before (or to more than one, which is a `412`).
+
 ## Backend Capability Matrix
 
 The matrix below shows which FHIR operations each backend supports. This reflects the actual implementation status, not aspirational goals.
