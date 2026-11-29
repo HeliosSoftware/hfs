@@ -9849,6 +9849,7 @@ mod tests {
     impl SubmitInputFetcher for RecordingOpens {
         async fn file_size(
             &self,
+            tenant: &crate::tenant::TenantId,
             url: &str,
             headers: &[(String, String)],
             requires_token: bool,
@@ -9856,7 +9857,7 @@ mod tests {
         ) -> StorageResult<Option<u64>> {
             self.probed.lock().unwrap().push(url.to_string());
             self.inner
-                .file_size(url, headers, requires_token, oauth)
+                .file_size(tenant, url, headers, requires_token, oauth)
                 .await
         }
 
