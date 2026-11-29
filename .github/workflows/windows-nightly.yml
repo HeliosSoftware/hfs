@@ -168,7 +168,10 @@ jobs:
     env:
       # 4 vCPUs and 16 GB. Debug rustc processes are far smaller than release
       # ones, but helios-fhir with all four FHIR versions is still several GB.
-      CARGO_BUILD_JOBS: 3
+      # 2, not 3: cargo builds helios-fhir's lib and its lib test at the same
+      # time, and with a third rustc beside them both ran out of memory
+      # ("rustc-LLVM ERROR: out of memory", run 46234477060).
+      CARGO_BUILD_JOBS: 2
       # As in ci.yml's Test Rust: with --all-features the R5 FHIRPath suite is
       # live, and this makes a silently disabled one fail (#307).
       HFS_REQUIRE_R5: "1"
