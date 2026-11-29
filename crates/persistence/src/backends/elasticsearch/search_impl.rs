@@ -855,6 +855,7 @@ impl SearchProvider for ElasticsearchBackend {
         };
         let cardinality = reference_cardinality(&answer)?;
 
+        let max_values = crate::search::chain_resolver::max_hop_ids();
         let mut partitions = reference_partitions(cardinality);
         'attempt: loop {
             let mut values = Vec::new();
@@ -882,6 +883,14 @@ impl SearchProvider for ElasticsearchBackend {
                     continue 'attempt;
                 }
                 values.extend(page);
+                // The hop's ceiling, held partition by partition: the
+                // cardinality above is an estimate, this count is not.
+                if values.len() > max_values {
+                    return Err(crate::search::chain_resolver::hop_too_large(
+                        values.len(),
+                        max_values,
+                    ));
+                }
             }
             return Ok(Some(values));
         }

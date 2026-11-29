@@ -512,6 +512,11 @@ pub trait SearchProvider: ResourceStorage {
     /// and MongoDB (an id-only drain of the matches, then their reference
     /// rows in the search index); `CompositeStorage` forwards it to its
     /// search provider.
+    ///
+    /// The read is one hop of a chain, so it has the hop's ceiling: an
+    /// implementation fails with `SearchError::TooManyResults` once it has
+    /// read more than `chain_resolver::max_hop_ids()` values, rather than
+    /// collecting every value of a wide hop.
     async fn search_reference_values(
         &self,
         tenant: &TenantContext,

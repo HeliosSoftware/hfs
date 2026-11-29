@@ -859,6 +859,15 @@ impl CompositeStorage {
                             Err(e) => return Err(e),
                         }
                     }
+                    // An auxiliary whose matches pass the drain's ceiling
+                    // has answered: the search is too wide. That is neither
+                    // a failed backend nor a filter to drop, which would
+                    // answer from a page the auxiliary never narrowed.
+                    Outcome::Auxiliary(Err(
+                        error @ StorageError::Search(crate::error::SearchError::TooManyResults {
+                            ..
+                        }),
+                    )) => return Err(error),
                     Outcome::Auxiliary(ids) => {
                         self.update_health(
                             &id,
@@ -4246,6 +4255,44 @@ mod tests {
         assert_eq!(aux_calls[0].offset, None);
         assert_eq!(aux_calls[0].cursor, None);
         assert_ne!(aux_calls[0].count, Some(2), "not the primary's page size");
+    }
+
+    /// An auxiliary whose matches pass the id drain's ceiling refuses the
+    /// search. Treated as a failed auxiliary it was "degraded" away, and the
+    /// primary's page came back without the auxiliary's filter.
+    #[tokio::test]
+    async fn split_search_auxiliary_past_the_drain_ceiling_refuses_the_search() {
+        let tenant = TenantContext::new(
+            TenantId::new("composite-test"),
+            TenantPermissions::full_access(),
+        );
+        // "d" and 300,000 others: one id past the ceiling.
+        let mut auxiliary: Vec<StoredResource> = (0..300_000)
+            .map(|i| fake_patient(&format!("x{i}")))
+            .collect();
+        auxiliary.push(fake_patient("d"));
+        let (composite, _primary, _terminology) = make_composite_with_terminology_split(
+            vec![fake_patient("c"), fake_patient("d")],
+            auxiliary,
+        );
+
+        let error = composite
+            .search(&tenant, &split_page_query())
+            .await
+            .expect_err("not the primary's unfiltered page");
+
+        assert!(
+            matches!(
+                error,
+                StorageError::Search(crate::error::SearchError::TooManyResults {
+                    count: 300_001,
+                    max: 300_000
+                })
+            ),
+            "{error:?}"
+        );
+        let health = composite.backend_health("terminology").unwrap();
+        assert_eq!(health.failure_count, 0, "a refusal is not a failed backend");
     }
 
     /// A primary without the routed feature hands the page to the auxiliary,

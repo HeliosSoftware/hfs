@@ -2154,6 +2154,7 @@ impl MongoBackend {
         page_query.count = Some(REFERENCE_VALUES_PAGE);
         let mut seen_cursors = HashSet::new();
         let mut values: HashSet<String> = HashSet::new();
+        let max_values = crate::search::chain_resolver::max_hop_ids();
         loop {
             let page = self
                 .search_rows(tenant, &page_query, RowShape::IdOnly)
@@ -2242,6 +2243,13 @@ impl MongoBackend {
                 }
             }
 
+            // The hop's ceiling, held page by page.
+            if values.len() > max_values {
+                return Err(crate::search::chain_resolver::hop_too_large(
+                    values.len(),
+                    max_values,
+                ));
+            }
             if !page.resources.page_info.has_next {
                 break;
             }

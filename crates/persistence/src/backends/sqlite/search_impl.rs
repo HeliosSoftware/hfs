@@ -1405,10 +1405,14 @@ fn search_reference_values_on(
     tenant: &TenantContext,
     query: &SearchQuery,
     reference_param: &str,
+    max_values: usize,
     registry: Option<std::sync::Arc<parking_lot::RwLock<crate::search::SearchParameterRegistry>>>,
 ) -> StorageResult<Vec<String>> {
     reject_legacy_composites(conn, tenant, query)?;
-    let (sql, params) = reference_values_statement(tenant, query, reference_param, registry)?;
+    let (mut sql, params) = reference_values_statement(tenant, query, reference_param, registry)?;
+    // One value past the ceiling is enough to know the hop is too wide; the
+    // statement stops there instead of reading every distinct value.
+    sql.push_str(&format!(" LIMIT {}", max_values.saturating_add(1)));
     let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
     let mut stmt = conn
         .prepare(&sql)
@@ -1418,6 +1422,12 @@ fn search_reference_values_on(
         .or_query_error("Failed to execute reference-value query")?
         .collect::<Result<Vec<_>, _>>()
         .or_query_error("Failed to read reference-value row")?;
+    if values.len() > max_values {
+        return Err(crate::search::chain_resolver::hop_too_large(
+            values.len(),
+            max_values,
+        ));
+    }
     Ok(values)
 }
 
@@ -1702,12 +1712,15 @@ impl SearchProvider for SqliteBackend {
         let query = query.clone();
         let reference_param = reference_param.to_string();
         let this = self.clone();
+        // Read here, not on the blocking thread (see `max_hop_ids`).
+        let max_values = crate::search::chain_resolver::max_hop_ids();
         self.run_blocking(move |conn| {
             search_reference_values_on(
                 conn,
                 &tenant,
                 &query,
                 &reference_param,
+                max_values,
                 this.filter_registry(conn, &tenant, &query),
             )
         })
