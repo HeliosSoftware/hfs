@@ -684,6 +684,12 @@ The Helios FHIR Server is licensed under the [MIT License](LICENSE.md).
 
 # Community
 
+Have a question, an idea, or want to follow along with development? Join the
+**#hfs** channel on the Helios Software Slack to talk with the HFS team and
+other users. Release notes are posted there too.
+
+[![Join us on Slack](https://img.shields.io/badge/Slack-Join%20%23hfs-4A154B?logo=slack&logoColor=white)](https://heliossoftware.com/slack)
+
 We welcome contributors and feedback at every level — from opening issues to joining design discussions.
 
 - **📋 GitHub Discussions:** [github.com/HeliosSoftware/hfs/discussions](https://github.com/HeliosSoftware/hfs/discussions)
