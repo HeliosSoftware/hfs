@@ -388,6 +388,8 @@ After creating a WebSocket subscription, clients connect using a short-lived bin
 GET /Subscription/{id}/$get-ws-binding-token
 ```
 
+With authentication enabled the caller needs, besides the read grant on `Subscription`, an unrestricted Search grant (not one resting on a `patient/` scope) on every resource type the subscription's topic names; otherwise the answer is `403`.
+
 Returns a `Parameters` resource:
 
 ```json
@@ -441,6 +443,8 @@ GET /Subscription/{id}/$events?eventsSinceNumber=1&eventsUntilNumber=3
 ```
 
 Returns a Bundle (`history` on R4/R4B, `subscription-notification` on R5/R6) whose first entry is the status with `type` `query-event` — a `Parameters` resource on R4, a `SubscriptionStatus` with `notificationEvent` on R4B/R5/R6 — using an absolute subscription reference like `$status`, followed by one id-only entry per event in the requested range. Without `eventsSinceNumber` the range starts at the oldest retained event; without `eventsUntilNumber` it ends at the current event count. An invalid range (non-numeric, below 1, since greater than until, or entirely older than the retained history) returns `400` with an `OperationOutcome`. An `eventsSinceNumber` beyond the event count — a client polling for the next event — returns the status with no events. The history is bounded by `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` and kept in memory only, like the event counter.
+
+With authentication enabled, `$events` on a subscription the engine holds needs the same grants as `$get-ws-binding-token`: read on `Subscription` and an unrestricted Search grant on every resource type the topic names, or the answer is `403`. `$status` needs the read grant on `Subscription` only.
 
 ## Features
 
