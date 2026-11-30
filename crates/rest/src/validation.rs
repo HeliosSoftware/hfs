@@ -29,9 +29,12 @@ use helios_fhir_validator::{
 };
 use helios_observability::redact::redact_url;
 use helios_persistence::core::bulk_submit_input::redact_urls_in;
-use helios_persistence::core::drop_empty_elements;
+use helios_persistence::core::{SearchProvider, drop_empty_elements};
+use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
+use helios_persistence::types::SearchQuery;
 use serde_json::{Value, json};
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
@@ -77,6 +80,135 @@ fn constraint_evaluator(budget_ms: u64) -> FhirPathConstraintEvaluator {
 /// StructureDefinitions.
 type TenantProfileMap = DashMap<(String, FhirVersion), Arc<RwLock<SchemaRegistry>>>;
 
+/// A tenant's profile registry for one FHIR version.
+type ProfileKey = (String, FhirVersion);
+
+/// What a load read from storage: the registry (`None` when nothing
+/// registered) and the reference each StructureDefinition id is known by.
+type ReadProfiles = (Option<Arc<RwLock<SchemaRegistry>>>, HashMap<String, String>);
+
+/// StructureDefinitions asked for per page when a tenant's stored profiles
+/// are loaded.
+const STORED_PROFILE_PAGE: u32 = 50;
+
+/// How often a load is repeated when StructureDefinition writes land while
+/// it reads. Past that the validation proceeds and the next one loads.
+const STORED_PROFILE_LOAD_ATTEMPTS: usize = 3;
+
+/// How long a failed load is left alone before a validation retries it.
+const STORED_PROFILE_RETRY: Duration = Duration::from_secs(30);
+
+/// One page of a tenant's stored StructureDefinitions.
+pub struct StoredProfilePage {
+    /// The StructureDefinition resources of this page.
+    pub definitions: Vec<Value>,
+    /// The cursor of the next page, `None` on the last one.
+    pub next: Option<String>,
+}
+
+/// Where the validation service reads a tenant's stored StructureDefinitions
+/// from, so its profile registry reflects storage rather than only the
+/// writes this process handled.
+#[async_trait]
+pub trait StoredProfileSource: Send + Sync {
+    /// One page of the current (not deleted) StructureDefinitions stored for
+    /// `tenant` under `version`, starting at `cursor` (`None` = the first
+    /// page).
+    async fn page(
+        &self,
+        tenant: &str,
+        version: FhirVersion,
+        cursor: Option<String>,
+    ) -> Result<StoredProfilePage, String>;
+}
+
+/// [`StoredProfileSource`] over a storage backend's search.
+pub struct StorageProfileSource<S> {
+    storage: Arc<S>,
+}
+
+impl<S> StorageProfileSource<S> {
+    /// A source reading StructureDefinitions from `storage`.
+    pub fn new(storage: Arc<S>) -> Self {
+        Self { storage }
+    }
+}
+
+#[async_trait]
+impl<S> StoredProfileSource for StorageProfileSource<S>
+where
+    S: SearchProvider + Send + Sync + 'static,
+{
+    async fn page(
+        &self,
+        tenant: &str,
+        version: FhirVersion,
+        cursor: Option<String>,
+    ) -> Result<StoredProfilePage, String> {
+        let context = TenantContext::new(
+            TenantId::new(tenant.to_string()),
+            TenantPermissions::full_access(),
+        );
+        let mut query = SearchQuery::new("StructureDefinition")
+            .with_fhir_version(version)
+            .with_count(STORED_PROFILE_PAGE);
+        query.cursor = cursor;
+        let result = self
+            .storage
+            .search(&context, &query)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (items, page_info) = (result.resources.items, result.resources.page_info);
+        Ok(StoredProfilePage {
+            definitions: items
+                .into_iter()
+                .filter(|stored| stored.fhir_version() == version)
+                .map(|stored| stored.into_content())
+                .collect(),
+            next: page_info.next_cursor.filter(|_| page_info.has_next),
+        })
+    }
+}
+
+/// What the service knows about how its tenant registries relate to storage.
+#[derive(Default)]
+struct ProfileSync {
+    /// Bumped by every StructureDefinition write and removal the service is
+    /// told about; a load that read storage across a bump is discarded.
+    generation: u64,
+    /// Registries loaded from storage and not invalidated since.
+    loaded: HashSet<ProfileKey>,
+    /// Per registry, the reference (`url`, else `name`) each stored
+    /// StructureDefinition id was last registered under.
+    references: HashMap<ProfileKey, HashMap<String, String>>,
+    /// Registries whose last load failed, and when to try again.
+    retry_after: HashMap<ProfileKey, Instant>,
+}
+
+impl ProfileSync {
+    /// Whether the registry for `key` should be loaded from storage now.
+    fn load_is_due(&self, key: &ProfileKey) -> bool {
+        !self.loaded.contains(key)
+            && self
+                .retry_after
+                .get(key)
+                .is_none_or(|at| Instant::now() >= *at)
+    }
+}
+
+/// The reference a stored StructureDefinition is known by: its `url`, else
+/// its `name`.
+fn profile_reference(sd: &Value) -> Option<String> {
+    ["url", "name"]
+        .into_iter()
+        .find_map(|key| {
+            sd.get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
+        .map(str::to_string)
+}
+
 /// Write-path behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ValidationMode {
@@ -106,6 +238,13 @@ pub struct ValidationService {
     /// Per-tenant profile overlays, fed from stored StructureDefinition
     /// writes. `None` disables the feature.
     tenant_profiles: Option<TenantProfileMap>,
+    /// Where a tenant's stored StructureDefinitions are loaded from on its
+    /// first validation. Unset, registries hold only what
+    /// [`Self::upsert_stored_profile`] was handed.
+    profile_source: OnceLock<Arc<dyn StoredProfileSource>>,
+    profile_sync: RwLock<ProfileSync>,
+    /// Serializes loads, so concurrent first validations read storage once.
+    profile_load: tokio::sync::Mutex<()>,
 }
 
 impl Default for ValidationService {
@@ -121,6 +260,9 @@ impl Default for ValidationService {
             use_meta_profiles: true,
             unknown_profile: UnknownProfilePolicy::Warn,
             tenant_profiles: Some(DashMap::new()),
+            profile_source: OnceLock::new(),
+            profile_sync: RwLock::default(),
+            profile_load: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -178,6 +320,9 @@ impl ValidationService {
             use_meta_profiles: config.meta_profiles,
             unknown_profile,
             tenant_profiles: config.stored_profiles.then(DashMap::new),
+            profile_source: OnceLock::new(),
+            profile_sync: RwLock::default(),
+            profile_load: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -202,6 +347,9 @@ impl ValidationService {
         profiles: Vec<String>,
         tenant: Option<&str>,
     ) -> Vec<ValidationError> {
+        if let Some(tenant) = tenant {
+            self.ensure_stored_profiles_loaded(tenant, version).await;
+        }
         let core = helios_fhir_validator::packs::core_registry(version);
         let resolver: Arc<dyn SchemaResolver> = match self.tenant_overlay(tenant, version) {
             Some(overlay) => Arc::new(CompositeResolver::new(vec![overlay, core])),
@@ -335,8 +483,15 @@ impl ValidationService {
         }
     }
 
+    /// Sets where tenants' stored StructureDefinitions are loaded from. The
+    /// first source set stays; later calls change nothing.
+    pub fn attach_profile_source(&self, source: Arc<dyn StoredProfileSource>) {
+        let _ = self.profile_source.set(source);
+    }
+
     /// Fold a stored StructureDefinition into the tenant's profile registry
-    /// (called after successful StructureDefinition writes). Conversion
+    /// (called after successful StructureDefinition writes), in place of what
+    /// the previous version of the same resource registered. Conversion
     /// failures are logged, never fatal — the write itself already
     /// succeeded.
     ///
@@ -349,6 +504,226 @@ impl ValidationService {
         let Some(registries) = &self.tenant_profiles else {
             return;
         };
+        self.supersede_stored_profile(registries, tenant, version, sd);
+        Self::register_stored_profile(registries, tenant, version, sd);
+    }
+
+    /// Withdraw a deleted StructureDefinition from the tenant's profile
+    /// registries (called after a successful delete or purge of
+    /// `StructureDefinition/{id}`). The tenant's registries are loaded from
+    /// storage again on its next validation, which restores a definition the
+    /// deleted one shadowed.
+    pub fn remove_stored_profile(&self, tenant: &str, id: &str) {
+        let Some(registries) = &self.tenant_profiles else {
+            return;
+        };
+        let mut sync = self
+            .profile_sync
+            .write()
+            .expect("stored profile state lock");
+        sync.generation += 1;
+        sync.loaded.retain(|(held, _)| held.as_str() != tenant);
+        let mut retired = Vec::new();
+        for ((held, version), known) in sync.references.iter_mut() {
+            if held.as_str() == tenant
+                && let Some(reference) = known.remove(id)
+            {
+                retired.push((*version, reference));
+            }
+        }
+        for (version, reference) in retired {
+            let Some(registry) = registries
+                .get(&(tenant.to_string(), version))
+                .map(|held| Arc::clone(held.value()))
+            else {
+                continue;
+            };
+            registry
+                .write()
+                .expect("tenant profile registry lock")
+                .remove(&reference);
+            debug!(tenant = %tenant, id = %id, "tenant profile withdrawn");
+        }
+    }
+
+    /// Drop everything registered for the tenant (called when its stored
+    /// StructureDefinitions changed in a way that names no single id, such as
+    /// a type-level purge). The registries are loaded from storage again on
+    /// the tenant's next validation.
+    pub fn reset_stored_profiles(&self, tenant: &str) {
+        let Some(registries) = &self.tenant_profiles else {
+            return;
+        };
+        let mut sync = self
+            .profile_sync
+            .write()
+            .expect("stored profile state lock");
+        sync.generation += 1;
+        sync.loaded.retain(|(held, _)| held.as_str() != tenant);
+        sync.references
+            .retain(|(held, _), _| held.as_str() != tenant);
+        sync.retry_after
+            .retain(|(held, _), _| held.as_str() != tenant);
+        registries.retain(|(held, _), _| held.as_str() != tenant);
+    }
+
+    /// Records the reference `sd` is registered under and withdraws the
+    /// schema the previous version of the same resource registered. A
+    /// changed reference also schedules a reload, which restores a definition
+    /// the previous one shadowed.
+    fn supersede_stored_profile(
+        &self,
+        registries: &TenantProfileMap,
+        tenant: &str,
+        version: FhirVersion,
+        sd: &Value,
+    ) {
+        let key = (tenant.to_string(), version);
+        let mut sync = self
+            .profile_sync
+            .write()
+            .expect("stored profile state lock");
+        sync.generation += 1;
+        let Some(id) = sd.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let reference = profile_reference(sd);
+        let known = sync.references.entry(key.clone()).or_default();
+        let previous = match &reference {
+            Some(reference) => known.insert(id.to_string(), reference.clone()),
+            None => known.remove(id),
+        };
+        let Some(previous) = previous else {
+            return;
+        };
+        if let Some(registry) = registries.get(&key).map(|held| Arc::clone(held.value())) {
+            registry
+                .write()
+                .expect("tenant profile registry lock")
+                .remove(&previous);
+        }
+        if reference.as_deref() != Some(previous.as_str()) {
+            sync.loaded.remove(&key);
+        }
+    }
+
+    /// Loads the tenant's stored StructureDefinitions into its registry when
+    /// that has not happened since the service started or since the registry
+    /// was last invalidated. A failed load is logged and retried after
+    /// [`STORED_PROFILE_RETRY`]; the validation proceeds with what is
+    /// registered.
+    async fn ensure_stored_profiles_loaded(&self, tenant: &str, version: FhirVersion) {
+        let (Some(registries), Some(source)) = (&self.tenant_profiles, self.profile_source.get())
+        else {
+            return;
+        };
+        let key = (tenant.to_string(), version);
+        if !self
+            .profile_sync
+            .read()
+            .expect("stored profile state lock")
+            .load_is_due(&key)
+        {
+            return;
+        }
+        let _loading = self.profile_load.lock().await;
+        for _ in 0..STORED_PROFILE_LOAD_ATTEMPTS {
+            let generation = {
+                let sync = self.profile_sync.read().expect("stored profile state lock");
+                if !sync.load_is_due(&key) {
+                    return;
+                }
+                sync.generation
+            };
+            let (registry, references) = match Self::read_stored_profiles(
+                &**source, tenant, version,
+            )
+            .await
+            {
+                Ok(read) => read,
+                Err(error) => {
+                    warn!(
+                        tenant = %tenant,
+                        "stored StructureDefinitions could not be loaded into the profile registry: {error}"
+                    );
+                    self.profile_sync
+                        .write()
+                        .expect("stored profile state lock")
+                        .retry_after
+                        .insert(key, Instant::now() + STORED_PROFILE_RETRY);
+                    return;
+                }
+            };
+            let mut sync = self
+                .profile_sync
+                .write()
+                .expect("stored profile state lock");
+            if sync.generation != generation {
+                continue;
+            }
+            debug!(
+                tenant = %tenant,
+                definitions = references.len(),
+                "tenant profile registry loaded from storage"
+            );
+            match registry {
+                Some(registry) => {
+                    registries.insert(key.clone(), registry);
+                }
+                None => {
+                    registries.remove(&key);
+                }
+            }
+            sync.references.insert(key.clone(), references);
+            sync.retry_after.remove(&key);
+            sync.loaded.insert(key);
+            return;
+        }
+        debug!(
+            tenant = %tenant,
+            "StructureDefinition writes kept interrupting the profile registry load; the next validation retries"
+        );
+    }
+
+    /// Reads every StructureDefinition `source` holds for the tenant into a
+    /// fresh registry (`None` when none registered), with the reference each
+    /// resource id is known by.
+    async fn read_stored_profiles(
+        source: &dyn StoredProfileSource,
+        tenant: &str,
+        version: FhirVersion,
+    ) -> Result<ReadProfiles, String> {
+        let scratch = TenantProfileMap::new();
+        let mut references = HashMap::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = source.page(tenant, version, cursor.clone()).await?;
+            for sd in &page.definitions {
+                Self::register_stored_profile(&scratch, tenant, version, sd);
+                if let (Some(id), Some(reference)) =
+                    (sd.get("id").and_then(Value::as_str), profile_reference(sd))
+                {
+                    references.insert(id.to_string(), reference);
+                }
+            }
+            match page.next {
+                Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
+                _ => break,
+            }
+        }
+        let registry = scratch
+            .remove(&(tenant.to_string(), version))
+            .map(|(_, registry)| registry);
+        Ok((registry, references))
+    }
+
+    /// Converts `sd` and registers its schema in `registries` for the tenant.
+    fn register_stored_profile(
+        registries: &TenantProfileMap,
+        tenant: &str,
+        version: FhirVersion,
+        sd: &Value,
+    ) {
         match helios_fhir_validator::converter::convert(sd) {
             Ok(conversion) => {
                 for w in &conversion.warnings {
