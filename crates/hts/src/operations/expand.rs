@@ -1294,11 +1294,75 @@ fn apply_display_language<'a, B: TerminologyBackend>(
     })
 }
 
+/// Value-carrying parameters `$expand` defines or reads whose values may
+/// enter a cache key. Any other value-carrying parameter is echoed in
+/// `expansion.parameter`, so it cannot be dropped from a key; a request
+/// carrying one is answered without the `$expand` caches instead, and so
+/// cannot mint a cache entry per name or value.
+///
+/// `_format` is listed because a GET query string puts it in the parameter
+/// list and the expansion echoes it. `__max_expansion_size__` is the entry
+/// the `X-TOO-COSTLY-THRESHOLD` header becomes.
+const EXPAND_CACHE_PARAMS: &[&str] = &[
+    "url",
+    "valueSetVersion",
+    "context",
+    "contextDirection",
+    "filter",
+    "date",
+    "offset",
+    "count",
+    "includeDesignations",
+    "designation",
+    "includeDefinition",
+    "activeOnly",
+    "excludeNested",
+    "excludeNotForUI",
+    "excludePostCoordinated",
+    "displayLanguage",
+    "property",
+    "exclude-system",
+    "hierarchical",
+    "limitedExpansion",
+    "_format",
+    "__max_expansion_size__",
+];
+
+/// Parameters `$expand` accepts and neither reads nor echoes. They are left
+/// out of every cache key.
+const EXPAND_UNKEYED_PARAMS: &[&str] = &["uuid", "binding-style"];
+
+/// Parameters the handler-tier key builders refuse or hash but the inner
+/// `$expand` cache covers through [`ExpandCacheKey`].
+const EXPAND_INNER_CACHE_PARAMS: &[&str] = &[
+    "valueSet",
+    "tx-resource",
+    "useSupplement",
+    "default-valueset-version",
+    "force-system-version",
+    "system-version",
+    "check-system-version",
+];
+
+/// `true` when every parameter is one `$expand` recognises, so the response
+/// may be stored in the inner `$expand` cache.
+fn expand_params_are_recognised(params: &[Value]) -> bool {
+    params.iter().all(|p| {
+        p.get("name").and_then(|v| v.as_str()).is_some_and(|name| {
+            EXPAND_CACHE_PARAMS.contains(&name)
+                || EXPAND_UNKEYED_PARAMS.contains(&name)
+                || EXPAND_INNER_CACHE_PARAMS.contains(&name)
+        })
+    })
+}
+
 /// Build a canonical cache key for the `$expand` handler-response cache.
 ///
 /// Returns `None` when caching MUST be skipped because the response is
 /// effectively unique-per-request:
 ///
+/// * any parameter is in neither [`EXPAND_CACHE_PARAMS`] nor
+///   [`EXPAND_UNKEYED_PARAMS`];
 /// * any parameter carries an inline `resource` body (`valueSet`,
 ///   `tx-resource`, `system`, …) — those vary on every distinct compose /
 ///   supplement payload and would pollute the cache;
@@ -1339,6 +1403,12 @@ fn build_expand_cache_key(params: &[Value]) -> Option<String> {
         if SKIP_NAMES.contains(&name) {
             return None;
         }
+        if EXPAND_UNKEYED_PARAMS.contains(&name) {
+            continue;
+        }
+        if !EXPAND_CACHE_PARAMS.contains(&name) {
+            return None;
+        }
         // Compact JSON of the whole entry — captures every `valueXxx`,
         // including `valueUri`, `valueString`, `valueBoolean`, `valueInteger`.
         // The serialiser preserves field order from the input map; for a
@@ -1377,6 +1447,9 @@ fn build_expand_cache_key(params: &[Value]) -> Option<String> {
 ///   (`useSupplement`, `default-valueset-version`, `force-system-version`,
 ///   `system-version`, `check-system-version`).
 /// * A param has neither a `name` nor anything we can serialise.
+/// * A `resource` param is named something other than `valueSet` or
+///   `tx-resource`, or a value param is in neither [`EXPAND_CACHE_PARAMS`]
+///   nor [`EXPAND_UNKEYED_PARAMS`] (the latter are left out of the key).
 ///
 /// Otherwise builds a key shaped as:
 /// `"inline:" + hex(combined hash of every `resource` body, sorted) + "|" +
@@ -1404,6 +1477,9 @@ fn build_inline_compose_cache_key(params: &[Value]) -> Option<String> {
             return None;
         }
         if let Some(resource) = p.get("resource") {
+            if !matches!(name, "valueSet" | "tx-resource") {
+                return None;
+            }
             if name == "valueSet" {
                 has_inline_vs = true;
             }
@@ -1415,6 +1491,12 @@ fn build_inline_compose_cache_key(params: &[Value]) -> Option<String> {
             serialised.hash(&mut hasher);
             resource_hashes.push(hasher.finish());
         } else {
+            if EXPAND_UNKEYED_PARAMS.contains(&name) {
+                continue;
+            }
+            if !EXPAND_CACHE_PARAMS.contains(&name) {
+                return None;
+            }
             // Compact JSON of the whole entry — captures every `valueXxx`
             // (Uri / String / Boolean / Integer / …).
             let frag = serde_json::to_string(p).ok()?;
@@ -1798,12 +1880,13 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // ones already captured in `url_or_body`. This makes cache entries unique
     // per combination of "extra" inputs that the response will echo back in
     // `expansion.parameter`.
+    let inner_cacheable = expand_params_are_recognised(&params);
     let extra_params = {
         let mut sorted: Vec<&Value> = params
             .iter()
             .filter(|p| {
                 let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                !matches!(name, "url" | "valueSet")
+                !matches!(name, "url" | "valueSet") && !EXPAND_UNKEYED_PARAMS.contains(&name)
             })
             .collect();
         sorted.sort_by(|a, b| {
@@ -4165,7 +4248,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
     );
 
     if let Ok(mut cache) = state.expand_cache.write() {
-        if epoch.is_current() {
+        if inner_cacheable && epoch.is_current() {
             // `Bytes::clone` is O(1); storing it here and returning the clone
             // below means both the cache and the caller share the same buffer.
             cache.insert(cache_key, bytes.clone());
@@ -4695,6 +4778,87 @@ mod tests {
         );
         assert!(guard.get(&over_limit).is_none(), "a key above it is not");
         assert_eq!(guard.len(), 1);
+    }
+
+    #[test]
+    fn cache_key_is_refused_for_a_parameter_expand_does_not_recognise() {
+        let recognised = vec![
+            json!({"name": "url", "valueUri": "http://example.org/vs"}),
+            json!({"name": "filter", "valueString": "al"}),
+            json!({"name": "count", "valueInteger": 10}),
+            json!({"name": "includeDesignations", "valueBoolean": true}),
+            json!({"name": "__max_expansion_size__", "valueInteger": 500}),
+        ];
+        assert!(build_expand_cache_key(&recognised).is_some());
+        assert!(expand_params_are_recognised(&recognised));
+
+        let mut with_junk = recognised.clone();
+        with_junk.push(json!({"name": "junk", "valueString": "1"}));
+        assert!(build_expand_cache_key(&with_junk).is_none());
+        assert!(!expand_params_are_recognised(&with_junk));
+
+        let mut pinned = recognised.clone();
+        pinned.push(json!({"name": "system-version", "valueUri": "http://example.org/cs|1"}));
+        assert!(build_expand_cache_key(&pinned).is_none());
+        assert!(
+            expand_params_are_recognised(&pinned),
+            "the inner cache still covers version pins"
+        );
+    }
+
+    #[test]
+    fn cache_keys_leave_out_parameters_expand_neither_reads_nor_echoes() {
+        let plain = vec![json!({"name": "url", "valueUri": "http://example.org/vs"})];
+        let mut with_uuid = plain.clone();
+        with_uuid.push(json!({"name": "uuid", "valueString": "9b0e"}));
+        with_uuid.push(json!({"name": "binding-style", "valueString": "x"}));
+        assert_eq!(
+            build_expand_cache_key(&plain),
+            build_expand_cache_key(&with_uuid)
+        );
+
+        let value_set = json!({
+            "name": "valueSet",
+            "resource": {"resourceType": "ValueSet", "compose": {"include": []}}
+        });
+        let inline = vec![value_set.clone()];
+        let inline_with_uuid = vec![
+            value_set.clone(),
+            json!({"name": "uuid", "valueString": "9b0e"}),
+        ];
+        assert!(build_inline_compose_cache_key(&inline).is_some());
+        assert_eq!(
+            build_inline_compose_cache_key(&inline),
+            build_inline_compose_cache_key(&inline_with_uuid)
+        );
+    }
+
+    #[test]
+    fn inline_cache_key_is_refused_for_an_unrecognised_parameter() {
+        let value_set = json!({
+            "name": "valueSet",
+            "resource": {"resourceType": "ValueSet", "compose": {"include": []}}
+        });
+        let with_tx_resource = vec![
+            value_set.clone(),
+            json!({"name": "tx-resource", "resource": {"resourceType": "CodeSystem"}}),
+            json!({"name": "excludeNested", "valueBoolean": true}),
+        ];
+        assert!(build_inline_compose_cache_key(&with_tx_resource).is_some());
+        assert!(expand_params_are_recognised(&with_tx_resource));
+
+        let with_junk_value = vec![
+            value_set.clone(),
+            json!({"name": "junk", "valueString": "1"}),
+        ];
+        assert!(build_inline_compose_cache_key(&with_junk_value).is_none());
+
+        let with_junk_resource = vec![
+            value_set,
+            json!({"name": "junk", "resource": {"resourceType": "CodeSystem"}}),
+        ];
+        assert!(build_inline_compose_cache_key(&with_junk_resource).is_none());
+        assert!(!expand_params_are_recognised(&with_junk_resource));
     }
 
     /// A miss computed before a terminology write is not remembered after it.

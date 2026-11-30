@@ -43,12 +43,30 @@ use super::params::{
     property_value_part, query_params_to_fhir_params, split_versioned_canonical,
 };
 
+/// Parameters `$lookup` reads. A request carrying any other name is answered
+/// without the handler caches, so a parameter the operation ignores cannot
+/// mint a cache entry per value.
+const LOOKUP_CACHE_PARAMS: &[&str] = &[
+    "system",
+    "code",
+    "version",
+    "displayLanguage",
+    "expression",
+    "property",
+    "date",
+    "useSupplement",
+];
+
 /// Build a canonical cache key for a `$lookup` request from its normalised
 /// FHIR Parameters array.  Returns `None` when caching MUST be skipped:
 ///
 /// * Any param carries a `resource` field — `$lookup` doesn't normally accept
 ///   inline resources, but defensively bail to keep the key compact.
 /// * A param is missing its `name` (malformed input — slow path will reject).
+/// * A param is not one of [`LOOKUP_CACHE_PARAMS`].
+///
+/// `_format` is left out of the key: it arrives here from a GET query string,
+/// and the response format is applied after the cached value is produced.
 ///
 /// Otherwise produces a string of compact-JSON fragments sorted by `name`,
 /// pipe-separated.  Identical canonical inputs always collide on the same
@@ -63,6 +81,12 @@ fn build_lookup_cache_key(params: &[Value]) -> Option<String> {
             None => return None,
         };
         if p.get("resource").is_some() {
+            return None;
+        }
+        if name == "_format" {
+            continue;
+        }
+        if !LOOKUP_CACHE_PARAMS.contains(&name) {
             return None;
         }
         let frag = match serde_json::to_string(p) {
@@ -635,7 +659,82 @@ mod tests {
     use crate::import::BundleImportBackend;
     use crate::state::AppState;
 
-    fn make_app() -> Router {
+    #[test]
+    fn cache_key_is_refused_for_a_parameter_lookup_does_not_read() {
+        let recognised = vec![
+            json!({"name": "system", "valueUri": "http://example.org/cs"}),
+            json!({"name": "code", "valueCode": "ABC"}),
+            json!({"name": "version", "valueString": "1.0"}),
+            json!({"name": "displayLanguage", "valueCode": "fr"}),
+            json!({"name": "property", "valueCode": "inactive"}),
+            json!({"name": "date", "valueDateTime": "2024-01-01"}),
+            json!({"name": "useSupplement", "valueCanonical": "http://example.org/supp"}),
+        ];
+        assert!(build_lookup_cache_key(&recognised).is_some());
+
+        let mut with_junk = recognised.clone();
+        with_junk.push(json!({"name": "junk", "valueString": "1"}));
+        assert!(build_lookup_cache_key(&with_junk).is_none());
+    }
+
+    #[test]
+    fn cache_key_does_not_depend_on_the_format_parameter() {
+        let plain = vec![
+            json!({"name": "system", "valueString": "http://example.org/cs"}),
+            json!({"name": "code", "valueString": "ABC"}),
+        ];
+        let mut with_format = plain.clone();
+        with_format.push(json!({"name": "_format", "valueString": "xml"}));
+        assert_eq!(
+            build_lookup_cache_key(&plain),
+            build_lookup_cache_key(&with_format)
+        );
+    }
+
+    /// Requests that differ only in a parameter `$lookup` ignores are answered
+    /// but occupy no slot in the positive or the negative handler cache.
+    #[tokio::test]
+    async fn throwaway_parameters_do_not_fill_the_handler_caches() {
+        let state = make_state();
+        for n in 0..5 {
+            let found = vec![
+                json!({"name": "system", "valueUri": "http://example.org/cs"}),
+                json!({"name": "code", "valueCode": "ABC"}),
+                json!({"name": "junk", "valueString": n.to_string()}),
+            ];
+            assert!(process_lookup(&state, found).await.is_ok());
+            let missing = vec![
+                json!({"name": "system", "valueUri": "http://example.org/cs"}),
+                json!({"name": "code", "valueCode": "NOPE"}),
+                json!({"name": "junk", "valueString": n.to_string()}),
+            ];
+            assert!(matches!(
+                process_lookup(&state, missing).await,
+                Err(HtsError::NotFound(_))
+            ));
+        }
+        assert!(state.lookup_handler_cache.read().unwrap().is_empty());
+        assert!(state.lookup_not_found_cache.read().unwrap().is_empty());
+
+        for format in ["json", "xml"] {
+            let found = vec![
+                json!({"name": "system", "valueUri": "http://example.org/cs"}),
+                json!({"name": "code", "valueCode": "ABC"}),
+                json!({"name": "_format", "valueString": format}),
+            ];
+            assert!(process_lookup(&state, found).await.is_ok());
+            let missing = vec![
+                json!({"name": "system", "valueUri": "http://example.org/cs"}),
+                json!({"name": "code", "valueCode": "NOPE"}),
+                json!({"name": "_format", "valueString": format}),
+            ];
+            assert!(process_lookup(&state, missing).await.is_err());
+        }
+        assert_eq!(state.lookup_handler_cache.read().unwrap().len(), 1);
+        assert_eq!(state.lookup_not_found_cache.read().unwrap().len(), 1);
+    }
+
+    fn make_state() -> AppState<SqliteTerminologyBackend> {
         let backend = SqliteTerminologyBackend::in_memory().unwrap();
         {
             let conn = backend.pool().get().unwrap();
@@ -656,14 +755,17 @@ mod tests {
             )
             .unwrap();
         }
-        let state = AppState::new(backend);
+        AppState::new(backend)
+    }
+
+    fn make_app() -> Router {
         Router::new()
             .route(
                 "/CodeSystem/$lookup",
                 post(lookup_handler::<SqliteTerminologyBackend>)
                     .get(get_lookup_handler::<SqliteTerminologyBackend>),
             )
-            .with_state(state)
+            .with_state(make_state())
     }
 
     async fn post_json(app: Router, uri: &str, body: Value) -> axum::response::Response {
