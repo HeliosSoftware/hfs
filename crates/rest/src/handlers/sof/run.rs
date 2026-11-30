@@ -481,7 +481,8 @@ where
             content_type,
             wants_envelope,
             requested_version.unwrap_or(state.config().default_fhir_version),
-        );
+        )
+        .await;
     }
 
     let runner = state
@@ -764,10 +765,14 @@ fn streaming_batch_response(
 /// inline runs do not stream because the evaluator materialises the entire
 /// result set before formatting.
 ///
+/// The evaluator runs on the blocking pool under [`helios_sof::run_blocking`]:
+/// the request timeout can answer while it works, the run stops once this
+/// future is dropped, and its `repeat` traversals share one node budget.
+///
 /// `content_type` is `None` for `_format=fhir` (rendered via
 /// [`format_view_fhir_parameters`] rather than the flat-format pipeline);
 /// `wants_envelope` wraps a flat payload in a serialized `Binary` resource.
-fn execute_view_inline<S>(
+async fn execute_view_inline<S>(
     state: &AppState<S>,
     params: &RunQueryParams,
     body_params: &ExtractedRunParams,
@@ -844,7 +849,9 @@ where
     // flat-format pipeline's `apply_pagination_to_result`.
     let Some(content_type) = content_type else {
         let mut processed =
-            process_view_definition(view_definition, bundle).map_err(map_sof_lib_error_to_rest)?;
+            helios_sof::run_blocking(move || process_view_definition(view_definition, bundle))
+                .await
+                .map_err(map_sof_lib_error_to_rest)?;
         if let Some(limit) = params.limit {
             processed.rows.truncate(limit);
         }
@@ -859,8 +866,11 @@ where
         ));
     };
 
-    let body = run_view_definition_with_options(view_definition, bundle, content_type, options)
-        .map_err(map_sof_lib_error_to_rest)?;
+    let body = helios_sof::run_blocking(move || {
+        run_view_definition_with_options(view_definition, bundle, content_type, options)
+    })
+    .await
+    .map_err(map_sof_lib_error_to_rest)?;
 
     let (ct_header, response_format) = content_type_headers(content_type);
     let (ct_header, body) = if wants_envelope {
