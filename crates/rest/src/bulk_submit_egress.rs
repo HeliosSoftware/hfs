@@ -68,7 +68,7 @@ impl ProxyHosts {
         for names in PROXY_VARIABLES {
             let host = names
                 .iter()
-                .find_map(|name| lookup(*name))
+                .find_map(|name| lookup(name))
                 .and_then(|value| proxy_host(&value));
             if let Some(host) = host.filter(|host| !hosts.contains(host)) {
                 hosts.push(host);
