@@ -515,7 +515,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         let backend = self.clone();
 
         let probe_url_inner = probe_url_short_owned.clone();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let probe_t_in_blocking = std::time::Instant::now();
             let probe_pre_spawn_ms =
                 probe_t_pre_spawn.elapsed().as_micros() as f64 / 1000.0;
@@ -1311,7 +1311,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
     ) -> Result<Option<String>, HtsError> {
         let backend = self.clone();
         let url = url.to_owned();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = backend
                 .pool()
                 .get()
@@ -1386,7 +1386,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         let cache_key_owned = cache_key.clone();
         let validate_cache = self.validate_code_response_cache().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             // Inner closure so we can capture the assembled response on every
             // success path (there are five `return ...` sites below) and write
             // it into `validate_cache` once after the work completes. Errors
@@ -2179,7 +2179,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         }
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let mut conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -6448,6 +6448,7 @@ fn populate_cache(
 ) -> Result<(), HtsError> {
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent callers
     // cannot both see an empty cache and then duplicate-write the expansion.
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -7952,6 +7953,7 @@ fn with_immediate_txn<T>(
     conn: &Connection,
     body: impl FnOnce(&Connection) -> Result<T, HtsError>,
 ) -> Result<T, HtsError> {
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE").map_err(storage_err)?;
     match body(conn) {
         Ok(value) => {
@@ -8742,6 +8744,7 @@ fn ensure_implicit_fts(conn: &Connection, url: &str) -> Result<(), HtsError> {
 
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent VUs don't
     // each rebuild the same 350K-row index independently (mirrors ensure_concepts_fts).
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -8829,6 +8832,7 @@ fn ensure_concepts_fts(conn: &Connection, system_id: &str) -> Result<(), HtsErro
 
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent background
     // tasks don't each build the same index independently.
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
