@@ -1070,7 +1070,7 @@ mod tests {
     fn granting(types: &'static [&'static str]) -> ViewFilters {
         ViewFilters {
             resolve_grant: Some(ResolveGrant::new(move |resource_type| {
-                types.iter().any(|granted| *granted == resource_type)
+                types.contains(&resource_type)
             })),
             ..Default::default()
         }
