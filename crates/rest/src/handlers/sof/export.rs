@@ -250,6 +250,7 @@ where
     // `Accept`, restricts the export to resources stored under that version.
     inputs.fhir_version =
         get_content_type_fhir_version(&headers).or_else(|| get_accept_fhir_version(&headers));
+    inputs.resolve_grant = super::authz::resolve_grant(principal.as_ref());
 
     let work = extract_subjects_from_body(&state, &tenant, principal.as_ref(), &body).await?;
     if work.is_empty() {
@@ -764,6 +765,7 @@ where
         patient: inputs.patient.clone(),
         group: inputs.group.clone(),
         fhir_version: inputs.fhir_version,
+        resolve_grant: inputs.resolve_grant.clone(),
     };
 
     let task = ExportTask {
@@ -1316,6 +1318,9 @@ struct ExportInputs {
     client_tracking_id: Option<String>,
     /// The FHIR version the request named, if any (#2254).
     fhir_version: Option<helios_fhir::FhirVersion>,
+    /// The resource types the job may read through `resolve()`; `None`
+    /// without a principal.
+    resolve_grant: Option<helios_persistence::core::sof_runner::ResolveGrant>,
 }
 
 /// Parses the raw query string into [`ExportQueryParams`], rejecting any
@@ -1475,6 +1480,7 @@ fn merge_export_inputs(
         group,
         client_tracking_id,
         fhir_version: None,
+        resolve_grant: None,
     })
 }
 

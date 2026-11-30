@@ -15,11 +15,19 @@
 //! token that may search neither is refused before either is consulted
 //! ([`check_terminology_reachable`]), and the resolved kind is checked with
 //! the rest of the plan ([`plan_resource_types`]).
+//!
+//! A view's paths can also read other types: FHIRPath `resolve()` follows a
+//! reference to whatever resource it names, and a runner that dereferences
+//! references from storage reads that resource. The types reached that way
+//! are known only as the rows are scanned, so they are not checked up front.
+//! The run carries a [`ResolveGrant`] instead ([`resolve_grant`]), and a
+//! reference to a type the token could not read directly stays unresolved.
 
 use std::borrow::Cow;
 
 use helios_audit::{AuditAction, AuditEventBuilder};
 use helios_auth::{AccessScope, FhirOperation, Principal, SmartScopePolicy};
+use helios_persistence::core::sof_runner::ResolveGrant;
 use helios_persistence::tenant::TenantContext;
 use serde_json::Value;
 
@@ -77,6 +85,26 @@ pub(super) fn check_terminology_reachable(
             ),
         })
     }
+}
+
+/// The resource types a run for `principal` may read through FHIRPath
+/// `resolve()`: those the token holds an unrestricted Read or Search grant
+/// on, which are the types it could fetch directly. A type granted only by a
+/// `patient/` scope is not among them: the runner cannot confine a
+/// dereferenced resource to the launch patient's compartment. With
+/// authentication disabled there is no principal and no restriction.
+pub(super) fn resolve_grant(principal: Option<&Principal>) -> Option<ResolveGrant> {
+    let principal = principal?.clone();
+    Some(ResolveGrant::new(move |resource_type| {
+        [FhirOperation::Read, FhirOperation::Search]
+            .into_iter()
+            .any(|operation| {
+                matches!(
+                    SmartScopePolicy::check(&principal, resource_type, operation),
+                    Ok(AccessScope::Unrestricted)
+                )
+            })
+    }))
 }
 
 /// [`check_read_scopes`] for `subject`, with the decision recorded as an
@@ -254,6 +282,52 @@ mod tests {
     fn one_ungranted_type_refuses_the_whole_set() {
         let p = principal("user/Observation.rs");
         assert!(check_read_scopes(Some(&p), "$sql-run", ["Observation", "Patient"]).is_err());
+    }
+
+    #[test]
+    fn no_principal_resolves_without_a_grant() {
+        assert!(resolve_grant(None).is_none());
+    }
+
+    #[test]
+    fn a_token_resolves_only_the_types_it_may_read_directly() {
+        let p = principal("user/Observation.rs");
+        let grant = resolve_grant(Some(&p)).expect("a principal is always restricted");
+        assert!(grant.permits("Observation"));
+        assert!(!grant.permits("Patient"));
+        assert!(!grant.permits("Practitioner"));
+    }
+
+    #[test]
+    fn a_read_or_a_search_grant_resolves_a_type() {
+        for scopes in ["user/Patient.r", "user/Patient.s", "system/Patient.rs"] {
+            let p = principal(scopes);
+            let grant = resolve_grant(Some(&p)).unwrap();
+            assert!(grant.permits("Patient"), "{scopes}");
+            assert!(!grant.permits("Encounter"), "{scopes}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_scope_resolves_every_type() {
+        let p = principal("system/*.rs");
+        let grant = resolve_grant(Some(&p)).unwrap();
+        assert!(grant.permits("Patient"));
+        assert!(grant.permits("Practitioner"));
+    }
+
+    #[test]
+    fn a_patient_scope_or_a_write_scope_resolves_nothing() {
+        for scopes in [
+            "openid",
+            "patient/*.rs",
+            "patient/Patient.rs",
+            "user/Patient.cud",
+        ] {
+            let p = principal(scopes);
+            let grant = resolve_grant(Some(&p)).unwrap();
+            assert!(!grant.permits("Patient"), "{scopes}");
+        }
     }
 
     fn plan(nodes: Vec<PlanNode>) -> GraphPlan {
