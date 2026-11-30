@@ -4,8 +4,16 @@
 //! `READ ONLY` transaction with `statement_timeout` set to the query's time
 //! limit, the layer below the SQL check of `helios_sof::sqlquery::native`:
 //! whatever the statement contains, PostgreSQL refuses a write and stops it
-//! at the limit. At most `max_rows` rows are fetched, through a portal, so a
-//! larger result is not sent by the server.
+//! at the limit.
+//!
+//! At most `max_rows` rows are returned: the statement runs as
+//! `SELECT * FROM (<statement>) AS hfs_query_result LIMIT <max_rows>`, so the
+//! server computes and sends no more, and it is executed to completion in one
+//! round. It used to be fetched `max_rows` at a time through a portal, and a
+//! statement whose execution may be suspended like that is never planned in
+//! parallel by PostgreSQL: the joins and aggregates of a query over large
+//! views ran on one core. The wrapper keeps the statement's row order (a
+//! subquery with `ORDER BY` is not flattened) and its column names and types.
 
 use std::error::Error;
 use std::time::Duration;
@@ -17,60 +25,169 @@ use helios_sof::sqlquery::{ColumnFhirType, QueryResult, SqlQueryError, SqlValue}
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::core::sof_runner::NativeSqlQuery;
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
-use super::native_query::{NativeParam, compose};
+use super::native_query::{NativeParam, StoredViewRef, StoredViews, compose};
 use super::postgres::{PgParam, box_params, load_group_documents};
+use super::stored_view::{CATALOG_TABLE, STALE_TABLE, qualified_table};
+
+/// Stored copies of the query's ViewDefinitions that are complete as of the
+/// transaction's snapshot: built (`ready`) with the FHIR version this runner
+/// compiles with, and with no bulk load of their resource type waiting for a
+/// rebuild.
+async fn stored_views(
+    tx: &tokio_postgres::Transaction<'_>,
+    tenant_id: &str,
+    fhir_version: FhirVersion,
+    keys: &[String],
+) -> Result<StoredViews, tokio_postgres::Error> {
+    let rows = tx
+        .query(
+            &format!(
+                "SELECT s.definition_key, s.table_name, s.columns
+                   FROM {CATALOG_TABLE} s
+                  WHERE s.tenant_id = $1
+                    AND s.definition_key = ANY($2)
+                    AND s.fhir_version = $3
+                    AND s.status = 'ready'
+                    AND s.table_name IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM {STALE_TABLE} d
+                                     WHERE d.tenant_id = s.tenant_id
+                                       AND d.resource_type = s.resource_type)"
+            ),
+            &[&tenant_id, &keys, &fhir_version.as_mime_param()],
+        )
+        .await?;
+    let mut stored = StoredViews::new();
+    for row in rows {
+        let key: String = row.get(0);
+        let table: String = row.get(1);
+        let columns: Value = row.get(2);
+        let Some(columns) = columns.as_array().map(|names| {
+            names
+                .iter()
+                .filter_map(|name| name.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        }) else {
+            continue;
+        };
+        stored.insert(
+            key,
+            StoredViewRef {
+                table: qualified_table(&table),
+                columns,
+            },
+        );
+    }
+    Ok(stored)
+}
 
 /// Runs `query` for `tenant` as one read-only statement.
+///
+/// With `use_stored_views`, a ViewDefinition that has a complete stored copy
+/// is read from it. The catalog lookup and the statement share one
+/// `REPEATABLE READ` snapshot, so a copy found complete is complete for the
+/// statement too. If a table found there is gone by the time the statement
+/// is prepared (a rebuild replaced it), the query runs again with every view
+/// compiled live.
 pub(super) async fn run_sql_query(
     pool: &Pool,
     fhir_version: FhirVersion,
     tenant: &TenantContext,
     query: NativeSqlQuery,
+    use_stored_views: bool,
 ) -> Result<QueryResult, SqlQueryError> {
     let tenant_id = tenant.tenant_id().to_string();
     let stored_version = query.filters.fhir_version.map(|v| v.as_mime_param());
     let group_tenant = tenant_id.as_str();
-    let composed = compose(
-        SqlDialect::Postgres,
-        fhir_version,
-        &tenant_id,
-        &query,
-        |refs| async move { load_group_documents(pool, group_tenant, stored_version, &refs).await },
-    )
-    .await?;
-    debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
-    trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
+    let keys: Vec<String> = query
+        .relations
+        .iter()
+        .filter_map(|relation| relation.definition_key.clone())
+        .collect();
+    // A run restricted to one stored FHIR version compiles its views in that
+    // version; the copies are compiled in the runner's.
+    let mut try_stored = use_stored_views
+        && !keys.is_empty()
+        && query.filters.fhir_version.is_none_or(|v| v == fhir_version);
 
     let secs = query.timeout.as_secs();
     let mut client = pool.get().await.map_err(|e| {
         SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
     })?;
-    let tx = client
-        .build_transaction()
-        .read_only(true)
-        .start()
-        .await
-        .map_err(|e| query_error(&e, secs))?;
-    let result = execute(
-        &tx,
-        &composed.sql,
-        composed.params,
-        query.max_rows,
-        query.timeout,
-    )
-    .await;
-    let _ = tx.rollback().await;
-    result.map_err(|e| match e {
-        Failure::Postgres(e) => query_error(&e, secs),
-        Failure::Query(e) => e,
-    })
+    loop {
+        let mut builder = client.build_transaction().read_only(true);
+        if try_stored {
+            builder = builder.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead);
+        }
+        let tx = builder.start().await.map_err(|e| query_error(&e, secs))?;
+        let stored = if try_stored {
+            match stored_views(&tx, &tenant_id, fhir_version, &keys).await {
+                Ok(stored) => stored,
+                Err(e) => {
+                    // The failed statement aborted the transaction.
+                    warn!(runner = "postgres-indb", error = %e, "stored view lookup failed; compiling every view");
+                    let _ = tx.rollback().await;
+                    try_stored = false;
+                    continue;
+                }
+            }
+        } else {
+            StoredViews::new()
+        };
+        let composed =
+            match compose(
+                SqlDialect::Postgres,
+                fhir_version,
+                &tenant_id,
+                &query,
+                &stored,
+                |refs| async move {
+                    load_group_documents(pool, group_tenant, stored_version, &refs).await
+                },
+            )
+            .await
+            {
+                Ok(composed) => composed,
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(e);
+                }
+            };
+        debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), stored = composed.used_stored, "running SQL query in the primary database");
+        trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
+
+        let used_stored = composed.used_stored;
+        let result = execute(
+            &tx,
+            &composed.sql,
+            composed.params,
+            query.max_rows,
+            query.timeout,
+        )
+        .await;
+        let _ = tx.rollback().await;
+        return match result {
+            Ok(result) => Ok(result),
+            Err(Failure::Postgres(e))
+                if used_stored && e.code() == Some(&SqlState::UNDEFINED_TABLE) =>
+            {
+                debug!(
+                    runner = "postgres-indb",
+                    "a stored view table was replaced; compiling every view"
+                );
+                try_stored = false;
+                continue;
+            }
+            Err(Failure::Postgres(e)) => Err(query_error(&e, secs)),
+            Err(Failure::Query(e)) => Err(e),
+        };
+    }
 }
 
 enum Failure {
@@ -98,7 +215,9 @@ async fn execute(
     tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
         .await?;
 
-    let statement = tx.prepare(sql).await?;
+    let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
+    let sql = format!("SELECT * FROM (\n{sql}\n) AS hfs_query_result LIMIT {limit}");
+    let statement = tx.prepare(&sql).await?;
     let mut columns = Vec::with_capacity(statement.columns().len());
     let mut column_types = Vec::with_capacity(statement.columns().len());
     for column in statement.columns() {
@@ -119,9 +238,7 @@ async fn execute(
         .iter()
         .map(|p| p.as_ref() as &(dyn ToSql + Sync))
         .collect();
-    let portal = tx.bind(&statement, &refs).await?;
-    let fetch = i32::try_from(max_rows).unwrap_or(i32::MAX).max(1);
-    let fetched = tx.query_portal(&portal, fetch).await?;
+    let fetched = tx.query(&statement, &refs).await?;
 
     let mut rows = Vec::with_capacity(fetched.len().min(max_rows));
     for row in fetched.iter().take(max_rows) {
