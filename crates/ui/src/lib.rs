@@ -46,6 +46,7 @@ mod conformance;
 mod editor;
 mod history;
 mod i18n;
+mod limits;
 mod login;
 mod lookup;
 mod navigation;
@@ -93,6 +94,7 @@ pub use conformance::{
 /// `RequestLocale` comes along because it is the only public way to build an
 /// [`I18n`].
 pub use i18n::{I18n, RequestLocale};
+pub use limits::set_request_timeout;
 
 use askama::Template;
 use axum::{
@@ -2099,6 +2101,9 @@ pub fn mount_with_conformance_source_and_runtime(
             state.clone(),
             login::require_session,
         ))
+        // Around the session gate and every handler: a UI route answers
+        // within the request timeout, as the FHIR routes do.
+        .layer(middleware::from_fn(limits::enforce_request_timeout))
         // Outside the session gate: a form posted by a page on another site
         // is refused before it can ride the browser's session or, with
         // authentication off, act for anyone who can reach the UI.
@@ -3456,6 +3461,9 @@ async fn render_json_view(
     const MAX_LINES: usize = 4_000;
     const MAX_ESTIMATED_HTML_BYTES: usize = 2 * 1024 * 1024;
 
+    let Some(_permit) = limits::cpu_permit().await else {
+        return limits::busy();
+    };
     let json_lines = match json_view::try_lines(
         &document,
         json_view::RenderOptions {
@@ -8982,7 +8990,14 @@ async fn history_diff(locale: RequestLocale, axum::Form(form): axum::Form<DiffFo
 
     // Diffing two posted documents is CPU work sized by the caller; keep it
     // off the runtime's worker threads.
-    let diff = tokio::task::spawn_blocking(move || history::diff(&from, &to, show_metadata)).await;
+    let Some(permit) = limits::cpu_permit().await else {
+        return limits::busy();
+    };
+    let diff = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        history::diff(&from, &to, show_metadata)
+    })
+    .await;
     let Ok(diff) = diff else {
         return render(HistoryDiffFragment {
             i18n,
