@@ -52,6 +52,9 @@ fn closure_count_get(system_id: &str, root_code: &str) -> Option<u32> {
 }
 
 fn closure_count_put(system_id: &str, root_code: &str, count: u32) {
+    if system_id.len() + root_code.len() > crate::backends::BACKEND_CACHE_MAX_KEY_BYTES {
+        return;
+    }
     if let Ok(mut g) = closure_count_cache().write() {
         if g.len() >= CLOSURE_COUNT_CACHE_MAX {
             return;

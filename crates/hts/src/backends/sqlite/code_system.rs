@@ -134,6 +134,11 @@ pub(super) fn lookup_response_cache_max() -> usize {
     LOOKUP_RESPONSE_CACHE_MAX
 }
 
+/// Entry bound for the caches keyed by a CodeSystem URL the caller names
+/// (version, existence, language). A URL that names no CodeSystem is cached
+/// too, so without a bound these grow with every distinct URL asked for.
+const CS_URL_CACHE_MAX: usize = 4096;
+
 // ─── Per-instance ValueSet/$validate-code response cache ────────────────────
 //
 // See [`SqliteTerminologyBackend::validate_code_response_cache`] for shape /
@@ -728,7 +733,12 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
         if let Ok(mut w) = self.cs_version_for_url_cache().write() {
-            w.insert(url.to_string(), version.clone());
+            super::bounded_cache_insert(
+                &mut *w,
+                url.to_string(),
+                version.clone(),
+                CS_URL_CACHE_MAX,
+            );
         }
         Ok(version)
     }
@@ -766,7 +776,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
         if let Ok(mut w) = self.cs_exists_cache().write() {
-            w.insert(url.to_string(), exists);
+            super::bounded_cache_insert(&mut *w, url.to_string(), exists, CS_URL_CACHE_MAX);
         }
         Ok(exists)
     }
@@ -817,7 +827,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
         if let Ok(mut w) = cs_language_cache().write() {
-            w.insert(url.to_string(), lang.clone());
+            super::bounded_cache_insert(&mut *w, url.to_string(), lang.clone(), CS_URL_CACHE_MAX);
         }
         Ok(lang)
     }
