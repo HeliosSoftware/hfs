@@ -1025,7 +1025,8 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 /*implicit=*/ false,
             )?;
             let total = filtered.len() as u32;
-            let tree = build_hierarchical_expansion(&client, filtered).await?;
+            let tree =
+                build_hierarchical_expansion(&client, filtered, req.max_expansion_size).await?;
             return Ok(ExpandResponse {
                 total: Some(total),
                 offset: None,
@@ -3647,6 +3648,7 @@ async fn find_cs_for_implicit_vs(
 async fn build_hierarchical_expansion(
     client: &tokio_postgres::Client,
     flat: Vec<ExpansionContains>,
+    max_nodes: Option<u32>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     if flat.is_empty() {
         return Ok(flat);
@@ -3705,7 +3707,7 @@ async fn build_hierarchical_expansion(
         }
     }
 
-    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children)
+    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children, max_nodes)
 }
 
 /// Write computed expansion entries into the `value_set_expansions` cache.
