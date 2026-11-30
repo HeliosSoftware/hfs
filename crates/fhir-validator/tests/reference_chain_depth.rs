@@ -66,7 +66,7 @@ fn base_chain(hops: usize) -> SchemaRegistry {
     core(&mut registry);
     for i in 0..hops {
         registry.insert_named(
-            &name(i),
+            name(i),
             schema(json!({ "kind": "resource", "type": "Patient", "base": name(i + 1) })),
         );
     }
