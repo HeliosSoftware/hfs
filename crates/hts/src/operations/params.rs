@@ -42,6 +42,65 @@ pub fn extract_parameter_array(body: &Value) -> Result<Vec<Value>, HtsError> {
     Ok(arr)
 }
 
+/// Longest scalar an operation parameter may carry, in bytes: a parameter
+/// name, a `valueXxx` string, or any string or key inside a `valueCoding`,
+/// `valueCodeableConcept` or `part`.
+pub const MAX_SCALAR_PARAM_BYTES: usize = 8 * 1024;
+
+/// Refuse a parameter list in which any scalar is longer than
+/// [`MAX_SCALAR_PARAM_BYTES`].
+///
+/// Inline resources (`valueSet`, `tx-resource`, `codeSystem`, a nested
+/// `Parameters`) are not inspected; the request body limit bounds them. A
+/// `resource` that spells a `Coding` or `CodeableConcept` is a scalar input
+/// and is inspected.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::InvalidRequest`] naming the first offending parameter.
+pub fn ensure_scalar_params_within_limit(params: &[Value]) -> Result<(), HtsError> {
+    for (index, param) in params.iter().enumerate() {
+        let name = param.get("name").and_then(|v| v.as_str());
+        if name.is_some_and(|n| n.len() > MAX_SCALAR_PARAM_BYTES) {
+            return Err(HtsError::InvalidRequest(format!(
+                "The name of parameter {index} is longer than {MAX_SCALAR_PARAM_BYTES} bytes"
+            )));
+        }
+        if has_oversized_scalar(param) {
+            return Err(HtsError::InvalidRequest(match name {
+                Some(name) => format!(
+                    "Parameter '{name}' carries a value longer than \
+                     {MAX_SCALAR_PARAM_BYTES} bytes"
+                ),
+                None => format!(
+                    "Parameter {index} carries a value longer than \
+                     {MAX_SCALAR_PARAM_BYTES} bytes"
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn has_oversized_scalar(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.len() > MAX_SCALAR_PARAM_BYTES,
+        Value::Array(items) => items.iter().any(has_oversized_scalar),
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            let exempt = key == "resource" && is_inline_resource(child);
+            key.len() > MAX_SCALAR_PARAM_BYTES || (!exempt && has_oversized_scalar(child))
+        }),
+        _ => false,
+    }
+}
+
+fn is_inline_resource(value: &Value) -> bool {
+    value
+        .get("resourceType")
+        .and_then(|v| v.as_str())
+        .is_some_and(|rt| rt != "Coding" && rt != "CodeableConcept")
+}
+
 /// Return the string value of the first parameter named `name`, or `None`.
 pub fn find_str_param(params: &[Value], name: &str) -> Option<String> {
     params
@@ -510,6 +569,104 @@ mod tests {
         let body = json!({"resourceType": "Patient"});
         let err = extract_parameter_array(&body).unwrap_err();
         assert!(matches!(err, crate::error::HtsError::InvalidRequest(_)));
+    }
+
+    fn too_long() -> String {
+        "x".repeat(MAX_SCALAR_PARAM_BYTES + 1)
+    }
+
+    fn rejection(params: &[Value]) -> String {
+        match ensure_scalar_params_within_limit(params) {
+            Err(HtsError::InvalidRequest(message)) => message,
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scalar_limit_accepts_a_value_at_the_limit() {
+        let params = vec![
+            json!({"name": "url", "valueUri": "x".repeat(MAX_SCALAR_PARAM_BYTES)}),
+            json!({"name": "activeOnly", "valueBoolean": true}),
+            json!({"name": "count", "valueInteger": 10}),
+        ];
+        assert!(ensure_scalar_params_within_limit(&params).is_ok());
+    }
+
+    #[test]
+    fn scalar_limit_rejects_a_long_string_value_and_names_the_parameter() {
+        let params = vec![
+            json!({"name": "system", "valueUri": "http://example.org"}),
+            json!({"name": "code", "valueCode": too_long()}),
+        ];
+        let message = rejection(&params);
+        assert!(message.contains("'code'"), "{message}");
+        assert!(message.len() < 200, "the value must not be echoed");
+    }
+
+    #[test]
+    fn scalar_limit_rejects_long_strings_inside_coding_concept_and_part() {
+        let coding = vec![json!({
+            "name": "coding",
+            "valueCoding": {"system": "http://example.org", "code": "a", "display": too_long()}
+        })];
+        assert!(rejection(&coding).contains("'coding'"));
+
+        let concept = vec![json!({
+            "name": "codeableConcept",
+            "valueCodeableConcept": {"coding": [{"system": too_long(), "code": "a"}]}
+        })];
+        assert!(rejection(&concept).contains("'codeableConcept'"));
+
+        let part = vec![json!({
+            "name": "property",
+            "part": [{"name": "code", "valueCode": too_long()}]
+        })];
+        assert!(rejection(&part).contains("'property'"));
+    }
+
+    #[test]
+    fn scalar_limit_rejects_a_long_name_and_a_long_key() {
+        let named = vec![json!({"name": too_long(), "valueString": "a"})];
+        assert!(rejection(&named).contains("name of parameter 0"));
+
+        let mut entry = serde_json::Map::new();
+        entry.insert("name".into(), json!("code"));
+        entry.insert(too_long(), json!("a"));
+        assert!(rejection(&[Value::Object(entry)]).contains("'code'"));
+
+        let unnamed = vec![json!({"valueString": too_long()})];
+        assert!(rejection(&unnamed).contains("Parameter 0"));
+    }
+
+    #[test]
+    fn scalar_limit_leaves_inline_resources_alone() {
+        let params = vec![
+            json!({
+                "name": "valueSet",
+                "resource": {"resourceType": "ValueSet", "description": too_long()}
+            }),
+            json!({
+                "name": "tx-resource",
+                "resource": {"resourceType": "CodeSystem", "url": too_long()}
+            }),
+            json!({
+                "name": "validation",
+                "resource": {
+                    "resourceType": "Parameters",
+                    "parameter": [{"name": "code", "valueCode": too_long()}]
+                }
+            }),
+        ];
+        assert!(ensure_scalar_params_within_limit(&params).is_ok());
+    }
+
+    #[test]
+    fn scalar_limit_inspects_a_coding_spelled_as_a_resource() {
+        let params = vec![json!({
+            "name": "coding",
+            "resource": {"resourceType": "Coding", "system": "http://example.org", "code": too_long()}
+        })];
+        assert!(rejection(&params).contains("'coding'"));
     }
 
     #[test]

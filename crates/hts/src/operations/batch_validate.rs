@@ -202,6 +202,7 @@ pub(crate) async fn process_vs_batch_validate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
+    super::params::ensure_scalar_params_within_limit(&params)?;
     // A batch-level VCL `url` is translated once into the principal ValueSet
     // that every item validates against.
     let principal_vs = match find_str_param(&params, "url").filter(|u| crate::vcl::is_vcl_url(u)) {

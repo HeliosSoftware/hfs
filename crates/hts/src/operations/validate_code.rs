@@ -2205,6 +2205,7 @@ pub(crate) async fn process_validate_code<B: TerminologyBackend>(
     state: &AppState<B>,
     mut params: Vec<Value>,
 ) -> Result<Value, HtsError> {
+    super::params::ensure_scalar_params_within_limit(&params)?;
     // `url=X|V` (or the `system` alias) is validated as `X` + `version=V`
     // (#2122). Done before the cache key so both spellings share one entry.
     split_versioned_canonical(&mut params, "url", "version");
@@ -4148,6 +4149,7 @@ async fn process_vs_validate_code_selected<B: TerminologyBackend>(
     params: Vec<Value>,
     instance: Option<&Value>,
 ) -> Result<Value, HtsError> {
+    super::params::ensure_scalar_params_within_limit(&params)?;
     // ── Handler-level response cache (VS path) ───────────────────────────────
     // The VS validate-code handler is dominated by pre-call helpers that hit
     // the DB even when no work is needed:

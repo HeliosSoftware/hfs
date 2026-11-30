@@ -1519,6 +1519,7 @@ async fn process_expand_target<B: TerminologyBackend>(
     params: Vec<Value>,
     instance: Option<&InstanceValueSet>,
 ) -> Result<Bytes, HtsError> {
+    super::params::ensure_scalar_params_within_limit(&params)?;
     // A VCL implicit-ValueSet `url` becomes an inline `valueSet` before any
     // cache key is computed, so the keys hash the translated body and the
     // `url|version` split / negative cache never see the VCL expression.
