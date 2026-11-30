@@ -409,6 +409,13 @@ pub struct ExportRequest {
     /// CompartmentDefinition that decides Patient-compartment membership.
     #[serde(default = "helios_fhir::FhirVersion::default_enabled")]
     pub fhir_version: helios_fhir::FhirVersion,
+
+    /// The launch patient the kick-off was confined to, when the token that
+    /// started the job read any of its types through a `patient/` scope.
+    /// `None` for a job started without that confinement, and for a job
+    /// stored before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confined_to_patient: Option<String>,
 }
 
 fn default_batch_size() -> u32 {
@@ -434,7 +441,19 @@ impl ExportRequest {
             batch_size: default_batch_size(),
             output_format: default_output_format(),
             fhir_version: helios_fhir::FhirVersion::default_enabled(),
+            confined_to_patient: None,
         }
+    }
+
+    /// The launch patient a stored, serialized request records as its
+    /// confinement ([`confined_to_patient`](Self::confined_to_patient)).
+    /// `None` when the request records none or cannot be read.
+    pub fn confined_patient_in(request_json: &str) -> Option<String> {
+        serde_json::from_str::<Value>(request_json)
+            .ok()?
+            .get("confined_to_patient")?
+            .as_str()
+            .map(str::to_string)
     }
 
     /// Sets the FHIR version the export runs against.
@@ -858,6 +877,8 @@ pub struct ExportJobMetadata {
     pub level: ExportLevel,
     /// Subject of the principal that owns the job.
     pub owner_subject: Option<String>,
+    /// The launch patient the kick-off was confined to, if it was.
+    pub confined_to_patient: Option<String>,
     /// Server wall-clock frozen at kickoff.
     pub transaction_time: DateTime<Utc>,
     /// Time the job completed.
@@ -879,6 +900,8 @@ pub struct ExportFileMetadata {
     pub line_count: u64,
     /// Subject of the principal that owns the job.
     pub job_owner_subject: Option<String>,
+    /// The launch patient the job's kick-off was confined to, if it was.
+    pub job_confined_to_patient: Option<String>,
 }
 
 /// A reference to an expired export job, for the cleanup task.

@@ -218,12 +218,14 @@ pub struct CleanupConfig {
     pub interval: Duration,
 }
 
-/// Who submitted a job: its tenant, and the subject of the principal that
-/// started it when auth was on.
+/// Who submitted a job and what it was authorized to read: its tenant, the
+/// subject of the principal that started it when auth was on, and the
+/// resource types its subjects read when the job recorded them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct JobOwner {
     tenant_id: String,
     subject: Option<String>,
+    read_types: Option<Vec<String>>,
 }
 
 impl From<String> for JobOwner {
@@ -231,6 +233,7 @@ impl From<String> for JobOwner {
         Self {
             tenant_id,
             subject: None,
+            read_types: None,
         }
     }
 }
@@ -432,12 +435,14 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
 
         let job_id = Uuid::new_v4().to_string();
         let submitted_at = Utc::now();
+        let read_types = task.work.read_resource_types();
 
         self.job_tenants.insert(
             job_id.clone(),
             JobOwner {
                 tenant_id: task.tenant.tenant_id().as_str().to_string(),
                 subject: task.owner_subject.clone(),
+                read_types: Some(read_types.clone()),
             },
         );
 
@@ -567,6 +572,7 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
                             completed_at,
                             client_tracking_id: task.client_tracking_id.clone(),
                             owner_subject: task.owner_subject.clone(),
+                            read_types: Some(read_types.clone()),
                         };
                         if let Err(e) = sink.persist_completion(&jid, &manifest) {
                             // Degrade to pre-fix behaviour: the job still
@@ -663,6 +669,13 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
             .get(job_id)
             .filter(|owner| owner.tenant_id == tenant_id)
             .and_then(|owner| owner.subject.clone())
+    }
+
+    fn read_types(&self, tenant_id: &str, job_id: &str) -> Option<Vec<String>> {
+        self.job_tenants
+            .get(job_id)
+            .filter(|owner| owner.tenant_id == tenant_id)
+            .and_then(|owner| owner.read_types.clone())
     }
 
     fn get_status(&self, tenant_id: &str, job_id: &str) -> Option<JobStatus> {
@@ -843,6 +856,7 @@ fn rehydrate_completed_jobs<Sink: ExportSink>(
             JobOwner {
                 tenant_id: manifest.tenant_id.clone(),
                 subject: manifest.owner_subject.clone(),
+                read_types: manifest.read_types.clone(),
             },
         );
         jobs.insert(
@@ -3180,6 +3194,7 @@ mod tests {
             completed_at: Utc::now(),
             client_tracking_id: None,
             owner_subject: None,
+            read_types: None,
         }
     }
 
