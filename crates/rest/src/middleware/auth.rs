@@ -8,11 +8,14 @@
 //! 2. [`authz_middleware`] — Checks the [`Principal`]'s SMART scopes against
 //!    the requested FHIR operation. Returns 403 for insufficient scopes.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::{
     Json,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -83,6 +86,229 @@ fn is_exempt_path(path: &str) -> bool {
     EXEMPT_PATHS.contains(&path)
 }
 
+/// The span over which one peer's failed authentications are counted.
+const FAILED_AUTH_WINDOW: Duration = Duration::from_secs(60);
+
+/// Failed authentications from one peer that are logged and audited in full
+/// per [`FAILED_AUTH_WINDOW`]. The rest of the window's failures are counted
+/// and reported as one summary.
+const FAILED_AUTH_REPORTED_PER_WINDOW: u32 = 10;
+
+/// Most peers tracked at once. Past it, a peer not yet tracked shares the
+/// [`FAILED_AUTH_OVERFLOW_SOURCE`] budget, so inventing source addresses
+/// neither grows the map nor buys a fresh budget each.
+const FAILED_AUTH_MAX_PEERS: usize = 4096;
+
+/// An IPv6 peer is tracked by its network of this many bits, as a client is
+/// normally given at least that much and can send from any address in it.
+const FAILED_AUTH_IPV6_PREFIX: u8 = 64;
+
+/// How often a full map is scanned for peers whose window has closed.
+const FAILED_AUTH_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The source a failure is counted under when the map is full.
+const FAILED_AUTH_OVERFLOW_SOURCE: &str = "other peers";
+
+/// The source a failure is counted under when the server records no peer
+/// address for the request.
+const FAILED_AUTH_UNKNOWN_SOURCE: &str = "unknown peer";
+
+/// One source's failed authentications in its current window.
+struct PeerFailures {
+    window_start: Instant,
+    reported: u32,
+    suppressed: u64,
+}
+
+/// What to do about one failed authentication.
+#[derive(Debug, PartialEq, Eq)]
+struct FailureReport {
+    /// What the failure was counted under: the peer address (an IPv6 one as
+    /// its network), or one of the shared sources.
+    source: String,
+    /// Whether this failure is logged and audited in full.
+    report: bool,
+    /// Whether this is the first failure of the window left unreported.
+    suppression_starts: bool,
+    /// Failures from this source left unreported in its previous window.
+    suppressed_earlier: u64,
+    /// Failures left unreported from sources that are no longer tracked.
+    suppressed_evicted: u64,
+}
+
+/// Bounds the log lines and audit records failed authentication produces.
+///
+/// Each source gets [`FAILED_AUTH_REPORTED_PER_WINDOW`] full reports per
+/// [`FAILED_AUTH_WINDOW`]; further failures are only counted. The count is
+/// handed back with the source's first failure after the window closes, or,
+/// when the source was dropped from a full map first, with the next reported
+/// failure from any source.
+struct FailedAuthThrottle {
+    peers: HashMap<String, PeerFailures>,
+    evicted_suppressed: u64,
+    last_prune: Option<Instant>,
+}
+
+impl FailedAuthThrottle {
+    fn new() -> Self {
+        Self {
+            peers: HashMap::new(),
+            evicted_suppressed: 0,
+            last_prune: None,
+        }
+    }
+
+    /// Counts one failed authentication from `peer` at `now`.
+    fn note(&mut self, peer: Option<IpAddr>, now: Instant) -> FailureReport {
+        let mut source = match peer {
+            Some(ip) => crate::extractors::rate_limit_peer(ip, FAILED_AUTH_IPV6_PREFIX).to_string(),
+            None => FAILED_AUTH_UNKNOWN_SOURCE.to_string(),
+        };
+        if self.peers.len() >= FAILED_AUTH_MAX_PEERS && !self.peers.contains_key(&source) {
+            if self
+                .last_prune
+                .is_none_or(|at| now.duration_since(at) >= FAILED_AUTH_PRUNE_INTERVAL)
+            {
+                self.prune(now);
+            }
+            if self.peers.len() >= FAILED_AUTH_MAX_PEERS {
+                source = FAILED_AUTH_OVERFLOW_SOURCE.to_string();
+            }
+        }
+
+        let failures = self.peers.entry(source.clone()).or_insert(PeerFailures {
+            window_start: now,
+            reported: 0,
+            suppressed: 0,
+        });
+        let mut suppressed_earlier = 0;
+        if now.duration_since(failures.window_start) >= FAILED_AUTH_WINDOW {
+            suppressed_earlier = failures.suppressed;
+            *failures = PeerFailures {
+                window_start: now,
+                reported: 0,
+                suppressed: 0,
+            };
+        }
+
+        if failures.reported < FAILED_AUTH_REPORTED_PER_WINDOW {
+            failures.reported += 1;
+            FailureReport {
+                source,
+                report: true,
+                suppression_starts: false,
+                suppressed_earlier,
+                suppressed_evicted: std::mem::take(&mut self.evicted_suppressed),
+            }
+        } else {
+            failures.suppressed = failures.suppressed.saturating_add(1);
+            FailureReport {
+                source,
+                report: false,
+                suppression_starts: failures.suppressed == 1,
+                suppressed_earlier: 0,
+                suppressed_evicted: 0,
+            }
+        }
+    }
+
+    /// Drops the sources whose window has closed, keeping the count of the
+    /// failures they left unreported.
+    fn prune(&mut self, now: Instant) {
+        let mut evicted: u64 = 0;
+        self.peers.retain(|_, failures| {
+            let open = now.duration_since(failures.window_start) < FAILED_AUTH_WINDOW;
+            if !open {
+                evicted = evicted.saturating_add(failures.suppressed);
+            }
+            open
+        });
+        self.evicted_suppressed = self.evicted_suppressed.saturating_add(evicted);
+        self.last_prune = Some(now);
+    }
+}
+
+/// The failed-authentication counts, shared by every route the auth
+/// middleware guards.
+static FAILED_AUTH: LazyLock<Mutex<FailedAuthThrottle>> =
+    LazyLock::new(|| Mutex::new(FailedAuthThrottle::new()));
+
+/// Logs and audits one failed authentication, within the peer's budget.
+///
+/// The first [`FAILED_AUTH_REPORTED_PER_WINDOW`] failures from a peer in a
+/// [`FAILED_AUTH_WINDOW`] each write an AuditEvent with outcome `8` (unless
+/// the path is excluded from auditing) and, for anything but a missing
+/// header, a `warn!` line. Later ones in the window are counted, logged at
+/// `debug!`, and reported as one summary line and one summary AuditEvent
+/// once the window has closed.
+async fn report_auth_failure(
+    auth_state: &AuthMiddlewareState,
+    peer: Option<IpAddr>,
+    path: &str,
+    method: &str,
+    err: &AuthError,
+) {
+    let report = FAILED_AUTH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .note(peer, Instant::now());
+
+    if report.suppressed_earlier > 0 {
+        record_suppressed_failures(auth_state, report.suppressed_earlier, &report.source).await;
+    }
+    if report.suppressed_evicted > 0 {
+        record_suppressed_failures(
+            auth_state,
+            report.suppressed_evicted,
+            "peers that are no longer tracked",
+        )
+        .await;
+    }
+
+    if !report.report {
+        if report.suppression_starts {
+            warn!(
+                peer = %report.source,
+                window_secs = FAILED_AUTH_WINDOW.as_secs(),
+                "Repeated authentication failures: further ones from this peer are counted, \
+                 not logged or audited one by one, until the window closes"
+            );
+        }
+        debug!(error = %err, path = %path, peer = %report.source, "Authentication failed");
+        return;
+    }
+
+    if !matches!(err, AuthError::MissingToken) {
+        warn!(error = %err, path = %path, "Authentication failed");
+    }
+    if !auth_state.audit_exclusion_filter.is_excluded(path, method) {
+        let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
+            .action(AuditAction::Execute)
+            .outcome("8")
+            .outcome_desc(err.to_string())
+            .build();
+        auth_state.audit_sink.record(event).await;
+    }
+}
+
+/// Writes the one log line and the one AuditEvent that stand for `count`
+/// failed authentications from `source` that were not reported one by one.
+async fn record_suppressed_failures(auth_state: &AuthMiddlewareState, count: u64, source: &str) {
+    warn!(
+        count,
+        peer = %source,
+        "Authentication failures that were not logged or audited one by one"
+    );
+    let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
+        .action(AuditAction::Execute)
+        .outcome("8")
+        .outcome_desc(format!(
+            "{count} further failed authentications from {source} were not recorded individually"
+        ))
+        .build();
+    auth_state.audit_sink.record(event).await;
+}
+
 /// The bearer a web-UI session stands for, when this request carries a valid
 /// session cookie, sessions are configured, and the request is not cross-site
 /// (issue #1449). `None` otherwise — including when the session's access
@@ -119,6 +345,10 @@ pub async fn auth_middleware(
 ) -> Response {
     let path = request.uri().path().to_string();
     let method = request.method().to_string();
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
 
     // Skip auth for exempt paths
     if is_exempt_path(&path) {
@@ -154,17 +384,7 @@ pub async fn auth_middleware(
     let auth_header = match auth_header {
         Some(h) => h,
         None => {
-            if !auth_state
-                .audit_exclusion_filter
-                .is_excluded(&path, &method)
-            {
-                let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
-                    .action(AuditAction::Execute)
-                    .outcome("8")
-                    .outcome_desc(AuthError::MissingToken.to_string())
-                    .build();
-                auth_state.audit_sink.record(event).await;
-            }
+            report_auth_failure(&auth_state, peer, &path, &method, &AuthError::MissingToken).await;
             return unauthorized_response("Missing Authorization header");
         }
     };
@@ -195,18 +415,7 @@ pub async fn auth_middleware(
             next.run(request).await
         }
         Err(err) => {
-            warn!(error = %err, path = %path, "Authentication failed");
-            if !auth_state
-                .audit_exclusion_filter
-                .is_excluded(&path, &method)
-            {
-                let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
-                    .action(AuditAction::Execute)
-                    .outcome("8")
-                    .outcome_desc(err.to_string())
-                    .build();
-                auth_state.audit_sink.record(event).await;
-            }
+            report_auth_failure(&auth_state, peer, &path, &method, &err).await;
             unauthorized_response(&err.to_string())
         }
     }
@@ -1501,5 +1710,133 @@ mod tests {
             extract_operation_for_routing("/acme/Patient/_search", "POST", true).unwrap();
         assert_eq!(rt, "Patient");
         assert_eq!(op, FhirOperation::Search);
+    }
+
+    fn peer(ip: &str) -> Option<IpAddr> {
+        Some(ip.parse().unwrap())
+    }
+
+    /// A flood from one peer is reported in full only up to the budget; the
+    /// rest is counted, and the first uncounted failure says so once.
+    #[test]
+    fn failed_auth_from_one_peer_is_reported_up_to_the_budget() {
+        let mut throttle = FailedAuthThrottle::new();
+        let now = Instant::now();
+        let reports: Vec<FailureReport> = (0..300)
+            .map(|_| throttle.note(peer("203.0.113.7"), now))
+            .collect();
+
+        let budget = FAILED_AUTH_REPORTED_PER_WINDOW as usize;
+        assert_eq!(reports.iter().filter(|r| r.report).count(), budget);
+        assert!(reports[..budget].iter().all(|r| r.report));
+        assert_eq!(reports.iter().filter(|r| r.suppression_starts).count(), 1);
+        assert!(reports[budget].suppression_starts);
+        assert!(reports.iter().all(|r| r.source == "203.0.113.7"));
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.suppressed_earlier == 0 && r.suppressed_evicted == 0)
+        );
+    }
+
+    /// One peer spending its budget leaves another's untouched.
+    #[test]
+    fn failed_auth_budgets_are_per_peer() {
+        let mut throttle = FailedAuthThrottle::new();
+        let now = Instant::now();
+        for _ in 0..50 {
+            throttle.note(peer("203.0.113.7"), now);
+        }
+        assert!(!throttle.note(peer("203.0.113.7"), now).report);
+        assert!(throttle.note(peer("203.0.113.8"), now).report);
+    }
+
+    /// The first failure after the window closes is reported again and
+    /// carries the count the closed window left unreported, once.
+    #[test]
+    fn failed_auth_summary_follows_the_closed_window() {
+        let mut throttle = FailedAuthThrottle::new();
+        let start = Instant::now();
+        for _ in 0..(FAILED_AUTH_REPORTED_PER_WINDOW + 25) {
+            throttle.note(peer("203.0.113.7"), start);
+        }
+
+        let still_open = start + FAILED_AUTH_WINDOW - Duration::from_secs(1);
+        let report = throttle.note(peer("203.0.113.7"), still_open);
+        assert!(!report.report);
+        assert_eq!(report.suppressed_earlier, 0);
+
+        let closed = start + FAILED_AUTH_WINDOW;
+        let report = throttle.note(peer("203.0.113.7"), closed);
+        assert!(report.report);
+        assert_eq!(report.suppressed_earlier, 26);
+
+        let report = throttle.note(peer("203.0.113.7"), closed);
+        assert!(report.report);
+        assert_eq!(report.suppressed_earlier, 0);
+    }
+
+    /// Addresses in one IPv6 /64 share a budget; a request with no recorded
+    /// peer is counted under the shared unknown source.
+    #[test]
+    fn failed_auth_source_is_the_ipv6_network_or_the_unknown_peer() {
+        let mut throttle = FailedAuthThrottle::new();
+        let now = Instant::now();
+        let first = throttle.note(peer("2001:db8:1:2::1"), now);
+        let second = throttle.note(peer("2001:db8:1:2:ffff::9"), now);
+        assert_eq!(first.source, "2001:db8:1:2::");
+        assert_eq!(second.source, first.source);
+        assert_eq!(throttle.peers.len(), 1);
+
+        assert_eq!(throttle.note(None, now).source, FAILED_AUTH_UNKNOWN_SOURCE);
+    }
+
+    /// A full map does not grow: a new peer is counted under the shared
+    /// overflow source while every tracked window is still open.
+    #[test]
+    fn failed_auth_tracks_a_bounded_number_of_peers() {
+        let mut throttle = FailedAuthThrottle::new();
+        let now = Instant::now();
+        for i in 0..FAILED_AUTH_MAX_PEERS as u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            assert!(throttle.note(Some(ip), now).report);
+        }
+        assert_eq!(throttle.peers.len(), FAILED_AUTH_MAX_PEERS);
+
+        let mut reported = 0;
+        for i in 0..1000u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000 + i));
+            let report = throttle.note(Some(ip), now);
+            assert_eq!(report.source, FAILED_AUTH_OVERFLOW_SOURCE);
+            reported += usize::from(report.report);
+        }
+        assert_eq!(reported, FAILED_AUTH_REPORTED_PER_WINDOW as usize);
+        assert_eq!(throttle.peers.len(), FAILED_AUTH_MAX_PEERS + 1);
+    }
+
+    /// Once the tracked windows have closed, a full map is emptied to admit a
+    /// new peer, and the failures the dropped peers left unreported are handed
+    /// to the next reported failure.
+    #[test]
+    fn failed_auth_prune_keeps_the_unreported_count() {
+        let mut throttle = FailedAuthThrottle::new();
+        let start = Instant::now();
+        for i in 0..FAILED_AUTH_MAX_PEERS as u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            throttle.note(Some(ip), start);
+        }
+        for _ in 0..(FAILED_AUTH_REPORTED_PER_WINDOW + 4) {
+            throttle.note(peer("10.0.0.0"), start);
+        }
+
+        let later = start + FAILED_AUTH_WINDOW;
+        let report = throttle.note(peer("198.51.100.1"), later);
+        assert_eq!(report.source, "198.51.100.1");
+        assert!(report.report);
+        assert_eq!(report.suppressed_evicted, 5);
+        assert_eq!(throttle.peers.len(), 1);
+
+        let report = throttle.note(peer("198.51.100.2"), later);
+        assert_eq!(report.suppressed_evicted, 0);
     }
 }
