@@ -239,6 +239,11 @@ pub struct EvaluationContext {
     /// records. `resolve()` matches a `#id` reference only against what this
     /// record contains, never against another record's contained resources.
     pub(crate) resolution_root: Option<(Option<String>, Option<String>)>,
+
+    /// The record being evaluated, kept when [`Self::set_resolution_scope`]
+    /// widened `resources` to a pool. `%resource`, `%context` and
+    /// `%rootResource` answer with it, so they never return the pool.
+    pub(crate) root_record: Option<Arc<EvaluationResult>>,
 }
 
 impl Clone for EvaluationContext {
@@ -261,6 +266,7 @@ impl Clone for EvaluationContext {
             terminology_session: Arc::clone(&self.terminology_session), // Share cache and budget across clones
             debug_tracer: self.debug_tracer.clone(), // Share the same tracer across clones
             resolution_root: self.resolution_root.clone(),
+            root_record: self.root_record.clone(),
         }
     }
 }
@@ -330,6 +336,7 @@ impl EvaluationContext {
             terminology_session: Arc::default(),
             debug_tracer: None,
             resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -368,6 +375,7 @@ impl EvaluationContext {
             terminology_session: Arc::default(),
             debug_tracer: None,
             resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -401,6 +409,7 @@ impl EvaluationContext {
             terminology_session: Arc::default(),
             debug_tracer: None,
             resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -523,10 +532,10 @@ impl EvaluationContext {
     ///
     /// This swaps the (`Arc`-shared) set of resources that `resolve()` searches —
     /// see [`crate::resolve_function`] — **without** changing `this`, the FHIR
-    /// version, or `%context` / `%resource` / `%rootResource` semantics. Those all
-    /// derive from `this` (with `resources[0]` used only as a fallback when `this`
-    /// is `None`), so callers that have already set `this` to the resource under
-    /// evaluation can widen the resolution pool freely.
+    /// version, or `%context` / `%resource` / `%rootResource`. The record the
+    /// context was built on is kept aside the first time the pool is widened,
+    /// and those three variables answer with it, so only `resolve()` reads the
+    /// pool.
     ///
     /// SQL-on-FHIR uses this to expose the *entire input bundle* so that
     /// `Reference.resolve()` can reach sibling resources elsewhere in the bundle,
@@ -535,6 +544,12 @@ impl EvaluationContext {
     /// (and per-iteration) contexts SOF creates, and it survives `Clone` into
     /// lambda/child contexts.
     pub fn set_resolution_scope(&mut self, resources: Arc<Vec<FhirResource>>) {
+        if self.root_record.is_none() {
+            self.root_record = self
+                .resources
+                .first()
+                .map(|record| Arc::new(convert_resource_to_result(record)));
+        }
         if self.resolution_root.is_none() {
             self.resolution_root = self.resources.first().map(|record| {
                 let EvaluationResult::Object { map, .. } = record.to_evaluation_result() else {
@@ -556,6 +571,36 @@ impl EvaluationContext {
     /// resources.
     pub fn inherit_resolution_root(&mut self, parent: &EvaluationContext) {
         self.resolution_root = parent.resolution_root.clone();
+        self.root_record = parent.root_record.clone();
+    }
+
+    /// The record a leading type name (`Patient.name`) is matched against
+    /// when no `this` is set: the record under evaluation, or the first of
+    /// `resources` when no resolution pool replaced them. Call only when one
+    /// of the two exists.
+    fn leading_resource_value(&self) -> EvaluationResult {
+        match &self.root_record {
+            Some(record) => record.as_ref().clone(),
+            None => convert_resource_to_result(&self.resources[0]),
+        }
+    }
+
+    /// The value of `%resource`, `%context` and `%rootResource`: the record
+    /// under evaluation. Without a widened resolution pool that is what
+    /// `resources` holds.
+    fn root_resource_value(&self) -> EvaluationResult {
+        if let Some(record) = &self.root_record {
+            return record.as_ref().clone();
+        }
+        match self.resources.as_slice() {
+            [] => EvaluationResult::Empty,
+            [only] => convert_resource_to_result(only),
+            several => EvaluationResult::Collection {
+                items: several.iter().map(convert_resource_to_result).collect(),
+                has_undefined_order: false,
+                type_info: None,
+            },
+        }
     }
 
     /// Sets a variable in the context to a string value
@@ -679,6 +724,7 @@ impl EvaluationContext {
             terminology_session: Arc::clone(&self.terminology_session), // Share cache and budget with child
             debug_tracer: self.debug_tracer.clone(),                    // Share tracer with child
             resolution_root: self.resolution_root.clone(),
+            root_record: self.root_record.clone(),
         }
     }
 
@@ -704,6 +750,7 @@ impl EvaluationContext {
             terminology_session: Arc::clone(&self.terminology_session),
             debug_tracer: None,
             resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -996,7 +1043,7 @@ pub fn evaluate(
                     return Ok(this_item.clone());
                 }
             } else if !context.resources.is_empty() {
-                let global_context_item = convert_resource_to_result(&context.resources[0]);
+                let global_context_item = context.leading_resource_value();
                 if let EvaluationResult::Object { map: obj_map, .. } = &global_context_item
                     && let Some(EvaluationResult::String(ctx_type, _, _)) =
                         obj_map.get("resourceType")
@@ -1023,19 +1070,7 @@ pub fn evaluate(
                 // Use evaluate_with_context to properly thread context through the expression
                 // If no current_item and we have resources, pass the resource as current_item
                 if current_item.is_none() && !context.resources.is_empty() {
-                    let resource = if context.resources.len() == 1 {
-                        convert_resource_to_result(&context.resources[0])
-                    } else {
-                        EvaluationResult::Collection {
-                            items: context
-                                .resources
-                                .iter()
-                                .map(convert_resource_to_result)
-                                .collect(),
-                            has_undefined_order: false,
-                            type_info: None,
-                        }
-                    };
+                    let resource = context.root_resource_value();
                     let (result, _updated_context) =
                         evaluate_with_context(expr, context.clone(), Some(&resource))?;
                     return Ok(result);
@@ -1639,7 +1674,7 @@ fn evaluate_with_context(
         let global_context_item = if let Some(this_item) = context.this.as_deref() {
             this_item.clone()
         } else if !context.resources.is_empty() {
-            convert_resource_to_result(&context.resources[0])
+            context.leading_resource_value()
         } else if let Some(current) = current_item {
             // Also check current_item if no resources in context
             current.clone()
@@ -1803,21 +1838,7 @@ fn evaluate_term(
                     this_context.clone()
                 } else {
                     // Return the default context if None
-                    if context.resources.is_empty() {
-                        EvaluationResult::Empty
-                    } else if context.resources.len() == 1 {
-                        convert_resource_to_result(&context.resources[0])
-                    } else {
-                        EvaluationResult::Collection {
-                            items: context
-                                .resources
-                                .iter()
-                                .map(convert_resource_to_result)
-                                .collect(),
-                            has_undefined_order: false, // Resources in context are typically ordered
-                            type_info: None,
-                        }
-                    }
+                    context.root_resource_value()
                 }); // Close Ok() here
             }
 
@@ -1826,25 +1847,9 @@ fn evaluate_term(
                 if let Some(var_name) = name.strip_prefix('%') {
                     if var_name == "context" || var_name == "resource" || var_name == "rootResource"
                     {
-                        // Return %context / %resource / %rootResource value. In this
-                        // engine all three resolve to the resource(s) in scope: the
-                        // root resource being evaluated.
-                        // Correctly wrap the entire conditional result in Ok()
-                        return Ok(if context.resources.is_empty() {
-                            EvaluationResult::Empty
-                        } else if context.resources.len() == 1 {
-                            convert_resource_to_result(&context.resources[0])
-                        } else {
-                            EvaluationResult::Collection {
-                                items: context
-                                    .resources
-                                    .iter()
-                                    .map(convert_resource_to_result)
-                                    .collect(),
-                                has_undefined_order: false, // Resources in context are typically ordered
-                                type_info: None,
-                            }
-                        });
+                        // In this engine all three resolve to the root
+                        // resource being evaluated.
+                        return Ok(context.root_resource_value());
                     } else if var_name == "ucum" {
                         // Return %ucum system variable - the UCUM system URI
                         return Ok(EvaluationResult::string(
@@ -1893,21 +1898,7 @@ fn evaluate_term(
                     Some(this_item) => std::borrow::Cow::Borrowed(this_item),
                     None => std::borrow::Cow::Owned({
                         // Fallback to resources if context.this is also None
-                        if context.resources.is_empty() {
-                            EvaluationResult::Empty
-                        } else if context.resources.len() == 1 {
-                            convert_resource_to_result(&context.resources[0])
-                        } else {
-                            EvaluationResult::Collection {
-                                items: context
-                                    .resources
-                                    .iter()
-                                    .map(convert_resource_to_result)
-                                    .collect(),
-                                has_undefined_order: false, // Resources in context are typically ordered
-                                type_info: None,
-                            }
-                        }
+                        context.root_resource_value()
                     }),
                 },
             };
@@ -1976,23 +1967,9 @@ fn evaluate_term(
         Term::ExternalConstant(name) => {
             // Look up external constant in the context
             // Special handling for %context / %resource / %rootResource — all
-            // resolve to the resource(s) currently in scope.
+            // resolve to the root resource being evaluated.
             if name == "context" || name == "resource" || name == "rootResource" {
-                Ok(if context.resources.is_empty() {
-                    EvaluationResult::Empty
-                } else if context.resources.len() == 1 {
-                    convert_resource_to_result(&context.resources[0])
-                } else {
-                    EvaluationResult::Collection {
-                        items: context
-                            .resources
-                            .iter()
-                            .map(convert_resource_to_result)
-                            .collect(),
-                        has_undefined_order: false, // Resources in context are typically ordered
-                        type_info: None,
-                    }
-                }) // Correctly placed Ok() wrapping
+                Ok(context.root_resource_value())
             } else if name == "ucum" {
                 // Return %ucum system variable - the UCUM system URI
                 Ok(EvaluationResult::string(
@@ -2072,19 +2049,7 @@ fn evaluate_term_with_context(
                 item.clone()
             } else if !context.resources.is_empty() {
                 // Use resources from current context
-                if context.resources.len() == 1 {
-                    convert_resource_to_result(&context.resources[0])
-                } else {
-                    EvaluationResult::Collection {
-                        items: context
-                            .resources
-                            .iter()
-                            .map(convert_resource_to_result)
-                            .collect(),
-                        has_undefined_order: false,
-                        type_info: None,
-                    }
-                }
+                context.root_resource_value()
             } else {
                 // No resources available
                 EvaluationResult::Empty
