@@ -124,6 +124,11 @@ impl SubscriptionEngine {
             .with_event_history_size(config.event_history_size),
         );
         let evaluator = EventEvaluator::new(Arc::clone(&topic_registry), Arc::clone(&manager));
+        if !config.allow_private_endpoints && crate::channels::egress::proxy_is_set() {
+            warn!(
+                "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: rest-hook and FHIR Messaging deliveries go through that proxy, which resolves the endpoint's name. An endpoint whose name resolves here only to loopback or private addresses is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: have the proxy refuse internal destinations"
+            );
+        }
         let rest_hook_channel = Arc::new(
             RestHookChannel::new().with_private_endpoints_allowed(config.allow_private_endpoints),
         );

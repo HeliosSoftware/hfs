@@ -624,6 +624,14 @@ to an inward address, has nothing to connect to. Set
 test fixtures or a Data Provider served from `127.0.0.1`; for a provider
 inside your own network, list its origin instead.
 
+When `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set, these requests go
+through that proxy and the proxy resolves the host name. HFS then resolves the
+name itself before each request, and before following a redirect to another
+host, and refuses it when it resolves only to such addresses. It cannot check
+what the proxy resolves: a name only the proxy can resolve, or one that
+answers differently the second time, is the proxy's to refuse, and startup
+logs a `warn` saying so. The proxy's own host may be on a private address.
+
 HFS publishes the public half of that key at
 `GET /.well-known/bulk-submit-jwks.json`, which needs no authentication. A
 recipient's authorization server can register that URL as the client's
