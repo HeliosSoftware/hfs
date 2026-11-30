@@ -6,7 +6,16 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::error::HtsError;
 use crate::types::ExpansionContains;
+
+/// Deepest tree [`nest_expansion`] builds, in levels below a root.
+///
+/// The builder, the walkers over `contains` and the serializer all recurse
+/// once per level, so the depth of the stored hierarchy would otherwise set
+/// the stack they need. Published terminologies stay far below this: SNOMED CT
+/// is under 30 levels deep.
+pub(crate) const MAX_HIERARCHY_DEPTH: usize = 256;
 
 /// `(system_url, code, resolved_version)`.
 /// The same code in different CodeSystem versions is a distinct tree node.
@@ -29,10 +38,13 @@ pub(crate) type ConceptKey = (String, String, Option<String>);
 ///
 /// Roots and every level of children are sorted by code so the tree order is
 /// deterministic regardless of edge storage order.
+///
+/// A hierarchy deeper than [`MAX_HIERARCHY_DEPTH`] is refused with
+/// [`HtsError::TooCostly`].
 pub(crate) fn nest_expansion(
     flat: Vec<ExpansionContains>,
     parent_to_children: &HashMap<ConceptKey, Vec<ConceptKey>>,
-) -> Vec<ExpansionContains> {
+) -> Result<Vec<ExpansionContains>, HtsError> {
     let has_parent: HashSet<&ConceptKey> = parent_to_children.values().flatten().collect();
 
     let mut ordered: Vec<ConceptKey> = flat
@@ -55,7 +67,7 @@ pub(crate) fn nest_expansion(
     let mut path = HashSet::new();
 
     for key in ordered.iter().filter(|k| !has_parent.contains(k)) {
-        let tree = build_subtree(key, &items_map, parent_to_children, &mut path);
+        let tree = build_subtree(key, &items_map, parent_to_children, &mut path)?;
         collect_keys(&tree, &mut placed);
         roots.push(tree);
     }
@@ -71,7 +83,7 @@ pub(crate) fn nest_expansion(
             &items_map,
             parent_to_children,
             &mut path,
-        ));
+        )?);
     }
 
     roots.sort_by(|a, b| {
@@ -80,7 +92,7 @@ pub(crate) fn nest_expansion(
             .then_with(|| a.system.cmp(&b.system))
             .then_with(|| a.version.cmp(&b.version))
     });
-    roots
+    Ok(roots)
 }
 
 /// Build the node for `key` with all its nested children.
@@ -89,14 +101,23 @@ pub(crate) fn nest_expansion(
 /// closes a cycle and is skipped. The guard is path-local rather than a global
 /// visited set because these are poly-hierarchies: one concept legitimately
 /// nests under each of its parents.
+///
+/// `path` is also the depth of `key`: the walk stops with
+/// [`HtsError::TooCostly`] before it goes below [`MAX_HIERARCHY_DEPTH`].
 fn build_subtree(
     key: &ConceptKey,
     items_map: &HashMap<ConceptKey, ExpansionContains>,
     parent_to_children: &HashMap<ConceptKey, Vec<ConceptKey>>,
     path: &mut HashSet<ConceptKey>,
-) -> ExpansionContains {
+) -> Result<ExpansionContains, HtsError> {
     let mut item = items_map[key].clone();
     if let Some(children) = parent_to_children.get(key) {
+        if path.len() >= MAX_HIERARCHY_DEPTH && children.iter().any(|c| !path.contains(c)) {
+            return Err(HtsError::TooCostly(format!(
+                "The hierarchy of this expansion is more than {MAX_HIERARCHY_DEPTH} levels deep; \
+                 request it without hierarchical=true"
+            )));
+        }
         path.insert(key.clone());
         let mut child_items: Vec<ExpansionContains> = Vec::with_capacity(children.len());
         for child_key in children {
@@ -106,7 +127,7 @@ fn build_subtree(
                     items_map,
                     parent_to_children,
                     path,
-                ));
+                )?);
             }
         }
         path.remove(key);
@@ -118,7 +139,7 @@ fn build_subtree(
         });
         item.contains = child_items;
     }
-    item
+    Ok(item)
 }
 
 /// Pick one root per source strongly connected component of `unplaced`.
@@ -254,6 +275,60 @@ mod tests {
         }
     }
 
+    fn nest(
+        flat: Vec<ExpansionContains>,
+        parent_to_children: &HashMap<ConceptKey, Vec<ConceptKey>>,
+    ) -> Vec<ExpansionContains> {
+        nest_expansion(flat, parent_to_children).expect("within the depth bound")
+    }
+
+    fn chain(len: usize) -> (Vec<ExpansionContains>, HashMap<ConceptKey, Vec<ConceptKey>>) {
+        let codes: Vec<String> = (0..len).map(|i| format!("n{i:05}")).collect();
+        let nodes = codes.iter().map(|c| node(c)).collect();
+        let mut map: HashMap<ConceptKey, Vec<ConceptKey>> = HashMap::new();
+        for pair in codes.windows(2) {
+            map.entry(key(&pair[0])).or_default().push(key(&pair[1]));
+        }
+        (nodes, map)
+    }
+
+    fn depth(node: &ExpansionContains) -> usize {
+        let mut levels = 0;
+        let mut at = node;
+        while let Some(child) = at.contains.first() {
+            levels += 1;
+            at = child;
+        }
+        levels
+    }
+
+    #[test]
+    fn a_chain_at_the_depth_bound_is_nested() {
+        let (nodes, map) = chain(MAX_HIERARCHY_DEPTH + 1);
+        let tree = nest(nodes, &map);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(depth(&tree[0]), MAX_HIERARCHY_DEPTH);
+    }
+
+    #[test]
+    fn a_chain_past_the_depth_bound_is_refused_not_recursed() {
+        for len in [MAX_HIERARCHY_DEPTH + 2, 50_000] {
+            let (nodes, map) = chain(len);
+            let err = nest_expansion(nodes, &map).expect_err("too deep");
+            assert!(matches!(err, HtsError::TooCostly(_)), "{len}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_cycle_at_the_depth_bound_is_not_mistaken_for_depth() {
+        let (nodes, mut map) = chain(MAX_HIERARCHY_DEPTH + 1);
+        let last = format!("n{:05}", MAX_HIERARCHY_DEPTH);
+        map.entry(key(&last)).or_default().push(key("n00000"));
+        let tree = nest(nodes, &map);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(depth(&tree[0]), MAX_HIERARCHY_DEPTH);
+    }
+
     fn edges(pairs: &[(&str, &str)]) -> HashMap<ConceptKey, Vec<ConceptKey>> {
         let mut map: HashMap<ConceptKey, Vec<ConceptKey>> = HashMap::new();
         for (parent, child) in pairs {
@@ -283,7 +358,7 @@ mod tests {
 
     #[test]
     fn nests_an_acyclic_hierarchy() {
-        let tree = nest_expansion(
+        let tree = nest(
             flat(&["c", "root", "b", "a"]),
             &edges(&[("root", "b"), ("root", "a"), ("a", "c")]),
         );
@@ -314,7 +389,7 @@ mod tests {
                 vec![(system.to_owned(), "child".to_owned(), version)],
             );
         }
-        let tree = nest_expansion(nodes, &edges);
+        let tree = nest(nodes, &edges);
         assert_eq!(tree.len(), groups.len());
         // Equal codes retain a deterministic system/version order, regardless
         // of the order the backend returned the concepts and edges.
@@ -337,7 +412,7 @@ mod tests {
     /// The overflow that took the server down: `root → a`, plus `a ⇄ b`.
     #[test]
     fn terminates_on_a_cycle_below_a_root() {
-        let tree = nest_expansion(
+        let tree = nest(
             flat(&["root", "a", "b"]),
             &edges(&[("root", "a"), ("a", "b"), ("b", "a")]),
         );
@@ -346,7 +421,7 @@ mod tests {
 
     #[test]
     fn keeps_a_shared_concept_under_every_parent() {
-        let tree = nest_expansion(
+        let tree = nest(
             flat(&["root", "p1", "p2", "shared"]),
             &edges(&[
                 ("root", "p1"),
@@ -363,7 +438,7 @@ mod tests {
     /// (a global visited set) would break the poly-hierarchy case above.
     #[test]
     fn mutual_pair_under_a_shared_parent_nests_both_ways() {
-        let tree = nest_expansion(
+        let tree = nest(
             flat(&["root", "a", "b"]),
             &edges(&[("root", "a"), ("root", "b"), ("a", "b"), ("b", "a")]),
         );
@@ -373,14 +448,14 @@ mod tests {
     /// Every member has a parent inside the expansion, so there is no root.
     #[test]
     fn promotes_a_cycle_that_is_the_whole_expansion() {
-        let tree = nest_expansion(flat(&["b", "a"]), &edges(&[("a", "b"), ("b", "a")]));
+        let tree = nest(flat(&["b", "a"]), &edges(&[("a", "b"), ("b", "a")]));
         assert_eq!(render(&tree), "a(b)");
     }
 
     /// A parent-only cycle beside an ordinary root must not drop out.
     #[test]
     fn promotes_an_unreachable_cycle_beside_a_root() {
-        let tree = nest_expansion(
+        let tree = nest(
             flat(&["root", "leaf", "x", "y"]),
             &edges(&[("root", "leaf"), ("x", "y"), ("y", "x")]),
         );
@@ -391,7 +466,7 @@ mod tests {
     /// stay nested, not also become a root of its own.
     #[test]
     fn roots_a_rootless_cycle_not_its_lower_sorting_child() {
-        let tree = nest_expansion(
+        let tree = nest(
             flat(&["a", "m", "n"]),
             &edges(&[("m", "n"), ("n", "m"), ("n", "a")]),
         );
@@ -402,7 +477,7 @@ mod tests {
     /// through it and must not be promoted as well.
     #[test]
     fn roots_only_the_upstream_cycle_of_a_chain() {
-        let tree = nest_expansion(
+        let tree = nest(
             flat(&["a", "b", "x", "y"]),
             &edges(&[("x", "y"), ("y", "x"), ("y", "a"), ("a", "b"), ("b", "a")]),
         );
@@ -412,7 +487,7 @@ mod tests {
     #[test]
     fn every_concept_appears_at_least_once() {
         let codes = ["root", "a", "b", "c", "x", "y", "z"];
-        let tree = nest_expansion(
+        let tree = nest(
             flat(&codes),
             &edges(&[
                 ("root", "a"),
