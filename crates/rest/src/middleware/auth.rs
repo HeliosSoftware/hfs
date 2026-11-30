@@ -20,6 +20,7 @@ use axum::{
 use helios_audit::{AuditAction, AuditEventBuilder, AuditSink, ExclusionFilter};
 
 use crate::audit::AttributeToPrincipal;
+use crate::error::ForbiddenReason;
 use helios_auth::{
     AccessScope, AuthConfig, AuthError, AuthProvider, FhirOperation, Principal, SmartPermissions,
     SmartScopePolicy,
@@ -228,6 +229,12 @@ pub async fn auth_middleware(
 /// does not classify, except the root batch endpoint whose handler authorizes
 /// each entry itself.
 ///
+/// A request granted here can still be refused by its handler, on a scope
+/// check of its own (a conditional write without `search`, a payload outside
+/// the launch patient's compartment). When the response to a granted request
+/// is a `403`, a denial event (outcome `8`) is recorded after the grant, with
+/// the handler's reason, so the trail does not end on "Granted".
+///
 /// If no [`Principal`] is present in extensions (exempt path or auth disabled),
 /// the request passes through.
 pub async fn authz_middleware(
@@ -248,6 +255,7 @@ pub async fn authz_middleware(
     // URL-path tenant routing the tenant prefix has not been stripped yet (that
     // happens downstream, inside the FHIR router), so strip it here first.
     let routed = routed_path(&path, auth_state.tenant_url_routing);
+    let mut granted = None;
     match extract_operation(&routed, method.as_str()) {
         Some((resource_type, operation)) => {
             match SmartScopePolicy::check(&principal, &resource_type, operation) {
@@ -290,6 +298,7 @@ pub async fn authz_middleware(
                         .build();
                     auth_state.audit_sink.record(event).await;
                     request.extensions_mut().insert(scope);
+                    granted = Some((resource_type, operation));
                 }
                 Err(err) => {
                     warn!(
@@ -336,7 +345,58 @@ pub async fn authz_middleware(
         None => {}
     }
 
-    next.run(request).await
+    let response = next.run(request).await;
+    if let Some((resource_type, operation)) = granted
+        && response.status() == StatusCode::FORBIDDEN
+    {
+        let outcome_desc = handler_denial_desc(
+            operation,
+            &resource_type,
+            response
+                .extensions()
+                .get::<ForbiddenReason>()
+                .map(|reason| reason.0.as_str()),
+        );
+        warn!(
+            sub = %principal.subject(),
+            resource_type = %resource_type,
+            operation = %operation,
+            "Authorization denied by the handler after the scope grant"
+        );
+        let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
+            .action(AuditAction::Execute)
+            .outcome("8")
+            .outcome_desc(outcome_desc)
+            .principal(&principal)
+            .resource(&resource_type, "")
+            .build();
+        auth_state.audit_sink.record(event).await;
+    }
+    response
+}
+
+/// The most characters of a handler's refusal an audit event records. The
+/// text can quote values the request supplied.
+const HANDLER_DENIAL_REASON_MAX_CHARS: usize = 512;
+
+/// The outcome description of the denial recorded when a handler answers
+/// `403` to a request this layer granted: the operation and type the grant
+/// named, then the handler's reason when the response carries one.
+fn handler_denial_desc(
+    operation: FhirOperation,
+    resource_type: &str,
+    reason: Option<&str>,
+) -> String {
+    match reason {
+        Some(reason) => {
+            let reason: String = reason
+                .chars()
+                .take(HANDLER_DENIAL_REASON_MAX_CHARS)
+                .collect();
+            format!("Forbidden: {operation} on {resource_type}: {reason}")
+        }
+        None => format!("Forbidden: {operation} on {resource_type}"),
+    }
 }
 
 /// The refusal for an endpoint a `patient/` scope cannot reach.
