@@ -1565,6 +1565,10 @@ pub struct ServerConfig {
     pub max_body_size: usize,
 
     /// Request timeout in seconds.
+    ///
+    /// It bounds the time to the response head. A `$sql-run` (ViewDefinition
+    /// subject) that streams its result is also ended when the client takes
+    /// nothing of the body for this long.
     #[arg(long, env = "HFS_REQUEST_TIMEOUT", default_value = "30")]
     pub request_timeout: u64,
 
