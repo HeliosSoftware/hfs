@@ -2637,6 +2637,7 @@ fn expand_inline_filtered(
     prop_cache: Option<(&str, &super::PropertyResultCache)>,
     plain_fts_cache: Option<(&str, &super::PlainFtsCache)>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
+    ecl::check_compose_focus_budget(compose)?;
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
     let filter_lower = text_filter.to_lowercase();
@@ -3305,6 +3306,7 @@ fn compute_expansion_depth_inner(
 
     let mut compose: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| HtsError::Internal(format!("Failed to parse compose_json: {e}")))?;
+    ecl::check_compose_focus_budget(&compose)?;
 
     // Apply force-system-version / system-version overrides from the request
     // by rewriting the include[].version entries before they reach the
@@ -5615,6 +5617,7 @@ fn try_multiinclude_hierarchy_page(
     if compose_needs_general_path(compose) {
         return Ok(None);
     }
+    ecl::check_compose_focus_budget(compose)?;
     let includes = match compose["include"].as_array() {
         Some(a) if a.len() >= 2 => a,
         _ => return Ok(None),
