@@ -151,7 +151,7 @@ Comparators supported: `eq` (default), `in`. Native `filterBy.comparator` values
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_SUBSCRIPTIONS_ENABLED` | `false` | Enable the subscription engine |
+| `HFS_SUBSCRIPTIONS_ENABLED` | `false` | Enable the subscription engine. On/off settings in this table accept `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off` in any case; surrounding whitespace is ignored and a blank value keeps the default. `hfs` refuses to start on any other value, and on a handshake, rehydration, status-write or SMTP number that does not parse |
 | `HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY` | `1024` | Resource events waiting for evaluation |
 | `HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS` | `1024` | Global queued + active notifications, including retry sleeps |
 | `HFS_SUBSCRIPTION_PER_SUBSCRIPTION_QUEUE_CAPACITY` | `32` | Queued + active notifications for one `(tenant, subscription_id)` |

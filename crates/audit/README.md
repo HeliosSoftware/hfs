@@ -65,7 +65,7 @@ Persists `AuditEvent` resources through HFS storage backends (SQLite, PostgreSQL
 | `HFS_AUDIT_S3_BUCKET` | No | Dedicated S3 bucket (S3 family) |
 | `HFS_AUDIT_S3_PREFIX` | No | Dedicated S3 key prefix (S3 family) |
 | `HFS_AUDIT_S3_REGION` | No | Dedicated S3 region override (S3 family) |
-| `HFS_AUDIT_S3_VALIDATE_BUCKETS` | No | Dedicated S3 bucket validation toggle (`true`/`false`, default inherited from primary) |
+| `HFS_AUDIT_S3_VALIDATE_BUCKETS` | No | Dedicated S3 bucket validation toggle (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; default inherited from primary) |
 
 `DatabaseSink` writes with `TenantContext::system()` (tenant ID `__system__`) to keep audit records isolated from tenant-scoped clinical writes. A tenant cannot read, rewrite or delete its own trail: `__system__` is reserved and refused (`403`) as a request tenant on every route, whether it arrives by header, URL prefix, JWT claim or default (#317).
 
@@ -380,13 +380,15 @@ All configuration is via `HFS_AUDIT_*` environment variables. Backend-specific v
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_AUDIT_BACKEND` | `none` | Active backend: `none`, `file`, `database`, or `cloudwatch` |
+| `HFS_AUDIT_BACKEND` | `none` | Active backend: `none`, `file`, `database`, or `cloudwatch`. `hfs` refuses to start on any other value |
 | `HFS_AUDIT_SOURCE_OBSERVER` | `Device/hfs` | Value used for `AuditEvent.source.observer.reference` |
 | `HFS_AUDIT_EXCLUDE_PATHS` | *(none)* | Comma-separated request paths to exclude |
 | `HFS_AUDIT_QUEUE_CAPACITY` | `10000` | Events the write queue holds before `HFS_AUDIT_OVERFLOW` applies |
 | `HFS_AUDIT_WRITERS` | 4 × cores (4–64) | Writer tasks draining the queue: the most concurrent audit writes the sink sees |
 | `HFS_AUDIT_OVERFLOW` | `block` | Full queue: `block` holds the response until the event is queued; `drop` discards the event and counts it |
 | `HFS_AUDIT_WRITE_RETRIES` | `5` | Database sink: retries of a transient write failure (pool exhausted, connection refused, server unavailable), backoff 100 ms doubling to 2 s |
+
+`hfs` refuses to start, naming the variable and its value, when `HFS_AUDIT_BACKEND`, `HFS_AUDIT_S3_VALIDATE_BUCKETS`, `HFS_AUDIT_QUEUE_CAPACITY`, `HFS_AUDIT_WRITERS`, `HFS_AUDIT_OVERFLOW` or `HFS_AUDIT_WRITE_RETRIES` is set to a value it cannot read. A blank value keeps the default. `HFS_AUDIT_S3_VALIDATE_BUCKETS` accepts `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off` in any case. `AuditConfig::from_env()` alone falls back to the default; `AuditConfig::env_value_errors()` returns the messages.
 
 ### Write Queue and Loss Accounting
 

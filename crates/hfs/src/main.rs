@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 mod env_names;
+mod env_values;
 mod worker_shutdown;
 
 use helios_audit::{
@@ -105,13 +106,12 @@ fn is_database_audit_dedicated(config: &AuditConfig, backend_kind: BackendKind) 
     }
 }
 
+/// Reads an on/off setting as `helios_rest::env_value::parse_switch` does.
+/// Unset, blank or unrecognised is `default_value`; startup refuses the
+/// unrecognised values first (`env_values::startup_env_value_errors`).
 #[cfg(feature = "s3")]
 fn parse_env_bool(var: &str, default_value: bool) -> bool {
-    std::env::var(var)
-        .map(|v| {
-            let normalized = v.trim().to_ascii_lowercase();
-            !(normalized == "false" || normalized == "0")
-        })
+    helios_rest::env_value::switch(var, std::env::var(var).ok().as_deref(), default_value)
         .unwrap_or(default_value)
 }
 
@@ -468,23 +468,17 @@ fn is_mongodb_url(url: &str) -> bool {
 /// semantics at the cost of extra latency on each write.
 #[cfg(feature = "elasticsearch")]
 fn composite_sync_mode_from_env() -> helios_persistence::composite::SyncMode {
+    use env_values::CompositeSyncMode;
     use helios_persistence::composite::SyncMode;
-    match std::env::var("HFS_COMPOSITE_SYNC_MODE") {
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "synchronous" | "sync" => SyncMode::Synchronous,
-            "asynchronous" | "async" => SyncMode::Asynchronous,
-            "hybrid" => SyncMode::Hybrid {
-                sync_for_search: true,
-            },
-            other => {
-                tracing::warn!(
-                    value = other,
-                    "Unknown HFS_COMPOSITE_SYNC_MODE; defaulting to asynchronous"
-                );
-                SyncMode::Asynchronous
-            }
+    let mode = std::env::var(env_values::COMPOSITE_SYNC_MODE_VAR)
+        .ok()
+        .and_then(|raw| env_values::parse_composite_sync_mode(&raw).ok().flatten());
+    match mode {
+        Some(CompositeSyncMode::Synchronous) => SyncMode::Synchronous,
+        Some(CompositeSyncMode::Hybrid) => SyncMode::Hybrid {
+            sync_for_search: true,
         },
-        Err(_) => SyncMode::Asynchronous,
+        Some(CompositeSyncMode::Asynchronous) | None => SyncMode::Asynchronous,
     }
 }
 
@@ -903,14 +897,14 @@ where
 
     let database_name = env("HFS_MONGODB_DATABASE").unwrap_or_else(|| "helios".to_string());
     let max_connections =
-        env("HFS_MONGODB_MAX_CONNECTIONS").and_then(|value| value.parse::<u32>().ok());
+        env("HFS_MONGODB_MAX_CONNECTIONS").and_then(|value| value.trim().parse::<u32>().ok());
     let connect_timeout_ms =
-        env("HFS_MONGODB_CONNECT_TIMEOUT_MS").and_then(|value| value.parse::<u64>().ok());
+        env("HFS_MONGODB_CONNECT_TIMEOUT_MS").and_then(|value| value.trim().parse::<u64>().ok());
     // Bounds how long an operation waits for a usable server. `connect_timeout_ms`
     // only bounds a TCP handshake, so this is what actually decides how quickly an
     // unreachable MongoDB surfaces an error.
-    let server_selection_timeout_ms =
-        env("HFS_MONGODB_SERVER_SELECTION_TIMEOUT_MS").and_then(|value| value.parse::<u64>().ok());
+    let server_selection_timeout_ms = env("HFS_MONGODB_SERVER_SELECTION_TIMEOUT_MS")
+        .and_then(|value| value.trim().parse::<u64>().ok());
     // Bounds `_include`/`_revinclude` resolution per directive (#1061), so a
     // wide reverse-reference set can't grow a searchset Bundle without limit.
     let max_included_resources = env("HFS_MONGODB_MAX_INCLUDED_RESOURCES")
@@ -1173,13 +1167,13 @@ async fn create_audit_mongodb_storage(
 
         let max_connections = std::env::var("HFS_MONGODB_MAX_CONNECTIONS")
             .ok()
-            .and_then(|v| v.parse::<u32>().ok());
+            .and_then(|v| v.trim().parse::<u32>().ok());
         let connect_timeout_ms = std::env::var("HFS_MONGODB_CONNECT_TIMEOUT_MS")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok());
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let server_selection_timeout_ms = std::env::var("HFS_MONGODB_SERVER_SELECTION_TIMEOUT_MS")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok());
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let index_build = match std::env::var("HFS_MONGODB_INDEX_BUILD") {
             Ok(raw) => raw
                 .parse::<IndexBuildMode>()
@@ -2187,6 +2181,17 @@ async fn main() -> anyhow::Result<()> {
 
     if let Err(errors) = config.validate() {
         for error in &errors {
+            eprintln!("Configuration error: {}", error);
+        }
+        std::process::exit(1);
+    }
+
+    let mut env_value_errors = AuditConfig::env_value_errors();
+    env_value_errors.extend(env_values::startup_env_value_errors(|name| {
+        std::env::var(name).ok()
+    }));
+    if !env_value_errors.is_empty() {
+        for error in &env_value_errors {
             eprintln!("Configuration error: {}", error);
         }
         std::process::exit(1);
