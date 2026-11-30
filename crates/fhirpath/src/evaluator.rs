@@ -3677,8 +3677,70 @@ fn valueless_element_as_empty(value: &EvaluationResult) -> &EvaluationResult {
     }
 }
 
-/// Calls a standard FHIRPath function (that doesn't take a lambda).
+/// Largest string an expression may build, in bytes.
+///
+/// An expression that concatenates a string with itself doubles it at each
+/// step, so without a bound a short expression asks for gigabytes and the
+/// failed allocation aborts the process. A string taken from the data is not
+/// subject to this: only a result longer than every string it was computed
+/// from counts as built.
+pub(crate) const MAX_STRING_BYTES: usize = 8 * 1024 * 1024;
+
+fn string_too_large(operation: &str) -> EvaluationError {
+    EvaluationError::InvalidOperation(format!(
+        "'{operation}' would build a string longer than {MAX_STRING_BYTES} bytes"
+    ))
+}
+
+/// The longest string held in `value`, in bytes.
+fn longest_string(value: &EvaluationResult) -> usize {
+    match value {
+        EvaluationResult::String(s, _, _) => s.len(),
+        EvaluationResult::Collection { items, .. } => {
+            items.iter().map(longest_string).max().unwrap_or(0)
+        }
+        EvaluationResult::Object { map, .. } => map.values().map(longest_string).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Refuses `result` when it is a string above [`MAX_STRING_BYTES`] that is
+/// longer than every string among `inputs`.
+fn refuse_oversized_string(
+    operation: &str,
+    result: &EvaluationResult,
+    inputs: &[&EvaluationResult],
+) -> Result<(), EvaluationError> {
+    if let EvaluationResult::String(built, _, _) = result
+        && built.len() > MAX_STRING_BYTES
+        && inputs
+            .iter()
+            .all(|input| longest_string(input) < built.len())
+    {
+        return Err(string_too_large(operation));
+    }
+    Ok(())
+}
+
+/// Calls a standard FHIRPath function (that doesn't take a lambda), and
+/// refuses a string result above [`MAX_STRING_BYTES`] that the call built.
 fn call_function(
+    name: &str,
+    invocation_base: &EvaluationResult,
+    args: &[EvaluationResult],
+    context: &EvaluationContext,
+) -> Result<EvaluationResult, EvaluationError> {
+    let result = call_function_unchecked(name, invocation_base, args, context)?;
+    if matches!(result, EvaluationResult::String(..)) {
+        let mut inputs: Vec<&EvaluationResult> = Vec::with_capacity(args.len() + 1);
+        inputs.push(invocation_base);
+        inputs.extend(args.iter());
+        refuse_oversized_string(name, &result, &inputs)?;
+    }
+    Ok(result)
+}
+
+fn call_function_unchecked(
     name: &str,
     invocation_base: &EvaluationResult, // Renamed from context to avoid confusion
     args: &[EvaluationResult],
@@ -4966,7 +5028,21 @@ fn call_function(
                     EvaluationResult::String(s, _, _),
                     EvaluationResult::String(pattern, _, _),
                     EvaluationResult::String(substitution, _, _),
-                ) => EvaluationResult::string(s.replace(pattern, substitution)),
+                ) => {
+                    let occurrences = if pattern.is_empty() {
+                        s.chars().count() + 1
+                    } else {
+                        s.matches(pattern.as_str()).count()
+                    };
+                    let replaced = s
+                        .len()
+                        .saturating_sub(occurrences.saturating_mul(pattern.len()))
+                        .saturating_add(occurrences.saturating_mul(substitution.len()));
+                    if replaced > MAX_STRING_BYTES.max(s.len()) {
+                        return Err(string_too_large("replace"));
+                    }
+                    EvaluationResult::string(s.replace(pattern, substitution))
+                }
                 // Handle empty cases
                 (EvaluationResult::Empty, _, _) => EvaluationResult::Empty, // {}.replace(P, S) -> {}
                 (_, EvaluationResult::Empty, _) => EvaluationResult::Empty, // S.replace({}, S) -> {}
@@ -5124,9 +5200,24 @@ fn call_function(
                             apply_regex_flags(&mut builder, flags);
                         }
                         match builder.build() {
-                            Ok(re) => EvaluationResult::string(
-                                re.replace_all(s, substitution.as_str()).to_string(),
-                            ),
+                            Ok(re) => {
+                                let limit = MAX_STRING_BYTES.max(s.len());
+                                let mut replaced = String::new();
+                                let mut copied = 0;
+                                for captures in re.captures_iter(s) {
+                                    let Some(matched) = captures.get(0) else {
+                                        continue;
+                                    };
+                                    replaced.push_str(&s[copied..matched.start()]);
+                                    captures.expand(substitution, &mut replaced);
+                                    copied = matched.end();
+                                    if replaced.len() > limit {
+                                        return Err(string_too_large("replaceMatches"));
+                                    }
+                                }
+                                replaced.push_str(&s[copied..]);
+                                EvaluationResult::string(replaced)
+                            }
                             Err(e) => return Err(EvaluationError::InvalidRegex(e.to_string())),
                         }
                     }
@@ -5188,6 +5279,19 @@ fn call_function(
                                 ));
                             }
                         }
+                    }
+                    let longest = string_items.iter().map(String::len).max().unwrap_or(0);
+                    let joined = string_items
+                        .iter()
+                        .map(String::len)
+                        .fold(0usize, usize::saturating_add)
+                        .saturating_add(
+                            separator
+                                .len()
+                                .saturating_mul(string_items.len().saturating_sub(1)),
+                        );
+                    if joined > MAX_STRING_BYTES.max(longest) {
+                        return Err(string_too_large("join"));
                     }
                     Ok(EvaluationResult::string(string_items.join(separator)))
                 }
@@ -7880,8 +7984,19 @@ fn apply_integer_multiplicative(
     }
 }
 
-/// Applies an additive operator to two values
+/// Applies an additive operator to two values, and refuses a concatenation
+/// above [`MAX_STRING_BYTES`].
 fn apply_additive(
+    left: &EvaluationResult,
+    op: &str,
+    right: &EvaluationResult,
+) -> Result<EvaluationResult, EvaluationError> {
+    let result = apply_additive_unchecked(left, op, right)?;
+    refuse_oversized_string(op, &result, &[left, right])?;
+    Ok(result)
+}
+
+fn apply_additive_unchecked(
     left: &EvaluationResult,
     op: &str,
     right: &EvaluationResult,
