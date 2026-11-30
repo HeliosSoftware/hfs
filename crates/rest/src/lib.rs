@@ -1472,6 +1472,9 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
     let password = std::env::var("HFS_SUBSCRIPTION_SMTP_PASSWORD")
         .ok()
         .filter(|s| !s.is_empty());
+    let allow_from_override = std::env::var("HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+        .unwrap_or(false);
     let default_subject = std::env::var("HFS_SUBSCRIPTION_SMTP_DEFAULT_SUBJECT")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1487,6 +1490,7 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
         password,
         encryption,
         from_address,
+        allow_from_override,
         default_subject,
         timeout_secs,
     })
