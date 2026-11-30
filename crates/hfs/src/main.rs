@@ -1874,6 +1874,13 @@ async fn init_auth_with_audit(
     tenant_url_routing: bool,
     public_base_url: &str,
 ) -> anyhow::Result<(AuthConfig, Option<Arc<AuthMiddlewareState>>)> {
+    let value_errors = AuthConfig::env_value_errors();
+    if !value_errors.is_empty() {
+        anyhow::bail!(
+            "Invalid auth configuration:\n  - {}",
+            value_errors.join("\n  - ")
+        );
+    }
     let auth_config = AuthConfig::from_env();
 
     if !auth_config.enabled {
