@@ -360,7 +360,9 @@ pub enum SearchError {
 
     /// A chained or `_has` search reaches a resource type the caller may not
     /// search, so the whole search is refused (#2501). Raised by the
-    /// caller's [`ChainHopGuard`](crate::search::ChainHopGuard).
+    /// caller's [`ChainHopGuard`](crate::search::ChainHopGuard), and by its
+    /// [`MembershipGuard`](crate::search::MembershipGuard) for a `_list` or
+    /// `_in` container type it may not read.
     #[error("{message}")]
     ChainHopRefused {
         /// Why the hop is refused, for the client.

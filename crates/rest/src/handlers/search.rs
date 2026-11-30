@@ -250,12 +250,14 @@ pub(crate) fn validate_membership_params(
 }
 
 /// Resolves `_in` filters into an `_id` filter on R5/R6; otherwise returns the
-/// query unchanged.
+/// query unchanged. `guard` judges every container read against the token
+/// (#3070); `None` reads them unjudged.
 pub(crate) async fn resolve_membership<S>(
     storage: &S,
     tenant: &helios_persistence::tenant::TenantContext,
     query: helios_persistence::types::SearchQuery,
     version: helios_fhir::FhirVersion,
+    guard: Option<&dyn helios_persistence::search::MembershipGuard>,
 ) -> RestResult<helios_persistence::types::SearchQuery>
 where
     S: ResourceStorage + ?Sized,
@@ -263,7 +265,7 @@ where
     if !membership_supported(version) || !helios_persistence::search::query_has_in(&query) {
         return Ok(query);
     }
-    helios_persistence::search::resolve_in(storage, tenant, &query)
+    helios_persistence::search::resolve_in_with(storage, tenant, &query, guard)
         .await
         .map_err(|e| {
             warn!(error = %e, "Membership (_in) resolution failed");
@@ -633,20 +635,44 @@ where
             ),
         });
     }
+    let membership_access = if helios_persistence::search::query_has_list(&query)
+        || helios_persistence::search::query_has_in(&query)
+    {
+        chains.membership_guard(fhir_version, || {
+            state.storage().search_param_registry(tenant.context())
+        })
+    } else {
+        None
+    };
+    let membership_guard = membership_access
+        .as_ref()
+        .map(|g| g as &dyn helios_persistence::search::MembershipGuard);
     let query = if helios_persistence::search::query_has_list(&query) {
-        helios_persistence::search::resolve_list(state.storage(), tenant.context(), &query)
-            .await
-            .map_err(|e| {
-                warn!(error = %e, "List (_list) resolution failed");
-                RestError::from(e)
-            })?
+        helios_persistence::search::resolve_list_with(
+            state.storage(),
+            tenant.context(),
+            &query,
+            membership_guard,
+        )
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "List (_list) resolution failed");
+            RestError::from(e)
+        })?
     } else {
         query
     };
 
     // Resolve `_in` (R5/R6 List/Group membership) into an `_id` filter, the same
     // way.
-    let query = resolve_membership(state.storage(), tenant.context(), query, fhir_version).await?;
+    let query = resolve_membership(
+        state.storage(),
+        tenant.context(),
+        query,
+        fhir_version,
+        membership_guard,
+    )
+    .await?;
 
     // Resolve chained / reverse-chained (`_has`) parameters into an `_id` filter
     // via application-side joins, so any backend's `search()` can execute them.
