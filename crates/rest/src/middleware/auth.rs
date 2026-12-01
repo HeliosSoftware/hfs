@@ -98,7 +98,7 @@ async fn session_bearer(
     {
         return None;
     }
-    let session_id = helios_auth::cookie_value(headers, helios_auth::SESSION_COOKIE)?;
+    let session_id = helios_auth::cookie_value(headers, sessions.config().session_cookie())?;
     match sessions.access_token(&session_id).await {
         helios_auth::AccessOutcome::Token(token) => Some(format!("Bearer {token}")),
         helios_auth::AccessOutcome::NoSession => None,
