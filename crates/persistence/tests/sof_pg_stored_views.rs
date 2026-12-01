@@ -97,6 +97,12 @@ async fn setup() -> (Arc<PostgresBackend>, MutexGuard<'static, ()>) {
         .enable_stored_views()
         .await
         .expect("enable stored views");
+    // Tests count what a pass builds, and they run in no fixed order: build
+    // whatever an earlier one stored and left unbuilt.
+    backend
+        .reconcile_stored_views()
+        .await
+        .expect("settle earlier tests");
     (backend, guard)
 }
 
@@ -963,4 +969,276 @@ async fn disabling_removes_the_triggers_tables_and_catalog() {
         ViewFilters::default(),
     )
     .await;
+}
+
+/// What the server runs beside the backend: the listener, and a reconcile
+/// pass whenever it reports a written ViewDefinition. Returns once the
+/// listener is listening.
+async fn run_reconciler_on_writes(backend: &Arc<PostgresBackend>) {
+    let listener = backend.clone();
+    tokio::spawn(async move {
+        let result = listener.listen_stored_views().await;
+        panic!("listener ended: {result:?}");
+    });
+    // The listener asks for one pass when it starts listening.
+    tokio::time::timeout(Duration::from_secs(10), backend.stored_views_changed())
+        .await
+        .expect("listener started");
+    let reconciler = backend.clone();
+    tokio::spawn(async move {
+        loop {
+            reconciler.stored_views_changed().await;
+            let _ = reconciler.reconcile_stored_views().await;
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_written_view_definition_is_announced_and_other_writes_are_not() {
+    let (backend, _guard) = setup().await;
+    let tenant = new_tenant();
+    let listener = backend.clone();
+    tokio::spawn(async move {
+        let result = listener.listen_stored_views().await;
+        panic!("listener ended: {result:?}");
+    });
+    let changed = |limit: Duration| {
+        let backend = backend.clone();
+        async move {
+            tokio::time::timeout(limit, backend.stored_views_changed())
+                .await
+                .is_ok()
+        }
+    };
+    assert!(changed(Duration::from_secs(10)).await, "listening");
+
+    put(
+        &backend,
+        &tenant,
+        observation("o1", "final", "p1", 1.0, &[]),
+    )
+    .await;
+    assert!(!changed(Duration::from_millis(500)).await, "an Observation");
+
+    put(&backend, &tenant, observations_view()).await;
+    assert!(changed(Duration::from_secs(5)).await, "a created view");
+    backend
+        .delete(&tenant, "ViewDefinition", "observations")
+        .await
+        .expect("delete");
+    assert!(changed(Duration::from_secs(5)).await, "a deleted view");
+
+    // A transaction that rolls back announces nothing.
+    let mut tx = backend
+        .begin_transaction(&tenant, TransactionOptions::default())
+        .await
+        .expect("begin");
+    tx.create("ViewDefinition", categories_view())
+        .await
+        .expect("create in transaction");
+    Box::new(tx).rollback().await.expect("rollback");
+    assert!(!changed(Duration::from_millis(500)).await, "a rollback");
+}
+
+/// The case the wait exists for: a client stores a ViewDefinition and runs a
+/// SQL Query over it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_right_after_the_write_waits_for_the_table_and_reads_it() {
+    let (backend, _guard) = setup().await;
+    let tenant = new_tenant();
+    let (obs, cat) = (observations_view(), categories_view());
+    seed(&backend, &tenant, &[]).await;
+    run_reconciler_on_writes(&backend).await;
+    backend.set_stored_views_wait(Duration::from_secs(20));
+
+    put(&backend, &tenant, obs.clone()).await;
+    put(&backend, &tenant, cat.clone()).await;
+    let views = (&obs, &cat);
+    let stored = query(
+        &backend,
+        &tenant,
+        views,
+        JOIN_SQL,
+        ViewFilters::default(),
+        true,
+    )
+    .await
+    .expect("stored query");
+    // Both tables were ready when the query stopped waiting.
+    table_of(&backend, &tenant, "observations").await;
+    table_of(&backend, &tenant, "categories").await;
+    assert_eq!(stored.rows.len(), 4);
+    assert_stored_matches_live(&backend, &tenant, views, JOIN_SQL, ViewFilters::default()).await;
+
+    // An edit is a new table: the query after it waits for that one.
+    let before = table_of(&backend, &tenant, "observations").await;
+    let mut edited = obs.clone();
+    edited["select"][0]["column"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "code", "path": "code.coding.first().code", "type": "code"}));
+    put(&backend, &tenant, edited.clone()).await;
+    let views = (&edited, &cat);
+    let result = query(
+        &backend,
+        &tenant,
+        views,
+        "SELECT id, code FROM obs ORDER BY id",
+        ViewFilters::default(),
+        true,
+    )
+    .await
+    .expect("query of the edited view");
+    assert_ne!(table_of(&backend, &tenant, "observations").await, before);
+    assert!(rows(&result)[0].contains("718-7"), "{:?}", rows(&result));
+    plant_marker(&backend, &tenant).await;
+    assert!(sees_marker(&backend, &tenant, views).await);
+}
+
+/// Nothing builds tables in this test, so every wait runs to its end, and a
+/// query that must not wait shows by returning at once.
+#[tokio::test]
+async fn a_query_waits_only_while_a_table_may_be_on_its_way() {
+    let (backend, _guard) = setup().await;
+    let tenant = new_tenant();
+    let (obs, cat) = (observations_view(), categories_view());
+    seed(&backend, &tenant, &[]).await;
+    let timed = |views: (Value, Value), stored: bool| {
+        let (backend, tenant) = (backend.clone(), tenant.clone());
+        async move {
+            let started = std::time::Instant::now();
+            let result = query(
+                &backend,
+                &tenant,
+                (&views.0, &views.1),
+                JOIN_SQL,
+                ViewFilters::default(),
+                stored,
+            )
+            .await
+            .expect("query");
+            (started.elapsed(), rows(&result))
+        }
+    };
+    let both = || (obs.clone(), cat.clone());
+    let short = Duration::from_millis(1500);
+
+    // Not stored: an inline view has no table coming.
+    backend.set_stored_views_wait(Duration::from_secs(3));
+    let (elapsed, _) = timed(both(), true).await;
+    assert!(elapsed < short, "inline views: {elapsed:?}");
+
+    // Stored a moment ago and never built: waits out the window, then
+    // answers from the live path.
+    put(&backend, &tenant, obs.clone()).await;
+    put(&backend, &tenant, cat.clone()).await;
+    let (_, live) = timed(both(), false).await;
+    let (elapsed, waited) = timed(both(), true).await;
+    assert!(
+        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(8),
+        "new views: {elapsed:?}"
+    );
+    assert_eq!(waited, live);
+    // The window is counted from the write, so it is over now.
+    let (elapsed, _) = timed(both(), true).await;
+    assert!(elapsed < short, "after the window: {elapsed:?}");
+
+    // The same definition under an id that is stored with other content.
+    let mut other = obs.clone();
+    other["description"] = json!("not what is stored");
+    put(&backend, &tenant, obs.clone()).await;
+    let (elapsed, _) = timed((other, cat.clone()), true).await;
+    assert!(elapsed < short, "other content: {elapsed:?}");
+
+    // Zero never waits, even inside the window of that last write.
+    backend.set_stored_views_wait(Duration::ZERO);
+    let (elapsed, _) = timed(both(), true).await;
+    assert!(elapsed < short, "wait of zero: {elapsed:?}");
+
+    // A view that cannot be stored, a failed one and a type a bulk load is
+    // writing have no table coming either.
+    backend.set_stored_views_wait(Duration::from_secs(3));
+    let reserved = json!({
+        "resourceType": "ViewDefinition", "id": "observations", "name": "observations",
+        "resource": "Observation", "status": "active",
+        "select": [{"column": [
+            {"name": "id", "path": "id", "type": "id"},
+            {"name": "hfs_stored_view_resource_key", "path": "status"}
+        ]}]
+    });
+    put(&backend, &tenant, reserved.clone()).await;
+    reconcile(&backend).await;
+    let (status, _, _) = catalog(&backend, &tenant, "observations").await.unwrap();
+    assert_eq!(status, "unsupported");
+    let started = std::time::Instant::now();
+    let _ = query(
+        &backend,
+        &tenant,
+        (&reserved, &cat),
+        "SELECT count(*) AS n FROM cat",
+        ViewFilters::default(),
+        true,
+    )
+    .await;
+    assert!(
+        started.elapsed() < short,
+        "unsupported: {:?}",
+        started.elapsed()
+    );
+
+    backend
+        .get_client()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE sof_stored_views SET status = 'failed', table_name = NULL
+              WHERE tenant_id = $1 AND view_id = 'categories'",
+            &[&tenant.tenant_id().as_str()],
+        )
+        .await
+        .unwrap();
+    put(&backend, &tenant, obs.clone()).await;
+    assert_eq!(reconcile(&backend).await.built, 1);
+    put(&backend, &tenant, cat.clone()).await;
+    let (elapsed, _) = timed(both(), true).await;
+    assert!(elapsed < short, "failed view: {elapsed:?}");
+
+    let mut tx = backend
+        .begin_transaction(
+            &tenant,
+            TransactionOptions::default().defer_stored_views(true),
+        )
+        .await
+        .expect("begin");
+    tx.create(
+        "Observation",
+        observation("bulk1", "final", "p1", 6.0, &["laboratory"]),
+    )
+    .await
+    .expect("bulk create");
+    Box::new(tx).commit().await.expect("commit");
+    let mut edited = obs.clone();
+    edited["description"] = json!("edited during a load");
+    put(&backend, &tenant, edited.clone()).await;
+    let (elapsed, _) = timed((edited, cat.clone()), true).await;
+    assert!(elapsed < short, "during a bulk load: {elapsed:?}");
+
+    // The other tests count what a pass builds: leave it nothing of this one.
+    for view in ["observations", "categories"] {
+        backend
+            .delete(&tenant, "ViewDefinition", view)
+            .await
+            .expect("delete view");
+    }
+    backend
+        .get_client()
+        .await
+        .unwrap()
+        .execute(
+            "DELETE FROM sof_stored_view_stale WHERE tenant_id = $1",
+            &[&tenant.tenant_id().as_str()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(reconcile(&backend).await.dropped, 2);
 }
