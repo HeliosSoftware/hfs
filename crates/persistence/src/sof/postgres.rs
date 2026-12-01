@@ -41,6 +41,7 @@ use super::decode::{ColumnDecode, decode_text};
 
 use super::compiler::SqlDialect;
 use super::runtime::{RuntimeParam, prepare_sql_export_page, prepare_sql_run};
+use super::stored_view::StoredViewsState;
 
 /// Channel buffer depth for the columnar path (batches, not rows).
 const BATCH_CHANNEL_BUFFER: usize = 2;
@@ -59,9 +60,9 @@ pub struct PgInDbRunner {
     /// `SET LOCAL statement_timeout` at this budget, in place of the pool's
     /// session value (see [`SofRunner::with_statement_timeout`]).
     statement_timeout: Option<Duration>,
-    /// Whether a SQL Query may read stored copies of its ViewDefinitions.
-    /// Shared with the backend, which sets it once the catalog exists.
-    stored_views: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether a SQL Query may read stored copies of its ViewDefinitions, and
+    /// how long it waits for a new one. Shared with the backend.
+    stored_views: Arc<StoredViewsState>,
 }
 
 impl PgInDbRunner {
@@ -79,9 +80,9 @@ impl PgInDbRunner {
     }
 
     /// Lets SQL Queries read stored copies of ViewDefinitions whenever
-    /// `enabled` holds `true` at the time a query runs.
-    pub fn with_stored_views(mut self, enabled: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        self.stored_views = enabled;
+    /// `state` is enabled at the time a query runs.
+    pub(crate) fn with_stored_views(mut self, state: Arc<StoredViewsState>) -> Self {
+        self.stored_views = state;
         self
     }
 
@@ -156,7 +157,7 @@ impl SofRunner for PgInDbRunner {
             self.fhir_version,
             tenant,
             query,
-            self.stored_views.load(std::sync::atomic::Ordering::Relaxed),
+            &self.stored_views,
         )
         .await
     }

@@ -2463,8 +2463,8 @@ fn spawn_postgres_search_param_refresh(
 
 /// Keeps the materialized views of stored ViewDefinitions on PostgreSQL
 /// (`HFS_SOF_MATERIALIZED_VIEWS`): installs the catalog and triggers, then
-/// reconciles on an interval. With the setting off, removes what an earlier
-/// run installed.
+/// reconciles on an interval and whenever a ViewDefinition is written. With
+/// the setting off, removes what an earlier run installed.
 ///
 /// Everything here runs off the startup path: a failure leaves SQL Queries
 /// compiling their views live, which is what they did before the feature.
@@ -2475,6 +2475,20 @@ fn spawn_postgres_materialized_views(
 ) {
     let enabled = config.sof_materialized_views;
     let interval = std::time::Duration::from_secs(config.sof_materialized_views_interval_secs);
+    // A query that waited still has to run inside the request timeout.
+    let wait = std::time::Duration::from_secs(
+        config
+            .sof_materialized_views_wait_secs
+            .min(config.request_timeout / 2),
+    );
+    if enabled && wait.as_secs() < config.sof_materialized_views_wait_secs {
+        tracing::warn!(
+            "HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS={} is limited to {} s, half of \
+             HFS_REQUEST_TIMEOUT",
+            config.sof_materialized_views_wait_secs,
+            wait.as_secs()
+        );
+    }
     tokio::spawn(async move {
         if !enabled {
             match backend.disable_stored_views().await {
@@ -2497,6 +2511,19 @@ fn spawn_postgres_materialized_views(
             }
         }
         info!("Materialized views enabled for stored ViewDefinitions");
+        backend.set_stored_views_wait(wait);
+        let listener = backend.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = listener.listen_stored_views().await {
+                    tracing::warn!(
+                        "Not notified of written ViewDefinitions; their materialized views \
+                         wait for the interval: {e}"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
         loop {
             match backend.reconcile_stored_views().await {
                 Ok(report) if report.built + report.dropped + report.failed > 0 => {
@@ -2505,7 +2532,10 @@ fn spawn_postgres_materialized_views(
                 Ok(_) => {}
                 Err(e) => tracing::warn!("Materialized view reconcile failed: {e}"),
             }
-            tokio::time::sleep(interval).await;
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                () = backend.stored_views_changed() => {}
+            }
         }
     });
 }

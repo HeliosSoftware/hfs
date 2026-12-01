@@ -155,10 +155,9 @@ pub struct PostgresBackend {
     /// Bulk index rebuild window state (`begin/end_bulk_index_rebuild`),
     /// shared by clones; see `bulk_index_rebuild.rs`.
     pub(super) bulk_index_rebuild: super::bulk_index_rebuild::BulkIndexRebuild,
-    /// Set once the stored-view catalog and triggers are installed
-    /// (`enable_stored_views`); SQL Queries read stored views only then.
-    /// Shared by clones and by the SQL-on-FHIR runner; see `sof_views.rs`.
-    pub(super) stored_views_enabled: Arc<AtomicBool>,
+    /// State of the stored copies of ViewDefinitions, shared by clones and by
+    /// the SQL-on-FHIR runner; see `sof_views.rs`.
+    pub(super) stored_views: Arc<crate::sof::stored_view::StoredViewsState>,
     #[cfg(test)]
     pub(super) reindex_test_hook: Option<Arc<super::storage::ReindexTestHook>>,
     #[cfg(test)]
@@ -919,7 +918,7 @@ impl PostgresBackend {
             reindex_width: 1,
             cleanup_tracker: super::cleanup::CleanupTracker::new(),
             bulk_index_rebuild: Default::default(),
-            stored_views_enabled: Arc::default(),
+            stored_views: Arc::default(),
             #[cfg(test)]
             reindex_test_hook: None,
             #[cfg(test)]
@@ -1047,7 +1046,12 @@ impl PostgresBackend {
         Ok(config)
     }
 
-    fn create_pool(config: &PostgresConfig) -> StorageResult<Pool> {
+    /// How a connection to the configured server is opened: the driver
+    /// settings and the TLS connector. The pool and the connections outside
+    /// it share this, so they cannot differ in TLS or session settings.
+    pub(super) fn connection_config(
+        config: &PostgresConfig,
+    ) -> StorageResult<(Config, tls::PostgresTlsConnector)> {
         let mut cfg = Config::new();
         cfg.host = Some(config.host.clone());
         cfg.port = Some(config.port);
@@ -1089,6 +1093,12 @@ impl PostgresBackend {
         cfg.options = Some(startup_options(config));
         // Makes HFS connections identifiable in pg_stat_activity.
         cfg.application_name = Some("hfs".to_string());
+        Ok((cfg, tls))
+    }
+
+    fn create_pool(config: &PostgresConfig) -> StorageResult<Pool> {
+        let (cfg, tls) = Self::connection_config(config)?;
+        let connect_timeout = Duration::from_secs(config.connect_timeout_secs);
 
         let pool = cfg
             .builder(tls)
