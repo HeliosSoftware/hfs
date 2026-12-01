@@ -71,6 +71,12 @@ pub struct SubscriptionConfig {
     /// Lifetime of WebSocket binding tokens in seconds.
     pub ws_token_lifetime_secs: i64,
 
+    /// Maximum WebSocket connections that may be waiting to send their bind
+    /// message at once. A connection holds a slot from the upgrade request
+    /// until its bind message arrives or it closes; further upgrades are
+    /// refused while every slot is held. Bound clients do not count.
+    pub ws_max_unbound_connections: usize,
+
     /// When `true`, rest-hook delivery to private/loopback/link-local IPs is
     /// permitted. Default `false`: the endpoint is chosen by whoever writes
     /// the Subscription. Set `HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true`
@@ -164,6 +170,7 @@ impl Default for SubscriptionConfig {
             off_threshold: 10,
             supported_channel_types: vec!["rest-hook".to_string()],
             ws_token_lifetime_secs: 30,
+            ws_max_unbound_connections: 256,
             allow_private_endpoints: false,
             smtp: None,
             messaging: None,
@@ -205,6 +212,11 @@ impl SubscriptionConfig {
                 "handshake_concurrency",
                 &mut self.handshake_concurrency,
                 defaults.handshake_concurrency,
+            ),
+            (
+                "ws_max_unbound_connections",
+                &mut self.ws_max_unbound_connections,
+                defaults.ws_max_unbound_connections,
             ),
         ] {
             if *capacity == 0 || *capacity > tokio::sync::Semaphore::MAX_PERMITS {
@@ -337,9 +349,14 @@ mod tests {
                 per_subscription_queue_capacity: invalid,
                 dispatch_concurrency: invalid,
                 handshake_concurrency: invalid,
+                ws_max_unbound_connections: invalid,
                 ..SubscriptionConfig::default()
             }
             .normalize_dispatch_limits();
+            assert_eq!(
+                config.ws_max_unbound_connections,
+                default.ws_max_unbound_connections
+            );
             assert_eq!(config.event_queue_capacity, default.event_queue_capacity);
             assert_eq!(
                 config.max_pending_notifications,
