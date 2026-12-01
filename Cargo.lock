@@ -3432,6 +3432,7 @@ dependencies = [
  "helios-fhir",
  "helios-fhirpath",
  "indexmap 2.14.2",
+ "lru",
  "regex",
  "serde",
  "serde_json",
