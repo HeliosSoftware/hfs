@@ -30,7 +30,9 @@ use crate::core::bulk_submit::{
     ImportMode, ManifestPhase, StreamingBulkSubmitProvider, SubmissionId, SubmissionStatus,
     entry_result_pages,
 };
-use crate::core::bulk_submit_input::{RemoteFile, SubmitInputFetcher, error_chain, redact_url};
+use crate::core::bulk_submit_input::{
+    RemoteFile, SubmitInputFetcher, error_chain, redact_url, redact_urls_in,
+};
 use crate::core::bulk_submit_output::submit_artifact_key;
 use crate::core::bulk_submit_publication::{ManifestPublicationResult, ManifestPublicationStatus};
 use crate::core::bulk_submit_receipts::{ReceiptSpools, SPOOL_BUFFER_BYTES, Spool};
@@ -3767,13 +3769,14 @@ where
             }
         }
         Err(e) => {
-            let cause = error_chain(&e);
+            let detail = error_chain(&e);
+            let cause = ingest_failure_cause(&e, &detail);
             let url = redact_url(&context.file.url);
             tracing::warn!(
                 submission = %run.lease.submission_id,
                 manifest = %run.lease.manifest_id,
                 url = %url,
-                error = %cause,
+                error = %detail,
                 "bulk-submit input file failed part-way; its committed batches stay, the rest of the file was not ingested and the manifest will fail"
             );
             let file_error = write_file_error(
@@ -4139,6 +4142,19 @@ fn deferred_reindex_scope(
         return Some(DeferredReindexScope::Resources(resources));
     }
     Some(DeferredReindexScope::Types(types))
+}
+
+/// The cause a submitter is given for a file whose ingest failed part-way: the
+/// fixed [`StorageError::client_text`] for a backend or transaction fault,
+/// whose detail stays in the log, and `chain` (the error with its sources,
+/// URLs redacted) for anything else, which is about the submitted file.
+fn ingest_failure_cause(error: &StorageError, chain: &str) -> String {
+    match error {
+        StorageError::Backend(_) | StorageError::Transaction(_) => {
+            redact_urls_in(&error.client_text())
+        }
+        _ => chain.to_string(),
+    }
 }
 
 /// Records one input file that could not be ingested to its end.
@@ -11687,5 +11703,53 @@ mod tests {
     async fn test_lease_keeper_leaves_an_ingestable_submission_running() {
         assert!(!keeper_cancels(SubmissionStatus::InProgress, StdDuration::from_secs(5)).await);
         assert!(!keeper_cancels(SubmissionStatus::Complete, StdDuration::from_secs(5)).await);
+    }
+
+    /// A file's error artifact and its manifest's error message carry a fixed
+    /// sentence for a storage fault, and the reader's own text for a broken
+    /// input stream.
+    #[test]
+    fn test_ingest_failure_cause_withholds_storage_detail_and_keeps_input_errors() {
+        let internal = StorageError::Backend(crate::error::BackendError::Internal {
+            backend_name: "postgres".to_string(),
+            message: "Failed to insert resource: duplicate key value violates unique constraint resources_pkey"
+                .to_string(),
+            source: Some(Box::new(std::io::Error::other(
+                "db error at 10.0.3.7:5432",
+            ))),
+        });
+        let chain = error_chain(&internal);
+        assert!(chain.contains("resources_pkey"), "{chain}");
+        assert!(chain.contains("10.0.3.7"), "{chain}");
+        assert_eq!(
+            ingest_failure_cause(&internal, &chain),
+            crate::error::INTERNAL_STORAGE_TEXT
+        );
+
+        let transient = StorageError::Transaction(crate::error::TransactionError::Transient {
+            attempts: 3,
+            reason: "WriteConflict at 10.0.3.7:27017".to_string(),
+        });
+        let cause = ingest_failure_cause(&transient, &error_chain(&transient));
+        assert!(!cause.contains("WriteConflict"), "{cause}");
+        assert!(!cause.contains("10.0.3.7"), "{cause}");
+
+        let unavailable = StorageError::Backend(crate::error::BackendError::Unavailable {
+            backend_name: "mongodb".to_string(),
+            message: "the database is temporarily unavailable; retry the request".to_string(),
+        });
+        assert_eq!(
+            ingest_failure_cause(&unavailable, &error_chain(&unavailable)),
+            "the database is temporarily unavailable; retry the request"
+        );
+
+        let input = StorageError::BulkSubmit(BulkSubmitError::InputStream {
+            message: "error decoding response body".to_string(),
+            source: Some(Box::new(std::io::Error::other("connection reset by peer"))),
+        });
+        assert_eq!(
+            ingest_failure_cause(&input, &error_chain(&input)),
+            "error decoding response body: connection reset by peer"
+        );
     }
 }

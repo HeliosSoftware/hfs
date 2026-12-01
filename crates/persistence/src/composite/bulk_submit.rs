@@ -1972,6 +1972,14 @@ mod tests {
         let diagnostics = oo["issue"][0]["diagnostics"].as_str().unwrap();
         assert!(diagnostics.contains("Patient/p-reject-1"));
         assert!(diagnostics.contains("$reindex"));
+        assert!(
+            diagnostics.contains(crate::error::INTERNAL_STORAGE_TEXT),
+            "{diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains("secondary rejected"),
+            "the secondary's own error text stays in the log: {diagnostics}"
+        );
 
         let ok = results
             .iter()
