@@ -1388,6 +1388,10 @@ fn subscription_dispatch_config(
             "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY",
             &mut config.handshake_concurrency,
         ),
+        (
+            "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES",
+            &mut config.ws_max_queued_bytes,
+        ),
     ] {
         *field = subscription_dispatch_limit(name, lookup(name).as_deref(), *field);
     }
@@ -1724,6 +1728,26 @@ mod subscription_dispatch_config_tests {
     }
 
     #[test]
+    fn websocket_byte_budget_env_is_read_and_garbage_keeps_the_default() {
+        let budget = |raw: Option<&str>| {
+            subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| {
+                    (name == "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES")
+                        .then(|| raw.map(str::to_string))
+                        .flatten()
+                },
+            )
+            .ws_max_queued_bytes
+        };
+        let default = helios_subscriptions::SubscriptionConfig::default().ws_max_queued_bytes;
+        assert_eq!(budget(None), default);
+        assert_eq!(budget(Some(" 1048576 ")), 1_048_576);
+        assert_eq!(budget(Some("0")), default);
+        assert_eq!(budget(Some("lots")), default);
+    }
+
+    #[test]
     fn event_history_size_env_accepts_zero_and_ignores_garbage() {
         let size = |raw: Option<&str>| {
             subscription_dispatch_config(
@@ -1758,12 +1782,14 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY" => "1",
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE" => "0",
+                        "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => "4096",
                         _ => panic!("unknown dispatch setting: {name}"),
                     }
                     .to_string(),
                 )
             },
         );
+        assert_eq!(config.ws_max_queued_bytes, 4096);
         let engine = helios_subscriptions::SubscriptionEngine::new(
             config,
             "https://example.org/fhir".into(),

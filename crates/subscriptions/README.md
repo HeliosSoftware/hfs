@@ -159,6 +159,7 @@ Comparators supported: `eq` (default), `in`. Native `filterBy.comparator` values
 | `HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY` | `64` | Simultaneous channel attempts, shared by notifications and activation handshakes |
 | `HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY` | `8` | Running activation flows, shared by live writes and startup rehydration |
 | `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` | `100` | Events remembered per subscription for `$events` (number, timestamp, focus reference only; in memory, lost on restart); `0` disables the history |
+| `HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES` | `268435456` (256 MiB) | Bytes of serialized notifications all WebSocket clients may hold between them, across tenants and subscriptions; each notification counts once however many clients of its subscription hold it. One that does not fit is not queued: the clients with the longest backlog and that subscription's clients are dropped and reconnect. Keep it at least `HFS_MAX_BODY_SIZE` when `full-resource` content is in use |
 | `max_retries` *(config field)* | `10` | Delivery attempts per notification; `0` disables retries |
 | `retry_initial_delay` *(config field)* | `1s` | Base delay for delivery backoff |
 | `retry_max_delay` *(config field)* | `60s` | Maximum delivery backoff delay |
@@ -554,5 +555,5 @@ A Kafka-backed architecture addresses most of the single-instance and performanc
 - Batch and transaction bundle entries do not emit subscription events — only direct CRUD handlers (create, update, delete, patch) do
 - [`eventTrigger`](https://hl7.org/fhir/subscriptiontopic.html) is not supported — only `resourceTrigger` (create, update, delete) is implemented
 - The engine is in-memory only and single-instance — subscriptions and topics are not shared across cluster nodes or reloaded from storage on restart (see [Clustering](#clustering) above)
-- WebSocket notifications are best-effort — if no clients are connected when an event fires the notification is silently dropped; there is no replay or queueing for late-connecting clients, and a connected client that stops reading is dropped once 256 notifications are queued for it
+- WebSocket notifications are best-effort — if no clients are connected when an event fires the notification is silently dropped; there is no replay or queueing for late-connecting clients, and a connected client that stops reading is dropped once 256 notifications are queued for it, or earlier when the notifications held for all WebSocket clients reach `HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES`
 - Email and FHIR messaging channels are not yet implemented (planned for subsequent phases)
