@@ -453,6 +453,8 @@ hts run --storage-backend postgres \
 
 Terminology statements run with a 30 s `statement_timeout`, the same as the HTTP request timeout, so a statement is stopped once its request has timed out. An `options=-c statement_timeout=...` parameter in the URL takes precedence; other `options` are kept. The timeout is for requests: startup migration, the bootstrap import and `hts import` run without it. A `regex` filter value longer than 1,024 bytes is refused with 400.
 
+The PostgreSQL pool holds 32 connections. A ValueSet expansion that no cache answers (`$expand`, and `ValueSet/$validate-code` when it has to compute the expansion) runs in one of 8 slots, so that slow expansions cannot occupy the whole pool and `$lookup`, `$validate-code` and reads keep being answered. An expansion waits up to 5 s for a slot without holding a connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`.
+
 ## API Endpoints
 
 ### Terminology Operations

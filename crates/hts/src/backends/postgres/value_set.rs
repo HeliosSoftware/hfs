@@ -279,6 +279,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             }
         }
 
+        let _slot = self.expansion_slots.acquire().await?;
         let mut client = self
             .pool
             .get()
@@ -1182,6 +1183,20 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         // OperationOutcome with UNKNOWN_CODESYSTEM_VERSION_EXP
                         // the IG version/vs-expand-v-wb fixtures expect).
                         // Mirrors sqlite/value_set.rs:1318-1357.
+                        let _slot = match self.expansion_slots.try_acquire() {
+                            Some(slot) => slot,
+                            None => {
+                                drop(client);
+                                let slot = self.expansion_slots.acquire().await?;
+                                client = self.pool.get().await.map_err(|e| {
+                                    HtsError::StorageError(format!(
+                                        "Pool error: {}",
+                                        error_chain(&e)
+                                    ))
+                                })?;
+                                slot
+                            }
+                        };
                         let empty: HashMap<String, String> = HashMap::new();
                         let codes = match compute_expansion(
                             &client,
