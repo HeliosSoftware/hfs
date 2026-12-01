@@ -826,3 +826,90 @@ async fn a_session_with_an_unverified_token_reads_no_tenant_state() {
     let (status, _) = signed_in_body(&router, "POST", "/ui/tenant", "tenant=acme").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+// ── The tenant claim is read as the FHIR API reads it (#2934) ────────────────
+
+/// An empty tenant claim is no claim: the session is bound to the default
+/// tenant, as the API answers the same token from it.
+#[tokio::test]
+async fn a_session_with_an_empty_tenant_claim_is_bound_to_the_default_tenant() {
+    let _serial = SERIAL.lock().await;
+    let (router, sessions) = tenant_app("user/*.cruds", Some("")).await;
+    seeded_session(&sessions);
+
+    let (status, options) = signed_in_body(&router, "GET", "/ui/tenant/options", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(options.contains("default"), "{options}");
+    assert!(
+        !options.contains("acme") && !options.contains("beta"),
+        "{options}"
+    );
+    assert!(
+        !options.contains("value=\"\""),
+        "no option with an empty tenant id: {options}"
+    );
+
+    let (status, home) = signed_in_body(&router, "GET", "/ui", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(home.contains("data-dash-ctx=\"default|"), "{home}");
+
+    let (status, _) = signed_in_body(&router, "POST", "/ui/tenant", "tenant=acme").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = signed_in_body(&router, "POST", "/ui/tenant", "tenant=").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the empty id is not a tenant"
+    );
+}
+
+/// A verified token whose tenant claim the API refuses binds the session to
+/// no tenant: the pages that read tenant state from the process refuse it,
+/// the claim is never offered or selectable, and neither is any other tenant.
+async fn assert_bound_to_no_tenant(scopes: &str, claim: &str) {
+    let (router, sessions) = tenant_app(scopes, Some(claim)).await;
+    seeded_session(&sessions);
+
+    for page in ["/ui", "/ui/subscriptions"] {
+        let (status, body) = signed_in_body(&router, "GET", page, "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{claim:?} {page}");
+        assert!(
+            body.contains("tenant named in its access token"),
+            "{claim:?} {page}: {body}"
+        );
+    }
+    let (status, _) = signed_in_body(&router, "GET", "/ui/resources", "").await;
+    assert_eq!(status, StatusCode::OK, "self-call pages still render");
+
+    let (status, options) = signed_in_body(&router, "GET", "/ui/tenant/options", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !options.contains(claim) && !options.contains("acme") && !options.contains("beta"),
+        "{claim:?}: {options}"
+    );
+    for choice in ["acme", "default"] {
+        let (status, _) =
+            signed_in_body(&router, "POST", "/ui/tenant", &format!("tenant={choice}")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{claim:?} {choice}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_with_a_reserved_tenant_claim_is_bound_to_no_tenant() {
+    let _serial = SERIAL.lock().await;
+    assert_bound_to_no_tenant("user/*.cruds", "__system__").await;
+}
+
+#[tokio::test]
+async fn a_session_with_an_unparseable_tenant_claim_is_bound_to_no_tenant() {
+    let _serial = SERIAL.lock().await;
+    assert_bound_to_no_tenant("user/*.cruds", "bad tenant").await;
+}
+
+/// A system scope spans the registered tenants only for a token the API would
+/// serve; it does not rescue a refused claim.
+#[tokio::test]
+async fn a_system_scope_does_not_rescue_a_refused_tenant_claim() {
+    let _serial = SERIAL.lock().await;
+    assert_bound_to_no_tenant("system/*.r", "__system__").await;
+}
