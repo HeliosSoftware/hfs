@@ -2461,6 +2461,55 @@ fn spawn_postgres_search_param_refresh(
     });
 }
 
+/// Keeps the materialized views of stored ViewDefinitions on PostgreSQL
+/// (`HFS_SOF_MATERIALIZED_VIEWS`): installs the catalog and triggers, then
+/// reconciles on an interval. With the setting off, removes what an earlier
+/// run installed.
+///
+/// Everything here runs off the startup path: a failure leaves SQL Queries
+/// compiling their views live, which is what they did before the feature.
+#[cfg(feature = "postgres")]
+fn spawn_postgres_materialized_views(
+    backend: Arc<helios_persistence::backends::postgres::PostgresBackend>,
+    config: &ServerConfig,
+) {
+    let enabled = config.sof_materialized_views;
+    let interval = std::time::Duration::from_secs(config.sof_materialized_views_interval_secs);
+    tokio::spawn(async move {
+        if !enabled {
+            match backend.disable_stored_views().await {
+                Ok(true) => info!("Materialized views are off; removed their triggers and tables"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    "Materialized views are off, but removing their triggers failed: {e}"
+                ),
+            }
+            return;
+        }
+        // Installing takes a brief lock on `resources`; retry while it is busy.
+        loop {
+            match backend.enable_stored_views().await {
+                Ok(()) => break,
+                Err(e) => {
+                    tracing::warn!("Materialized views not installed yet; retrying: {e}");
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+            }
+        }
+        info!("Materialized views enabled for stored ViewDefinitions");
+        loop {
+            match backend.reconcile_stored_views().await {
+                Ok(report) if report.built + report.dropped + report.failed > 0 => {
+                    info!(?report, "Materialized views reconciled")
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("Materialized view reconcile failed: {e}"),
+            }
+            tokio::time::sleep(interval).await;
+        }
+    });
+}
+
 /// MongoDB flavor of the periodic registry refresh (#235).
 #[cfg(feature = "mongodb")]
 fn spawn_mongodb_search_param_refresh(backend: Arc<MongoBackend>, config: &ServerConfig) {
@@ -4095,6 +4144,7 @@ async fn start_postgres(
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
     spawn_postgres_search_param_refresh(backend.clone(), &config);
+    spawn_postgres_materialized_views(backend.clone(), &config);
 
     let serve_audit_state = audit_state.clone();
     // The PostgreSQL backend also hosts the per-user settings store, so it always
@@ -4196,6 +4246,7 @@ async fn start_postgres_elasticsearch(
     // Refresh reads from the primary; the ES backend shares its registry Arc.
     // Seeding waits for the composite below, so the writes also index into ES.
     spawn_postgres_search_param_refresh(pg.clone(), &config);
+    spawn_postgres_materialized_views(pg.clone(), &config);
 
     // Build Elasticsearch configuration from server config
     let es_nodes: Vec<String> = config

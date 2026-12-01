@@ -59,6 +59,9 @@ pub struct PgInDbRunner {
     /// `SET LOCAL statement_timeout` at this budget, in place of the pool's
     /// session value (see [`SofRunner::with_statement_timeout`]).
     statement_timeout: Option<Duration>,
+    /// Whether a SQL Query may read stored copies of its ViewDefinitions.
+    /// Shared with the backend, which sets it once the catalog exists.
+    stored_views: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PgInDbRunner {
@@ -71,7 +74,15 @@ impl PgInDbRunner {
             fhir_version: FhirVersion::default_enabled(),
             export_page_size: None,
             statement_timeout: None,
+            stored_views: Arc::default(),
         }
+    }
+
+    /// Lets SQL Queries read stored copies of ViewDefinitions whenever
+    /// `enabled` holds `true` at the time a query runs.
+    pub fn with_stored_views(mut self, enabled: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.stored_views = enabled;
+        self
     }
 
     /// Returns a runner that runs every statement of a view under `budget`
@@ -115,6 +126,7 @@ impl SofRunner for PgInDbRunner {
             fhir_version: self.fhir_version,
             export_page_size: Some(self.export_page_size.unwrap_or(EXPORT_PAGE_RESOURCES)),
             statement_timeout: self.statement_timeout,
+            stored_views: Arc::clone(&self.stored_views),
         }))
     }
 
@@ -126,6 +138,7 @@ impl SofRunner for PgInDbRunner {
             fhir_version: self.fhir_version,
             export_page_size: self.export_page_size,
             statement_timeout: Some(budget),
+            stored_views: Arc::clone(&self.stored_views),
         }))
     }
 
@@ -138,7 +151,14 @@ impl SofRunner for PgInDbRunner {
         tenant: &TenantContext,
         query: NativeSqlQuery,
     ) -> Result<QueryResult, SqlQueryError> {
-        super::postgres_native::run_sql_query(&self.pool, self.fhir_version, tenant, query).await
+        super::postgres_native::run_sql_query(
+            &self.pool,
+            self.fhir_version,
+            tenant,
+            query,
+            self.stored_views.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .await
     }
 
     async fn run_view(
