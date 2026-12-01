@@ -28,6 +28,15 @@ pub struct SubscriptionConfig {
     /// hold an attempt slot. A value of one serializes channel attempts.
     pub dispatch_concurrency: usize,
 
+    /// Share of [`Self::dispatch_concurrency`] one tenant's channel attempts
+    /// may hold together, so that one tenant's hanging or slow receivers
+    /// cannot occupy every attempt slot. `None` is half of
+    /// [`Self::dispatch_concurrency`]. The effective share is kept between
+    /// one and [`Self::dispatch_concurrency`]; with a concurrency of one it
+    /// is that single slot. Set it equal to the concurrency to let one
+    /// tenant use every slot (single-tenant deployments).
+    pub dispatch_concurrency_per_tenant: Option<usize>,
+
     /// Maximum activation flows running simultaneously, shared by live writes
     /// and startup rehydration.
     pub handshake_concurrency: usize,
@@ -150,6 +159,7 @@ impl Default for SubscriptionConfig {
             per_subscription_queue_capacity: 32,
             max_pending_notifications_per_tenant: None,
             dispatch_concurrency: 64,
+            dispatch_concurrency_per_tenant: None,
             handshake_concurrency: 8,
             max_retries: 10,
             retry_initial_delay: Duration::from_secs(1),
@@ -241,6 +251,29 @@ impl SubscriptionConfig {
             self.per_subscription_queue_capacity,
             self.max_pending_notifications,
         ));
+        let half = (self.dispatch_concurrency / 2).max(1);
+        let attempt_share = match self.dispatch_concurrency_per_tenant {
+            Some(share) if share == 0 || share > tokio::sync::Semaphore::MAX_PERMITS => {
+                tracing::warn!(
+                    setting = "dispatch_concurrency_per_tenant",
+                    configured = share,
+                    effective = half,
+                    "Invalid subscription dispatch limit; using half the dispatch concurrency"
+                );
+                half
+            }
+            Some(share) if share > self.dispatch_concurrency => {
+                tracing::warn!(
+                    configured = share,
+                    effective = self.dispatch_concurrency,
+                    "Subscription tenant attempt share exceeds dispatch concurrency; clamping"
+                );
+                self.dispatch_concurrency
+            }
+            Some(share) => share,
+            None => half,
+        };
+        self.dispatch_concurrency_per_tenant = Some(attempt_share);
         self
     }
 }
@@ -370,5 +403,33 @@ mod tests {
         assert_eq!(config.event_queue_capacity, 2);
         assert_eq!(config.dispatch_concurrency, 1);
         assert_eq!(config.handshake_concurrency, 1);
+    }
+
+    #[test]
+    fn tenant_attempt_share_defaults_to_half_and_stays_within_the_concurrency() {
+        let share = |dispatch_concurrency, dispatch_concurrency_per_tenant| {
+            SubscriptionConfig {
+                dispatch_concurrency,
+                dispatch_concurrency_per_tenant,
+                ..SubscriptionConfig::default()
+            }
+            .normalize_dispatch_limits()
+            .dispatch_concurrency_per_tenant
+        };
+        assert_eq!(
+            SubscriptionConfig::default()
+                .normalize_dispatch_limits()
+                .dispatch_concurrency_per_tenant,
+            Some(32)
+        );
+        assert_eq!(share(8, None), Some(4));
+        assert_eq!(share(3, None), Some(1));
+        assert_eq!(share(1, None), Some(1));
+        assert_eq!(share(8, Some(3)), Some(3));
+        assert_eq!(share(8, Some(8)), Some(8));
+        assert_eq!(share(8, Some(9)), Some(8));
+        assert_eq!(share(8, Some(0)), Some(4));
+        assert_eq!(share(8, Some(usize::MAX)), Some(4));
+        assert_eq!(share(0, None), Some(32));
     }
 }

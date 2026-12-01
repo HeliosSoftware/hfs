@@ -102,6 +102,8 @@ fn limits() -> SubscriptionConfig {
         max_pending_notifications: 32,
         per_subscription_queue_capacity: 8,
         dispatch_concurrency: 4,
+        // These tests drive one tenant against the whole attempt limit.
+        dispatch_concurrency_per_tenant: Some(4),
         handshake_concurrency: 2,
         max_retries: 1,
         retry_initial_delay: Duration::from_millis(10),
@@ -153,6 +155,10 @@ fn assert_bounded(snapshot: &DispatchSnapshot) {
     );
     assert!(
         snapshot.active_attempts <= snapshot.dispatch_concurrency,
+        "{snapshot:?}"
+    );
+    assert!(
+        (1..=snapshot.dispatch_concurrency).contains(&snapshot.dispatch_concurrency_per_tenant),
         "{snapshot:?}"
     );
     assert!(
@@ -1564,6 +1570,72 @@ async fn aborted_caller_keeps_accepted_work_until_delete_then_owner_drop_closes_
         .expect("owner drop cancels request and receiver observes EOF");
 }
 
+#[tokio::test]
+async fn hanging_receivers_of_one_tenant_leave_attempt_slots_for_another_tenant() {
+    let fixture = Fixture::new(SubscriptionConfig {
+        per_subscription_queue_capacity: 1,
+        dispatch_concurrency: 2,
+        dispatch_concurrency_per_tenant: None,
+        ..limits()
+    })
+    .await;
+    assert_eq!(fixture.snapshot().dispatch_concurrency_per_tenant, 1);
+    let mut noisy = Vec::new();
+    for index in 0..2 {
+        let receiver = GatedReceiver::new().await;
+        fixture.add(&format!("noisy-{index}"), &receiver).await;
+        noisy.push(receiver);
+    }
+    let healthy = GatedReceiver::new().await;
+    healthy.auto_events();
+    let quiet = format!("{}-quiet", fixture.tenant);
+    fixture
+        .engine
+        .on_resource_event(event(&quiet, topic_resource("topic", TOPIC)))
+        .await;
+    fixture
+        .engine
+        .on_resource_event(event(
+            &quiet,
+            subscription_resource("quiet-sub", &healthy.endpoint, "requested"),
+        ))
+        .await;
+
+    let flood = fixture.spawn(fixture.encounter("flood"));
+    let noisy_events = || noisy.iter().map(|r| r.events().len()).sum::<usize>();
+    wait_until(|| {
+        let snapshot = fixture.snapshot();
+        snapshot.active_notifications == 2 && snapshot.active_attempts == 1 && noisy_events() == 1
+    })
+    .await;
+
+    tokio::time::timeout(
+        WAIT,
+        fixture.engine.on_resource_event(event(
+            &quiet,
+            json!({"resourceType":"Encounter","id":"quiet-1","status":"in-progress"}),
+        )),
+    )
+    .await
+    .expect("the quiet tenant is delivered while the noisy receivers hang");
+    assert_eq!(healthy.events().len(), 1);
+    assert_eq!(noisy_events(), 1, "the noisy tenant stays at its share");
+    let snapshot = fixture.snapshot();
+    assert_eq!(snapshot.active_attempts, 1);
+    assert_eq!(snapshot.resident_notifications, 2);
+    assert_eq!(snapshot.dropped_tenant_full, 0);
+
+    let first = noisy
+        .iter()
+        .position(|r| !r.events().is_empty())
+        .expect("one noisy receiver holds a request");
+    noisy[first].next().await.reply(200);
+    noisy[1 - first].next().await.reply(200);
+    done(flood).await;
+    fixture.idle().await;
+    assert_eq!(noisy_events(), 2);
+}
+
 #[test]
 fn invalid_constructor_limits_normalize_without_a_runtime() {
     let defaults = SubscriptionConfig::default();
@@ -1589,6 +1661,10 @@ fn invalid_constructor_limits_normalize_without_a_runtime() {
         defaults.per_subscription_queue_capacity
     );
     assert_eq!(snapshot.dispatch_concurrency, defaults.dispatch_concurrency);
+    assert_eq!(
+        snapshot.dispatch_concurrency_per_tenant, 4,
+        "an explicit share within the effective concurrency is kept"
+    );
     assert_eq!(
         snapshot.handshake_concurrency,
         defaults.handshake_concurrency
