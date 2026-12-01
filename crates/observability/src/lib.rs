@@ -64,6 +64,7 @@
 //! - OTLP *metrics* are expected to be produced by an OpenTelemetry Collector
 //!   scraping `/metrics`; the app itself only pushes OTLP *traces*.
 
+pub mod bootstrap_metrics;
 pub mod composite_metrics;
 pub mod dashboard;
 pub mod dashboard_counters;
