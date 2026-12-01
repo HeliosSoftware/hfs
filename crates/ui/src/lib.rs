@@ -2102,10 +2102,12 @@ pub fn mount_with_conformance_source_and_runtime(
         ))
         // Outside the session gate: a form posted by a page on another site
         // is refused before it can ride the browser's session or, with
-        // authentication off, act for anyone who can reach the UI.
+        // authentication off, act for anyone who can reach the UI. So is a
+        // read that another origin's page sends with the session cookie,
+        // unless it is a navigation.
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            cross_site::refuse_cross_site_writes,
+            cross_site::refuse_cross_site_requests,
         ))
         .with_state(state)
         // Registered after the UI layers so neither arm of `/` picks them up:

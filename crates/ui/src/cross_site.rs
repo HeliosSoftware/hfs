@@ -1,4 +1,5 @@
-//! Refuses state-changing `/ui` requests sent by pages on another site.
+//! Refuses `/ui` requests sent by pages on another site: every
+//! state-changing one, and every read that would ride the session cookie.
 //!
 //! An HTML form post is a CORS "simple request": a page on any origin can
 //! submit one to the UI through the browser of anyone who can reach it, with
@@ -7,6 +8,14 @@
 //! authentication is off, so such a post would act with the visitor's network
 //! position and session. The HTS UI closed the same hole for its import page
 //! (#2776); this applies the check to every unsafe method under `/ui`.
+//!
+//! A read needs no form: an `<img>`, a `<script>` or a `fetch` on a sibling
+//! subdomain sends a `GET` with the `SameSite=Lax` session cookie attached.
+//! The page cannot read the answer, but the request would render as the
+//! signed-in user and keep that session from idling out. A `GET` or `HEAD`
+//! that carries the session cookie from another origin is therefore refused
+//! too, unless the browser marks it as a navigation: following a link from
+//! another site to a UI page keeps working.
 //!
 //! Every refusal is logged at `warn` and handed to the recorder the server
 //! installed with [`set_cross_site_refusal_recorder`], which writes it to the
@@ -27,7 +36,7 @@ use helios_auth::{RequestOrigin, SESSION_COOKIE, SessionPrincipal, SessionStore}
 
 use crate::WebState;
 
-/// One `/ui` write refused because a page on another origin sent it.
+/// One `/ui` request refused because a page on another origin sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrossSiteRefusal {
     /// The request method, e.g. `POST`.
@@ -48,7 +57,7 @@ type Recorder =
 static RECORDER: RwLock<Option<Recorder>> = RwLock::new(None);
 
 /// Install (or replace) the process-wide recorder that every refused
-/// cross-site `/ui` write is handed to, after it is logged. The server
+/// cross-site `/ui` request is handed to, after it is logged. The server
 /// installs one that writes an AuditEvent; without one a refusal is only
 /// logged.
 pub fn set_cross_site_refusal_recorder<F, Fut>(recorder: F)
@@ -91,31 +100,64 @@ fn describe_refusal(
 }
 
 /// Whether a request was sent by a page served from another origin: the
-/// rule the REST layer applies before a session cookie authorizes a write
+/// rule the REST layer applies before a session cookie authorizes a request
 /// ([`helios_auth::is_cross_origin`]).
 pub(crate) fn is_cross_site(headers: &HeaderMap, public_base_url: &str) -> bool {
     helios_auth::is_cross_origin(headers, public_base_url)
 }
 
-/// Middleware: answers `403` to a cross-site request with an unsafe method on
-/// a `/ui` path, before the session gate or any handler runs. The refusal is
-/// logged and reported to the installed recorder.
-pub(crate) async fn refuse_cross_site_writes(
+/// Whether the browser marks this request as a navigation: a link followed,
+/// an address typed, a frame loaded. Scripts, images and other sub-resources
+/// are not.
+fn is_navigation(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("navigate"))
+}
+
+/// Whether a safe-method request would ride the session cookie from another
+/// origin: it carries the cookie, a page on another origin sent it
+/// ([`is_cross_site`]), it is not a navigation, and its path is one the
+/// session gate guards. The login routes and the static assets act for no
+/// session, so they are never refused.
+pub(crate) fn is_foreign_session_read(
+    path: &str,
+    headers: &HeaderMap,
+    public_base_url: &str,
+) -> bool {
+    !crate::login::is_open_path(path)
+        && helios_auth::cookie_value(headers, SESSION_COOKIE).is_some()
+        && is_cross_site(headers, public_base_url)
+        && !is_navigation(headers)
+}
+
+/// Middleware: answers `403` to a request on a `/ui` path that a page on
+/// another origin sent, before the session gate or any handler runs, when the
+/// request has an unsafe method or, with a login installed, is a read that
+/// would ride the session cookie ([`is_foreign_session_read`]). The refusal
+/// is logged and reported to the installed recorder.
+pub(crate) async fn refuse_cross_site_requests(
     State(state): State<WebState>,
     request: Request,
     next: Next,
 ) -> Response {
-    let unsafe_method = !matches!(
+    let path = request.uri().path();
+    let safe_method = matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
     );
-    if unsafe_method
-        && request.uri().path().starts_with("/ui")
-        && is_cross_site(request.headers(), &state.public_base_url)
-    {
+    let refused = path.starts_with("/ui")
+        && if safe_method {
+            state.login.is_some()
+                && is_foreign_session_read(path, request.headers(), &state.public_base_url)
+        } else {
+            is_cross_site(request.headers(), &state.public_base_url)
+        };
+    if refused {
         let refusal = describe_refusal(
             request.method(),
-            request.uri().path(),
+            path,
             request.headers(),
             state.login.as_ref().map(|login| &*login.sessions),
         );
@@ -125,7 +167,7 @@ pub(crate) async fn refuse_cross_site_writes(
             origin = refusal.origin.origin.as_deref().unwrap_or(""),
             sec_fetch_site = refusal.origin.sec_fetch_site.as_deref().unwrap_or(""),
             sub = refusal.user.as_ref().map(|u| u.subject.as_str()).unwrap_or(""),
-            "Cross-site write to the UI refused"
+            "Cross-site request to the UI refused"
         );
         if let Some(record) = installed_recorder() {
             record(refusal).await;
@@ -144,7 +186,7 @@ pub(crate) async fn refuse_cross_site_writes(
 mod tests {
     use super::{
         CrossSiteRefusal, describe_refusal, installed_recorder, is_cross_site,
-        set_cross_site_refusal_recorder,
+        is_foreign_session_read, set_cross_site_refusal_recorder,
     };
     use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
     use helios_auth::{LoginConfig, Session, SessionPrincipal, SessionStore};
@@ -259,6 +301,97 @@ mod tests {
         let record = installed_recorder().expect("a recorder was installed");
         record(refusal.clone()).await;
         assert!(seen.lock().unwrap().contains(&refusal));
+    }
+
+    #[test]
+    fn a_read_with_the_session_cookie_from_another_origin_is_foreign() {
+        let foreign = |pairs: &[(&str, &str)]| {
+            is_foreign_session_read("/ui/resources", &headers(pairs), PUBLIC)
+        };
+        assert!(foreign(&[
+            ("cookie", "hfs_session=sess-1"),
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-mode", "no-cors"),
+        ]));
+        assert!(foreign(&[
+            ("cookie", "hfs_session=sess-1"),
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-mode", "cors"),
+        ]));
+        assert!(
+            foreign(&[
+                ("cookie", "hfs_session=sess-1"),
+                ("sec-fetch-site", "same-site"),
+            ]),
+            "no Sec-Fetch-Mode: not known to be a navigation"
+        );
+        assert!(foreign(&[
+            ("cookie", "hfs_lang=es; hfs_session=sess-1"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "no-cors"),
+        ]));
+        assert!(
+            foreign(&[
+                ("cookie", "hfs_session=sess-1"),
+                ("origin", "http://sibling.example"),
+                ("host", "fhir.example"),
+            ]),
+            "without Sec-Fetch-Site the Origin decides"
+        );
+    }
+
+    #[test]
+    fn a_navigation_or_a_same_origin_read_is_not_foreign() {
+        let foreign = |pairs: &[(&str, &str)]| {
+            is_foreign_session_read("/ui/resources", &headers(pairs), PUBLIC)
+        };
+        assert!(!foreign(&[
+            ("cookie", "hfs_session=sess-1"),
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-mode", "navigate"),
+        ]));
+        assert!(!foreign(&[
+            ("cookie", "hfs_session=sess-1"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "Navigate"),
+        ]));
+        assert!(!foreign(&[
+            ("cookie", "hfs_session=sess-1"),
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-mode", "cors"),
+        ]));
+        assert!(!foreign(&[
+            ("cookie", "hfs_session=sess-1"),
+            ("sec-fetch-site", "none"),
+            ("sec-fetch-mode", "navigate"),
+        ]));
+        assert!(
+            !foreign(&[("cookie", "hfs_session=sess-1")]),
+            "no browser headers: not sent by another origin's page"
+        );
+        assert!(
+            !foreign(&[
+                ("cookie", "hfs_lang=es"),
+                ("sec-fetch-site", "same-site"),
+                ("sec-fetch-mode", "no-cors"),
+            ]),
+            "no session cookie: nothing to ride"
+        );
+    }
+
+    #[test]
+    fn the_login_routes_and_assets_are_never_a_foreign_read() {
+        let sibling = headers(&[
+            ("cookie", "hfs_session=sess-1"),
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-mode", "no-cors"),
+        ]);
+        for path in ["/ui/assets/app.css", "/ui/login", "/ui/callback"] {
+            assert!(!is_foreign_session_read(path, &sibling, PUBLIC), "{path}");
+        }
+        for path in ["/ui", "/ui/resources", "/ui/tenants"] {
+            assert!(is_foreign_session_read(path, &sibling, PUBLIC), "{path}");
+        }
     }
 
     #[test]
