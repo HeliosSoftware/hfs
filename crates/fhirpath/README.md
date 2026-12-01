@@ -170,6 +170,11 @@ export FHIRPATH_TERMINOLOGY_TIMEOUT=0
 
 Values that cannot be parsed as a non-negative integer fall back to the 30s default.
 
+A redirect from the terminology server is followed only when it stays on the same
+scheme, host and port (for example `/fhir` to `/fhir/`), at most 10 times. A
+redirect to any other origin is not followed: the call fails with the 3xx status,
+and nothing is sent to the host the redirect named.
+
 Within one evaluation, identical terminology lookups are sent once and then
 answered from a cache. "Identical" means the same operation, server and
 arguments, e.g. the same code checked against the same ValueSet by `memberOf()`.
