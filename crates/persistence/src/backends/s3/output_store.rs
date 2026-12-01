@@ -175,6 +175,7 @@ fn s3_err(message: String) -> StorageError {
 #[async_trait]
 impl ExportOutputStore for S3OutputStore {
     async fn open_writer(&self, key: &ExportPartKey) -> StorageResult<ExportPartWriter> {
+        key.check_components()?;
         let dir = self.job_scratch_dir(&key.tenant_id, &key.job_id);
         tokio::fs::create_dir_all(&dir)
             .await
@@ -193,6 +194,7 @@ impl ExportOutputStore for S3OutputStore {
         mut writer: ExportPartWriter,
     ) -> StorageResult<FinalizedPart> {
         use tokio::io::AsyncWriteExt;
+        key.check_components()?;
         writer
             .writer
             .flush()
@@ -235,6 +237,7 @@ impl ExportOutputStore for S3OutputStore {
     }
 
     async fn download_url(&self, key: &ExportPartKey, ttl: Duration) -> StorageResult<DownloadUrl> {
+        key.check_components()?;
         match self.access_token_mode {
             AccessTokenMode::AlwaysToken => Ok(DownloadUrl {
                 url: format!(
@@ -270,6 +273,7 @@ impl ExportOutputStore for S3OutputStore {
         &self,
         key: &ExportPartKey,
     ) -> StorageResult<std::pin::Pin<Box<dyn AsyncRead + Send>>> {
+        key.check_components()?;
         let object_key = Self::object_key(key);
         let data = self
             .client
@@ -503,6 +507,25 @@ mod tests {
 
     fn tenant(id: &str) -> TenantContext {
         TenantContext::new(TenantId::new(id), TenantPermissions::full_access())
+    }
+
+    #[tokio::test]
+    async fn a_resource_type_that_is_not_one_component_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (store, _client) = test_store(&scratch.path().join("scratch"));
+        for bad in ["a/b", "..", "../../escape", "/abs", "Patient.tmp", ""] {
+            let key = ExportPartKey::output("t1", ExportJobId::new(), bad, 0, 1);
+            assert!(store.open_writer(&key).await.is_err(), "{bad:?}");
+            assert!(store.open_reader(&key).await.is_err(), "{bad:?}");
+            assert!(
+                store
+                    .download_url(&key, Duration::from_secs(60))
+                    .await
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(!scratch.path().join("scratch").exists());
     }
 
     #[tokio::test]
