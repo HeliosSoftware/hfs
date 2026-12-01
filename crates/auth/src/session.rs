@@ -813,15 +813,23 @@ impl SessionStore {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            let detail = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|v| {
-                    v.get("error_description")
-                        .or_else(|| v.get("error"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| body.chars().take(200).collect());
+            let oauth_error = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
+                v.get("error_description")
+                    .or_else(|| v.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            let Some(detail) = oauth_error else {
+                let excerpt: String = body.chars().take(200).collect();
+                tracing::warn!(
+                    status = %status,
+                    body = %excerpt,
+                    "token endpoint answered an error that is not an OAuth error response"
+                );
+                return Err(AuthError::ValidationError(format!(
+                    "token endpoint answered {status}"
+                )));
+            };
             return Err(AuthError::ValidationError(format!(
                 "token endpoint answered {status}: {detail}"
             )));
@@ -1731,6 +1739,30 @@ mod token_endpoint_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Code not valid"), "{err}");
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejection_that_is_not_an_oauth_error_keeps_its_body_out_of_the_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .set_body_string("<html>upstream idp-internal-7.corp:8443 is down</html>"),
+            )
+            .mount(&server)
+            .await;
+        let store = SessionStore::new(config_for(&server));
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+        let err = store
+            .complete(&pending_id, &state, "the-code")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+        assert!(err.to_string().contains("503"), "{err}");
+        assert!(!err.to_string().contains("idp-internal-7"), "{err}");
         assert!(store.is_empty());
     }
 
