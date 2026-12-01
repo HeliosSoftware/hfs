@@ -91,6 +91,7 @@ are compressed when the client sends `Accept-Encoding`.
 | `HFS_TENANT_ROUTING_MODE` | `header_only` | Routing mode: `header_only`, `url_path`, `both` |
 | `HFS_TENANT_STRICT_VALIDATION` | `false` | Error if URL and header tenant disagree |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim carrying the tenant id when authentication is enabled |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt |
 
 ## Behavior
 

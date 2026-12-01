@@ -1921,6 +1921,7 @@ async fn init_auth_with_audit(
         issuer = ?auth_config.expected_issuer,
         audience = ?auth_config.expected_audience,
         tenant_claim = %auth_config.tenant_claim,
+        require_tenant_claim = auth_config.require_tenant_claim,
         "Authentication ENABLED"
     );
 
