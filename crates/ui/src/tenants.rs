@@ -1293,7 +1293,8 @@ pub async fn delete(
                 None
             }
             Err(e) => Some(format!(
-                "Tenant '{id}' was deregistered but its data was NOT purged: {e}"
+                "Tenant '{id}' was deregistered but its data was NOT purged: {}",
+                e.client_text()
             )),
         }
     } else {
