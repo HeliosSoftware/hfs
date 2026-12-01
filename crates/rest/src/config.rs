@@ -9,6 +9,7 @@
 //! |----------|---------|-------------|
 //! | `HFS_SERVER_PORT` | 8080 | Server port |
 //! | `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
+//! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 //! | `HFS_LOG_LEVEL` | info | Log level |
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body (bytes; applies to the decompressed body for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds) |
@@ -1541,6 +1542,19 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_SERVER_HOST", default_value = "127.0.0.1")]
     pub host: String,
 
+    /// Host names requests may be addressed to (comma-separated, or * for
+    /// any).
+    ///
+    /// A request whose `Host` header names another host is refused with 421,
+    /// which is what stops a web page from reaching a loopback-only server
+    /// through DNS rebinding. Ports are not compared. Left empty, the check
+    /// applies only when `host` is a loopback address, and then allows the
+    /// loopback names and the host of `base_url`; any other bind is not
+    /// checked. The loopback names and the host of `base_url` stay allowed
+    /// when names are listed.
+    #[arg(long, env = "HFS_ALLOWED_HOSTS", default_value = "")]
+    pub allowed_hosts: String,
+
     /// Log level (error, warn, info, debug, trace).
     #[arg(long, env = "HFS_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
@@ -2185,6 +2199,7 @@ impl fmt::Debug for ServerConfig {
         let Self {
             port,
             host,
+            allowed_hosts,
             log_level,
             max_body_size,
             request_timeout,
@@ -2268,6 +2283,7 @@ impl fmt::Debug for ServerConfig {
         f.debug_struct("ServerConfig")
             .field("port", port)
             .field("host", host)
+            .field("allowed_hosts", allowed_hosts)
             .field("log_level", log_level)
             .field("max_body_size", max_body_size)
             .field("request_timeout", request_timeout)
@@ -2495,6 +2511,7 @@ impl Default for ServerConfig {
         Self {
             port: 8080,
             host: "127.0.0.1".to_string(),
+            allowed_hosts: String::new(),
             log_level: "info".to_string(),
             max_body_size: 128 * 1024 * 1024, // 128 MiB (#1662)
             request_timeout: 30,
@@ -2860,6 +2877,7 @@ impl ServerConfig {
         Self {
             port: 0, // Let OS assign port
             host: "127.0.0.1".to_string(),
+            allowed_hosts: String::new(),
             log_level: "debug".to_string(),
             max_body_size: 128 * 1024 * 1024,
             request_timeout: 5, // Shorter timeout for tests

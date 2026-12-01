@@ -1631,11 +1631,21 @@ async fn serve(
 
     // Observability: expose `/metrics` (outside the auth layer, so scrapers
     // need no token) and instrument every request with metrics + a trace span.
-    let app = app
-        .merge(helios_observability::metrics::router())
-        .layer(axum::middleware::from_fn(
-            helios_observability::middleware::track,
-        ));
+    let allowed_hosts = helios_rest::middleware::allowed_hosts::AllowedHosts::from_config(config);
+    if !allowed_hosts.is_enforced() && config.allowed_hosts.trim().is_empty() {
+        warn!(
+            host = %config.host,
+            "The Host header of requests is not checked on this bind address; \
+             set HFS_ALLOWED_HOSTS to the names this server is reached by"
+        );
+    }
+    let app = helios_rest::middleware::allowed_hosts::guard(
+        app.merge(helios_observability::metrics::router()),
+        allowed_hosts,
+    )
+    .layer(axum::middleware::from_fn(
+        helios_observability::middleware::track,
+    ));
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
 
