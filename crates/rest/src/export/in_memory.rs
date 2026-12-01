@@ -769,6 +769,52 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
             }
         }
     }
+
+    fn purge_tenant(&self, tenant_id: &str) -> Result<(), ExportError> {
+        // Keys first: a guard of the iterator must not be held across the
+        // removals below.
+        let job_ids: Vec<String> = self
+            .job_tenants
+            .iter()
+            .filter(|e| e.value().tenant_id == tenant_id)
+            .map(|e| e.key().clone())
+            .collect();
+
+        let mut first_error = None;
+        for jid in job_ids {
+            // Every state becomes `Cancelled` before the delete: a worker
+            // stops at its next checkpoint, and a job whose delete fails below
+            // serves neither status nor files while it waits for the retry.
+            if let Some(mut entry) = self.jobs.get_mut(&jid) {
+                if !matches!(&*entry, JobStatus::Cancelled { .. }) {
+                    *entry = JobStatus::Cancelled {
+                        cancelled_at: Utc::now(),
+                    };
+                }
+            }
+            match self.sink.delete_job(&jid) {
+                // A worker still stopping finds its entry gone and deletes
+                // whatever it wrote after this point (see `submit`).
+                Ok(()) => {
+                    self.jobs.remove(&jid);
+                    self.job_tenants.remove(&jid);
+                    debug!(job_id = %jid, %tenant_id, "tenant purge: removed export job");
+                }
+                // The tenant entry is kept: it is what a retried purge finds
+                // the job by.
+                Err(e) => {
+                    warn!(
+                        job_id = %jid,
+                        %tenant_id,
+                        error = %e,
+                        "tenant purge: failed to delete export output"
+                    );
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
 }
 
 // ============================================================================

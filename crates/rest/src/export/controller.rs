@@ -1,5 +1,7 @@
 //! `ExportJobController` trait and associated types.
 
+use std::sync::{Arc, RwLock, Weak};
+
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use helios_persistence::core::sof_runner::ViewFilters;
@@ -334,6 +336,23 @@ pub trait ExportJobController: Send + Sync + 'static {
     /// the tenant that submitted the job.
     fn cancel(&self, tenant_id: &str, job_id: &str) -> bool;
 
+    /// Removes every job of `tenant_id` (tenant purge): a job still queued or
+    /// running is cancelled, each job's output is deleted from the sink, and
+    /// its bookkeeping is dropped, so status, result and download answer
+    /// `404` for it afterwards.
+    ///
+    /// Every job is attempted and the first sink failure is returned. A job
+    /// whose output could not be deleted stays known to the controller, but
+    /// unreachable to clients, so a repeated call retries it. A tenant with no
+    /// jobs is `Ok`.
+    ///
+    /// The default does nothing, for controllers that keep no per-tenant
+    /// output.
+    fn purge_tenant(&self, tenant_id: &str) -> Result<(), ExportError> {
+        let _ = tenant_id;
+        Ok(())
+    }
+
     /// Reads raw bytes for a shard file produced by a completed job.
     ///
     /// Used by the download handler to serve the file contents.
@@ -358,4 +377,44 @@ pub trait ExportJobController: Send + Sync + 'static {
         job_id: &str,
         filename: &str,
     ) -> Option<String>;
+}
+
+/// The export controllers a tenant purge started outside the REST handlers
+/// must empty. Held weakly: a controller lives as long as the app that built
+/// it.
+static TENANT_PURGE_CONTROLLERS: RwLock<Vec<Weak<dyn ExportJobController>>> =
+    RwLock::new(Vec::new());
+
+/// Registers `controller` so [`purge_tenant_export_jobs`] reaches it.
+///
+/// Process-wide. The app builder calls this for the controller it wires into
+/// the REST state, which lets a purge path that holds no REST state (the web
+/// UI's Tenants page) remove the tenant's export jobs as well.
+pub fn register_tenant_purge_controller(controller: &Arc<dyn ExportJobController>) {
+    let mut controllers = match TENANT_PURGE_CONTROLLERS.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    controllers.retain(|known| known.strong_count() > 0);
+    controllers.push(Arc::downgrade(controller));
+}
+
+/// Runs [`ExportJobController::purge_tenant`] on every registered controller
+/// that is still alive. Every controller is attempted; the first error is
+/// returned.
+pub fn purge_tenant_export_jobs(tenant_id: &str) -> Result<(), ExportError> {
+    let controllers: Vec<Arc<dyn ExportJobController>> = {
+        let guard = match TENANT_PURGE_CONTROLLERS.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut first_error = None;
+    for controller in controllers {
+        if let Err(e) = controller.purge_tenant(tenant_id) {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
