@@ -517,10 +517,9 @@ mod tests {
             .await;
         let client = TerminologyServiceClient::new(server.uri());
         let url = "http://example.org/ValueSet/vs";
-        let error = fetch_relation(&client, url, 100)
-            .await
-            .err()
-            .expect("a 502 fails the fetch");
+        let Err(error) = fetch_relation(&client, url, 100).await else {
+            panic!("a 502 fails the fetch");
+        };
         let message = error.into_rest("cardio", url).to_string();
         assert!(
             message.ends_with(
