@@ -124,9 +124,11 @@ impl ChainHopGuard for ChainHopAccess<'_> {
 /// search is refused, and so is one it may search only under a `patient/`
 /// scope, which the worker could not confine to the launch patient.
 ///
-/// Every refusal is kept. A polymorphic hop with one refused candidate goes
-/// on with the others here, as a search does, but the worker would search
-/// all of them, so any refusal refuses the export ([`Self::refusal`]).
+/// The kick-off judges every hop type of the filter, one probe query per type,
+/// and refuses the export on the first refusal. Every refusal is also kept
+/// ([`Self::refusal`]): where a resolver drives this guard, a polymorphic hop
+/// with one refused candidate goes on with the others, as a search does, but
+/// the worker would search all of them.
 pub struct UnconfinedHopAccess<'a> {
     principal: &'a Principal,
     refusal: std::sync::Mutex<Option<String>>,

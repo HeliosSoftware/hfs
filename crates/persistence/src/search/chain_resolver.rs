@@ -167,6 +167,87 @@ pub fn query_has_chains(query: &SearchQuery) -> bool {
     !query.reverse_chains.is_empty() || query.parameters.iter().any(|p| !p.chain.is_empty())
 }
 
+/// The resource types a query's chained and `_has` parameters search besides
+/// selecting on the query's own type, read from the query and the search
+/// parameter registry alone: no search runs, so the answer is the same
+/// whatever the tenant holds.
+///
+/// These are the types [`resolve_chains_with`] hands its
+/// [`ChainHopGuard`] when every hop finds matches:
+///
+/// - for a forward chain, the query's type (the walk back out searches it by
+///   reference), each hop's candidate target types, and the last hop's
+///   candidates that define the terminal parameter (all of them when none
+///   does);
+/// - for a chain that ends in `_has`, the last hop's candidates and the source
+///   type of every level of the `_has`;
+/// - for a `_has`, the source type of every level.
+///
+/// An untyped hop over a polymorphic reference lists every target type the
+/// registry declares. Each type appears once, outermost hop first.
+pub fn chain_hop_types<S>(storage: &S, tenant: &TenantContext, query: &SearchQuery) -> Vec<String>
+where
+    S: SearchProvider + ?Sized,
+{
+    let reg = storage.search_param_registry(tenant);
+    let registry = reg.read();
+    let mut types: Vec<String> = Vec::new();
+
+    for param in &query.parameters {
+        let hops = &param.chain;
+        let Some(last) = hops.last() else {
+            continue;
+        };
+        let (parents, terminal_types) = hop_target_types(&registry, &query.resource_type, hops);
+        for parent in parents.iter().flatten() {
+            push_hop_type(&mut types, parent);
+        }
+        match last.has.as_deref() {
+            Some(has) => {
+                for terminal in &terminal_types {
+                    push_hop_type(&mut types, terminal);
+                }
+                push_reverse_hop_types(&mut types, has);
+            }
+            None => {
+                let defined: Vec<&String> = terminal_types
+                    .iter()
+                    .filter(|t| registry.get_param(t, &last.target_param).is_some())
+                    .collect();
+                if defined.is_empty() {
+                    for terminal in &terminal_types {
+                        push_hop_type(&mut types, terminal);
+                    }
+                } else {
+                    for terminal in defined {
+                        push_hop_type(&mut types, terminal);
+                    }
+                }
+            }
+        }
+    }
+    for reverse_chain in &query.reverse_chains {
+        push_reverse_hop_types(&mut types, reverse_chain);
+    }
+    types
+}
+
+/// Appends `resource_type` to `types` unless it is already there.
+fn push_hop_type(types: &mut Vec<String>, resource_type: &str) {
+    if !types.iter().any(|seen| seen == resource_type) {
+        types.push(resource_type.to_string());
+    }
+}
+
+/// Appends the source type of every level of a `_has`, outermost first.
+fn push_reverse_hop_types(types: &mut Vec<String>, reverse_chain: &ReverseChainedParameter) {
+    let mut level = Some(reverse_chain);
+    while let Some(current) = level {
+        push_hop_type(types, &current.source_type);
+        level = current.nested.as_deref();
+    }
+}
+
 /// Resolves a query's chained and reverse-chained parameters into an `_id`
 /// filter, or retains a plain reverse chain that the provider evaluates
 /// natively in both `search()` and `search_count()`.
@@ -3729,6 +3810,119 @@ mod tests {
         let id_page_set: HashSet<_> = id_pages.iter().map(String::as_str).collect();
         assert_eq!(id_pages.len(), N);
         assert_eq!(id_page_set, ids, "id-only pages must match full pages");
+    }
+
+    /// #3154: the hop types of a multi-hop chain or `_has` are read from the
+    /// query, so they are the same in a tenant that holds no matching data.
+    #[tokio::test]
+    async fn hop_types_are_listed_without_any_data() {
+        let b = backend();
+        let t = tenant();
+
+        // Patient?_has:Encounter:subject:_has:Observation:encounter:code=MATCH
+        let mut nested = SearchQuery::new("Patient");
+        nested.reverse_chains.push(ReverseChainedParameter::nested(
+            "Encounter",
+            "subject",
+            ReverseChainedParameter::terminal(
+                "Observation",
+                "encounter",
+                "code",
+                SearchValue::eq("MATCH"),
+            ),
+        ));
+        assert_eq!(
+            chain_hop_types(&b, &t, &nested),
+            vec!["Encounter".to_string(), "Observation".to_string()]
+        );
+
+        // Observation?subject:Patient.organization:Organization.name=Acme
+        let forward = SearchQuery::new("Observation").with_parameter(SearchParameter {
+            name: "subject".to_string(),
+            param_type: SearchParamType::Reference,
+            modifier: None,
+            values: vec![SearchValue::eq("Acme")],
+            chain: vec![
+                ChainedParameter {
+                    reference_param: "subject".to_string(),
+                    target_type: Some("Patient".to_string()),
+                    target_param: "organization".to_string(),
+                    has: None,
+                },
+                ChainedParameter {
+                    reference_param: "organization".to_string(),
+                    target_type: Some("Organization".to_string()),
+                    target_param: "name".to_string(),
+                    has: None,
+                },
+            ],
+            components: vec![],
+        });
+        assert_eq!(
+            chain_hop_types(&b, &t, &forward),
+            vec![
+                "Observation".to_string(),
+                "Patient".to_string(),
+                "Organization".to_string()
+            ]
+        );
+
+        // Encounter?subject:Patient._has:Group:member:_id=g1
+        let to_has = SearchQuery::new("Encounter").with_parameter(SearchParameter {
+            name: "subject".to_string(),
+            param_type: SearchParamType::Reference,
+            modifier: None,
+            values: vec![],
+            chain: vec![ChainedParameter {
+                reference_param: "subject".to_string(),
+                target_type: Some("Patient".to_string()),
+                target_param: "_has".to_string(),
+                has: Some(Box::new(ReverseChainedParameter::terminal(
+                    "Group",
+                    "member",
+                    "_id",
+                    SearchValue::eq("g1"),
+                ))),
+            }],
+            components: vec![],
+        });
+        assert_eq!(
+            chain_hop_types(&b, &t, &to_has),
+            vec![
+                "Encounter".to_string(),
+                "Patient".to_string(),
+                "Group".to_string()
+            ]
+        );
+
+        assert!(chain_hop_types(&b, &t, &SearchQuery::new("Patient")).is_empty());
+    }
+
+    /// An untyped hop over a polymorphic reference lists the declared targets
+    /// that define the terminal parameter.
+    #[tokio::test]
+    async fn an_untyped_hop_lists_every_target_defining_the_terminal() {
+        let b = backend();
+        let t = tenant();
+
+        // Observation?subject.name=x
+        let query = SearchQuery::new("Observation").with_parameter(SearchParameter {
+            name: "subject".to_string(),
+            param_type: SearchParamType::Reference,
+            modifier: None,
+            values: vec![SearchValue::eq("x")],
+            chain: vec![ChainedParameter {
+                reference_param: "subject".to_string(),
+                target_type: None,
+                target_param: "name".to_string(),
+                has: None,
+            }],
+            components: vec![],
+        });
+        let types = chain_hop_types(&b, &t, &query);
+        assert_eq!(types[0], "Observation");
+        assert!(types.contains(&"Patient".to_string()), "{types:?}");
+        assert!(types.contains(&"Location".to_string()), "{types:?}");
     }
 }
 
