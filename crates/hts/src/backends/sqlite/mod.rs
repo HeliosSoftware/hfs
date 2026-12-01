@@ -591,6 +591,11 @@ impl SqliteTerminologyBackend {
                     "Failed to apply native authority_rank backfill: {e}"
                 ))
             })?;
+            schema::migrate_native_concept_map_authority_rank(&conn).map_err(|e| {
+                HtsError::StorageError(format!(
+                    "Failed to apply native ConceptMap authority_rank backfill: {e}"
+                ))
+            })?;
 
             // FTS prebuild + index pre-warm. Skipped when `prebuild_fts` is
             // false (server startup path): bootstrap re-imports run first and
@@ -775,6 +780,11 @@ impl SqliteTerminologyBackend {
             schema::migrate_native_authority_rank(&conn).map_err(|e| {
                 HtsError::StorageError(format!(
                     "Failed to apply native authority_rank backfill: {e}"
+                ))
+            })?;
+            schema::migrate_native_concept_map_authority_rank(&conn).map_err(|e| {
+                HtsError::StorageError(format!(
+                    "Failed to apply native ConceptMap authority_rank backfill: {e}"
                 ))
             })?;
         }
