@@ -44,7 +44,7 @@
      hx-get="{{ href }}" hx-trigger="load delay:1200ms"
      hx-target="this" hx-select="#dash-live" hx-swap="outerHTML" hx-sync="this:drop"
   {% else if let Some(href) = refresh_href %}
-     hx-get="{{ href }}" hx-trigger="every {{ refresh_secs }}s [hfsDashCanRefresh()]"
+     hx-get="{{ href }}" hx-trigger="every {{ refresh_secs }}s"
      hx-target="this" hx-select="#dash-live" hx-swap="outerHTML" hx-sync="this:drop"
      data-dash-refresh="{{ refresh_secs }}" data-dash-state="{{ refresh_state }}"
      {% if refresh_moving %}data-dash-moving="1"{% endif %}

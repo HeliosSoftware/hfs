@@ -11366,9 +11366,7 @@ mod tests {
             page.refresh_secs = refresh.secs(moving);
             let html = page.render().expect("index renders");
             assert!(
-                html.contains(&format!(
-                    r#"hx-trigger="every {secs}s [hfsDashCanRefresh()]""#
-                )),
+                html.contains(&format!(r#"hx-trigger="every {secs}s""#)),
                 "moving={moving}"
             );
             assert!(
