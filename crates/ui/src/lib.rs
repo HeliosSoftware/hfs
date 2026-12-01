@@ -324,11 +324,20 @@ pub(crate) struct RequestTenant {
 }
 
 impl RequestTenant {
+    /// Whether the tenant's figures held in process state are withheld from
+    /// this request: its session carries no verified tenant claim, or the
+    /// server runs in the bearer-only posture, where no principal ever
+    /// reaches `/ui` and the caller is anonymous. Nothing the FHIR API would
+    /// refuse such a caller is read for it from the process instead.
+    pub(crate) fn state_withheld(&self) -> bool {
+        self.unverified || (bearer_only_auth() && self.signed_in.is_none())
+    }
+
     /// The tenant's live per-type figures for a type rail, read from process
-    /// state. `None` for a session with no verified tenant, so the rail
-    /// renders without counts instead of with the default tenant's.
+    /// state. `None` when [`Self::state_withheld`], so the rail renders
+    /// without counts instead of with the default tenant's.
     pub(crate) async fn live_counts(&self) -> Option<DashboardSnapshot> {
-        if self.unverified {
+        if self.state_withheld() {
             return None;
         }
         helios_observability::dashboard::snapshot(DashboardWindow::default(), &self.id, &[], false)
@@ -888,6 +897,10 @@ struct WindowEntry {
 /// - [`Figures::Approximate`] — [`Self::Approximate`], dated with its
 ///   `read_at`; [`Self::HistoryLoading`] instead when a charted series has
 ///   no storage history yet (#1603).
+///
+/// One line does not follow the snapshot at all: [`Self::Withheld`], for a
+/// request the tenant's figures are not read for
+/// ([`RequestTenant::state_withheld`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DashboardNotice {
     /// Exact figures ([`Figures::Exact`]). Its line carries only the "as of"
@@ -913,6 +926,11 @@ enum DashboardNotice {
     /// late, the figures simply do not exist here — so no "as of", no retry and
     /// no polling.
     Unsupported,
+    /// The tenant's figures are not read for this request: it carries no
+    /// verified sign-in ([`RequestTenant::state_withheld`]). Rendered like
+    /// [`Self::Unsupported`] — no figure, no chart, no "as of", no retry and
+    /// no polling — under a line of its own.
+    Withheld,
 }
 
 impl DashboardNotice {
@@ -926,6 +944,7 @@ impl DashboardNotice {
             DashboardNotice::HistoryLoading => Some("chart-approximate-history-note"),
             DashboardNotice::Sample => Some("chart-sample-note"),
             DashboardNotice::Unsupported => Some("chart-counts-unsupported-note"),
+            DashboardNotice::Withheld => Some("chart-withheld-note"),
         }
     }
 
@@ -938,13 +957,15 @@ impl DashboardNotice {
             DashboardNotice::Approximate | DashboardNotice::HistoryLoading => "approximate",
             DashboardNotice::Sample => "sample",
             DashboardNotice::Unsupported => "unsupported",
+            DashboardNotice::Withheld => "withheld",
         }
     }
 
     /// Whether the line is a warning (`.notice--warn`) rather than a plain
     /// label: something is missing or invented. Approximate and live figures
     /// are real readings, so they are labelled, not flagged; a backend that
-    /// cannot count is a fact about the deployment, not a fault.
+    /// cannot count is a fact about the deployment, not a fault, and so are
+    /// figures withheld from a caller without a verified sign-in.
     fn is_warning(self) -> bool {
         !matches!(
             self,
@@ -952,6 +973,7 @@ impl DashboardNotice {
                 | DashboardNotice::Approximate
                 | DashboardNotice::HistoryLoading
                 | DashboardNotice::Unsupported
+                | DashboardNotice::Withheld
         )
     }
 
@@ -1114,12 +1136,14 @@ struct IndexPage {
     /// that left resources unindexed (#1125), rendered as a warning line
     /// inside the live region so each refresh keeps it current.
     rebuild: Option<ReindexActivity>,
-    /// Whether the storage backend cannot count at all
-    /// ([`Figures::Unsupported`]): the chart area says so
-    /// instead of waiting or charting, and nothing polls.
+    /// Whether no figure can be shown at all: the storage backend cannot
+    /// count ([`Figures::Unsupported`]), or the figures are withheld from
+    /// this request ([`DashboardNotice::Withheld`]). The chart area says
+    /// which, through [`Self::figures_unknown_key`], instead of waiting or
+    /// charting, and nothing polls.
     chart_unsupported: bool,
-    /// The i18n key naming why a figure renders as "—": still waiting, or not
-    /// available on this backend.
+    /// The i18n key naming why a figure renders as "—": still waiting, not
+    /// available on this backend, or withheld from this request.
     figures_unknown_key: &'static str,
     /// The same view, re-requested. Rendered as a "retry now" link in the
     /// waiting notice so the page is recoverable without JavaScript.
@@ -9182,6 +9206,11 @@ fn dash_state(
 ///   renders the placeholder snapshot, labelled as invented (#555).
 ///
 /// Only the last of those may show numbers nobody measured, and it says so.
+///
+/// A request the tenant's figures are withheld from
+/// ([`RequestTenant::state_withheld`]) gets none of the three: the snapshot
+/// is not read, and the page renders as one that measured nothing, under
+/// [`DashboardNotice::Withheld`].
 #[allow(clippy::too_many_arguments)]
 async fn build_index_page(
     state: &WebState,
@@ -9198,11 +9227,21 @@ async fn build_index_page(
 ) -> IndexPage {
     let status = current_status(state, fhir_version, tenant);
     let i18n = I18n::new(locale);
-    let live =
-        helios_observability::dashboard::snapshot_state(window, &tenant.id, &types, all_types)
-            .await;
+    let withheld = tenant.state_withheld();
+    let live = if withheld {
+        SnapshotState::Ready(DashboardSnapshot {
+            window,
+            figures: Figures::Unsupported,
+            ..Default::default()
+        })
+    } else {
+        helios_observability::dashboard::snapshot_state(window, &tenant.id, &types, all_types).await
+    };
 
-    let notice = dashboard_notice(&live, Utc::now());
+    let mut notice = dashboard_notice(&live, Utc::now());
+    if withheld {
+        notice.kind = DashboardNotice::Withheld;
+    }
     let ready = matches!(live, SnapshotState::Ready(_));
     let unsupported = matches!(&live, SnapshotState::Ready(s) if s.figures == Figures::Unsupported);
     // No figure is known yet: the cache's own cold state, or a provider still
@@ -9250,6 +9289,9 @@ async fn build_index_page(
             focus.as_deref(),
             &i18n.lang(),
         );
+    }
+    if withheld {
+        dash.picker.clear();
     }
     if chart_waiting || unsupported {
         // No figure is known yet at all — or none can ever be measured here.
@@ -9317,7 +9359,9 @@ async fn build_index_page(
         rebuild: snapshot.reindex_active.clone(),
         chart_waiting,
         chart_unsupported: unsupported,
-        figures_unknown_key: if unsupported {
+        figures_unknown_key: if withheld {
+            "chart-withheld"
+        } else if unsupported {
             "chart-counts-unsupported"
         } else {
             "chart-pending-empty"
