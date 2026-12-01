@@ -170,6 +170,12 @@ export FHIRPATH_TERMINOLOGY_TIMEOUT=0
 
 Values that cannot be parsed as a non-negative integer fall back to the 30s default.
 
+A successful response body is read up to **64 MiB** (after decompression). A larger
+one is not buffered: the lookup fails with an error naming
+`FHIRPATH_TERMINOLOGY_MAX_RESPONSE_BYTES`, the variable that sets the limit in bytes
+(`0` disables it; an unparseable value falls back to the default). Of an error
+response, only the first 64 KiB are read.
+
 A redirect from the terminology server is followed only when it stays on the same
 scheme, host and port (for example `/fhir` to `/fhir/`), at most 10 times. A
 redirect to any other origin is not followed: the call fails with the 3xx status,
@@ -864,6 +870,7 @@ The server can be configured via command-line arguments or environment variables
 | `FHIRPATH_TERMINOLOGY_SERVER` | `--terminology-server` | Terminology server base URL (required for `%terminologies` and `memberOf`) | none |
 | `FHIRPATH_SERVER_ALLOWED_TERMINOLOGY_SERVERS` | `--allowed-terminology-servers` | Further terminology servers a request's `terminologyServer` parameter may name, comma-separated. The server does not authenticate callers, so a request naming any other server is refused (400) rather than letting callers point it at hosts it can reach | none |
 | `FHIRPATH_TERMINOLOGY_TIMEOUT` | — | Terminology request timeout in seconds (`0` disables) | `30` |
+| `FHIRPATH_TERMINOLOGY_MAX_RESPONSE_BYTES` | — | Largest terminology response body read, in bytes after decompression; a larger one fails the lookup (`0` disables) | `67108864` |
 | `FHIRPATH_TERMINOLOGY_MAX_CALLS` | — | Max remote terminology server calls per evaluation: each distinct lookup, plus each identical lookup re-sent after a transient failure; a rate-limited answer (429, or 503 with `Retry-After`) is held, after the client's own back-off, until the server's retry time (default 1 s, at most 60 s); cache hits do not count (`0` disables) | `1000` |
 
 #### HTTP Compression

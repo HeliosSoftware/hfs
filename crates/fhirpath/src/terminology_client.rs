@@ -23,6 +23,15 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Environment variable overriding [`DEFAULT_REQUEST_TIMEOUT`], in whole seconds.
 const REQUEST_TIMEOUT_ENV: &str = "FHIRPATH_TERMINOLOGY_TIMEOUT";
 
+/// Largest 2xx response body a terminology call reads, in bytes after decompression.
+const DEFAULT_MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Environment variable overriding [`DEFAULT_MAX_RESPONSE_BYTES`], in bytes.
+const MAX_RESPONSE_BYTES_ENV: &str = "FHIRPATH_TERMINOLOGY_MAX_RESPONSE_BYTES";
+
+/// How much of a non-2xx response body is read, in bytes. The rest is not read.
+const ERROR_BODY_BYTES: usize = 64 * 1024;
+
 /// Three retries after the initial request, with 1s, 2s and 4s backoff.
 const GATEWAY_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
@@ -50,6 +59,65 @@ fn parse_request_timeout(raw: Option<&str>) -> Option<Duration> {
         },
         None => Some(DEFAULT_REQUEST_TIMEOUT),
     }
+}
+
+/// Resolves the 2xx response body limit from [`MAX_RESPONSE_BYTES_ENV`].
+///
+/// Falls back to [`DEFAULT_MAX_RESPONSE_BYTES`] when unset or unparseable. `0` means
+/// "no limit".
+fn max_response_bytes() -> u64 {
+    parse_max_response_bytes(std::env::var(MAX_RESPONSE_BYTES_ENV).ok().as_deref())
+}
+
+/// Pure half of [`max_response_bytes`], so the parsing rules can be tested without
+/// mutating process-global environment state from a threaded test runner.
+fn parse_max_response_bytes(raw: Option<&str>) -> u64 {
+    match raw.map(|raw| raw.trim().parse::<u64>()) {
+        Some(Ok(0)) => u64::MAX,
+        Some(Ok(bytes)) => bytes,
+        Some(Err(_)) | None => DEFAULT_MAX_RESPONSE_BYTES,
+    }
+}
+
+/// Why [`read_body`] did not return the whole body.
+enum BodyError {
+    /// The body is larger than the limit.
+    TooLarge,
+    /// The transfer failed.
+    Transport(reqwest::Error),
+}
+
+/// Collects a response body of at most `max_bytes` decoded bytes, failing as soon as the
+/// limit is passed rather than after the whole body has been buffered. A `Content-Length`
+/// above the limit fails before any byte of the body is read.
+async fn read_body(response: &mut Response, max_bytes: u64) -> Result<Vec<u8>, BodyError> {
+    if response
+        .content_length()
+        .is_some_and(|declared| declared > max_bytes)
+    {
+        return Err(BodyError::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(BodyError::Transport)? {
+        if (body.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(BodyError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// The first `max_bytes` decoded bytes of a response body, or fewer when the body is
+/// shorter or the transfer fails. Nothing past them is read.
+async fn read_body_prefix(response: &mut Response, max_bytes: usize) -> Vec<u8> {
+    let mut body = Vec::new();
+    while body.len() < max_bytes
+        && let Ok(Some(chunk)) = response.chunk().await
+    {
+        let take = chunk.len().min(max_bytes - body.len());
+        body.extend_from_slice(&chunk[..take]);
+    }
+    body
 }
 
 /// A failed terminology request: the public [`FhirPathError`] plus the delay the server
@@ -109,18 +177,31 @@ fn retry_after(status: StatusCode, headers: &HeaderMap, now: SystemTime) -> Opti
 /// Reads a terminology server response: a 2xx body is parsed as JSON, any other status
 /// becomes a [`FhirPathError::TerminologyHttpError`] carrying the status. A 429 or 503 also
 /// reports its `Retry-After` delay in [`RequestError::retry_after`].
-async fn read_response(response: Response, failure: &str) -> RequestResult<Value> {
+///
+/// A 2xx body larger than `max_bytes` is not buffered: the call fails with a
+/// [`FhirPathError::TerminologyError`] naming [`MAX_RESPONSE_BYTES_ENV`]. Only the first
+/// [`ERROR_BODY_BYTES`] of any other body are read.
+async fn read_response(
+    mut response: Response,
+    failure: &str,
+    max_bytes: u64,
+) -> RequestResult<Value> {
     if response.status().is_success() {
-        let body = response
-            .bytes()
+        let body = read_body(&mut response, max_bytes)
             .await
-            .map_err(|e| FhirPathError::NetworkError(transport_error_text(e)))?;
+            .map_err(|e| match e {
+                BodyError::TooLarge => FhirPathError::TerminologyError(format!(
+                    "{failure}: the response body is larger than the {max_bytes}-byte limit \
+                     ({MAX_RESPONSE_BYTES_ENV})"
+                )),
+                BodyError::Transport(e) => FhirPathError::NetworkError(transport_error_text(e)),
+            })?;
         Ok(serde_json::from_slice(&body).map_err(|e| FhirPathError::ParseError(e.to_string()))?)
     } else {
         let status = response.status();
-        // Read the header before `text()` consumes the response.
         let retry_after = retry_after(status, response.headers(), SystemTime::now());
-        let body = response.text().await.unwrap_or_default();
+        let body = read_body_prefix(&mut response, ERROR_BODY_BYTES).await;
+        let body = String::from_utf8_lossy(&body);
         tracing::debug!(
             %status,
             body = %truncate_chars(&body, LOGGED_ERROR_BODY_CHARS),
@@ -250,6 +331,8 @@ pub struct TerminologyClient {
     base_url: String,
     #[allow(dead_code)]
     fhir_version: FhirVersion,
+    /// Largest 2xx response body read, in decoded bytes.
+    max_response_bytes: u64,
 }
 
 impl TerminologyClient {
@@ -304,6 +387,9 @@ impl TerminologyClient {
     /// with the error for the session to honour; the client does not wait for it.
     /// A redirect is followed only within the origin of the request (same scheme, host
     /// and port); any other 3xx is returned as a failed call.
+    /// A 2xx response body larger than 64 MiB fails the call instead of being read; the
+    /// limit can be overridden with `FHIRPATH_TERMINOLOGY_MAX_RESPONSE_BYTES` (bytes;
+    /// `0` disables it). At most 64 KiB of any other response body is read.
     pub fn new(base_url: String, fhir_version: FhirVersion) -> Self {
         let mut builder = Client::builder().redirect(same_origin_redirects());
         if let Some(timeout) = request_timeout() {
@@ -317,6 +403,7 @@ impl TerminologyClient {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
             fhir_version,
+            max_response_bytes: max_response_bytes(),
         }
     }
 
@@ -327,12 +414,15 @@ impl TerminologyClient {
     /// * `client` - Custom reqwest client (for authentication, timeouts, etc.)
     /// * `base_url` - The base URL of the terminology server
     /// * `fhir_version` - The FHIR version to use for requests
+    ///
+    /// The response body limits of [`TerminologyClient::new`] apply to this client too.
     #[allow(dead_code)]
     pub fn with_client(client: Client, base_url: String, fhir_version: FhirVersion) -> Self {
         Self {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
             fhir_version,
+            max_response_bytes: max_response_bytes(),
         }
     }
 
@@ -372,7 +462,12 @@ impl TerminologyClient {
             })
             .await?;
 
-        read_response(response, "ValueSet expansion failed").await
+        read_response(
+            response,
+            "ValueSet expansion failed",
+            self.max_response_bytes,
+        )
+        .await
     }
 
     /// Looks up details for a code
@@ -426,7 +521,7 @@ impl TerminologyClient {
             })
             .await?;
 
-        read_response(response, "Code lookup failed").await
+        read_response(response, "Code lookup failed", self.max_response_bytes).await
     }
 
     /// Validates a code against a ValueSet
@@ -510,7 +605,12 @@ impl TerminologyClient {
             })
             .await?;
 
-        read_response(response, "ValueSet validation failed").await
+        read_response(
+            response,
+            "ValueSet validation failed",
+            self.max_response_bytes,
+        )
+        .await
     }
 
     /// Validates a code against a CodeSystem
@@ -573,7 +673,12 @@ impl TerminologyClient {
             })
             .await?;
 
-        read_response(response, "CodeSystem validation failed").await
+        read_response(
+            response,
+            "CodeSystem validation failed",
+            self.max_response_bytes,
+        )
+        .await
     }
 
     /// Checks if one code subsumes another
@@ -633,7 +738,7 @@ impl TerminologyClient {
             })
             .await?;
 
-        read_response(response, "Subsumes check failed").await
+        read_response(response, "Subsumes check failed", self.max_response_bytes).await
     }
 
     /// Translates a code using a ConceptMap
@@ -667,7 +772,7 @@ impl TerminologyClient {
             })
             .await?;
 
-        read_response(response, "Translation failed").await
+        read_response(response, "Translation failed", self.max_response_bytes).await
     }
 }
 
@@ -1559,5 +1664,189 @@ mod tests {
 
         assert!(names.contains(&"code".to_string()), "got {names:?}");
         assert!(!names.contains(&"system".to_string()), "got {names:?}");
+    }
+
+    #[test]
+    fn max_response_bytes_parsing_rules() {
+        assert_eq!(parse_max_response_bytes(None), DEFAULT_MAX_RESPONSE_BYTES);
+        assert_eq!(parse_max_response_bytes(Some("1048576")), 1_048_576);
+        assert_eq!(parse_max_response_bytes(Some(" 2048 ")), 2048);
+        assert_eq!(parse_max_response_bytes(Some("0")), u64::MAX);
+        for raw in ["", "abc", "-1", "1.5", "10MB"] {
+            assert_eq!(
+                parse_max_response_bytes(Some(raw)),
+                DEFAULT_MAX_RESPONSE_BYTES,
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// Serves one connection: answers with `status_line` and a chunked body, without a
+    /// `Content-Length`, of up to `total` bytes of JSON whitespace. Returns the base URL
+    /// and a handle that yields how many body bytes were written before the peer closed
+    /// the connection.
+    async fn chunked_body_server(
+        status_line: &'static str,
+        total: usize,
+    ) -> (String, tokio::task::JoinHandle<usize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let head = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/fhir+json\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n"
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+
+            const CHUNK: usize = 16 * 1024;
+            let mut frame = format!("{CHUNK:x}\r\n").into_bytes();
+            frame.resize(frame.len() + CHUNK, b' ');
+            frame.extend_from_slice(b"\r\n");
+            let mut sent = 0;
+            while sent < total {
+                if socket.write_all(&frame).await.is_err() {
+                    return sent;
+                }
+                sent += CHUNK;
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+            sent
+        });
+        (uri, handle)
+    }
+
+    const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+    #[tokio::test]
+    async fn a_success_body_declared_above_the_limit_fails_the_call() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let body = json!({"resourceType": "ValueSet", "expansion": {"contains": []}});
+        let length = serde_json::to_vec(&body).unwrap().len() as u64;
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+            .mount(&server)
+            .await;
+
+        let mut client = TerminologyClient::new(server.uri(), FhirVersion::R4);
+        client.max_response_bytes = length;
+        assert_eq!(
+            client.expand("http://example.org/vs", None).await.unwrap(),
+            body
+        );
+
+        client.max_response_bytes = length - 1;
+        for operation in [
+            "expand",
+            "lookup",
+            "validate_vs",
+            "validate_cs",
+            "subsumes",
+            "translate",
+        ] {
+            let error = call_operation(&client, operation).await.unwrap_err().error;
+            match &error {
+                FhirPathError::TerminologyError(message) => {
+                    assert!(message.contains(MAX_RESPONSE_BYTES_ENV), "{message}");
+                    assert!(
+                        message.contains((length - 1).to_string().as_str()),
+                        "{message}"
+                    );
+                }
+                unexpected => panic!("{operation}: expected TerminologyError, got {unexpected:?}"),
+            }
+            assert!(!is_transient(&error), "{operation}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_success_body_is_dropped_once_it_passes_the_limit() {
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+        let mut client = TerminologyClient::new(uri, FhirVersion::R4);
+        client.max_response_bytes = 64 * 1024;
+
+        let error = client
+            .expand("http://example.org/vs", None)
+            .await
+            .unwrap_err()
+            .error;
+
+        assert!(
+            matches!(&error, FhirPathError::TerminologyError(message)
+                if message.contains(MAX_RESPONSE_BYTES_ENV)),
+            "{error:?}"
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn only_the_start_of_an_error_body_is_read() {
+        let (uri, served) = chunked_body_server("400 Bad Request", STREAMED_BODY_BYTES).await;
+        let client = TerminologyClient::new(uri, FhirVersion::R4);
+
+        let error = client
+            .expand("http://example.org/vs", None)
+            .await
+            .unwrap_err()
+            .error;
+
+        match &error {
+            FhirPathError::TerminologyHttpError { status, message } => {
+                assert_eq!(*status, 400);
+                assert_eq!(
+                    message,
+                    "ValueSet expansion failed with status 400 Bad Request"
+                );
+            }
+            unexpected => panic!("expected TerminologyHttpError, got {unexpected:?}"),
+        }
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn an_error_body_within_the_read_limit_still_explains_the_failure() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "resourceType": "OperationOutcome",
+                "issue": [{
+                    "severity": "error",
+                    "code": "not-found",
+                    "diagnostics": "ValueSet not known",
+                    "details": {"text": "x".repeat(ERROR_BODY_BYTES / 2)}
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = TerminologyClient::new(server.uri(), FhirVersion::R4);
+        let error = client
+            .expand("http://example.org/vs", None)
+            .await
+            .unwrap_err()
+            .error;
+
+        assert!(
+            matches!(&error, FhirPathError::TerminologyHttpError { status: 404, message }
+                if message.ends_with("ValueSet not known")),
+            "{error:?}"
+        );
     }
 }
