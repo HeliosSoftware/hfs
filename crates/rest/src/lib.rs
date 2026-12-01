@@ -884,9 +884,27 @@ where
                     .map(|(settings, is_explicit)| (Some(settings), !is_explicit))
                     .unwrap_or((None, false));
             let mut supported = vec!["rest-hook".to_string(), "websocket".to_string()];
-            if smtp.is_some() {
+            if let Some(settings) = &smtp {
                 supported.push("email".to_string());
                 info!("Email subscription channel ENABLED");
+                let domains = &settings.allowed_recipient_domains;
+                if domains.is_empty() {
+                    warn!(
+                        "HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS names no domain, so every email Subscription is refused; list the domains the email channel may send to"
+                    );
+                } else if domains
+                    .iter()
+                    .any(|d| d == helios_subscriptions::config::ANY_RECIPIENT_DOMAIN)
+                {
+                    warn!(
+                        "HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS contains *: whoever may write a Subscription can have this server's SMTP relay mail any address"
+                    );
+                } else {
+                    info!(
+                        domains = ?domains,
+                        "Email subscription recipients are limited to these domains"
+                    );
+                }
             }
             // A credential for messaging receivers alone, so they need not be
             // handed the one the server's own self-calls use.
@@ -1479,6 +1497,15 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(30);
+    let allowed_recipient_domains =
+        std::env::var("HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS")
+            .map(|v| {
+                v.split(',')
+                    .map(|domain| domain.trim().to_ascii_lowercase())
+                    .filter(|domain| !domain.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
     Some(SmtpSettings {
         host,
@@ -1489,6 +1516,7 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
         from_address,
         default_subject,
         timeout_secs,
+        allowed_recipient_domains,
     })
 }
 

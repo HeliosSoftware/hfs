@@ -451,6 +451,9 @@ pub struct SubscriptionManager {
 
     /// Events remembered per subscription for `$events` (0 disables).
     event_history_size: usize,
+
+    /// Domains an email subscription may name as recipient or `Cc`.
+    email_recipient_domains: Vec<String>,
 }
 
 impl SubscriptionManager {
@@ -464,7 +467,16 @@ impl SubscriptionManager {
             topic_registry,
             supported_channels,
             event_history_size: DEFAULT_EVENT_HISTORY_SIZE,
+            email_recipient_domains: Vec::new(),
         }
+    }
+
+    /// Sets the domains an email subscription may name as recipient or `Cc`
+    /// (see [`crate::config::SmtpSettings::allowed_recipient_domains`]). None
+    /// by default, which refuses every email subscription.
+    pub fn with_email_recipient_domains(mut self, domains: Vec<String>) -> Self {
+        self.email_recipient_domains = domains;
+        self
     }
 
     /// Sets how many recent events are remembered per subscription (0 disables).
@@ -556,6 +568,12 @@ impl SubscriptionManager {
                     });
                 }
             }
+            crate::channels::email::check_recipient_domains(
+                endpoint,
+                &channel.headers,
+                &self.email_recipient_domains,
+            )
+            .map_err(|message| SubscriptionError::InvalidEndpoint { message })?;
         }
 
         // Parse and validate filters.
@@ -1760,6 +1778,109 @@ pub(crate) mod tests {
             result,
             Err(SubscriptionError::UnsupportedChannel { .. })
         ));
+    }
+
+    fn email_manager(domains: &[&str]) -> SubscriptionManager {
+        SubscriptionManager::new(create_test_registry("t1"), vec!["email".to_string()])
+            .with_email_recipient_domains(domains.iter().map(|d| d.to_string()).collect())
+    }
+
+    fn email_subscription_json(endpoint: &str, cc: Option<&str>) -> serde_json::Value {
+        let mut sub = build_subscription_json(
+            "http://example.org/topic/encounter-start",
+            "email",
+            Some(endpoint),
+        );
+        if let Some(cc) = cc {
+            #[cfg(feature = "R4")]
+            {
+                sub["channel"]["header"] = json!([format!("Cc: {cc}")]);
+            }
+            #[cfg(not(feature = "R4"))]
+            {
+                sub["parameter"] = json!([{ "name": "Cc", "value": cc }]);
+            }
+        }
+        sub
+    }
+
+    #[test]
+    fn email_registration_accepts_a_recipient_in_an_allowed_domain() {
+        let manager = email_manager(&["hospital.example"]);
+        for (id, endpoint, cc) in [
+            ("s1", "mailto:nurse@hospital.example", None),
+            ("s2", "mailto:nurse@HOSPITAL.example", None),
+            (
+                "s3",
+                "mailto:nurse@hospital.example",
+                Some("audit@hospital.example"),
+            ),
+        ] {
+            let resource = email_subscription_json(endpoint, cc);
+            manager
+                .register("t1", id, &resource, FhirVersion::default())
+                .unwrap_or_else(|e| panic!("{endpoint} {cc:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn email_registration_refuses_a_recipient_outside_the_allowed_domains() {
+        let manager = email_manager(&["hospital.example"]);
+        for endpoint in [
+            "mailto:anyone@elsewhere.example",
+            "mailto:nurse@sub.hospital.example",
+            "mailto:not-an-email-address",
+        ] {
+            let resource = email_subscription_json(endpoint, None);
+            let err = manager
+                .register("t1", "s1", &resource, FhirVersion::default())
+                .expect_err(endpoint);
+            assert!(
+                matches!(err, SubscriptionError::InvalidEndpoint { .. }),
+                "{endpoint}: {err}"
+            );
+        }
+        assert!(manager.get_subscription("t1", "s1").is_none());
+    }
+
+    #[test]
+    fn email_registration_refuses_a_cc_outside_the_allowed_domains() {
+        let manager = email_manager(&["hospital.example"]);
+        let resource = email_subscription_json(
+            "mailto:nurse@hospital.example",
+            Some("third-party@elsewhere.example"),
+        );
+        let err = manager
+            .register("t1", "s1", &resource, FhirVersion::default())
+            .expect_err("Cc outside the allowed domains");
+        match err {
+            SubscriptionError::InvalidEndpoint { message } => {
+                assert!(message.contains("elsewhere.example"), "{message}")
+            }
+            other => panic!("expected InvalidEndpoint, got {other}"),
+        }
+    }
+
+    #[test]
+    fn email_registration_refuses_every_recipient_when_no_domain_is_allowed() {
+        let manager = email_manager(&[]);
+        let resource = email_subscription_json("mailto:nurse@hospital.example", None);
+        assert!(matches!(
+            manager.register("t1", "s1", &resource, FhirVersion::default()),
+            Err(SubscriptionError::InvalidEndpoint { .. })
+        ));
+    }
+
+    #[test]
+    fn email_registration_accepts_any_recipient_with_the_any_entry() {
+        let manager = email_manager(&["*"]);
+        let resource = email_subscription_json(
+            "mailto:anyone@elsewhere.example",
+            Some("third-party@other.example"),
+        );
+        manager
+            .register("t1", "s1", &resource, FhirVersion::default())
+            .expect("any recipient is allowed");
     }
 
     #[test]
