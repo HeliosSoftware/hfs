@@ -523,7 +523,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_PRIVATE_KEY` | *(none)* | PEM key for the `private_key_jwt` client assertion. With `ES384` its public half is published, unauthenticated, at `GET /.well-known/bulk-submit-jwks.json` (see below). |
 | `HFS_BULK_SUBMIT_SIGNING_ALG` | `ES384` | Client-assertion signing algorithm: `ES384` or `RS384`. With `RS384` no key is published and assertions carry no `kid`. |
 | `HFS_BULK_SUBMIT_OUTBOUND_SCOPE` | `system/*.rs` | Read scope requested for file-retrieval tokens (never `system/bulk-submit`). |
-| `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` | *(none)* | Comma-separated origins (`scheme://host[:port]`) trusted as Data Providers. Unset, `$bulk-submit` fetches from any public origin the submitter names (see `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`), a file-retrieval token is sent only to the origin of the token endpoint that issued it, and the HTTP status, transport error or body detail (a manifest parse error, a failed decryption, a body above its ceiling) of a failed fetch stays in the server log rather than in the submitter's error artifact. A body that is not a JSON object with an `output` array is not a manifest and fails the manifest instead of completing it empty. Set, the `manifestUrl`, the `oauthMetadataUrl`, the token endpoint it names, every manifest output URL and every redirect must be at listed origins (the token endpoint's own origin always qualifies as a token destination); a kick-off naming another origin is refused with `400`, and fetch failures then carry their detail. An entry with a path, query or fragment fails startup. The web UI's Import page presents the server's bulk-submit client assertion only to token endpoints at listed origins; unset, its backend-services authentication is refused. |
+| `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` | *(none)* | Comma-separated entries naming the origins (`scheme://host[:port]`) trusted as Data Providers: a bare origin, or `provider=>destination1\|destination2`, the origin of a provider's token endpoint followed by the origins that may receive the tokens it issues. Unset, `$bulk-submit` fetches from any public origin the submitter names (see `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`), a file-retrieval token is sent only to the origin of the token endpoint that issued it, and the HTTP status, transport error or body detail (a manifest parse error, a failed decryption, a body above its ceiling) of a failed fetch stays in the server log rather than in the submitter's error artifact. A body that is not a JSON object with an `output` array is not a manifest and fails the manifest instead of completing it empty. Set, the `manifestUrl`, the `oauthMetadataUrl`, the token endpoint it names, every manifest output URL and every redirect must be at listed origins (a bare origin, or either side of a `=>` entry); a file-retrieval token is sent only to the origin of the token endpoint that issued it and to the destinations named for that origin, never to another listed origin (**breaking change**: a bare list no longer lets one listed origin receive a token issued at another); a kick-off naming another origin is refused with `400`, and fetch failures then carry their detail. An entry with a path, query or fragment, or with `=>` and no destination, fails startup. The web UI's Import page presents the server's bulk-submit client assertion only to token endpoints at listed origins; unset, its backend-services authentication is refused. |
 | `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS` | `false` | With no `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` listed, lets `$bulk-submit` reach loopback, private, link-local and shared addresses. Off, a kick-off naming such an address literally is `400`, and a fetch whose host resolves only to such addresses fails. For local development and CI fixtures; list an internal provider's origin in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` instead. No effect when that list is set. |
 | `HFS_BULK_SUBMIT_PROVIDER_TENANTS` | *(none)* | Comma-separated `origin=tenant1|tenant2` entries: the Data Providers each tenant may have HFS fetch from with its outbound client identity. The origin (`scheme://host[:port]`) is the `oauthMetadataUrl`'s or the token endpoint's; list a provider whose token endpoint is on another origin under both. With `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set, a kick-off naming an `oauthMetadataUrl` at a provider not mapped to its tenant is refused with `403`, and so is the worker's token request; unset maps no provider, so every such kick-off is refused (**breaking change**, see below). Tokens are cached per tenant. An entry that is not `origin=tenant`, or whose origin has a path, query or fragment, fails startup. No effect without outbound OAuth. |
 | `HFS_BULK_SUBMIT_DECRYPTION_KEY` | *(none)* | P-256/P-384 private key(s) for `ECDH-ES*` JWE key management — PEM (PKCS#8/SEC1) or a JWK / JWK Set. |
@@ -597,10 +597,34 @@ HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://ehr.example.org=default"
 The `oauthMetadataUrl`, the `manifestUrl` and the file URLs all come from the
 submitter, so the token never leaves for a host the submitter chose: it is
 attached only to a request whose origin is the token endpoint's own, or one
-listed in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS`. Any other request fails with a
-manifest-level error that names the origin to list. A provider whose files live
-on a different host from its authorization server (presigned object storage, a
-separate FHIR server) therefore needs its origins listed.
+that `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` names as a destination of that token
+endpoint's origin. Any other request fails with a manifest-level error that
+names the entry to add. A provider whose files live on a different host from
+its authorization server (a separate FHIR server, a file host of its own) is
+therefore listed with its destinations:
+
+```bash
+HFS_BULK_SUBMIT_TRUSTED_PROVIDERS="https://auth.a.example=>https://fhir.a.example|https://files.a.example,https://ehr.b.example"
+```
+
+A token issued at `auth.a.example` goes to `auth.a.example`,
+`fhir.a.example` and `files.a.example`; a token issued at `ehr.b.example`
+goes to `ehr.b.example` only. Neither provider's token is sent to the other's
+origins, although all four are listed and may be fetched from. A bare origin
+receives only the tokens of a token endpoint on that same origin.
+
+**Breaking change.** A list of bare origins used to let a token issued at any
+listed origin travel to every other one. A deployment whose provider serves
+its files from another origin than its token endpoint must now name that
+origin as a destination (`token-endpoint-origin=>file-origin`); until it does,
+those fetches fail with a manifest-level error naming the entry to add.
+
+Name as a destination only an origin the provider alone controls. Whoever can
+serve content from a destination receives that provider's tokens, so never
+name a shared, multi-customer origin such as path-style
+`https://s3.amazonaws.com` or `https://storage.googleapis.com`, where anyone
+can host a manifest. Presigned URLs carry their own credential and need no
+bearer token: their host is no reason for a `=>` entry.
 
 The same list confines the fetches themselves. With it set, HFS sends no
 request, redirects included, to an origin that is not listed: a kick-off whose

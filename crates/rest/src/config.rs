@@ -972,8 +972,11 @@ pub struct BulkSubmitConfig {
     pub outbound_scope: String,
     /// Origins (`scheme://host[:port]`) trusted as Data Providers: the only
     /// origins `$bulk-submit` fetches from (`manifestUrl`, `oauthMetadataUrl`,
-    /// manifest output URLs, redirects), where the client assertion may be
-    /// presented and where a token obtained there may be sent. Empty permits
+    /// manifest output URLs, redirects) and where the client assertion may be
+    /// presented. An entry is a bare origin or
+    /// `provider=>destination1|destination2`, the origin of a token endpoint
+    /// and the origins its tokens may be sent to; a token goes nowhere else
+    /// but its own token endpoint's origin. Empty permits
     /// every origin, confines each token to its token endpoint's origin, and
     /// keeps the status or transport detail of a failed fetch out of the
     /// submitter's error artifact.
@@ -4339,6 +4342,35 @@ mod tests {
             ..BulkSubmitConfig::default()
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_config_trusted_providers_accept_destinations_per_provider() {
+        let cfg = BulkSubmitConfig {
+            trusted_providers: vec![
+                "https://auth.a.example=>https://fhir.a.example|https://files.a.example"
+                    .to_string(),
+                "https://auth.b.example".to_string(),
+            ],
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+
+        for entry in [
+            "https://auth.a.example=>",
+            "https://auth.a.example=>https://files.a.example/bulk",
+        ] {
+            let cfg = BulkSubmitConfig {
+                trusted_providers: vec![entry.to_string()],
+                ..BulkSubmitConfig::default()
+            };
+            let errs = cfg.validate().unwrap_err();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("HFS_BULK_SUBMIT_TRUSTED_PROVIDERS")),
+                "{entry}: {errs:?}"
+            );
+        }
     }
 
     #[test]
