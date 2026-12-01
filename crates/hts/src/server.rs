@@ -322,6 +322,11 @@ where
         .layer(CompressionLayer::new())
         // Observability: `/metrics` (state-free) + per-request metrics/trace span.
         .merge(helios_observability::metrics::router())
+        // A panic in a handler is answered with 500 and an OperationOutcome
+        // instead of a closed connection; the layers below see that 500.
+        .layer(axum::middleware::from_fn(
+            helios_observability::panics::catch_panic,
+        ))
         .layer(axum::middleware::from_fn(
             helios_observability::middleware::track,
         ))

@@ -1633,6 +1633,11 @@ async fn serve(
     // need no token) and instrument every request with metrics + a trace span.
     let app = app
         .merge(helios_observability::metrics::router())
+        // The FHIR app answers its own panics; this covers the routes merged
+        // around it (web UI, `/metrics`).
+        .layer(axum::middleware::from_fn(
+            helios_observability::panics::catch_panic,
+        ))
         .layer(axum::middleware::from_fn(
             helios_observability::middleware::track,
         ));
