@@ -1206,6 +1206,7 @@ impl BulkSubmitProvider for PostgresBackend {
                 }
                 None => BatchTally::beyond(&results, None),
             };
+            let watermark_moved = options.file_url.is_some() && tally.entries > 0;
             // `processed_entries` counts successes, `skipped_entries` the
             // deliberate skips, and `last_processed_line` advances by the
             // entries newly charged (#969, #954).
@@ -1216,7 +1217,8 @@ impl BulkSubmitProvider for PostgresBackend {
                         processed_entries = processed_entries + $2,
                         failed_entries = failed_entries + $3,
                         skipped_entries = skipped_entries + $4,
-                        last_processed_line = last_processed_line + $5
+                        last_processed_line = last_processed_line + $5,
+                        attempts = CASE WHEN $10::BOOLEAN THEN 0 ELSE attempts END
                      WHERE tenant_id = $6 AND submitter = $7 AND submission_id = $8 AND manifest_id = $9",
                     &[
                         &(tally.entries as i32),
@@ -1228,6 +1230,7 @@ impl BulkSubmitProvider for PostgresBackend {
                         &submitter,
                         &sub_id_str,
                         &manifest_id,
+                        &watermark_moved,
                     ],
             )
             .await
@@ -2827,10 +2830,27 @@ impl SubmitWorkerStorage for PostgresBackend {
                 LeaseError::Storage(internal_error(format!("record completed file: {e}")))
             })?;
         if affected == 0 {
-            Err(lease_lost(lease))
-        } else {
-            Ok(())
+            return Err(lease_lost(lease));
         }
+        client
+            .execute(
+                "UPDATE bulk_manifests SET attempts = 0
+                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
+                   AND manifest_id = $4 AND worker_id = $5 AND fencing_token = $6",
+                &[
+                    &lease.tenant.tenant_id().as_str(),
+                    &lease.submission_id.submitter,
+                    &lease.submission_id.submission_id,
+                    &lease.manifest_id,
+                    &lease.worker_id.as_str(),
+                    &(lease.fencing_token as i64),
+                ],
+            )
+            .await
+            .map_err(|e| {
+                LeaseError::Storage(internal_error(format!("refund manifest attempts: {e}")))
+            })?;
+        Ok(())
     }
 
     async fn record_submit_file(

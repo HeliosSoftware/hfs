@@ -534,7 +534,10 @@ fn file_charge(
                 doc! { "$elemMatch": { "file_url": file_url, "max_line": prior } },
             );
             doc! {
-                "$set": { format!("{FILE_PROGRESS_FIELD}.$.max_line"): tally.last_line },
+                "$set": {
+                    format!("{FILE_PROGRESS_FIELD}.$.max_line"): tally.last_line,
+                    "attempts": 0_i64,
+                },
                 "$inc": tally.counters(),
             }
         }
@@ -548,6 +551,7 @@ fn file_charge(
                     FILE_PROGRESS_FIELD: { "file_url": file_url, "max_line": tally.last_line },
                 },
                 "$inc": tally.counters(),
+                "$set": { "attempts": 0_i64 },
             }
         }
     };
@@ -2385,7 +2389,12 @@ impl SubmitWorkerStorage for MongoBackend {
             .fenced_update_filtered(
                 lease,
                 flagged,
-                doc! { "$set": { format!("{FILE_PROGRESS_FIELD}.$.completed"): true } },
+                doc! {
+                    "$set": {
+                        format!("{FILE_PROGRESS_FIELD}.$.completed"): true,
+                        "attempts": 0_i64,
+                    },
+                },
             )
             .await
         {
@@ -2402,13 +2411,16 @@ impl SubmitWorkerStorage for MongoBackend {
             .fenced_update_filtered(
                 lease,
                 absent,
-                doc! { "$push": {
-                    FILE_PROGRESS_FIELD: {
-                        "file_url": file_url,
-                        "max_line": 0_i64,
-                        "completed": true,
+                doc! {
+                    "$push": {
+                        FILE_PROGRESS_FIELD: {
+                            "file_url": file_url,
+                            "max_line": 0_i64,
+                            "completed": true,
+                        },
                     },
-                }},
+                    "$set": { "attempts": 0_i64 },
+                },
             )
             .await;
         self.settle_purged_manifest_writes(lease, result).await
@@ -3199,6 +3211,10 @@ mod tests {
             update.get_document("$push").unwrap(),
             &doc! { "file_progress": { "file_url": url, "max_line": 9_i64 } }
         );
+        assert_eq!(
+            update.get_document("$set").unwrap(),
+            &doc! { "attempts": 0_i64 }
+        );
         assert_eq!(update.get_document("$inc").unwrap(), &tally.counters());
 
         let (filter, update) =
@@ -3210,7 +3226,7 @@ mod tests {
         );
         assert_eq!(
             update.get_document("$set").unwrap(),
-            &doc! { "file_progress.$.max_line": 9_i64 }
+            &doc! { "file_progress.$.max_line": 9_i64, "attempts": 0_i64 }
         );
         assert_eq!(update.get_document("$inc").unwrap(), &tally.counters());
     }

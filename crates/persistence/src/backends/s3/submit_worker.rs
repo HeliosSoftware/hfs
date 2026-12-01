@@ -801,6 +801,7 @@ impl SubmitWorkerStorage for S3Backend {
                 .any(|url| url == file_url)
             {
                 state.completed_output_files.push(file_url.to_string());
+                state.attempts = 0;
             }
         })
         .await
