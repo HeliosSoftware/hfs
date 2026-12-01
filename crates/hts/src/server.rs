@@ -165,7 +165,10 @@ where
             // Starts empty; the Home page's own 15 s poll fills it.
             metrics_ring: Default::default(),
         });
-        Some(helios_hts_ui::router(ui_state))
+        Some(helios_hts_ui::router_with_frame_ancestors(
+            ui_state,
+            &ui_frame_ancestors(std::env::var("HTS_UI_FRAME_ANCESTORS").ok().as_deref()),
+        ))
     } else {
         None
     };
@@ -340,6 +343,23 @@ where
         )
 }
 
+/// The pages allowed to show the UI inside a frame, from the value of
+/// `HTS_UI_FRAME_ANCESTORS`: nobody when it is unset or empty, otherwise
+/// `self` and the exact origins it lists. A list with an entry that is
+/// neither is refused as a whole, with a warning, and nobody may frame the UI.
+fn ui_frame_ancestors(setting: Option<&str>) -> helios_hts_ui::FrameAncestors {
+    match helios_hts_ui::FrameAncestors::parse(setting.unwrap_or_default()) {
+        Ok(policy) => policy,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "HTS_UI_FRAME_ANCESTORS is not a list of origins; no page may frame the UI"
+            );
+            helios_hts_ui::FrameAncestors::none()
+        }
+    }
+}
+
 /// Recursively size a directory in bytes. Small utility used at HTS-UI
 /// mount time to compute the "Bundled data: X MiB" dashboard tile.
 ///
@@ -420,5 +440,25 @@ fn build_cors(config: &HtsConfig) -> CorsLayer {
                 header::AUTHORIZATION,
                 header::CONTENT_ENCODING,
             ])
+    }
+}
+
+#[cfg(test)]
+mod ui_frame_ancestors_tests {
+    use super::ui_frame_ancestors;
+
+    #[test]
+    fn nobody_may_frame_the_ui_unless_the_setting_lists_an_origin() {
+        assert!(ui_frame_ancestors(None).is_none());
+        assert!(ui_frame_ancestors(Some("")).is_none());
+        assert_eq!(
+            ui_frame_ancestors(Some("https://portal.example.org")).content_security_policy(),
+            "frame-ancestors https://portal.example.org"
+        );
+    }
+
+    #[test]
+    fn a_setting_with_a_bad_entry_lets_nobody_frame_the_ui() {
+        assert!(ui_frame_ancestors(Some("self, *")).is_none());
     }
 }

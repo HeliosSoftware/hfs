@@ -1781,6 +1781,24 @@ fn ui_absent_routes(app: axum::Router) -> axum::Router {
         .route("/ui/", axum::routing::any(not_found))
 }
 
+/// The pages allowed to show the UI inside a frame, from the value of
+/// `HFS_UI_FRAME_ANCESTORS`: nobody when it is unset or empty, otherwise
+/// `self` and the exact origins it lists. A list with an entry that is
+/// neither is refused as a whole, with a warning, and nobody may frame the UI.
+#[cfg(feature = "ui")]
+fn ui_frame_ancestors(setting: Option<&str>) -> helios_ui::FrameAncestors {
+    match helios_ui::FrameAncestors::parse(setting.unwrap_or_default()) {
+        Ok(policy) => policy,
+        Err(err) => {
+            warn!(
+                error = %err,
+                "HFS_UI_FRAME_ANCESTORS is not a list of origins; no page may frame the UI"
+            );
+            helios_ui::FrameAncestors::none()
+        }
+    }
+}
+
 /// Builds the UI router and merges it onto the FHIR app.
 #[cfg(feature = "ui")]
 fn mount_ui(
@@ -1823,6 +1841,9 @@ fn mount_ui(
         moving_secs: u32::try_from(config.dashboard_refresh_secs).unwrap_or(u32::MAX),
         settled_secs: u32::try_from(config.dashboard_idle_refresh_secs).unwrap_or(u32::MAX),
     });
+    helios_ui::set_frame_ancestors(ui_frame_ancestors(
+        std::env::var("HFS_UI_FRAME_ANCESTORS").ok().as_deref(),
+    ));
     helios_ui::mount_with_body_limit_and_tenant_routing(
         app,
         env!("CARGO_PKG_VERSION"),
@@ -6742,6 +6763,18 @@ mod tests {
         assert_eq!(postgres_reindex_selection(&config, 8).2, 1);
         config.storage_backend = "invalid".to_string();
         assert_eq!(postgres_reindex_selection(&config, 8).2, 1);
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_frame_ancestors_lets_nobody_frame_the_ui_unless_an_origin_is_listed() {
+        assert!(ui_frame_ancestors(None).is_none());
+        assert!(ui_frame_ancestors(Some("")).is_none());
+        assert_eq!(
+            ui_frame_ancestors(Some("self, https://portal.example.org")).content_security_policy(),
+            "frame-ancestors 'self' https://portal.example.org"
+        );
+        assert!(ui_frame_ancestors(Some("self, *")).is_none());
     }
 
     #[cfg(feature = "ui")]
