@@ -159,6 +159,7 @@ Comparators supported: `eq` (default), `in`. Native `filterBy.comparator` values
 | `HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY` | `64` | Simultaneous channel attempts, shared by notifications and activation handshakes |
 | `HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY` | `8` | Running activation flows, shared by live writes and startup rehydration |
 | `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` | `100` | Events remembered per subscription for `$events` (number, timestamp, focus reference only; in memory, lost on restart); `0` disables the history |
+| `HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT` | `1000` | Subscriptions one tenant may have registered at once, whatever their status. A create past the limit is refused with `422` and an OperationOutcome naming the limit; updating a registered Subscription always fits. At startup the stored Subscriptions are registered in storage order up to the limit and the rest are logged and left unregistered. `0` or an unparseable value uses the default |
 | `max_retries` *(config field)* | `10` | Delivery attempts per notification; `0` disables retries |
 | `retry_initial_delay` *(config field)* | `1s` | Base delay for delivery backoff |
 | `retry_max_delay` *(config field)* | `60s` | Maximum delivery backoff delay |
