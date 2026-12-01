@@ -1488,6 +1488,7 @@ fn create_sqlite_backend(config: &ServerConfig) -> anyhow::Result<SqliteBackend>
 
 /// Starts the server with MongoDB backend.
 #[cfg(feature = "mongodb")]
+#[cfg_attr(not(feature = "sqlite"), allow(clippy::let_and_return))]
 async fn start_mongodb(
     config: ServerConfig,
     auth_config: AuthConfig,
@@ -1527,11 +1528,12 @@ async fn start_mongodb(
     let ui_bulk_provider: Option<Arc<dyn BulkProviderStore>> = Some(backend.clone());
 
     // MongoDB primary; embedded SQLite sidecar for bulk-export job state.
+    #[cfg(feature = "sqlite")]
+    let export_sidecar = build_embedded_job_store(&config)?;
     let export_bundle = {
         #[cfg(feature = "sqlite")]
         {
-            let jobs = build_embedded_job_store(&config)?;
-            build_bulk_export(&config, backend.clone(), jobs).await?
+            build_bulk_export(&config, backend.clone(), export_sidecar.clone()).await?
         }
         #[cfg(not(feature = "sqlite"))]
         {
@@ -1573,7 +1575,7 @@ async fn start_mongodb(
     );
     // Second handle to the same backend for the web UI's tenant-maintenance
     // read/write path (the FHIR app keeps its own).
-    serve(
+    let served = serve(
         app,
         &config,
         serve_audit_state,
@@ -1583,7 +1585,10 @@ async fn start_mongodb(
         Some(observability.observers.clone() as Arc<dyn WriteObserver>),
         None,
     )
-    .await
+    .await;
+    #[cfg(feature = "sqlite")]
+    checkpoint_sqlite_wal_at_shutdown(&export_sidecar).await;
+    served
 }
 
 /// Fallback when mongodb feature is not enabled.
@@ -2939,13 +2944,16 @@ fn prepare_embedded_job_store_file(job_db: &std::path::Path) -> anyhow::Result<(
 ///
 /// Isolated from FHIR resource data either way.
 ///
+/// The caller keeps the returned backend to fold its WAL back at shutdown with
+/// [`checkpoint_sqlite_wal_at_shutdown`], as the SQLite primary does.
+///
 /// Only compiled for backends that can't host job state themselves and so need
 /// the sidecar (MongoDB, S3); pure-SQLite/Postgres deployments never call it.
 #[cfg(all(
     feature = "sqlite",
     any(feature = "mongodb", all(feature = "s3", feature = "elasticsearch"))
 ))]
-fn build_embedded_job_store(config: &ServerConfig) -> anyhow::Result<Arc<dyn BulkExportJobStore>> {
+fn build_embedded_job_store(config: &ServerConfig) -> anyhow::Result<Arc<SqliteBackend>> {
     let job_db = embedded_job_store_path(config);
     prepare_embedded_job_store_file(&job_db)?;
     let job_backend = SqliteBackend::with_config(
@@ -4456,6 +4464,7 @@ async fn start_postgres_elasticsearch(
 
 /// Starts the server with MongoDB + Elasticsearch composite backend.
 #[cfg(all(feature = "mongodb", feature = "elasticsearch"))]
+#[cfg_attr(not(feature = "sqlite"), allow(clippy::let_and_return))]
 async fn start_mongodb_elasticsearch(
     config: ServerConfig,
     auth_config: AuthConfig,
@@ -4613,14 +4622,15 @@ async fn start_mongodb_elasticsearch(
     let ui_bulk_provider: Option<Arc<dyn BulkProviderStore>> = Some(mongo.clone());
 
     // MongoDB primary; embedded SQLite sidecar for bulk-export job state.
+    #[cfg(feature = "sqlite")]
+    let export_sidecar = build_embedded_job_store(&config)?;
     let export_bundle = {
         #[cfg(feature = "sqlite")]
         {
-            let jobs = build_embedded_job_store(&config)?;
             // The worker searches through `composite` (not the bare `mongo`
             // primary) so a `_typeFilter` runs against Elasticsearch, the
             // index that actually serves search in this deployment.
-            build_bulk_export(&config, composite.clone(), jobs).await?
+            build_bulk_export(&config, composite.clone(), export_sidecar.clone()).await?
         }
         #[cfg(not(feature = "sqlite"))]
         {
@@ -4679,7 +4689,7 @@ async fn start_mongodb_elasticsearch(
     );
     // The UI's tenant-maintenance path goes through the composite (not the
     // bare primary) so a purge also clears the offloaded search documents.
-    serve(
+    let served = serve(
         app,
         &config,
         serve_audit_state,
@@ -4689,7 +4699,10 @@ async fn start_mongodb_elasticsearch(
         Some(observability.observers.clone() as Arc<dyn WriteObserver>),
         Some(composite_shutdown_hook(composite.clone())),
     )
-    .await
+    .await;
+    #[cfg(feature = "sqlite")]
+    checkpoint_sqlite_wal_at_shutdown(&export_sidecar).await;
+    served
 }
 
 /// Fallback when mongodb+elasticsearch features are not both enabled.
@@ -4869,6 +4882,7 @@ async fn start_s3(
 
 /// Starts the server with S3 + Elasticsearch composite backend.
 #[cfg(all(feature = "s3", feature = "elasticsearch"))]
+#[cfg_attr(not(feature = "sqlite"), allow(clippy::let_and_return))]
 async fn start_s3_elasticsearch(
     config: ServerConfig,
     auth_config: AuthConfig,
@@ -5094,14 +5108,15 @@ async fn start_s3_elasticsearch(
     // S3 primary; embedded SQLite sidecar for bulk-export job state. A single
     // builder call covers both the bulk-enabled and bulk-disabled cases, so
     // `ops` and `settings_store` are each consumed exactly once.
+    #[cfg(feature = "sqlite")]
+    let export_sidecar = build_embedded_job_store(&config)?;
     let bulk_export = {
         #[cfg(feature = "sqlite")]
         {
-            let jobs = build_embedded_job_store(&config)?;
             // The worker searches through `composite` (not the bare `s3`
             // primary) so a `_typeFilter` runs against Elasticsearch, the
             // only search index in this deployment.
-            build_bulk_export(&config, composite.clone(), jobs).await?
+            build_bulk_export(&config, composite.clone(), export_sidecar.clone()).await?
         }
         #[cfg(not(feature = "sqlite"))]
         {
@@ -5158,7 +5173,7 @@ async fn start_s3_elasticsearch(
     );
     // The UI's tenant-maintenance path goes through the composite (not the bare
     // primary) so a purge also clears the offloaded search documents.
-    serve(
+    let served = serve(
         app,
         &config,
         serve_audit_state,
@@ -5168,7 +5183,10 @@ async fn start_s3_elasticsearch(
         Some(observability.observers.clone() as Arc<dyn WriteObserver>),
         Some(composite_shutdown_hook(composite.clone())),
     )
-    .await
+    .await;
+    #[cfg(feature = "sqlite")]
+    checkpoint_sqlite_wal_at_shutdown(&export_sidecar).await;
+    served
 }
 
 /// Fallback when s3+elasticsearch features are not both enabled.
