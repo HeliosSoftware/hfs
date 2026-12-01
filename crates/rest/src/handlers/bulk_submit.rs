@@ -1971,7 +1971,17 @@ mod tests {
 
     #[test]
     fn test_refuses_a_routing_file_request_header() {
-        for name in ["Host", "range", "Proxy-Authorization"] {
+        for name in [
+            "Host",
+            "range",
+            "Proxy-Authorization",
+            "X-Forwarded-Host",
+            "forwarded",
+            "X-Original-URL",
+            "X-Rewrite-URL",
+            "X-HTTP-Method-Override",
+            "X-Real-IP",
+        ] {
             let body = json!({"resourceType": "Parameters", "parameter": [
                 param("submitter", "valueIdentifier", json!({"value": "e"})),
                 param("submissionId", "valueString", json!("s")),
