@@ -11,6 +11,11 @@
 //! `remove_file` in `finalize_part`, so the nesting is what makes the orphan
 //! recoverable: [`ExportOutputStore::delete_job_outputs`] removes the whole
 //! job directory, which the job-retention sweep already calls.
+//!
+//! Scratch left by a process that was killed is out of reach of that sweep
+//! once the scratch directory changes between runs. A caller that gives the
+//! store a directory with a stable path clears it at startup with
+//! [`S3OutputStore::reset_scratch_dir`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -117,6 +122,38 @@ impl S3OutputStore {
         self.scratch_dir = scratch_dir.into();
         self._private_scratch = None;
         self
+    }
+
+    /// The local scratch directory holding this store's in-flight parts.
+    pub fn scratch_dir(&self) -> &Path {
+        &self.scratch_dir
+    }
+
+    /// Empties `dir` and leaves it as an empty directory, owner-only on Unix,
+    /// ready for [`Self::with_scratch_dir`].
+    ///
+    /// Everything already in `dir` is deleted: it is the scratch an earlier
+    /// process left behind when it was killed, which no job can reach any
+    /// more. `dir` must therefore belong to one running process at a time.
+    /// A symbolic link at `dir` is removed, not followed.
+    pub fn reset_scratch_dir(dir: &Path) -> std::io::Result<()> {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(dir)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(dir)
+        }
     }
 
     /// The S3 object key for a finalized part.
@@ -704,5 +741,63 @@ mod tests {
         assert!(client.keys().is_empty());
         assert!(!store.scratch_path(&orphan_key).exists());
         assert!(!store.job_scratch_dir("t1", &job).exists());
+    }
+
+    /// A part left in a stable scratch directory by a run that was killed is
+    /// gone once the next run resets that directory, and the store then works
+    /// in it.
+    #[tokio::test]
+    async fn resetting_the_scratch_directory_removes_an_earlier_runs_parts() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = root.path().join("exports").join("export-s3-scratch");
+        let key = ExportPartKey::output("t1", ExportJobId::new(), "Patient", 0, 1);
+
+        S3OutputStore::reset_scratch_dir(&scratch).unwrap();
+        let (killed, _client) = test_store(&scratch);
+        assert_eq!(killed.scratch_dir(), scratch.as_path());
+        drop(killed.open_writer(&key).await.unwrap());
+        let orphan = killed.scratch_path(&key);
+        drop(killed);
+        assert!(orphan.exists(), "a custom scratch directory is not removed");
+
+        S3OutputStore::reset_scratch_dir(&scratch).unwrap();
+        assert!(!orphan.exists());
+        assert!(scratch.is_dir());
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&scratch).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "scratch dir mode {mode:o}");
+        }
+
+        let (store, client) = test_store(&scratch);
+        let mut writer = store.open_writer(&key).await.unwrap();
+        writer.write_line("{}").await.unwrap();
+        store.finalize_part(&key, writer).await.unwrap();
+        assert_eq!(client.keys().len(), 1);
+    }
+
+    /// A reset removes a symbolic link planted at the scratch path instead of
+    /// emptying the directory it points to.
+    #[cfg(unix)]
+    #[test]
+    fn resetting_the_scratch_directory_does_not_follow_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep.txt"), b"keep").unwrap();
+        let scratch = root.path().join("export-s3-scratch");
+        std::os::unix::fs::symlink(&elsewhere, &scratch).unwrap();
+
+        S3OutputStore::reset_scratch_dir(&scratch).unwrap();
+        assert!(elsewhere.join("keep.txt").exists());
+        assert!(
+            !std::fs::symlink_metadata(&scratch)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
     }
 }
