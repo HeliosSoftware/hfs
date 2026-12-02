@@ -12,6 +12,10 @@
 //! reconnects and reads what it missed from `$events`, which lists only the
 //! most recent events, by reference.
 //!
+//! A client that keeps its queue below that limit can still be far behind, so
+//! each queued notification carries the time it was queued and the connection
+//! handler closes a client that does not take one in time.
+//!
 //! A notification is serialized once per broadcast and every client's queue
 //! holds a reference-counted handle to the same bytes, so the memory a
 //! broadcast retains does not grow with the number of clients. A
@@ -25,6 +29,7 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -40,12 +45,21 @@ pub const MAX_CLIENTS_PER_SUBSCRIPTION: usize = 16;
 /// bytes.
 pub type WsPayload = Bytes;
 
+/// A notification in a client's queue.
+#[derive(Debug, Clone)]
+pub struct QueuedNotification {
+    /// The serialized notification bundle.
+    pub payload: WsPayload,
+    /// When the notification was queued for the client.
+    pub queued_at: Instant,
+}
+
 /// Sender half given to a connected WebSocket client.
-pub type WsClientSender = mpsc::Sender<WsPayload>;
+pub type WsClientSender = mpsc::Sender<QueuedNotification>;
 
 /// Receiving half of a bound client's notification queue.
 pub struct WsClientReceiver {
-    queue: mpsc::Receiver<WsPayload>,
+    queue: mpsc::Receiver<QueuedNotification>,
     too_slow: Arc<AtomicBool>,
 }
 
@@ -53,12 +67,18 @@ impl WsClientReceiver {
     /// The next queued notification, or `None` once the queue is empty and the
     /// manager has released the client. Cancel safe.
     pub async fn recv(&mut self) -> Option<WsPayload> {
+        Some(self.recv_queued().await?.payload)
+    }
+
+    /// Like [`recv`](Self::recv), with the time the notification was queued.
+    /// Cancel safe.
+    pub async fn recv_queued(&mut self) -> Option<QueuedNotification> {
         self.queue.recv().await
     }
 
     /// The next notification if one is already queued.
     pub fn try_recv(&mut self) -> Result<WsPayload, TryRecvError> {
-        self.queue.try_recv()
+        Ok(self.queue.try_recv()?.payload)
     }
 
     /// Whether the manager has released the client. Notifications queued
@@ -234,8 +254,11 @@ impl WebSocketManager {
         let Some(mut entry) = self.clients.get_mut(&key) else {
             return 0;
         };
-        let payload = match serde_json::to_vec(notification) {
-            Ok(json) => Bytes::from(json),
+        let notification = match serde_json::to_vec(notification) {
+            Ok(json) => QueuedNotification {
+                payload: Bytes::from(json),
+                queued_at: Instant::now(),
+            },
             Err(e) => {
                 warn!(
                     tenant_id,
@@ -264,7 +287,7 @@ impl WebSocketManager {
                 );
                 return false;
             }
-            match client.sender.try_send(payload.clone()) {
+            match client.sender.try_send(notification.clone()) {
                 Ok(()) => {
                     delivered += 1;
                     true
@@ -478,6 +501,26 @@ mod tests {
         assert_eq!(mgr.send_to_subscription("t1", "sub-1", &n), 0);
         assert!(rx.is_closed());
         assert!(rx.was_too_slow());
+    }
+
+    /// A queued notification keeps the time it was queued, however long the
+    /// client leaves it in the queue.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_notification_carries_the_time_it_was_queued() {
+        let mgr = WebSocketManager::new();
+        let (_id, mut rx) = mgr.register_client("t1", "sub-1").unwrap();
+
+        let n = json!({"type": "event-notification"});
+        mgr.send_to_subscription("t1", "sub-1", &n);
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        mgr.send_to_subscription("t1", "sub-1", &n);
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+
+        let first = rx.recv_queued().await.unwrap();
+        assert_eq!(first.queued_at.elapsed().as_secs(), 7);
+        assert_eq!(json(first.payload), n);
+        let second = rx.recv_queued().await.unwrap();
+        assert_eq!(second.queued_at.elapsed().as_secs(), 2);
     }
 
     /// A client that stopped reading keeps its queued notifications until the

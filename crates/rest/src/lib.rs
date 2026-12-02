@@ -968,6 +968,10 @@ where
                     "HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS",
                     default_sub_config.ws_send_timeout,
                 ),
+                ws_delivery_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS",
+                    default_sub_config.ws_delivery_timeout,
+                ),
                 ..default_sub_config
             };
             let sub_config =

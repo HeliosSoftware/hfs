@@ -14,7 +14,12 @@
 //! otherwise park the handler in `send` for as long as it keeps the socket
 //! open while its notification queue fills.
 //!
-//! A bound client that misses the send deadline, or that the subscription
+//! A notification must reach a bound client within
+//! `HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS` of being queued, so a client that
+//! accepts every frame in time but stays behind cannot hold its queued
+//! notifications in memory.
+//!
+//! A bound client that misses either deadline, or that the subscription
 //! engine drops because its queue is full, is closed with code 1008 and the
 //! reason `client-too-slow`. Every close frame is sent within
 //! [`CLOSE_TIMEOUT`], so a peer that is not reading gets a dropped connection
@@ -256,6 +261,7 @@ async fn handle_ws_connection(
     };
     let ws_manager = Arc::clone(engine.ws_manager());
     let send_timeout = engine.config().ws_send_timeout;
+    let delivery_timeout = engine.config().ws_delivery_timeout;
 
     info!(
         tenant_id = %tenant_id,
@@ -314,7 +320,7 @@ async fn handle_ws_connection(
                 break Some(CREDENTIAL_EXPIRED);
             }
             // Notification from the subscription engine.
-            notification = rx.recv() => {
+            notification = rx.recv_queued() => {
                 match notification {
                     // The manager released this client: it let its queue
                     // fill and was dropped, or the subscription went away.
@@ -328,9 +334,22 @@ async fn handle_ws_connection(
                         );
                         break release_closing(rx.was_too_slow(), credential_expires_at);
                     }
-                    Some(payload) => {
-                        match Utf8Bytes::try_from(payload) {
-                            Ok(msg) => match send_within_deadline(&mut socket, msg, send_timeout).await {
+                    Some(notification) => {
+                        let Some(deadline) = send_deadline(
+                            notification.queued_at.elapsed(),
+                            send_timeout,
+                            delivery_timeout,
+                        ) else {
+                            warn!(
+                                client_id = %client_id,
+                                subscription_id = %subscription_id,
+                                deadline_ms = delivery_timeout.as_millis() as u64,
+                                "A notification was not delivered to the client within the deadline after it was queued; closing"
+                            );
+                            break Some(CLIENT_TOO_SLOW);
+                        };
+                        match Utf8Bytes::try_from(notification.payload) {
+                            Ok(msg) => match send_within_deadline(&mut socket, msg, deadline).await {
                                 Ok(()) => {}
                                 Err(SendFailure::Disconnected) => {
                                     debug!(
@@ -342,7 +361,7 @@ async fn handle_ws_connection(
                                 Err(SendFailure::Stalled) => {
                                     warn!(
                                         client_id = %client_id,
-                                        deadline_ms = send_timeout.as_millis() as u64,
+                                        deadline_ms = deadline.as_millis() as u64,
                                         "Client did not accept a notification within the deadline; closing"
                                     );
                                     break Some(CLIENT_TOO_SLOW);
@@ -423,6 +442,21 @@ async fn handle_ws_connection(
 enum SendFailure {
     Disconnected,
     Stalled,
+}
+
+/// How long the send of a notification that was queued `waited` ago may take:
+/// the send timeout, or what is left of the delivery timeout if that is less.
+/// `None` once nothing is left of it.
+///
+/// Notifications are sent in the order they were queued, so bounding the one
+/// being sent also bounds every one behind it.
+fn send_deadline(
+    waited: Duration,
+    send_timeout: Duration,
+    delivery_timeout: Duration,
+) -> Option<Duration> {
+    let remaining = delivery_timeout.saturating_sub(waited);
+    (!remaining.is_zero()).then(|| remaining.min(send_timeout))
 }
 
 /// Sends one text frame, giving up after `deadline`: a peer that stops reading
@@ -546,7 +580,7 @@ mod tests {
     use super::{
         BindingTokenRejection, CLIENT_TOO_SLOW, CREDENTIAL_EXPIRED, ClosedConnections,
         TRIM_AFTER_CLOSED_CONNECTIONS, credential_expiry, parse_bind_with_token_message,
-        release_closing, time_until, validate_binding_token_for_request,
+        release_closing, send_deadline, time_until, validate_binding_token_for_request,
     };
 
     #[test]
@@ -559,6 +593,28 @@ mod tests {
         }
         for too_slow in [true, false] {
             assert_eq!(release_closing(too_slow, past), Some(CREDENTIAL_EXPIRED));
+        }
+    }
+
+    #[test]
+    fn a_send_is_bounded_by_both_the_send_and_the_delivery_timeout() {
+        let send = Duration::from_secs(30);
+        let delivery = Duration::from_secs(120);
+        assert_eq!(send_deadline(Duration::ZERO, send, delivery), Some(send));
+        assert_eq!(
+            send_deadline(Duration::from_secs(90), send, delivery),
+            Some(send)
+        );
+        assert_eq!(
+            send_deadline(Duration::from_secs(119), send, delivery),
+            Some(Duration::from_secs(1)),
+            "what is left of the delivery timeout"
+        );
+        for overdue in [120, 121, 7200] {
+            assert_eq!(
+                send_deadline(Duration::from_secs(overdue), send, delivery),
+                None
+            );
         }
     }
 
