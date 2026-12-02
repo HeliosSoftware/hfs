@@ -7,8 +7,8 @@
 //! CI), three rules keep it away from the server's own network:
 //!
 //! 1. An endpoint whose host is a literal loopback / private / link-local /
-//!    shared / unspecified address is refused before any request is made
-//!    ([`check_endpoint_host`]).
+//!    shared / otherwise non-public address ([`is_blocked_ip`]) is refused
+//!    before any request is made ([`check_endpoint_host`]).
 //! 2. A DNS name is checked at connect time: the client resolves through
 //!    [`PublicOnlyResolver`], which drops every such address, so a name that
 //!    points inward (`localhost`, an internal record, a rebinding name) has
@@ -19,7 +19,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,33 +40,11 @@ pub(crate) fn build_client(private_endpoints_allowed: bool) -> Client {
     builder.build().expect("failed to build HTTP client")
 }
 
-/// Whether `ip` is an address a delivery must not reach by default:
-/// loopback, private, link-local, shared (CGNAT) or unspecified, including
-/// the IPv4-mapped IPv6 form of each.
+/// Whether `ip` is an address a delivery must not reach by default: the rule
+/// shared with `$bulk-submit` and SQL-on-FHIR remote `resolve()`, private
+/// addresses included.
 pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_v4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_blocked_v4(v4),
-            None => v6.is_loopback() || v6.is_unspecified() || is_v6_private_or_link(&v6),
-        },
-    }
-}
-
-fn is_blocked_v4(v4: Ipv4Addr) -> bool {
-    // 100.64.0.0/10 — shared address space (RFC 6598), used for carrier NAT
-    // and by cloud providers for internal services.
-    let shared = v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64;
-    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || shared
-}
-
-fn is_v6_private_or_link(addr: &Ipv6Addr) -> bool {
-    let segments = addr.segments();
-    // fc00::/7 — Unique Local Addresses (RFC 4193)
-    let unique_local = (segments[0] & 0xfe00) == 0xfc00;
-    // fe80::/10 — Link-Local Addresses
-    let link_local = (segments[0] & 0xffc0) == 0xfe80;
-    unique_local || link_local
+    helios_persistence::egress::is_blocked_address(ip, false)
 }
 
 /// Whether a Subscription's `channel.header` entry is skipped on delivery.
@@ -195,12 +173,25 @@ mod tests {
             "100.64.0.1",
             "100.127.255.254",
             "0.0.0.0",
+            "0.1.2.3",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
             "::1",
             "::",
             "fc00::1",
             "fe80::1",
+            "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "::10.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "2002:a00:1::1",
+            "2001:0:5db8:d822:0:ffff:f5ff:fffe",
         ] {
             assert!(is_blocked_ip(blocked.parse().unwrap()), "{blocked}");
         }
@@ -209,6 +200,7 @@ mod tests {
             "100.63.255.255",
             "100.128.0.1",
             "2606:4700::1",
+            "64:ff9b::93.184.216.34",
         ] {
             assert!(!is_blocked_ip(public.parse().unwrap()), "{public}");
         }
@@ -224,6 +216,7 @@ mod tests {
             "http://2130706433/x",
             "http://0x7f.1/x",
             "http://169.254.169.254/latest/meta-data",
+            "http://[64:ff9b::a9fe:a9fe]/latest/meta-data",
         ] {
             let reason = check_endpoint_host(endpoint);
             assert!(

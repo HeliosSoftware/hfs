@@ -5,7 +5,8 @@
 //! names and every file URL come from the submitter, so each request is one
 //! the server makes on the submitter's behalf. Unless
 //! `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS=true`, none of them may reach a
-//! loopback, private, link-local, shared (CGNAT) or unspecified address:
+//! loopback, private, link-local, shared (CGNAT) or otherwise non-public
+//! address ([`is_blocked_ip`]):
 //!
 //! 1. A URL whose host is such an address literally is refused before any
 //!    request is sent ([`url_is_blocked`]), on the first request and on
@@ -20,7 +21,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::{Host, Url};
@@ -28,36 +29,11 @@ use url::{Host, Url};
 /// Why a URL was refused, after the URL itself.
 pub(crate) const REFUSED_DESTINATION: &str = "is not a permitted destination: loopback, private and link-local addresses are refused unless HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS=true or the origin is listed in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS";
 
-/// Whether `ip` is an address a submitter-chosen request must not reach:
-/// loopback, private, link-local, shared (CGNAT), `0.0.0.0/8` or unspecified,
-/// including the IPv4-mapped IPv6 form of each.
+/// Whether `ip` is an address a submitter-chosen request must not reach: the
+/// rule shared with Subscription deliveries and SQL-on-FHIR remote
+/// `resolve()`, private addresses included.
 pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_v4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_blocked_v4(v4),
-            None => v6.is_loopback() || v6.is_unspecified() || is_v6_private_or_link(&v6),
-        },
-    }
-}
-
-fn is_blocked_v4(v4: Ipv4Addr) -> bool {
-    let [first, second, ..] = v4.octets();
-    // 100.64.0.0/10, shared address space (RFC 6598): carrier NAT, and the
-    // range some clouds put internal services in.
-    let shared = first == 100 && (second & 0xc0) == 64;
-    // 0.0.0.0/8, "this network": Linux connects 0.0.0.0 to the local host.
-    let this_network = first == 0;
-    v4.is_loopback() || v4.is_private() || v4.is_link_local() || shared || this_network
-}
-
-fn is_v6_private_or_link(addr: &Ipv6Addr) -> bool {
-    let first = addr.segments()[0];
-    // fc00::/7, unique local addresses (RFC 4193).
-    let unique_local = (first & 0xfe00) == 0xfc00;
-    // fe80::/10, link-local addresses.
-    let link_local = (first & 0xffc0) == 0xfe80;
-    unique_local || link_local
+    helios_observability::egress::is_blocked_address(ip, false)
 }
 
 /// Whether the host of `url` is a literal blocked address. A DNS name passes
@@ -139,14 +115,26 @@ mod tests {
             "100.127.255.254",
             "0.0.0.0",
             "0.1.2.3",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
             "::1",
             "::",
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
+            "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
             "::ffff:169.254.169.254",
+            "::10.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "2002:a00:1::1",
+            "2001:0:5db8:d822:0:ffff:f5ff:fffe",
         ] {
             assert!(is_blocked_ip(blocked.parse().unwrap()), "{blocked}");
         }
@@ -158,6 +146,7 @@ mod tests {
             "172.32.0.1",
             "2606:4700::1",
             "::ffff:93.184.216.34",
+            "64:ff9b::93.184.216.34",
         ] {
             assert!(!is_blocked_ip(public.parse().unwrap()), "{public}");
         }
@@ -174,6 +163,7 @@ mod tests {
             "http://0/x",
             "http://169.254.169.254/latest/meta-data",
             "https://[fd00::1]/manifest.json",
+            "http://[64:ff9b::a9fe:a9fe]/latest/meta-data",
         ] {
             assert!(url_is_blocked(&Url::parse(url).unwrap()), "{url}");
         }
