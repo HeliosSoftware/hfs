@@ -526,6 +526,93 @@ async fn request_filters_select_the_same_rows_from_a_stored_view() {
     assert!(sees_marker(&backend, &tenant, views).await);
 }
 
+/// The `id` column of every row, sorted.
+#[cfg(all(feature = "R4", feature = "R5"))]
+fn ids(rows: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            row.split('"')
+                .nth(1)
+                .unwrap_or_else(|| panic!("no id in {row}"))
+                .to_string()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A stored table holds the rows of every FHIR version of its type; a run
+/// restricted to one version reads that version's rows from the table
+/// (#3409: the restriction is a plain scan of `resources`, not a fenced one).
+#[cfg(all(feature = "R4", feature = "R5"))]
+#[tokio::test]
+async fn a_fhir_version_filter_reads_only_that_versions_rows_from_a_stored_view() {
+    let (backend, _guard) = setup().await;
+    let tenant = new_tenant();
+    let (obs, cat) = (observations_view(), categories_view());
+    // o1, o2 and o3 are R4.
+    seed(&backend, &tenant, &[obs.clone(), cat.clone()]).await;
+    for resource in [
+        observation("r5a", "final", "p1", 4.0, &["laboratory"]),
+        observation("r5b", "registered", "p2", 6.5, &[]),
+    ] {
+        let id = resource["id"].as_str().unwrap().to_string();
+        backend
+            .create_or_update(&tenant, "Observation", &id, resource, FhirVersion::R5)
+            .await
+            .expect("write R5 resource");
+    }
+    let views = (&obs, &cat);
+    assert_eq!(reconcile(&backend).await.built, 2);
+    let sql = "SELECT id, status FROM obs ORDER BY id";
+
+    // Unrestricted: the stored table holds both versions.
+    let every =
+        assert_stored_matches_live(&backend, &tenant, views, sql, ViewFilters::default()).await;
+    assert_eq!(ids(&every), ["o1", "o2", "o3", "r5a", "r5b"], "{every:?}");
+
+    // Restricted to R4: exactly the R4 rows, from the stored table and live.
+    let r4 = ViewFilters {
+        fhir_version: Some(FhirVersion::R4),
+        ..Default::default()
+    };
+    let of_r4 = assert_stored_matches_live(&backend, &tenant, views, sql, r4.clone()).await;
+    assert_eq!(ids(&of_r4), ["o1", "o2", "o3"], "{of_r4:?}");
+    assert_eq!(
+        assert_stored_matches_live(&backend, &tenant, views, JOIN_SQL, r4.clone())
+            .await
+            .len(),
+        4
+    );
+
+    // Change o3's status in the stored table only: the restricted run must
+    // return it, so it read the table, not the live views.
+    let table = table_of(&backend, &tenant, "observations").await;
+    let changed = backend
+        .get_client()
+        .await
+        .expect("client")
+        .execute(
+            &format!("UPDATE {table} SET c1 = 'stored-only' WHERE rid = 'o3'"),
+            &[],
+        )
+        .await
+        .expect("change a stored row");
+    assert_eq!(changed, 1);
+    let stored = query(&backend, &tenant, views, sql, r4, true)
+        .await
+        .expect("restricted stored query");
+    let stored_rows = rows(&stored);
+    assert_eq!(ids(&stored_rows), ["o1", "o2", "o3"], "{stored_rows:?}");
+    assert!(
+        stored_rows
+            .iter()
+            .any(|row| row.contains("\"o3\"") && row.contains("stored-only")),
+        "{stored_rows:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_changed_or_deleted_definition_replaces_or_drops_its_table() {
     let (backend, _guard) = setup().await;
