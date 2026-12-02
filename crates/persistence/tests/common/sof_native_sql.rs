@@ -517,6 +517,12 @@ async fn stored_tables_and_unsafe_sql_are_refused(
             "SELECT * FROM sqlite_master",
             "SELECT * FROM pragma_table_info('resources')",
             "SELECT load_extension('x')",
+            "SELECT sqlite_version()",
+            "SELECT sqlite_source_id()",
+            "SELECT sqlite_compileoption_get(0)",
+            "SELECT changes()",
+            "SELECT fhir_last_segment(id) FROM p",
+            "SELECT id FROM p ORDER BY sqlite_version()",
         ],
     };
     for sql in by_dialect {

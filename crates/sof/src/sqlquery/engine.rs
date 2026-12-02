@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
+use super::native::sqlite_function_allowed;
 use super::{BoundParam, SqlQueryError};
 use crate::SofError;
 use crate::column_types::{AnsiType, ColumnTypeInfo, default_for_fhir_type, resolve_columns};
@@ -527,7 +528,9 @@ impl InMemorySqlEngine {
     /// Run a SELECT with named bindings and a row cap.
     ///
     /// The SQL is prepared and stepped under a SQLite authorizer that allows
-    /// only reads (SELECT, column reads, function calls, recursive CTEs).
+    /// only reads (SELECT, column reads, recursive CTEs and calls to the
+    /// functions [`sqlite_function_allowed`] accepts; a call to any other
+    /// function is refused with [`SqlQueryError::NotSelect`] naming it).
     /// DML, DDL, PRAGMA, ATTACH/DETACH and transaction control, including an
     /// INSERT/UPDATE behind a `WITH` prefix, are refused with
     /// [`SqlQueryError::NotSelect`] before they run (#1799). VACUUM, which has
@@ -544,8 +547,8 @@ impl InMemorySqlEngine {
         let refused: Arc<OnceLock<Refusal>> = Arc::default();
         let record = Arc::clone(&refused);
         let read_only = move |ctx: AuthContext<'_>| match ctx.action {
-            AuthAction::Function { function_name } if is_refused_function(function_name) => {
-                let _ = record.set(Refusal::Function(REFUSED_FUNCTION));
+            AuthAction::Function { function_name } if !sqlite_function_allowed(function_name) => {
+                let _ = record.set(Refusal::Function(function_name.to_ascii_lowercase()));
                 Authorization::Deny
             }
             AuthAction::Select
@@ -674,17 +677,7 @@ enum Refusal {
     /// A statement that is not a read, by its keyword.
     Statement(&'static str),
     /// A function a read may not call, by its name.
-    Function(&'static str),
-}
-
-/// The SQL function a query may not call. `fts3_tokenizer(name)` returns the
-/// address of a tokenizer module inside the server process, and with a second
-/// argument registers one at a caller-given address; neither belongs in a
-/// read-only query.
-const REFUSED_FUNCTION: &str = "fts3_tokenizer";
-
-fn is_refused_function(name: &str) -> bool {
-    name.eq_ignore_ascii_case(REFUSED_FUNCTION)
+    Function(String),
 }
 
 fn not_select(keyword: &str) -> SqlQueryError {
@@ -1436,6 +1429,104 @@ mod tests {
             "{err:?}"
         );
         assert!(!target.exists());
+    }
+
+    /// A function is callable only when it is on the server's list: the ones
+    /// that name the build, report on the connection or belong to the
+    /// full-text and R-tree modules are refused by name, whatever their case
+    /// and wherever in the statement they are called.
+    #[test]
+    fn execute_select_refuses_functions_outside_the_list() {
+        let mut engine = InMemorySqlEngine::open().unwrap();
+        engine
+            .create_table("t", &schema(&[("n", ColumnFhirType::Integer)]))
+            .unwrap();
+        for (sql, name) in [
+            ("SELECT sqlite_version()", "sqlite_version"),
+            ("SELECT SQLITE_VERSION()", "sqlite_version"),
+            ("SELECT sqlite_source_id()", "sqlite_source_id"),
+            (
+                "SELECT sqlite_compileoption_get(0)",
+                "sqlite_compileoption_get",
+            ),
+            (
+                "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
+                "sqlite_compileoption_used",
+            ),
+            ("SELECT changes()", "changes"),
+            ("SELECT total_changes()", "total_changes"),
+            ("SELECT last_insert_rowid()", "last_insert_rowid"),
+            (
+                "SELECT n FROM t ORDER BY sqlite_version()",
+                "sqlite_version",
+            ),
+            (
+                "SELECT COUNT(*) FILTER (WHERE sqlite_version() IS NULL) FROM t",
+                "sqlite_version",
+            ),
+            (
+                "WITH c AS (SELECT sqlite_version() AS v) SELECT v FROM c",
+                "sqlite_version",
+            ),
+        ] {
+            match engine.execute_select(sql, &[], 10) {
+                Err(SqlQueryError::NotSelect(message)) => assert_eq!(
+                    message,
+                    format!("the SQL function {name}() is not permitted"),
+                    "{sql}"
+                ),
+                Err(other) => panic!("{sql}: expected NotSelect, got {other}"),
+                Ok(_) => panic!("{sql}: expected NotSelect, but the query ran"),
+            }
+        }
+        // A function SQLite does not have is still SQLite's own error.
+        assert!(matches!(
+            engine.execute_select("SELECT a_function_added_later(1)", &[], 10),
+            Err(SqlQueryError::Sqlite(_))
+        ));
+    }
+
+    /// Guards against a function list that is too short: the scalar,
+    /// aggregate, window, date and JSON functions, and the operators SQLite
+    /// runs as functions, must still run.
+    #[tokio::test]
+    async fn execute_select_still_runs_the_listed_functions() {
+        let engine = InMemorySqlEngine::open().unwrap();
+        let s = schema(&[
+            ("n", ColumnFhirType::Integer),
+            ("code", ColumnFhirType::String("string".to_string())),
+        ]);
+        engine.create_table("t", &s).unwrap();
+        let rows = stream::iter((1..=3).map(|i| Ok(json!({"n": i, "code": format!("c-{i}")}))));
+        let (mut engine, _) = engine
+            .insert_rows("t", &s, Box::pin(rows), 100)
+            .await
+            .unwrap();
+
+        for sql in [
+            "SELECT lower(code), upper(code), length(code), substr(code, 1, 1), trim(code), \
+             replace(code, '-', ''), instr(code, '-'), printf('%03d', n), quote(code), hex(code) FROM t",
+            "SELECT COUNT(*), sum(n), total(n), avg(n), min(n), max(n), group_concat(code, ','), \
+             round(avg(n), 1) FROM t",
+            "SELECT row_number() OVER (ORDER BY n), rank() OVER (ORDER BY n), lag(n) OVER (ORDER BY n), \
+             first_value(n) OVER (ORDER BY n), sum(n) OVER () FROM t",
+            "SELECT date('2024-01-02'), datetime('2024-01-02T03:04:05'), strftime('%Y', '2024-01-02'), \
+             julianday('2024-01-02'), CURRENT_TIMESTAMP, CURRENT_DATE, CURRENT_TIME",
+            "SELECT coalesce(n, 0), ifnull(n, 0), nullif(n, 0), iif(n > 1, 'a', 'b'), typeof(n), \
+             abs(n), CAST(n AS TEXT), max(n, 2), min(n, 2), random() IS NOT NULL FROM t",
+            "SELECT json_extract('{\"a\": [1, 2]}', '$.a[0]'), json_array_length('[1, 2]'), \
+             json_type('[1]'), json_valid('[1]'), json_object('n', n), json_array(n, code), \
+             json_quote(code), '{\"a\": 1}' -> '$.a', '{\"a\": 1}' ->> '$.a' FROM t",
+            "SELECT json_group_array(n), json_group_object(code, n) FROM t",
+            "SELECT j.value FROM json_each('[1, 2]') AS j",
+            "SELECT k.fullkey FROM json_tree('{\"a\": [1]}') AS k",
+            "SELECT n FROM t WHERE code LIKE 'c-%' AND code GLOB 'c-*' AND code LIKE 'c!-%' ESCAPE '!'",
+        ] {
+            let result = engine
+                .execute_select(sql, &[], 10)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(!result.rows.is_empty(), "{sql}");
+        }
     }
 
     /// Pins that a trailing write never runs (rusqlite drops the tail).
