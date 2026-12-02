@@ -65,7 +65,7 @@ pub fn record_panic(task: &'static str, message: &str) {
 /// The message of a panic payload, when it carries one.
 pub fn panic_message(payload: &(dyn Any + Send)) -> &str {
     if let Some(message) = payload.downcast_ref::<&'static str>() {
-        *message
+        message
     } else if let Some(message) = payload.downcast_ref::<String>() {
         message.as_str()
     } else {
