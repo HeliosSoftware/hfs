@@ -682,8 +682,9 @@ impl SqliteBackend {
     /// The in-memory database is opened with a shared cache, which locks per
     /// table and answers a conflicting statement at once with
     /// `SQLITE_LOCKED_SHAREDCACHE`; `busy_timeout` does not apply to that code.
-    /// A read moved to another thread can overlap a write issued from the
-    /// runtime thread and make it fail, so such a read is not moved (#3129).
+    /// Awaiting a blocking task between a request's read and its write lets
+    /// another task's read start and overlap that write, which then fails, so
+    /// these reads do not yield there (#3129).
     pub(crate) async fn run_read<T, F>(&self, f: F) -> StorageResult<T>
     where
         T: Send + 'static,
