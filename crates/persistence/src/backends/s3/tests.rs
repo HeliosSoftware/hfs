@@ -7655,6 +7655,30 @@ mod bulk_submit_worker {
         ));
     }
 
+    // S3 settles a synchronous ingest inside the call, so the contract's
+    // unleased-processing half does not apply here.
+    #[allow(dead_code)]
+    mod claim_contract {
+        use crate as persistence;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/bulk_submit/claim_contract.rs"
+        ));
+    }
+
+    /// See `claim_contract::a_tenant_with_work_in_flight_waits_behind_the_others`
+    /// (#2760, #2770).
+    #[tokio::test]
+    async fn a_tenant_with_work_in_flight_waits_behind_the_others() {
+        let backend = make_prefix_backend(Arc::new(MockS3Client::with_buckets(&["test-bucket"])));
+        claim_contract::a_tenant_with_work_in_flight_waits_behind_the_others(
+            &backend,
+            &tenant("claim-fairness-busy"),
+            &tenant("claim-fairness-other"),
+        )
+        .await;
+    }
+
     /// See `release_contract::release_requeues_and_fences_out_a_zombie` (#1531).
     #[tokio::test]
     async fn release_requeues_and_fences_out_a_zombie() {
@@ -7740,6 +7764,265 @@ mod bulk_submit_worker {
                 .is_none(),
             "a processing manifest with no lease must not be claimable"
         );
+    }
+
+    /// [`seed`], far enough from the previous one that arrival order is
+    /// unambiguous.
+    async fn seed_next(backend: &S3Backend, tenant_ctx: &TenantContext) -> (SubmissionId, String) {
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        seed(backend, tenant_ctx).await
+    }
+
+    async fn claim(
+        backend: &S3Backend,
+        worker: &str,
+        lease: Duration,
+    ) -> Option<crate::core::bulk_submit_worker::ManifestLease> {
+        backend
+            .claim_next_manifest(&WorkerId::new(worker), lease)
+            .await
+            .expect("claim")
+    }
+
+    /// Keys of the worker-index objects under `namespace`.
+    fn index_keys(mock: &MockS3Client, namespace: &str) -> Vec<String> {
+        let fragment = format!("_system.bulk-submit/{namespace}/");
+        mock.keys("test-bucket")
+            .into_iter()
+            .filter(|key| key.contains(&fragment))
+            .collect()
+    }
+
+    /// Workers polling at the same instant all read "nobody is busy". The one
+    /// that loses the swap must take that tenant for busy rather than move on
+    /// to the tenant's next manifest (#2770).
+    #[tokio::test]
+    async fn losing_the_claim_swap_marks_the_tenant_busy() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let a = tenant("tenant-a");
+        let b = tenant("tenant-b");
+        let (first_id, first_manifest) = seed(&backend, &a).await;
+        seed_next(&backend, &a).await;
+        let (other_id, _) = seed_next(&backend, &b).await;
+
+        let location = backend.tenant_location(&a).expect("location");
+        let (mut state, _) = backend
+            .load_manifest_for_cas(&location, &first_id, &first_manifest)
+            .await
+            .expect("load")
+            .expect("manifest exists");
+        state.manifest.status = ManifestStatus::Processing;
+        state.worker_id = Some("worker-2".to_string());
+        state.lease_expiry = Some(Utc::now() + chrono::Duration::seconds(60));
+        state.fencing_token += 1;
+        let key = location.keyspace.submit_manifest_key(
+            &first_id.submitter,
+            &first_id.submission_id,
+            &first_manifest,
+        );
+        mock.steal_once(
+            "test-bucket",
+            &key,
+            serde_json::to_vec(&state).expect("serialize"),
+        );
+
+        let lease = claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("the other tenant's manifest is claimable");
+        assert_eq!(lease.submission_id, other_id);
+    }
+
+    /// A tenant is busy through any of its manifests, not only the oldest one
+    /// queued, and stops being busy when the lease is given up (#2770).
+    #[tokio::test]
+    async fn a_lease_on_a_later_manifest_holds_its_tenant_back() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let a = tenant("tenant-a");
+        let b = tenant("tenant-b");
+        let (older, _) = seed(&backend, &a).await;
+        let (newer, _) = seed_next(&backend, &a).await;
+
+        let first = claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(first.submission_id, older);
+        let second = claim(&backend, "worker-2", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(second.submission_id, newer);
+        assert_eq!(index_keys(&mock, "leases").len(), 2);
+        assert!(
+            SubmitClaimStrategy::release(&backend, first)
+                .await
+                .expect("release")
+        );
+
+        let (other, _) = seed_next(&backend, &b).await;
+        let third = claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(
+            third.submission_id, other,
+            "the released manifest is older, but its tenant still holds a lease"
+        );
+
+        backend.finish_manifest(&second).await.expect("finish");
+        backend
+            .fail_manifest(&third, "origin unreachable")
+            .await
+            .expect("fail");
+        assert!(
+            index_keys(&mock, "leases").is_empty(),
+            "a settled or released lease leaves no marker"
+        );
+    }
+
+    /// A lease whose marker was never written still holds its tenant back once
+    /// the claim reads the leased manifest (#2770).
+    #[tokio::test]
+    async fn a_lease_without_a_marker_holds_its_tenant_back() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let a = tenant("tenant-a");
+        let b = tenant("tenant-b");
+        seed(&backend, &a).await;
+        seed_next(&backend, &a).await;
+        let (other, _) = seed_next(&backend, &b).await;
+
+        claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("claimable");
+        for key in index_keys(&mock, "leases") {
+            mock.delete_object("test-bucket", &key)
+                .await
+                .expect("delete marker");
+        }
+        let lease = claim(&backend, "worker-2", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(lease.submission_id, other);
+    }
+
+    /// A crashed worker's lapsed lease does not hold its tenant back, and its
+    /// marker goes once the manifest is claimed again (#2770).
+    #[tokio::test]
+    async fn a_lapsed_lease_does_not_hold_its_tenant_back() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let (older, _) = seed(&backend, &tenant("tenant-a")).await;
+        let (other, _) = seed_next(&backend, &tenant("tenant-b")).await;
+
+        let lapsed = claim(&backend, "worker-1", Duration::from_millis(1))
+            .await
+            .expect("claimable");
+        assert_eq!(lapsed.submission_id, older);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let reclaimed = claim(&backend, "worker-2", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(reclaimed.submission_id, older);
+        let last = claim(&backend, "worker-2", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(last.submission_id, other);
+        assert_eq!(
+            index_keys(&mock, "leases").len(),
+            2,
+            "one marker per live lease; the lapsed one's is gone"
+        );
+    }
+
+    /// An abort settles a leased manifest without its worker, so its marker
+    /// goes with the next claim, or with the purge of the submission (#2770).
+    #[tokio::test]
+    async fn an_aborted_lease_leaves_no_marker_behind() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let t = tenant("tenant-a");
+
+        let (swept, _) = seed(&backend, &t).await;
+        claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("claimable");
+        backend
+            .abort_submission(&t, &swept, "provider cancelled")
+            .await
+            .expect("abort");
+        let (purged, _) = seed_next(&backend, &t).await;
+        claim(&backend, "worker-1", lease_duration())
+            .await
+            .expect("claimable");
+        assert_eq!(index_keys(&mock, "leases").len(), 1);
+
+        backend
+            .abort_submission(&t, &purged, "provider cancelled")
+            .await
+            .expect("abort");
+        let later = Utc::now() + chrono::Duration::seconds(1);
+        for id in [&swept, &purged] {
+            assert!(
+                backend
+                    .purge_submission(&t, id, later)
+                    .await
+                    .expect("purge")
+            );
+        }
+        assert!(
+            leftover_objects(&mock).is_empty(),
+            "{:?}",
+            leftover_objects(&mock)
+        );
+    }
+
+    /// Queue entries written before the queue was keyed by tenant sit directly
+    /// under `queue/`. They are still claimed, ordered by tenant, and removed
+    /// (#2770).
+    #[tokio::test]
+    async fn queue_entries_without_a_tenant_segment_are_claimed_and_removed() {
+        let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+        let backend = make_prefix_backend(mock.clone());
+        let a = tenant("tenant-a");
+        let b = tenant("tenant-b");
+        let (older, _) = seed(&backend, &a).await;
+        seed_next(&backend, &a).await;
+        let (other, _) = seed_next(&backend, &b).await;
+        let keys = index_keys(&mock, "queue");
+        assert_eq!(keys.len(), 3);
+        for key in keys {
+            let body = mock
+                .object_body("test-bucket", &key)
+                .expect("queue entry body");
+            let (parent, name) = key.rsplit_once('/').expect("queue key");
+            let (queue, _) = parent.rsplit_once('/').expect("tenant segment");
+            mock.put_object(
+                "test-bucket",
+                &format!("{queue}/{name}"),
+                body,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("re-key");
+            mock.delete_object("test-bucket", &key)
+                .await
+                .expect("drop the tenant-keyed entry");
+        }
+
+        let mut leases = Vec::new();
+        while let Some(lease) = claim(&backend, "worker-1", lease_duration()).await {
+            leases.push(lease);
+        }
+        assert_eq!(leases.len(), 3);
+        assert_eq!(leases[0].submission_id, older);
+        assert_eq!(leases[1].submission_id, other);
+        for lease in leases {
+            backend.finish_manifest(&lease).await.expect("finish");
+        }
+        assert!(index_keys(&mock, "queue").is_empty());
     }
 
     #[tokio::test]
