@@ -57,6 +57,8 @@ a startup warning.
 | `HFS_MAX_PAGE_SIZE` | `1000` | Maximum search result page size |
 | `HFS_EVERYTHING_MAX_UNPAGED` | `10000` | Ceiling on `match` entries for an unpaged `Patient/$everything`; when reached the response is paged and carries a `next` link. |
 | `HFS_RATE_LIMIT_IPV6_PREFIX` | `64` | Prefix length (0-128) an unauthenticated IPv6 client is rate limited by (`$nl-search`, bulk-submit status polls); IPv4 clients are limited per address |
+| `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` | `48` | Shorter prefix length (0-128) an unauthenticated IPv6 client is also rate limited by, together with every other client in it; not applied unless shorter than `HFS_RATE_LIMIT_IPV6_PREFIX` |
+| `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` | `16` | Multiple of the per-client limits that all clients in one wide network have together; `0` disables the wider limit |
 | `HFS_TRUSTED_PROXIES` | (unset) | Comma-separated CIDR blocks or addresses of the reverse proxies in front of the server. Only a connection from one of them has its `X-Forwarded-For` read, and the per-address rate limits (`$nl-search`, bulk-submit status polls) then count the right-most address in it that is not itself a trusted proxy. Unset, the header is never read, so behind a proxy every anonymous client shares the proxy's bucket |
 
 ## Compression

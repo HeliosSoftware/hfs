@@ -10,7 +10,6 @@
 //! <https://build.fhir.org/ig/HL7/bulk-data/en/submit.html>.
 
 use std::collections::HashSet;
-use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::{
@@ -34,8 +33,8 @@ use super::bulk_common::{first_value, parse_query_pairs};
 use crate::bulk_submit_oauth::{ProviderTenants, TrustedProviders};
 use crate::config::BulkSubmitConfig;
 use crate::error::{RestError, RestResult};
-use crate::extractors::{PeerIp, TenantExtractor};
-use crate::rate_limit::RateLimiter;
+use crate::extractors::{PeerIp, RateLimitPeer, TenantExtractor};
+use crate::rate_limit::{RateKeys, RateLimiter};
 use crate::state::AppState;
 
 /// The SMART operation scope authorizing every `$bulk-submit` surface.
@@ -295,13 +294,14 @@ static POLL_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_K
 /// a token costs a client the same whichever route it is sent to.
 static POLL_MISS_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_KEYS);
 
-/// The client a poll miss is billed to: the principal, else the peer address.
+/// The client a poll miss is billed to: the principal, else the peer address
+/// (an IPv6 one together with the wider network around it).
 /// `None` with neither: there is no client to tell apart, and one bucket for
 /// every anonymous caller would let a few misses throttle all of them.
-fn poll_client_key(principal: Option<&Principal>, peer: Option<IpAddr>) -> Option<String> {
+fn poll_client_key(principal: Option<&Principal>, peer: Option<RateLimitPeer>) -> Option<RateKeys> {
     match principal {
-        Some(p) => Some(format!("sub:{}", p.subject)),
-        None => peer.map(|ip| format!("ip:{ip}")),
+        Some(p) => Some(RateKeys::single(format!("sub:{}", p.subject))),
+        None => peer.map(|peer| peer.rate_keys("")),
     }
 }
 
@@ -321,7 +321,7 @@ fn poll_miss_rejection(cfg: &BulkSubmitConfig, retry_after_secs: u64) -> RestErr
 fn check_poll_miss_ceiling(
     cfg: &BulkSubmitConfig,
     principal: Option<&Principal>,
-    peer: Option<IpAddr>,
+    peer: Option<RateLimitPeer>,
 ) -> RestResult<()> {
     let Some(client) = poll_client_key(principal, peer) else {
         return Ok(());
@@ -344,7 +344,7 @@ fn check_poll_miss_ceiling(
 fn charge_token_miss(
     cfg: &BulkSubmitConfig,
     principal: Option<&Principal>,
-    peer: Option<IpAddr>,
+    peer: Option<RateLimitPeer>,
 ) -> bool {
     cfg.poll_rate_limit > 0
         && poll_client_key(principal, peer).is_some_and(|client| {
@@ -364,7 +364,7 @@ fn charge_token_miss(
 fn token_miss(
     cfg: &BulkSubmitConfig,
     principal: Option<&Principal>,
-    peer: Option<IpAddr>,
+    peer: Option<RateLimitPeer>,
     resource_type: &str,
     id: String,
 ) -> RestError {
@@ -380,13 +380,15 @@ fn token_miss(
 ///
 /// Once the miss is charged, the per-token bucket the poll opened is dropped:
 /// the client's miss budget already limits it, and invented tokens must not
-/// take up the room that polls of real submissions need. The bucket stays when
+/// take up the room that polls of real submissions need. The wider network's
+/// bucket for the token gives back this poll only, so a miss does not clear
+/// what the rest of that network spent on the token. The bucket stays when
 /// the miss could not be charged (no client identity, or a miss limiter with
 /// no room for this client), so such polls remain bounded per token.
 fn poll_miss(
     cfg: &BulkSubmitConfig,
     principal: Option<&Principal>,
-    peer: Option<IpAddr>,
+    peer: Option<RateLimitPeer>,
     token: &str,
 ) -> RestError {
     if charge_token_miss(cfg, principal, peer) {
@@ -406,15 +408,19 @@ fn poll_miss(
 /// The token enters the key as its SHA-256, not verbatim: the limiter runs
 /// before the token is resolved, so the segment is whatever the caller put in
 /// the path, up to the URI limit, and it must not size the bucket.
-fn poll_rate_limit_key(token: &str, principal: Option<&Principal>, peer: Option<IpAddr>) -> String {
+fn poll_rate_limit_key(
+    token: &str,
+    principal: Option<&Principal>,
+    peer: Option<RateLimitPeer>,
+) -> RateKeys {
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(token));
     match principal {
-        Some(p) => format!("{token}|sub:{}", p.subject),
+        Some(p) => RateKeys::single(format!("{token}|sub:{}", p.subject)),
         None => match peer {
-            Some(ip) => format!("{token}|ip:{ip}"),
-            None => format!("{token}|anon"),
+            Some(peer) => peer.rate_keys(&format!("{token}|")),
+            None => RateKeys::single(format!("{token}|anon")),
         },
     }
 }
@@ -429,7 +435,7 @@ fn check_poll_rate_limit(
     cfg: &BulkSubmitConfig,
     token: &str,
     principal: Option<&Principal>,
-    peer: Option<IpAddr>,
+    peer: Option<RateLimitPeer>,
 ) -> RestResult<()> {
     if cfg.poll_rate_limit == 0 {
         return Ok(());
@@ -1130,8 +1136,7 @@ where
     // Throttle before any job-store work: a client ignoring the advertised
     // Retry-After should cost a cheap 429, not a round trip per poll, and so
     // should a client that has run through its budget of unknown tokens.
-    let peer = peer
-        .map(|ip| crate::extractors::rate_limit_peer(ip, state.config().rate_limit_ipv6_prefix));
+    let peer = peer.map(|ip| crate::extractors::rate_limit_peer(ip, state.config()));
     check_poll_miss_ceiling(cfg, principal.as_ref(), peer)?;
     check_poll_rate_limit(cfg, &token, principal.as_ref(), peer)?;
 
@@ -1532,8 +1537,7 @@ where
     let principal = request.extensions().get::<Principal>().cloned();
     check_submit_scope(principal.as_ref())?;
 
-    let peer = peer
-        .map(|ip| crate::extractors::rate_limit_peer(ip, state.config().rate_limit_ipv6_prefix));
+    let peer = peer.map(|ip| crate::extractors::rate_limit_peer(ip, state.config()));
     check_poll_miss_ceiling(cfg, principal.as_ref(), peer)?;
 
     let Some(target) = jobs
@@ -1614,8 +1618,7 @@ where
     let principal = request.extensions().get::<Principal>().cloned();
     check_submit_scope(principal.as_ref())?;
 
-    let peer = peer
-        .map(|ip| crate::extractors::rate_limit_peer(ip, state.config().rate_limit_ipv6_prefix));
+    let peer = peer.map(|ip| crate::extractors::rate_limit_peer(ip, state.config()));
     check_poll_miss_ceiling(cfg, principal.as_ref(), peer)?;
 
     let Some(target) = jobs
@@ -2263,14 +2266,21 @@ mod tests {
         }
     }
 
+    fn billed(ip: &str) -> Option<RateLimitPeer> {
+        Some(crate::extractors::rate_limit_peer(
+            ip.parse().unwrap(),
+            &crate::config::ServerConfig::for_testing(),
+        ))
+    }
+
     /// The poll limiter keys on a digest of the token: the caller's path
     /// segment, however long, does not size the bucket, and distinct tokens
     /// still get distinct buckets.
     #[test]
     fn poll_rate_limit_key_carries_a_digest_of_the_token_not_the_token() {
-        let peer: Option<IpAddr> = Some("203.0.113.7".parse().unwrap());
-        let short = poll_rate_limit_key("11111111-1111-4111-8111-111111111111", None, peer);
-        let long = poll_rate_limit_key(&"x".repeat(60_000), None, peer);
+        let peer = billed("203.0.113.7");
+        let short = poll_rate_limit_key("11111111-1111-4111-8111-111111111111", None, peer).key;
+        let long = poll_rate_limit_key(&"x".repeat(60_000), None, peer).key;
         assert_eq!(short.len(), long.len(), "{short} vs {long}");
         assert!(short.len() < 100, "{short}");
         assert!(!long.contains("xxxx"));
@@ -2292,7 +2302,7 @@ mod tests {
             poll_rate_window_secs: 60,
             ..BulkSubmitConfig::default()
         };
-        let peer: Option<IpAddr> = Some("198.51.100.26".parse().unwrap());
+        let peer = billed("198.51.100.26");
         for i in 0..3 {
             check_poll_miss_ceiling(&cfg, None, peer).expect("misses left");
             assert!(matches!(
@@ -2308,7 +2318,7 @@ mod tests {
             })
         ));
 
-        let other: Option<IpAddr> = Some("198.51.100.27".parse().unwrap());
+        let other = billed("198.51.100.27");
         check_poll_miss_ceiling(&cfg, None, other).expect("another client has its own budget");
 
         for i in 0..5 {
@@ -2326,7 +2336,7 @@ mod tests {
             poll_rate_window_secs: 60,
             ..BulkSubmitConfig::default()
         };
-        let peer: Option<IpAddr> = Some("198.51.100.81".parse().unwrap());
+        let peer = billed("198.51.100.81");
 
         match token_miss(&cfg, None, peer, "bulk-submit-file", "t-1/part".to_string()) {
             RestError::NotFound { resource_type, id } => {
@@ -2350,7 +2360,7 @@ mod tests {
             poll_rate_limit: 0,
             ..BulkSubmitConfig::default()
         };
-        let unbilled: Option<IpAddr> = Some("198.51.100.83".parse().unwrap());
+        let unbilled = billed("198.51.100.83");
         assert!(!charge_token_miss(&off, None, unbilled));
         assert!(!charge_token_miss(&cfg, None, None));
         assert!(charge_token_miss(&cfg, None, unbilled));
@@ -2366,9 +2376,9 @@ mod tests {
             poll_rate_window_secs: 60,
             ..BulkSubmitConfig::default()
         };
-        let peer: Option<IpAddr> = Some("198.51.100.82".parse().unwrap());
+        let peer = billed("198.51.100.82");
         let invented = "3082-invented-token";
-        let key = poll_rate_limit_key(invented, None, peer);
+        let key = poll_rate_limit_key(invented, None, peer).key;
 
         check_poll_rate_limit(&cfg, invented, None, peer).expect("first poll");
         assert!(POLL_LIMITER.contains(&key));
@@ -2379,7 +2389,7 @@ mod tests {
         assert!(!POLL_LIMITER.contains(&key));
 
         let resolved = "3082-resolved-token";
-        let resolved_key = poll_rate_limit_key(resolved, None, peer);
+        let resolved_key = poll_rate_limit_key(resolved, None, peer).key;
         for _ in 0..2 {
             check_poll_rate_limit(&cfg, resolved, None, peer).expect("within the limit");
         }
@@ -2403,11 +2413,58 @@ mod tests {
         let invented = "3082-anonymous-token";
         check_poll_rate_limit(&cfg, invented, None, None).expect("first poll");
         let _ = poll_miss(&cfg, None, None, invented);
-        assert!(POLL_LIMITER.contains(&poll_rate_limit_key(invented, None, None)));
+        assert!(POLL_LIMITER.contains(&poll_rate_limit_key(invented, None, None).key));
         assert!(matches!(
             check_poll_rate_limit(&cfg, invented, None, None),
             Err(RestError::TooManyRequests { .. })
         ));
+    }
+
+    /// An anonymous IPv6 client that takes a new /64 per request spends the
+    /// budget of the wider network: for misses across tokens, and for polls of
+    /// one token.
+    #[test]
+    fn polls_from_rotating_ipv6_networks_spend_the_wider_budget() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 2,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let server = crate::config::ServerConfig {
+            rate_limit_ipv6_wide_factor: 3,
+            ..crate::config::ServerConfig::for_testing()
+        };
+        let from = |ip: String| {
+            Some(crate::extractors::rate_limit_peer(
+                ip.parse().unwrap(),
+                &server,
+            ))
+        };
+
+        for i in 1..=6 {
+            let peer = from(format!("2001:db8:3092:{i:x}::1"));
+            check_poll_miss_ceiling(&cfg, None, peer).expect("misses left");
+            let _ = poll_miss(&cfg, None, peer, &format!("3092-made-up-{i}"));
+        }
+        assert!(matches!(
+            check_poll_miss_ceiling(&cfg, None, from("2001:db8:3092:ff::1".to_string())),
+            Err(RestError::TooManyRequests { .. })
+        ));
+        check_poll_miss_ceiling(&cfg, None, from("2001:db8:3093:1::1".to_string()))
+            .expect("another /48 has its own budget");
+
+        let token = "3092-one-token";
+        for i in 1..=6 {
+            let peer = from(format!("2001:db8:3094:{i:x}::1"));
+            check_poll_rate_limit(&cfg, token, None, peer).expect("within the wider limit");
+        }
+        let next = from("2001:db8:3094:ff::1".to_string());
+        assert!(matches!(
+            check_poll_rate_limit(&cfg, token, None, next),
+            Err(RestError::TooManyRequests { .. })
+        ));
+        check_poll_rate_limit(&cfg, "3092-other-token", None, next)
+            .expect("the limit is per token");
     }
 
     #[test]

@@ -19,6 +19,8 @@ use helios_persistence::core::ResourceStorage;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
+use crate::config::ServerConfig;
+use crate::rate_limit::RateKeys;
 use crate::state::AppState;
 
 const X_FORWARDED_FOR: &str = "x-forwarded-for";
@@ -206,6 +208,63 @@ fn forwarded_addr(entry: &str) -> Option<IpAddr> {
     Some(addr.to_canonical())
 }
 
+/// Who a per-peer rate limit bills a request without a principal to: the
+/// peer's own network and, for an IPv6 peer, the wider network around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RateLimitPeer {
+    network: IpAddr,
+    wide: Option<WideNetwork>,
+}
+
+/// A network several billed peers share, and the multiple of one peer's limit
+/// they have together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WideNetwork {
+    addr: IpAddr,
+    prefix: u8,
+    factor: u32,
+}
+
+impl RateLimitPeer {
+    /// The keys this peer is charged to on a surface whose keys start with
+    /// `scope`.
+    pub(crate) fn rate_keys(&self, scope: &str) -> RateKeys {
+        RateKeys {
+            key: format!("{scope}ip:{}", self.network),
+            wide: self.wide.map(|wide| {
+                (
+                    format!("{scope}net:{}/{}", wide.addr, wide.prefix),
+                    wide.factor,
+                )
+            }),
+        }
+    }
+}
+
+/// The peer `ip` is billed as.
+///
+/// An IPv6 peer is billed twice: to its own network
+/// (`HFS_RATE_LIMIT_IPV6_PREFIX`) at the configured limit, and to the wider
+/// network around it (`HFS_RATE_LIMIT_IPV6_WIDE_PREFIX`) at
+/// `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` times that limit, so a client that holds
+/// a /56 or a /48 does not get a fresh budget from each /64 in it. There is no
+/// wider network when the factor is 0 or the wide prefix is not shorter than
+/// the first one. An IPv4 peer is billed per address only.
+pub(crate) fn rate_limit_peer(ip: IpAddr, config: &ServerConfig) -> RateLimitPeer {
+    let prefix = config.rate_limit_ipv6_wide_prefix;
+    let factor = config.rate_limit_ipv6_wide_factor;
+    let widens =
+        ip.to_canonical().is_ipv6() && factor > 0 && prefix < config.rate_limit_ipv6_prefix;
+    RateLimitPeer {
+        network: rate_limit_network(ip, config.rate_limit_ipv6_prefix),
+        wide: widens.then(|| WideNetwork {
+            addr: rate_limit_network(ip, prefix),
+            prefix,
+            factor,
+        }),
+    }
+}
+
 /// The address a per-peer rate limit bills `ip` to: an IPv4 address itself,
 /// and for an IPv6 address the network of its first `ipv6_prefix` bits
 /// (`HFS_RATE_LIMIT_IPV6_PREFIX`, default 64).
@@ -215,7 +274,7 @@ fn forwarded_addr(entry: &str) -> Option<IpAddr> {
 /// fresh budget per request. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`)
 /// is billed as its IPv4 address, not by a prefix it shares with every other
 /// mapped host.
-pub(crate) fn rate_limit_peer(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
+fn rate_limit_network(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {
@@ -439,7 +498,55 @@ mod tests {
     }
 
     fn billed(ip: &str, prefix: u8) -> IpAddr {
-        rate_limit_peer(ip.parse().unwrap(), prefix)
+        rate_limit_network(ip.parse().unwrap(), prefix)
+    }
+
+    fn keys(ip: &str, prefix: u8, wide_prefix: u8, wide_factor: u32) -> RateKeys {
+        let config = ServerConfig {
+            rate_limit_ipv6_prefix: prefix,
+            rate_limit_ipv6_wide_prefix: wide_prefix,
+            rate_limit_ipv6_wide_factor: wide_factor,
+            ..ServerConfig::for_testing()
+        };
+        rate_limit_peer(ip.parse().unwrap(), &config).rate_keys("t|")
+    }
+
+    #[test]
+    fn an_ipv6_peer_is_billed_to_its_network_and_the_wider_one() {
+        assert_eq!(
+            keys("2001:db8:1:2::9", 64, 48, 16),
+            RateKeys {
+                key: "t|ip:2001:db8:1:2::".to_string(),
+                wide: Some(("t|net:2001:db8:1::/48".to_string(), 16)),
+            }
+        );
+        assert_eq!(
+            keys("2001:db8:1:2::9", 64, 48, 16).wide,
+            keys("2001:db8:1:ffff::1", 64, 48, 16).wide
+        );
+        assert_ne!(
+            keys("2001:db8:1:2::9", 64, 48, 16).wide,
+            keys("2001:db8:2:2::9", 64, 48, 16).wide
+        );
+    }
+
+    #[test]
+    fn ipv4_peers_have_no_wider_network() {
+        assert_eq!(
+            keys("203.0.113.7", 64, 48, 16),
+            RateKeys::single("t|ip:203.0.113.7".to_string())
+        );
+        assert_eq!(
+            keys("::ffff:203.0.113.7", 64, 48, 16),
+            RateKeys::single("t|ip:203.0.113.7".to_string())
+        );
+    }
+
+    #[test]
+    fn the_wider_network_can_be_turned_off() {
+        assert!(keys("2001:db8:1:2::9", 64, 48, 0).wide.is_none());
+        assert!(keys("2001:db8:1:2::9", 48, 48, 16).wide.is_none());
+        assert!(keys("2001:db8:1:2::9", 48, 64, 16).wide.is_none());
     }
 
     #[test]

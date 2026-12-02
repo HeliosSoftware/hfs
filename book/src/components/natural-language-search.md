@@ -58,6 +58,8 @@ be reviewed and changed like any other code.
 | `HFS_NL_SEARCH_DAILY_LIMIT` | `200` | Requests per caller per UTC day. |
 | `HFS_NL_SEARCH_MAX_CHARS` | `500` | Longest accepted input. |
 | `HFS_RATE_LIMIT_IPV6_PREFIX` | `64` | With authentication disabled, the prefix length an IPv6 client is counted by. |
+| `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` | `48` | With authentication disabled, the shorter prefix length an IPv6 client is also counted by, together with every other client in it. Not applied unless shorter than `HFS_RATE_LIMIT_IPV6_PREFIX`. |
+| `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` | `16` | Multiple of the limits that all clients in one such network have together. `0` disables it. |
 | `HFS_TRUSTED_PROXIES` | (unset) | CIDR blocks or addresses of the reverse proxies in front of the server; a connection from one is counted by the client address in its `X-Forwarded-For`. |
 
 There are exactly three states:
@@ -138,7 +140,12 @@ tenant. With authentication disabled they are counted per peer address alone:
 the tenant is then whatever the caller names in `X-Tenant-ID` or the URL, so
 it cannot open a fresh budget. An IPv6 peer is counted by its /64 network
 (`HFS_RATE_LIMIT_IPV6_PREFIX`), since a client holds a whole /64 and could
-otherwise send each request from a new address.
+otherwise send each request from a new address. It is counted by its /48
+(`HFS_RATE_LIMIT_IPV6_WIDE_PREFIX`) as well, at 16 times the limits
+(`HFS_RATE_LIMIT_IPV6_WIDE_FACTOR`), since many clients hold a /56 or a /48 and
+could otherwise send each request from a new /64. A request is refused when
+either is spent, and a refused request is counted against neither, so one busy
+/64 cannot use up the share of the others in its /48.
 
 Behind a reverse proxy or load balancer the peer address is the proxy's, so
 every anonymous caller, in every tenant, shares one budget and one caller can
