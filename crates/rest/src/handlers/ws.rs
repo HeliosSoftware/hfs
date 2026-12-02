@@ -167,14 +167,16 @@ fn validate_binding_token_for_request(
     manager: &helios_subscriptions::WsBindingTokenManager,
     token: &str,
     request_tenant_id: &str,
-) -> Result<(String, String), BindingTokenRejection> {
-    let (token_tenant_id, subscription_id) = manager
+) -> Result<helios_subscriptions::WsBinding, BindingTokenRejection> {
+    let binding = manager
         .validate_and_consume(token)
         .ok_or(BindingTokenRejection::InvalidOrExpired)?;
-    if token_tenant_id != request_tenant_id {
-        return Err(BindingTokenRejection::TenantMismatch { token_tenant_id });
+    if binding.tenant_id != request_tenant_id {
+        return Err(BindingTokenRejection::TenantMismatch {
+            token_tenant_id: binding.tenant_id,
+        });
     }
-    Ok((token_tenant_id, subscription_id))
+    Ok(binding)
 }
 
 /// Handles the WebSocket connection lifecycle after upgrade.
@@ -201,7 +203,11 @@ async fn handle_ws_connection(
     };
 
     // Validate and consume the binding token (single-use).
-    let (tenant_id, subscription_id) = match validate_binding_token_for_request(
+    let helios_subscriptions::WsBinding {
+        tenant_id,
+        subscription_id,
+        requester,
+    } = match validate_binding_token_for_request(
         engine.ws_token_manager(),
         &token,
         &request_tenant_id,
@@ -246,9 +252,10 @@ async fn handle_ws_connection(
     }
 
     // Register this client with the WebSocket manager.
-    let Some((client_id, mut rx)) = engine.ws_manager().register_client_until(
+    let Some((client_id, mut rx)) = engine.ws_manager().register_client_for(
         &tenant_id,
         &subscription_id,
+        requester.as_deref(),
         credential_expires_at,
     ) else {
         close_with_policy_violation(&mut socket, "too-many-clients").await;
@@ -647,7 +654,11 @@ mod tests {
 
         assert_eq!(
             validate_binding_token_for_request(&manager, &token, "acme"),
-            Ok(("acme".to_string(), "subscription-1".to_string()))
+            Ok(helios_subscriptions::WsBinding {
+                tenant_id: "acme".to_string(),
+                subscription_id: "subscription-1".to_string(),
+                requester: None,
+            })
         );
     }
 }
