@@ -129,7 +129,8 @@ impl SubscriptionEngine {
         let rest_hook_channel = Arc::new(
             RestHookChannel::new().with_private_endpoints_allowed(config.allow_private_endpoints),
         );
-        let ws_manager = Arc::new(WebSocketManager::new());
+        let ws_manager =
+            Arc::new(WebSocketManager::new().with_queue_capacity(config.ws_client_queue_capacity));
         let ws_channel = Arc::new(WebSocketChannel::new(Arc::clone(&ws_manager)));
         let ws_token_manager = Arc::new(WsBindingTokenManager::new(config.ws_token_lifetime_secs));
         let ws_unbound_slots = Arc::new(Semaphore::new(config.ws_max_unbound_connections));
@@ -237,6 +238,12 @@ impl SubscriptionEngine {
     /// Returns a reference to the subscription manager.
     pub fn manager(&self) -> &Arc<SubscriptionManager> {
         &self.core.manager
+    }
+
+    /// Returns the configuration the engine runs with, invalid limits already
+    /// replaced.
+    pub fn config(&self) -> &SubscriptionConfig {
+        &self.core.config
     }
 
     /// Returns a reference to the WebSocket manager.

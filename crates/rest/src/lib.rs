@@ -960,6 +960,14 @@ where
                     "HFS_SUBSCRIPTION_STATUS_WRITE_TIMEOUT_MS",
                     default_sub_config.status_write_timeout,
                 ),
+                ws_bind_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_BIND_TIMEOUT_MS",
+                    default_sub_config.ws_bind_timeout,
+                ),
+                ws_send_timeout: subscription_duration_ms_from_env(
+                    "HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS",
+                    default_sub_config.ws_send_timeout,
+                ),
                 ..default_sub_config
             };
             let sub_config =
@@ -1392,6 +1400,10 @@ fn subscription_dispatch_config(
             "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS",
             &mut config.ws_max_unbound_connections,
         ),
+        (
+            "HFS_SUBSCRIPTION_WS_CLIENT_QUEUE_CAPACITY",
+            &mut config.ws_client_queue_capacity,
+        ),
     ] {
         *field = subscription_dispatch_limit(name, lookup(name).as_deref(), *field);
     }
@@ -1761,6 +1773,7 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY" => "2",
                         "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY" => "1",
                         "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS" => "4",
+                        "HFS_SUBSCRIPTION_WS_CLIENT_QUEUE_CAPACITY" => "5",
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE" => "0",
                         _ => panic!("unknown dispatch setting: {name}"),
@@ -1770,6 +1783,7 @@ mod subscription_dispatch_config_tests {
             },
         );
         assert_eq!(config.ws_max_unbound_connections, 4);
+        assert_eq!(config.ws_client_queue_capacity, 5);
         let engine = helios_subscriptions::SubscriptionEngine::new(
             config,
             "https://example.org/fhir".into(),

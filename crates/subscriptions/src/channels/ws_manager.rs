@@ -4,27 +4,32 @@
 //! crate uses this to broadcast notifications, while the REST crate uses
 //! it to register new connections from the WebSocket upgrade handler.
 //!
-//! Each client has a bounded queue of [`CLIENT_QUEUE_CAPACITY`]
-//! notifications. A client that stops reading its socket stops draining the
-//! queue; once the queue is full the client is dropped rather than letting
-//! every further matching write retain another bundle in the process until
-//! the socket closes. The client reconnects and replays through `$events`.
+//! Each client has a bounded queue of notifications
+//! ([`CLIENT_QUEUE_CAPACITY`] unless configured otherwise). A client that
+//! stops reading its socket stops draining the queue; once the queue is full
+//! the client is dropped rather than letting every further matching write
+//! retain another bundle in the process until the socket closes. The client
+//! reconnects and reads what it missed from `$events`, which lists only the
+//! most recent events, by reference.
 //!
 //! A notification is serialized once per broadcast and every client's queue
 //! holds a reference-counted handle to the same bytes, so the memory a
 //! broadcast retains does not grow with the number of clients. A
 //! subscription has at most [`MAX_CLIENTS_PER_SUBSCRIPTION`] bound clients.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-/// Notifications a bound client may have waiting before it counts as not
-/// draining and is dropped.
+/// Notifications a bound client may have waiting, by default, before it
+/// counts as not draining and is dropped.
 pub const CLIENT_QUEUE_CAPACITY: usize = 256;
 
 /// Clients one subscription may have bound at a time. A further bind is
@@ -38,6 +43,36 @@ pub type WsPayload = Bytes;
 /// Sender half given to a connected WebSocket client.
 pub type WsClientSender = mpsc::Sender<WsPayload>;
 
+/// Receiving half of a bound client's notification queue.
+pub struct WsClientReceiver {
+    queue: mpsc::Receiver<WsPayload>,
+    too_slow: Arc<AtomicBool>,
+}
+
+impl WsClientReceiver {
+    /// The next queued notification, or `None` once the queue is empty and the
+    /// manager has released the client. Cancel safe.
+    pub async fn recv(&mut self) -> Option<WsPayload> {
+        self.queue.recv().await
+    }
+
+    /// The next notification if one is already queued.
+    pub fn try_recv(&mut self) -> Result<WsPayload, TryRecvError> {
+        self.queue.try_recv()
+    }
+
+    /// Whether the manager has released the client. Notifications queued
+    /// before that may still be buffered.
+    pub fn is_closed(&self) -> bool {
+        self.queue.is_closed()
+    }
+
+    /// Whether the manager released the client because its queue was full.
+    pub fn was_too_slow(&self) -> bool {
+        self.too_slow.load(Ordering::Acquire)
+    }
+}
+
 /// One bound client of a subscription.
 struct BoundClient {
     id: String,
@@ -45,6 +80,8 @@ struct BoundClient {
     /// When the credential that authorized the bind expires, if it has an
     /// expiry. Nothing is delivered to the client from then on.
     deadline: Option<DateTime<Utc>>,
+    /// Shared with the client's [`WsClientReceiver`].
+    too_slow: Arc<AtomicBool>,
 }
 
 impl BoundClient {
@@ -57,6 +94,8 @@ impl BoundClient {
 pub struct WebSocketManager {
     /// Connected clients keyed by (tenant_id, subscription_id).
     clients: DashMap<(String, String), Vec<BoundClient>>,
+    /// Notifications a client may have waiting.
+    queue_capacity: usize,
 }
 
 impl WebSocketManager {
@@ -64,17 +103,26 @@ impl WebSocketManager {
     pub fn new() -> Self {
         Self {
             clients: DashMap::new(),
+            queue_capacity: CLIENT_QUEUE_CAPACITY,
         }
+    }
+
+    /// Sets how many notifications a client registered from now on may have
+    /// waiting. Must be at least 1.
+    pub fn with_queue_capacity(mut self, queue_capacity: usize) -> Self {
+        self.queue_capacity = queue_capacity;
+        self
     }
 
     /// Registers a new WebSocket client for a subscription.
     ///
     /// Returns `(client_id, receiver)`. The caller (WebSocket handler) reads
     /// notifications from the receiver and forwards them over the socket.
-    /// The receiver is closed ([`mpsc::Receiver::is_closed`]) as soon as the
-    /// subscription is deregistered or the client let
-    /// [`CLIENT_QUEUE_CAPACITY`] notifications pile up, while the queued ones
-    /// are still buffered; the handler stops there instead of draining them.
+    /// The receiver is closed ([`WsClientReceiver::is_closed`]) as soon as the
+    /// subscription is deregistered or the client's queue overflows, while the
+    /// queued notifications are still buffered; the handler stops there
+    /// instead of draining them. [`WsClientReceiver::was_too_slow`] tells the
+    /// two apart.
     ///
     /// Returns `None` when the subscription already has
     /// [`MAX_CLIENTS_PER_SUBSCRIPTION`] connected clients.
@@ -85,7 +133,7 @@ impl WebSocketManager {
         &self,
         tenant_id: &str,
         subscription_id: &str,
-    ) -> Option<(String, mpsc::Receiver<WsPayload>)> {
+    ) -> Option<(String, WsClientReceiver)> {
         self.register_client_until(tenant_id, subscription_id, None)
     }
 
@@ -104,7 +152,7 @@ impl WebSocketManager {
         tenant_id: &str,
         subscription_id: &str,
         deadline: Option<DateTime<Utc>>,
-    ) -> Option<(String, mpsc::Receiver<WsPayload>)> {
+    ) -> Option<(String, WsClientReceiver)> {
         let now = Utc::now();
         if deadline.is_some_and(|deadline| deadline <= now) {
             warn!(
@@ -127,12 +175,14 @@ impl WebSocketManager {
             );
             return None;
         }
-        let (tx, rx) = mpsc::channel(CLIENT_QUEUE_CAPACITY);
+        let (tx, queue) = mpsc::channel(self.queue_capacity);
+        let too_slow = Arc::new(AtomicBool::new(false));
         let client_id = Uuid::new_v4().to_string();
         entry.push(BoundClient {
             id: client_id.clone(),
             sender: tx,
             deadline,
+            too_slow: Arc::clone(&too_slow),
         });
         drop(entry);
 
@@ -143,7 +193,7 @@ impl WebSocketManager {
             "WebSocket client registered"
         );
 
-        Some((client_id, rx))
+        Some((client_id, WsClientReceiver { queue, too_slow }))
     }
 
     /// Removes a specific client by ID (called on disconnect).
@@ -220,11 +270,12 @@ impl WebSocketManager {
                     true
                 }
                 Err(TrySendError::Full(_)) => {
+                    client.too_slow.store(true, Ordering::Release);
                     warn!(
                         tenant_id,
                         subscription_id,
                         client_id = %client.id,
-                        queued = CLIENT_QUEUE_CAPACITY,
+                        queued = self.queue_capacity,
                         "WebSocket client is not draining its notifications; dropping it"
                     );
                     false
@@ -408,6 +459,25 @@ mod tests {
 
         // Receiver should return None (channel closed).
         assert!(rx1.recv().await.is_none());
+        assert!(
+            !rx1.was_too_slow(),
+            "a deregistered subscription's client was not too slow"
+        );
+    }
+
+    /// The configured queue capacity replaces the default one.
+    #[tokio::test]
+    async fn a_client_is_dropped_at_the_configured_queue_capacity() {
+        let mgr = WebSocketManager::new().with_queue_capacity(2);
+        let (_id, rx) = mgr.register_client("t1", "sub-1").unwrap();
+
+        let n = json!({"type": "event-notification"});
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &n), 1);
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &n), 1);
+        assert!(!rx.is_closed());
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &n), 0);
+        assert!(rx.is_closed());
+        assert!(rx.was_too_slow());
     }
 
     /// A client that stopped reading keeps its queued notifications until the
@@ -438,7 +508,9 @@ mod tests {
         // still full: the signal the connection handler stops on, rather
         // than delivering the backlog (#2720).
         assert!(stalled_rx.is_closed());
+        assert!(stalled_rx.was_too_slow());
         assert!(!draining_rx.is_closed());
+        assert!(!draining_rx.was_too_slow());
 
         let mut queued = 0;
         while let Some(n) = stalled_rx.recv().await.map(json) {
@@ -474,6 +546,7 @@ mod tests {
         );
         assert_eq!(json(unbounded_rx.recv().await.unwrap()), after);
         assert!(expiring_rx.recv().await.is_none());
+        assert!(!expiring_rx.was_too_slow());
         assert_eq!(mgr.client_count("t1", "sub-1"), 1);
     }
 

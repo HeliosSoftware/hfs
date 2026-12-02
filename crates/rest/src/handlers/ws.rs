@@ -7,11 +7,18 @@
 //! notification bundles as JSON text frames after the client sends a
 //! `bind-with-token <token>` message.
 //!
-//! A connection that does not bind within [`BIND_TIMEOUT`], or does not
-//! accept a frame within [`SEND_TIMEOUT`], is closed: an upgraded socket is
+//! A connection that does not bind within
+//! `HFS_SUBSCRIPTION_WS_BIND_TIMEOUT_MS`, or does not accept a frame within
+//! `HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS`, is closed: an upgraded socket is
 //! outside the HTTP request timeout, and a peer that stops reading would
 //! otherwise park the handler in `send` for as long as it keeps the socket
 //! open while its notification queue fills.
+//!
+//! A bound client that misses the send deadline, or that the subscription
+//! engine drops because its queue is full, is closed with code 1008 and the
+//! reason `client-too-slow`. Every close frame is sent within
+//! [`CLOSE_TIMEOUT`], so a peer that is not reading gets a dropped connection
+//! instead.
 //!
 //! Connections that have not bound yet are limited in number
 //! (`HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS`): an upgrade past the limit
@@ -43,12 +50,6 @@ use crate::error::{RestError, RestResult};
 use crate::extractors::TenantExtractor;
 use crate::state::AppState;
 
-/// How long a connection may take to send its `bind-with-token` message.
-const BIND_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// How long a bound client may take to accept one frame.
-const SEND_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// The largest message or frame the route reads from a client. The protocol
 /// reads one `bind-with-token <token>` message of a few dozen bytes and
 /// ignores everything after it, so the 64 MiB message and 16 MiB frame the
@@ -56,10 +57,26 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// buffer that much per connection.
 const MAX_INCOMING_MESSAGE_BYTES: usize = 4 * 1024;
 
-/// How long the close frame for an oversized message or an expired credential
-/// may take to send. The peer may be bound and not reading, so the send must
-/// not wait on it.
+/// How long a close frame may take to send. The peer may be bound and not
+/// reading, so the send must not wait on it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Code and reason of the close frame that ends a connection.
+type Closing = (u16, &'static str);
+
+/// The token that authorized the upgrade expired.
+const CREDENTIAL_EXPIRED: Closing = (1008, "credential-expired");
+
+/// The client did not keep up with its notifications.
+const CLIENT_TOO_SLOW: Closing = (1008, "client-too-slow");
+
+/// The client tried to bind a second time.
+const SINGLE_BIND_ONLY: Closing = (1008, "single-bind-only");
+
+/// The client sent a message larger than [`MAX_INCOMING_MESSAGE_BYTES`]. The
+/// oversized payload is left unread, so a peer still sending it may see a
+/// reset instead.
+const MESSAGE_TOO_BIG: Closing = (1009, "message-too-big");
 
 /// How many connections of this route close between two requests to return
 /// freed memory to the OS. Fewer closes than this leave too little behind to
@@ -177,7 +194,7 @@ async fn handle_ws_connection(
     credential_expires_at: Option<DateTime<Utc>>,
     unbound: tokio::sync::OwnedSemaphorePermit,
 ) {
-    let token = receive_bind_token(&mut socket).await;
+    let token = receive_bind_token(&mut socket, engine.config().ws_bind_timeout).await;
     drop(unbound);
     let Some(token) = token else {
         return;
@@ -224,7 +241,7 @@ async fn handle_ws_connection(
             subscription_id = %subscription_id,
             "WebSocket bind refused: the token that authorized the upgrade has expired"
         );
-        close_with_credential_expired(&mut socket).await;
+        close(&mut socket, CREDENTIAL_EXPIRED).await;
         return;
     }
 
@@ -238,6 +255,7 @@ async fn handle_ws_connection(
         return;
     };
     let ws_manager = Arc::clone(engine.ws_manager());
+    let send_timeout = engine.config().ws_send_timeout;
 
     info!(
         tenant_id = %tenant_id,
@@ -253,12 +271,18 @@ async fn handle_ws_connection(
     if let Ok(bundle) = handshake_bundle {
         match serde_json::to_string(&bundle) {
             Ok(msg) => {
-                if send_within_deadline(&mut socket, msg.into()).await.is_err() {
+                if let Err(failure) =
+                    send_within_deadline(&mut socket, msg.into(), send_timeout).await
+                {
                     warn!(
                         client_id = %client_id,
                         "Failed to send handshake, client disconnected or not reading"
                     );
+                    drop(rx);
                     ws_manager.remove_client(&tenant_id, &subscription_id, &client_id);
+                    if failure == SendFailure::Stalled {
+                        close(&mut socket, CLIENT_TOO_SLOW).await;
+                    }
                     return;
                 }
             }
@@ -276,8 +300,9 @@ async fn handle_ws_connection(
     tokio::pin!(credential_expired);
 
     // Stream notifications. WebSocket is unidirectional (server → client),
-    // but we monitor the socket for close frames / disconnects.
-    loop {
+    // but we monitor the socket for close frames / disconnects. The loop ends
+    // with the close frame the client is owed, if any.
+    let closing = loop {
         tokio::select! {
             // The token that authorized the upgrade expired.
             () = &mut credential_expired => {
@@ -286,8 +311,7 @@ async fn handle_ws_connection(
                     subscription_id = %subscription_id,
                     "The token that bound this WebSocket client expired; closing"
                 );
-                close_with_credential_expired(&mut socket).await;
-                break;
+                break Some(CREDENTIAL_EXPIRED);
             }
             // Notification from the subscription engine.
             notification = rx.recv() => {
@@ -302,26 +326,26 @@ async fn handle_ws_connection(
                             client_id = %client_id,
                             "WebSocket client was released by the subscription engine; closing without delivering its backlog"
                         );
-                        break;
+                        break release_closing(rx.was_too_slow(), credential_expires_at);
                     }
                     Some(payload) => {
                         match Utf8Bytes::try_from(payload) {
-                            Ok(msg) => match send_within_deadline(&mut socket, msg).await {
+                            Ok(msg) => match send_within_deadline(&mut socket, msg, send_timeout).await {
                                 Ok(()) => {}
                                 Err(SendFailure::Disconnected) => {
                                     debug!(
                                         client_id = %client_id,
                                         "Client disconnected during send"
                                     );
-                                    break;
+                                    break None;
                                 }
                                 Err(SendFailure::Stalled) => {
                                     warn!(
                                         client_id = %client_id,
-                                        deadline_secs = SEND_TIMEOUT.as_secs(),
+                                        deadline_ms = send_timeout.as_millis() as u64,
                                         "Client did not accept a notification within the deadline; closing"
                                     );
-                                    break;
+                                    break Some(CLIENT_TOO_SLOW);
                                 }
                             },
                             Err(e) => {
@@ -341,7 +365,7 @@ async fn handle_ws_connection(
                             client_id = %client_id,
                             "Notification channel closed"
                         );
-                        break;
+                        break release_closing(rx.was_too_slow(), credential_expires_at);
                     }
                 }
             }
@@ -353,7 +377,7 @@ async fn handle_ws_connection(
                             client_id = %client_id,
                             "Client sent close frame or disconnected"
                         );
-                        break;
+                        break None;
                     }
                     Some(Ok(Message::Text(text))) => {
                         if parse_bind_with_token_message(text.as_ref()).is_some() {
@@ -361,8 +385,7 @@ async fn handle_ws_connection(
                                 client_id = %client_id,
                                 "Received additional bind-with-token message after initial bind"
                             );
-                            close_with_policy_violation(&mut socket, "single-bind-only").await;
-                            break;
+                            break Some(SINGLE_BIND_ONLY);
                         }
                         // Ignore non-bind client messages.
                     }
@@ -375,18 +398,20 @@ async fn handle_ws_connection(
                             error = %e,
                             "WebSocket error"
                         );
-                        if is_message_too_big(&e) {
-                            close_with_message_too_big(&mut socket).await;
-                        }
-                        break;
+                        break is_message_too_big(&e).then_some(MESSAGE_TOO_BIG);
                     }
                 }
             }
         }
-    }
+    };
 
-    // Cleanup: remove this client from the manager.
+    // Cleanup: free the queued notifications and remove this client from the
+    // manager before the close frame, which may wait on the peer.
+    drop(rx);
     ws_manager.remove_client(&tenant_id, &subscription_id, &client_id);
+    if let Some(closing) = closing {
+        close(&mut socket, closing).await;
+    }
     info!(
         client_id = %client_id,
         subscription_id = %subscription_id,
@@ -400,13 +425,32 @@ enum SendFailure {
     Stalled,
 }
 
-/// Sends one text frame, giving up after [`SEND_TIMEOUT`]: a peer that stops
-/// reading leaves `send` pending once the socket buffers are full.
-async fn send_within_deadline(socket: &mut WebSocket, msg: Utf8Bytes) -> Result<(), SendFailure> {
-    match tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Text(msg))).await {
+/// Sends one text frame, giving up after `deadline`: a peer that stops reading
+/// leaves `send` pending once the socket buffers are full.
+async fn send_within_deadline(
+    socket: &mut WebSocket,
+    msg: Utf8Bytes,
+    deadline: Duration,
+) -> Result<(), SendFailure> {
+    match tokio::time::timeout(deadline, socket.send(Message::Text(msg))).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(SendFailure::Disconnected),
         Err(_) => Err(SendFailure::Stalled),
+    }
+}
+
+/// The close frame owed to a client the subscription engine released: none
+/// when the subscription went away.
+fn release_closing(
+    too_slow: bool,
+    credential_expires_at: Option<DateTime<Utc>>,
+) -> Option<Closing> {
+    if credential_expires_at.is_some_and(|expires_at| expires_at <= Utc::now()) {
+        Some(CREDENTIAL_EXPIRED)
+    } else if too_slow {
+        Some(CLIENT_TOO_SLOW)
+    } else {
+        None
     }
 }
 
@@ -424,12 +468,12 @@ async fn credential_expiry(expires_at: Option<DateTime<Utc>>) {
     }
 }
 
-async fn receive_bind_token(socket: &mut WebSocket) -> Option<String> {
-    let first = match tokio::time::timeout(BIND_TIMEOUT, socket.recv()).await {
+async fn receive_bind_token(socket: &mut WebSocket, deadline: Duration) -> Option<String> {
+    let first = match tokio::time::timeout(deadline, socket.recv()).await {
         Ok(first) => first,
         Err(_) => {
             warn!(
-                deadline_secs = BIND_TIMEOUT.as_secs(),
+                deadline_ms = deadline.as_millis() as u64,
                 "WebSocket connection sent no bind message within the deadline"
             );
             close_with_policy_violation(socket, "bind-timeout").await;
@@ -458,7 +502,7 @@ async fn receive_bind_token(socket: &mut WebSocket) -> Option<String> {
         Some(Err(e)) => {
             warn!(error = %e, "WebSocket error before bind");
             if is_message_too_big(&e) {
-                close_with_message_too_big(socket).await;
+                close(socket, MESSAGE_TOO_BIG).await;
             }
             None
         }
@@ -472,24 +516,17 @@ fn parse_bind_with_token_message(message: &str) -> Option<&str> {
     if token.is_empty() { None } else { Some(token) }
 }
 
-async fn close_with_policy_violation(socket: &mut WebSocket, reason: &str) {
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code: 1008,
-            reason: reason.to_string().into(),
-        })))
-        .await;
+/// Sends a close frame, giving up after [`CLOSE_TIMEOUT`].
+async fn close(socket: &mut WebSocket, (code, reason): Closing) {
+    let frame = Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    }));
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(frame)).await;
 }
 
-/// Tells the peer its stream ended because the token that authorized it
-/// expired (close code 1008). The peer may not be reading, so the send is
-/// bounded by [`CLOSE_TIMEOUT`].
-async fn close_with_credential_expired(socket: &mut WebSocket) {
-    let close = Message::Close(Some(CloseFrame {
-        code: 1008,
-        reason: "credential-expired".into(),
-    }));
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(close)).await;
+async fn close_with_policy_violation(socket: &mut WebSocket, reason: &'static str) {
+    close(socket, (1008, reason)).await;
 }
 
 /// Whether `error` is the WebSocket layer refusing a message or frame larger
@@ -500,17 +537,6 @@ fn is_message_too_big(error: &axum::Error) -> bool {
         .is_some_and(|source| matches!(source, tungstenite::Error::Capacity(_)))
 }
 
-/// Tells the peer its message was refused for its size (close code 1009)
-/// rather than leaving it with a dropped connection. The oversized payload is
-/// left unread, so a peer still sending it may see a reset instead.
-async fn close_with_message_too_big(socket: &mut WebSocket) {
-    let close = Message::Close(Some(CloseFrame {
-        code: 1009,
-        reason: "message-too-big".into(),
-    }));
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(close)).await;
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -518,9 +544,23 @@ mod tests {
     use chrono::Utc;
 
     use super::{
-        BindingTokenRejection, ClosedConnections, TRIM_AFTER_CLOSED_CONNECTIONS, credential_expiry,
-        parse_bind_with_token_message, time_until, validate_binding_token_for_request,
+        BindingTokenRejection, CLIENT_TOO_SLOW, CREDENTIAL_EXPIRED, ClosedConnections,
+        TRIM_AFTER_CLOSED_CONNECTIONS, credential_expiry, parse_bind_with_token_message,
+        release_closing, time_until, validate_binding_token_for_request,
     };
+
+    #[test]
+    fn a_released_client_is_told_why_unless_its_subscription_went_away() {
+        let past = Some(Utc::now() - chrono::Duration::seconds(1));
+        let future = Some(Utc::now() + chrono::Duration::seconds(60));
+        for valid in [None, future] {
+            assert_eq!(release_closing(true, valid), Some(CLIENT_TOO_SLOW));
+            assert_eq!(release_closing(false, valid), None);
+        }
+        for too_slow in [true, false] {
+            assert_eq!(release_closing(too_slow, past), Some(CREDENTIAL_EXPIRED));
+        }
+    }
 
     #[test]
     fn a_trim_is_due_once_per_batch_of_closed_connections() {
