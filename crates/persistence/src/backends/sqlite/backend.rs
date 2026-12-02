@@ -749,6 +749,26 @@ impl SqliteBackend {
         })?
     }
 
+    /// Runs a point read: on a blocking thread through [`Self::run_blocking`],
+    /// except on the in-memory database, where it stays on the calling thread.
+    ///
+    /// The in-memory database is opened with a shared cache, which locks per
+    /// table and answers a conflicting statement at once with
+    /// `SQLITE_LOCKED_SHAREDCACHE`; `busy_timeout` does not apply to that code.
+    /// A read moved to another thread can overlap a write issued from the
+    /// runtime thread and make it fail, so such a read is not moved (#3129).
+    pub(crate) async fn run_read<T, F>(&self, f: F) -> StorageResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+    {
+        if self.is_memory {
+            let conn = self.get_connection()?;
+            return f(&conn);
+        }
+        self.run_blocking(f).await
+    }
+
     /// The per-tenant registry container (shared with a co-located ES backend).
     pub fn tenant_registries(&self) -> &Arc<TenantSearchRegistries> {
         &self.registries

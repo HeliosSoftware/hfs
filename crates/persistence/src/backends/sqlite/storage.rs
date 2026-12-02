@@ -809,7 +809,7 @@ impl ResourceStorage for SqliteBackend {
         let tenant = tenant.clone();
         let resource_type = resource_type.to_string();
         let id = id.to_string();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let (tenant, resource_type, id) = (&tenant, resource_type.as_str(), id.as_str());
             let tenant_id = tenant.tenant_id().as_str();
 
@@ -1412,7 +1412,7 @@ impl ResourceStorage for SqliteBackend {
 
     async fn get_tenant(&self, id: &str) -> StorageResult<Option<crate::core::TenantRecord>> {
         let id = id.to_string();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let id = id.as_str();
             let mut stmt = conn
                 .prepare("SELECT id, display_name, created_at FROM tenants WHERE id = ?1")
@@ -2687,7 +2687,7 @@ impl VersionedStorage for SqliteBackend {
         let resource_type = resource_type.to_string();
         let id = id.to_string();
         let version_id = version_id.to_string();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let (tenant, resource_type, id, version_id) = (
                 &tenant,
                 resource_type.as_str(),
@@ -2854,7 +2854,7 @@ impl VersionedStorage for SqliteBackend {
         let tenant = tenant.clone();
         let resource_type = resource_type.to_string();
         let id = id.to_string();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let (tenant, resource_type, id) = (&tenant, resource_type.as_str(), id.as_str());
             let tenant_id = tenant.tenant_id().as_str();
 
@@ -2891,7 +2891,7 @@ impl InstanceHistoryProvider for SqliteBackend {
         let resource_type = resource_type.to_string();
         let id = id.to_string();
         let params = params.clone();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let (tenant, resource_type, id, params) =
                 (&tenant, resource_type.as_str(), id.as_str(), &params);
             let tenant_id = tenant.tenant_id().as_str();
@@ -3042,7 +3042,7 @@ impl InstanceHistoryProvider for SqliteBackend {
         let tenant = tenant.clone();
         let resource_type = resource_type.to_string();
         let id = id.to_string();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let (tenant, resource_type, id) = (&tenant, resource_type.as_str(), id.as_str());
             let tenant_id = tenant.tenant_id().as_str();
 
@@ -3228,7 +3228,7 @@ impl TypeHistoryProvider for SqliteBackend {
         let tenant = tenant.clone();
         let resource_type = resource_type.to_string();
         let params = params.clone();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let (tenant, resource_type, params) = (&tenant, resource_type.as_str(), &params);
             let tenant_id = tenant.tenant_id().as_str();
 
@@ -3414,7 +3414,7 @@ impl TypeHistoryProvider for SqliteBackend {
     ) -> StorageResult<u64> {
         let tenant = tenant.clone();
         let resource_type = resource_type.to_string();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let (tenant, resource_type) = (&tenant, resource_type.as_str());
             let tenant_id = tenant.tenant_id().as_str();
 
@@ -3442,7 +3442,7 @@ impl SystemHistoryProvider for SqliteBackend {
     ) -> StorageResult<HistoryPage> {
         let tenant = tenant.clone();
         let params = params.clone();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let (tenant, params) = (&tenant, &params);
             let tenant_id = tenant.tenant_id().as_str();
 
@@ -3634,7 +3634,7 @@ impl SystemHistoryProvider for SqliteBackend {
 
     async fn history_system_count(&self, tenant: &TenantContext) -> StorageResult<u64> {
         let tenant = tenant.clone();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let tenant = &tenant;
             let tenant_id = tenant.tenant_id().as_str();
 
@@ -3844,7 +3844,7 @@ impl DifferentialHistoryProvider for SqliteBackend {
         let tenant = tenant.clone();
         let resource_type = resource_type.map(str::to_string);
         let pagination = pagination.clone();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let (tenant, resource_type, pagination) =
                 (&tenant, resource_type.as_deref(), &pagination);
             let tenant_id = tenant.tenant_id().as_str();
@@ -4727,7 +4727,7 @@ impl ReindexSource for SqliteBackend {
 
     async fn list_resource_types(&self, tenant: &TenantContext) -> StorageResult<Vec<String>> {
         let tenant = tenant.clone();
-        self.run_blocking(move |conn| {
+        self.run_read(move |conn| {
             let tenant = &tenant;
             let tenant_id = tenant.tenant_id().as_str().to_string();
 
@@ -9057,6 +9057,39 @@ mod tests {
         )
         .await;
         assert!(missing.is_none());
+    }
+
+    /// On the shared-cache in-memory database a read on another thread makes an
+    /// overlapping write fail with `SQLITE_LOCKED`, so reads stay on the calling
+    /// thread there and finish on the first poll.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_in_memory_read_does_not_leave_the_calling_thread() {
+        use futures::FutureExt;
+
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({"id": "p1", "name": [{"family": "Smith"}]}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        let read = backend
+            .read(&tenant, "Patient", "p1")
+            .now_or_never()
+            .expect("the read finishes on the first poll")
+            .unwrap();
+        assert!(read.is_some());
+        let history = backend
+            .history_system(&tenant, &HistoryParams::new())
+            .now_or_never()
+            .expect("the history read finishes on the first poll")
+            .unwrap();
+        assert_eq!(history.items.len(), 1);
     }
 
     /// #3129: a deleted resource is still answered with `Gone` when the read
