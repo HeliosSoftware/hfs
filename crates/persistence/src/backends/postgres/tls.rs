@@ -25,6 +25,18 @@
 //! When the server presents a certificate, tokio-postgres also uses SCRAM
 //! channel binding where the server supports it, so even `require` without
 //! verification ties the password exchange to the TLS session.
+//!
+//! `channel_binding` says whether that is optional:
+//!
+//! | `channel_binding` | SCRAM channel binding                                  |
+//! |-------------------|--------------------------------------------------------|
+//! | `disable`         | never                                                  |
+//! | `prefer`          | when the server offers it                              |
+//! | `require`         | always; any other authentication fails the connection  |
+//!
+//! With `require`, a server (or something in the path posing as one) that
+//! does not prove knowledge of the password over this very TLS session is
+//! refused, so `sslmode=require` resists interception without a CA file.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -121,6 +133,62 @@ impl PostgresSslMode {
     }
 }
 
+/// SCRAM channel binding for PostgreSQL connections (`channel_binding`), named
+/// as libpq names the modes.
+///
+/// Declared from weakest to strongest, so `Ord` ranks them: a configured
+/// minimum is applied with `max` (see `HFS_PG_CHANNEL_BINDING`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum PostgresChannelBinding {
+    /// Never bind the password exchange to the TLS session.
+    Disable,
+    /// Bind it when the server offers SCRAM-SHA-256-PLUS.
+    #[default]
+    Prefer,
+    /// Refuse a connection that was not authenticated with SCRAM-SHA-256-PLUS.
+    Require,
+}
+
+impl PostgresChannelBinding {
+    /// Every mode, weakest first; the spelling list in error messages.
+    pub const ALL: [Self; 3] = [Self::Disable, Self::Prefer, Self::Require];
+
+    /// Parses a libpq `channel_binding` value (case-insensitive); `None` for
+    /// anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.as_str().eq_ignore_ascii_case(value))
+    }
+
+    /// The libpq spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+        }
+    }
+
+    /// The driver's mode.
+    pub fn driver_mode(self) -> tokio_postgres::config::ChannelBinding {
+        match self {
+            Self::Disable => tokio_postgres::config::ChannelBinding::Disable,
+            Self::Prefer => tokio_postgres::config::ChannelBinding::Prefer,
+            Self::Require => tokio_postgres::config::ChannelBinding::Require,
+        }
+    }
+
+    /// `"disable, prefer, require"`.
+    pub fn spellings() -> String {
+        Self::ALL.map(Self::as_str).join(", ")
+    }
+}
+
 /// How much of the server's certificate is checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CertVerification {
@@ -161,9 +229,60 @@ pub struct PostgresTlsSettings {
     /// `sslkey`: the client certificate's private key (PEM), with `cert`.
     #[serde(default)]
     pub key: Option<PathBuf>,
+    /// `channel_binding`.
+    #[serde(default)]
+    pub channel_binding: PostgresChannelBinding,
 }
 
+/// The driver's message when `channel_binding=require` was not met.
+const NO_CHANNEL_BINDING: &str = "server did not use channel binding";
+
 impl PostgresTlsSettings {
+    /// The driver configuration of `config`, with this `channel_binding`.
+    /// `deadpool_postgres::Config::get_pg_config` alone leaves the driver's
+    /// default (`prefer`): it does not pass its own `channel_binding` field
+    /// on. Every connection, pooled or not, is opened from this.
+    pub fn driver_config(
+        &self,
+        config: &deadpool_postgres::Config,
+    ) -> Result<tokio_postgres::Config, deadpool_postgres::ConfigError> {
+        let mut pg_config = config.get_pg_config()?;
+        pg_config.channel_binding(self.channel_binding.driver_mode());
+        Ok(pg_config)
+    }
+
+    /// A pool builder for `config` that connects through `connector` with
+    /// this `channel_binding` (see [`Self::driver_config`]).
+    pub fn pool_builder(
+        &self,
+        config: &deadpool_postgres::Config,
+        connector: PostgresTlsConnector,
+    ) -> Result<deadpool_postgres::PoolBuilder, deadpool_postgres::ConfigError> {
+        let manager = deadpool_postgres::Manager::from_config(
+            self.driver_config(config)?,
+            connector,
+            config.get_manager_config(),
+        );
+        Ok(deadpool_postgres::Pool::builder(manager).config(config.get_pool_config()))
+    }
+
+    /// `error` (a connection failure, with its causes), followed by what
+    /// `channel_binding=require` needs from the server when that is why the
+    /// connection was refused.
+    pub fn explain_connection_error(&self, error: String) -> String {
+        if self.channel_binding != PostgresChannelBinding::Require
+            || !error.contains(NO_CHANNEL_BINDING)
+        {
+            return error;
+        }
+        format!(
+            "{error}: channel_binding=require needs a TLS connection (sslmode={}) and SCRAM \
+             password authentication with SCRAM-SHA-256-PLUS; the server answered with another \
+             method (trust, md5, password, cert, ...) or did not offer channel binding",
+            self.mode.as_str()
+        )
+    }
+
     /// How much of the server certificate the connector checks.
     pub fn verification(&self) -> CertVerification {
         match self.mode {
@@ -191,6 +310,13 @@ impl PostgresTlsSettings {
                 "sslrootcert=system needs sslmode=verify-full, not sslmode={}",
                 self.mode.as_str()
             ));
+        }
+        if self.channel_binding == PostgresChannelBinding::Require
+            && self.mode == PostgresSslMode::Disable
+        {
+            return Err(
+                "channel_binding=require needs TLS, and sslmode=disable never encrypts".to_string(),
+            );
         }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verification = self.verification();
@@ -352,17 +478,26 @@ pub struct UrlTlsParams {
     pub cert: Option<PathBuf>,
     /// `sslkey`.
     pub key: Option<PathBuf>,
+    /// `channel_binding`.
+    pub channel_binding: Option<PostgresChannelBinding>,
 }
 
 /// The query parameters [`take_tls_params`] reads.
-const TLS_PARAMS: [&str; 4] = ["sslmode", "sslrootcert", "sslcert", "sslkey"];
+const TLS_PARAMS: [&str; 5] = [
+    "sslmode",
+    "sslrootcert",
+    "sslcert",
+    "sslkey",
+    "channel_binding",
+];
 
-/// Reads `sslmode`, `sslrootcert`, `sslcert` and `sslkey` from a URL query
-/// string (without the `?`), percent-decoded. When a parameter repeats, the
-/// last one wins, as in libpq. Returns the other `key=value` pairs verbatim.
+/// Reads `sslmode`, `sslrootcert`, `sslcert`, `sslkey` and `channel_binding`
+/// from a URL query string (without the `?`), percent-decoded. When a
+/// parameter repeats, the last one wins, as in libpq. Returns the other
+/// `key=value` pairs verbatim.
 ///
 /// `source` names the setting the URL came from (`HFS_DATABASE_URL`, ...) in
-/// the error for an unknown `sslmode`.
+/// the error for an unknown `sslmode` or `channel_binding`.
 pub fn take_tls_params<'q>(
     query: &'q str,
     source: &str,
@@ -385,10 +520,24 @@ pub fn take_tls_params<'q>(
             }
             "sslrootcert" => params.root_cert = Some(value),
             "sslcert" => params.cert = Some(PathBuf::from(value)),
+            "channel_binding" => {
+                params.channel_binding = Some(
+                    PostgresChannelBinding::parse(&value)
+                        .ok_or_else(|| unknown_channel_binding_message(source, &value))?,
+                );
+            }
             _ => params.key = Some(PathBuf::from(value)),
         }
     }
     Ok((params, rest))
+}
+
+/// `<source>: channel_binding "<value>" is not one of ...`.
+pub fn unknown_channel_binding_message(source: &str, value: &str) -> String {
+    format!(
+        "{source}: channel_binding {value:?} is not one of {}",
+        PostgresChannelBinding::spellings()
+    )
 }
 
 /// `<source>: sslmode "<value>" is not one of ...`.
@@ -465,6 +614,7 @@ pub async fn log_connection_security(
         }
     }
     let sslmode = settings.mode.as_str();
+    let channel_binding = settings.channel_binding.as_str();
     let probe = client
         .query_opt(
             "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
@@ -494,6 +644,7 @@ pub async fn log_connection_security(
             service,
             target,
             sslmode,
+            channel_binding,
             tls_version = tls_version.as_deref().unwrap_or("unknown"),
             certificate_verification = settings.verification().as_str(),
             "PostgreSQL connection is encrypted"
@@ -503,6 +654,7 @@ pub async fn log_connection_security(
             service,
             target,
             sslmode,
+            channel_binding,
             "PostgreSQL connection is not encrypted (sslmode=disable)"
         );
     } else {
@@ -510,6 +662,7 @@ pub async fn log_connection_security(
             service,
             target,
             sslmode,
+            channel_binding,
             "PostgreSQL connection is not encrypted: the server did not accept TLS; set \
              sslmode=require (or verify-full) to refuse a cleartext connection"
         );
@@ -657,6 +810,7 @@ mod tests {
                 root_cert: Some(fixture("ca.pem").display().to_string()),
                 cert: Some(fixture("client.pem")),
                 key: Some(fixture("client.key")),
+                ..Default::default()
             };
             settings.connector().unwrap();
         }
@@ -734,5 +888,165 @@ mod tests {
         let (url, params) = split_tls_params(dsn, "HTS_DATABASE_URL").unwrap();
         assert_eq!(url, dsn);
         assert_eq!(params, UrlTlsParams::default());
+    }
+
+    #[test]
+    fn channel_binding_parses_in_any_case_and_ranks_weakest_first() {
+        for mode in PostgresChannelBinding::ALL {
+            assert_eq!(PostgresChannelBinding::parse(mode.as_str()), Some(mode));
+            assert_eq!(
+                PostgresChannelBinding::parse(&mode.as_str().to_ascii_uppercase()),
+                Some(mode)
+            );
+        }
+        assert_eq!(PostgresChannelBinding::parse("required"), None);
+        assert_eq!(PostgresChannelBinding::parse(""), None);
+        assert!(PostgresChannelBinding::Disable < PostgresChannelBinding::Prefer);
+        assert!(PostgresChannelBinding::Prefer < PostgresChannelBinding::Require);
+        assert_eq!(
+            PostgresChannelBinding::default(),
+            PostgresChannelBinding::Prefer
+        );
+        assert_eq!(
+            PostgresChannelBinding::Require.driver_mode(),
+            tokio_postgres::config::ChannelBinding::Require
+        );
+        assert_eq!(
+            PostgresChannelBinding::Disable.driver_mode(),
+            tokio_postgres::config::ChannelBinding::Disable
+        );
+    }
+
+    #[test]
+    fn channel_binding_is_read_from_the_query_string() {
+        let (params, rest) = take_tls_params(
+            "channel_binding=disable&sslmode=require&application_name=x&channel_binding=Require",
+            "HFS_DATABASE_URL",
+        )
+        .unwrap();
+        assert_eq!(
+            params.channel_binding,
+            Some(PostgresChannelBinding::Require)
+        );
+        assert_eq!(params.mode, Some(PostgresSslMode::Require));
+        assert_eq!(rest, vec!["application_name=x"]);
+
+        let (params, _) = take_tls_params("sslmode=require", "HFS_DATABASE_URL").unwrap();
+        assert_eq!(params.channel_binding, None);
+
+        let err = take_tls_params("channel_binding=required", "HTS_DATABASE_URL").unwrap_err();
+        assert!(
+            err.starts_with("HTS_DATABASE_URL: channel_binding \"required\""),
+            "{err}"
+        );
+        assert!(err.contains("disable, prefer, require"), "{err}");
+
+        let (url, params) = split_tls_params(
+            "postgres://u:p@db/hts?sslmode=require&channel_binding=require",
+            "HTS_DATABASE_URL",
+        )
+        .unwrap();
+        assert_eq!(url, "postgres://u:p@db/hts");
+        assert_eq!(
+            params.channel_binding,
+            Some(PostgresChannelBinding::Require)
+        );
+    }
+
+    #[test]
+    fn channel_binding_require_is_refused_without_tls() {
+        let with = |mode, channel_binding| PostgresTlsSettings {
+            mode,
+            channel_binding,
+            ..Default::default()
+        };
+        let err = with(PostgresSslMode::Disable, PostgresChannelBinding::Require)
+            .connector()
+            .err()
+            .unwrap();
+        assert!(err.contains("channel_binding=require needs TLS"), "{err}");
+        assert!(err.contains("sslmode=disable"), "{err}");
+        for channel_binding in [
+            PostgresChannelBinding::Disable,
+            PostgresChannelBinding::Prefer,
+        ] {
+            with(PostgresSslMode::Disable, channel_binding)
+                .connector()
+                .unwrap();
+        }
+        for mode in [
+            PostgresSslMode::Allow,
+            PostgresSslMode::Prefer,
+            PostgresSslMode::Require,
+        ] {
+            for channel_binding in PostgresChannelBinding::ALL {
+                with(mode, channel_binding).connector().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_channel_binding_is_explained() {
+        let driver = "authentication error: server did not use channel binding".to_string();
+        let require = PostgresTlsSettings {
+            mode: PostgresSslMode::Require,
+            channel_binding: PostgresChannelBinding::Require,
+            ..Default::default()
+        };
+        let text = require.explain_connection_error(driver.clone());
+        assert!(text.starts_with(&driver), "{text}");
+        assert!(text.contains("channel_binding=require needs"), "{text}");
+        assert!(text.contains("SCRAM-SHA-256-PLUS"), "{text}");
+        assert!(text.contains("sslmode=require"), "{text}");
+
+        let other = "db error: FATAL: password authentication failed".to_string();
+        assert_eq!(require.explain_connection_error(other.clone()), other);
+        assert_eq!(
+            PostgresTlsSettings::default().explain_connection_error(driver.clone()),
+            driver
+        );
+    }
+
+    #[test]
+    fn the_pool_builder_accepts_every_channel_binding_mode() {
+        for channel_binding in PostgresChannelBinding::ALL {
+            let settings = PostgresTlsSettings {
+                mode: PostgresSslMode::Require,
+                channel_binding,
+                ..Default::default()
+            };
+            let mut config = deadpool_postgres::Config::new();
+            config.host = Some("localhost".to_string());
+            config.dbname = Some("postgres".to_string());
+            config.user = Some("postgres".to_string());
+            let pool = settings
+                .pool_builder(&config, settings.connector().unwrap())
+                .unwrap()
+                .runtime(deadpool_postgres::Runtime::Tokio1)
+                .build();
+            assert!(pool.is_ok(), "{}", channel_binding.as_str());
+        }
+    }
+
+    #[test]
+    fn the_driver_config_carries_the_channel_binding() {
+        let mut config = deadpool_postgres::Config::new();
+        config.host = Some("localhost".to_string());
+        config.dbname = Some("postgres".to_string());
+        config.user = Some("postgres".to_string());
+        for channel_binding in PostgresChannelBinding::ALL {
+            let settings = PostgresTlsSettings {
+                mode: PostgresSslMode::Require,
+                channel_binding,
+                ..Default::default()
+            };
+            assert_eq!(
+                settings
+                    .driver_config(&config)
+                    .unwrap()
+                    .get_channel_binding(),
+                channel_binding.driver_mode()
+            );
+        }
     }
 }

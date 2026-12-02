@@ -446,6 +446,8 @@ hts run --storage-backend postgres \
 
 The connection URL takes libpq's TLS parameters: `sslmode` (`disable`, `allow`, `prefer` (the default), `require`, `verify-ca`, `verify-full`), `sslrootcert` (a PEM file of trusted roots, or `system` with `verify-full`; the platform trust store when unset), and `sslcert` / `sslkey` for a client certificate. `prefer` encrypts when the server offers TLS without checking its certificate; use `verify-full` with the database's CA to check both chain and host name. Startup logs whether the link is encrypted.
 
+The URL also takes libpq's `channel_binding` (`disable`, `prefer` (the default), `require`). `prefer` binds the SCRAM password exchange to the TLS session when the server offers it. `require` refuses a connection that was not authenticated with SCRAM-SHA-256-PLUS over TLS, so `sslmode=require&channel_binding=require` resists a man-in-the-middle without a CA file; it needs a server that authenticates the user with a SCRAM password (not `trust`, `cert` or an MD5 password). An unknown value, or `channel_binding=require` with `sslmode=disable`, refuses to start.
+
 ```bash
 hts run --storage-backend postgres \
   --database-url "postgresql://user:pass@db.example.com/hts?sslmode=verify-full&sslrootcert=/etc/hts/db-ca.pem"
