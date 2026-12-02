@@ -315,6 +315,11 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
     // Create the server address
     let addr = SocketAddr::from((host, config.port));
     info!("Server listening on {}", addr);
+    helios_observability::exposure::warn_if_exposed(
+        "fhirpath-server",
+        addr.ip(),
+        "evaluate expressions and use the terminology server",
+    );
 
     // Create the server
     let listener = tokio::net::TcpListener::bind(addr).await?;
