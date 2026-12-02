@@ -272,6 +272,23 @@ impl RateLimiter {
         self.admit(key, limit, window, None)
     }
 
+    /// Drops the bucket held under `key`, if any, with everything recorded in
+    /// it. For a request that was admitted and then turned out not to belong
+    /// on this surface, so that it neither keeps a slot in a capped map nor
+    /// counts against the key.
+    pub(crate) fn forget(&self, key: &str) {
+        if let Some(buckets) = self.buckets.get() {
+            buckets.lock().expect("rate limiter lock").map.remove(key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.buckets
+            .get()
+            .is_some_and(|b| b.lock().expect("rate limiter lock").map.contains_key(key))
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.buckets
@@ -539,6 +556,52 @@ mod tests {
         limiter
             .check_window("a", 2, window)
             .expect("a held key keeps its budget");
+    }
+
+    /// `forget` drops the bucket and what it recorded; a key that was never
+    /// seen, or a limiter that was never used, is left alone.
+    #[test]
+    fn forget_drops_the_bucket_and_its_count() {
+        let unused = RateLimiter::new();
+        unused.forget("k");
+        assert_eq!(unused.len(), 0);
+
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        limiter.check_window("k", 1, window).expect("first");
+        limiter.check_window("other", 1, window).expect("other");
+        assert!(limiter.check_window("k", 1, window).is_err());
+        limiter.forget("k");
+        limiter.forget("never-seen");
+        assert!(!limiter.contains("k"));
+        assert!(limiter.contains("other"));
+        assert_eq!(limiter.len(), 1);
+        limiter
+            .check_window("k", 1, window)
+            .expect("a forgotten key starts over");
+    }
+
+    /// Keys that are forgotten after being admitted never fill a capped
+    /// limiter, however many of them there are (#3082).
+    #[test]
+    fn forgotten_keys_do_not_fill_a_capped_limiter() {
+        let limiter = RateLimiter::with_max_keys(3);
+        let window = Duration::from_secs(60);
+        limiter.check_window("held", 2, window).expect("held key");
+        for i in 0..50 {
+            let key = format!("invented-{i}");
+            limiter
+                .check_window(&key, 2, window)
+                .expect("room for a key that will be forgotten");
+            limiter.forget(&key);
+        }
+        assert_eq!(limiter.len(), 1);
+        limiter
+            .check_window("new", 2, window)
+            .expect("a new key still has room");
+        limiter
+            .check_window("held", 2, window)
+            .expect("the held key keeps its bucket");
     }
 
     /// `peek_window` answers as `check_window` would, without recording a
