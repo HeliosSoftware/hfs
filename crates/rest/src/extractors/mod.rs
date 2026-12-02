@@ -22,7 +22,7 @@ mod user;
 pub use fhir_resource::FhirResource;
 pub use fhir_version::FhirVersionExtractor;
 pub use pagination::Pagination;
-pub use peer::PeerIp;
+pub use peer::{PeerIp, TrustedProxies};
 pub(crate) use peer::rate_limit_peer;
 pub use search_params::SearchParams;
 pub use search_query_builder::{
