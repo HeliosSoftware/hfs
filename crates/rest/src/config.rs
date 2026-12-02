@@ -2127,6 +2127,46 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_SOF_SQLQUERY_TIMEOUT_SECS", default_value = "30")]
     pub sof_sqlquery_timeout_secs: u64,
 
+    /// Keep a stored copy ("materialized view") of every stored
+    /// ViewDefinition's rows, which SQL Queries (`$sql-run`, `$sql-export`)
+    /// read in place of compiling the view over the JSON documents. PostgreSQL only; ignored
+    /// by the other backends. Triggers on `resources` keep each copy current
+    /// inside the writing transaction; a bulk load rebuilds them afterwards.
+    ///
+    /// `false` removes the triggers, the catalog and the tables of an earlier
+    /// run at startup, and every view is compiled on every query again.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS",
+        default_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    pub sof_materialized_views: bool,
+
+    /// Seconds between passes that make the materialized views match the
+    /// stored ViewDefinitions: build a new or changed view, rebuild after a
+    /// bulk load, retry a failed one, drop a deleted one. Writing a
+    /// ViewDefinition starts a pass at once, whatever the interval.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS_INTERVAL_SECS",
+        default_value = "5",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub sof_materialized_views_interval_secs: u64,
+
+    /// How many seconds after a ViewDefinition was written a SQL Query that
+    /// reads it waits for its materialized view, instead of compiling it
+    /// over the JSON documents at once. A query that comes later, or whose
+    /// view is not built by then, compiles it. `0` never waits; at most half
+    /// of `HFS_REQUEST_TIMEOUT` is used.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS",
+        default_value = "15"
+    )]
+    pub sof_materialized_views_wait_secs: u64,
+
     /// Add an `X-HFS-Runner` response header naming the SQL-on-FHIR runner
     /// that served a `$sql-run` ViewDefinition request (e.g. `sqlite-indb`,
     /// `postgres-indb`, `in-process`).
@@ -2260,6 +2300,9 @@ impl fmt::Debug for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd,
             sof_sqlquery_max_vds,
             sof_sqlquery_timeout_secs,
+            sof_materialized_views,
+            sof_materialized_views_interval_secs,
+            sof_materialized_views_wait_secs,
             sof_runner_header,
             terminology_server,
             multitenancy,
@@ -2387,6 +2430,15 @@ impl fmt::Debug for ServerConfig {
             )
             .field("sof_sqlquery_max_vds", sof_sqlquery_max_vds)
             .field("sof_sqlquery_timeout_secs", sof_sqlquery_timeout_secs)
+            .field("sof_materialized_views", sof_materialized_views)
+            .field(
+                "sof_materialized_views_interval_secs",
+                sof_materialized_views_interval_secs,
+            )
+            .field(
+                "sof_materialized_views_wait_secs",
+                sof_materialized_views_wait_secs,
+            )
             .field("sof_runner_header", sof_runner_header)
             .field(
                 "terminology_server",
@@ -2570,6 +2622,9 @@ impl Default for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_materialized_views: true,
+            sof_materialized_views_interval_secs: 5,
+            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
@@ -2935,6 +2990,9 @@ impl ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_materialized_views: true,
+            sof_materialized_views_interval_secs: 5,
+            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
