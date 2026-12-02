@@ -448,6 +448,8 @@ The connection URL takes libpq's TLS parameters: `sslmode` (`disable`, `allow`, 
 
 The URL also takes libpq's `channel_binding` (`disable`, `prefer` (the default), `require`). `prefer` binds the SCRAM password exchange to the TLS session when the server offers it. `require` refuses a connection that was not authenticated with SCRAM-SHA-256-PLUS over TLS, so `sslmode=require&channel_binding=require` resists a man-in-the-middle without a CA file; it needs a server that authenticates the user with a SCRAM password (not `trust`, `cert` or an MD5 password). An unknown value, or `channel_binding=require` with `sslmode=disable`, refuses to start.
 
+The other libpq TLS parameters of the URL are `sslcrl` (one PEM file of certificate revocation lists, read at startup; it needs a mode that verifies the server certificate, and every certificate of the chain except the trusted root needs a current list from its issuer), `sslnegotiation` (`postgres` (the default), or `direct` for PostgreSQL 17 and later with `sslmode=require` or stronger), and `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1` to `TLSv1.3`; TLS 1.2 is the oldest version ever used). Any other `ssl*` parameter (`sslpassword`, `sslcrldir`, ...) refuses to start, and so does, on Unix, an `sslkey` file that its group or others can use (`0600` or less, or `0640` or less when root owns it). libpq's `~/.postgresql/*` default files and `PG*` environment variables (`PGSSLMODE`, ...) are not read.
+
 ```bash
 hts run --storage-backend postgres \
   --database-url "postgresql://user:pass@db.example.com/hts?sslmode=verify-full&sslrootcert=/etc/hts/db-ca.pem"

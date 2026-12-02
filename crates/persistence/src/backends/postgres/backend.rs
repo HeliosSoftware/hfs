@@ -16,7 +16,10 @@ use tokio::sync::Semaphore;
 
 use helios_fhir::FhirVersion;
 
-use super::tls::{self, PostgresChannelBinding, PostgresSslMode, PostgresTlsSettings};
+use super::tls::{
+    self, PostgresChannelBinding, PostgresSslMode, PostgresSslNegotiation, PostgresTlsSettings,
+    PostgresTlsVersion,
+};
 use crate::core::{Backend, BackendCapability, BackendKind};
 use crate::error::{BackendError, StorageResult};
 use crate::search::{
@@ -221,6 +224,23 @@ pub struct PostgresConfig {
     #[serde(default)]
     pub channel_binding: PostgresChannelBinding,
 
+    /// `sslcrl`: a PEM file of certificate revocation lists, checked when
+    /// [`Self::ssl_mode`] verifies the server certificate.
+    #[serde(default)]
+    pub ssl_crl: Option<PathBuf>,
+
+    /// How the TLS handshake starts (`sslnegotiation`).
+    #[serde(default)]
+    pub ssl_negotiation: PostgresSslNegotiation,
+
+    /// `ssl_min_protocol_version`.
+    #[serde(default)]
+    pub ssl_min_protocol_version: Option<PostgresTlsVersion>,
+
+    /// `ssl_max_protocol_version`.
+    #[serde(default)]
+    pub ssl_max_protocol_version: Option<PostgresTlsVersion>,
+
     /// Maximum number of connections in the pool.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
@@ -332,6 +352,8 @@ const SSL_ROOT_CERT_ENV: &str = "HFS_PG_SSL_ROOT_CERT";
 const SSL_CERT_ENV: &str = "HFS_PG_SSL_CERT";
 /// `HFS_PG_SSL_KEY`: `sslkey` when the URL does not set one.
 const SSL_KEY_ENV: &str = "HFS_PG_SSL_KEY";
+/// `HFS_PG_SSL_CRL`: `sslcrl` when the URL does not set one.
+const SSL_CRL_ENV: &str = "HFS_PG_SSL_CRL";
 /// `HFS_PG_CHANNEL_BINDING`: the minimum `channel_binding` for every
 /// PostgreSQL connection HFS opens. It raises a weaker `channel_binding` on a
 /// connection URL and never lowers a stronger one.
@@ -633,6 +655,10 @@ impl Debug for PostgresConfig {
             ssl_cert,
             ssl_key,
             channel_binding,
+            ssl_crl,
+            ssl_negotiation,
+            ssl_min_protocol_version,
+            ssl_max_protocol_version,
             max_connections,
             limit_pool_to_server,
             connect_timeout_secs,
@@ -655,6 +681,10 @@ impl Debug for PostgresConfig {
             .field("ssl_cert", ssl_cert)
             .field("ssl_key", ssl_key)
             .field("channel_binding", channel_binding)
+            .field("ssl_crl", ssl_crl)
+            .field("ssl_negotiation", ssl_negotiation)
+            .field("ssl_min_protocol_version", ssl_min_protocol_version)
+            .field("ssl_max_protocol_version", ssl_max_protocol_version)
             .field("max_connections", max_connections)
             .field("limit_pool_to_server", limit_pool_to_server)
             .field("connect_timeout_secs", connect_timeout_secs)
@@ -685,6 +715,10 @@ impl Default for PostgresConfig {
             ssl_cert: None,
             ssl_key: None,
             channel_binding: PostgresChannelBinding::default(),
+            ssl_crl: None,
+            ssl_negotiation: PostgresSslNegotiation::default(),
+            ssl_min_protocol_version: None,
+            ssl_max_protocol_version: None,
             max_connections: default_max_connections(),
             limit_pool_to_server: false,
             connect_timeout_secs: default_connect_timeout_secs(),
@@ -751,8 +785,9 @@ impl PostgresConfig {
     /// Sets the TLS fields from a URL's parameters (`url`, with the URL's
     /// source name) and the `HFS_PG_SSL_*` variables: `HFS_PG_SSL_MODE` is a
     /// minimum (see [`resolve_ssl_mode`]), as is `HFS_PG_CHANNEL_BINDING` (see
-    /// [`resolve_channel_binding`]); the certificate paths on the URL win over
-    /// the variables.
+    /// [`resolve_channel_binding`]); the certificate and revocation list paths
+    /// on the URL win over the variables. `sslnegotiation` and the protocol
+    /// versions come from the URL alone.
     fn apply_tls(&mut self, url: Option<(&tls::UrlTlsParams, &str)>) -> StorageResult<()> {
         let env_mode = std::env::var(SSL_MODE_ENV).ok();
         self.ssl_mode = resolve_ssl_mode(
@@ -769,6 +804,12 @@ impl PostgresConfig {
         self.ssl_key = params
             .and_then(|p| p.key.clone())
             .or_else(|| env_path(SSL_KEY_ENV).map(PathBuf::from));
+        self.ssl_crl = params
+            .and_then(|p| p.crl.clone())
+            .or_else(|| env_path(SSL_CRL_ENV).map(PathBuf::from));
+        self.ssl_negotiation = params.and_then(|p| p.negotiation).unwrap_or_default();
+        self.ssl_min_protocol_version = params.and_then(|p| p.min_protocol_version);
+        self.ssl_max_protocol_version = params.and_then(|p| p.max_protocol_version);
         let env_channel_binding = std::env::var(CHANNEL_BINDING_ENV).ok();
         self.channel_binding = resolve_channel_binding(
             url.and_then(|(params, source)| params.channel_binding.map(|mode| (mode, source))),
@@ -785,6 +826,10 @@ impl PostgresConfig {
             cert: self.ssl_cert.clone(),
             key: self.ssl_key.clone(),
             channel_binding: self.channel_binding,
+            crl: self.ssl_crl.clone(),
+            negotiation: self.ssl_negotiation,
+            min_protocol_version: self.ssl_min_protocol_version,
+            max_protocol_version: self.ssl_max_protocol_version,
         }
     }
 
@@ -2465,6 +2510,39 @@ mod tests {
         let tls = cfg.tls_settings();
         assert_eq!(tls.mode, PostgresSslMode::VerifyFull);
         assert_eq!(tls.root_cert.as_deref(), Some("/etc/pg/ca.pem"));
+    }
+
+    #[test]
+    fn reads_the_other_tls_parameters_from_the_query_string() {
+        let cfg = PostgresBackend::parse_connection_string(
+            "postgres://u:p@h/db?sslmode=verify-ca&sslcrl=/crl.pem&sslnegotiation=direct\
+             &ssl_min_protocol_version=TLSv1.2&ssl_max_protocol_version=TLSv1.3",
+        )
+        .unwrap();
+        assert_eq!(cfg.dbname, "db");
+        let tls = cfg.tls_settings();
+        assert_eq!(tls.crl, Some(PathBuf::from("/crl.pem")));
+        assert_eq!(tls.negotiation, PostgresSslNegotiation::Direct);
+        assert_eq!(tls.min_protocol_version, Some(PostgresTlsVersion::Tls12));
+        assert_eq!(tls.max_protocol_version, Some(PostgresTlsVersion::Tls13));
+    }
+
+    #[test]
+    fn refuses_an_unsupported_ssl_parameter_naming_the_variable() {
+        let Err(err) = PostgresBackend::parse_connection_string_from(
+            "postgres://u:p@h/db?sslmode=require&sslpassword=s3cret",
+            "HFS_AUDIT_DATABASE_URL",
+        ) else {
+            panic!("an unsupported ssl parameter is refused, not ignored");
+        };
+        let text = err.to_string();
+        assert!(
+            text.starts_with(
+                "invalid postgres configuration: HFS_AUDIT_DATABASE_URL: sslpassword is not"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("s3cret"), "{text}");
     }
 
     #[test]
