@@ -773,9 +773,10 @@ Cancelling a job (`DELETE` on the status URL) deletes its already-written
 partial shards immediately and stops the job. A job still waiting for an
 `HFS_EXPORT_MAX_CONCURRENCY` slot never starts. A running job stops at its next
 checkpoint (before each subject, before each shard, and every 4096 rows it
-reads) and frees its slot. A SQL statement that is already executing is not
-interrupted; `HFS_SOF_SQLQUERY_TIMEOUT_SECS` bounds it. A mid-run failure also
-deletes the partial shards.
+reads) and frees its slot. On SQLite a SQL statement that is already executing
+in the primary database is interrupted; elsewhere it is not, and
+`HFS_SOF_SQLQUERY_TIMEOUT_SECS` bounds it. A mid-run failure also deletes the
+partial shards.
 
 The reaper reclaims every finished job (completed, failed or cancelled) once it
 ages past `HFS_EXPORT_OUTPUT_TTL`. If deleting a job's output fails, the job
