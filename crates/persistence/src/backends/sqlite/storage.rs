@@ -9059,9 +9059,9 @@ mod tests {
         assert!(missing.is_none());
     }
 
-    /// On the shared-cache in-memory database a read on another thread makes an
-    /// overlapping write fail with `SQLITE_LOCKED`, so reads stay on the calling
-    /// thread there and finish on the first poll.
+    /// A point read on the in-memory database finishes on the first poll: yielding
+    /// between a request's read and its write would let another read overlap the
+    /// write, which the shared cache fails with `SQLITE_LOCKED`.
     #[tokio::test(flavor = "current_thread")]
     async fn an_in_memory_read_does_not_leave_the_calling_thread() {
         use futures::FutureExt;
