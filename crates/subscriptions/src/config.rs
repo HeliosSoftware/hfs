@@ -29,7 +29,8 @@ pub struct SubscriptionConfig {
     pub dispatch_concurrency: usize,
 
     /// Maximum activation flows running simultaneously, shared by live writes
-    /// and startup rehydration.
+    /// and startup rehydration. One tenant runs at most half of them, rounded
+    /// up, and tenants with pending activations take turns.
     pub handshake_concurrency: usize,
 
     /// Maximum number of retry attempts for failed deliveries.

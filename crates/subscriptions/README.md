@@ -157,7 +157,7 @@ Comparators supported: `eq` (default), `in`. Native `filterBy.comparator` values
 | `HFS_SUBSCRIPTION_PER_SUBSCRIPTION_QUEUE_CAPACITY` | `32` | Queued + active notifications for one `(tenant, subscription_id)` |
 | `HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT` | half the global budget | Queued + active notifications for all of one tenant's subscriptions, so one tenant's slow receivers cannot shed the others'; kept between the per-subscription capacity and the global budget |
 | `HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY` | `64` | Simultaneous channel attempts, shared by notifications and activation handshakes |
-| `HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY` | `8` | Running activation flows, shared by live writes and startup rehydration |
+| `HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY` | `8` | Running activation flows, shared by live writes and startup rehydration. One tenant runs at most half of them (rounded up); tenants with pending activations take turns, and each tenant's own are served in arrival order |
 | `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` | `100` | Events remembered per subscription for `$events` (number, timestamp, focus reference only; in memory, lost on restart); `0` disables the history |
 | `max_retries` *(config field)* | `10` | Delivery attempts per notification; `0` disables retries |
 | `retry_initial_delay` *(config field)* | `1s` | Base delay for delivery backoff |
@@ -474,7 +474,7 @@ Admission uses **drop-new** at ingress, global notification, and per-subscriptio
 - `Subscription notification shed: subscription queue full (drop-new)`
 - `Subscription notification shed: worker retirement limit (drop-new)`
 
-`dispatch_snapshot()` exposes effective limits, coherent occupancy and cumulative counters (`dropped_ingress_full`, `dropped_ingress_closed`, `dropped_global_full`, `dropped_subscription_full`, `dropped_worker_full`). `resident_notifications` is the authoritative retained-notification gauge. These process-local diagnostics are not exported as new Prometheus series.
+`dispatch_snapshot()` exposes effective limits, coherent occupancy and cumulative counters (`dropped_ingress_full`, `dropped_ingress_closed`, `dropped_global_full`, `dropped_subscription_full`, `dropped_worker_full`). `resident_notifications` is the authoritative retained-notification gauge, and `handshake_concurrency_per_tenant` is the number of activation flows one tenant may run at once. These process-local diagnostics are not exported as new Prometheus series.
 
 Ingress shedding happens before evaluation and consumes no event number. Once a subscription matches, its number advances even if notification admission fails; receivers can therefore observe gaps. Admitted events are sent FIFO within the current subscription generation, and a retry cannot be overtaken by the next event. Shedding does not increment receiver failure streaks or delivery-failure statistics. Circuit-breaker failures remain counted once per exhausted/permanently failed notification, not per HTTP attempt. `error` blocks new matches while already-admitted notifications drain; terminal `off` cancels their remainder.
 
