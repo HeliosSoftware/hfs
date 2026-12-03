@@ -4059,25 +4059,35 @@ where
     )
 }
 
-/// The interaction a bundle entry is authorized for: a GET entry whose URL is
-/// a search is a `Search`, as the direct `GET [type]?query` is; every other
-/// GET (read, vread, history) is a `Read`; the writes follow the method.
+/// The interaction a bundle entry is authorized for, as the authorization
+/// middleware judges the direct request: a search, a type history and a
+/// system history are a `Search` (SMART App Launch 2.2, #2980); a read, a
+/// vread and an instance history are a `Read`; the writes follow the method.
 fn entry_operation(method: &BundleMethod, get_target: Option<&GetEntryTarget>) -> FhirOperation {
     match get_target {
-        Some(GetEntryTarget::Search { .. } | GetEntryTarget::CompartmentSearch { .. }) => {
-            FhirOperation::Search
-        }
+        Some(
+            GetEntryTarget::Search { .. }
+            | GetEntryTarget::CompartmentSearch { .. }
+            | GetEntryTarget::History {
+                level: HistoryLevel::Type { .. } | HistoryLevel::System,
+                ..
+            },
+        ) => FhirOperation::Search,
         _ => bundle_method_to_fhir_operation(method),
     }
 }
 
-/// The resource type a bundle entry is authorized on: a compartment search's
-/// target type (`*` for every member type), as the authorization middleware
-/// judges the direct `GET [compartment]/[id]/[type]`; otherwise the first
-/// segment of the URL.
+/// The resource type a bundle entry is authorized on, as the authorization
+/// middleware judges the direct request: a compartment search's target type
+/// (`*` for every member type), the all-resource type `*` for a system
+/// history; otherwise the first segment of the URL.
 fn entry_scope_type<'a>(resource_type: &'a str, get_target: Option<&'a GetEntryTarget>) -> &'a str {
     match get_target {
         Some(GetEntryTarget::CompartmentSearch { target_type, .. }) => target_type,
+        Some(GetEntryTarget::History {
+            level: HistoryLevel::System,
+            ..
+        }) => "*",
         _ => resource_type,
     }
 }
@@ -4663,6 +4673,36 @@ mod tests {
             classify_get_entry_url(""),
             Err("Entry request.url is empty".to_string())
         );
+    }
+
+    /// #2980: a GET entry is authorized for the permission and type the
+    /// authorization middleware judges its direct request on. Type and system
+    /// history are a search, system history on the all-resource type `*`.
+    #[test]
+    fn get_entries_are_authorized_like_their_direct_requests() {
+        let cases = [
+            ("Patient?name=x", FhirOperation::Search, "Patient"),
+            ("Patient/p1", FhirOperation::Read, "Patient"),
+            ("Patient/p1/_history/2", FhirOperation::Read, "Patient"),
+            ("Patient/p1/_history", FhirOperation::Read, "Patient"),
+            ("Patient/_history", FhirOperation::Search, "Patient"),
+            ("_history", FhirOperation::Search, "*"),
+            ("/_history?_count=1", FhirOperation::Search, "*"),
+        ];
+        for (url, operation, scope_type) in cases {
+            let target = classify_get_entry_url(url).unwrap();
+            let (resource_type, _) = parse_request_url(url).unwrap();
+            assert_eq!(
+                entry_operation(&BundleMethod::Get, Some(&target)),
+                operation,
+                "{url}"
+            );
+            assert_eq!(
+                entry_scope_type(&resource_type, Some(&target)),
+                scope_type,
+                "{url}"
+            );
+        }
     }
 
     /// #478: the searchset entry result embeds the bundle at 200 with no
