@@ -15763,9 +15763,14 @@ mod bulk_submit {
             .as_ref()
             .and_then(|oo| oo["issue"][0]["diagnostics"].as_str())
             .unwrap_or_default();
+        // The history-stage error is logged; the receipt carries the fixed text.
         assert!(
-            diagnostics.contains("insert batch resource history"),
-            "the batch failed at the history stage: {diagnostics}"
+            diagnostics.starts_with(helios_persistence::error::INTERNAL_STORAGE_TEXT),
+            "the batch failed with a storage fault: {diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains("resource_history"),
+            "the receipt names no collection: {diagnostics}"
         );
 
         assert!(
