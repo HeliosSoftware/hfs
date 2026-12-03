@@ -2075,8 +2075,12 @@ impl SqliteBackend {
     /// by the extractor's time budget between parameters.
     ///
     /// Takes the resource and hands it back with its index, `None` when
-    /// search is offloaded. Outside a Tokio runtime the extraction runs on
-    /// the calling thread.
+    /// search is offloaded. Outside a Tokio runtime, and on the in-memory
+    /// database, the extraction runs on the calling thread. The in-memory
+    /// database uses a shared cache, which locks per table and fails a
+    /// conflicting statement at once with `SQLITE_LOCKED_SHAREDCACHE` instead
+    /// of waiting `busy_timeout`: yielding here would let another task's read
+    /// start and overlap this write.
     async fn prepare_index_for_write(
         &self,
         tenant_id: &str,
@@ -2087,7 +2091,7 @@ impl SqliteBackend {
         if self.is_search_offloaded() {
             return Ok((resource, None));
         }
-        if tokio::runtime::Handle::try_current().is_err() {
+        if self.is_memory() || tokio::runtime::Handle::try_current().is_err() {
             let prepared = self.prepare_index(tenant_id, resource_type, resource_id, &resource);
             return Ok((resource, Some(prepared)));
         }
@@ -6835,11 +6839,20 @@ mod tests {
             .unwrap();
         // FTS5 reports its own internal statements (`-- …`), some of them while
         // the COMMIT runs, and r2d2_sqlite's checkout health check is a bare
-        // `SELECT 1;`; only the application's statements count here.
+        // `SELECT 1;`; only the application's statements count here. The search
+        // extraction runs before the transaction and may load the tenant's
+        // stored SearchParameters on this connection; that read is not part of
+        // the write either.
         let log: Vec<String> = STMTS
             .with(|s| s.borrow().clone())
             .into_iter()
-            .filter(|s| !s.starts_with("--") && s != "SELECT 1;")
+            .filter(|s| {
+                !s.starts_with("--")
+                    && s != "SELECT 1;"
+                    && !s.starts_with(
+                        "SELECT data FROM resources WHERE resource_type = 'SearchParameter'",
+                    )
+            })
             .collect();
         let begins = log.iter().filter(|s| s.starts_with("BEGIN")).count();
         let commits = log.iter().filter(|s| s.starts_with("COMMIT")).count();
@@ -6862,7 +6875,8 @@ mod tests {
     /// that polls it, and completes with its index once the lock is released.
     #[tokio::test]
     async fn create_yields_while_its_search_values_are_extracted() {
-        let backend = create_test_backend();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
         let tenant = create_test_tenant();
         let mut create = std::pin::pin!(backend.create(
             &tenant,
@@ -6887,10 +6901,33 @@ mod tests {
         assert!(search_index_rows(&backend) > 0);
     }
 
+    /// On the in-memory database a write extracts its search values on the
+    /// calling thread and finishes on the first poll.
+    #[tokio::test]
+    async fn an_in_memory_create_does_not_yield_for_its_extraction() {
+        use futures::FutureExt;
+
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        let created = backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "inline", "name": [{"family": "Inline"}]}),
+                FhirVersion::default(),
+            )
+            .now_or_never()
+            .expect("the write finishes on the first poll")
+            .unwrap();
+        assert_eq!(created.id(), "inline");
+        assert!(search_index_rows(&backend) > 0);
+    }
+
     /// A write dropped while its extraction runs stores nothing.
     #[tokio::test]
     async fn create_dropped_during_extraction_stores_nothing() {
-        let backend = create_test_backend();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
         let tenant = create_test_tenant();
         {
             let _extraction_held = backend.base_registry().write();
