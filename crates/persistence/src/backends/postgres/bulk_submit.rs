@@ -3076,10 +3076,11 @@ impl SubmitWorkerStorage for PostgresBackend {
         let client = self.get_client().await?;
         let cutoff = now
             - chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::seconds(86400));
-        // Terminal submissions, plus `in-progress` ones with no unfinished
-        // manifest (abandoned). A submission with a `pending`/`processing`
+        // Aborted submissions, plus `complete` or `in-progress` ones with no
+        // unfinished manifest. A submission with a `pending`/`processing`
         // manifest is live work even when `updated_at` is old (heartbeats do
-        // not bump it), so it is never listed (#2280). Unknown statuses are
+        // not bump it), so it is never listed (#2280) -- `complete` included:
+        // it only means no further manifests will come. Unknown statuses are
         // excluded in SQL rather than after the LIMIT: a row the sweep cannot
         // act on would otherwise shorten every page and stop it after one.
         let rows = client
@@ -3087,8 +3088,8 @@ impl SubmitWorkerStorage for PostgresBackend {
                 "SELECT s.tenant_id, s.submitter, s.submission_id, s.status
                  FROM bulk_submissions s
                  WHERE s.updated_at < $1
-                   AND (s.status IN ('complete', 'aborted')
-                        OR (s.status IN ('in-progress', 'in_progress')
+                   AND (s.status = 'aborted'
+                        OR (s.status IN ('complete', 'in-progress', 'in_progress')
                             AND NOT EXISTS (
                                 SELECT 1 FROM bulk_manifests m
                                 WHERE m.tenant_id = s.tenant_id
@@ -3127,14 +3128,21 @@ impl SubmitWorkerStorage for PostgresBackend {
         cutoff: DateTime<Utc>,
     ) -> StorageResult<bool> {
         let client = self.get_client().await?;
-        // One conditional DELETE re-checks "still terminal and idle" atomically;
-        // manifests, entry receipts, changes, per-file progress and submit
-        // files go with it through ON DELETE CASCADE.
+        // One conditional DELETE re-checks "still terminal and idle" atomically
+        // (a complete submission with a manifest still being ingested is not
+        // idle); manifests, entry receipts, changes, per-file progress and
+        // submit files go with it through ON DELETE CASCADE.
         let deleted = client
             .execute(
                 "DELETE FROM bulk_submissions
                  WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
-                   AND status IN ('complete', 'aborted') AND updated_at < $4",
+                   AND status IN ('complete', 'aborted') AND updated_at < $4
+                   AND NOT (status = 'complete' AND EXISTS (
+                       SELECT 1 FROM bulk_manifests m
+                       WHERE m.tenant_id = bulk_submissions.tenant_id
+                         AND m.submitter = bulk_submissions.submitter
+                         AND m.submission_id = bulk_submissions.submission_id
+                         AND m.status IN ('pending', 'processing')))",
                 &[
                     &tenant.tenant_id().as_str(),
                     &id.submitter.as_str(),
