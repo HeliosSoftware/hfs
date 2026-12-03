@@ -40,6 +40,7 @@ use super::{SyncOutcome, UnknownProfilePolicy, ValidationOptions};
 use crate::effects::Deferred;
 use crate::resolver::SchemaResolver;
 use crate::schema::FhirSchema;
+use crate::terminology::SliceTerminology;
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -86,12 +87,21 @@ impl SchemaSet {
 }
 
 pub(super) struct WalkCtx<'a> {
-    resolver: &'a dyn SchemaResolver,
+    pub(super) resolver: &'a dyn SchemaResolver,
+    /// The resource (or Bundle) the walk started at. In-scope `resolve()`
+    /// discriminators search its `contained` resources and, when it is a
+    /// Bundle, `entry.resource`.
+    pub(super) root: &'a Value,
+    /// Caller-prefetched resources for `resolve-ref` (`Type/id`).
+    pub(super) resolution_resources: &'a [Value],
     errors: Vec<ValidationError>,
     deferred: Vec<Deferred>,
     pub(super) path: PathTracker,
     /// Opt-in extension-context warnings (#615).
     check_extension_context: bool,
+    /// Binding discriminators. Package or other caller terminology wins;
+    /// otherwise the embedded core pack for `slice_binding_version`.
+    pub(super) terminology: Option<Arc<dyn SliceTerminology>>,
 }
 
 impl WalkCtx<'_> {
@@ -120,12 +130,24 @@ pub(super) fn validate(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
+    let terminology = opts
+        .slice_terminology
+        .as_ref()
+        .map(crate::terminology::SliceTerminologySource::arc)
+        .or_else(|| {
+            opts.slice_binding_version.map(|version| {
+                crate::terminology::core_terminology(version) as Arc<dyn SliceTerminology>
+            })
+        });
     let mut ctx = WalkCtx {
         resolver,
+        root: resource,
+        resolution_resources: &opts.resolution_resources,
         errors: Vec::new(),
         deferred: Vec::new(),
         path: PathTracker::new(resource_type),
         check_extension_context: opts.check_extension_context,
+        terminology,
     };
 
     // Root schema-set: resourceType, then meta.profile claims, then

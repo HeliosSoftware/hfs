@@ -71,6 +71,13 @@ pub(super) struct Node {
     pub schema: Box<FhirSchema>,
     pub children: IndexMap<String, Node>,
     pub slices: IndexMap<String, SliceNode>,
+    /// `type[].profile` URLs from the ElementDefinition. Used when emitting
+    /// `profile` slice matchers; not part of the finalized schema.
+    pub type_profiles: Vec<String>,
+    /// What a slice ED declares for the slice root. Boxed for the same reason
+    /// as `schema`: [`finalize`] moves a `Node` through every recursion frame,
+    /// and the half-stack depth test pins how large a frame may be.
+    pub declared: Option<Box<DeclaredType>>,
     /// Slicing declaration from the sliced element's own ED.
     pub discriminators: Vec<EdDiscriminator>,
     pub slicing_rules: Option<String>,
@@ -78,6 +85,17 @@ pub(super) struct Node {
     /// `max: "0"` — the element is prohibited; recorded on the parent's
     /// `excluded` and the subtree is dropped.
     pub dead: bool,
+}
+
+/// The type a slice ED declares for the slice root (`Observation.hasMember:x`
+/// carrying `type: Reference(Patient)`). A slice ED's shape is consumed as
+/// slice bounds, so this never reaches `schema.type_` / `schema.refers`; slice
+/// matchers still need it for `$this` and `resolve()` discriminators. It is not
+/// part of the emitted schema.
+#[derive(Debug)]
+pub(super) struct DeclaredType {
+    pub type_code: String,
+    pub target_profiles: Vec<String>,
 }
 
 impl Node {
@@ -97,6 +115,10 @@ pub(super) struct SliceNode {
     /// `type[0] == Extension` with a profile: compiles to the parent-level
     /// `extensions` sugar instead of raw slicing.
     pub extension_profile: Option<String>,
+    /// Parent slice name when `sliceName` uses the `parent/child` reslice form.
+    pub reslice: Option<String>,
+    /// Further constrains a same-named slice from a parent schema.
+    pub slice_is_constraining: Option<bool>,
 }
 
 /// Apply one ElementDefinition at its navigated position.
@@ -124,15 +146,23 @@ pub(super) fn apply(root: &mut Node, segments: &[Segment], ed: &Ed, warnings: &m
         return;
     }
 
-    // Slice definition: `identifier:mrn`.
+    // Slice definition: `identifier:mrn` or reslice `identifier:mrn/secondary`.
     if let Some(slice_name) = &last.slice {
         let element = node
             .children
             .entry(last.name.clone())
             .or_insert_with(|| Node::new(last.name.clone()));
-        let slice = element.slices.entry(slice_name.clone()).or_default();
+        let (store_name, reslice_of) = match slice_name.rsplit_once('/') {
+            Some((parent, child)) if !parent.is_empty() && !child.is_empty() => {
+                (slice_name.clone(), Some(parent.to_string()))
+            }
+            _ => (slice_name.clone(), None),
+        };
+        let slice = element.slices.entry(store_name).or_default();
         slice.min = ed.min;
         slice.max = parse_numeric_max(ed.max.as_deref());
+        slice.reslice = reslice_of;
+        slice.slice_is_constraining = ed.slice_is_constraining;
         if matches!(
             element.element_name.as_str(),
             "extension" | "modifierExtension"
@@ -140,7 +170,21 @@ pub(super) fn apply(root: &mut Node, segments: &[Segment], ed: &Ed, warnings: &m
             && first.code == "Extension"
             && let Some(profile) = first.profile.first()
         {
-            slice.extension_profile = Some(profile.clone());
+            // Matched against instance `extension.url`, which never carries
+            // the `|version` a pinned profile adds.
+            slice.extension_profile = Some(strip_version(profile).to_string());
+        }
+        // The slice ED's declared type feeds `$this` / `resolve()` matchers.
+        // It is kept off the slice schema so the emitted slice is unchanged.
+        if let Some(first) = ed.types.first() {
+            slice.node.declared = Some(Box::new(DeclaredType {
+                type_code: ed
+                    .value_type_override()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| first.effective_code()),
+                target_profiles: first.target_profile.clone(),
+            }));
+            slice.node.type_profiles = first.profile.clone();
         }
         // Value-level keywords on the slice ED itself apply to the slice
         // schema (shape/cardinality were consumed above as slice bounds).
@@ -200,6 +244,18 @@ fn apply_informational(element: &mut Node, ed: &Ed) {
 }
 
 fn descend<'a>(node: &'a mut Node, seg: &Segment) -> &'a mut Node {
+    // `code[x]:codeCodeableConcept` names a choice branch, not a slice, so it
+    // descends into the branch element the same way `apply` handles it as a
+    // final segment. Treating it as slicing would strand the subtree under a
+    // `code[x]` node that no instance data can ever match.
+    if seg.name.ends_with("[x]")
+        && let Some(branch) = &seg.slice
+    {
+        return node
+            .children
+            .entry(branch.clone())
+            .or_insert_with(|| Node::new(branch.clone()));
+    }
     let child = node
         .children
         .entry(seg.name.clone())
@@ -259,6 +315,9 @@ fn apply_element_content(element: &mut Node, ed: &Ed, warnings: &mut Vec<String>
                     .map(str::to_string)
                     .unwrap_or_else(|| t.effective_code()),
             );
+            if !t.profile.is_empty() {
+                element.type_profiles = t.profile.clone();
+            }
             if !t.target_profile.is_empty() {
                 element.schema.refers = Some(t.target_profile.clone());
             }
@@ -274,6 +333,9 @@ fn apply_element_content(element: &mut Node, ed: &Ed, warnings: &mut Vec<String>
                     .map(str::to_string)
                     .unwrap_or_else(|| ed.types[0].effective_code()),
             );
+            if !ed.types[0].profile.is_empty() {
+                element.type_profiles = ed.types[0].profile.clone();
+            }
         }
     }
     apply_value_keywords(&mut element.schema, ed, warnings);
@@ -376,16 +438,26 @@ fn apply_choice(parent: &mut Node, base_name: &str, ed: &Ed, warnings: &mut Vec<
     }
 }
 
+/// What [`finalize`] carries down the tree: the warning sink and the
+/// conversion options that reach matcher building. One pointer-sized argument,
+/// so the stack-depth bound below is unaffected.
+pub(super) struct FinalizeCx<'a> {
+    pub warnings: &'a mut Vec<String>,
+    pub options: super::ConvertOptions,
+}
+
 /// Recursively turn a tree node into a schema, pruning empty nodes.
 ///
 /// The schema stays on the heap from the node to the returned box: a frame
 /// of this function is on the stack once per id segment and twice per slice
 /// segment, so [`MAX_ID_SEGMENTS`] bounds the stack only while a frame is
 /// small.
-pub(super) fn finalize(node: Node, warnings: &mut Vec<String>) -> Option<Box<FhirSchema>> {
+pub(super) fn finalize(node: Node, cx: &mut FinalizeCx<'_>) -> Option<Box<FhirSchema>> {
     let Node {
         element_name: _,
         mut schema,
+        type_profiles: _,
+        declared: _,
         children,
         slices,
         discriminators,
@@ -414,7 +486,7 @@ pub(super) fn finalize(node: Node, warnings: &mut Vec<String>) -> Option<Box<Fhi
             &discriminators,
             slicing_rules,
             slicing_ordered,
-            warnings,
+            cx,
         );
         if let Some(slicing) = slicing {
             schema.slicing = Some(slicing);
@@ -435,7 +507,7 @@ pub(super) fn finalize(node: Node, warnings: &mut Vec<String>) -> Option<Box<Fhi
             for (slice_name, slice) in std::mem::take(&mut child.slices) {
                 match &slice.extension_profile {
                     Some(profile) => {
-                        let mut entry = finalize(slice.node, warnings).unwrap_or_default();
+                        let mut entry = finalize(slice.node, cx).unwrap_or_default();
                         entry.url = Some(profile.clone());
                         entry.min = slice.min;
                         entry.max = slice.max;
@@ -451,7 +523,7 @@ pub(super) fn finalize(node: Node, warnings: &mut Vec<String>) -> Option<Box<Fhi
             }
             child.slices = remaining;
         }
-        if let Some(child_schema) = finalize(child, warnings) {
+        if let Some(child_schema) = finalize(child, cx) {
             elements.insert(name, Arc::from(child_schema));
         }
     }
@@ -515,7 +587,15 @@ fn push_unique(list: &mut Option<Vec<String>>, value: &str) {
     }
 }
 
-fn capitalize(s: &str) -> String {
+/// Drop a FHIR `|version` suffix (`url|4.0.1` → `url`).
+fn strip_version(reference: &str) -> &str {
+    match reference.split_once('|') {
+        Some((url, _)) => url,
+        None => reference,
+    }
+}
+
+pub(super) fn capitalize(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),

@@ -10,7 +10,9 @@
 //! (ele-1/ext-1 dropped on non-root elements), and primitive regex
 //! extraction.
 
-use helios_fhir_validator::converter::convert;
+use helios_fhir_validator::converter::{
+    Conversion, ConvertError, ConvertOptions, convert, convert_with,
+};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -20,6 +22,18 @@ fn load_sd(name: &str) -> Value {
         .join("tests/fixtures/structuredefinitions")
         .join(name);
     serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+/// Conversion with `resolve()` and required-binding matchers emitted, as a
+/// caller that supplies resolution resources and a terminology source asks for.
+fn convert_store_backed(sd: &Value) -> Result<Conversion, ConvertError> {
+    convert_with(
+        sd,
+        &ConvertOptions {
+            resolve_matchers: true,
+            binding_matchers: true,
+        },
+    )
 }
 
 fn convert_to_value(name: &str) -> Value {
@@ -646,4 +660,1149 @@ fn converts_canonical_content_reference_and_additional_resource() {
         core["elements"].get("resourceDefinition").is_none(),
         "{core:#}"
     );
+}
+
+/// `code[x]:codeCodeableConcept.extension:codeOptions` constrains a child of a
+/// choice *branch*. The subtree has to land on the branch element, not on a
+/// slice of a literal `code[x]` node that no instance data can match.
+#[test]
+fn converts_child_of_choice_branch() {
+    let sd = load_sd("profile-choice-branch-child.json");
+    let conversion = convert(&sd).unwrap();
+    assert!(
+        conversion.warnings.is_empty(),
+        "expected no warnings, got {:?}",
+        conversion.warnings
+    );
+    let actual = serde_json::to_value(&conversion.schema).unwrap();
+    let expected = json!({
+        "url": "http://example.org/fhir/StructureDefinition/example-devicerequest",
+        "name": "ExampleDeviceRequest",
+        "base": "http://hl7.org/fhir/StructureDefinition/DeviceRequest",
+        "kind": "resource",
+        "derivation": "constraint",
+        "type": "DeviceRequest",
+        "required": ["code"],
+        "elements": {
+            "codeReference": {
+                "type": "Reference",
+                "choiceOf": "code",
+                "refers": ["http://hl7.org/fhir/StructureDefinition/Device"]
+            },
+            "codeCodeableConcept": {
+                "type": "CodeableConcept",
+                "choiceOf": "code",
+                // The snapshot's slicing-declarer ED for `extension` survives
+                // as a plain element; only its slices lift into `extensions`.
+                "elements": {
+                    "extension": { "type": "Extension", "array": true }
+                },
+                "extensions": {
+                    "codeOptions": {
+                        "url": "http://example.org/fhir/StructureDefinition/code-options",
+                        "min": 0,
+                        "max": 1
+                    }
+                }
+            },
+            "code": {
+                "choices": ["codeReference", "codeCodeableConcept"]
+            }
+        }
+    });
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn converts_type_and_profile_slice_discriminators() {
+    let actual = convert_to_value("slice-discriminators.json");
+    let expected = json!({
+        "url": "http://example.org/StructureDefinition/slice-discriminators",
+        "name": "SliceDiscriminators",
+        "base": "http://hl7.org/fhir/StructureDefinition/Bundle",
+        "kind": "resource",
+        "derivation": "constraint",
+        "type": "Bundle",
+        "elements": {
+            "entry": {
+                "slicing": {
+                    "slices": {
+                        "patient": {
+                            "match": { "type": "type", "value": { "resource": "Patient" } },
+                            "min": 1,
+                            "max": 1,
+                            "schema": {
+                                "elements": {
+                                    "resource": { "type": "Patient" }
+                                },
+                                "required": ["resource"]
+                            }
+                        },
+                        "observation": {
+                            "match": { "type": "type", "value": { "resource": "Observation" } },
+                            "min": 0,
+                            "max": 1,
+                            "schema": {
+                                "elements": {
+                                    "resource": { "type": "Observation" }
+                                }
+                            }
+                        }
+                    },
+                    "rules": "closed",
+                    "ordered": false
+                }
+            },
+            "identifier": {
+                "slicing": {
+                    "slices": {
+                        "org": {
+                            "match": {
+                                "type": "profile",
+                                "value": {
+                                    "assigner": "http://example.org/StructureDefinition/org-ref"
+                                }
+                            },
+                            "min": 0,
+                            "max": 1,
+                            "schema": {
+                                "elements": {
+                                    "assigner": {
+                                        "type": "Reference",
+                                        "refers": [
+                                            "http://example.org/StructureDefinition/org-ref"
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "rules": "open"
+                }
+            }
+        }
+    });
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn converts_exists_and_extension_path_discriminators() {
+    let actual = convert_to_value("exists-extension-discriminators.json");
+    let expected = json!({
+        "url": "http://example.org/StructureDefinition/exists-extension-discriminators",
+        "name": "ExistsExtensionDiscriminators",
+        "base": "http://hl7.org/fhir/StructureDefinition/Observation",
+        "kind": "resource",
+        "derivation": "constraint",
+        "type": "Observation",
+        "elements": {
+            "component": {
+                "slicing": {
+                    "slices": {
+                        "withValue": {
+                            "match": {
+                                "type": "exists",
+                                "value": [{ "path": ["value"], "exists": true }]
+                            },
+                            "min": 1,
+                            "schema": {
+                                "required": ["value"],
+                                "elements": {
+                                    "value": { "choices": ["valueQuantity"] },
+                                    "valueQuantity": { "type": "Quantity", "choiceOf": "value" }
+                                }
+                            }
+                        },
+                        "noValue": {
+                            "match": {
+                                "type": "exists",
+                                "value": [{ "path": ["value"], "exists": false }]
+                            },
+                            "min": 0,
+                            "schema": { "excluded": ["value"] }
+                        }
+                    },
+                    "rules": "open"
+                }
+            },
+            "identifier": {
+                "slicing": {
+                    "slices": {
+                        "kindA": {
+                            "match": {
+                                "type": "extension",
+                                "value": {
+                                    "url": "http://example.org/ext-kind",
+                                    "pattern": { "valueString": "A" }
+                                }
+                            },
+                            "min": 0,
+                            "max": 1,
+                            "schema": {
+                                "elements": {
+                                    "extension": {
+                                        "slicing": {
+                                            "slices": {
+                                                "kind": {
+                                                    "match": {
+                                                        "type": "pattern",
+                                                        "value": { "url": "http://example.org/ext-kind" }
+                                                    },
+                                                    "min": 1,
+                                                    "max": 1,
+                                                    "schema": {
+                                                        "elements": {
+                                                            "url": { "fixed": "http://example.org/ext-kind" },
+                                                            "value": { "choices": ["valueString"] },
+                                                            "valueString": {
+                                                                "type": "string",
+                                                                "choiceOf": "value",
+                                                                "fixed": "A"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            "rules": "open"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "rules": "open"
+                }
+            }
+        }
+    });
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn converts_binding_slice_discriminator() {
+    let sd = load_sd("binding-slice.json");
+    let actual = serde_json::to_value(&convert_store_backed(&sd).unwrap().schema).unwrap();
+    let expected = json!({
+        "url": "http://example.org/StructureDefinition/binding-slice",
+        "name": "BindingSlice",
+        "base": "http://hl7.org/fhir/StructureDefinition/Observation",
+        "kind": "resource",
+        "derivation": "constraint",
+        "type": "Observation",
+        "elements": {
+            "category": {
+                "array": true,
+                "slicing": {
+                    "slices": {
+                        "laboratory": {
+                            "match": { "type": "binding", "value": "laboratory" },
+                            "min": 1,
+                            "max": 1,
+                            "schema": {
+                                "binding": {
+                                    "valueSet": "laboratory",
+                                    "strength": "required"
+                                }
+                            }
+                        }
+                    },
+                    "rules": "open"
+                }
+            }
+        }
+    });
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn converts_mixed_kind_slice_discriminators() {
+    let actual = convert_to_value("mixed-kind-discriminators.json");
+    let slicing = &actual["elements"]["entry"]["slicing"]["slices"]["patient"]["match"];
+    assert_eq!(slicing["type"], "all", "{slicing}");
+    let parts = slicing["value"].as_array().expect("all-value is an array");
+    assert_eq!(parts.len(), 2, "{slicing}");
+    let kinds: Vec<&str> = parts.iter().map(|p| p["type"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"type"), "{slicing}");
+    assert!(kinds.contains(&"pattern"), "{slicing}");
+}
+
+// ---------------------------------------------------------------------------
+// A slice only keeps `min` when the engine can put an item in it. Reslice and
+// constraining slices used to keep `min` unconditionally, so one the engine
+// could never match failed every instance with an unfixable `slice-cardinality`.
+// ---------------------------------------------------------------------------
+
+const OBS_PROFILE_URL: &str = "http://example.org/StructureDefinition/probe";
+
+/// A differential Observation profile over `elements`.
+fn observation_profile(elements: Vec<Value>) -> Value {
+    json!({
+        "resourceType": "StructureDefinition",
+        "id": "probe",
+        "url": OBS_PROFILE_URL,
+        "name": "Probe",
+        "status": "active",
+        "kind": "resource",
+        "abstract": false,
+        "type": "Observation",
+        "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Observation",
+        "derivation": "constraint",
+        "differential": { "element": elements }
+    })
+}
+
+/// The `component` slices and the conversion warnings.
+fn component_slices(sd: &Value) -> (Value, Vec<String>) {
+    let conversion = convert_store_backed(sd).expect("profile converts");
+    let schema = serde_json::to_value(&conversion.schema).unwrap();
+    (
+        schema["elements"]["component"]["slicing"]["slices"].clone(),
+        conversion.warnings,
+    )
+}
+
+/// Error kinds from validating `resource` against the converted profile.
+fn observation_error_kinds(sd: &Value, resource: &Value) -> Vec<String> {
+    observation_error_kinds_resolving(sd, resource, Vec::new())
+}
+
+/// As [`observation_error_kinds`], with prefetched `resolve()` targets.
+fn observation_error_kinds_resolving(
+    sd: &Value,
+    resource: &Value,
+    resolution_resources: Vec<Value>,
+) -> Vec<String> {
+    observation_error_kinds_with(sd, resource, resolution_resources, None)
+}
+
+/// As [`observation_error_kinds_resolving`], also choosing the core pack that
+/// expands a binding matcher's ValueSet canonical.
+fn observation_error_kinds_with(
+    sd: &Value,
+    resource: &Value,
+    resolution_resources: Vec<Value>,
+    slice_binding_version: Option<helios_fhir::FhirVersion>,
+) -> Vec<String> {
+    use helios_fhir_validator::{
+        FhirSchema, SchemaRegistry, UnknownProfilePolicy, ValidationOptions, Validator,
+    };
+    use std::sync::Arc;
+
+    let profile = convert_store_backed(sd).expect("profile converts").schema;
+    let named = |v: Value| -> FhirSchema { serde_json::from_value(v).expect("schema parses") };
+    let observation = named(json!({
+        "kind": "resource", "type": "Observation",
+        "elements": {
+            "resourceType": { "type": "code" },
+            "hasMember": { "array": true, "type": "Reference" },
+            "category": { "array": true, "type": "CodeableConcept" },
+            "component": {
+                "array": true,
+                "elements": {
+                    "code": { "type": "CodeableConcept" },
+                    "valueString": { "type": "string" },
+                    "extension": {
+                        "array": true,
+                        "elements": {
+                            "url": { "type": "code" },
+                            "valueString": { "type": "string" }
+                        }
+                    }
+                }
+            }
+        }
+    }));
+    let mut registry = SchemaRegistry::new();
+    registry.insert_named("Observation", observation.clone());
+    registry.insert_named(
+        "http://hl7.org/fhir/StructureDefinition/Observation",
+        observation,
+    );
+    registry.insert_named(
+        "Reference",
+        named(json!({
+            "kind": "complex-type",
+            "elements": { "reference": { "type": "string" } }
+        })),
+    );
+    registry.insert_named(
+        "CodeableConcept",
+        named(json!({
+            "kind": "complex-type",
+            "elements": {
+                "coding": {
+                    "array": true,
+                    "elements": { "system": { "type": "code" }, "code": { "type": "code" } }
+                }
+            }
+        })),
+    );
+    registry.insert_named("code", named(json!({ "kind": "primitive-type" })));
+    registry.insert_named("string", named(json!({ "kind": "primitive-type" })));
+    registry.insert_named(OBS_PROFILE_URL, profile);
+
+    let opts = ValidationOptions {
+        profiles: vec![OBS_PROFILE_URL.to_string()],
+        use_meta_profiles: true,
+        unknown_profile: UnknownProfilePolicy::Error,
+        resolution_resources,
+        slice_binding_version,
+        ..Default::default()
+    };
+    Validator::new(Arc::new(registry))
+        .validate_sync(resource, &opts)
+        .errors
+        .iter()
+        .map(|e| {
+            serde_json::to_value(e).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+fn component(system: &str, code: &str) -> Value {
+    json!({ "code": { "coding": [{ "system": system, "code": code }] } })
+}
+
+#[test]
+fn a_reslice_of_an_untranslatable_parent_keeps_no_min() {
+    // `where()` is outside the restricted grammar, so the parent has no
+    // matcher; the child can match only through the parent.
+    let sd = observation_profile(vec![
+        json!({ "id": "Observation", "path": "Observation" }),
+        json!({
+            "id": "Observation.component", "path": "Observation.component",
+            "slicing": {
+                "discriminator": [{ "type": "value", "path": "code.where(a=1)" }],
+                "rules": "open"
+            }
+        }),
+        json!({ "id": "Observation.component:p", "path": "Observation.component",
+                "sliceName": "p", "min": 1 }),
+        json!({ "id": "Observation.component:p/c", "path": "Observation.component",
+                "sliceName": "p/c", "min": 1 }),
+    ]);
+    let (slices, warnings) = component_slices(&sd);
+    assert!(slices["p"].get("min").is_none(), "{slices}");
+    assert!(slices["p/c"].get("min").is_none(), "{slices}");
+    assert_eq!(slices["p/c"]["reslice"], "p");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("'p/c'") && w.contains("reslice of 'p'")),
+        "the dead reslice is reported: {warnings:?}"
+    );
+
+    // Valid components, and no component at all: neither may fail a minimum
+    // the profile can never satisfy.
+    let with = json!({
+        "resourceType": "Observation",
+        "component": [component("http://loinc.org", "1")]
+    });
+    assert_eq!(observation_error_kinds(&sd, &with), Vec::<String>::new());
+    let without = json!({ "resourceType": "Observation" });
+    assert_eq!(observation_error_kinds(&sd, &without), Vec::<String>::new());
+}
+
+#[test]
+fn a_reslice_whose_parent_is_missing_keeps_no_min() {
+    let sd = observation_profile(vec![
+        json!({ "id": "Observation", "path": "Observation" }),
+        json!({
+            "id": "Observation.component", "path": "Observation.component",
+            "slicing": { "discriminator": [{ "type": "value", "path": "code" }], "rules": "open" }
+        }),
+        json!({ "id": "Observation.component:orphan/c", "path": "Observation.component",
+                "sliceName": "orphan/c", "min": 1 }),
+    ]);
+    let (slices, warnings) = component_slices(&sd);
+    assert!(slices["orphan/c"].get("min").is_none(), "{slices}");
+    assert!(
+        warnings.iter().any(|w| w.contains("'orphan/c'")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        observation_error_kinds(&sd, &json!({ "resourceType": "Observation" })),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_constraining_slice_without_its_own_matcher_keeps_no_min() {
+    // No `code` pattern in this differential, so there is nothing to match on
+    // and a constraining slice does not inherit a matcher.
+    let sd = observation_profile(vec![
+        json!({ "id": "Observation", "path": "Observation" }),
+        json!({
+            "id": "Observation.component", "path": "Observation.component",
+            "slicing": { "discriminator": [{ "type": "value", "path": "code" }], "rules": "open" }
+        }),
+        json!({ "id": "Observation.component:p", "path": "Observation.component",
+                "sliceName": "p", "min": 1, "sliceIsConstraining": true }),
+    ]);
+    let (slices, warnings) = component_slices(&sd);
+    assert!(slices["p"].get("min").is_none(), "{slices}");
+    assert_eq!(slices["p"]["sliceIsConstraining"], true);
+    assert!(warnings.iter().any(|w| w.contains("'p'")), "{warnings:?}");
+
+    let with = json!({
+        "resourceType": "Observation",
+        "component": [component("http://loinc.org", "1")]
+    });
+    assert_eq!(observation_error_kinds(&sd, &with), Vec::<String>::new());
+}
+
+#[test]
+fn a_reslice_of_a_matchable_parent_still_enforces_min() {
+    // Control: the parent matches on a `code` pattern, so the reslice can match
+    // and its `min` must still apply.
+    let sd = observation_profile(vec![
+        json!({ "id": "Observation", "path": "Observation" }),
+        json!({
+            "id": "Observation.component", "path": "Observation.component",
+            "slicing": { "discriminator": [{ "type": "pattern", "path": "code" }], "rules": "open" }
+        }),
+        json!({ "id": "Observation.component:p", "path": "Observation.component",
+                "sliceName": "p", "min": 0 }),
+        json!({
+            "id": "Observation.component:p.code", "path": "Observation.component.code",
+            "min": 1,
+            "patternCodeableConcept": { "coding": [{ "system": "http://loinc.org", "code": "1" }] }
+        }),
+        json!({ "id": "Observation.component:p/c", "path": "Observation.component",
+                "sliceName": "p/c", "min": 1 }),
+    ]);
+    let (slices, warnings) = component_slices(&sd);
+    assert_eq!(slices["p/c"]["min"], 1, "{slices}");
+    assert!(slices["p"].get("match").is_some(), "{slices}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let matching = json!({
+        "resourceType": "Observation",
+        "component": [component("http://loinc.org", "1")]
+    });
+    assert_eq!(
+        observation_error_kinds(&sd, &matching),
+        Vec::<String>::new()
+    );
+    let other = json!({
+        "resourceType": "Observation",
+        "component": [component("http://loinc.org", "2")]
+    });
+    assert_eq!(
+        observation_error_kinds(&sd, &other),
+        vec!["slice-cardinality".to_string()]
+    );
+}
+
+/// A component slice `a` (min 1) discriminated by `kind` at
+/// `extension('http://x/e').value`; `value_ed` constrains the extension's
+/// `value[x]` with whatever that kind reads (a type, a targetProfile, a binding).
+fn component_sliced_through_extension(kind: &str, value_ed: Value) -> Value {
+    observation_profile(vec![
+        json!({ "id": "Observation", "path": "Observation" }),
+        json!({
+            "id": "Observation.component", "path": "Observation.component",
+            "slicing": {
+                "discriminator": [{ "type": kind, "path": "extension('http://x/e').value" }],
+                "rules": "open"
+            }
+        }),
+        json!({ "id": "Observation.component:a", "path": "Observation.component",
+                "sliceName": "a", "min": 1 }),
+        json!({
+            "id": "Observation.component:a.extension", "path": "Observation.component.extension",
+            "slicing": { "discriminator": [{ "type": "value", "path": "url" }], "rules": "open" }
+        }),
+        json!({ "id": "Observation.component:a.extension:e",
+                "path": "Observation.component.extension", "sliceName": "e", "min": 1,
+                "type": [{ "code": "Extension", "profile": ["http://x/e"] }] }),
+        value_ed,
+    ])
+}
+
+#[test]
+fn typed_discriminators_through_an_extension_are_not_translated() {
+    // The typed matchers walk plain keys and cannot select an extension by url.
+    // They used to drop that step, turning `extension('u').value` into `value`
+    // on the component itself.
+    let cases = [
+        (
+            "type",
+            json!({ "id": "Observation.component:a.extension:e.value[x]",
+                    "path": "Observation.component.extension.value[x]",
+                    "type": [{ "code": "string" }] }),
+        ),
+        (
+            "profile",
+            json!({ "id": "Observation.component:a.extension:e.value[x]",
+                    "path": "Observation.component.extension.value[x]",
+                    "type": [{ "code": "Reference",
+                               "targetProfile": ["http://x/StructureDefinition/target"] }] }),
+        ),
+        (
+            // No constant, required binding: a binding matcher, which
+            // cannot select the extension either.
+            "value",
+            json!({ "id": "Observation.component:a.extension:e.value[x]",
+                    "path": "Observation.component.extension.value[x]",
+                    "type": [{ "code": "CodeableConcept" }],
+                    "binding": { "strength": "required", "valueSet": "http://x/ValueSet/vs" } }),
+        ),
+    ];
+    for (kind, value_ed) in cases {
+        let sd = component_sliced_through_extension(kind, value_ed);
+        let (slices, warnings) = component_slices(&sd);
+        assert!(slices["a"].get("match").is_none(), "{kind}: {slices}");
+        assert!(slices["a"].get("min").is_none(), "{kind}: {slices}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("'a'") && w.contains(&format!("{kind}@extension("))),
+            "{kind}: untranslatable slice is reported: {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn a_typed_discriminator_through_an_extension_does_not_misjudge_components() {
+    let sd = component_sliced_through_extension(
+        "type",
+        json!({ "id": "Observation.component:a.extension:e.value[x]",
+                "path": "Observation.component.extension.value[x]",
+                "type": [{ "code": "string" }] }),
+    );
+    // The component the profile describes: its extension carries the string.
+    // Matching on the component's own `valueString` instead left slice `a`
+    // empty, so this valid resource failed the slice's minimum.
+    let in_extension = json!({
+        "resourceType": "Observation",
+        "component": [{
+            "code": { "coding": [{ "system": "http://loinc.org", "code": "1" }] },
+            "extension": [{ "url": "http://x/e", "valueString": "hi" }]
+        }]
+    });
+    assert_eq!(
+        observation_error_kinds(&sd, &in_extension),
+        Vec::<String>::new()
+    );
+    // And a component whose own value is a string is not that component.
+    let own_value = json!({
+        "resourceType": "Observation",
+        "component": [{
+            "code": { "coding": [{ "system": "http://loinc.org", "code": "1" }] },
+            "valueString": "hi"
+        }]
+    });
+    assert_eq!(
+        observation_error_kinds(&sd, &own_value),
+        Vec::<String>::new()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Slice-root `type` / `profile` discriminators (`$this`, `resolve()`).
+//
+// A slice ED's own type never reached the slice, so the usual
+// `Composition.section.entry:x` / `Observation.hasMember:x` shape (a Reference
+// slice discriminated by `resolve()`) could not be translated. `type@resolve()`
+// must compare against the resolved resource's type, not `Reference`.
+// ---------------------------------------------------------------------------
+
+/// `hasMember` sliced by `kind` at `path`, with one slice `x` (min 1) whose ED
+/// carries `ed_type`.
+fn has_member_sliced(kind: &str, path: &str, ed_type: Value) -> Value {
+    observation_profile(vec![
+        json!({ "id": "Observation", "path": "Observation" }),
+        json!({
+            "id": "Observation.hasMember", "path": "Observation.hasMember",
+            "slicing": { "discriminator": [{ "type": kind, "path": path }], "rules": "open" }
+        }),
+        json!({ "id": "Observation.hasMember:x", "path": "Observation.hasMember",
+                "sliceName": "x", "min": 1, "type": [ed_type] }),
+    ])
+}
+
+fn has_member_slices(sd: &Value) -> (Value, Vec<String>) {
+    let conversion = convert_store_backed(sd).expect("profile converts");
+    let schema = serde_json::to_value(&conversion.schema).unwrap();
+    (
+        schema["elements"]["hasMember"]["slicing"]["slices"].clone(),
+        conversion.warnings,
+    )
+}
+
+fn reference_to(targets: &[&str]) -> Value {
+    json!({ "code": "Reference", "targetProfile": targets })
+}
+
+const CORE: &str = "http://hl7.org/fhir/StructureDefinition";
+
+#[test]
+fn a_resolved_type_discriminator_matches_the_target_resource_type() {
+    let sd = has_member_sliced(
+        "type",
+        "resolve()",
+        reference_to(&[&format!("{CORE}/Patient")]),
+    );
+    let (slices, warnings) = has_member_slices(&sd);
+    assert_eq!(
+        slices["x"]["match"],
+        json!({ "type": "type", "value": "Patient", "resolve-ref": true }),
+        "{slices}"
+    );
+    assert_eq!(slices["x"]["min"], 1);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // The declared type feeds the matcher only; the emitted slice is unchanged.
+    assert!(slices["x"].get("schema").is_none(), "{slices}");
+}
+
+#[test]
+fn a_resolved_profile_discriminator_matches_the_target_profile() {
+    let target = "http://example.org/StructureDefinition/vital";
+    let sd = has_member_sliced("profile", "resolve()", reference_to(&[target]));
+    let (slices, warnings) = has_member_slices(&sd);
+    assert_eq!(
+        slices["x"]["match"],
+        json!({ "type": "profile", "value": target, "resolve-ref": true }),
+        "{slices}"
+    );
+    assert_eq!(slices["x"]["min"], 1);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn a_resolved_type_discriminator_is_not_translated_unless_every_target_is_core() {
+    // A profile URL does not name the resource type it constrains, an abstract
+    // type is never an instance's `resourceType`, and no target says nothing.
+    for targets in [
+        vec!["http://example.org/StructureDefinition/us-core-patient".to_string()],
+        vec![
+            format!("{CORE}/Patient"),
+            "http://example.org/StructureDefinition/us-core-patient".to_string(),
+        ],
+        vec![format!("{CORE}/vitalsigns")],
+        vec![format!("{CORE}/DomainResource")],
+        Vec::new(),
+    ] {
+        let refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+        let sd = has_member_sliced("type", "resolve()", reference_to(&refs));
+        let (slices, warnings) = has_member_slices(&sd);
+        assert!(slices["x"].get("match").is_none(), "{targets:?}: {slices}");
+        assert!(slices["x"].get("min").is_none(), "{targets:?}: {slices}");
+        assert!(
+            warnings.iter().any(|w| w.contains("type@resolve()")),
+            "{targets:?}: {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn a_this_type_discriminator_reads_the_slice_root_type() {
+    let sd = has_member_sliced("type", "$this", reference_to(&[&format!("{CORE}/Patient")]));
+    let (slices, _) = has_member_slices(&sd);
+    assert_eq!(
+        slices["x"]["match"],
+        json!({ "type": "type", "value": "Reference" }),
+        "{slices}"
+    );
+    assert_eq!(slices["x"]["min"], 1);
+}
+
+#[test]
+fn a_type_the_engine_cannot_infer_from_json_stays_dormant() {
+    // The engine recognises a Coding, a Reference, a resource, a primitive and
+    // so on from the value's shape, but not an Identifier or a BackboneElement.
+    // A `type` match on one could never hold, and the slice would still enforce
+    // `min` against every instance.
+    for type_code in ["Identifier", "Period", "BackboneElement", "HumanName"] {
+        let sd = has_member_sliced("type", "$this", json!({ "code": type_code }));
+        let (slices, warnings) = has_member_slices(&sd);
+        assert!(slices["x"].get("match").is_none(), "{type_code}: {slices}");
+        assert!(slices["x"].get("min").is_none(), "{type_code}: {slices}");
+        assert!(
+            warnings.iter().any(|w| w.contains("type@$this")),
+            "{type_code}: {warnings:?}"
+        );
+    }
+
+    // The same guard applies below the slice root.
+    let sd = observation_profile(vec![
+        json!({ "id": "Observation", "path": "Observation" }),
+        json!({
+            "id": "Observation.component", "path": "Observation.component",
+            "slicing": { "discriminator": [{ "type": "type", "path": "value" }], "rules": "open" }
+        }),
+        json!({ "id": "Observation.component:a", "path": "Observation.component",
+                "sliceName": "a", "min": 1 }),
+        json!({ "id": "Observation.component:a.value[x]",
+                "path": "Observation.component.value[x]", "type": [{ "code": "Period" }] }),
+    ]);
+    let (slices, _) = component_slices(&sd);
+    assert!(slices["a"].get("match").is_none(), "{slices}");
+    assert!(slices["a"].get("min").is_none(), "{slices}");
+}
+
+#[test]
+fn a_resolved_type_slice_follows_the_resolved_resource() {
+    let sd = has_member_sliced(
+        "type",
+        "resolve()",
+        reference_to(&[&format!("{CORE}/Patient")]),
+    );
+    let observation = |reference: &str| {
+        json!({
+            "resourceType": "Observation",
+            "hasMember": [{ "reference": reference }]
+        })
+    };
+    let patient = json!({ "resourceType": "Patient", "id": "p1" });
+    let other = json!({ "resourceType": "Observation", "id": "o1" });
+
+    // The Reference resolves to a Patient: the slice is filled.
+    assert_eq!(
+        observation_error_kinds_resolving(&sd, &observation("Patient/p1"), vec![patient]),
+        Vec::<String>::new()
+    );
+    // It resolves to something else, or does not resolve: it is not.
+    assert_eq!(
+        observation_error_kinds_resolving(&sd, &observation("Observation/o1"), vec![other]),
+        vec!["slice-cardinality".to_string()]
+    );
+    assert_eq!(
+        observation_error_kinds(&sd, &observation("Patient/p1")),
+        vec!["slice-cardinality".to_string()]
+    );
+}
+
+#[test]
+fn a_resolved_profile_slice_follows_the_resolved_resource() {
+    let target = "http://example.org/StructureDefinition/vital";
+    let sd = has_member_sliced("profile", "resolve()", reference_to(&[target]));
+    let resource = json!({
+        "resourceType": "Observation",
+        "hasMember": [{ "reference": "Patient/p1" }]
+    });
+    let claims = json!({
+        "resourceType": "Patient", "id": "p1", "meta": { "profile": [target] }
+    });
+    let plain = json!({ "resourceType": "Patient", "id": "p1" });
+
+    assert_eq!(
+        observation_error_kinds_resolving(&sd, &resource, vec![claims]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        observation_error_kinds_resolving(&sd, &resource, vec![plain]),
+        vec!["slice-cardinality".to_string()]
+    );
+}
+
+#[test]
+fn several_core_targets_compile_to_any_of() {
+    let sd = has_member_sliced(
+        "type",
+        "resolve()",
+        reference_to(&[&format!("{CORE}/Patient"), &format!("{CORE}/Group")]),
+    );
+    let (slices, warnings) = has_member_slices(&sd);
+    assert_eq!(
+        slices["x"]["match"],
+        json!({ "type": "type", "value": ["Patient", "Group"], "resolve-ref": true }),
+        "{slices}"
+    );
+    assert_eq!(slices["x"]["min"], 1);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // Either target fills the slice; anything else does not.
+    let resource = json!({
+        "resourceType": "Observation",
+        "hasMember": [{ "reference": "Group/g1" }]
+    });
+    let group = json!({ "resourceType": "Group", "id": "g1" });
+    let other = json!({ "resourceType": "Device", "id": "g1" });
+    assert_eq!(
+        observation_error_kinds_resolving(&sd, &resource, vec![group]),
+        Vec::<String>::new()
+    );
+    let device = json!({
+        "resourceType": "Observation",
+        "hasMember": [{ "reference": "Device/g1" }]
+    });
+    assert_eq!(
+        observation_error_kinds_resolving(&sd, &device, vec![other]),
+        vec!["slice-cardinality".to_string()]
+    );
+}
+
+#[test]
+fn several_profiles_compile_to_any_of_and_are_not_cut_to_the_first() {
+    let a = "http://example.org/StructureDefinition/a";
+    let b = "http://example.org/StructureDefinition/b";
+
+    // `profile@resolve()` on `Reference(A | B)`.
+    let sd = has_member_sliced("profile", "resolve()", reference_to(&[a, b]));
+    let (slices, _) = has_member_slices(&sd);
+    assert_eq!(
+        slices["x"]["match"],
+        json!({ "type": "profile", "value": [a, b], "resolve-ref": true }),
+        "{slices}"
+    );
+    // A target claiming only the second profile used to be missed.
+    let resource = json!({
+        "resourceType": "Observation",
+        "hasMember": [{ "reference": "Patient/p1" }]
+    });
+    let claims_b = json!({ "resourceType": "Patient", "id": "p1", "meta": { "profile": [b] } });
+    assert_eq!(
+        observation_error_kinds_resolving(&sd, &resource, vec![claims_b]),
+        Vec::<String>::new()
+    );
+
+    // `profile@$this` on a type that lists two profiles.
+    let sd = has_member_sliced(
+        "profile",
+        "$this",
+        json!({ "code": "Reference", "profile": [a, b] }),
+    );
+    let (slices, _) = has_member_slices(&sd);
+    assert_eq!(
+        slices["x"]["match"],
+        json!({ "type": "profile", "value": [a, b] }),
+        "{slices}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Required-binding `value`/`pattern` discriminators.
+//
+// R5/R6 define `value`/`pattern` as "fixed value, pattern, or required ValueSet
+// binding". FHIR has no `binding` discriminator type, so the binding matcher is
+// reached through `value`/`pattern` when the slice has no constant.
+// ---------------------------------------------------------------------------
+
+const OBSERVATION_CATEGORY_VS: &str = "http://hl7.org/fhir/ValueSet/observation-category";
+
+/// `category` sliced by `kind` at `$this`, one slice `lab` (min 1) whose ED
+/// carries `slice_ed_extra` (a binding, a constant, ...).
+fn category_sliced(kind: &str, slice_ed_extra: Value) -> Value {
+    let mut slice_ed = json!({
+        "id": "Observation.category:lab", "path": "Observation.category",
+        "sliceName": "lab", "min": 1, "type": [{ "code": "CodeableConcept" }]
+    });
+    for (k, v) in slice_ed_extra.as_object().unwrap() {
+        slice_ed[k] = v.clone();
+    }
+    observation_profile(vec![
+        json!({ "id": "Observation", "path": "Observation" }),
+        json!({
+            "id": "Observation.category", "path": "Observation.category",
+            "slicing": { "discriminator": [{ "type": kind, "path": "$this" }], "rules": "open" }
+        }),
+        slice_ed,
+    ])
+}
+
+fn category_slices(sd: &Value) -> (Value, Vec<String>) {
+    let conversion = convert_store_backed(sd).expect("profile converts");
+    let schema = serde_json::to_value(&conversion.schema).unwrap();
+    (
+        schema["elements"]["category"]["slicing"]["slices"].clone(),
+        conversion.warnings,
+    )
+}
+
+fn required_category_binding() -> Value {
+    json!({ "binding": { "strength": "required", "valueSet": OBSERVATION_CATEGORY_VS } })
+}
+
+#[test]
+fn a_required_binding_discriminates_a_value_or_pattern_slice() {
+    for kind in ["value", "pattern"] {
+        let (slices, warnings) =
+            category_slices(&category_sliced(kind, required_category_binding()));
+        assert_eq!(
+            slices["lab"]["match"],
+            json!({ "type": "binding", "value": OBSERVATION_CATEGORY_VS }),
+            "{kind}: {slices}"
+        );
+        assert_eq!(slices["lab"]["min"], json!(1), "{kind}");
+        assert!(warnings.is_empty(), "{kind}: {warnings:?}");
+    }
+}
+
+#[test]
+fn a_binding_weaker_than_required_does_not_discriminate() {
+    let sd = category_sliced(
+        "value",
+        json!({ "binding": { "strength": "extensible", "valueSet": OBSERVATION_CATEGORY_VS } }),
+    );
+    let (slices, warnings) = category_slices(&sd);
+    assert!(slices["lab"].get("match").is_none(), "{slices}");
+    assert!(slices["lab"].get("min").is_none(), "{slices}");
+    assert!(warnings.iter().any(|w| w.contains("'lab'")), "{warnings:?}");
+}
+
+#[test]
+fn a_discriminator_type_the_converter_does_not_know_stays_dormant() {
+    // `position` (R5/R6) is real FHIR but not translated; the other is not a
+    // FHIR type at all. Both take the same path: no matcher, no `min`, a warning.
+    for kind in ["position", "no-such-discriminator-type"] {
+        let (slices, warnings) =
+            category_slices(&category_sliced(kind, required_category_binding()));
+        assert!(slices["lab"].get("match").is_none(), "{kind}: {slices}");
+        assert!(slices["lab"].get("min").is_none(), "{kind}: {slices}");
+        assert!(
+            warnings.iter().any(|w| w.contains("'lab'")),
+            "{kind}: {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn a_constant_wins_over_a_binding_on_the_same_slice() {
+    let mut extra = required_category_binding();
+    extra["patternCodeableConcept"] = json!({
+        "coding": [{ "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                     "code": "laboratory" }]
+    });
+    let (slices, _) = category_slices(&category_sliced("pattern", extra));
+    assert_eq!(slices["lab"]["match"]["type"], json!("pattern"), "{slices}");
+}
+
+#[cfg(feature = "R4")]
+#[test]
+fn a_required_binding_slice_counts_the_items_in_the_value_set() {
+    use helios_fhir::FhirVersion;
+    let sd = category_sliced("value", required_category_binding());
+    let category = |code: &str| {
+        json!({
+            "resourceType": "Observation",
+            "category": [{ "coding": [{
+                "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                "code": code
+            }] }]
+        })
+    };
+    let kinds = |resource: &Value, version| {
+        observation_error_kinds_with(&sd, resource, Vec::new(), version)
+    };
+    // The value set is expanded from the embedded core pack.
+    assert_eq!(
+        kinds(&category("laboratory"), Some(FhirVersion::R4)),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        kinds(&category("not-in-the-value-set"), Some(FhirVersion::R4)),
+        vec!["slice-cardinality".to_string()]
+    );
+    // With no pack to expand it, the canonical alone puts nothing in the slice.
+    assert_eq!(
+        kinds(&category("laboratory"), None),
+        vec!["slice-cardinality".to_string()]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Store-backed matchers are off by default.
+//
+// `resolve()` needs the referenced resource and a required binding needs a
+// ValueSet expansion. Neither is in the resource, so unless the caller opts in
+// (and supplies `resolution_resources` / a terminology source) the slice stays
+// dormant: no matcher, no `min`, a warning.
+// ---------------------------------------------------------------------------
+
+fn dormant_slices(sd: &Value, element: &str) -> (Value, Vec<String>) {
+    let conversion = convert(sd).expect("profile converts");
+    let schema = serde_json::to_value(&conversion.schema).unwrap();
+    (
+        schema["elements"][element]["slicing"]["slices"].clone(),
+        conversion.warnings,
+    )
+}
+
+#[test]
+fn a_resolve_discriminator_is_dormant_unless_store_backed_matchers_are_on() {
+    for (kind, path) in [("type", "resolve()"), ("profile", "resolve()")] {
+        let sd = has_member_sliced(
+            kind,
+            path,
+            json!({ "code": "Reference",
+                    "targetProfile": ["http://hl7.org/fhir/StructureDefinition/Patient"] }),
+        );
+        let (slices, warnings) = dormant_slices(&sd, "hasMember");
+        assert!(slices["x"].get("match").is_none(), "{kind}: {slices}");
+        assert!(slices["x"].get("min").is_none(), "{kind}: {slices}");
+        assert!(
+            warnings.iter().any(|w| w.contains("'x'")),
+            "{kind}: {warnings:?}"
+        );
+        // Opting in restores the matcher.
+        let (slices, _) = has_member_slices(&sd);
+        assert_eq!(slices["x"]["match"]["resolve-ref"], json!(true), "{kind}");
+        assert_eq!(slices["x"]["min"], json!(1), "{kind}");
+    }
+}
+
+#[test]
+fn a_required_binding_discriminator_is_dormant_unless_store_backed_matchers_are_on() {
+    let sd = category_sliced("value", required_category_binding());
+    let (slices, warnings) = dormant_slices(&sd, "category");
+    assert!(slices["lab"].get("match").is_none(), "{slices}");
+    assert!(slices["lab"].get("min").is_none(), "{slices}");
+    assert!(warnings.iter().any(|w| w.contains("'lab'")), "{warnings:?}");
+    // Opting in restores the binding matcher.
+    let (slices, _) = category_slices(&sd);
+    assert_eq!(slices["lab"]["match"]["type"], json!("binding"));
+    assert_eq!(slices["lab"]["min"], json!(1));
+}
+
+#[test]
+fn a_resolve_discriminator_mixed_with_others_keeps_the_whole_slice_dormant() {
+    // One unevaluable discriminator makes the AND unevaluable; the slice must
+    // not match on the others alone.
+    let mut sd = has_member_sliced("type", "resolve()", json!({ "code": "Reference" }));
+    sd["differential"]["element"][1]["slicing"]["discriminator"] = json!([
+        { "type": "type", "path": "resolve()" },
+        { "type": "exists", "path": "reference" }
+    ]);
+    let (slices, _) = dormant_slices(&sd, "hasMember");
+    assert!(slices["x"].get("match").is_none(), "{slices}");
+    assert!(slices["x"].get("min").is_none(), "{slices}");
+}
+
+#[test]
+fn the_binding_and_resolve_flags_are_independent() {
+    let only = |resolve_matchers, binding_matchers| ConvertOptions {
+        resolve_matchers,
+        binding_matchers,
+    };
+    let slices_of = |sd: &Value, options: ConvertOptions, element: &str| {
+        let schema = convert_with(sd, &options).expect("converts").schema;
+        serde_json::to_value(schema).unwrap()["elements"][element]["slicing"]["slices"].clone()
+    };
+
+    // Binding on, resolve off: a required-binding slice matches, a resolve()
+    // slice stays dormant.
+    let binding = category_sliced("value", required_category_binding());
+    let slices = slices_of(&binding, only(false, true), "category");
+    assert_eq!(slices["lab"]["match"]["type"], json!("binding"), "{slices}");
+    let resolve = has_member_sliced(
+        "type",
+        "resolve()",
+        json!({ "code": "Reference",
+        "targetProfile": ["http://hl7.org/fhir/StructureDefinition/Patient"] }),
+    );
+    let slices = slices_of(&resolve, only(false, true), "hasMember");
+    assert!(slices["x"].get("match").is_none(), "{slices}");
+    assert!(slices["x"].get("min").is_none(), "{slices}");
+
+    // Resolve on, binding off: the other way round.
+    let slices = slices_of(&resolve, only(true, false), "hasMember");
+    assert_eq!(slices["x"]["match"]["resolve-ref"], json!(true), "{slices}");
+    let slices = slices_of(&binding, only(true, false), "category");
+    assert!(slices["lab"].get("match").is_none(), "{slices}");
+    assert!(slices["lab"].get("min").is_none(), "{slices}");
 }
