@@ -103,10 +103,27 @@ fn body_too_large(max_body_size: usize) -> RestError {
 
 struct RestPatchValidator<'a> {
     validation: &'a crate::validation::ValidationService,
+    default_fhir_version: FhirVersion,
 }
 
 #[async_trait::async_trait]
 impl PatchCandidateValidator for RestPatchValidator<'_> {
+    fn prepare_patch_candidate(
+        &self,
+        version: FhirVersion,
+        resource_type: &str,
+        current: &Value,
+        candidate: &mut Value,
+    ) {
+        super::subscription_activation::apply_with_default(
+            self.default_fhir_version,
+            version,
+            resource_type,
+            candidate,
+            Some(current),
+        );
+    }
+
     async fn validate_patch_candidate(
         &self,
         tenant: &helios_persistence::tenant::TenantContext,
@@ -930,7 +947,7 @@ where
         let Some(resource) = entry.resource.as_mut() else {
             continue;
         };
-        let (resource_type, _) =
+        let (resource_type, id) =
             parse_request_url(&entry.url).map_err(|e| RestError::InvalidElementValue {
                 message: format!("Entry {}: {}", index, e),
             })?;
@@ -938,6 +955,25 @@ where
             .validation()
             .prepare_write(tenant.tenant_id(), fhir_version, &resource_type, resource)
             .await?;
+        if entry.method == BundleMethod::Put && entry.criteria.is_none() && !id.is_empty() {
+            super::subscription_activation::apply_to_update(
+                state,
+                tenant.context(),
+                fhir_version,
+                &resource_type,
+                &id,
+                resource,
+            )
+            .await;
+        } else {
+            super::subscription_activation::apply(
+                state,
+                fhir_version,
+                &resource_type,
+                resource,
+                None,
+            );
+        }
     }
 
     // Sort by processing order: DELETE -> POST -> PUT/PATCH -> GET
@@ -956,6 +992,7 @@ where
     // Call the persistence layer
     let patch_validator = RestPatchValidator {
         validation: state.validation(),
+        default_fhir_version: state.config().default_fhir_version,
     };
     let result = state
         .storage()
@@ -1629,6 +1666,13 @@ where
             {
                 return entry_failure(e);
             }
+            super::subscription_activation::apply(
+                state,
+                fhir_version,
+                &resource_type,
+                &mut resource,
+                None,
+            );
 
             // Conditional create. The criteria are passed verbatim, as the
             // resource endpoint passes its `If-None-Exist` header and as the
@@ -1765,6 +1809,13 @@ where
                     // validator's own multi-issue outcome, verbatim (#504).
                     return entry_failure(e);
                 }
+                super::subscription_activation::apply(
+                    state,
+                    fhir_version,
+                    &resource_type,
+                    &mut resource,
+                    None,
+                );
 
                 return match state
                     .storage()
@@ -1869,6 +1920,15 @@ where
             {
                 return entry_failure(e);
             }
+            super::subscription_activation::apply_to_update(
+                state,
+                tenant.context(),
+                fhir_version,
+                &resource_type,
+                &id,
+                &mut resource,
+            )
+            .await;
 
             // With a held `ifMatch` the write is a compare-and-swap against the
             // row the precondition was evaluated on, as `handlers::update`
@@ -2172,7 +2232,15 @@ where
 
     let validator = RestPatchValidator {
         validation: state.validation(),
+        default_fhir_version: state.config().default_fhir_version,
     };
+    let mut candidate = candidate;
+    validator.prepare_patch_candidate(
+        current.fhir_version(),
+        resource_type,
+        current.content(),
+        &mut candidate,
+    );
     if let Err(outcome) = validator
         .validate_patch_candidate(
             tenant.context(),

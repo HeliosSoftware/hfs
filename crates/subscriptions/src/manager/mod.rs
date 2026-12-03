@@ -1223,6 +1223,96 @@ fn extract_channel_config(
     }
 }
 
+/// Stores a client-written `status: active` as `requested`, so the engine runs
+/// the activation handshake before anything is delivered (#3022).
+///
+/// Only the server moves a Subscription to `active`. A client write keeps
+/// `active` only when it replaces `previous`, a stored `active` Subscription,
+/// and leaves the channel the handshake was sent over unchanged (see
+/// [`same_handshake_channel`]). The channel is compared under `fhir_version`
+/// and under the versions startup rehydration infers from either document's
+/// shape, so a document that reads differently after a restart cannot keep
+/// `active` either.
+///
+/// Returns whether the status was rewritten.
+pub fn require_activation_handshake(
+    incoming: &mut serde_json::Value,
+    previous: Option<&serde_json::Value>,
+    fhir_version: FhirVersion,
+    default_version: FhirVersion,
+) -> bool {
+    if status_code(incoming) != Some(SubscriptionStatusCode::Active) {
+        return false;
+    }
+    let keeps_active = previous.is_some_and(|previous| {
+        status_code(previous) == Some(SubscriptionStatusCode::Active)
+            && [
+                fhir_version,
+                crate::rehydrate::infer_fhir_version(incoming, default_version),
+                crate::rehydrate::infer_fhir_version(previous, default_version),
+            ]
+            .into_iter()
+            .all(|version| same_handshake_channel(previous, incoming, version))
+    });
+    if keeps_active {
+        return false;
+    }
+    let Some(object) = incoming.as_object_mut() else {
+        return false;
+    };
+    object.insert(
+        "status".to_string(),
+        serde_json::Value::String(SubscriptionStatusCode::Requested.as_fhir_str().to_string()),
+    );
+    true
+}
+
+fn status_code(resource: &serde_json::Value) -> Option<SubscriptionStatusCode> {
+    resource
+        .get("status")
+        .and_then(|v| v.as_str())
+        .and_then(SubscriptionStatusCode::from_fhir_str)
+}
+
+/// Whether two Subscriptions name the same handshake channel under
+/// `fhir_version`: the fields the handshake request is built from and judged
+/// on. The channel type picks the transport, the endpoint the receiver, the
+/// headers and payload MIME type the request it accepted, and the payload
+/// content what later notifications carry (a rest-hook `full-resource` channel
+/// also requires HTTPS). A channel that cannot be read never matches.
+fn same_handshake_channel(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    fhir_version: FhirVersion,
+) -> bool {
+    fn key(
+        channel: &ChannelConfig,
+    ) -> (
+        &ChannelType,
+        Option<&str>,
+        Option<&str>,
+        PayloadContent,
+        Vec<&str>,
+    ) {
+        let mut headers: Vec<&str> = channel.headers.iter().map(String::as_str).collect();
+        headers.sort_unstable();
+        (
+            &channel.channel_type,
+            channel.endpoint.as_deref(),
+            channel.payload_mime_type.as_deref(),
+            channel.payload_content,
+            headers,
+        )
+    }
+    match (
+        extract_channel_config(a, fhir_version),
+        extract_channel_config(b, fhir_version),
+    ) {
+        (Ok(a), Ok(b)) => key(&a) == key(&b),
+        _ => false,
+    }
+}
+
 /// Extract filter criteria strings from a Subscription resource.
 fn extract_filter_criteria(resource: &serde_json::Value, fhir_version: FhirVersion) -> Vec<String> {
     match fhir_version {
@@ -2989,5 +3079,153 @@ pub(crate) mod tests {
             .expect("register");
         assert_eq!(sub.status, SubscriptionStatusCode::EnteredInError);
         assert!(sub.status.is_terminal());
+    }
+
+    mod activation_handshake {
+        use super::*;
+
+        fn with_status(mut resource: serde_json::Value, status: &str) -> serde_json::Value {
+            resource["status"] = json!(status);
+            resource
+        }
+
+        fn require(
+            incoming: &mut serde_json::Value,
+            previous: Option<&serde_json::Value>,
+            version: FhirVersion,
+        ) -> bool {
+            require_activation_handshake(incoming, previous, version, version)
+        }
+
+        #[test]
+        fn a_client_written_active_with_nothing_stored_is_requested() {
+            let mut incoming = with_status(default_subscription_json(), "active");
+            assert!(require(&mut incoming, None, FhirVersion::default()));
+            assert_eq!(incoming["status"], "requested");
+        }
+
+        #[test]
+        fn other_statuses_are_stored_as_written() {
+            let previous = with_status(default_subscription_json(), "active");
+            for status in ["requested", "error", "off", "entered-in-error"] {
+                let mut incoming = with_status(default_subscription_json(), status);
+                assert!(!require(&mut incoming, None, FhirVersion::default()));
+                assert!(!require(
+                    &mut incoming,
+                    Some(&previous),
+                    FhirVersion::default()
+                ));
+                assert_eq!(incoming["status"], status);
+            }
+        }
+
+        #[test]
+        fn an_active_subscription_whose_channel_is_unchanged_stays_active() {
+            let previous = with_status(default_subscription_json(), "active");
+            let mut incoming = previous.clone();
+            incoming["reason"] = json!("renamed");
+            assert!(!require(
+                &mut incoming,
+                Some(&previous),
+                FhirVersion::default()
+            ));
+            assert_eq!(incoming["status"], "active");
+        }
+
+        #[test]
+        fn a_subscription_that_is_not_active_yet_is_requested() {
+            for status in ["requested", "error", "off"] {
+                let previous = with_status(default_subscription_json(), status);
+                let mut incoming = with_status(default_subscription_json(), "active");
+                assert!(
+                    require(&mut incoming, Some(&previous), FhirVersion::default()),
+                    "{status}"
+                );
+                assert_eq!(incoming["status"], "requested");
+            }
+        }
+
+        #[cfg(feature = "R4")]
+        #[test]
+        fn a_backport_channel_change_is_requested() {
+            let previous = with_status(r4_subscription_json(), "active");
+            let changes: [fn(&mut serde_json::Value); 5] = [
+                |r| r["channel"]["endpoint"] = json!("https://other.example/hook"),
+                |r| r["channel"]["type"] = json!("message"),
+                |r| r["channel"]["header"] = json!(["Authorization: Bearer other"]),
+                |r| r["channel"]["payload"] = json!("application/fhir+xml"),
+                |r| r["extension"][1]["valueCode"] = json!("full-resource"),
+            ];
+            for change in changes {
+                let mut incoming = previous.clone();
+                change(&mut incoming);
+                assert!(require(&mut incoming, Some(&previous), FhirVersion::R4));
+                assert_eq!(incoming["status"], "requested", "{incoming}");
+            }
+
+            let mut unchanged = previous.clone();
+            unchanged["extension"][2]["valueUnsignedInt"] = json!(120);
+            assert!(!require(&mut unchanged, Some(&previous), FhirVersion::R4));
+        }
+
+        #[cfg(any(feature = "R4B", feature = "R5", feature = "R6"))]
+        #[test]
+        fn a_native_channel_change_is_requested() {
+            let previous = json!({
+                "resourceType": "Subscription", "id": "sub-1", "status": "active",
+                "topic": "http://example.org/topic/encounter-start",
+                "channelType": {
+                    "system": "http://terminology.hl7.org/CodeSystem/subscription-channel-type",
+                    "code": "rest-hook"
+                },
+                "endpoint": "https://example.com/webhook",
+                "contentType": "application/fhir+json", "content": "id-only",
+                "heartbeatPeriod": 60,
+                "parameter": [
+                    {"name": "Authorization", "value": "Bearer a"},
+                    {"name": "X-Trace", "value": "1"}
+                ]
+            });
+            let version = non_r4_test_version();
+            let changes: [fn(&mut serde_json::Value); 5] = [
+                |r| r["endpoint"] = json!("https://other.example/hook"),
+                |r| r["channelType"]["code"] = json!("message"),
+                |r| r["parameter"][0]["value"] = json!("Bearer b"),
+                |r| r["contentType"] = json!("application/fhir+xml"),
+                |r| r["content"] = json!("full-resource"),
+            ];
+            for change in changes {
+                let mut incoming = previous.clone();
+                change(&mut incoming);
+                assert!(require(&mut incoming, Some(&previous), version));
+                assert_eq!(incoming["status"], "requested", "{incoming}");
+            }
+
+            let mut unchanged = previous.clone();
+            unchanged["heartbeatPeriod"] = json!(120);
+            unchanged["parameter"] = json!([
+                {"name": "X-Trace", "value": "1"},
+                {"name": "Authorization", "value": "Bearer a"}
+            ]);
+            assert!(!require(&mut unchanged, Some(&previous), version));
+            assert_eq!(unchanged["status"], "active");
+        }
+
+        /// A backport-shaped document written under a native version reads no
+        /// channel under that version, but rehydration reads it as R4.
+        #[cfg(all(feature = "R4", any(feature = "R4B", feature = "R5", feature = "R6")))]
+        #[test]
+        fn the_channel_is_compared_as_rehydration_reads_it() {
+            let previous = with_status(r4_subscription_json(), "active");
+            let mut incoming = previous.clone();
+            incoming["channel"]["endpoint"] = json!("https://other.example/hook");
+            assert!(require_activation_handshake(
+                &mut incoming,
+                Some(&previous),
+                non_r4_test_version(),
+                FhirVersion::R4,
+            ));
+            assert_eq!(incoming["status"], "requested");
+        }
     }
 }
