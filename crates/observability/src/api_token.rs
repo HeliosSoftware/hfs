@@ -79,7 +79,7 @@ pub async fn require(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if open_paths.iter().any(|open| *open == path) || token.admits(request.headers()) {
+    if open_paths.contains(&path) || token.admits(request.headers()) {
         return next.run(request).await;
     }
     unauthorized()
