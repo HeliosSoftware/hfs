@@ -321,8 +321,10 @@ mod tests {
             "c": {"reference": "https://hfs.example/fhir-other/Patient/prefix"},
             "d": {"reference": "Patient/relative"}
         });
-        let mut refs =
-            collect_missing_references_under(&[obs.clone()], Some("https://hfs.example/fhir/"));
+        let mut refs = collect_missing_references_under(
+            std::slice::from_ref(&obs),
+            Some("https://hfs.example/fhir/"),
+        );
         refs.sort();
         assert_eq!(
             refs,
