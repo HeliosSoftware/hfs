@@ -1019,6 +1019,21 @@ where
                 if let Some((resource_type, live_delta, notice)) =
                     transaction_entry_write(entry, result)
                 {
+                    if let Some(notice) = notice.as_ref().filter(|_| {
+                        matches!(
+                            result.effect,
+                            BundleEntryEffect::Created | BundleEntryEffect::Updated
+                        )
+                    }) {
+                        super::subscription_authority::record_writer(
+                            state,
+                            tenant.context(),
+                            &resource_type,
+                            &notice.resource_id,
+                            principal,
+                        )
+                        .await;
+                    }
                     super::write_event::report(
                         state,
                         tenant.context(),
@@ -1651,6 +1666,14 @@ where
                     .await
                 {
                     Ok(ConditionalCreateResult::Created(stored)) => {
+                        super::subscription_authority::record_writer(
+                            state,
+                            tenant.context(),
+                            &resource_type,
+                            stored.id(),
+                            principal,
+                        )
+                        .await;
                         // Announced like the unconditional POST below (#862).
                         super::write_event::report(
                             state,
@@ -1689,6 +1712,14 @@ where
                 .await
             {
                 Ok(stored) => {
+                    super::subscription_authority::record_writer(
+                        state,
+                        tenant.context(),
+                        &resource_type,
+                        stored.id(),
+                        principal,
+                    )
+                    .await;
                     // A Bundle write reaches subscribers just as a direct
                     // `POST` does (#1023).
                     super::write_event::report(
@@ -1780,6 +1811,14 @@ where
                     .await
                 {
                     Ok(ConditionalUpdateResult::Updated(stored)) => {
+                        super::subscription_authority::record_writer(
+                            state,
+                            tenant.context(),
+                            &resource_type,
+                            stored.id(),
+                            principal,
+                        )
+                        .await;
                         // Announced like the unconditional PUT below (#862).
                         super::write_event::report(
                             state,
@@ -1798,6 +1837,14 @@ where
                         conditional_update_entry(stored)
                     }
                     Ok(ConditionalUpdateResult::Created(stored)) => {
+                        super::subscription_authority::record_writer(
+                            state,
+                            tenant.context(),
+                            &resource_type,
+                            stored.id(),
+                            principal,
+                        )
+                        .await;
                         // The upsert created: announced as a create (#862).
                         super::write_event::report(
                             state,
@@ -1896,6 +1943,14 @@ where
             };
             match written {
                 Ok((stored, created)) => {
+                    super::subscription_authority::record_writer(
+                        state,
+                        tenant.context(),
+                        &resource_type,
+                        stored.id(),
+                        principal,
+                    )
+                    .await;
                     super::write_event::report(
                         state,
                         tenant.context(),
@@ -2193,6 +2248,14 @@ where
         Err(error) => return entry_storage_failure(error),
     };
     *audit_target = Some(AuditTarget::from_stored(&stored));
+    super::subscription_authority::record_writer(
+        state,
+        tenant.context(),
+        resource_type,
+        stored.id(),
+        principal,
+    )
+    .await;
     super::write_event::report(
         state,
         tenant.context(),

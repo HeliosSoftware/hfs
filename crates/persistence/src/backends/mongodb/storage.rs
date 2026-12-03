@@ -2895,6 +2895,13 @@ impl ResourceStorage for MongoBackend {
         ))
     }
 
+    fn subscription_authority_store(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::core::subscription_authority::SubscriptionAuthorityStore>>
+    {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+
     fn sof_runner(&self) -> Option<std::sync::Arc<dyn crate::core::sof_runner::SofRunner>> {
         use crate::sof::in_process::{InProcessSofRunner, ResourceScan};
         use crate::sof::mongodb::MongoInDbRunner;
@@ -3844,6 +3851,8 @@ impl ResourceStorage for MongoBackend {
             .or_query_error("purge delete (secondary_sync_failures)")?;
         // SQL query terminology relations are tenant-keyed documents (#2185).
         self.purge_tenant_sof_terminology(id).await?;
+        // The recorded authority of the tenant's Subscription writers (#3021).
+        self.purge_tenant_subscription_authority(id).await?;
         // The tenant's `tuple_code` completeness markers (`search_layout`).
         self.purge_composite_tuple_markers(&db, id).await?;
         // Per-user settings are keyed by user, not tenant, so the deletes above

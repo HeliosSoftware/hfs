@@ -117,6 +117,49 @@ pub struct SubscriptionConfig {
     /// reference only, never the resource body). The history is in memory, like
     /// the event counter, and is empty after a restart. `0` disables it.
     pub event_history_size: usize,
+
+    /// How long a Subscription keeps delivering after the last client write
+    /// that recorded its writer's authority (#3021). Once the record is
+    /// older, the next handshake or notification turns the Subscription
+    /// `off` instead. `None` (the default) never stops a Subscription for
+    /// the age of its record (`HFS_SUBSCRIPTION_MAX_AUTHORITY_AGE_SECS`).
+    pub max_authority_age: Option<Duration>,
+
+    /// What [`Self::max_authority_age`] does to a Subscription with no
+    /// recorded authority (`HFS_SUBSCRIPTION_UNRECORDED_AUTHORITY`).
+    pub unrecorded_authority: UnrecordedAuthority,
+}
+
+/// What happens, when a maximum authority age is set, to a Subscription whose
+/// writer's authority was never recorded: one stored before records existed,
+/// written without authentication, or written by a path that records none
+/// (such as `$bulk-submit`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UnrecordedAuthority {
+    /// Keep delivering.
+    #[default]
+    Keep,
+    /// Turn it `off` at its next handshake or notification.
+    Stop,
+}
+
+impl UnrecordedAuthority {
+    /// Parses `keep` or `stop`, ignoring case and surrounding whitespace.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "keep" => Some(Self::Keep),
+            "stop" => Some(Self::Stop),
+            _ => None,
+        }
+    }
+
+    /// The setting's value: `keep` or `stop`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Stop => "stop",
+        }
+    }
 }
 
 /// FHIR Messaging channel configuration.
@@ -171,6 +214,8 @@ impl Default for SubscriptionConfig {
             status_write_timeout: Duration::from_secs(5),
             status_write_concurrency: 4,
             event_history_size: 100,
+            max_authority_age: None,
+            unrecorded_authority: UnrecordedAuthority::Keep,
         }
     }
 }

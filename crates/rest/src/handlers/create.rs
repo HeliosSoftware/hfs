@@ -192,6 +192,14 @@ where
                     terminology,
                 )
                 .await;
+                super::subscription_authority::record_writer(
+                    &state,
+                    tenant.context(),
+                    &resource_type,
+                    stored.id(),
+                    principal.as_ref().map(|p| &p.0),
+                )
+                .await;
                 // A conditional create that created announces like the
                 // unconditional one (#862). The `Exists` arm below wrote
                 // nothing and reports nothing.
@@ -294,6 +302,14 @@ where
         tenant.context(),
         stored.id(),
         terminology,
+    )
+    .await;
+    super::subscription_authority::record_writer(
+        &state,
+        tenant.context(),
+        &resource_type,
+        stored.id(),
+        principal.as_ref().map(|p| &p.0),
     )
     .await;
     super::write_event::report(

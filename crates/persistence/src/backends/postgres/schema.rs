@@ -15,7 +15,7 @@ use crate::error::{BackendError, StorageResult};
 ///
 /// A build refuses to start on a database that records a newer version, and
 /// never lowers the recorded one (#2367).
-pub const SCHEMA_VERSION: i32 = 57;
+pub const SCHEMA_VERSION: i32 = 58;
 
 /// Advisory-lock key serializing schema migration across HFS instances sharing
 /// one database. Arbitrary but must stay stable across releases.
@@ -600,6 +600,7 @@ async fn migrate_schema(
             // Same shape as v55: column, batched backfill, concurrent indexes.
             55 => migrate_v55_to_v56(client, fresh).await?,
             56 => migrate_v56_to_v57(client).await?,
+            57 => migrate_v57_to_v58(client).await?,
             _ => {
                 return Err(pg_error(format!("Unknown schema version: {}", version)));
             }
@@ -623,6 +624,17 @@ async fn migrate_v56_to_v57(client: &deadpool_postgres::Client) -> StorageResult
         )
         .await
         .map_err(|e| pg_error(format!("Migration v56->v57 failed: {e}")))?;
+    Ok(())
+}
+
+/// v57 -> v58 (#3021): `subscription_authority`, the authority of each
+/// Subscription's last writer, kept outside the resource so no client write
+/// can change it.
+async fn migrate_v57_to_v58(client: &deadpool_postgres::Client) -> StorageResult<()> {
+    client
+        .batch_execute(super::subscription_authority::CREATE_TABLE_SQL)
+        .await
+        .map_err(|e| pg_error(format!("Migration v57->v58 failed: {e}")))?;
     Ok(())
 }
 
@@ -7993,7 +8005,7 @@ mod postgres_integration_migrations {
             .await
             .expect("migrate v54 to v55");
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 57);
+        assert_eq!(SCHEMA_VERSION, 58);
         for (i, vector) in vectors.iter().enumerate() {
             let got: Option<String> = client
                 .query_one(
@@ -8160,7 +8172,7 @@ mod postgres_integration_migrations {
             .await
             .expect("migrate v55 to v56");
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 57);
+        assert_eq!(SCHEMA_VERSION, 58);
 
         async fn assert_state(client: &deadpool_postgres::Client) {
             {
@@ -9991,7 +10003,7 @@ mod postgres_integration_migrations {
             "CREATE INDEX injection did not outlast the session timeout: {elapsed:?}"
         );
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 57);
+        assert_eq!(SCHEMA_VERSION, 58);
         assert_eq!(
             live_tenant_count_index_state(&client).await.unwrap(),
             Some(true)

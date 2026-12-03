@@ -37,6 +37,8 @@ Use this when working in `helios-subscriptions`, the FHIR topic-based Subscripti
 | `HFS_SUBSCRIPTION_REHYDRATE_HANDSHAKE` | Re-run activation for stored `requested`/`error` subscriptions (default `true`) |
 | `HFS_SUBSCRIPTION_REHYDRATE_HANDSHAKE_CONCURRENCY` | Cap on concurrent startup handshakes (default `8`) |
 | `HFS_SUBSCRIPTION_REHYDRATE_BATCH_SIZE` | Resources fetched per storage round-trip during rehydration (default `500`) |
+| `HFS_SUBSCRIPTION_MAX_AUTHORITY_AGE_SECS` | Turn a Subscription `off` once its writer's recorded authority is older than this (unset/`0`: off, the default) |
+| `HFS_SUBSCRIPTION_UNRECORDED_AUTHORITY` | With a maximum age set, `keep` (default) or `stop` Subscriptions with no recorded authority |
 
 Exact defaults are read in `crates/rest/src/lib.rs` and `crates/subscriptions/src/config.rs`.
 
@@ -71,6 +73,12 @@ Things to know when working here:
   an absolute subscription reference plus id-only entries for the requested
   `eventsSinceNumber`/`eventsUntilNumber` range; an invalid range is `400` + `OperationOutcome`,
   but `eventsSinceNumber` past the latest event (polling) is `200` with no events.
+
+## Writer authority (issue #3021)
+
+- Every authenticated Subscription create/update (direct, conditional, batch and transaction) calls `handlers::subscription_authority::record_writer` in `helios-rest` after the commit and **before** `write_event::report`, so the engine never acts on a write before its record exists. Add the call to any new Subscription write path.
+- The record (`SubscriptionAuthority`: subject, issuer, client id, Search scopes, token `exp`, `recorded_at`) lives in a per-backend side store, `ResourceStorage::subscription_authority_store()` (SQLite `subscription_authority` v51, PostgreSQL v58, MongoDB collection, S3 objects; composites delegate to the primary). The contract suite is `crates/persistence/tests/common/subscription_authority_suite.rs`.
+- The engine reads it in `engine/authority.rs` (`authority_admits`) before each handshake and notification, only when `max_authority_age` is set, and turns a lapsed Subscription `off` through `transition_status`. It removes the record on a delete notice or purge (`forget_authority`, bounded by the event time).
 
 ## Key API
 
