@@ -12,7 +12,8 @@ Use this when working in `helios-sof`, `sof-cli`, `sof-server`, or ViewDefinitio
 | Variable | Default | Description |
 |---|---|---|
 | `SOF_SERVER_PORT` | `8080` | Server port |
-| `SOF_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `SOF_SERVER_HOST` | `127.0.0.1` | Host to bind. A non-loopback bind logs a startup warning unless `SOF_SERVER_API_TOKEN` is set |
+| `SOF_SERVER_API_TOKEN` | none | Shared bearer token (`--api-token`). When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>`, else `401` with `WWW-Authenticate: Bearer` and an OperationOutcome; CORS preflights still answered. Unset or empty: every route open. Compared in constant time, never logged (`helios_observability::api_token`) |
 | `SOF_LOG_LEVEL` | `info` | Log level |
 | `SOF_MAX_BODY_SIZE` | `10485760` | Max request body size in bytes, applied after decompression |
 | `SOF_REQUEST_TIMEOUT` | `30` | Request timeout in seconds |

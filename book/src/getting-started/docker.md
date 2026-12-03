@@ -70,7 +70,9 @@ Other servers: same steps, no `data/`, e.g. `--build-arg BINARY_NAME=sof-server`
 > the only writable directory; the image already puts the HTS database and
 > export output there. The `hts`, `sof-server` and `fhirpath-server` images
 > authenticate no caller: publish their ports only to a private network or
-> behind a proxy that does. To get a shell, build with the
+> behind a proxy that does. `sof-server` and `fhirpath-server` can require a
+> bearer token on every route but `/health` and `/metrics`: set
+> `SOF_SERVER_API_TOKEN` or `FHIRPATH_SERVER_API_TOKEN`. To get a shell, build with the
 > `gcr.io/distroless/cc-debian13:debug` base and run `--entrypoint sh`.
 
 Set `HFS_BASE_URL` to the address used outside the container. For a TLS proxy
