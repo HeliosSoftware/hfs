@@ -32,6 +32,15 @@ name: Release build
 #
 # A pull request that changes this file or the smoke script runs it, all
 # four legs, to try the change before a tag does.
+#
+# Runners (#2743): a tag build runs every leg on agents that also carry the
+# `release` label. Those agents must be registered for release jobs only and
+# never run pull-request jobs, so nothing a pull request compiled can be left
+# in their toolchains, tool cache or registry. A pull request that runs this file
+# uses `pr_runner`, the shared pool, and never asks for `release`. Downloaded
+# tools are unpacked fresh on every run from an archive checked against the
+# sha256 pinned below, and the cargo subcommands are installed into the job's
+# temp dir rather than reused from ~/.cargo/bin.
 
 on:
   workflow_call:
@@ -63,7 +72,7 @@ env:
 jobs:
   build:
     name: Build (${{ matrix.os }}, ${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.event_name == 'pull_request' && matrix.pr_runner || matrix.runner }}
     timeout-minutes: 1440
     env:
       # Release-mode rustc processes are far larger than dev ones, ~17.5 GB
@@ -75,7 +84,8 @@ jobs:
       matrix:
         include:
           - os: Linux-x86
-            runner: [self-hosted, Linux]
+            runner: [self-hosted, Linux, release]
+            pr_runner: [self-hosted, Linux]
             target: x86_64-unknown-linux-gnu
             jobs: 2
           # 1, not 2. At 2, helios-sof and helios-fhirpath compiled side by
@@ -83,15 +93,18 @@ jobs:
           # offline (#2484, run 41926491026). At 1: 196 min plus 35 min of
           # wheels (run 41940631989).
           - os: Linux-ARM64
-            runner: [self-hosted, Linux]
+            runner: [self-hosted, Linux, release]
+            pr_runner: [self-hosted, Linux]
             target: aarch64-unknown-linux-gnu
             jobs: 1
           - os: Windows
-            runner: [self-hosted, Linux]
+            runner: [self-hosted, Linux, release]
+            pr_runner: [self-hosted, Linux]
             target: x86_64-pc-windows-msvc
             jobs: 2
           - os: macOS
-            runner: [self-hosted, macOS]
+            runner: [self-hosted, macOS, release]
+            pr_runner: [self-hosted, macOS]
             target: aarch64-apple-darwin
             jobs: 2
     steps:
@@ -135,36 +148,38 @@ jobs:
 
       # clang 19 or newer: the MSVC C++ headers reject older clang (STL1000),
       # which `mimalloc` (pysof) hits. The agents' distro clang is 18.
+      # Only the archive is cached. It is checked against the pinned sha256 on
+      # every run and unpacked into this job's temp dir, never reused unpacked.
       - name: Install LLVM 19 (Windows)
         if: matrix.os == 'Windows'
         run: |
           set -euo pipefail
           ver=19.1.7
           sha=4a5ec53951a584ed36f80240f6fbf8fdd46b4cf6c7ee87cc2d5018dc37caf679
-          dir="$RUNNER_TOOL_CACHE/llvm-$ver"
-          if [ ! -x "$dir/bin/clang-cl" ]; then
-            tmp=$(mktemp -d)
-            curl -sSfL --retry 5 -o "$tmp/llvm.tar.xz" \
+          archive="$RUNNER_TOOL_CACHE/LLVM-$ver-Linux-X64.tar.xz"
+          if ! echo "$sha  $archive" | sha256sum -c --status - 2>/dev/null; then
+            curl -sSfL --retry 5 -o "$archive.partial" \
               "https://github.com/llvm/llvm-project/releases/download/llvmorg-$ver/LLVM-$ver-Linux-X64.tar.xz"
-            echo "$sha  $tmp/llvm.tar.xz" | sha256sum -c -
-            rm -rf "$dir.partial"
-            mkdir -p "$dir.partial"
-            tar -xJf "$tmp/llvm.tar.xz" --strip-components=1 -C "$dir.partial"
-            rm -rf "$dir" "$tmp"
-            mv "$dir.partial" "$dir"
+            mv -f "$archive.partial" "$archive"
           fi
+          echo "$sha  $archive" | sha256sum -c -
+          dir="$RUNNER_TEMP/llvm-$ver"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          tar -xJf "$archive" --strip-components=1 -C "$dir"
           echo "$dir/bin" >> "$GITHUB_PATH"
           "$dir/bin/clang-cl" --version | head -1
 
+      # Installed fresh into this job's temp dir: a cargo-xwin left in
+      # ~/.cargo/bin by an earlier job is never run.
       - name: Install cargo-xwin (Windows)
         if: matrix.os == 'Windows'
         run: |
           set -euo pipefail
-          want=0.23.1
-          if ! cargo xwin --version 2>/dev/null | grep -q " $want$"; then
-            cargo install --locked cargo-xwin --version "$want"
-          fi
-          cargo xwin --version
+          root="$RUNNER_TEMP/cargo-tools"
+          cargo install --locked --root "$root" cargo-xwin --version 0.23.1
+          echo "$root/bin" >> "$GITHUB_PATH"
+          cargo install --list --root "$root"
 
       - name: Build release binaries and pysof wheels (Windows)
         if: matrix.os == 'Windows'
@@ -182,6 +197,8 @@ jobs:
           PYO3_CROSS_PYTHON_VERSION: "3.12"
         run: |
           set -euo pipefail
+          [ "$(command -v cargo-xwin)" = "$RUNNER_TEMP/cargo-tools/bin/cargo-xwin" ] \
+            || { echo "::error::cargo-xwin resolves to $(command -v cargo-xwin)"; exit 1; }
           cargo xwin build --workspace --all-features --release --target ${{ matrix.target }}
           cd crates/pysof
           uv run maturin build --release -o dist --target ${{ matrix.target }} \
@@ -207,7 +224,9 @@ jobs:
       # daemon, which cannot bind-mount this checkout. zig links with lld,
       # which hfs and pysof need on aarch64: their .text passes the 128 MB
       # reach of a direct call, and GNU ld fails ("relocation truncated to
-      # fit: R_AARCH64_CALL26").
+      # fit: R_AARCH64_CALL26"). As for LLVM above, only the zig archive is
+      # cached and it is checked on every run; cargo-zigbuild is installed
+      # fresh into this job's temp dir.
       - name: Install zig and cargo-zigbuild (Linux ARM64)
         if: matrix.os == 'Linux-ARM64'
         env:
@@ -218,24 +237,23 @@ jobs:
           CARGO_ZIGBUILD_VERSION: 0.24.1
         run: |
           set -euo pipefail
-          dir="$RUNNER_TOOL_CACHE/zig-$ZIG_VERSION"
-          if [ ! -x "$dir/zig" ]; then
-            tmp=$(mktemp -d)
-            curl -sSfL --retry 5 -o "$tmp/zig.tar.xz" \
+          archive="$RUNNER_TOOL_CACHE/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          if ! echo "$ZIG_SHA256  $archive" | sha256sum -c --status - 2>/dev/null; then
+            curl -sSfL --retry 5 -o "$archive.partial" \
               "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-            echo "$ZIG_SHA256  $tmp/zig.tar.xz" | sha256sum -c -
-            rm -rf "$dir.partial"
-            mkdir -p "$dir.partial"
-            tar -xJf "$tmp/zig.tar.xz" --strip-components=1 -C "$dir.partial"
-            rm -rf "$dir" "$tmp"
-            mv "$dir.partial" "$dir"
+            mv -f "$archive.partial" "$archive"
           fi
+          echo "$ZIG_SHA256  $archive" | sha256sum -c -
+          dir="$RUNNER_TEMP/zig-$ZIG_VERSION"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          tar -xJf "$archive" --strip-components=1 -C "$dir"
           echo "$dir" >> "$GITHUB_PATH"
           "$dir/zig" version
-          if ! cargo install --list | grep -q "^cargo-zigbuild v$CARGO_ZIGBUILD_VERSION:"; then
-            cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
-          fi
-          cargo install --list | grep '^cargo-zigbuild'
+          root="$RUNNER_TEMP/cargo-tools"
+          cargo install --locked --root "$root" cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
+          echo "$root/bin" >> "$GITHUB_PATH"
+          cargo install --list --root "$root"
 
       # `.2.28` pins the glibc the binaries link against. OpenSSL is vendored
       # by crates/hfs and crates/pysof's aarch64-only `vendored` feature.
@@ -248,6 +266,8 @@ jobs:
           MATURIN_VERSION: 1.16.0
         run: |
           set -euo pipefail
+          [ "$(command -v cargo-zigbuild)" = "$RUNNER_TEMP/cargo-tools/bin/cargo-zigbuild" ] \
+            || { echo "::error::cargo-zigbuild resolves to $(command -v cargo-zigbuild)"; exit 1; }
           cargo zigbuild --workspace --all-features --release --target ${{ matrix.target }}.2.28
           cd crates/pysof
           # `uv tool run`, not `uvx`: the agents have uv but no uvx shim.

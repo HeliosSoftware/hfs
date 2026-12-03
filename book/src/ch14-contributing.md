@@ -106,3 +106,21 @@ After the tag is pushed, CI automatically:
 - Creates a [GitHub Release](https://github.com/HeliosSoftware/hfs/releases) with the artifacts attached
 - Builds `pysof` wheels for all platforms
 - Publishes `pysof` to PyPI (if `PYPI_API_TOKEN` is configured)
+
+### Release runners
+
+The self-hosted jobs that build and publish a release ask for a `release`
+label on top of their OS label: `[self-hosted, Linux, release]`, and
+`[self-hosted, macOS, release]` for the macOS build. Pull-request jobs never
+ask for it.
+
+- Register at least one Linux and one macOS runner with the `release` label
+  before a release is tagged. Without them the release jobs wait in the queue
+  and never start.
+- Keep those runners away from pull-request jobs. A runner takes any job whose
+  labels it has, so a runner labelled `self-hosted, Linux, release` also takes
+  `[self-hosted, Linux]` jobs. Put the release runners in their own runner
+  group, limited to the release workflows on `v*` tags, and do not add the
+  label to a runner that serves pull requests.
+- Tools the release jobs download (LLVM, zig) are checked against a pinned
+  sha256 on every run, not only the first time they are fetched.
