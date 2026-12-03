@@ -662,6 +662,27 @@ pub(crate) async fn read(
         .transpose()
 }
 
+/// The `authority_rank` of the normalized row with this public id; `None` when
+/// there is no such row or no source has ranked it.
+pub(crate) async fn authority_rank(
+    client: &impl GenericClient,
+    kind: ResourceKind,
+    id: &str,
+) -> Result<Option<i32>, HtsError> {
+    client
+        .query_opt(
+            &format!(
+                "SELECT authority_rank FROM {} WHERE {} = $1",
+                kind.table(),
+                kind.postgres_identity_expression()
+            ),
+            &[&id],
+        )
+        .await
+        .map_err(storage_error)
+        .map(|row| row.and_then(|row| row.get(0)))
+}
+
 /// Instance operations that only need a URL must not hydrate large CodeSystems.
 pub(super) async fn url(
     client: &impl GenericClient,
