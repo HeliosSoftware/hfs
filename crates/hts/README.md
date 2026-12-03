@@ -204,19 +204,42 @@ cargo build --release -p helios-hts --features R4,R4B,R5,R6,sqlite
 
 ## Network placement
 
-HTS authenticates no caller. Any peer that can reach the listener can read all
-of its content and change it: CodeSystem, ValueSet and ConceptMap writes,
-transaction Bundles, `POST /import`, `$closure` and the `/ui/hts/import` page.
+Unless `HTS_API_TOKEN` is set, HTS authenticates no caller. Any peer that can
+reach the listener can read all of its content and change it: CodeSystem,
+ValueSet and ConceptMap writes, `POST /import` and the `/ui/hts/import` page.
 An HFS that uses the server (`HFS_TERMINOLOGY_SERVER`) trusts its answers for
 validation, `:in` searches and FHIRPath `memberOf()` / `subsumes()`, so changing
 them changes results for every tenant of that HFS.
 
 - The default bind is `127.0.0.1`. The container image binds `0.0.0.0`, so
-  publish its port only to a private network, or put it behind a proxy that
-  authenticates callers.
-- On any address that is not loopback, HTS logs a warning at startup.
+  publish its port only to a private network, put it behind a proxy that
+  authenticates callers, or set `HTS_API_TOKEN`.
+- On any address that is not loopback, HTS logs a warning at startup, unless
+  `HTS_API_TOKEN` is set.
 - `HTS_CORS_ORIGINS` limits which web pages may read answers in a browser. It is
   not access control.
+
+### API token
+
+`HTS_API_TOKEN` (or `--api-token`) sets one shared secret. When it is set, every
+request that changes content needs `Authorization: Bearer <token>`:
+
+- `PUT`, `DELETE` and `PATCH` on any path (resource update and delete);
+- `POST /CodeSystem`, `POST /ValueSet`, `POST /ConceptMap` (resource create);
+- `POST /import`;
+- `POST /ui/hts/import`, the web UI's import. The UI passes the caller's
+  `Authorization` header on to `POST /import`. A browser does not add the
+  header to a form post, so the UI import works only through a proxy or client
+  that adds it.
+
+Without it, or with a wrong one, the answer is `401` with
+`WWW-Authenticate: Bearer` and an OperationOutcome (issue code `login`).
+Everything else stays open, the read operations sent by `POST` included:
+`$lookup`, `$validate-code`, `$subsumes`, `$expand`, `$translate`,
+`$batch-validate-code`, `$closure` (HTS computes the closure on each call and
+stores nothing) and the `POST /` batch (which runs only read operations). Unset
+or empty, every route is open as before. The token is compared in constant time
+and never logged; `hts run --help` does not print its value.
 
 ## Usage
 
@@ -382,6 +405,8 @@ Options:
                                    [default: 10485760]
       --max-expansion-size <N>     Max codes in a ValueSet expansion [env: HTS_MAX_EXPANSION_SIZE=]
                                    [default: 3500]
+      --api-token <API_TOKEN>      Shared bearer token for the routes that change content
+                                   [env: HTS_API_TOKEN]
   -h, --help                       Print help
 ```
 
@@ -392,7 +417,8 @@ Options:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HTS_SERVER_PORT` | 8090 | Server port |
-| `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind. Any other address than loopback is logged as a warning at startup: see [Network placement](#network-placement) |
+| `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind. Any other address than loopback is logged as a warning at startup when `HTS_API_TOKEN` is not set: see [Network placement](#network-placement) |
+| `HTS_API_TOKEN` | (none) | Shared bearer token. When set, resource create, update and delete, `POST /import` and `POST /ui/hts/import` need `Authorization: Bearer <token>` and answer `401` without it; reads and read operations stay open. Unset or empty leaves every route open. See [API token](#api-token) |
 | `HTS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HTS_DATABASE_URL` | ./data/hts.db | SQLite database file path |
 | `HTS_STORAGE_BACKEND` | sqlite | Storage backend (`sqlite` or `postgres`) |

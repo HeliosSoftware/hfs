@@ -308,6 +308,14 @@ where
         router
     };
 
+    // `HTS_API_TOKEN`: writes, the UI import included, need the bearer token.
+    let router = match crate::api_token::ApiToken::from_config(config.api_token.as_deref()) {
+        Some(token) => router.layer(axum::middleware::from_fn(move |request, next| {
+            crate::api_token::require_for_writes(token.clone(), request, next)
+        })),
+        None => router,
+    };
+
     router
         // Raise the body-size limit from axum's 2 MiB default to the
         // configured ceiling. The decompression layer below replaces the

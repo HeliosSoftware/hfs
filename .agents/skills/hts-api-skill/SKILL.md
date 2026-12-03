@@ -179,16 +179,23 @@ when transport status is 4xx/5xx.
 
 ## 5. Auth gaps the UI must handle
 
-HTS has **no built-in authentication or authorization middleware** — there is
-no auth layer in `create_app`. Any HTS deployment relies on a reverse proxy,
-service mesh, or private network boundary.
+HTS has no user authentication or authorization. Its only gate is the
+optional shared bearer token `HTS_API_TOKEN` (off by default, #2878). Any
+HTS deployment without it relies on a reverse proxy, service mesh, or
+private network boundary.
 
 UI implications:
 
 - Destructive HTS routes (`POST/PUT/DELETE` on CodeSystem/ValueSet/ConceptMap,
-  `POST /import`, `POST /`) are unauthenticated at the server. Editor and
-  admin pages **must** be gated by deployment-level auth before production;
-  render a top-of-page warning banner in dev-mode builds.
+  `POST /import`) are unauthenticated at the server unless `HTS_API_TOKEN`
+  is set; then they, and `POST /ui/hts/import`, answer `401` with
+  `WWW-Authenticate: Bearer` and an OperationOutcome (code `login`) without
+  `Authorization: Bearer <token>`. Read routes, the read operations sent by
+  `POST` (`$closure` and the read-only `POST /` batch included) stay open.
+  A server-side proxy that writes must send the token; `/ui/hts/import`
+  passes the caller's `Authorization` header on to `POST /import`. Editor
+  and admin pages **must** be gated by deployment-level auth before
+  production; render a top-of-page warning banner in dev-mode builds.
 - CORS default is `HTS_ENABLE_CORS=true` with origin `*`. Direct
   browser-to-HTS calls will succeed cross-origin but they leak the HTS URL.
   Prefer the server-side proxy pattern in §6.

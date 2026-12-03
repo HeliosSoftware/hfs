@@ -36,6 +36,7 @@
 //! [`AppState`]: state::AppState
 //! [`create_app`]: server::create_app
 
+mod api_token;
 pub mod backends;
 pub(crate) mod bcp13;
 pub mod config;
