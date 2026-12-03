@@ -70,6 +70,13 @@ Request bodies with gzip, deflate, br, or zstd `Content-Encoding` are decompress
 - `fhirpath-cli` and `fhirpath-server` set `Error` (exit 1 / 422); the search extractor, validator and compartments stay on `Warn`.
 - The search extractor still strips `Resource.`/`DomainResource.` prefixes: that is union-member selection, not an evaluator workaround.
 
+## `resolve()`
+
+- In scope only (`crates/fhirpath/src/resolve_function.rs`): `#id`/bare id against contained resources, relative `Type/id` against top-level resources of the pool (`EvaluationContext::resources`, widened with `set_resolution_scope`).
+- An absolute reference (URL or `urn:`) resolves only when it equals a full URL from `set_resolution_full_urls` (index-aligned with the pool: a Bundle entry's `fullUrl`, a fetched resource's URL), or is `<base>/Type/id` under `set_local_base_url`. Anything else, including another server's `…/Patient/123` next to a local `Patient/123`, never picks a local resource: it gets the data-free typed stub `{resourceType}` like any unresolved `Type/id` (#3214).
+- `set_resolution_scope` clears the full URLs; `inherit_resolution_scope(parent)` copies pool, full URLs, base URL and record root into a `forEach`-style context.
+- `fhirpath-cli`/`fhirpath-server` set neither, so an absolute reference never resolves there.
+
 ## Tests
 
 - FHIRPath test cases live under `crates/fhirpath/tests/`.

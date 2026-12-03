@@ -239,6 +239,15 @@ pub struct EvaluationContext {
     /// records. `resolve()` matches a `#id` reference only against what this
     /// record contains, never against another record's contained resources.
     pub(crate) resolution_root: Option<(Option<String>, Option<String>)>,
+
+    /// The absolute URL each resource of `resources` is known by (a Bundle
+    /// entry's `fullUrl`, or the URL it was fetched from), index-aligned with
+    /// `resources`. See [`Self::set_resolution_full_urls`].
+    pub(crate) resolution_full_urls: Arc<Vec<Option<String>>>,
+
+    /// The base URL of the server whose resources `resources` holds. See
+    /// [`Self::set_local_base_url`].
+    pub(crate) local_base_url: Option<Arc<str>>,
 }
 
 impl Clone for EvaluationContext {
@@ -261,6 +270,8 @@ impl Clone for EvaluationContext {
             terminology_session: Arc::clone(&self.terminology_session), // Share cache and budget across clones
             debug_tracer: self.debug_tracer.clone(), // Share the same tracer across clones
             resolution_root: self.resolution_root.clone(),
+            resolution_full_urls: Arc::clone(&self.resolution_full_urls),
+            local_base_url: self.local_base_url.clone(),
         }
     }
 }
@@ -330,6 +341,8 @@ impl EvaluationContext {
             terminology_session: Arc::default(),
             debug_tracer: None,
             resolution_root: None,
+            resolution_full_urls: Arc::default(),
+            local_base_url: None,
         }
     }
 
@@ -368,6 +381,8 @@ impl EvaluationContext {
             terminology_session: Arc::default(),
             debug_tracer: None,
             resolution_root: None,
+            resolution_full_urls: Arc::default(),
+            local_base_url: None,
         }
     }
 
@@ -401,6 +416,8 @@ impl EvaluationContext {
             terminology_session: Arc::default(),
             debug_tracer: None,
             resolution_root: None,
+            resolution_full_urls: Arc::default(),
+            local_base_url: None,
         }
     }
 
@@ -534,6 +551,9 @@ impl EvaluationContext {
     /// children. Sharing via `Arc` keeps this cheap across the many per-resource
     /// (and per-iteration) contexts SOF creates, and it survives `Clone` into
     /// lambda/child contexts.
+    ///
+    /// Clears the full URLs set by [`Self::set_resolution_full_urls`], which
+    /// describe the previous pool.
     pub fn set_resolution_scope(&mut self, resources: Arc<Vec<FhirResource>>) {
         if self.resolution_root.is_none() {
             self.resolution_root = self.resources.first().map(|record| {
@@ -548,14 +568,48 @@ impl EvaluationContext {
             });
         }
         self.resources = resources;
+        self.resolution_full_urls = Arc::default();
     }
 
-    /// Takes `parent`'s record under evaluation (see [`Self::set_resolution_scope`])
-    /// for a context built for one of its elements, such as a SQL-on-FHIR
-    /// `forEach` item, so `resolve()` there keeps to that record's contained
-    /// resources.
-    pub fn inherit_resolution_root(&mut self, parent: &EvaluationContext) {
+    /// Records the absolute URL each resource of the resolution scope is known
+    /// by, index-aligned with the resources passed to
+    /// [`Self::set_resolution_scope`]: a Bundle entry's `fullUrl`, or the URL a
+    /// resource was fetched from. A missing or `None` entry means the resource
+    /// has no such URL.
+    ///
+    /// `resolve()` treats an absolute reference that equals one of these URLs
+    /// as a reference to that resource (#3214).
+    pub fn set_resolution_full_urls(&mut self, full_urls: Arc<Vec<Option<String>>>) {
+        self.resolution_full_urls = full_urls;
+    }
+
+    /// Sets the base URL of the server whose resources this context resolves
+    /// against, such as `https://example.org/fhir`.
+    ///
+    /// `resolve()` treats an absolute reference under this base
+    /// (`<base>/Type/id`) as the relative `Type/id`. Without a base, an
+    /// absolute reference resolves only through a full URL set with
+    /// [`Self::set_resolution_full_urls`]; any other absolute reference
+    /// resolves to nothing (#3214). A trailing `/` on `base_url` is ignored.
+    pub fn set_local_base_url(&mut self, base_url: impl Into<Arc<str>>) {
+        self.local_base_url = Some(base_url.into());
+    }
+
+    /// The base URL set with [`Self::set_local_base_url`], if any.
+    pub fn local_base_url(&self) -> Option<&str> {
+        self.local_base_url.as_deref()
+    }
+
+    /// Gives a context built for one element of `parent`'s record, such as a
+    /// SQL-on-FHIR `forEach` item, the resolution scope of `parent`: its
+    /// resources and their full URLs, its local base URL, and its record
+    /// under evaluation (see [`Self::set_resolution_scope`]), so `resolve()`
+    /// there keeps to that record's contained resources.
+    pub fn inherit_resolution_scope(&mut self, parent: &EvaluationContext) {
+        self.resources = Arc::clone(&parent.resources);
         self.resolution_root = parent.resolution_root.clone();
+        self.resolution_full_urls = Arc::clone(&parent.resolution_full_urls);
+        self.local_base_url = parent.local_base_url.clone();
     }
 
     /// Sets a variable in the context to a string value
@@ -679,6 +733,8 @@ impl EvaluationContext {
             terminology_session: Arc::clone(&self.terminology_session), // Share cache and budget with child
             debug_tracer: self.debug_tracer.clone(),                    // Share tracer with child
             resolution_root: self.resolution_root.clone(),
+            resolution_full_urls: Arc::clone(&self.resolution_full_urls),
+            local_base_url: self.local_base_url.clone(),
         }
     }
 
@@ -704,6 +760,8 @@ impl EvaluationContext {
             terminology_session: Arc::clone(&self.terminology_session),
             debug_tracer: None,
             resolution_root: None,
+            resolution_full_urls: Arc::default(),
+            local_base_url: None,
         }
     }
 
