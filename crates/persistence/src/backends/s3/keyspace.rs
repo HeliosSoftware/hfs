@@ -540,6 +540,23 @@ impl S3Keyspace {
         self.join(&["bulk", "sof-terminology", "/"])
     }
 
+    /// Key of the recorded authority of one Subscription's last writer
+    /// (#3021). Tenant-scoped under the `bulk/` sweep root, like
+    /// [`sof_terminology_registry_key`](Self::sof_terminology_registry_key).
+    /// `object_id` must be an opaque digest of the Subscription id.
+    pub fn subscription_authority_key(&self, object_id: &str) -> String {
+        self.join(&[
+            "bulk",
+            "subscription-authority",
+            &format!("{object_id}.json"),
+        ])
+    }
+
+    /// Prefix holding every recorded Subscription authority of the tenant.
+    pub fn subscription_authority_prefix(&self) -> String {
+        self.join(&["bulk", "subscription-authority", "/"])
+    }
+
     /// sub-prefix of its tenant segment, so even a tenant named
     /// `_system.bulk-submit` cannot reach one. (`_system.bulk-submit` is also in
     /// [`RESERVED_TENANT_SEGMENTS`](crate::tenant::RESERVED_TENANT_SEGMENTS), as

@@ -90,6 +90,7 @@ mod search_impl;
 mod sof_terminology;
 mod sof_views;
 mod storage;
+mod subscription_authority;
 mod sync_failures;
 pub mod tls;
 mod transaction;

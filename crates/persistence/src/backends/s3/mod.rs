@@ -20,6 +20,7 @@ mod output_store;
 mod sof_terminology;
 mod storage;
 mod submit_worker;
+mod subscription_authority;
 mod user_settings;
 
 pub use backend::S3Backend;

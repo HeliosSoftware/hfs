@@ -174,6 +174,8 @@ impl Drop for ResidentGuard {
 struct DeliveryJob {
     snapshot: SubscriptionSnapshot,
     bundle: serde_json::Value,
+    /// The resource type of the notification's focus.
+    focus_type: String,
     event_number: u64,
     resident: ResidentGuard,
     _completion: Option<CompletionTicket>,
@@ -383,11 +385,13 @@ impl SchedulerState {
             });
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn submit(
         self: &Arc<Self>,
         core: &Arc<EngineCore>,
         snapshot: SubscriptionSnapshot,
         bundle: serde_json::Value,
+        focus_type: String,
         event_number: u64,
         resident: ResidentGuard,
         completion: Option<CompletionTicket>,
@@ -397,6 +401,7 @@ impl SchedulerState {
         let mut job = Some(DeliveryJob {
             snapshot,
             bundle,
+            focus_type,
             event_number,
             resident,
             _completion: completion,
@@ -445,6 +450,7 @@ impl SchedulerState {
                         &job.bundle,
                         "event-notification",
                         Some(job.event_number),
+                        Some(&job.focus_type),
                         &state,
                     ))
                     .catch_unwind()
@@ -1071,7 +1077,15 @@ mod tests {
         let state = &engine.scheduler.state;
 
         let resident = state.reserve(&bad).unwrap();
-        state.submit(&engine.core, bad, json!({}), 1, resident, None);
+        state.submit(
+            &engine.core,
+            bad,
+            json!({}),
+            "Patient".into(),
+            1,
+            resident,
+            None,
+        );
         settle(|| {
             let s = state.snapshot();
             s.notification_workers == 0 && s.resident_notifications == 0
@@ -1080,7 +1094,15 @@ mod tests {
         assert!(state.lock().queues.is_empty(), "the queue is released");
 
         let resident = state.reserve(&good).unwrap();
-        state.submit(&engine.core, good, json!({}), 2, resident, None);
+        state.submit(
+            &engine.core,
+            good,
+            json!({}),
+            "Patient".into(),
+            2,
+            resident,
+            None,
+        );
         tokio::time::timeout(Duration::from_secs(5), async {
             while hook
                 .received_requests()
@@ -1125,7 +1147,15 @@ mod tests {
         // All three are queued before the worker is first polled.
         for n in 1..=3 {
             let resident = state.reserve(&bad).unwrap();
-            state.submit(&engine.core, bad.clone(), json!({}), n, resident, None);
+            state.submit(
+                &engine.core,
+                bad.clone(),
+                json!({}),
+                "Patient".into(),
+                n,
+                resident,
+                None,
+            );
         }
         settle(|| {
             let s = state.snapshot();
@@ -1294,6 +1324,7 @@ mod tests {
             &engine.core,
             snapshot.clone(),
             json!({}),
+            "Patient".into(),
             1,
             resident,
             Some(ticket),
@@ -1306,7 +1337,15 @@ mod tests {
         let _attempt = Arc::clone(&state.attempts).acquire_owned().await.unwrap();
         let resident = state.reserve(&snapshot).unwrap();
         let (ticket, receipt) = CompletionTicket::new();
-        state.submit(&engine.core, snapshot, json!({}), 2, resident, Some(ticket));
+        state.submit(
+            &engine.core,
+            snapshot,
+            json!({}),
+            "Patient".into(),
+            2,
+            resident,
+            Some(ticket),
+        );
         settle(|| state.snapshot().active_notifications == 1).await;
         state.close();
         tokio::time::timeout(Duration::from_secs(2), receipt)
@@ -1459,6 +1498,7 @@ mod tests {
             queue.pending.push_back(DeliveryJob {
                 snapshot: replacement.clone(),
                 bundle: json!({}),
+                focus_type: "Patient".into(),
                 event_number: 1,
                 resident,
                 _completion: Some(ticket),

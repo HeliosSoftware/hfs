@@ -38,7 +38,7 @@ pub mod topics;
 pub use channels::messaging::MessagingChannel;
 pub use channels::ws_manager::WebSocketManager;
 pub use channels::ws_token::WsBindingTokenManager;
-pub use config::{MessagingSettings, SubscriptionConfig};
+pub use config::{MessagingSettings, SubscriptionConfig, UnrecordedAuthority};
 pub use delivery_stats::{DeliveryStats, DeliveryWindow};
 pub use engine::{DispatchSnapshot, SubscriptionEngine};
 pub use error::SubscriptionError;

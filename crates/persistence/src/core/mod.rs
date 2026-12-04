@@ -123,6 +123,7 @@ pub mod search;
 pub mod sof_runner;
 pub mod sof_terminology;
 pub mod storage;
+pub mod subscription_authority;
 pub mod tenant_discovery;
 pub mod transaction;
 pub mod user_settings;
@@ -212,6 +213,7 @@ pub use storage::{
     ConditionalUpdateResult, DailyResourceCount, PatchFormat, PurgableStorage, ResourceCountDelta,
     ResourceStorage, TenantRecord, WriteMarker, bucket_floor, restore_cas_miss,
 };
+pub use subscription_authority::{SubscriptionAuthority, SubscriptionAuthorityStore};
 pub use tenant_discovery::{
     CountBasis, DiscoveredTenant, DiscoveryCoverage, DiscoveryCursor, DiscoveryRequest,
     PresenceBasis, TenantDataEvidence, TenantDiscovery,
