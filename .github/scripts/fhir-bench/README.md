@@ -47,8 +47,6 @@ All four artifacts and the summary are best effort (`continue-on-error`); a fail
 
 How many earlier runs: the workflow input `history_runs` (number, default 10, clamped to 1..20; anything that is not an integer falls back to 10). It sets `history.py --max-runs` and, plus one for the current run, `report_html.py --trend-max`. Besides that many runs of the branch the block also takes the latest `main` run. Runs with no benchmark artifact left (never uploaded, or expired) are skipped and do not use up a slot.
 
-Runs before 2026-10-27 have no `fhir-bench-report-data` artifact and are not points of the HTML trend; the Markdown history (`comparison.md`) still lists them.
-
 ### Change against the nearest earlier run
 
 Each block (a table titled with the row label; rows are legs, columns are runs) prints `value (+12%)` per cell. The change is computed against the **nearest earlier column of the same leg that has a value**, skipping columns without one. `1,234 (+12%)` means the reference is the previous column; `1,234 (+12% vs #103)` names the older run used (the same label as the column header). With no earlier value there is no change, only the value; no data stays `–`. Behaviour change: before, the change was computed against the adjacent column only and nothing was printed when that one was empty.
