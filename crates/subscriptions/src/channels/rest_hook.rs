@@ -481,4 +481,42 @@ mod tests {
             "receiver-secret"
         );
     }
+
+    #[tokio::test]
+    async fn forwarding_and_rewrite_headers_do_not_reach_the_receiver() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let channel = RestHookChannel::new().with_private_endpoints_allowed(true);
+        let mut sub = test_subscription(&format!("{}/hook", server.uri()), PayloadContent::IdOnly);
+        sub.channel.headers = vec![
+            "X-Forwarded-Host: internal-admin.example".to_string(),
+            "Forwarded: host=internal-admin.example".to_string(),
+            "X-Real-IP: 10.0.0.1".to_string(),
+            "X-Original-URL: /admin".to_string(),
+            "X-HTTP-Method-Override: DELETE".to_string(),
+            "X-Api-Key: receiver-secret".to_string(),
+        ];
+        let result = channel.dispatch(&sub, &test_bundle()).await.unwrap();
+        assert!(matches!(result, DispatchResult::Success), "{result:?}");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        for name in [
+            "x-forwarded-host",
+            "forwarded",
+            "x-real-ip",
+            "x-original-url",
+            "x-http-method-override",
+        ] {
+            assert!(requests[0].headers.get(name).is_none(), "{name}");
+        }
+        assert_eq!(
+            requests[0].headers.get("x-api-key").unwrap(),
+            "receiver-secret"
+        );
+    }
 }

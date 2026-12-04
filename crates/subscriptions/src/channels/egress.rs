@@ -23,7 +23,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use helios_persistence::core::bulk_submit_input::redact_url;
+use helios_persistence::core::bulk_submit_input::{is_refused_outbound_header, redact_url};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Client, Url};
 
@@ -69,32 +69,15 @@ fn is_v6_private_or_link(addr: &Ipv6Addr) -> bool {
     unique_local || link_local
 }
 
-/// Whether a Subscription's `channel.header` entry is skipped on delivery.
+/// Whether a Subscription's `channel.header` entry is skipped on delivery:
+/// the names [`is_refused_outbound_header`] refuses, with nothing added.
 /// `Host` decides which backend answers on an origin that routes by it, so
 /// the endpoint check above, and the credential check that picks which
 /// receivers get the server's bearer token, would judge one host while
-/// another answered. The rest would reframe the request (`Content-Length`,
-/// `Transfer-Encoding`) or are hop-by-hop. Credentials (`Authorization`,
-/// API keys) stay allowed: carrying them is what the element is for.
+/// another answered. Credentials (`Authorization`, API keys) stay allowed:
+/// carrying them is what the element is for.
 pub(crate) fn is_refused_delivery_header(name: &str) -> bool {
-    let name = name.trim();
-    [
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "keep-alive",
-        "te",
-        "trailer",
-        "upgrade",
-    ]
-    .iter()
-    .any(|refused| name.eq_ignore_ascii_case(refused))
-        // By bytes: a `str` slice panics when byte 6 is inside a character.
-        || name
-            .as_bytes()
-            .get(..6)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"proxy-"))
+    is_refused_outbound_header(name)
 }
 
 /// Inspect the receiver URL and return a rejection reason if it does not
@@ -250,6 +233,15 @@ mod tests {
             "Trailer",
             "Upgrade",
             "Proxy-Authorization",
+            "Forwarded",
+            "X-Forwarded-Host",
+            "x-forwarded-for",
+            "X-Real-IP",
+            "X-Original-URL",
+            "X-Rewrite-URL",
+            "X-HTTP-Method-Override",
+            "X-HTTP-Method",
+            "X-Method-Override",
         ] {
             assert!(is_refused_delivery_header(name), "{name}");
         }
@@ -260,6 +252,10 @@ mod tests {
             "Accept",
             "Hostname",
             "Proxy",
+            "Range",
+            "If-Range",
+            "Accept-Encoding",
+            "X-Forwarded",
             // Byte 6 is inside the `é`: this must not panic.
             "abcde\u{e9}",
             "proxy\u{e9}-x",
