@@ -18489,6 +18489,83 @@ mod postgres_integration {
         );
     }
 
+    /// The CRUD writer's guarded FTS path (`SAVEPOINT guarded_fts`, the upsert
+    /// and `RELEASE`, sent pipelined): a `tsvector` too large for PostgreSQL
+    /// must not fail the create or the update. The upsert's error aborts the
+    /// transaction, the pipelined `RELEASE` then fails too, and the writer must
+    /// still roll back to the savepoint, write the truncated row, release and
+    /// commit. A one-connection pool makes a connection left in a bad state
+    /// show up as a failure of the next write instead of being covered for.
+    #[tokio::test]
+    async fn postgres_integration_crud_oversized_fts_is_truncated_not_fatal() {
+        let backend = create_backend_with_max_connections(1).await;
+        let tenant = create_tenant("crud-oversized-fts");
+        let tenant_id = tenant.tenant_id().as_str();
+        let lexemes = |prefix: &str| -> Vec<String> {
+            (0..100_000)
+                .map(|index| format!("{prefix}{index:08x}"))
+                .collect()
+        };
+        let body = |id: &str, words: &[String]| {
+            json!({
+                "resourceType": "Patient",
+                "id": id,
+                "text": {"status": "generated", "div": format!("<div>{}</div>", words.join(" "))}
+            })
+        };
+
+        let first = lexemes("alpha");
+        let created = backend
+            .create(
+                &tenant,
+                "Patient",
+                body("crud-oversized-fts", &first),
+                FhirVersion::default(),
+            )
+            .await
+            .expect("an oversized tsvector must not fail the create");
+
+        let second = lexemes("bravo");
+        let updated = backend
+            .update(&tenant, &created, body("crud-oversized-fts", &second))
+            .await
+            .expect("an oversized tsvector must not fail the update");
+        assert_eq!(updated.version_id(), "2");
+
+        // The pool's only connection must be back in a usable state.
+        let read = backend
+            .read(&tenant, "Patient", "crud-oversized-fts")
+            .await
+            .unwrap()
+            .expect("the updated resource must be readable");
+        assert_eq!(read.version_id(), "2");
+
+        let client = reindex_test_client().await;
+        let rows: Vec<(bool, bool, bool)> = client
+            .query(
+                "SELECT content_tsvector @@ plainto_tsquery('english', $2),
+                        content_tsvector @@ plainto_tsquery('english', $3),
+                        content_tsvector @@ plainto_tsquery('english', $4)
+                 FROM resource_fts
+                 WHERE tenant_id = $1 AND resource_type = 'Patient'
+                   AND resource_id = 'crud-oversized-fts'",
+                &[&tenant_id, &second[0], &second[99_999], &first[0]],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect();
+        assert_eq!(rows.len(), 1, "exactly one FTS row after the update");
+        let (second_early, second_late, first_early) = rows[0];
+        assert!(
+            second_early,
+            "the row must carry the update's truncated text"
+        );
+        assert!(!second_late, "no text past the truncation point");
+        assert!(!first_early, "the create's text must have been replaced");
+    }
+
     #[tokio::test]
     async fn postgres_integration_reindex_page_recovers_oversized_fts_without_replaying_search_parameters()
      {
