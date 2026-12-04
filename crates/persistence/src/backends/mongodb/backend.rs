@@ -358,6 +358,14 @@ pub struct MongoBackendConfig {
     #[serde(default = "default_composite_tuple_auto_check")]
     pub composite_tuple_auto_check: bool,
 
+    /// Hours after its `blocked_at` that the post-upgrade block document
+    /// `*|composite_tuple_auto_blocked` stops the background check of
+    /// [`Self::composite_tuple_auto_check`] (#3438); it is then ignored, by
+    /// this instance's clock. `0` keeps it until an operator deletes it. A
+    /// block without a `blocked_at` date never expires.
+    #[serde(default = "default_composite_tuple_auto_block_hours")]
+    pub composite_tuple_auto_block_hours: u64,
+
     /// Server execution budget for optional planning probes, in milliseconds.
     /// Does not bound network latency or resource/count execution.
     #[serde(default = "default_probe_timeout_ms")]
@@ -894,6 +902,16 @@ impl MongoBackendConfig {
                 }
             }
         }
+        if let Some(raw) = env("HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS") {
+            let raw = raw.trim();
+            if !raw.is_empty() {
+                self.composite_tuple_auto_block_hours = raw.parse::<u64>().map_err(|_| {
+                    "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS must be a non-negative integer \
+                     (hours; 0 keeps the block until it is deleted)"
+                        .to_string()
+                })?;
+            }
+        }
         if let Some(raw) = env("HFS_MONGODB_PROBE_TIMEOUT_MS") {
             let raw = raw.trim();
             if !raw.is_empty() {
@@ -1104,6 +1122,10 @@ fn default_composite_tuple_auto_check() -> bool {
     true
 }
 
+fn default_composite_tuple_auto_block_hours() -> u64 {
+    24
+}
+
 fn default_reindex_page_budget() -> Duration {
     super::retry::REINDEX_PAGE_BUDGET
 }
@@ -1140,6 +1162,7 @@ impl Debug for MongoBackendConfig {
             adaptive_offset_paging,
             missing_metadata,
             composite_tuple_auto_check,
+            composite_tuple_auto_block_hours,
             probe_timeout_ms,
             search_timeout_ms,
             connection_string,
@@ -1176,6 +1199,10 @@ impl Debug for MongoBackendConfig {
             .field("adaptive_offset_paging", adaptive_offset_paging)
             .field("missing_metadata", missing_metadata)
             .field("composite_tuple_auto_check", composite_tuple_auto_check)
+            .field(
+                "composite_tuple_auto_block_hours",
+                composite_tuple_auto_block_hours,
+            )
             .field("probe_timeout_ms", probe_timeout_ms)
             .field("search_timeout_ms", search_timeout_ms)
             .field(
@@ -1258,6 +1285,7 @@ impl Default for MongoBackendConfig {
             adaptive_offset_paging: default_adaptive_offset_paging(),
             missing_metadata: default_missing_metadata(),
             composite_tuple_auto_check: default_composite_tuple_auto_check(),
+            composite_tuple_auto_block_hours: default_composite_tuple_auto_block_hours(),
             probe_timeout_ms: default_probe_timeout_ms(),
             search_timeout_ms: None,
             connection_string: default_connection_string(),
@@ -3070,6 +3098,46 @@ mod tests {
                 .is_err()
         );
         assert!(format!("{default:?}").contains("composite_tuple_auto_check: true"));
+    }
+
+    #[test]
+    fn composite_tuple_auto_block_hours_defaults_to_a_day_and_parses() {
+        let default = MongoBackendConfig::default();
+        assert_eq!(default.composite_tuple_auto_block_hours, 24);
+        let mut serialized = serde_json::to_value(&default).unwrap();
+        serialized
+            .as_object_mut()
+            .unwrap()
+            .remove("composite_tuple_auto_block_hours");
+        assert_eq!(
+            serde_json::from_value::<MongoBackendConfig>(serialized)
+                .unwrap()
+                .composite_tuple_auto_block_hours,
+            24
+        );
+        for (raw, hours) in [("0", 0), (" 48 ", 48), ("1", 1), ("", 24), ("  ", 24)] {
+            let mut config = default.clone();
+            config
+                .apply_search_env(|name| {
+                    (name == "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS")
+                        .then(|| raw.to_string())
+                })
+                .unwrap();
+            assert_eq!(config.composite_tuple_auto_block_hours, hours, "{raw:?}");
+        }
+        for raw in ["-1", "1.5", "a day", "24h"] {
+            let err = MongoBackendConfig::default()
+                .apply_search_env(|name| {
+                    (name == "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS")
+                        .then(|| raw.to_string())
+                })
+                .unwrap_err();
+            assert!(
+                err.contains("HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS"),
+                "{raw:?}: {err}"
+            );
+        }
+        assert!(format!("{default:?}").contains("composite_tuple_auto_block_hours: 24"));
     }
 
     #[test]

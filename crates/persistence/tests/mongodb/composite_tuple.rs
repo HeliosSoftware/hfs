@@ -1841,8 +1841,9 @@ async fn mongodb_a_tenant_purge_during_the_coverage_check_leaves_no_marker() {
 
 /// A6: the background check writes nothing while the recorded generation is
 /// below the tuple generation (an older binary booted), and nothing on a
-/// database upgraded from such a generation until the operator deletes the
-/// block document; then a new instance marks the tenant.
+/// database upgraded from such a generation while the block document is fresh
+/// (its `blocked_at` within the grace); once the operator deletes it, a new
+/// instance marks the tenant. Expiry: [`mongodb_the_upgrade_block_expires_after_its_grace`].
 #[tokio::test]
 async fn mongodb_an_old_generation_or_the_upgrade_block_keeps_the_check_off() {
     let Some(backend) = create_backend_with_auto_check("composite_tuple_auto_generation").await
@@ -1872,6 +1873,20 @@ async fn mongodb_an_old_generation_or_the_upgrade_block_keeps_the_check_off() {
         layout_ids(&upgraded, doc! { "_id": AUTO_BLOCK_ID }).await,
         vec![AUTO_BLOCK_ID.to_string()]
     );
+    let block = raw_db(&upgraded)
+        .await
+        .collection::<Document>(LAYOUT)
+        .find_one(doc! { "_id": AUTO_BLOCK_ID })
+        .await
+        .unwrap()
+        .unwrap();
+    let blocked_at = block.get_datetime("blocked_at").expect("a dated block");
+    assert!(
+        mongodb::bson::DateTime::now().timestamp_millis() - blocked_at.timestamp_millis()
+            < 3_600_000,
+        "the builder's block is fresh: {block}"
+    );
+    assert_eq!(upgraded.config().composite_tuple_auto_block_hours, 24);
     assert_eq!(
         search_and_settle(&upgraded, &tenant).await,
         sorted(tall.clone())
@@ -1951,6 +1966,7 @@ async fn mongodb_a_block_written_during_the_coverage_check_removes_its_marker() 
     };
     drop(slot);
     failpoint.wait_until_entered(1).await;
+    // No `blocked_at`, as an operator writes it by hand: it never expires.
     db.collection::<Document>(LAYOUT)
         .insert_one(doc! {
             "_id": AUTO_BLOCK_ID,
@@ -1984,6 +2000,99 @@ async fn mongodb_a_block_written_during_the_coverage_check_removes_its_marker() 
         vec!["composite-tuple-auto-block-race|composite_tuple_code_v2".to_string()]
     );
     assert!(tuple_path_used(&unblocked, &tenant).await);
+}
+
+/// The block document written `hours_ago` hours ago, or with no `blocked_at`
+/// (an operator's hand-written block) for `None`.
+async fn write_block(backend: &MongoBackend, hours_ago: Option<i64>) {
+    let mut set = doc! { "layout": "composite_tuple_auto_blocked" };
+    let mut update = doc! {};
+    match hours_ago {
+        Some(hours) => {
+            set.insert(
+                "blocked_at",
+                mongodb::bson::DateTime::from_millis(
+                    mongodb::bson::DateTime::now().timestamp_millis() - hours * 3_600_000,
+                ),
+            );
+        }
+        None => {
+            update.insert("$unset", doc! { "blocked_at": "" });
+        }
+    }
+    update.insert("$set", set);
+    raw_db(backend)
+        .await
+        .collection::<Document>(LAYOUT)
+        .update_one(doc! { "_id": AUTO_BLOCK_ID }, update)
+        .upsert(true)
+        .await
+        .unwrap();
+}
+
+/// A new instance of `backend`'s database whose block grace is `hours`.
+async fn reboot_with_block_hours(backend: &MongoBackend, hours: u64) -> MongoBackend {
+    let rebooted = build_backend_with_config_auto_check(MongoBackendConfig {
+        composite_tuple_auto_block_hours: hours,
+        ..backend.config().clone()
+    })
+    .await
+    .expect("second boot");
+    rebooted.wait_for_search_index_build().await;
+    rebooted
+}
+
+/// A7: the upgrade block expires by itself `composite_tuple_auto_block_hours`
+/// after its `blocked_at`. A block with no `blocked_at` (an operator's) never
+/// expires, nor does any block under a grace of `0`; a block older than the
+/// grace stops neither the check's first read nor its re-read after the
+/// writes, so the tenant is marked, and the expired document is left in place.
+#[tokio::test]
+async fn mongodb_the_upgrade_block_expires_after_its_grace() {
+    let Some(backend) = create_backend_with_auto_check("composite_tuple_auto_expiry").await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let tenant = create_tenant("composite-tuple-auto-expiry");
+    let (tall, _) = seed(&backend, &tenant).await;
+
+    // No `blocked_at`, a 24-hour grace: stays blocked.
+    write_block(&backend, None).await;
+    assert_eq!(backend.config().composite_tuple_auto_block_hours, 24);
+    assert_eq!(
+        search_and_settle(&backend, &tenant).await,
+        sorted(tall.clone())
+    );
+    assert_eq!(markers(&backend).await, Vec::<String>::new());
+    assert_eq!(negatives(&backend).await, Vec::<String>::new());
+
+    // Written 25 hours ago, under a grace of 0 (never expires): stays blocked.
+    write_block(&backend, Some(25)).await;
+    let manual = reboot_with_block_hours(&backend, 0).await;
+    assert_eq!(
+        search_and_settle(&manual, &tenant).await,
+        sorted(tall.clone())
+    );
+    assert_eq!(markers(&manual).await, Vec::<String>::new());
+    assert!(!tuple_path_used(&manual, &tenant).await);
+
+    // Written 25 hours ago, under the default 24-hour grace: expired, the
+    // tenant is marked.
+    let expired = reboot_with_block_hours(&backend, 24).await;
+    assert_eq!(
+        search_and_settle(&expired, &tenant).await,
+        sorted(tall.clone())
+    );
+    assert_eq!(
+        markers(&expired).await,
+        vec!["composite-tuple-auto-expiry|composite_tuple_code_v2".to_string()]
+    );
+    assert!(tuple_path_used(&expired, &tenant).await);
+    assert_eq!(
+        layout_ids(&expired, doc! { "_id": AUTO_BLOCK_ID }).await,
+        vec![AUTO_BLOCK_ID.to_string()],
+        "the expired block is left in place"
+    );
 }
 
 /// B2: checks run one at a time on an instance, and a queued check reads
@@ -2054,7 +2163,6 @@ async fn mongodb_a_queued_coverage_check_reads_the_layout_again_and_waits_for_th
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "#3438 measurement harness; run with --ignored"]
 async fn composite_coverage_check_bench() {
-    use futures::StreamExt;
     use std::time::Instant;
 
     let rows: usize = std::env::var("HFS_TEST_COVERAGE_BENCH_ROWS")
@@ -2067,29 +2175,7 @@ async fn composite_coverage_check_bench() {
     };
     let tenant = create_tenant("composite-coverage-bench");
     let started = Instant::now();
-    futures::stream::iter(0..rows)
-        .map(|n| {
-            let (backend, tenant) = (&backend, &tenant);
-            async move {
-                let resource = json!({
-                    "resourceType": "Observation", "id": format!("b-{n:08}"),
-                    "status": "final",
-                    "code": {"coding": [{"system": LOINC, "code": format!("c-{}", n % 50)}]},
-                    "valueQuantity": {"value": (n % 200) as f64, "unit": "cm", "system": UCUM},
-                    "component": [{
-                        "code": {"coding": [{"system": LOINC, "code": "8480-6"}]},
-                        "valueQuantity": {"value": (n % 90) as f64 + 90.0, "unit": "mm[Hg]", "system": UCUM},
-                    }],
-                });
-                backend
-                    .seed_create(tenant, "Observation", resource, FhirVersion::default())
-                    .await
-                    .unwrap();
-            }
-        })
-        .buffer_unordered(64)
-        .collect::<Vec<_>>()
-        .await;
+    seed_bench_observations(&backend, &tenant, 0..rows, false).await;
     eprintln!("seeded {rows} Observations in {:?}", started.elapsed());
 
     let db = raw_db(&backend).await;
@@ -2154,4 +2240,596 @@ async fn composite_coverage_check_bench() {
     );
     // One page of 100: without `_sort` the two paths may pick other matches.
     assert_eq!(marked.len(), ids.len());
+}
+
+/// Seeds the bench Observations `ids` of `tenant`, 64 at a time. A coded one
+/// (`b-…`) has a LOINC `code`, a `valueQuantity` and one coded quantity
+/// component: four composite quantity rows, all stamped. A `text_only` one
+/// (`t-…`) has a `code` with only `text` and a `valueQuantity`: two composite
+/// quantity rows (`code-value-quantity`, `combo-code-value-quantity`) whose
+/// group has no coded token row, so they carry no `tuple_code` legitimately.
+async fn seed_bench_observations(
+    backend: &MongoBackend,
+    tenant: &TenantContext,
+    ids: std::ops::Range<usize>,
+    text_only: bool,
+) {
+    use futures::StreamExt;
+
+    futures::stream::iter(ids)
+        .map(|n| async move {
+            let resource = if text_only {
+                json!({
+                    "resourceType": "Observation", "id": format!("t-{n:08}"),
+                    "status": "final",
+                    "code": {"text": format!("free text {}", n % 50)},
+                    "valueQuantity": {"value": (n % 200) as f64, "unit": "cm", "system": UCUM},
+                })
+            } else {
+                json!({
+                    "resourceType": "Observation", "id": format!("b-{n:08}"),
+                    "status": "final",
+                    "code": {"coding": [{"system": LOINC, "code": format!("c-{}", n % 50)}]},
+                    "valueQuantity": {"value": (n % 200) as f64, "unit": "cm", "system": UCUM},
+                    "component": [{
+                        "code": {"coding": [{"system": LOINC, "code": "8480-6"}]},
+                        "valueQuantity": {"value": (n % 90) as f64 + 90.0, "unit": "mm[Hg]", "system": UCUM},
+                    }],
+                })
+            };
+            backend
+                .seed_create(tenant, "Observation", resource, FhirVersion::default())
+                .await
+                .unwrap();
+        })
+        .buffer_unordered(64)
+        .collect::<Vec<_>>()
+        .await;
+}
+
+const CANDIDATE_TUPLE_INDEX: &str = "idx_search_composite_tuple_qty_v2";
+const QUANTITY_INDEX: &str = "idx_search_quantity_v2";
+const TUPLE_INDEX: &str = "idx_search_composite_tuple_qty";
+
+/// `value` with every string equal to `from` replaced by `to`.
+fn retenant(value: &Bson, from: &str, to: &str) -> Bson {
+    match value {
+        Bson::String(s) if s == from => Bson::String(to.to_string()),
+        Bson::Document(document) => Bson::Document(
+            document
+                .iter()
+                .map(|(key, value)| (key.clone(), retenant(value, from, to)))
+                .collect(),
+        ),
+        Bson::Array(values) => Bson::Array(values.iter().map(|v| retenant(v, from, to)).collect()),
+        other => other.clone(),
+    }
+}
+
+fn number(document: &Document, key: &str) -> i64 {
+    match document.get(key) {
+        Some(Bson::Int32(v)) => i64::from(*v),
+        Some(Bson::Int64(v)) => *v,
+        Some(Bson::Double(v)) => *v as i64,
+        _ => -1,
+    }
+}
+
+/// The first document under `key`, depth first.
+fn first_document<'a>(value: &'a Bson, key: &str) -> Option<&'a Document> {
+    match value {
+        Bson::Document(document) => document
+            .get_document(key)
+            .ok()
+            .or_else(|| document.values().find_map(|v| first_document(v, key))),
+        Bson::Array(values) => values.iter().find_map(|v| first_document(v, key)),
+        _ => None,
+    }
+}
+
+/// The stage names of a plan, outermost first, and its index scans
+/// (`name bounds`).
+fn plan_shape(value: &Bson, stages: &mut Vec<String>, scans: &mut Vec<String>) {
+    match value {
+        Bson::Document(document) => {
+            if let Ok(stage) = document.get_str("stage") {
+                stages.push(stage.to_string());
+                if stage == "FETCH"
+                    && let Ok(filter) = document.get_document("filter")
+                {
+                    scans.push(format!("FETCH filter {filter}"));
+                }
+                if stage == "IXSCAN" {
+                    let bounds = document
+                        .get_document("indexBounds")
+                        .map(|bounds| {
+                            bounds
+                                .iter()
+                                .filter(|(key, _)| {
+                                    !matches!(key.as_str(), "tenant_id" | "resource_type")
+                                })
+                                .map(|(key, value)| format!("{key}: {value}"))
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        })
+                        .unwrap_or_default();
+                    scans.push(format!(
+                        "{} {{{bounds}}}",
+                        document.get_str("indexName").unwrap_or("?")
+                    ));
+                }
+            }
+            for value in document.values() {
+                plan_shape(value, stages, scans);
+            }
+        }
+        Bson::Array(values) => values.iter().for_each(|v| plan_shape(v, stages, scans)),
+        _ => {}
+    }
+}
+
+/// One markdown row for `command` (an `aggregate` or a `find`): its
+/// `executionStats` explain and the wall time of one real run.
+async fn explain_row(
+    db: &mongodb::Database,
+    case: &str,
+    variant: &str,
+    command: Document,
+) -> String {
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let explained = db
+        .run_command(doc! { "explain": command.clone(), "verbosity": "executionStats" })
+        .await;
+    let explain_ms = started.elapsed().as_millis();
+    let explained = match explained {
+        Ok(explained) => explained,
+        Err(error) => {
+            let error = error.to_string().replace('|', "/");
+            return format!("| {case} | {variant} | error: {error} |||||||||");
+        }
+    };
+    let mut run = command;
+    if run.contains_key("aggregate") && !run.contains_key("cursor") {
+        run.insert("cursor", doc! {});
+    }
+    let started = Instant::now();
+    db.run_command(run).await.unwrap();
+    let run_ms = started.elapsed().as_millis();
+
+    let root = Bson::Document(explained.clone());
+    let mut stages = Vec::new();
+    let mut scans = Vec::new();
+    if let Some(plan) = first_document(&root, "winningPlan") {
+        plan_shape(&Bson::Document(plan.clone()), &mut stages, &mut scans);
+    }
+    let stats = first_document(&root, "executionStats")
+        .cloned()
+        .unwrap_or_default();
+    let lookup = explained
+        .get_array("stages")
+        .ok()
+        .and_then(|stages| {
+            stages
+                .iter()
+                .filter_map(Bson::as_document)
+                .find(|stage| stage.contains_key("$lookup"))
+        })
+        .cloned();
+    let (lookup_keys, lookup_docs, lookup_indexes) = lookup.as_ref().map_or_else(
+        || ("-".to_string(), "-".to_string(), "-".to_string()),
+        |lookup| {
+            (
+                number(lookup, "totalKeysExamined").to_string(),
+                number(lookup, "totalDocsExamined").to_string(),
+                lookup
+                    .get_array("indexesUsed")
+                    .map(|used| {
+                        used.iter()
+                            .filter_map(Bson::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default(),
+            )
+        },
+    );
+    format!(
+        "| {case} | {variant} | {} | {} | {} | {} | {} | {lookup_keys} | {lookup_docs} | {lookup_indexes} | {} | {explain_ms} | {run_ms} |",
+        stages.join(">"),
+        scans.join(" + "),
+        number(&stats, "totalKeysExamined"),
+        number(&stats, "totalDocsExamined"),
+        number(&stats, "nReturned"),
+        number(&stats, "executionTimeMillis"),
+    )
+}
+
+const EXPLAIN_HEADER: &str = "| case | variant | winning plan | index scans (bounds, tenant/type omitted) | keys | docs | rows out of the match (into $lookup) | $lookup keys | $lookup docs | $lookup indexes | executionTimeMillis | explain wall ms | run wall ms |\n|---|---|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|";
+
+/// `hidden` on the index `name` of `search_index`.
+async fn hide_index(db: &mongodb::Database, name: &str, hidden: bool) {
+    db.run_command(doc! {
+        "collMod": "search_index",
+        "index": { "name": name, "hidden": hidden },
+    })
+    .await
+    .unwrap();
+}
+
+/// #3438 measurement harness: would a re-keyed tuple index make the coverage
+/// check cheap? Seeds the tenant of [`composite_coverage_check_bench`]
+/// (`HFS_TEST_COVERAGE_BENCH_ROWS`, default 100,000 coded Observations) and a
+/// second tenant with 10,000 text-only and 10,000 coded Observations, captures
+/// the check's real pipeline and the tuple path's real read from the profiler,
+/// then creates `idx_search_composite_tuple_qty_v2`: the key pattern of
+/// `idx_search_composite_tuple_qty`, partial on `composite_group` and
+/// `value_quantity_value` instead of `tuple_code`, so an unstamped quantity
+/// row is a null-`tuple_code` key. Prints `executionStats` explains of the
+/// check (unhinted, hinted to the old quantity index, hinted to the candidate)
+/// on the clean tenant, after unstamping 1 and 10,000 resources, and on the
+/// text-only tenant; explains of the tuple read with each index; and the
+/// index sizes.
+///
+/// ```text
+/// HFS_TEST_COVERAGE_BENCH_ROWS=100000 \
+///   cargo test -p helios-persistence --features R4,mongodb --test mongodb_tests \
+///   composite_coverage_index_explain_bench -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "#3438 measurement harness; run with --ignored"]
+async fn composite_coverage_index_explain_bench() {
+    use std::time::Instant;
+
+    let rows: usize = std::env::var("HFS_TEST_COVERAGE_BENCH_ROWS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(100_000);
+    let text_rows = 10_000;
+    let Some(backend) = create_backend_with_auto_check("composite_coverage_index_explain").await
+    else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let clean = "coverage-explain-clean";
+    let text = "coverage-explain-text";
+    let tenant = create_tenant(clean);
+    let started = Instant::now();
+    seed_bench_observations(&backend, &tenant, 0..rows, false).await;
+    let text_tenant = create_tenant(text);
+    seed_bench_observations(&backend, &text_tenant, 0..text_rows, true).await;
+    seed_bench_observations(&backend, &text_tenant, 0..text_rows, false).await;
+    eprintln!("seeded in {:?}", started.elapsed());
+
+    let db = raw_db(&backend).await;
+    let search_index = db.collection::<Document>("search_index");
+    for t in [clean, text] {
+        let filter = doc! {
+            "tenant_id": t,
+            "value_quantity_value": { "$exists": true },
+            "composite_group": { "$exists": true },
+        };
+        let params = search_index
+            .distinct("param_name", filter.clone())
+            .await
+            .unwrap();
+        let total = search_index.count_documents(filter.clone()).await.unwrap();
+        let mut unstamped_filter = filter;
+        unstamped_filter.insert("tuple_code", doc! { "$exists": false });
+        let unstamped = search_index
+            .count_documents(unstamped_filter)
+            .await
+            .unwrap();
+        println!(
+            "tenant {t}: composite quantity rows {total}, without tuple_code {unstamped}, param_name {params:?}"
+        );
+    }
+
+    // The check's real pipeline, from the search that starts it.
+    let (_, operations) = profiled(&db, async {
+        let ids = found(&backend, &tenant, "c-7$gt100").await;
+        backend.wait_for_composite_coverage_checks().await;
+        ids
+    })
+    .await;
+    assert_eq!(
+        markers(&backend).await,
+        vec![format!("{clean}|{MARKER_LAYOUT}")]
+    );
+    let check_pipeline = coverage_check_reads(&operations, clean)
+        .into_iter()
+        .map(command_of)
+        .find(|command| {
+            command
+                .get_array("pipeline")
+                .ok()
+                .and_then(|pipeline| pipeline.first())
+                .and_then(Bson::as_document)
+                .and_then(|stage| stage.get_document("$match").ok())
+                .is_some_and(|filter| filter.get_str("resource_type") == Ok("Observation"))
+        })
+        .expect("the check read Observation")
+        .get_array("pipeline")
+        .unwrap()
+        .clone();
+    println!("check pipeline: {}", Bson::Array(check_pipeline.clone()));
+
+    // The tuple path's real read, from a search of the marked tenant.
+    let (_, operations) = profiled(&db, found(&backend, &tenant, "c-7$gt100")).await;
+    let tuple_read = operations
+        .iter()
+        .map(command_of)
+        .find(|command| mentions_tuple_code(&Bson::Document((*command).clone())))
+        .expect("a read filtered on tuple_code")
+        .clone();
+    let mut tuple_command = Document::new();
+    for (key, value) in &tuple_read {
+        if matches!(
+            key.as_str(),
+            "find"
+                | "filter"
+                | "sort"
+                | "projection"
+                | "limit"
+                | "skip"
+                | "aggregate"
+                | "pipeline"
+                | "cursor"
+                | "collation"
+                | "let"
+                | "hint"
+        ) {
+            tuple_command.insert(key.clone(), value.clone());
+        }
+    }
+    println!("tuple read: {tuple_command}");
+
+    let started = Instant::now();
+    let reply = db
+        .run_command(doc! {
+            "createIndexes": "search_index",
+            "indexes": [{
+                "name": CANDIDATE_TUPLE_INDEX,
+                "key": {
+                    "tenant_id": 1, "resource_type": 1, "param_name": 1,
+                    "tuple_code": 1, "value_quantity_value": 1, "resource_id": 1,
+                },
+                "partialFilterExpression": {
+                    "composite_group": { "$exists": true },
+                    "value_quantity_value": { "$exists": true },
+                },
+            }],
+        })
+        .await
+        .unwrap();
+    println!(
+        "created {CANDIDATE_TUPLE_INDEX} in {:?}: {reply}",
+        started.elapsed()
+    );
+
+    // Tuple read: the old index, then only the candidate (old one hidden),
+    // as the planner writes it and with the candidate's two guards added.
+    let with_guards = |mut command: Document| {
+        let guards = doc! {
+            "composite_group": { "$exists": true },
+            "value_quantity_value": { "$exists": true },
+        };
+        if let Ok(filter) = command.get_document_mut("filter") {
+            for (key, value) in guards {
+                filter.entry(key).or_insert(value);
+            }
+        } else if let Some(Bson::Document(stage)) = command
+            .get_array_mut("pipeline")
+            .ok()
+            .and_then(|pipeline| pipeline.first_mut())
+            && let Ok(filter) = stage.get_document_mut("$match")
+        {
+            for (key, value) in guards {
+                filter.entry(key).or_insert(value);
+            }
+        }
+        command
+    };
+    let hinted = |mut command: Document, index: &str| {
+        command.insert("hint", index);
+        command
+    };
+    let mut table = vec![EXPLAIN_HEADER.to_string()];
+    table.push(
+        explain_row(
+            &db,
+            "tuple read",
+            "old index, as planned",
+            tuple_command.clone(),
+        )
+        .await,
+    );
+    table.push(
+        explain_row(
+            &db,
+            "tuple read",
+            "old index, hinted",
+            hinted(tuple_command.clone(), TUPLE_INDEX),
+        )
+        .await,
+    );
+    hide_index(&db, TUPLE_INDEX, true).await;
+    table.push(
+        explain_row(
+            &db,
+            "tuple read",
+            "old hidden, as planned (no guards)",
+            tuple_command.clone(),
+        )
+        .await,
+    );
+    table.push(
+        explain_row(
+            &db,
+            "tuple read",
+            "old hidden, no guards, hinted candidate",
+            hinted(tuple_command.clone(), CANDIDATE_TUPLE_INDEX),
+        )
+        .await,
+    );
+    let mut group_guard_only = tuple_command.clone();
+    if let Ok(pipeline) = group_guard_only.get_array_mut("pipeline")
+        && let Some(Bson::Document(stage)) = pipeline.first_mut()
+        && let Ok(filter) = stage.get_document_mut("$match")
+    {
+        filter.insert("composite_group", doc! { "$exists": true });
+    }
+    table.push(
+        explain_row(
+            &db,
+            "tuple read",
+            "old hidden, + composite_group guard only",
+            group_guard_only,
+        )
+        .await,
+    );
+    table.push(
+        explain_row(
+            &db,
+            "tuple read",
+            "old hidden, + guards",
+            with_guards(tuple_command.clone()),
+        )
+        .await,
+    );
+    table.push(
+        explain_row(
+            &db,
+            "tuple read",
+            "old hidden, + guards, hinted candidate",
+            hinted(with_guards(tuple_command.clone()), CANDIDATE_TUPLE_INDEX),
+        )
+        .await,
+    );
+    hide_index(&db, TUPLE_INDEX, false).await;
+
+    // The check, per tenant state.
+    let check = |t: &str| {
+        let pipeline: Vec<Bson> = check_pipeline
+            .iter()
+            .map(|stage| retenant(stage, clean, t))
+            .collect();
+        doc! { "aggregate": "search_index", "pipeline": pipeline, "cursor": {} }
+    };
+    let check_rows = |case: String, command: Document| {
+        let db = db.clone();
+        async move {
+            vec![
+                explain_row(&db, &case, "unhinted", command.clone()).await,
+                explain_row(
+                    &db,
+                    &case,
+                    "hint old quantity index",
+                    hinted(command.clone(), QUANTITY_INDEX),
+                )
+                .await,
+                explain_row(
+                    &db,
+                    &case,
+                    "hint candidate",
+                    hinted(command, CANDIDATE_TUPLE_INDEX),
+                )
+                .await,
+            ]
+        }
+    };
+    table.extend(check_rows(format!("check, clean ({rows} coded)"), check(clean)).await);
+    unstamp(&backend, clean, Some("b-00000000")).await;
+    table.extend(
+        check_rows(
+            "check, clean + K=1 resource unstamped".to_string(),
+            check(clean),
+        )
+        .await,
+    );
+    search_index
+        .update_many(
+            doc! { "tenant_id": clean, "resource_id": { "$lt": "b-00010000" } },
+            doc! { "$unset": { "tuple_code": "" } },
+        )
+        .await
+        .unwrap();
+    table.extend(
+        check_rows(
+            "check, clean + K=10,000 resources unstamped".to_string(),
+            check(clean),
+        )
+        .await,
+    );
+    table.extend(
+        check_rows(
+            format!("check, {text_rows} text-only + {text_rows} coded"),
+            check(text),
+        )
+        .await,
+    );
+    println!("{}", table.join("\n"));
+
+    // Index sizes and key counts. Both rebuilt in one pass on the final data
+    // (after the unstamping above), then a checkpoint, so neither carries the
+    // other's update history.
+    let specs: Vec<mongodb::IndexModel> = search_index
+        .list_indexes()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|index| {
+            index
+                .options
+                .as_ref()
+                .and_then(|o| o.name.as_deref())
+                .is_some_and(|name| name == TUPLE_INDEX || name == CANDIDATE_TUPLE_INDEX)
+        })
+        .collect();
+    assert_eq!(specs.len(), 2);
+    for spec in specs {
+        let name = spec.options.as_ref().unwrap().name.clone().unwrap();
+        search_index.drop_index(name).await.unwrap();
+        search_index.create_index(spec).await.unwrap();
+    }
+    raw_test_client(&backend.config().connection_string)
+        .await
+        .unwrap()
+        .database("admin")
+        .run_command(doc! { "fsync": 1 })
+        .await
+        .unwrap();
+    let stats: Vec<Document> = search_index
+        .aggregate(vec![doc! { "$collStats": { "storageStats": {} } }])
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let sizes = stats[0]
+        .get_document("storageStats")
+        .unwrap()
+        .get_document("indexSizes")
+        .unwrap();
+    let validated = db
+        .run_command(doc! { "validate": "search_index" })
+        .await
+        .unwrap();
+    let keys = validated.get_document("keysPerIndex").unwrap();
+    println!("| index | bytes | keys |\n|---|---:|---:|");
+    for name in [TUPLE_INDEX, CANDIDATE_TUPLE_INDEX, QUANTITY_INDEX] {
+        println!(
+            "| {name} | {} | {} |",
+            number(sizes, name),
+            number(keys, name)
+        );
+    }
+    search_index
+        .drop_index(CANDIDATE_TUPLE_INDEX)
+        .await
+        .unwrap();
 }

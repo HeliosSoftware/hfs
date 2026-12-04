@@ -33,11 +33,18 @@
 //! no error over whole types deletes it. The check is skipped while the
 //! recorded generation is below [`COMPOSITE_TUPLE_GENERATION`], and on a
 //! database upgraded from such a generation, which carries the block document
-//! `_id = "*|composite_tuple_auto_blocked"` until an operator deletes it: an
-//! instance of the older binary may still be writing rows without
-//! `tuple_code`, and only the operator knows when the last one is gone. The
-//! block is read again after the check's writes, which are removed when it
-//! appeared meanwhile ([`remove_markers_written_under_the_block`]).
+//! `_id = "*|composite_tuple_auto_blocked"`: an instance of the older binary
+//! may still be writing rows without `tuple_code`. The block expires by itself
+//! `MongoBackendConfig::composite_tuple_auto_block_hours` (default 24) after
+//! its `blocked_at`, by the clock of the instance that reads it, on the
+//! assumption that the rolling upgrade has replaced every older instance by
+//! then ([`block_in_force`]); an operator may delete it sooner. A block with no
+//! `blocked_at` (inserted by hand) and any block under a grace of `0` stay
+//! until deleted. An expired block is left in place: it is ignored, and the
+//! builder's next upgrade over an older generation refreshes its
+//! `blocked_at`. The block is read again after the check's writes, which are
+//! removed when a block in force appeared meanwhile
+//! ([`remove_markers_written_under_the_block`]).
 //! `MongoBackendConfig::composite_tuple_auto_check` turns the check off.
 //!
 //! A marker is trusted only while the recorded `search_index` generation is at
@@ -111,6 +118,56 @@ fn markers_trusted(recorded_generation: Option<i32>) -> bool {
     recorded_generation.is_some_and(|generation| generation >= COMPOSITE_TUPLE_GENERATION)
 }
 
+/// Whether the block document [`AUTO_BLOCK_ID`] still stops the background
+/// check at `now`: while `blocked_at + grace_hours > now`. A block without a
+/// `blocked_at` date (an operator's hand-written block) and any block under a
+/// grace of `0` never expire.
+///
+/// `now` is this instance's clock and `blocked_at` the clock of the instance
+/// that wrote the block, not the MongoDB server's: a skew between them only
+/// moves the expiry by that much, against a grace counted in hours.
+fn block_in_force(
+    blocked_at: Option<mongodb::bson::DateTime>,
+    grace_hours: u64,
+    now: mongodb::bson::DateTime,
+) -> bool {
+    let Some(blocked_at) = blocked_at else {
+        return true;
+    };
+    if grace_hours == 0 {
+        return true;
+    }
+    let grace_ms = i64::try_from(grace_hours.saturating_mul(3_600_000)).unwrap_or(i64::MAX);
+    blocked_at.timestamp_millis().saturating_add(grace_ms) > now.timestamp_millis()
+}
+
+/// Whether the block document `block` (read with its `blocked_at`) is in
+/// force under `grace_hours` now; logs once per `blocked_at` value on this
+/// instance when it is found expired. A `blocked_at` that is not a date reads
+/// as absent: the block stays.
+fn block_doc_in_force(block: &mongodb::bson::RawDocument, grace_hours: u64) -> bool {
+    let blocked_at = block.get_datetime("blocked_at").ok();
+    if block_in_force(blocked_at, grace_hours, mongodb::bson::DateTime::now()) {
+        return true;
+    }
+    static LOGGED_BLOCKED_AT: std::sync::atomic::AtomicI64 =
+        std::sync::atomic::AtomicI64::new(i64::MIN);
+    if let Some(blocked_at) = blocked_at
+        && LOGGED_BLOCKED_AT.swap(
+            blocked_at.timestamp_millis(),
+            std::sync::atomic::Ordering::Relaxed,
+        ) != blocked_at.timestamp_millis()
+    {
+        tracing::info!(
+            blocked_at = %blocked_at,
+            grace_hours,
+            "`{AUTO_BLOCK_ID}` has expired (HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS): \
+             background tuple_code checks run again; the document is left in place"
+        );
+    }
+    false
+}
+
 /// Called by the `search_index` builder right before it records
 /// [`COMPOSITE_TUPLE_GENERATION`] or later over `recorded`, the generation it
 /// read for that record: a database recorded below it (or never recorded) was
@@ -123,9 +180,10 @@ fn markers_trusted(recorded_generation: Option<i32>) -> bool {
 /// use `idx_search_composite_tuple_qty` again.
 ///
 /// A database recorded at a lower generation (an upgrade, or a return after a
-/// rollback) also gets the block document [`AUTO_BLOCK_ID`]: instances of the
-/// older binary may still be writing rows without `tuple_code`, so no tenant
-/// is marked by the background check until an operator deletes it. A
+/// rollback) also gets the block document [`AUTO_BLOCK_ID`], with a fresh
+/// `blocked_at`: instances of the older binary may still be writing rows
+/// without `tuple_code`, so no tenant is marked by the background check until
+/// the block expires ([`block_in_force`]) or an operator deletes it. A
 /// database never recorded (`None`, a new one) gets none. Negative results are
 /// left in place: they only keep pair validation.
 pub(super) async fn drop_untrusted_tuple_markers(
@@ -156,9 +214,10 @@ pub(super) async fn drop_untrusted_tuple_markers(
         tracing::info!(
             recorded_generation = generation,
             "upgraded from a search_index generation without tuple_code: background \
-             tuple_code checks stay off until `{AUTO_BLOCK_ID}` is deleted from \
-             `{LAYOUT_COLLECTION}` (once no older instance runs); `$reindex` still marks \
-             each tenant"
+             tuple_code checks stay off until `{AUTO_BLOCK_ID}` in `{LAYOUT_COLLECTION}` \
+             expires (HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS after its blocked_at, \
+             default 24; 0 = never) or is deleted (once no older instance runs); `$reindex` \
+             still marks each tenant"
         );
     }
     let deleted = db
@@ -178,14 +237,14 @@ pub(super) async fn drop_untrusted_tuple_markers(
             "search_index was last recorded below generation {COMPOSITE_TUPLE_GENERATION}, so \
              rows without tuple_code may exist: removed the tuple_code markers; token+quantity \
              composite searches use pair validation until `$reindex` rebuilds each tenant or, \
-             once `{AUTO_BLOCK_ID}` is deleted, the background check marks it"
+             once `{AUTO_BLOCK_ID}` expires or is deleted, the background check marks it"
         );
     } else if recorded.is_some() {
         tracing::info!(
             recorded_generation = ?recorded,
             "token+quantity composite searches use pair validation until `$reindex` \
-             rebuilds each tenant or, once `{AUTO_BLOCK_ID}` is deleted, the background \
-             check marks it (rows written before generation {COMPOSITE_TUPLE_GENERATION} \
+             rebuilds each tenant or, once `{AUTO_BLOCK_ID}` expires or is deleted, the \
+             background check marks it (rows written before generation {COMPOSITE_TUPLE_GENERATION} \
              have no tuple_code)"
         );
     }
@@ -417,9 +476,14 @@ impl MongoBackend {
             return cached;
         }
         let coverage = match self.get_database().await {
-            Ok(db) => read_tuple_coverage(&db, tenant_id, resource_type)
-                .await
-                .unwrap_or(TupleCoverage::KnownIncomplete),
+            Ok(db) => read_tuple_coverage(
+                &db,
+                tenant_id,
+                resource_type,
+                self.config().composite_tuple_auto_block_hours,
+            )
+            .await
+            .unwrap_or(TupleCoverage::KnownIncomplete),
             Err(_) => TupleCoverage::KnownIncomplete,
         };
         self.composite_marker_cache
@@ -477,7 +541,8 @@ impl MongoBackend {
                 ),
                 Ok(CoverageCheckOutcome::Blocked) => tracing::debug!(
                     tenant_id,
-                    "tuple_code coverage check skipped: `{AUTO_BLOCK_ID}` is present"
+                    "tuple_code coverage check skipped: `{AUTO_BLOCK_ID}` is present and has \
+                     not expired"
                 ),
                 Ok(CoverageCheckOutcome::AlreadySettled) => tracing::debug!(
                     tenant_id,
@@ -516,6 +581,7 @@ impl MongoBackend {
         if !markers_trusted(recorded) {
             return Ok(CoverageCheckOutcome::Untrusted(recorded));
         }
+        let grace_hours = self.config().composite_tuple_auto_block_hours;
         let found = read_layout_ids(
             &db,
             vec![
@@ -523,6 +589,7 @@ impl MongoBackend {
                 unstamped_result_id(tenant_id),
                 AUTO_BLOCK_ID.to_string(),
             ],
+            grace_hours,
         )
         .await?;
         if found.contains(AUTO_BLOCK_ID) {
@@ -548,7 +615,8 @@ impl MongoBackend {
             other => other,
         };
         // Also after a failed write: the documents written before it count.
-        let blocked = remove_markers_written_under_the_block(&db, tenant_id, &written).await;
+        let blocked =
+            remove_markers_written_under_the_block(&db, tenant_id, &written, grace_hours).await;
         let settled = remove_markers_of_a_purged_tenant(&db, tenant_id, &written).await;
         self.composite_marker_cache.forget_tenant(tenant_id);
         let unstamped = checked?;
@@ -791,11 +859,13 @@ impl MongoBackend {
 
 /// One read of the four `search_layout` documents that decide the
 /// [`TupleCoverage`] of `tenant_id` and `resource_type`, and of the recorded
-/// generation when a marker is among them.
+/// generation when a marker is among them. An expired block
+/// ([`block_in_force`] under `block_grace_hours`) reads as absent.
 async fn read_tuple_coverage(
     db: &mongodb::Database,
     tenant_id: &str,
     resource_type: &str,
+    block_grace_hours: u64,
 ) -> StorageResult<TupleCoverage> {
     let found = read_layout_ids(
         db,
@@ -805,6 +875,7 @@ async fn read_tuple_coverage(
             unstamped_result_id(tenant_id),
             AUTO_BLOCK_ID.to_string(),
         ],
+        block_grace_hours,
     )
     .await?;
     Ok(match classify_layout(&found, tenant_id, resource_type) {
@@ -820,10 +891,13 @@ async fn read_tuple_coverage(
     })
 }
 
-/// Which of the `search_layout` documents `ids` exist: one read.
+/// Which of the `search_layout` documents `ids` exist: one read. The block
+/// [`AUTO_BLOCK_ID`] counts only while it is in force under
+/// `block_grace_hours` ([`block_in_force`]); an expired one is left out.
 async fn read_layout_ids(
     db: &mongodb::Database,
     ids: Vec<String>,
+    block_grace_hours: u64,
 ) -> StorageResult<HashSet<String>> {
     let read_error = |e: mongodb::error::Error| {
         super::storage::internal_error(format!("Failed to read the tuple_code markers: {e}"))
@@ -831,12 +905,16 @@ async fn read_layout_ids(
     let mut cursor = db
         .collection::<Document>(LAYOUT_COLLECTION)
         .find(doc! { "_id": { "$in": ids } })
-        .projection(doc! { "_id": 1 })
+        .projection(doc! { "_id": 1, "blocked_at": 1 })
         .await
         .map_err(read_error)?;
     let mut found = HashSet::new();
     while cursor.advance().await.map_err(read_error)? {
-        if let Ok(id) = cursor.current().get_str("_id") {
+        let current = cursor.current();
+        if let Ok(id) = current.get_str("_id") {
+            if id == AUTO_BLOCK_ID && !block_doc_in_force(current, block_grace_hours) {
+                continue;
+            }
             found.insert(id.to_string());
         }
     }
@@ -983,8 +1061,9 @@ async fn remove_markers_of_a_purged_tenant(
 }
 
 /// Removes the markers and the negative result just `written` for `tenant_id`
-/// when the database now carries [`AUTO_BLOCK_ID`]: an upgrade from a
-/// generation without `tuple_code` booted while the background check ran.
+/// when the database now carries [`AUTO_BLOCK_ID`] in force under
+/// `block_grace_hours` ([`block_in_force`]): an upgrade from a generation
+/// without `tuple_code` booted while the background check ran.
 ///
 /// The read comes after the writes, the shape of
 /// [`remove_markers_of_a_purged_tenant`]. The `search_index` builder
@@ -999,6 +1078,12 @@ async fn remove_markers_of_a_purged_tenant(
 /// result written after a re-read that missed the block stays; it only keeps
 /// pair validation.
 ///
+/// A re-read that finds the block expired keeps what was written: the builder
+/// writes the block with a fresh `blocked_at` right before its delete, so an
+/// expired block was written (and the markers of that upgrade deleted) a full
+/// grace ago, the time this setting grants the older instances to be gone. A
+/// grace of `0` never expires, so there is no zero-length window.
+///
 /// Returns whether it removed them; an unanswered read removes them and
 /// returns the error. The delete is tried [`BLOCK_REMOVAL_ATTEMPTS`] times,
 /// since a marker wins over the block when searches read the layout.
@@ -1006,14 +1091,15 @@ async fn remove_markers_written_under_the_block(
     db: &mongodb::Database,
     tenant_id: &str,
     written: &[String],
+    block_grace_hours: u64,
 ) -> StorageResult<bool> {
     if written.is_empty() {
         return Ok(false);
     }
     let present = db
-        .collection::<Document>(LAYOUT_COLLECTION)
+        .collection::<mongodb::bson::RawDocumentBuf>(LAYOUT_COLLECTION)
         .find_one(doc! { "_id": AUTO_BLOCK_ID })
-        .projection(doc! { "_id": 1 })
+        .projection(doc! { "_id": 1, "blocked_at": 1 })
         .selection_criteria(super::bulk_submit::primary_selection())
         .read_concern(mongodb::options::ReadConcern::local())
         .await
@@ -1024,8 +1110,11 @@ async fn remove_markers_written_under_the_block(
             ))
         });
     // An unanswered read is treated as a block: dropping a marker is safe.
-    if matches!(present, Ok(None)) {
-        return Ok(false);
+    // An expired block is treated as absent.
+    match &present {
+        Ok(None) => return Ok(false),
+        Ok(Some(block)) if !block_doc_in_force(block, block_grace_hours) => return Ok(false),
+        _ => {}
     }
     // A marker wins over the block when searches classify the layout, so a
     // marker this delete fails to remove would be trusted: try a few times
@@ -1110,6 +1199,82 @@ mod tests {
         )));
         assert!(script.contains(&format!("NumberInt({})", COMPOSITE_TUPLE_GENERATION - 1)));
         assert!(script.contains("process.env.HFS_MONGODB_DATABASE"));
+    }
+
+    fn at(millis: i64) -> mongodb::bson::DateTime {
+        mongodb::bson::DateTime::from_millis(millis)
+    }
+
+    const HOUR_MS: i64 = 3_600_000;
+
+    #[test]
+    fn a_block_counts_until_its_grace_has_passed() {
+        let now = at(1_000 * HOUR_MS);
+        // Fresh, and just inside the grace.
+        assert!(block_in_force(Some(now), 24, now));
+        assert!(block_in_force(
+            Some(at(now.timestamp_millis() - 24 * HOUR_MS + 1)),
+            24,
+            now
+        ));
+        // Exactly at, and past, the grace.
+        assert!(!block_in_force(
+            Some(at(now.timestamp_millis() - 24 * HOUR_MS)),
+            24,
+            now
+        ));
+        assert!(!block_in_force(
+            Some(at(now.timestamp_millis() - 25 * HOUR_MS)),
+            24,
+            now
+        ));
+        assert!(block_in_force(
+            Some(at(now.timestamp_millis() - 25 * HOUR_MS)),
+            48,
+            now
+        ));
+        // A blocked_at ahead of this clock (skew) still counts.
+        assert!(block_in_force(
+            Some(at(now.timestamp_millis() + HOUR_MS)),
+            1,
+            now
+        ));
+        // A huge grace does not overflow.
+        assert!(block_in_force(Some(at(0)), u64::MAX, now));
+    }
+
+    #[test]
+    fn a_block_without_blocked_at_or_under_grace_zero_never_expires() {
+        let now = at(1_000 * HOUR_MS);
+        for grace in [0, 1, 24, u64::MAX] {
+            assert!(block_in_force(None, grace, now), "{grace}");
+        }
+        assert!(block_in_force(Some(at(0)), 0, now));
+        assert!(block_in_force(Some(at(i64::MIN)), 0, now));
+    }
+
+    #[test]
+    fn the_block_document_reads_its_blocked_at_date() {
+        let fresh = mongodb::bson::rawdoc! {
+            "_id": AUTO_BLOCK_ID,
+            "blocked_at": mongodb::bson::DateTime::now(),
+        };
+        assert!(block_doc_in_force(&fresh, 24));
+        let old = mongodb::bson::rawdoc! {
+            "_id": AUTO_BLOCK_ID,
+            "blocked_at": at(mongodb::bson::DateTime::now().timestamp_millis() - 25 * HOUR_MS),
+        };
+        assert!(!block_doc_in_force(&old, 24));
+        assert!(block_doc_in_force(&old, 0));
+        assert!(block_doc_in_force(
+            &mongodb::bson::rawdoc! { "_id": AUTO_BLOCK_ID },
+            24
+        ));
+        // A blocked_at that is not a date reads as absent: the block stays.
+        assert!(block_doc_in_force(
+            &mongodb::bson::rawdoc! { "_id": AUTO_BLOCK_ID, "blocked_at": "2020-01-01" },
+            24
+        ));
     }
 
     #[test]
