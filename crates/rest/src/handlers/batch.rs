@@ -34,6 +34,7 @@ use helios_persistence::types::{SearchParameter, StoredResource};
 use serde_json::Value;
 use tracing::{debug, error, warn};
 
+use crate::chain_access::ChainAccess;
 use crate::error::{RestError, RestResult, create_operation_outcome};
 use crate::extractors::{FhirVersionExtractor, TenantExtractor};
 use crate::fhir_types::{
@@ -594,6 +595,20 @@ where
                 // `/metadata` says this deployment lacks (#1384, #1535).
                 if let Some(interaction) = transaction_conditional_interaction(&bundle_entry) {
                     super::conditional_support::require(state.storage(), interaction)?;
+                    if principal.is_some() {
+                        let (resource_type, _) =
+                            parse_request_url(&bundle_entry.url).map_err(|e| {
+                                RestError::InvalidElementValue {
+                                    message: format!("Entry {index}: {e}"),
+                                }
+                            })?;
+                        super::conditional_support::require_search_grant(
+                            principal,
+                            &resource_type,
+                            interaction,
+                            Some(&format!("transaction entry {index}")),
+                        )?;
+                    }
                 }
                 if !matches!(bundle_entry.method, BundleMethod::Get) {
                     match conditional_entry_criteria(
@@ -630,14 +645,16 @@ where
                             message: format!("Entry {}: {}", index, e),
                         }
                     })?;
-                    let operation = bundle_method_to_fhir_operation(&bundle_entry.method);
-                    let scope = SmartScopePolicy::check(principal, &resource_type, operation)
-                        .map_err(|_| RestError::Forbidden {
+                    let operation = entry_operation(&bundle_entry.method, get_target.as_ref());
+                    let scope_type = entry_scope_type(&resource_type, get_target.as_ref());
+                    let scope = SmartScopePolicy::check(principal, scope_type, operation).map_err(
+                        |_| RestError::Forbidden {
                             message: format!(
                                 "Insufficient scope for {} on {} (transaction entry {})",
-                                operation, resource_type, index
+                                operation, scope_type, index
                             ),
-                        })?;
+                        },
+                    )?;
                     // A grant confined to a patient compartment (#1618) is
                     // honoured for search, vread and instance history entries,
                     // which run in the REST layer after the commit through the
@@ -656,6 +673,7 @@ where
                             get_target,
                             Some(
                                 GetEntryTarget::Search { .. }
+                                    | GetEntryTarget::CompartmentSearch { .. }
                                     | GetEntryTarget::Vread { .. }
                                     | GetEntryTarget::History {
                                         level: HistoryLevel::Instance { .. },
@@ -673,6 +691,23 @@ where
                             });
                         }
                     }
+                }
+                if let Some(principal) = principal {
+                    admit_subscription_authority_entry(
+                        state,
+                        &tenant,
+                        fhir_version,
+                        index,
+                        &bundle_entry,
+                        principal,
+                    )
+                    .await?;
+                }
+                // An instance read runs inside the storage transaction on
+                // `bundle_entry.url`; it reads the address judged above and
+                // nothing else.
+                if let Some(GetEntryTarget::Read { resource_type, id }) = &get_target {
+                    bundle_entry.url = format!("{resource_type}/{id}");
                 }
                 // Everything but an instance read runs after the commit (see
                 // below), with the compartment judged above.
@@ -816,10 +851,50 @@ where
                     other => other,
                 })?;
             }
+            // A typed compartment search is judged as the handler will judge
+            // it: the target must be a member of the compartment and the
+            // query must build. The all-types form skips member types a
+            // parameter does not fit, so only its execution can refuse it.
+            GetEntryTarget::CompartmentSearch {
+                compartment_type,
+                target_type,
+                pairs,
+                ..
+            } if target_type != "*" => {
+                let fhir_version = state.config().default_fhir_version;
+                if helios_fhir::get_compartment_params(fhir_version, compartment_type, target_type)
+                    .is_empty()
+                {
+                    return Err(RestError::BadRequest {
+                        message: format!(
+                            "entry {index} search '{}': resource type '{target_type}' is not a \
+                             member of the '{compartment_type}' compartment",
+                            entry.url
+                        ),
+                    });
+                }
+                let reg = state.storage().search_param_registry(tenant.context());
+                let registry = reg.read();
+                crate::extractors::build_search_query_from_pairs(
+                    target_type,
+                    &crate::extractors::drop_empty_parameters(pairs.clone()),
+                    &registry,
+                    fhir_version,
+                )
+                .map_err(|e| match e {
+                    RestError::InvalidParameter { param, message } => RestError::InvalidParameter {
+                        param,
+                        message: format!("entry {} search '{}': {}", index, entry.url, message),
+                    },
+                    other => other,
+                })?;
+            }
             // Nothing to validate: a vread has no query, and the version it
             // names is looked up after the commit. (An instance read is never
             // deferred.)
-            GetEntryTarget::Vread { .. } | GetEntryTarget::Read { .. } => {}
+            GetEntryTarget::Vread { .. }
+            | GetEntryTarget::Read { .. }
+            | GetEntryTarget::CompartmentSearch { .. } => {}
         }
     }
 
@@ -831,7 +906,16 @@ where
     // `fullUrl`s, which the storage layer resolves during processing. Runs on
     // the write entries only — the deferred GET entries were partitioned out
     // above, and their query strings are searches, not conditional references.
-    resolve_conditional_references(state, &tenant, &mut indexed_entries).await?;
+    // Each lookup is judged against the caller's scopes as `GET [type]?query`
+    // would be, before any of them runs.
+    resolve_conditional_references(
+        state,
+        &tenant,
+        fhir_version,
+        principal,
+        &mut indexed_entries,
+    )
+    .await?;
 
     // Empty-element cleanup (#2554) and write-path validation: transactions
     // are atomic, so any invalid write entry rejects the whole bundle before
@@ -964,6 +1048,7 @@ where
                     state,
                     &tenant,
                     &deferred.compartment,
+                    &ChainAccess::for_principal(principal),
                     deferred.target,
                     prefer.is_strict(),
                     entry.if_none_match.as_deref(),
@@ -1360,8 +1445,9 @@ where
         // safe while an unsupported method was caught further down — with the
         // catch-all gone, a method that slipped through would have been
         // authorized as a read and then executed as whatever it was.
-        let operation = bundle_method_to_fhir_operation(&method);
-        match SmartScopePolicy::check(principal, &resource_type, operation) {
+        let operation = entry_operation(&method, get_target.as_ref());
+        let scope_type = entry_scope_type(&resource_type, get_target.as_ref());
+        match SmartScopePolicy::check(principal, scope_type, operation) {
             Ok(AccessScope::Unrestricted) => {}
             // A grant confined to a patient compartment (#1618): a GET entry
             // is confined like its single-resource twin (the search filtered,
@@ -1386,7 +1472,7 @@ where
                 return entry_failure(RestError::Forbidden {
                     message: format!(
                         "Insufficient scope for {} on {} (batch entry {})",
-                        operation, resource_type, index
+                        operation, scope_type, index
                     ),
                 });
             }
@@ -1434,6 +1520,24 @@ where
         }
     }
 
+    let conditional_interaction = match method {
+        BundleMethod::Post => if_none_exist.map(|_| ConditionalInteraction::Create),
+        BundleMethod::Put => criteria.map(|_| ConditionalInteraction::Update),
+        BundleMethod::Patch => criteria.map(|_| ConditionalInteraction::Patch),
+        BundleMethod::Delete => criteria.map(|_| ConditionalInteraction::Delete),
+        BundleMethod::Get => None,
+    };
+    if let Some(interaction) = conditional_interaction
+        && let Err(error) = super::conditional_support::require_search_grant(
+            principal,
+            &resource_type,
+            interaction,
+            Some(&format!("batch entry {index}")),
+        )
+    {
+        return entry_failure(error);
+    }
+
     // `ifMatch` on a conditional update or delete is honoured below, against
     // the resource the criteria resolve to (#1381). What is left to refuse is
     // the pairing FHIR gives no meaning: a precondition on a version beside
@@ -1466,6 +1570,7 @@ where
                 state,
                 tenant,
                 &compartment,
+                &ChainAccess::for_principal(principal),
                 get_target.expect("GET entries are classified above"),
                 strict,
                 if_none_match,
@@ -1502,6 +1607,16 @@ where
             if let Err(error) =
                 admit_bundle_mutation(&method, &resource_type, Some(&resource), fhir_version)
             {
+                return entry_failure(error);
+            }
+            if let Err(error) = super::subscription_authority::admit_write(
+                state,
+                tenant,
+                fhir_version,
+                &resource_type,
+                &resource,
+                principal,
+            ) {
                 return entry_failure(error);
             }
 
@@ -1619,6 +1734,16 @@ where
             if let Err(error) =
                 admit_bundle_mutation(&method, &resource_type, Some(&resource), fhir_version)
             {
+                return entry_failure(error);
+            }
+            if let Err(error) = super::subscription_authority::admit_write(
+                state,
+                tenant,
+                fhir_version,
+                &resource_type,
+                &resource,
+                principal,
+            ) {
                 return entry_failure(error);
             }
 
@@ -1940,6 +2065,7 @@ where
                 &id,
                 criteria,
                 if_match,
+                principal,
                 audit_target,
             )
             .await
@@ -1957,6 +2083,7 @@ async fn process_batch_patch<S>(
     id: &str,
     criteria: Option<&str>,
     if_match: Option<&str>,
+    principal: Option<&Principal>,
     audit_target: &mut Option<AuditTarget>,
 ) -> BundleEntryResult
 where
@@ -2041,6 +2168,17 @@ where
             };
         (current, candidate)
     };
+
+    if let Err(error) = super::subscription_authority::admit_write(
+        state,
+        tenant,
+        current.fhir_version(),
+        resource_type,
+        &candidate,
+        principal,
+    ) {
+        return entry_failure(error);
+    }
 
     let validator = RestPatchValidator {
         validation: state.validation(),
@@ -2256,7 +2394,11 @@ fn admit_bundle_mutation(
         admit_resource_type(resource_type, resource, fhir_version)?;
     }
 
-    if matches!(method, BundleMethod::Patch)
+    // A DELETE entry has no payload to admit the type through, and a URL
+    // deeper than `[type]/[id]` is read as its last two segments, so without
+    // this `DELETE Patient/p1/foo` deleted id `foo` of type `p1` and answered
+    // 204 for a resource type that does not exist.
+    if matches!(method, BundleMethod::Patch | BundleMethod::Delete)
         && !is_valid_resource_type_for_version(resource_type, fhir_version)
     {
         return Err(RestError::UnknownResourceType {
@@ -2643,6 +2785,20 @@ fn parse_bundle_request_url(
             .map(|resource_type| ((*resource_type).to_string(), String::new()))
             .ok_or_else(|| "Entry request.url is empty".to_string()),
         BundleMethod::Put | BundleMethod::Patch | BundleMethod::Delete => {
+            // A `_history` segment addresses nothing a mutation entry can act
+            // on; read as the last two segments, `Observation/o1/_history`
+            // was the instance `_history` of type `o1`, which answered 204
+            // and erased nothing. The history deletes have no Bundle form.
+            // Only the literal segment is refused: an id or a path prefix that
+            // merely starts with `_` is addressed as before (ids are #2525's
+            // decision, prefixes #2750's).
+            if segments.contains(&"_history") {
+                return Err(format!(
+                    "{method} entry request.url cannot address '_history': a Bundle entry \
+                     writes or deletes an instance ('[type]/[id]') or by criteria \
+                     ('[type]?[parameters]'); history is erased through the instance endpoint"
+                ));
+            }
             if request_url
                 .split_once('?')
                 .is_some_and(|(_, query)| !query.is_empty())
@@ -3006,31 +3162,6 @@ impl EntryParseError {
     }
 }
 
-/// Interprets a bundle-entry GET url as a type-level search, if it is one.
-///
-/// Per the FHIR spec, a GET entry may carry any read OR search URL
-/// (`Patient?name=x`, or bare `Patient` for an unfiltered type search).
-/// Returns the resource type and the parsed query pairs, or `None` when the
-/// url addresses a specific instance (`Patient/123`) and should be a read.
-fn parse_search_entry_url(url: &str) -> Option<(String, Vec<(String, String)>)> {
-    let (path, query) = match url.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (url, None),
-    };
-    let parts: Vec<&str> = path
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    match parts.as_slice() {
-        [resource_type] => Some((
-            resource_type.to_string(),
-            crate::extractors::query_pairs::parse_query_pairs(query),
-        )),
-        _ => None,
-    }
-}
-
 /// What a `GET` entry's `request.url` asks for, decided once before dispatch the
 /// way the router decides the direct request (#478, #2380).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3053,6 +3184,14 @@ enum GetEntryTarget {
         level: HistoryLevel,
         pairs: Vec<(String, String)>,
     },
+    /// `[compartment-type]/[id]/[type]` or `[compartment-type]/[id]/*`: a
+    /// compartment search, judged and answered as the direct request is.
+    CompartmentSearch {
+        compartment_type: String,
+        compartment_id: String,
+        target_type: String,
+        pairs: Vec<(String, String)>,
+    },
 }
 
 /// A transaction's GET entry that runs after the commit: what it asks for and
@@ -3069,13 +3208,16 @@ struct DeferredGet {
 
 /// Classifies a `GET` entry's `request.url`.
 ///
-/// The path is read as [`parse_search_entry_url`] reads it: a leading `/` is
-/// tolerated and empty segments are dropped. The history shapes are `_history`,
-/// `[type]/_history`, `[type]/[id]/_history` and `[type]/[id]/_history/[vid]`;
-/// a path with a `_history` segment in any other place is an error, because
-/// answering it as a read of its first two segments would return different data
-/// from what the URL asks for. Anything else is a search (one segment) or a read
-/// of the first two segments, as before; a query on a read or vread is ignored.
+/// A leading `/` is tolerated and empty segments are dropped. The history
+/// shapes are `_history`, `[type]/_history`, `[type]/[id]/_history` and
+/// `[type]/[id]/_history/[vid]`; a path with a `_history` segment in any other
+/// place is an error, because answering it as a read of its first two segments
+/// would return different data from what the URL asks for. One segment is a
+/// search, exactly two are a read, and three whose first and last are
+/// resource types (the last may be `*`) are a compartment search, as the
+/// router reads the direct request; any other deeper path is an error for the
+/// same reason, since the storage layer reads the last two segments of an
+/// entry URL. A query on a read or vread is ignored.
 ///
 /// The error is the message of the `400` / `value` entry (batch) or of the
 /// failed bundle (transaction).
@@ -3127,16 +3269,32 @@ fn classify_get_entry_url(url: &str) -> Result<GetEntryTarget, String> {
             "GET {url} is not a read, vread, history or search URL: _history may only end a \
              [type]/[id], [type] or system URL, or be followed by a version id"
         )),
-        _ => Ok(match parse_search_entry_url(url) {
-            Some((resource_type, pairs)) => GetEntryTarget::Search {
-                resource_type,
-                pairs,
-            },
-            None => GetEntryTarget::Read {
-                resource_type: segments[0].to_string(),
-                id: segments[1].to_string(),
-            },
+        [resource_type] => Ok(GetEntryTarget::Search {
+            resource_type: (*resource_type).to_string(),
+            pairs: pairs(),
         }),
+        // Exactly the address the scope check judges: the storage layer
+        // parsers take the last two segments of an entry URL, so a deeper
+        // path would be judged on one type and read on another.
+        [resource_type, id] => Ok(GetEntryTarget::Read {
+            resource_type: (*resource_type).to_string(),
+            id: (*id).to_string(),
+        }),
+        [compartment_type, compartment_id, target_type]
+            if is_valid_resource_type(compartment_type)
+                && (*target_type == "*" || is_valid_resource_type(target_type)) =>
+        {
+            Ok(GetEntryTarget::CompartmentSearch {
+                compartment_type: (*compartment_type).to_string(),
+                compartment_id: (*compartment_id).to_string(),
+                target_type: (*target_type).to_string(),
+                pairs: pairs(),
+            })
+        }
+        _ => Err(format!(
+            "GET {url} is not a read, vread, history or search URL: a read is [type]/[id] and \
+             a compartment search [compartment-type]/[id]/[type]"
+        )),
     }
 }
 
@@ -3154,7 +3312,7 @@ struct HistoryAudit<'a> {
 
 impl GetEntryTarget {
     /// How the audit event of this entry is named, as the audit middleware
-    /// names the direct request; `None` for a read or search, which keep their
+    /// names the direct request; `None` for a read or a (compartment) search, which keep their
     /// own action and the entity the URL and the body give.
     ///
     /// `balp::detect_interaction` calls a vread and every history read a query
@@ -3185,7 +3343,9 @@ impl GetEntryTarget {
                 ),
                 HistoryLevel::System => ("/_history".to_string(), "", None),
             },
-            Self::Search { .. } | Self::Read { .. } => return None,
+            Self::Search { .. } | Self::Read { .. } | Self::CompartmentSearch { .. } => {
+                return None;
+            }
         };
         Some(HistoryAudit {
             action: helios_audit::balp::detect_interaction(
@@ -3217,6 +3377,7 @@ async fn execute_get_entry<S>(
     state: &AppState<S>,
     tenant: &TenantExtractor,
     compartment: &PatientCompartment,
+    chains: &ChainAccess,
     target: GetEntryTarget,
     strict: bool,
     if_none_match: Option<&str>,
@@ -3239,6 +3400,7 @@ where
                 state,
                 tenant,
                 compartment,
+                chains,
                 &resource_type,
                 pairs,
                 false,
@@ -3252,6 +3414,30 @@ where
                 // e.client_response()` — the same code-discard #504
                 // deleted everywhere else, which would have made a search
                 // entry the one path still answering `processing`.
+                Err(e) => entry_failure(e),
+            }
+        }
+        GetEntryTarget::CompartmentSearch {
+            compartment_type,
+            compartment_id,
+            target_type,
+            pairs,
+        } => {
+            match crate::handlers::compartment::execute_compartment_search_bundle(
+                state,
+                tenant,
+                state.config().default_fhir_version,
+                compartment,
+                chains,
+                &compartment_type,
+                &compartment_id,
+                &target_type,
+                pairs,
+                false,
+            )
+            .await
+            {
+                Ok(bundle) => searchset_result(bundle),
                 Err(e) => entry_failure(e),
             }
         }
@@ -3282,7 +3468,7 @@ where
                     resource_type: resource_type.clone(),
                     id: id.clone(),
                 }),
-                Err(e) => entry_storage_failure(e),
+                Err(e) => entry_failure(RestError::gone_as_configured(e, state.return_gone())),
             }
         }
         GetEntryTarget::Vread {
@@ -3476,9 +3662,20 @@ fn status_text(code: &str) -> &'static str {
 /// exactly one match rewrites the reference to `Type/id`, zero or several
 /// fail the bundle (#459). They used to pass through into storage verbatim,
 /// where nothing can search or resolve them.
+///
+/// Each lookup is a search on the referenced type and is authorized as
+/// `GET [type]?query` is: the token needs a search grant on that type, and a
+/// grant confined to the launch patient's compartment confines the lookup.
+/// Every reference is judged before any lookup runs, so a token without the
+/// grant is refused whole and learns nothing about the referenced type — not
+/// whether a match exists, how many, nor its id. A chained or `_has`
+/// parameter in the reference searches other types too; each of those hops
+/// is judged as that search judges it ([`ChainAccess`]).
 async fn resolve_conditional_references<S>(
     state: &AppState<S>,
     tenant: &TenantExtractor,
+    fhir_version: FhirVersion,
+    principal: Option<&Principal>,
     indexed_entries: &mut [(usize, BundleEntry, Option<String>)],
 ) -> RestResult<()>
 where
@@ -3497,6 +3694,28 @@ where
     }
     if conditionals.is_empty() {
         return Ok(());
+    }
+
+    let mut compartments: HashMap<String, PatientCompartment> = HashMap::new();
+    for reference in conditionals.keys() {
+        let (resource_type, _) = reference.split_once('?').expect("collected with a '?'");
+        if compartments.contains_key(resource_type) {
+            continue;
+        }
+        let compartment = match principal {
+            Some(principal) => {
+                let scope =
+                    SmartScopePolicy::check(principal, resource_type, FhirOperation::Search)
+                        .map_err(|_| RestError::Forbidden {
+                            message: format!(
+                                "Insufficient scope for search on {resource_type} (conditional reference '{reference}')"
+                            ),
+                        })?;
+                PatientCompartment::from_access_scope(Some(&scope))
+            }
+            None => PatientCompartment::unconfined(),
+        };
+        compartments.insert(resource_type.to_string(), compartment);
     }
 
     // Each lookup below is a search, and a search reads the index — which
@@ -3518,6 +3737,8 @@ where
         .await
         .map_err(RestError::from)?;
 
+    let chains = ChainAccess::for_principal(principal);
+    let hop_guard = chains.guard(fhir_version);
     for (reference, resolved) in conditionals.iter_mut() {
         let (resource_type, query_string) =
             reference.split_once('?').expect("collected with a '?'");
@@ -3550,12 +3771,29 @@ where
                 message: format!("Conditional reference '{reference}' is not a valid search: {e}"),
             })?
         };
+        // Confined before the chains are resolved, as a type search is.
+        let mut query = query;
+        compartments
+            .get(resource_type)
+            .expect("judged above")
+            .confine_query(fhir_version, &mut query)?;
         // `search()` does not read a chain or `_has` (#1389): resolve them
-        // into an `_id` filter first, as a type search does.
-        let mut query =
-            helios_persistence::search::resolve_chains(state.storage(), tenant.context(), &query)
-                .await
-                .map_err(RestError::from)?;
+        // into an `_id` filter first, as a type search does, with every hop
+        // judged against the token as that search judges it (#2501).
+        let options = helios_persistence::search::ChainResolveOptions {
+            hop_guard: hop_guard
+                .as_ref()
+                .map(|g| g as &dyn helios_persistence::search::ChainHopGuard),
+            ..Default::default()
+        };
+        let mut query = helios_persistence::search::resolve_chains_with(
+            state.storage(),
+            tenant.context(),
+            &query,
+            options,
+        )
+        .await
+        .map_err(RestError::from)?;
         // Two is enough to prove the match is not unique.
         query.count = Some(2);
         let result = state
@@ -3750,6 +3988,118 @@ fn bundle_method_to_fhir_operation(method: &BundleMethod) -> FhirOperation {
         BundleMethod::Post => FhirOperation::Create,
         BundleMethod::Put | BundleMethod::Patch => FhirOperation::Update,
         BundleMethod::Delete => FhirOperation::Delete,
+    }
+}
+
+/// A transaction entry that writes a Subscription or a topic is judged by the
+/// writer's authority over the resource types the topic names (see
+/// `subscription_authority`), on the document the entry will store: the
+/// submitted resource of a POST or PUT, or the patched current document of a
+/// PATCH, computed here as the batch arm computes it. An entry the
+/// transaction will refuse anyway (no resource, malformed patch, no match)
+/// is left to it.
+async fn admit_subscription_authority_entry<S>(
+    state: &AppState<S>,
+    tenant: &TenantExtractor,
+    fhir_version: FhirVersion,
+    index: usize,
+    entry: &BundleEntry,
+    principal: &Principal,
+) -> RestResult<()>
+where
+    S: ResourceStorage + ConditionalStorage + Send + Sync,
+{
+    let (resource_type, id) =
+        parse_request_url(&entry.url).map_err(|e| RestError::InvalidElementValue {
+            message: format!("Entry {index}: {e}"),
+        })?;
+    if !super::subscription_authority::is_judged(&resource_type) {
+        return Ok(());
+    }
+    let document = match entry.method {
+        BundleMethod::Post | BundleMethod::Put => match &entry.resource {
+            Some(resource) => resource.clone(),
+            None => return Ok(()),
+        },
+        BundleMethod::Patch => {
+            let Some(document) = &entry.resource else {
+                return Ok(());
+            };
+            let Ok(patch) = decode_bundle_patch_resource(document, fhir_version) else {
+                return Ok(());
+            };
+            let Ok(if_match) =
+                helios_persistence::core::EntityTagPrecondition::parse(entry.if_match.as_deref())
+            else {
+                return Ok(());
+            };
+            if let Some(criteria) = conditional_criteria(&entry.url, &id) {
+                match state
+                    .storage()
+                    .prepare_conditional_patch(
+                        tenant.context(),
+                        &resource_type,
+                        criteria,
+                        &patch,
+                        &if_match,
+                    )
+                    .await
+                {
+                    Ok(ConditionalPatchPreparation::Ready { patched, .. }) => patched,
+                    _ => return Ok(()),
+                }
+            } else {
+                match state
+                    .storage()
+                    .read(tenant.context(), &resource_type, &id)
+                    .await
+                {
+                    Ok(Some(current)) => {
+                        match apply_patch_for_version(
+                            current.content(),
+                            &patch,
+                            current.fhir_version(),
+                        ) {
+                            Ok(candidate) => candidate,
+                            Err(_) => return Ok(()),
+                        }
+                    }
+                    _ => return Ok(()),
+                }
+            }
+        }
+        BundleMethod::Get | BundleMethod::Delete => return Ok(()),
+    };
+    super::subscription_authority::admit_write(
+        state,
+        tenant,
+        fhir_version,
+        &resource_type,
+        &document,
+        Some(principal),
+    )
+}
+
+/// The interaction a bundle entry is authorized for: a GET entry whose URL is
+/// a search is a `Search`, as the direct `GET [type]?query` is; every other
+/// GET (read, vread, history) is a `Read`; the writes follow the method.
+fn entry_operation(method: &BundleMethod, get_target: Option<&GetEntryTarget>) -> FhirOperation {
+    match get_target {
+        Some(GetEntryTarget::Search { .. } | GetEntryTarget::CompartmentSearch { .. }) => {
+            FhirOperation::Search
+        }
+        _ => bundle_method_to_fhir_operation(method),
+    }
+}
+
+/// The resource type a bundle entry is authorized on: a compartment search's
+/// target type (`*` for every member type), as the authorization middleware
+/// judges the direct `GET [compartment]/[id]/[type]`; otherwise the first
+/// segment of the URL.
+fn entry_scope_type<'a>(resource_type: &'a str, get_target: Option<&'a GetEntryTarget>) -> &'a str {
+    match get_target {
+        Some(GetEntryTarget::CompartmentSearch { target_type, .. }) => target_type,
+        _ => resource_type,
     }
 }
 
@@ -4230,25 +4580,6 @@ mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
 
-    /// #478: the read-or-search split on a bundle GET url. Instance addresses
-    /// stay reads; type-level urls (with or without a query) are searches.
-    #[test]
-    fn parse_search_entry_url_splits_reads_from_searches() {
-        let (rt, pairs) = parse_search_entry_url("Patient?name=x&gender=female").expect("search");
-        assert_eq!(rt, "Patient");
-        assert_eq!(pairs.len(), 2);
-
-        // Bare type: an unfiltered type search, leading slash tolerated.
-        let (rt, pairs) = parse_search_entry_url("/Patient").expect("bare type search");
-        assert_eq!(rt, "Patient");
-        assert!(pairs.is_empty());
-
-        // Instance reads and deeper paths are not searches.
-        assert!(parse_search_entry_url("Patient/123").is_none());
-        assert!(parse_search_entry_url("Patient/123/_history/1").is_none());
-        assert!(parse_search_entry_url("").is_none());
-    }
-
     /// #2380: every GET entry shape is sorted once, before dispatch. A
     /// `_history` URL of none of the history shapes is an error, not a read of
     /// its first two segments.
@@ -4288,10 +4619,10 @@ mod tests {
             ("Patient", search("Patient", &[])),
             ("/Patient", search("Patient", &[])),
             ("Patient?name=x", search("Patient", &[("name", "x")])),
-            // Reads, whatever follows the id that is not a history.
+            // Reads: exactly [type]/[id].
             ("Patient/p1", read("Patient", "p1")),
+            ("/Patient/p1", read("Patient", "p1")),
             ("Patient/p1?_format=json", read("Patient", "p1")),
-            ("Patient/p1/foo", read("Patient", "p1")),
             // Vreads.
             ("Patient/p1/_history/2", vread("2")),
             ("/Patient/p1/_history/2?_format=json", vread("2")),
@@ -4334,6 +4665,12 @@ mod tests {
 
         for url in [
             "Patient/p1/_history/2/extra",
+            // Judged on the first two segments, executed on the last two:
+            // a deeper path is no read.
+            "Patient/p1/foo",
+            "Patient/any/Observation/obs-1",
+            "Patient/Observation/obs-1",
+            "http://localhost:8080/Patient/p1",
             "_history/x",
             "Patient/_history/x",
             "_history/_history",
@@ -6175,6 +6512,50 @@ mod tests {
         let text = outcome["issue"][0]["details"]["text"].as_str().unwrap();
         assert!(text.starts_with("Entry 3:"), "{text}");
         assert!(text.contains("'$everything'"), "{text}");
+    }
+
+    #[test]
+    fn a_mutation_url_with_a_control_segment_is_refused() {
+        for method in [BundleMethod::Put, BundleMethod::Patch, BundleMethod::Delete] {
+            for url in [
+                "Observation/o1/_history",
+                "Observation/o1/_history/3",
+                "http://h/fhir/Observation/o1/_history",
+                "Observation/_history",
+                "Observation/Patient/_history",
+            ] {
+                let err = parse_bundle_request_url(&method, url).expect_err(url);
+                assert!(err.contains("_history"), "{method} {url}: {err}");
+            }
+            // Only the literal `_history` segment is refused: an id or a path
+            // prefix that starts with `_` is addressed as before.
+            for (url, id) in [
+                ("Observation/_o2", "_o2"),
+                ("Observation/_history2", "_history2"),
+                ("_t/Observation/o1", "o1"),
+                ("http://h/_fhir/Observation/o1", "o1"),
+            ] {
+                assert_eq!(
+                    parse_bundle_request_url(&method, url),
+                    Ok(("Observation".to_string(), id.to_string())),
+                    "{method} {url}"
+                );
+            }
+        }
+        assert!(parse_bundle_request_url(&BundleMethod::Delete, "Observation/o1").is_ok());
+        assert!(parse_bundle_request_url(&BundleMethod::Delete, "Observation?code=x").is_ok());
+    }
+
+    #[test]
+    fn a_delete_entry_needs_a_resource_type_of_the_version() {
+        let version = FhirVersion::default_enabled();
+        let refused = admit_bundle_mutation(&BundleMethod::Delete, "p1", None, version)
+            .expect_err("p1 is not a resource type");
+        assert!(
+            matches!(refused, RestError::UnknownResourceType { .. }),
+            "{refused:?}"
+        );
+        assert!(admit_bundle_mutation(&BundleMethod::Delete, "Patient", None, version).is_ok());
     }
 
     /// The transaction arm's parser is the choke point for every method: a

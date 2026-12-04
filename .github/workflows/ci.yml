@@ -104,8 +104,10 @@ jobs:
     runs-on: [self-hosted, "${{ matrix.os }}"]
     # Bound the whole job so a genuine hang fails fast instead of parking a
     # runner for hours. Healthy runs on the slowest runner (the old Windows
-    # agent) took ~105-115 min, so 120 cancelled good runs; 180 leaves headroom.
-    timeout-minutes: 180
+    # agent) took ~105-115 min, so 120 cancelled good runs; 180 left headroom.
+    # 300 adds the wait for a Docker host slot (up to 120 min); the test step
+    # carries its own 150-minute bound.
+    timeout-minutes: 300
     steps:
       - name: Verify DOCKER_HOST is set
         if: env.DOCKER_HOST == ''
@@ -114,9 +116,12 @@ jobs:
           exit 1
 
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: false
+          # The merge commit and its two parents, so "Select tests" can diff
+          # a pull request against its base.
+          fetch-depth: 2
 
       # With `clean: false` a reused workspace keeps files materialized under
       # whatever line-ending rules held when they were first checked out, so
@@ -166,6 +171,21 @@ jobs:
           #     links too (e.g. serde_derive), so it fails the build outright.
           # The main-thread stack already defaults to 8 MB on macOS, matching
           # the Linux `-zstack-size=8388608`, so no override is needed.
+
+      # A pull request runs the integration tests of the crates its diff can
+      # reach, and takes a Docker host slot only if one of those starts a
+      # container; a push to `main`, a tag, the nightly and a manual run test
+      # everything. So `main` gets the full suite after each merge instead of
+      # every pull request getting it before. The build below is not narrowed.
+      # The `full-ci` label on a pull request (then re-run this job) asks for
+      # the full run here. See .github/scripts/select-tests.py; it never fails
+      # the job, and falls back to the full run when unsure.
+      - name: Select tests
+        id: plan
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/select-tests.py --out "$RUNNER_TEMP/test-plan.txt"
 
       # Guard against the #306 failure mode: a `tests/<dir>/mod.rs` that declares
       # submodules but is never compiled because no top-level `tests/*.rs` file
@@ -240,6 +260,19 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      # Cap how many testcontainer suites share the Docker host; see
+      # .github/scripts/docker-host-slot.sh. Taken after the build, which
+      # needs no containers, so a waiting job has already done that work.
+      # `vars.DOCKER_HOST_TEST_SLOTS` overrides the default of 2 (0 = no cap).
+      - name: Wait for a Docker host slot
+        # Not when "Select tests" found no selected test that starts a
+        # container. `!= 'false'` so a missing output still takes a slot.
+        if: steps.plan.outputs.docker != 'false'
+        shell: bash
+        env:
+          DOCKER_HOST_TEST_SLOTS: ${{ vars.DOCKER_HOST_TEST_SLOTS }}
+        run: bash .github/scripts/docker-host-slot.sh acquire
+
       # `--all-features` enables R5, so this is the one job where the R5 FHIRPath
       # conformance suite is live rather than compiled to its `#[cfg(not(R5))]`
       # no-op twin. HFS_REQUIRE_R5 makes that a hard requirement here: if the
@@ -247,6 +280,8 @@ jobs:
       # instead of the suite quietly verifying nothing (issue #307).
       - name: Run tests with all features
         shell: bash
+        # The step's own bound, now that the job's has room for the slot wait.
+        timeout-minutes: 150
         env:
           HFS_REQUIRE_R5: "1"
           # Un-skips the S3+ES composite suite (s3_es_tests.rs), which had
@@ -276,6 +311,7 @@ jobs:
           # Keep this unconditional. Re-gating it to one OS is what let the
           # suite pass vacuously for its entire existence (#390).
           RUN_MINIO_S3_ES_TESTS: "1"
+          HFS_TEST_PLAN: ${{ runner.temp }}/test-plan.txt
         run: bash .github/scripts/test-rust.sh run
 
       # The MinIO suite as a whole stays opt-in (RUN_MINIO_S3_TESTS) because the
@@ -305,6 +341,9 @@ jobs:
       # typo'd variable would leave a green step that verified nothing at all.
       # Assert the expected number of tests actually ran.
       - name: Verify S3 conditional writes against MinIO (per-user settings)
+        # `minio_s3_tests` is helios-persistence's; skipped on a pull request
+        # that cannot affect that crate (see "Select tests").
+        if: steps.plan.outputs.persistence != 'false'
         shell: bash
         timeout-minutes: 15
         env:
@@ -321,6 +360,11 @@ jobs:
             echo "::error::contract was NOT verified. Check the test names and RUN_MINIO_S3_TESTS."
             exit 1
           fi
+
+      - name: Release the Docker host slot
+        if: always()
+        shell: bash
+        run: bash .github/scripts/docker-host-slot.sh release
 
       # Last step, and non-fatal by construction. `clean: false` above keeps the
       # target dir warm across runs, which is what makes this job fit in 120
@@ -358,7 +402,7 @@ jobs:
       # sparse checkout keeps this job as cheap as it was before it had any
       # checkout at all.
       - name: Check out the Docker host GC action
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           # Into its own directory, never the shared runner checkout. A sparse
           # checkout there deletes every file outside .github/actions, and the
@@ -442,7 +486,7 @@ jobs:
     needs: [test-rust]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: false
 
@@ -542,7 +586,7 @@ jobs:
     runs-on: [self-hosted, "${{ matrix.os }}"]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: false
 
@@ -583,7 +627,7 @@ jobs:
       CARGO_BUILD_JOBS: default
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: false
 
@@ -642,7 +686,7 @@ jobs:
       CARGO_BUILD_JOBS: default
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: false
 
@@ -697,7 +741,7 @@ jobs:
       CARGO_BUILD_JOBS: default
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: false
 
@@ -773,7 +817,7 @@ jobs:
     runs-on: [self-hosted, "${{ matrix.os }}"]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: false
 
@@ -815,7 +859,7 @@ jobs:
     if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.os == 'Linux')
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: false
 
@@ -1000,7 +1044,7 @@ jobs:
     if: github.event_name == 'push'
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: false
 
@@ -1055,6 +1099,16 @@ jobs:
 
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov
+
+      # Cap how many testcontainer suites share the Docker host; see
+      # .github/scripts/docker-host-slot.sh. Held through this step's build too,
+      # which is fine for a job that only runs on pushes.
+      # `vars.DOCKER_HOST_TEST_SLOTS` overrides the default of 2 (0 = no cap).
+      - name: Wait for a Docker host slot
+        shell: bash
+        env:
+          DOCKER_HOST_TEST_SLOTS: ${{ vars.DOCKER_HOST_TEST_SLOTS }}
+        run: bash .github/scripts/docker-host-slot.sh acquire
 
       - name: Generate code coverage
         # Enable the in-DB storage backends so their SOF conformance suites
@@ -1137,6 +1191,11 @@ jobs:
 
           cargo llvm-cov report --lcov --output-path lcov.info
 
+      - name: Release the Docker host slot
+        if: always()
+        shell: bash
+        run: bash .github/scripts/docker-host-slot.sh release
+
       # Upload coverage report as artifact
       - name: Upload Coverage Report
         if: always()
@@ -1156,7 +1215,7 @@ jobs:
 
       # Upload to Codecov
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v6
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov.info
@@ -1188,7 +1247,7 @@ jobs:
       FHIRPATH_TERMINOLOGY_SERVER: https://hts.heliossoftware.com
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: false
           fetch-depth: 0 # Need full history for change detection
@@ -1235,7 +1294,7 @@ jobs:
             console.log('FhirPath Validator download completed');
 
       - name: Checkout FHIR Test Cases
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           repository: FHIR/fhir-test-cases
           path: fhir-test-cases
@@ -1813,7 +1872,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install mdBook
         run: |
@@ -1849,7 +1908,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -1988,7 +2047,7 @@ jobs:
             artifact_release_dir: target/aarch64-unknown-linux-gnu/release
     steps:
       - name: Checkout (for Dockerfile)
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Determine version
         id: version

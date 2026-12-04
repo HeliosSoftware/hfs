@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use deadpool_postgres::{Config, GenericClient, Pool, Runtime, SslMode};
+use deadpool_postgres::{Config, GenericClient, Pool, Runtime};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use tokio_postgres::NoTls;
 
 use helios_fhir::FhirVersion;
 
+use super::tls::{self, PostgresSslMode, PostgresTlsSettings};
 use crate::core::{Backend, BackendCapability, BackendKind};
 use crate::error::{BackendError, StorageResult};
 use crate::search::{
@@ -155,6 +155,9 @@ pub struct PostgresBackend {
     /// Bulk index rebuild window state (`begin/end_bulk_index_rebuild`),
     /// shared by clones; see `bulk_index_rebuild.rs`.
     pub(super) bulk_index_rebuild: super::bulk_index_rebuild::BulkIndexRebuild,
+    /// State of the stored copies of ViewDefinitions, shared by clones and by
+    /// the SQL-on-FHIR runner; see `sof_views.rs`.
+    pub(super) stored_views: Arc<crate::sof::stored_view::StoredViewsState>,
     #[cfg(test)]
     pub(super) reindex_test_hook: Option<Arc<super::storage::ReindexTestHook>>,
     #[cfg(test)]
@@ -197,9 +200,22 @@ pub struct PostgresConfig {
     #[serde(default)]
     pub password: Option<String>,
 
-    /// SSL mode.
+    /// SSL mode (`sslmode`). See [`tls`] for what each mode checks.
     #[serde(default)]
     pub ssl_mode: PostgresSslMode,
+
+    /// `sslrootcert`: a PEM file of trusted roots for the verify modes, or
+    /// `system` for the platform store (the default when unset).
+    #[serde(default)]
+    pub ssl_root_cert: Option<String>,
+
+    /// `sslcert`: a client certificate (PEM) for `cert` authentication.
+    #[serde(default)]
+    pub ssl_cert: Option<PathBuf>,
+
+    /// `sslkey`: the private key (PEM) of [`Self::ssl_cert`].
+    #[serde(default)]
+    pub ssl_key: Option<PathBuf>,
 
     /// Maximum number of connections in the pool.
     #[serde(default = "default_max_connections")]
@@ -302,17 +318,83 @@ pub struct PostgresConfig {
     pub search_offloaded: bool,
 }
 
-/// SSL mode for PostgreSQL connections.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum PostgresSslMode {
-    /// Disable SSL.
-    Disable,
-    /// Prefer SSL, but allow non-SSL.
-    #[default]
-    Prefer,
-    /// Require SSL.
-    Require,
+/// `HFS_PG_SSL_MODE`: the minimum `sslmode` for every PostgreSQL connection
+/// HFS opens. It raises a weaker `sslmode` on a connection URL and never lowers
+/// a stronger one (#2746).
+const SSL_MODE_ENV: &str = "HFS_PG_SSL_MODE";
+/// `HFS_PG_SSL_ROOT_CERT`: `sslrootcert` when the URL does not set one.
+const SSL_ROOT_CERT_ENV: &str = "HFS_PG_SSL_ROOT_CERT";
+/// `HFS_PG_SSL_CERT`: `sslcert` when the URL does not set one.
+const SSL_CERT_ENV: &str = "HFS_PG_SSL_CERT";
+/// `HFS_PG_SSL_KEY`: `sslkey` when the URL does not set one.
+const SSL_KEY_ENV: &str = "HFS_PG_SSL_KEY";
+
+/// The source label of `HFS_DATABASE_URL` in configuration errors.
+const DATABASE_URL_ENV: &str = "HFS_DATABASE_URL";
+
+fn config_error(message: String) -> crate::error::StorageError {
+    crate::error::StorageError::Backend(BackendError::InvalidConfiguration {
+        backend_name: "postgres".to_string(),
+        message,
+    })
+}
+
+/// The effective `sslmode` from a URL's `sslmode` (with the URL's source name)
+/// and the raw `HFS_PG_SSL_MODE` value.
+///
+/// The variable is a minimum: the stronger of the two wins, so a deployment-wide
+/// `HFS_PG_SSL_MODE=disable` cannot quietly weaken a `verify-full` written on one
+/// URL (the audit database's, say). A weaker variable is ignored with a warning.
+/// An unknown variable value is an error, so a misspelt mode cannot fall back
+/// to cleartext. With neither set, the mode is `prefer`.
+fn resolve_ssl_mode(
+    url: Option<(PostgresSslMode, &str)>,
+    env_value: Option<&str>,
+) -> StorageResult<PostgresSslMode> {
+    let env_mode = env_value
+        .map(|value| {
+            PostgresSslMode::parse(value)
+                .ok_or_else(|| config_error(tls::unknown_ssl_mode_message(SSL_MODE_ENV, value)))
+        })
+        .transpose()?;
+    Ok(match (url, env_mode) {
+        (Some((url_mode, source)), Some(env_mode)) => {
+            if env_mode < url_mode {
+                tracing::warn!(
+                    "{SSL_MODE_ENV}={} is weaker than sslmode={} on {source} and is ignored for \
+                     that connection: {SSL_MODE_ENV} sets a minimum",
+                    env_mode.as_str(),
+                    url_mode.as_str()
+                );
+            }
+            url_mode.max(env_mode)
+        }
+        (Some((url_mode, _)), None) => url_mode,
+        (None, Some(env_mode)) => env_mode,
+        (None, None) => PostgresSslMode::default(),
+    })
+}
+
+/// An error with its `source()` chain, `": "`-joined.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut out = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !out.ends_with(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        source = cause.source();
+    }
+    out
+}
+
+/// A path-valued variable; unset and empty are the same.
+fn env_path(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 /// `plan_cache_mode` for pooled connections.
@@ -501,6 +583,9 @@ impl Debug for PostgresConfig {
             user,
             password,
             ssl_mode,
+            ssl_root_cert,
+            ssl_cert,
+            ssl_key,
             max_connections,
             limit_pool_to_server,
             connect_timeout_secs,
@@ -519,6 +604,9 @@ impl Debug for PostgresConfig {
             .field("user", user)
             .field("password", &password.as_ref().map(|_| "[redacted]"))
             .field("ssl_mode", ssl_mode)
+            .field("ssl_root_cert", ssl_root_cert)
+            .field("ssl_cert", ssl_cert)
+            .field("ssl_key", ssl_key)
             .field("max_connections", max_connections)
             .field("limit_pool_to_server", limit_pool_to_server)
             .field("connect_timeout_secs", connect_timeout_secs)
@@ -545,6 +633,9 @@ impl Default for PostgresConfig {
             user: default_user(),
             password: None,
             ssl_mode: PostgresSslMode::default(),
+            ssl_root_cert: None,
+            ssl_cert: None,
+            ssl_key: None,
             max_connections: default_max_connections(),
             limit_pool_to_server: false,
             connect_timeout_secs: default_connect_timeout_secs(),
@@ -605,6 +696,39 @@ impl PostgresConfig {
             .and_then(|v| PostgresPlanCacheMode::from_env_value(&v))
         {
             self.plan_cache_mode = v;
+        }
+    }
+
+    /// Sets the TLS fields from a URL's parameters (`url`, with the URL's
+    /// source name) and the `HFS_PG_SSL_*` variables: `HFS_PG_SSL_MODE` is a
+    /// minimum (see [`resolve_ssl_mode`]); the certificate paths on the URL win
+    /// over the variables.
+    fn apply_tls(&mut self, url: Option<(&tls::UrlTlsParams, &str)>) -> StorageResult<()> {
+        let env_mode = std::env::var(SSL_MODE_ENV).ok();
+        self.ssl_mode = resolve_ssl_mode(
+            url.and_then(|(params, source)| params.mode.map(|mode| (mode, source))),
+            env_mode.as_deref(),
+        )?;
+        let params = url.map(|(params, _)| params);
+        self.ssl_root_cert = params
+            .and_then(|p| p.root_cert.clone())
+            .or_else(|| env_path(SSL_ROOT_CERT_ENV));
+        self.ssl_cert = params
+            .and_then(|p| p.cert.clone())
+            .or_else(|| env_path(SSL_CERT_ENV).map(PathBuf::from));
+        self.ssl_key = params
+            .and_then(|p| p.key.clone())
+            .or_else(|| env_path(SSL_KEY_ENV).map(PathBuf::from));
+        Ok(())
+    }
+
+    /// The TLS parameters of this configuration.
+    pub fn tls_settings(&self) -> PostgresTlsSettings {
+        PostgresTlsSettings {
+            mode: self.ssl_mode,
+            root_cert: self.ssl_root_cert.clone(),
+            cert: self.ssl_cert.clone(),
+            key: self.ssl_key.clone(),
         }
     }
 
@@ -716,9 +840,22 @@ impl PostgresBackend {
         let client = pool.get().await.map_err(|e| {
             crate::error::StorageError::Backend(BackendError::ConnectionFailed {
                 backend_name: "postgres".to_string(),
-                message: e.to_string(),
+                // The chain, not just `Display`: tokio-postgres prints only the
+                // error kind ("db error", "error performing TLS handshake"), and
+                // the reason (pg_hba rejection, certificate not trusted, ...)
+                // is in `source()`.
+                message: error_chain(&e),
             })
         })?;
+
+        // Say once whether the link is encrypted, read from the server (#2746).
+        tls::log_connection_security(
+            &client,
+            "fhir-store",
+            &format!("{}:{}", config.host, config.port),
+            &config.tls_settings(),
+        )
+        .await;
 
         // Keep default-sized pools within what the server accepts, together with
         // the other pools of this process on the same server (see `pool_budget`).
@@ -781,6 +918,7 @@ impl PostgresBackend {
             reindex_width: 1,
             cleanup_tracker: super::cleanup::CleanupTracker::new(),
             bulk_index_rebuild: Default::default(),
+            stored_views: Arc::default(),
             #[cfg(test)]
             reindex_test_hook: None,
             #[cfg(test)]
@@ -838,12 +976,27 @@ impl PostgresBackend {
         Self::new(Self::config_from_connection_string(url)?).await
     }
 
+    /// [`Self::from_connection_string`] for a URL read from `source`
+    /// (`HTS_DATABASE_URL`, ...), which configuration errors name.
+    pub async fn from_named_connection_string(url: &str, source: &str) -> StorageResult<Self> {
+        Self::new(Self::config_from_named_connection_string(url, source)?).await
+    }
+
     /// Builds the configuration `from_connection_string` would connect with,
     /// without connecting. Callers that need to override config fields the URL
     /// cannot express (e.g. the server's default FHIR version) adjust the
     /// returned config and pass it to [`PostgresBackend::new`].
     pub fn config_from_connection_string(url: &str) -> StorageResult<PostgresConfig> {
-        let mut config = Self::parse_connection_string(url)?;
+        Self::config_from_named_connection_string(url, DATABASE_URL_ENV)
+    }
+
+    /// [`Self::config_from_connection_string`] for a URL read from `source`
+    /// (`HFS_AUDIT_DATABASE_URL`, ...), which configuration errors name.
+    pub fn config_from_named_connection_string(
+        url: &str,
+        source: &str,
+    ) -> StorageResult<PostgresConfig> {
+        let mut config = Self::parse_connection_string_from(url, source)?;
         config.connect_timeout_secs = connect_timeout_secs_from_env();
         Ok(config)
     }
@@ -856,6 +1009,7 @@ impl PostgresBackend {
     /// - `HFS_PG_DBNAME` (default: "helios")
     /// - `HFS_PG_USER` (default: "helios")
     /// - `HFS_PG_PASSWORD`
+    /// - `HFS_PG_SSL_MODE` (default: "prefer"; an unknown value is an error)
     /// - `HFS_PG_MAX_CONNECTIONS` (default: `cores * 4`, clamped to 16..=64 and, at
     ///   startup, to this pool's share of half of the server's `max_connections`)
     /// - `HFS_PG_CONNECT_TIMEOUT_SECS` (default: 5)
@@ -863,13 +1017,13 @@ impl PostgresBackend {
     /// - `HFS_PG_POOL_WAIT_TIMEOUT_SECS` (default: 10)
     /// - `HFS_PG_COUNT_BY_TENANT_STATEMENT_TIMEOUT_MS` (default: 25000)
     pub async fn from_env() -> StorageResult<Self> {
-        Self::new(Self::config_from_env()).await
+        Self::new(Self::config_from_env()?).await
     }
 
     /// Builds the configuration `from_env` would connect with, without
     /// connecting. Same override contract as
     /// [`PostgresBackend::config_from_connection_string`].
-    pub fn config_from_env() -> PostgresConfig {
+    pub fn config_from_env() -> StorageResult<PostgresConfig> {
         let mut config = PostgresConfig {
             host: std::env::var("HFS_PG_HOST").unwrap_or_else(|_| default_host()),
             port: std::env::var("HFS_PG_PORT")
@@ -888,21 +1042,33 @@ impl PostgresBackend {
         // Pool/timeout knobs are applied through the shared helper so this path and
         // the connection-URL path cannot drift apart again.
         config.apply_env_overrides();
-        config
+        config.apply_tls(None)?;
+        Ok(config)
     }
 
-    fn create_pool(config: &PostgresConfig) -> StorageResult<Pool> {
+    /// How a connection to the configured server is opened: the driver
+    /// settings and the TLS connector. The pool and the connections outside
+    /// it share this, so they cannot differ in TLS or session settings.
+    pub(super) fn connection_config(
+        config: &PostgresConfig,
+    ) -> StorageResult<(Config, tls::PostgresTlsConnector)> {
         let mut cfg = Config::new();
         cfg.host = Some(config.host.clone());
         cfg.port = Some(config.port);
         cfg.dbname = Some(config.dbname.clone());
         cfg.user = Some(config.user.clone());
         cfg.password = config.password.clone();
-        cfg.ssl_mode = Some(match config.ssl_mode {
-            PostgresSslMode::Disable => SslMode::Disable,
-            PostgresSslMode::Prefer => SslMode::Prefer,
-            PostgresSslMode::Require => SslMode::Require,
-        });
+        // The driver knows disable / prefer / require; the certificate checks of
+        // the verify modes live in the connector (#2746).
+        cfg.ssl_mode = Some(config.ssl_mode.driver_mode());
+        let tls = config.tls_settings().connector().map_err(|message| {
+            config_error(format!(
+                "TLS for {}:{} (sslmode={}): {message}",
+                config.host,
+                config.port,
+                config.ssl_mode.as_str()
+            ))
+        })?;
 
         let connect_timeout = Duration::from_secs(config.connect_timeout_secs);
 
@@ -927,9 +1093,15 @@ impl PostgresBackend {
         cfg.options = Some(startup_options(config));
         // Makes HFS connections identifiable in pg_stat_activity.
         cfg.application_name = Some("hfs".to_string());
+        Ok((cfg, tls))
+    }
+
+    fn create_pool(config: &PostgresConfig) -> StorageResult<Pool> {
+        let (cfg, tls) = Self::connection_config(config)?;
+        let connect_timeout = Duration::from_secs(config.connect_timeout_secs);
 
         let pool = cfg
-            .builder(NoTls)
+            .builder(tls)
             .map_err(|e| {
                 crate::error::StorageError::Backend(BackendError::Internal {
                     backend_name: "postgres".to_string(),
@@ -967,7 +1139,12 @@ impl PostgresBackend {
         Ok(pool)
     }
 
+    #[cfg(test)]
     fn parse_connection_string(url: &str) -> StorageResult<PostgresConfig> {
+        Self::parse_connection_string_from(url, DATABASE_URL_ENV)
+    }
+
+    fn parse_connection_string_from(url: &str, source: &str) -> StorageResult<PostgresConfig> {
         // Parse postgres:// URL format
         // postgres://user:password@host:port/dbname[?params]
         let url = url
@@ -975,12 +1152,20 @@ impl PostgresBackend {
             .or_else(|| url.strip_prefix("postgresql://"))
             .unwrap_or(url);
 
-        // Strip any query string before splitting on '/', otherwise it lands in
-        // `dbname` verbatim (`.../postgres?sslmode=require` → dbname
-        // "postgres?sslmode=require", which no server will resolve).
-        let url = url.split('?').next().unwrap_or(url);
+        // Split the query string off before splitting on '/', otherwise it lands
+        // in `dbname` verbatim (`.../postgres?sslmode=require` → dbname
+        // "postgres?sslmode=require", which no server will resolve). The TLS
+        // parameters are the ones read from it.
+        let (url, query) = match url.split_once('?') {
+            Some((url, query)) => (url, Some(query)),
+            None => (url, None),
+        };
 
         let mut config = PostgresConfig::default();
+        let tls_params = match query {
+            Some(query) => tls::take_tls_params(query, source).map_err(config_error)?.0,
+            None => tls::UrlTlsParams::default(),
+        };
 
         // Split user:password@host:port/dbname
         if let Some((userinfo, rest)) = url.split_once('@') {
@@ -1008,6 +1193,7 @@ impl PostgresBackend {
         }
 
         config.apply_env_overrides();
+        config.apply_tls(Some((&tls_params, source)))?;
         Ok(config)
     }
 
@@ -1143,6 +1329,27 @@ impl PostgresBackend {
         // Populate the per-tenant stored-param cache so the registries can build
         // each tenant's overlay lazily.
         self.reload_stored_cache().await?;
+        Ok(())
+    }
+
+    /// Reads the `search_index` layout of a database that another backend
+    /// instance has already initialized, without running the migrations.
+    ///
+    /// [`init_schema`](Self::init_schema) records the layout on the instance it
+    /// is called on. A second instance over the same database that never calls
+    /// it reads as [`IndexLayout::Legacy`](super::schema::IndexLayout::Legacy):
+    /// correct against either layout, but not the composite rows and query
+    /// form a fresh database runs in production. Call this on such an instance
+    /// to make it follow the database's marker. It does nothing when the
+    /// layout is already known.
+    pub async fn load_index_layout(&self) -> StorageResult<()> {
+        if self.index_layout.get().is_some() {
+            return Ok(());
+        }
+        let client = self.get_client().await?;
+        let _ = self
+            .index_layout
+            .set(super::schema::read_index_layout(&client).await);
         Ok(())
     }
 
@@ -1425,6 +1632,15 @@ impl PostgresBackend {
         FROM resources \
         WHERE tenant_id = $1 AND resource_type = 'SearchParameter' AND is_deleted = FALSE";
 
+    /// An extractor over `registry` for this backend's FHIR version, whose
+    /// element types decide which date values are `instant`s (#2962).
+    fn extractor_over(
+        &self,
+        registry: Arc<RwLock<SearchParameterRegistry>>,
+    ) -> SearchParameterExtractor {
+        SearchParameterExtractor::new(registry, self.config.fhir_version)
+    }
+
     /// Builds a fresh tenant registry using the caller's guarded transaction.
     ///
     /// The process-local overlay cache can lag writes from another HFS process.
@@ -1482,13 +1698,13 @@ impl PostgresBackend {
             .registries
             .authoritative_cached(tenant_id, &fingerprint)
         {
-            return Ok(SearchParameterExtractor::new(registry));
+            return Ok(self.extractor_over(registry));
         }
         let definitions = self.read_stored_overlay(client, tenant_id).await?;
         let registry = self.overlay_registry(&definitions);
         self.registries
             .cache_authoritative(tenant_id, fingerprint, registry.clone());
-        Ok(SearchParameterExtractor::new(registry))
+        Ok(self.extractor_over(registry))
     }
 
     /// The extractor a write hands to its index step.
@@ -1552,9 +1768,7 @@ impl PostgresBackend {
         C: GenericClient + Sync + ?Sized,
     {
         if !extracts {
-            return Ok(SearchParameterExtractor::new(
-                self.registries.base().clone(),
-            ));
+            return Ok(self.extractor_over(self.registries.base().clone()));
         }
         // Fast path: this overlay was validated moments ago and this
         // transaction has no uncommitted SearchParameter of its own, so skip
@@ -1567,7 +1781,7 @@ impl PostgresBackend {
                 self.overlay_fingerprint_ttl,
             )
         {
-            return Ok(SearchParameterExtractor::new(registry));
+            return Ok(self.extractor_over(registry));
         }
         let fingerprint = self.overlay_fingerprint(client, tenant_id).await?;
         let cached = self
@@ -1586,7 +1800,7 @@ impl PostgresBackend {
             {
                 overlay.validated_at = Some(std::time::Instant::now());
             }
-            return Ok(SearchParameterExtractor::new(registry));
+            return Ok(self.extractor_over(registry));
         }
         let definitions = self.read_stored_overlay(client, tenant_id).await?;
         let registry = self.overlay_registry(&definitions);
@@ -1604,7 +1818,7 @@ impl PostgresBackend {
             // previous overlay; drop it so it rebuilds from the fresh one.
             self.registries.invalidate(tenant_id);
         }
-        Ok(SearchParameterExtractor::new(registry))
+        Ok(self.extractor_over(registry))
     }
 
     /// TTL-cache refresh (#235): reload the stored-param cache from storage and
@@ -1651,10 +1865,9 @@ impl PostgresBackend {
                     message: "connection pool exhausted".to_string(),
                 })
             }
-            other => crate::error::StorageError::Backend(BackendError::ConnectionFailed {
-                backend_name: "postgres".to_string(),
-                message: other.to_string(),
-            }),
+            other => crate::error::StorageError::Backend(crate::error::connection_failed(
+                "postgres", &other,
+            )),
         })
     }
 
@@ -1756,10 +1969,7 @@ impl Backend for PostgresBackend {
             .pool
             .get()
             .await
-            .map_err(|e| BackendError::ConnectionFailed {
-                backend_name: "postgres".to_string(),
-                message: e.to_string(),
-            })?;
+            .map_err(|e| crate::error::connection_failed("postgres", &e))?;
         Ok(PostgresConnection(client))
     }
 
@@ -2083,7 +2293,7 @@ mod tests {
 
     #[test]
     fn config_from_env_builds_without_connecting() {
-        let cfg = PostgresBackend::config_from_env();
+        let cfg = PostgresBackend::config_from_env().unwrap();
         assert!(!cfg.host.is_empty());
         assert!(cfg.port > 0);
         assert_eq!(cfg.fhir_version, FhirVersion::default_enabled());
@@ -2116,6 +2326,155 @@ mod tests {
         assert_eq!(cfg.dbname, "clinical");
         assert_eq!(cfg.host, "db.example.com");
         assert_eq!(cfg.port, 5433);
+    }
+
+    #[test]
+    fn reads_sslmode_from_the_query_string() {
+        for (url, expected) in [
+            (
+                "postgres://u:p@h/db?sslmode=require",
+                PostgresSslMode::Require,
+            ),
+            (
+                "postgres://u:p@h/db?connect_timeout=10&sslmode=verify-full",
+                PostgresSslMode::VerifyFull,
+            ),
+            (
+                "postgres://u:p@h/db?sslmode=Disable",
+                PostgresSslMode::Disable,
+            ),
+            (
+                "postgres://u:p@h/db?application_name=x",
+                PostgresSslMode::Prefer,
+            ),
+        ] {
+            let cfg = PostgresBackend::parse_connection_string(url).unwrap();
+            assert_eq!(cfg.ssl_mode, expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn refuses_an_unknown_sslmode_naming_the_variable() {
+        let Err(err) =
+            PostgresBackend::parse_connection_string("postgres://u:p@h/db?sslmode=requier")
+        else {
+            panic!("an unknown sslmode is refused, not ignored");
+        };
+        let text = err.to_string();
+        assert!(
+            text.starts_with("invalid postgres configuration: HFS_DATABASE_URL: "),
+            "{text}"
+        );
+        assert!(text.contains("requier"), "{text}");
+
+        let Err(err) = PostgresBackend::parse_connection_string_from(
+            "postgres://u:p@h/db?sslmode=requier",
+            "HFS_AUDIT_DATABASE_URL",
+        ) else {
+            panic!("an unknown sslmode is refused, not ignored");
+        };
+        assert!(
+            err.to_string()
+                .contains("HFS_AUDIT_DATABASE_URL: sslmode \"requier\""),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_last_sslmode_wins_and_allow_is_accepted() {
+        let cfg = PostgresBackend::parse_connection_string(
+            "postgres://u:p@h/db?sslmode=disable&sslmode=require",
+        )
+        .unwrap();
+        assert_eq!(cfg.ssl_mode, PostgresSslMode::Require);
+        let cfg =
+            PostgresBackend::parse_connection_string("postgres://u:p@h/db?sslmode=allow").unwrap();
+        assert_eq!(cfg.ssl_mode, PostgresSslMode::Allow);
+    }
+
+    #[test]
+    fn reads_the_certificate_parameters_from_the_query_string() {
+        let cfg = PostgresBackend::parse_connection_string(
+            "postgres://u:p@h/db?sslmode=verify-full&sslrootcert=%2Fetc%2Fpg%2Fca.pem&sslcert=/c.pem&sslkey=/k.pem",
+        )
+        .unwrap();
+        assert_eq!(cfg.dbname, "db");
+        assert_eq!(cfg.ssl_root_cert.as_deref(), Some("/etc/pg/ca.pem"));
+        assert_eq!(cfg.ssl_cert, Some(PathBuf::from("/c.pem")));
+        assert_eq!(cfg.ssl_key, Some(PathBuf::from("/k.pem")));
+        let tls = cfg.tls_settings();
+        assert_eq!(tls.mode, PostgresSslMode::VerifyFull);
+        assert_eq!(tls.root_cert.as_deref(), Some("/etc/pg/ca.pem"));
+    }
+
+    #[test]
+    fn the_variable_is_a_minimum_for_the_url_mode() {
+        let url = |mode| Some((mode, "HFS_AUDIT_DATABASE_URL"));
+        // Raises a weaker URL mode.
+        assert_eq!(
+            resolve_ssl_mode(url(PostgresSslMode::Prefer), Some("verify-full")).unwrap(),
+            PostgresSslMode::VerifyFull
+        );
+        // Never lowers a stronger one.
+        assert_eq!(
+            resolve_ssl_mode(url(PostgresSslMode::VerifyFull), Some("disable")).unwrap(),
+            PostgresSslMode::VerifyFull
+        );
+        // Alone, each side is taken as given; neither means `prefer`.
+        assert_eq!(
+            resolve_ssl_mode(url(PostgresSslMode::Disable), None).unwrap(),
+            PostgresSslMode::Disable
+        );
+        assert_eq!(
+            resolve_ssl_mode(None, Some("disable")).unwrap(),
+            PostgresSslMode::Disable
+        );
+        assert_eq!(
+            resolve_ssl_mode(None, None).unwrap(),
+            PostgresSslMode::Prefer
+        );
+        // A misspelt or empty variable is an error, never a silent fallback.
+        for bad in ["requier", ""] {
+            let err = resolve_ssl_mode(url(PostgresSslMode::Require), Some(bad)).unwrap_err();
+            assert!(
+                err.to_string().contains("HFS_PG_SSL_MODE: sslmode"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_mode_builds_a_pool_with_the_tls_connector() {
+        for mode in PostgresSslMode::ALL {
+            let cfg = PostgresConfig {
+                ssl_mode: mode,
+                ..Default::default()
+            };
+            assert!(
+                PostgresBackend::create_pool(&cfg).is_ok(),
+                "{}",
+                mode.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_root_certificate_is_a_configuration_error() {
+        let cfg = PostgresConfig {
+            ssl_mode: PostgresSslMode::VerifyCa,
+            ssl_root_cert: Some("/nonexistent/root.crt".to_string()),
+            ..Default::default()
+        };
+        let Err(err) = PostgresBackend::create_pool(&cfg) else {
+            panic!("a missing sslrootcert is refused at startup");
+        };
+        let text = err.to_string();
+        assert!(
+            text.starts_with("invalid postgres configuration: TLS for "),
+            "{text}"
+        );
+        assert!(text.contains("sslmode=verify-ca"), "{text}");
+        assert!(text.contains("/nonexistent/root.crt"), "{text}");
     }
 
     #[test]

@@ -47,7 +47,40 @@ pub struct KeysetKey {
     /// in either direction (#1606), and the keyset comparison must place it
     /// there too.
     pub nullable: bool,
+    /// Whether the `id` tiebreak takes this key's direction instead of always
+    /// ascending: true for `last_updated` only. `idx_resources_reindex`
+    /// `(tenant_id, resource_type, last_updated, id)` serves `(ASC, ASC)`
+    /// forward and `(DESC, DESC)` backward, so `last_updated DESC, id ASC`
+    /// would need a temp B-tree over every tie group (#2603).
+    pub id_follows_direction: bool,
 }
+
+impl KeysetKey {
+    /// The key of a search with no `_sort`: newest first.
+    pub fn default_last_updated() -> Self {
+        Self {
+            expr: "last_updated".to_string(),
+            direction: crate::types::SortDirection::Descending,
+            kind: SortValueKind::Timestamp,
+            nullable: false,
+            id_follows_direction: true,
+        }
+    }
+
+    /// The `id` tiebreak direction (`"ASC"`/`"DESC"`) of a forward page.
+    pub fn id_tiebreak_direction(&self) -> &'static str {
+        if self.id_follows_direction && self.direction == crate::types::SortDirection::Descending {
+            "DESC"
+        } else {
+            "ASC"
+        }
+    }
+}
+
+/// The `ORDER BY` of a search with no `_sort`, first page and cursor pages
+/// alike. The `id` tiebreak follows `last_updated` so that
+/// `idx_resources_reindex` serves it with no temp B-tree (#2603).
+pub const DEFAULT_ORDER_BY: &str = "ORDER BY last_updated DESC, id DESC";
 
 /// Whether a sort directive's expression can be NULL: true for a parameter
 /// sorted on its indexed value, which a resource may not have. `_id`,
@@ -332,6 +365,11 @@ pub(crate) fn membership_exists_predicate(rows_sql: &str, outer_key: &str) -> Op
         if let Some(merged) = reference_exists_predicate(rows_sql, outer_key) {
             return Some(merged);
         }
+        // A quantity's `ap` arms (#2602): the same rows of one parameter, so
+        // one `EXISTS` with the arms ORed, not one lookup per arm.
+        if let Some(merged) = quantity_exists_predicate(rows_sql, outer_key) {
+            return Some(merged);
+        }
         let branches = rows_sql
             .split(" UNION ALL ")
             .map(|branch| parameter_exists_predicate(branch, outer_key))
@@ -339,6 +377,40 @@ pub(crate) fn membership_exists_predicate(rows_sql: &str, outer_key: &str) -> Op
         return Some(format!("({})", branches.join(" OR ")));
     }
     parameter_exists_predicate(rows_sql, outer_key)
+}
+
+/// [`membership_exists_predicate`] for the `UNION ALL` of a quantity `ap`
+/// search (`quantity_range_union`): every select reads the rows of one
+/// parameter and tests only `value_quantity_*` columns, and the row is pinned
+/// by `resource_key`, so the arms are the row filter of a single `EXISTS`
+/// seeking `idx_search_composite`. `None` when `rows_sql` is not that shape.
+fn quantity_exists_predicate(rows_sql: &str, outer_key: &str) -> Option<String> {
+    let mut name = None;
+    let mut tests = Vec::new();
+    for arm in rows_sql.split(" UNION ALL ") {
+        let rest = arm.strip_prefix(PARAMETER_ROWS_HEAD)?;
+        let (arm_name, cond) = rest.split_once(" AND (")?;
+        let cond = cond.strip_suffix(')')?;
+        if !arm_name.starts_with("param_name = ")
+            || cond.contains("SELECT")
+            || !cond.contains("value_quantity_")
+            || name.is_some_and(|n| n != arm_name)
+        {
+            return None;
+        }
+        name = Some(arm_name);
+        tests.push(format!("({cond})"));
+    }
+    let name = name?;
+    if tests.len() < 2 {
+        return None;
+    }
+    Some(format!(
+        "EXISTS (SELECT 1 FROM search_index INDEXED BY idx_search_composite \
+         WHERE tenant_id = ?1 AND resource_type = ?2 AND resource_key = {outer_key} \
+         AND {name} AND ({}))",
+        tests.join(" OR ")
+    ))
 }
 
 /// [`membership_exists_predicate`] for a reference parameter's selects (see
@@ -478,6 +550,16 @@ fn composite_pair_rows(
     ))
 }
 
+/// The `special` parameters [`QueryBuilder::build`] evaluates: the ones
+/// `build_special_parameter_condition` has an arm for. `parameter_condition`
+/// gives every other `special` parameter with a value no condition, which
+/// `build` refuses ([`unevaluable_parameter`]): `near`, and from R5
+/// `contains`, `section-text`, `_query` and `_type`. The backend's
+/// `SearchProvider::serves_search_param` reads the same list, so `/metadata`
+/// lists only what this builder evaluates (#2593); a test pins the list to the
+/// name dispatch.
+pub(crate) const EVALUATED_SPECIAL_PARAMETERS: [&str; 3] = ["_text", "_content", "_filter"];
+
 /// The refusal for a parameter [`QueryBuilder::build`] has values for but no
 /// condition to build from (#866): the `_ => None` arm of
 /// `build_special_parameter_condition` (`_query`, `_type`, any `_` name nothing
@@ -492,6 +574,50 @@ fn unevaluable_parameter(param: &SearchParameter, resource_type: &str) -> Search
             param.name
         ),
     }
+}
+
+/// Refuses a search whose `_filter` expressions pass a limit of
+/// [`super::filter_parser`].
+///
+/// The parser bounds one expression. A search can carry many: REST splits a
+/// `_filter` value at commas and the parameter can repeat, and each piece is
+/// parsed on its own. So the comparisons are also counted over the whole
+/// search, against the same [`MAX_FILTER_COMPARISONS`]. An expression that
+/// does not parse counts as one comparison, since it still adds a condition.
+///
+/// A malformed expression is not refused here: `build_filter_condition` turns
+/// it into a condition that matches nothing.
+///
+/// [`MAX_FILTER_COMPARISONS`]: super::filter_parser::MAX_FILTER_COMPARISONS
+fn check_filter_limits(query: &SearchQuery) -> Result<(), SearchError> {
+    use super::filter_parser::{FilterParser, MAX_FILTER_COMPARISONS};
+
+    let mut comparisons = 0usize;
+    let expressions = query
+        .parameters
+        .iter()
+        .filter(|param| param.name == "_filter")
+        .flat_map(|param| &param.values);
+    for value in expressions {
+        comparisons += match FilterParser::parse(&value.value) {
+            Ok(expr) => expr.comparison_count(),
+            Err(e) if e.limit_exceeded => {
+                return Err(SearchError::QueryParseError {
+                    message: format!("_filter: {}", e.message),
+                });
+            }
+            Err(_) => 1,
+        };
+        if comparisons > MAX_FILTER_COMPARISONS {
+            return Err(SearchError::QueryParseError {
+                message: format!(
+                    "_filter: the search has more than the maximum of \
+                     {MAX_FILTER_COMPARISONS} comparisons across its _filter expressions"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Builds SQL queries from FHIR search parameters.
@@ -513,6 +639,11 @@ pub struct QueryBuilder {
     /// Off unless the caller has seen both indexes exist: `INDEXED BY` fails
     /// to prepare against a missing one (a bulk rebuild drops them).
     composite_rewrite: bool,
+    /// The tenant's search-parameter registry, when the caller has one.
+    /// `_filter` reads it to classify a parameter by its registered type
+    /// (any Quantity parameter, custom ones included); without it `_filter`
+    /// falls back to the spec's quantity parameter names.
+    registry: Option<std::sync::Arc<parking_lot::RwLock<crate::search::SearchParameterRegistry>>>,
 }
 
 impl QueryBuilder {
@@ -524,7 +655,20 @@ impl QueryBuilder {
             param_offset: 0,
             skip_base_params: false,
             composite_rewrite: false,
+            registry: None,
         }
+    }
+
+    /// Gives the builder the search-parameter registry, so `_filter` resolves
+    /// every registered Quantity parameter (custom ones too) to the interval
+    /// quantity path instead of relying on a fixed name list. The registry is
+    /// only read, under a short read lock, when a `_filter` is built.
+    pub fn with_registry(
+        mut self,
+        registry: std::sync::Arc<parking_lot::RwLock<crate::search::SearchParameterRegistry>>,
+    ) -> Self {
+        self.registry = Some(registry);
+        self
     }
 
     /// Builds a token+quantity composite as the code-first pairing, which
@@ -568,6 +712,8 @@ impl QueryBuilder {
     /// Patient?_query=x` into "delete every Patient". A parameter with no values
     /// asks for nothing and constrains nothing.
     pub fn build(&self, query: &SearchQuery) -> Result<SqlFragment, SearchError> {
+        check_filter_limits(query)?;
+
         let mut conditions = Vec::new();
 
         // Base conditions: tenant and resource type
@@ -613,12 +759,14 @@ impl QueryBuilder {
 
         // Compartment membership: a resource is in the compartment if it
         // references the compartment via ANY of the membership params (OR),
-        // per the FHIR CompartmentDefinition. Applied as a single subquery.
+        // per the FHIR CompartmentDefinition. Applied as a single subquery. A
+        // membership that can match nothing still adds its (empty) condition:
+        // skipping it would widen the search to every resource of the type
+        // (#2509).
         if let Some(comp) = &query.compartment {
             // Last condition appended, so no need to advance `current_offset`.
-            if let Some(condition) = self.build_compartment_condition(comp, current_offset) {
-                conditions.push(ParameterCondition::Other(condition));
-            }
+            let condition = self.build_compartment_condition(comp, current_offset);
+            conditions.push(ParameterCondition::Other(condition));
         }
 
         // When every condition is a positive `resource_key IN (<subquery>)`,
@@ -708,7 +856,9 @@ impl QueryBuilder {
     ///
     /// `query.compartment` is one more branch, on the contained resource's
     /// own references. With no criterion at all the result is every contained
-    /// resource of the type (#1383), so this always returns `Some`. The rows
+    /// resource of the type (#1383), so this always returns `Some`. A
+    /// compartment that [matches nothing](CompartmentMembership::matches_nothing)
+    /// is a criterion no row satisfies, not the absence of one (#2509). The rows
     /// are unordered; the caller sorts them before paging.
     pub fn build_contained(&self, query: &SearchQuery) -> Option<SqlFragment> {
         // (branch, negated)
@@ -818,7 +968,14 @@ impl QueryBuilder {
         // every branch did.
         let mut names_prove_branches = true;
         if let Some(comp) = &query.compartment {
-            if !comp.params.is_empty() && !comp.reference.is_empty() {
+            if comp.matches_nothing() {
+                // No contained resource is a member of a compartment through no
+                // parameter, or of one with no reference: an entity filter no
+                // row satisfies empties the result however the other
+                // criteria group (#2509), where adding no branch would leave
+                // every contained resource of the type matching.
+                entity_filters.push("0 = 1".to_string());
+            } else {
                 let in_list = comp
                     .params
                     .iter()
@@ -1013,15 +1170,17 @@ impl QueryBuilder {
     /// Builds the compartment-membership subquery: matches resources that
     /// reference `comp.reference` via ANY of `comp.params` (logical OR), which
     /// is how a resource joins a FHIR compartment. Reference matching mirrors the
-    /// standard reference handler (version-agnostic). Returns `None` if there are
-    /// no membership params or no reference.
+    /// standard reference handler (version-agnostic). A membership with no
+    /// params or no reference matches nothing
+    /// ([`CompartmentMembership::matches_nothing`]), so it yields a condition
+    /// that no row satisfies, never an absent one (#2509).
     fn build_compartment_condition(
         &self,
         comp: &CompartmentMembership,
         param_offset: usize,
-    ) -> Option<SqlFragment> {
-        if comp.params.is_empty() || comp.reference.is_empty() {
-            return None;
+    ) -> SqlFragment {
+        if comp.matches_nothing() {
+            return SqlFragment::new("1 = 0");
         }
 
         // Membership params come from the bundled FHIR CompartmentDefinitions
@@ -1041,7 +1200,7 @@ impl QueryBuilder {
         // The absolute-URL form is a second select, `UNION ALL`-ed: an `OR`
         // arm would not repeat the tenant/type/param tests and SQLite would
         // walk every row of the type (see `build_parameter_condition`).
-        Some(SqlFragment::with_params(
+        SqlFragment::with_params(
             format!(
                 "resource_key IN (SELECT resource_key FROM search_index \
                  WHERE tenant_id = ?1 AND resource_type = ?2 AND param_name IN ({in_list}) \
@@ -1053,7 +1212,7 @@ impl QueryBuilder {
                  AND value_reference_target IS NOT NULL AND value_reference_target = ?{p1})"
             ),
             vec![SqlParam::string(base), SqlParam::string(base)],
-        ))
+        )
     }
 
     /// Builds a condition for a single search parameter.
@@ -1094,6 +1253,20 @@ impl QueryBuilder {
         // parameter, since under `:not` "nothing" negates into "everything".
         if crate::search::has_empty_value(param) {
             return Some(ParameterCondition::Other(SqlFragment::new("1 = 0")));
+        }
+
+        // A `special` parameter is evaluated only when it is one of
+        // `EVALUATED_SPECIAL_PARAMETERS`, the list this backend's
+        // `serves_search_param` answers from, so `/metadata` and this refusal
+        // read one declaration (#2593). Each listed name has an arm in the
+        // name dispatch below; a test pins the two together. `_id`,
+        // `_lastUpdated` and `_in` have arms there too, and are built by name
+        // whatever type the parameter carries, so the gate is not theirs.
+        if param.param_type == SearchParamType::Special
+            && !EVALUATED_SPECIAL_PARAMETERS.contains(&param.name.as_str())
+            && !matches!(param.name.as_str(), "_id" | "_lastUpdated" | "_in")
+        {
+            return None;
         }
 
         // Handle special parameters. `_tag`/`_profile`/`_security`/`_source`/
@@ -1137,6 +1310,12 @@ impl QueryBuilder {
         // covering index alone, and a key listed twice is still one member of
         // the `IN` (#1506).
         if let Some(rows) = Self::date_range_union(param, param_offset) {
+            return Some(Self::membership(param, rows));
+        }
+
+        // `ap` on a quantity is two disjoint reads (#2602): the value index
+        // for the points, the Range-only index for the Ranges.
+        if let Some(rows) = Self::quantity_range_union(param, param_offset) {
             return Some(Self::membership(param, rows));
         }
 
@@ -1278,6 +1457,28 @@ impl QueryBuilder {
         if alternatives.len() < 2 {
             return None;
         }
+        let sql = alternatives
+            .iter()
+            .map(|alternative| parameter_rows(&param.name, alternative))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        Some(SqlFragment::with_params(sql, params))
+    }
+
+    /// The rows of a quantity parameter with a single `ap` value: one `SELECT`
+    /// per alternative of [`QuantityHandler::build_alternatives`],
+    /// `UNION ALL`-ed. `a ≤ L ≤ b` seeks `idx_search_quantity` (every point,
+    /// whatever its high bound), the Ranges that start below the window seek
+    /// `idx_search_quantity_range`, and the two never return the same row.
+    /// `None` for anything else, which keeps the single condition.
+    fn quantity_range_union(param: &SearchParameter, param_offset: usize) -> Option<SqlFragment> {
+        let [value] = param.values.as_slice() else {
+            return None;
+        };
+        if param.param_type != SearchParamType::Quantity {
+            return None;
+        }
+        let (alternatives, params) = QuantityHandler::build_alternatives(value, param_offset)?;
         let sql = alternatives
             .iter()
             .map(|alternative| parameter_rows(&param.name, alternative))
@@ -1599,6 +1800,9 @@ impl QueryBuilder {
                 Ok(expr) => {
                     // Generate SQL from the parsed expression
                     let mut generator = FilterSqlGenerator::new(current_offset);
+                    if let Some(registry) = &self.registry {
+                        generator = generator.with_registry(&registry.read(), &self.resource_type);
+                    }
                     let sql = generator.generate(&expr);
                     current_offset += sql.params.len();
                     conditions.push(sql);
@@ -1608,9 +1812,11 @@ impl QueryBuilder {
                     // would return an unfiltered superset (everything matching
                     // the other params). Fail closed: emit a match-nothing
                     // condition so the client gets zero results, not wrong ones.
+                    let shown: String = value.value.chars().take(200).collect();
                     tracing::warn!(
+                        length = value.value.len(),
                         "Failed to parse _filter expression '{}': {} — failing closed (no matches)",
-                        value.value,
+                        shown,
                         e
                     );
                     conditions.push(SqlFragment::new("1 = 0"));
@@ -1684,8 +1890,10 @@ impl QueryBuilder {
     /// Builds an ORDER BY clause.
     ///
     /// Supports multiple sort directives (e.g., `_sort=name,-birthdate`).
-    /// Each directive is processed in order, with a tie-breaker (`id ASC`) added
-    /// at the end for stable pagination.
+    /// Each directive is processed in order, with an `id` tie-breaker added
+    /// at the end for stable pagination: `id ASC`, except after a lone
+    /// `_lastUpdated` key, where it takes that key's direction like the
+    /// keyset does (see [`KeysetKey::id_follows_direction`], #2603).
     ///
     /// `_id` and `_lastUpdated` sort on their `resources` columns; any other
     /// sortable parameter sorts on its indexed value (see `sort_expression`).
@@ -1693,7 +1901,7 @@ impl QueryBuilder {
     /// one, ascending or descending (`NULLS LAST`, #1606).
     pub fn build_order_by(&self, query: &SearchQuery) -> String {
         if query.sort.is_empty() {
-            return "ORDER BY last_updated DESC, id ASC".to_string();
+            return DEFAULT_ORDER_BY.to_string();
         }
 
         let mut clauses: Vec<String> = query
@@ -1716,7 +1924,11 @@ impl QueryBuilder {
         // Add tie-breaker for stable pagination if not already sorting by id
         let sorts_by_id = query.sort.iter().any(|s| s.parameter == "_id");
         if !sorts_by_id {
-            clauses.push("id ASC".to_string());
+            // The first page must emit the order its cursor pages continue.
+            let tiebreak = self
+                .primary_keyset_key(query)
+                .map_or("ASC", |k| k.id_tiebreak_direction());
+            clauses.push(format!("id {tiebreak}"));
         }
 
         format!("ORDER BY {}", clauses.join(", "))
@@ -1727,12 +1939,7 @@ impl QueryBuilder {
     /// rather than paged with a possibly-inconsistent keyset).
     pub fn primary_keyset_key(&self, query: &SearchQuery) -> Option<KeysetKey> {
         match query.sort.len() {
-            0 => Some(KeysetKey {
-                expr: "last_updated".to_string(),
-                direction: crate::types::SortDirection::Descending,
-                kind: SortValueKind::Timestamp,
-                nullable: false,
-            }),
+            0 => Some(KeysetKey::default_last_updated()),
             1 => {
                 let directive = &query.sort[0];
                 Some(KeysetKey {
@@ -1740,6 +1947,7 @@ impl QueryBuilder {
                     direction: directive.direction,
                     kind: sort_value_kind(&directive.parameter, directive.param_type),
                     nullable: sort_is_nullable(directive),
+                    id_follows_direction: directive.parameter == "_lastUpdated",
                 })
             }
             _ => None,
@@ -1767,6 +1975,10 @@ impl QueryBuilder {
                     // the latest one ends, not where it starts.
                     crate::types::SortDirection::Descending if col == "value_date" => {
                         ("MAX", "value_date_end")
+                    }
+                    // Likewise a quantity row is an interval (#2602).
+                    crate::types::SortDirection::Descending if col == "value_quantity_value" => {
+                        ("MAX", "value_quantity_high")
                     }
                     crate::types::SortDirection::Descending => ("MAX", col),
                 };
@@ -1802,6 +2014,209 @@ impl QueryBuilder {
     }
 }
 
+/// Which rows of the date walk a page reads (#2731).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DateWalkRange {
+    /// Every keyed resource, from the start of the order (`?1`, `?2` only).
+    All,
+    /// Strictly after the cursor `(?3 = key, ?4 = id)` in the forward order.
+    After,
+    /// Strictly before the cursor `(?3 = key, ?4 = id)`, read in the reversed
+    /// order (a `Previous` page).
+    Before,
+    /// Every keyed resource in the reversed order (a `Previous` page from the
+    /// first resource with no value, which lies after all of them).
+    Reversed,
+}
+
+/// The `search_index` column the walk orders by: where the latest range ends
+/// (descending) or where the earliest starts (ascending), as
+/// [`QueryBuilder::sort_expression`] does for the correlated subquery.
+pub(crate) fn date_walk_column(desc: bool) -> &'static str {
+    if desc { "value_date_end" } else { "value_date" }
+}
+
+/// The index the walk reads for a direction: `idx_search_date_end`
+/// descending, `idx_search_date` ascending.
+pub(crate) fn date_walk_index(desc: bool) -> &'static str {
+    if desc {
+        "idx_search_date_end"
+    } else {
+        "idx_search_date"
+    }
+}
+
+/// One page of the ordered date-index walk (#2731): the resources with a value
+/// for the date parameter `param`, in the order of `ORDER BY <key> <dir>, id
+/// ASC` (the correlated-subquery sort, key = `MAX(value_date_end)` descending
+/// or `MIN(value_date)` ascending), read from the date index instead of
+/// computed for every resource of the type.
+///
+/// A resource can have several date rows. A row is kept only when no other row
+/// of the same resource beats it (`NOT EXISTS`, the first row by `rowid`
+/// among equal keys), so each resource appears once with its `MAX`/`MIN` key
+/// and the walk needs no memory of what it has seen: `_offset`, a forward
+/// cursor and a backward cursor all work the same. The filters of that
+/// subquery are those of the correlated subquery it replaces (tenant, type,
+/// resource, parameter, no `is_contained` filter), so the keys agree.
+///
+/// `resources` is joined (`CROSS JOIN` pins `search_index` as the outer loop,
+/// the one that walks the index) before `LIMIT`, so deleted resources do not
+/// shorten the page. Binds `?1` tenant and `?2` type, plus `?3` key and `?4`
+/// id for [`DateWalkRange::After`] / [`DateWalkRange::Before`].
+pub(crate) fn date_walk_page_sql(
+    param: &str,
+    desc: bool,
+    range: DateWalkRange,
+    limit: usize,
+    offset: usize,
+) -> String {
+    let col = date_walk_column(desc);
+    let literal = sql_string_literal(param);
+    // `better` is the comparison that makes another row the resource's key.
+    let (better, forward_op) = if desc { (">", "<") } else { ("<", ">") };
+    let reverse_op = if desc { ">" } else { "<" };
+    let (forward_dir, reverse_dir) = if desc {
+        ("DESC", "ASC")
+    } else {
+        ("ASC", "DESC")
+    };
+    let (condition, key_dir, id_dir) = match range {
+        DateWalkRange::All => (String::new(), forward_dir, "ASC"),
+        DateWalkRange::After => (
+            format!(" AND (si.{col} {forward_op} ?3 OR (si.{col} = ?3 AND r.id > ?4))"),
+            forward_dir,
+            "ASC",
+        ),
+        DateWalkRange::Before => (
+            format!(" AND (si.{col} {reverse_op} ?3 OR (si.{col} = ?3 AND r.id < ?4))"),
+            reverse_dir,
+            "DESC",
+        ),
+        DateWalkRange::Reversed => (String::new(), reverse_dir, "DESC"),
+    };
+    format!(
+        "SELECT r.id, r.version_id, r.data, r.last_updated, r.fhir_version, si.{col} AS sort_key \
+         FROM search_index si CROSS JOIN resources r \
+           ON r.rowid = si.resource_key AND r.tenant_id = ?1 AND r.resource_type = ?2 \
+          AND r.is_deleted = 0 \
+         WHERE si.tenant_id = ?1 AND si.resource_type = ?2 AND si.param_name = {literal} \
+           AND si.{col} IS NOT NULL{condition} \
+           AND NOT EXISTS (SELECT 1 FROM search_index s2 \
+                WHERE s2.tenant_id = ?1 AND s2.resource_type = ?2 \
+                  AND s2.resource_key = si.resource_key AND s2.param_name = {literal} \
+                  AND (s2.{col} {better} si.{col} \
+                       OR (s2.{col} = si.{col} AND s2.rowid < si.rowid))) \
+         ORDER BY si.{col} {key_dir}, r.id {id_dir} LIMIT {limit} OFFSET {offset}"
+    )
+}
+
+/// Which live resources of the date walk's tail a page reads (#2731): those
+/// with no value for the parameter, which sort after every keyed resource in
+/// `id` order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DateTailRange {
+    /// From the start of the tail (`?1`, `?2` only).
+    All,
+    /// After the cursor id `?3`.
+    After,
+    /// Before the cursor id `?3`, read in descending id order.
+    Before,
+}
+
+/// The scalar subquery whose `NULL`ness says a resource has no key for the
+/// walk: the `MAX` of the walked column over the resource's rows, as the
+/// correlated sort computes its key.
+///
+/// It must not filter on `<column> IS NOT NULL`: that predicate makes the
+/// planner pick the partial index on the walked column
+/// (`idx_search_date_end`), which has no `resource_key` prefix, so each
+/// probe would read every row of the parameter and the tail and the count
+/// would be quadratic (#2731). Without it the probe seeks
+/// `idx_search_composite` by resource, as the correlated sort does.
+fn date_key_of_resource(param: &str, desc: bool) -> String {
+    format!(
+        "(SELECT MAX(s.{}) FROM search_index s WHERE s.tenant_id = ?1 AND s.resource_type = ?2 \
+         AND s.resource_key = resources.rowid AND s.param_name = {})",
+        date_walk_column(desc),
+        sql_string_literal(param)
+    )
+}
+
+/// The resources with no value for the date parameter, in `id` order (the
+/// order the correlated sort puts them, `NULLS LAST` then `id ASC`), with a
+/// `NULL` sort key.
+pub(crate) fn date_walk_tail_sql(
+    param: &str,
+    desc: bool,
+    range: DateTailRange,
+    limit: usize,
+    offset: usize,
+) -> String {
+    let (condition, dir) = match range {
+        DateTailRange::All => ("", "ASC"),
+        DateTailRange::After => (" AND id > ?3", "ASC"),
+        DateTailRange::Before => (" AND id < ?3", "DESC"),
+    };
+    format!(
+        "SELECT id, version_id, data, last_updated, fhir_version, NULL AS sort_key \
+         FROM resources \
+         WHERE tenant_id = ?1 AND resource_type = ?2 AND is_deleted = 0{condition} \
+           AND {key} IS NULL \
+         ORDER BY id {dir} LIMIT {limit} OFFSET {offset}",
+        key = date_key_of_resource(param, desc)
+    )
+}
+
+/// Which equal-key group [`date_walk_tie_probe_sql`] measures (#2731).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DateTieProbe {
+    /// The first key of the walk's order (`reverse`: the last, where a
+    /// `Previous` page from the resources with no value starts reading).
+    Head { reverse: bool },
+    /// The cursor key `?3`.
+    Value,
+}
+
+/// Counts, up to `cap + 1`, the date rows that share the key a page starts
+/// at. More than `cap` means the walk would read, probe and sort that whole
+/// group for the page, and the general statement serves it instead. Binds
+/// `?1` tenant and `?2` type, plus `?3` key for [`DateTieProbe::Value`].
+pub(crate) fn date_walk_tie_probe_sql(
+    param: &str,
+    desc: bool,
+    probe: DateTieProbe,
+    cap: usize,
+) -> String {
+    let col = date_walk_column(desc);
+    let literal = sql_string_literal(param);
+    let key = match probe {
+        DateTieProbe::Value => "?3".to_string(),
+        DateTieProbe::Head { reverse } => {
+            let dir = if desc != reverse { "DESC" } else { "ASC" };
+            format!(
+                "(SELECT k.{col} FROM search_index k WHERE k.tenant_id = ?1                  AND k.resource_type = ?2 AND k.param_name = {literal}                  AND k.{col} IS NOT NULL ORDER BY k.{col} {dir} LIMIT 1)"
+            )
+        }
+    };
+    format!(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM search_index si WHERE si.tenant_id = ?1          AND si.resource_type = ?2 AND si.param_name = {literal} AND si.{col} = {key}          LIMIT {})",
+        cap + 1
+    )
+}
+
+/// How many live resources have a key for the walk (`?1` tenant, `?2` type).
+/// Linear in the resources of the type; only an `_offset` past every keyed
+/// resource needs it, to place the tail's offset.
+pub(crate) fn date_walk_keyed_count_sql(param: &str, desc: bool) -> String {
+    format!(
+        "SELECT COUNT(*) FROM resources \
+         WHERE tenant_id = ?1 AND resource_type = ?2 AND is_deleted = 0 \
+           AND {} IS NOT NULL",
+        date_key_of_resource(param, desc)
+    )
+}
+
 /// The subquery of a condition that is exactly `resource_key IN (<subquery>)`,
 /// or `None` for anything else: `NOT IN`, an `OR` of memberships, a bare
 /// predicate. The opening parenthesis must close at the very end of the
@@ -1829,6 +2244,47 @@ fn positive_membership_subquery(condition: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `_filter` resolves a registered Quantity parameter that is not in the
+    /// generator's name list through the registry the builder carries.
+    #[test]
+    fn filter_uses_the_registry_for_custom_quantity_parameters() {
+        use crate::search::registry::{
+            SearchParamType as RegType, SearchParameterDefinition, SearchParameterRegistry,
+        };
+        let mut reg = SearchParameterRegistry::new();
+        reg.register(
+            SearchParameterDefinition::new(
+                "http://example.org/sp/my-qty",
+                "my-qty",
+                RegType::Quantity,
+                "Observation.value",
+            )
+            .with_base(["Observation"]),
+        )
+        .unwrap();
+        let registry = std::sync::Arc::new(parking_lot::RwLock::new(reg));
+        let filter = SearchValue::eq("my-qty gt 45");
+        let sql_of = |b: &QueryBuilder| {
+            b.build_filter_condition(std::slice::from_ref(&filter), 2)
+                .unwrap()
+                .sql
+        };
+
+        let with = sql_of(&QueryBuilder::new("t", "Observation").with_registry(registry.clone()));
+        let without = sql_of(&QueryBuilder::new("t", "Observation"));
+        assert!(
+            with.contains("value_quantity_high"),
+            "a registered quantity parameter takes the interval path: {with}"
+        );
+        assert!(
+            !without.contains("value_quantity_high"),
+            "no registry, no custom quantity classification: {without}"
+        );
+        // A registry that does not know the parameter keeps the fallback.
+        let other = sql_of(&QueryBuilder::new("t", "Patient").with_registry(registry));
+        assert!(!other.contains("value_quantity_high"), "{other}");
+    }
 
     #[test]
     fn exists_form_only_for_one_plain_parameter_select() {
@@ -2071,6 +2527,74 @@ mod tests {
             .expect("_id has a condition");
     }
 
+    /// `EVALUATED_SPECIAL_PARAMETERS`, which `serves_search_param` and so
+    /// `/metadata` read, is what `build` evaluates (#2593): of every `special`
+    /// parameter the enabled specs register, and `_text` and `_content`, the
+    /// ones it names build and every other is refused. `_list` and `_has`, which REST
+    /// resolves before `search` runs, are refused if they reach it.
+    #[test]
+    fn the_evaluated_special_parameters_are_the_ones_build_evaluates() {
+        for code in crate::core::search::special_search_param_codes() {
+            let value = if code == "_filter" { "name eq x" } else { "x" };
+            let query = SearchQuery::new("Location").with_parameter(SearchParameter {
+                name: code.clone(),
+                param_type: SearchParamType::Special,
+                values: vec![SearchValue::eq(value)],
+                ..Default::default()
+            });
+            let built = QueryBuilder::new("tenant1", "Location").build(&query);
+            if EVALUATED_SPECIAL_PARAMETERS.contains(&code.as_str()) {
+                built.unwrap_or_else(|e| panic!("{code} is listed as evaluated: {e:?}"));
+            } else {
+                match built {
+                    Err(SearchError::QueryParseError { message }) => {
+                        assert!(message.contains("widen"), "{code}: {message}")
+                    }
+                    other => panic!("{code} is not listed as evaluated, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// The gate on `special` parameters is not in the way of the names the
+    /// builder builds whatever their type (#2593): `_id`, `_lastUpdated` and
+    /// `_in`, typed `special`, build the same condition as with their registry
+    /// type, as they did before the gate.
+    #[test]
+    fn the_names_built_by_name_are_not_gated_as_special() {
+        for (name, registry_type, value) in [
+            ("_id", SearchParamType::Token, SearchValue::eq("p1")),
+            (
+                "_lastUpdated",
+                SearchParamType::Date,
+                SearchValue::new(crate::types::SearchPrefix::Gt, "2020-01-01"),
+            ),
+            (
+                "_in",
+                SearchParamType::Reference,
+                SearchValue::eq("List/42"),
+            ),
+        ] {
+            let build = |param_type| {
+                let query = SearchQuery::new("Patient").with_parameter(SearchParameter {
+                    name: name.to_string(),
+                    param_type,
+                    values: vec![value.clone()],
+                    ..Default::default()
+                });
+                let built = QueryBuilder::new("tenant1", "Patient")
+                    .build(&query)
+                    .unwrap_or_else(|e| panic!("{name} as {param_type:?}: {e:?}"));
+                format!("{built:?}")
+            };
+            assert_eq!(
+                build(SearchParamType::Special),
+                build(registry_type),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn test_query_builder_basic() {
         let builder = QueryBuilder::new("tenant1", "Patient");
@@ -2100,6 +2624,88 @@ mod tests {
         let fragment = builder.build(&query).unwrap();
 
         assert!(fragment.sql.contains("param_name = 'name'"));
+    }
+
+    fn filter_query(expressions: Vec<Vec<String>>) -> SearchQuery {
+        let mut query = SearchQuery::new("Patient");
+        for values in expressions {
+            query.parameters.push(SearchParameter {
+                name: "_filter".to_string(),
+                param_type: SearchParamType::Special,
+                modifier: None,
+                values: values.into_iter().map(SearchValue::eq).collect(),
+                chain: vec![],
+                components: vec![],
+            });
+        }
+        query
+    }
+
+    fn filter_refusal(query: &SearchQuery) -> String {
+        match QueryBuilder::new("t", "Patient").build(query) {
+            Err(SearchError::QueryParseError { message }) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// An expression past a parser limit refuses the search and names the
+    /// limit; a malformed one still matches nothing.
+    #[test]
+    fn a_filter_past_a_limit_refuses_the_search() {
+        use super::super::filter_parser::{MAX_FILTER_COMPARISONS, MAX_FILTER_DEPTH};
+
+        let chain = |n: usize| vec!["name eq x"; n].join(" or ");
+        let nested = format!(
+            "{}name eq x{}",
+            "(".repeat(MAX_FILTER_DEPTH + 1),
+            ")".repeat(MAX_FILTER_DEPTH + 1)
+        );
+        let builder = QueryBuilder::new("t", "Patient");
+
+        let at_limit = filter_query(vec![vec![chain(MAX_FILTER_COMPARISONS)]]);
+        assert!(builder.build(&at_limit).is_ok());
+
+        let message = filter_refusal(&filter_query(vec![vec![chain(MAX_FILTER_COMPARISONS + 1)]]));
+        assert!(
+            message.contains("more than the maximum of 256"),
+            "{message}"
+        );
+        let message = filter_refusal(&filter_query(vec![vec![nested]]));
+        assert!(message.contains("nesting is deeper"), "{message}");
+
+        let malformed = filter_query(vec![vec!["name zz x".to_string()]]);
+        let sql = builder.build(&malformed).unwrap().sql;
+        assert!(sql.contains("1 = 0"), "{sql}");
+    }
+
+    /// The comparison limit holds over every `_filter` expression of the
+    /// search: the comma-separated pieces of one value and repeated parameters.
+    #[test]
+    fn filter_comparisons_are_counted_across_the_search() {
+        use super::super::filter_parser::MAX_FILTER_COMPARISONS;
+
+        let half = vec!["name eq x"; MAX_FILTER_COMPARISONS / 2].join(" or ");
+        let one = "name eq x".to_string();
+        let builder = QueryBuilder::new("t", "Patient");
+
+        let at_limit = filter_query(vec![vec![half.clone(), half.clone()]]);
+        assert!(builder.build(&at_limit).is_ok());
+
+        for over in [
+            filter_query(vec![vec![half.clone(), half.clone(), one.clone()]]),
+            filter_query(vec![vec![half.clone()], vec![half.clone()], vec![one]]),
+            // Expressions that do not parse count too: each adds a condition.
+            filter_query(vec![vec![
+                "name zz x".to_string();
+                MAX_FILTER_COMPARISONS + 1
+            ]]),
+        ] {
+            let message = filter_refusal(&over);
+            assert!(
+                message.contains("across its _filter expressions"),
+                "{message}"
+            );
+        }
     }
 
     fn date_param(
@@ -2480,8 +3086,10 @@ mod tests {
         let query = SearchQuery::new("Patient");
 
         let order_by = builder.build_order_by(&query);
-        assert!(order_by.contains("last_updated DESC"));
-        assert!(order_by.contains("id ASC")); // Tie-breaker for stable pagination
+        // The id tiebreak follows `last_updated` (#2603), so
+        // `idx_resources_reindex` serves the order backward.
+        assert_eq!(order_by, "ORDER BY last_updated DESC, id DESC");
+        assert_eq!(order_by, DEFAULT_ORDER_BY);
     }
 
     #[test]
@@ -2522,6 +3130,26 @@ mod tests {
         let order_by = builder.build_order_by(&query);
         // Should have id ASC as tie-breaker since _id is not in sort list
         assert_eq!(order_by, "ORDER BY last_updated ASC, id ASC");
+
+        // `-_lastUpdated`: the tiebreak takes the key's direction (#2603).
+        query.sort[0].direction = SortDirection::Descending;
+        let order_by = builder.build_order_by(&query);
+        assert_eq!(order_by, "ORDER BY last_updated DESC, id DESC");
+
+        // Any other single key keeps `id ASC`.
+        query.sort[0] = SortDirective {
+            parameter: "birthdate".to_string(),
+            direction: SortDirection::Descending,
+            param_type: Some(SearchParamType::Date),
+        };
+        let order_by = builder.build_order_by(&query);
+        assert!(order_by.ends_with(" DESC NULLS LAST, id ASC"), "{order_by}");
+        assert!(
+            !builder
+                .primary_keyset_key(&query)
+                .unwrap()
+                .id_follows_direction
+        );
     }
 
     /// #1606: a parameter sort puts a missing value last in both directions;
@@ -3078,6 +3706,173 @@ mod tests {
         );
     }
 
+    /// The memberships that match nothing (#2509): no params, no reference,
+    /// neither.
+    fn empty_memberships() -> Vec<(&'static str, CompartmentMembership)> {
+        vec![
+            (
+                "no params",
+                CompartmentMembership {
+                    params: vec![],
+                    reference: "Patient/p1".to_string(),
+                },
+            ),
+            (
+                "empty reference",
+                CompartmentMembership {
+                    params: vec!["subject".to_string()],
+                    reference: String::new(),
+                },
+            ),
+            // The reference every backend matches on is the stripped one: this
+            // one names nothing, and would otherwise be an exact match on `""`.
+            (
+                "version-only reference",
+                CompartmentMembership {
+                    params: vec!["subject".to_string()],
+                    reference: "/_history/1".to_string(),
+                },
+            ),
+            ("neither", CompartmentMembership::default()),
+        ]
+    }
+
+    /// #2509: a compartment that matches nothing is a condition no row
+    /// satisfies. Left out, the query would match every resource of the type,
+    /// widening a patient-confined search to the whole type.
+    #[test]
+    fn empty_compartment_membership_matches_nothing() {
+        let builder = QueryBuilder::new("tenant1", "Observation");
+        let code = contained_param("code", SearchParamType::Token, None, &["X"]);
+        let not_status = contained_param(
+            "status",
+            SearchParamType::Token,
+            Some(SearchModifier::Not),
+            &["final"],
+        );
+        let missing = contained_param(
+            "status",
+            SearchParamType::Token,
+            Some(SearchModifier::Missing),
+            &["false"],
+        );
+
+        for (label, membership) in empty_memberships() {
+            // Alone: the base select with a condition nothing satisfies.
+            let mut alone = SearchQuery::new("Observation");
+            alone.compartment = Some(membership.clone());
+            let fragment = builder.build(&alone).unwrap();
+            assert_eq!(
+                fragment.sql,
+                "SELECT DISTINCT resource_key FROM search_index \
+                 WHERE tenant_id = ?1 AND resource_type = ?2 AND (1 = 0)",
+                "{label}"
+            );
+
+            // Beside ordinary, `:not` and `:missing` parameters it is ANDed in,
+            // never the only thing the other conditions are left to answer.
+            for (name, parameter) in [
+                ("code", code.clone()),
+                ("status:not", not_status.clone()),
+                ("status:missing", missing.clone()),
+            ] {
+                let mut query = SearchQuery::new("Observation").with_parameter(parameter);
+                query.compartment = Some(membership.clone());
+                let fragment = builder.build(&query).unwrap();
+                assert!(
+                    fragment.sql.starts_with(
+                        "SELECT DISTINCT resource_key FROM search_index WHERE tenant_id = ?1"
+                    ),
+                    "{label} + {name}: must not be the bare parameter subquery: {}",
+                    fragment.sql
+                );
+                assert!(
+                    fragment.sql.ends_with("AND (1 = 0))"),
+                    "{label} + {name}: {}",
+                    fragment.sql
+                );
+                assert!(!fragment.sql.contains(" INTERSECT "), "{label} + {name}");
+            }
+
+            // Embedded in an outer query, as every caller does.
+            let embedded = QueryBuilder::new("tenant1", "Observation")
+                .with_param_offset(4)
+                .build(&alone)
+                .unwrap();
+            assert!(
+                embedded.sql.ends_with("AND (1 = 0)"),
+                "{label}: {}",
+                embedded.sql
+            );
+            assert!(embedded.params.is_empty(), "{label}: binds nothing");
+        }
+
+        // A real membership is a positive membership subquery, unchanged.
+        let mut real = SearchQuery::new("Observation");
+        real.compartment = Some(CompartmentMembership {
+            params: vec!["subject".to_string()],
+            reference: "Patient/p1".to_string(),
+        });
+        let fragment = builder.build(&real).unwrap();
+        assert!(!fragment.sql.contains("1 = 0"), "{}", fragment.sql);
+        assert!(
+            fragment
+                .sql
+                .starts_with("SELECT resource_key FROM search_index"),
+            "{}",
+            fragment.sql
+        );
+    }
+
+    /// #2509: the `_contained` branch. No criterion at all is every contained
+    /// resource of the type (#1383); a compartment that matches nothing is a
+    /// criterion, not the absence of one.
+    #[test]
+    fn empty_compartment_membership_matches_no_contained_resource() {
+        let builder = QueryBuilder::new("t", "Observation");
+        let code = contained_param("code", SearchParamType::Token, None, &["X"]);
+        let not_status = contained_param(
+            "status",
+            SearchParamType::Token,
+            Some(SearchModifier::Not),
+            &["final"],
+        );
+
+        for (label, membership) in empty_memberships() {
+            for (name, parameters) in [
+                ("alone", vec![]),
+                ("code", vec![code.clone()]),
+                ("status:not", vec![not_status.clone()]),
+            ] {
+                for mode in [ContainedMode::On, ContainedMode::Both] {
+                    let mut query = contained_query(parameters.clone());
+                    query.contained = mode;
+                    query.compartment = Some(membership.clone());
+                    let frag = builder.build_contained(&query).unwrap();
+                    let (filter, grouping) = frag
+                        .sql
+                        .split_once(" GROUP BY ")
+                        .expect("the contained select groups per entity");
+                    assert!(
+                        filter.contains("contained_type = ?2 AND 0 = 1"),
+                        "{label} + {name}: {}",
+                        frag.sql
+                    );
+                    assert!(grouping.starts_with("resource_type"), "{}", frag.sql);
+                }
+            }
+        }
+
+        // A real membership adds a branch and no impossible filter.
+        let mut real = contained_query(vec![]);
+        real.compartment = Some(CompartmentMembership {
+            params: vec!["subject".to_string()],
+            reference: "Patient/p1".to_string(),
+        });
+        let frag = builder.build_contained(&real).unwrap();
+        assert!(!frag.sql.contains("0 = 1"), "{}", frag.sql);
+    }
+
     /// #1383: `_has` and `_list` select top-level resources.
     #[test]
     fn contained_refuses_has_and_list_by_name() {
@@ -3326,6 +4121,324 @@ mod tests {
                 .unwrap_or_else(|| panic!("{context}: a dropped condition matches everything"));
             assert_eq!(fragment.sql, "1 = 0", "{context}");
             assert!(fragment.params.is_empty(), "{context}");
+        }
+    }
+
+    /// #2602 `ap` on a quantity: exactness and plan of the two-select form.
+    mod quantity_ap {
+        use super::*;
+        use crate::search::{QUANTITY_OPEN_HIGH, QUANTITY_OPEN_LOW};
+        use crate::types::SearchPrefix;
+        use helios_fhirpath::ucum::canonicalize_quantity as canon;
+
+        struct Row {
+            low: f64,
+            /// `None` is a row written before the upper bound existed.
+            high: Option<f64>,
+            unit: &'static str,
+        }
+
+        fn canonical(unit: &str, v: f64) -> f64 {
+            if v == QUANTITY_OPEN_LOW || v == QUANTITY_OPEN_HIGH {
+                v
+            } else {
+                canon(v, unit).unwrap().0
+            }
+        }
+
+        fn fixture(rows: &[Row]) -> rusqlite::Connection {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            crate::backends::sqlite::schema::initialize_schema(&conn).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            let mut insert = conn
+                .prepare(
+                    "INSERT INTO search_index (tenant_id, resource_type, resource_id, resource_key,
+                        param_name, value_quantity_value, value_quantity_high, value_quantity_unit,
+                        value_quantity_canonical_value, value_quantity_canonical_high,
+                        value_quantity_canonical_unit)
+                     VALUES ('t', 'Observation', ?1, ?1, 'value-quantity', ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .unwrap();
+            for (i, row) in rows.iter().enumerate() {
+                let canon_unit = canon(1.0, row.unit).unwrap().1;
+                insert
+                    .execute(rusqlite::params![
+                        i as i64 + 1,
+                        row.low,
+                        row.high,
+                        row.unit,
+                        canonical(row.unit, row.low),
+                        row.high.map(|h| canonical(row.unit, h)),
+                        canon_unit,
+                    ])
+                    .unwrap();
+            }
+            drop(insert);
+            conn.execute_batch("ANALYZE").unwrap();
+            conn
+        }
+
+        fn fragment(raw: &str) -> SqlFragment {
+            let query = SearchQuery::new("Observation").with_parameter(SearchParameter {
+                name: "value-quantity".to_string(),
+                param_type: SearchParamType::Quantity,
+                modifier: None,
+                values: vec![SearchValue::new(SearchPrefix::Ap, raw)],
+                chain: vec![],
+                components: vec![],
+            });
+            QueryBuilder::new("t", "Observation").build(&query).unwrap()
+        }
+
+        fn to_sql(p: &SqlParam) -> rusqlite::types::Value {
+            match p {
+                SqlParam::String(s) => rusqlite::types::Value::Text(s.clone()),
+                SqlParam::Integer(i) => rusqlite::types::Value::Integer(*i),
+                SqlParam::Float(f) => rusqlite::types::Value::Real(*f),
+                SqlParam::Null => rusqlite::types::Value::Null,
+            }
+        }
+
+        fn keys(conn: &rusqlite::Connection, fragment: &SqlFragment) -> Vec<i64> {
+            let mut stmt = conn.prepare(&fragment.sql).unwrap();
+            let mut found: Vec<i64> = stmt
+                .query_map(
+                    rusqlite::params_from_iter(fragment.params.iter().map(to_sql)),
+                    |r| r.get(0),
+                )
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            found.sort_unstable();
+            found.dedup();
+            found
+        }
+
+        fn plan(conn: &rusqlite::Connection, fragment: &SqlFragment) -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", fragment.sql))
+                .unwrap();
+            stmt.query_map(
+                rusqlite::params_from_iter(fragment.params.iter().map(to_sql)),
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        }
+
+        /// Rows of mixed shape in `mg` (and `g`, to cross units).
+        fn mixed_rows() -> Vec<Row> {
+            let mut rows = Vec::new();
+            for i in 0..400 {
+                let v = f64::from(i) * 0.5;
+                rows.push(Row {
+                    low: v,
+                    high: Some(v),
+                    unit: "mg",
+                });
+            }
+            // Written before the upper bound existed.
+            for v in [89.0, 90.0, 100.0, 110.0, 111.0] {
+                rows.push(Row {
+                    low: v,
+                    high: None,
+                    unit: "mg",
+                });
+            }
+            for (low, high) in [
+                (40.0, 50.0),
+                (0.0, 1000.0),
+                (95.0, 96.0),
+                (80.0, 90.0),
+                (110.0, 130.0),
+                (111.0, 130.0),
+                (10.0, 89.99),
+                (QUANTITY_OPEN_LOW, 20.0),
+                (QUANTITY_OPEN_LOW, 95.0),
+                (60.0, QUANTITY_OPEN_HIGH),
+                (105.0, QUANTITY_OPEN_HIGH),
+                (150.0, QUANTITY_OPEN_HIGH),
+                (QUANTITY_OPEN_LOW, QUANTITY_OPEN_HIGH),
+            ] {
+                rows.push(Row {
+                    low,
+                    high: Some(high),
+                    unit: "mg",
+                });
+            }
+            // 0.1 g is 100 mg.
+            for (low, high) in [(0.1, 0.1), (0.05, 0.2), (0.3, 0.4), (0.0, 0.0895)] {
+                rows.push(Row {
+                    low,
+                    high: Some(high),
+                    unit: "g",
+                });
+            }
+            rows
+        }
+
+        /// Brute force over the rows: raw bounds in the stored unit when the
+        /// search names it, canonical bounds when the unit converts.
+        fn oracle(rows: &[Row], raw: &str) -> Vec<i64> {
+            let q = crate::search::FhirQuantityValue::parse(raw).unwrap();
+            let (a, b) = crate::search::approx_range(q.number.value, q.number.text());
+            let code = q.code.as_deref();
+            let (ca, cb) = match code {
+                Some(c) => (canon(a, c).map(|(v, _)| v), canon(b, c).map(|(v, _)| v)),
+                None => (None, None),
+            };
+            let canon_unit = code.and_then(|c| canon(1.0, c)).map(|(_, u)| u);
+            let mut out = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                let high = row.high.unwrap_or(row.low);
+                let raw_hit = code.is_none_or(|c| row.unit == c) && row.low <= b && high >= a;
+                // A row without a stored upper bound has none canonical either.
+                let canon_hit = match (ca, cb, &canon_unit, row.high) {
+                    (Some(ca), Some(cb), Some(u), Some(_)) => {
+                        canon(1.0, row.unit).unwrap().1 == *u
+                            && canonical(row.unit, row.low) <= cb
+                            && canonical(row.unit, high) >= ca
+                    }
+                    (Some(ca), Some(cb), Some(u), None) => {
+                        // Canonical bounds NULL: only the point test on the
+                        // value (arm 1) can see it.
+                        canon(1.0, row.unit).unwrap().1 == *u
+                            && canonical(row.unit, row.low) >= ca
+                            && canonical(row.unit, row.low) <= cb
+                    }
+                    _ => false,
+                };
+                if raw_hit || canon_hit {
+                    out.push(i as i64 + 1);
+                }
+            }
+            out
+        }
+
+        #[test]
+        fn ap_two_selects_equal_brute_force() {
+            let rows = mixed_rows();
+            let conn = fixture(&rows);
+            for raw in [
+                "100",
+                "100|mg",
+                "100|http://unitsofmeasure.org|mg",
+                "0.1|g",
+                "0",
+                "45",
+                "50|mg",
+                "1000",
+                "-3",
+                "1e2",
+                "100.0|mg",
+                "7|g",
+            ] {
+                let frag = fragment(raw);
+                assert!(frag.sql.contains(" UNION ALL "), "{raw}: {}", frag.sql);
+                assert_eq!(keys(&conn, &frag), oracle(&rows, raw), "ap {raw}");
+            }
+        }
+
+        #[test]
+        fn ap_not_modifier_is_the_complement() {
+            let rows = mixed_rows();
+            let conn = fixture(&rows);
+            let mut query = SearchQuery::new("Observation");
+            query.parameters.push(SearchParameter {
+                name: "value-quantity".to_string(),
+                param_type: SearchParamType::Quantity,
+                modifier: Some(SearchModifier::Not),
+                values: vec![SearchValue::new(SearchPrefix::Ap, "100|mg")],
+                chain: vec![],
+                components: vec![],
+            });
+            let frag = QueryBuilder::new("t", "Observation").build(&query).unwrap();
+            assert!(frag.sql.contains(" NOT IN ("), "{}", frag.sql);
+            let want = oracle(&rows, "100|mg");
+            let got = keys(&conn, &frag);
+            assert!(got.iter().all(|k| !want.contains(k)));
+            assert_eq!(got.len() + want.len(), rows.len());
+        }
+
+        /// One merged `EXISTS` (and no `UNION`) is the window form.
+        #[test]
+        fn ap_has_one_exists_form_that_agrees() {
+            let rows = mixed_rows();
+            let conn = fixture(&rows);
+            for raw in ["100", "100|mg", "0.1|g"] {
+                let frag = fragment(raw);
+                let exists = membership_exists_predicate(&frag.sql, "w.rk").unwrap();
+                assert_eq!(exists.matches("EXISTS").count(), 1, "{exists}");
+                assert!(!exists.contains("UNION"), "{exists}");
+                let sql = format!(
+                    "SELECT w.rk FROM (SELECT DISTINCT resource_key AS rk FROM search_index \
+                     WHERE tenant_id = ?1 AND resource_type = ?2) AS w WHERE {exists}"
+                );
+                let mut stmt = conn.prepare(&sql).unwrap();
+                let mut got: Vec<i64> = stmt
+                    .query_map(
+                        rusqlite::params_from_iter(frag.params.iter().map(to_sql)),
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                got.sort_unstable();
+                assert_eq!(got, oracle(&rows, raw), "ap {raw}");
+            }
+        }
+
+        /// The two reads are seeks: the value index for points, the
+        /// Range-only index for Ranges; never a multi-index OR or a scan.
+        #[test]
+        fn ap_plan_uses_the_value_and_range_only_indexes() {
+            let mut rows = Vec::new();
+            for i in 0..20_000 {
+                rows.push(Row {
+                    low: f64::from(i) * 0.01,
+                    high: Some(f64::from(i) * 0.01),
+                    unit: "mg",
+                });
+            }
+            for i in 0..40 {
+                let low = f64::from(i) * 5.0;
+                rows.push(Row {
+                    low,
+                    high: Some(low + 3.0),
+                    unit: "mg",
+                });
+            }
+            let conn = fixture(&rows);
+            for raw in ["100", "100|mg", "100|http://unitsofmeasure.org|mg"] {
+                let frag = fragment(raw);
+                let plan = plan(&conn, &frag);
+                let text = plan.join("\n");
+                assert!(!text.contains("MULTI-INDEX OR"), "{raw}\n{text}");
+                assert!(!text.contains("SCAN search_index"), "{raw}\n{text}");
+                assert!(
+                    plan.iter().any(|l| l.contains("idx_search_quantity (")),
+                    "{raw}\n{text}"
+                );
+                assert!(
+                    plan.iter().any(|l| l.contains("idx_search_quantity_range")),
+                    "{raw}\n{text}"
+                );
+                if raw == "100" {
+                    assert!(
+                        plan.iter()
+                            .any(|l| l.contains("COVERING INDEX idx_search_quantity (")),
+                        "{raw}\n{text}"
+                    );
+                }
+                if raw.contains('|') {
+                    assert!(
+                        plan.iter()
+                            .any(|l| l.contains("idx_search_quantity_canonical_range")),
+                        "{raw}\n{text}"
+                    );
+                }
+            }
         }
     }
 }

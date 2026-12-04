@@ -35,6 +35,44 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
+/// A resource with more JSON values than this is validated off the async
+/// workers (see [`ValidationService::validate_resource`]). Below it a
+/// validation is a few milliseconds at most and moving it costs more than
+/// it gives back.
+const OFF_WORKER_VALUES: usize = 2_000;
+
+/// Whether validating `resource` should leave the async worker it is on:
+/// it is large, and the runtime has other workers to hand this one's tasks
+/// to (`block_in_place` panics on a current-thread runtime).
+fn runs_off_the_async_workers(resource: &Value) -> bool {
+    /// Counts the values of `value` down from `budget`; `false` once more
+    /// than `budget` were seen, without visiting the rest.
+    fn within(value: &Value, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match value {
+            Value::Array(items) => items.iter().all(|item| within(item, budget)),
+            Value::Object(map) => map.values().all(|item| within(item, budget)),
+            _ => true,
+        }
+    }
+
+    let multi_threaded = tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+        runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    });
+    let mut budget = OFF_WORKER_VALUES;
+    multi_threaded && !within(resource, &mut budget)
+}
+
+/// The FHIRPath constraint evaluator with `HFS_VALIDATION_CONSTRAINT_BUDGET_MS`
+/// applied (`0` = no limit).
+fn constraint_evaluator(budget_ms: u64) -> FhirPathConstraintEvaluator {
+    FhirPathConstraintEvaluator::new()
+        .with_time_budget((budget_ms > 0).then(|| Duration::from_millis(budget_ms)))
+}
+
 /// Per-tenant, per-version profile registries fed from stored
 /// StructureDefinitions.
 type TenantProfileMap = DashMap<(String, FhirVersion), Arc<RwLock<SchemaRegistry>>>;
@@ -74,7 +112,9 @@ impl Default for ValidationService {
     fn default() -> Self {
         Self {
             mode: ValidationMode::Off,
-            constraint_evaluator: Some(FhirPathConstraintEvaluator::new()),
+            constraint_evaluator: Some(constraint_evaluator(
+                ValidationConfig::default().constraint_budget_ms,
+            )),
             terminology: None,
             suppress_constraints: vec!["dom-6".to_string()],
             terminology_fail_closed: false,
@@ -87,8 +127,9 @@ impl Default for ValidationService {
 
 impl ValidationService {
     /// A service with the default posture: write path off, constraints on
-    /// (dom-6 suppressed), meta.profile honored, unresolvable profiles
-    /// warned, stored profiles on, no terminology provider.
+    /// (dom-6 suppressed, the default time budget), meta.profile honored,
+    /// unresolvable profiles warned, stored profiles on, no terminology
+    /// provider.
     pub fn new() -> Self {
         Self::default()
     }
@@ -128,7 +169,9 @@ impl ValidationService {
             };
         Self {
             mode,
-            constraint_evaluator: config.constraints.then(FhirPathConstraintEvaluator::new),
+            constraint_evaluator: config
+                .constraints
+                .then(|| constraint_evaluator(config.constraint_budget_ms)),
             terminology,
             suppress_constraints: config.suppress_constraints.clone(),
             terminology_fail_closed: config.terminology_fail == "closed",
@@ -180,9 +223,17 @@ impl ValidationService {
             suppress_constraints: &self.suppress_constraints,
             terminology_fail_closed: self.terminology_fail_closed,
         };
-        validator
-            .validate(resource, version, &opts, &handlers)
-            .await
+        let validation = validator.validate(resource, version, &opts, &handlers);
+        if runs_off_the_async_workers(resource) {
+            // The walk and the constraint evaluation are synchronous CPU
+            // work, and a large resource has seconds of it (bounded by
+            // `HFS_VALIDATION_CONSTRAINT_BUDGET_MS`). `block_in_place` hands
+            // this worker's other tasks to another thread for the duration,
+            // so the requests queued behind this one keep being served.
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(validation))
+        } else {
+            validation.await
+        }
     }
 
     /// The one entry point for a client-supplied resource body on a REST
@@ -509,6 +560,104 @@ pub fn validation_outcome(errors: &[ValidationError]) -> Value {
 /// enforce-mode rejection).
 pub fn has_errors(errors: &[ValidationError]) -> bool {
     errors.iter().any(|e| e.severity == Severity::Error)
+}
+
+#[cfg(test)]
+mod large_resource_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn patient(contacts: usize) -> Value {
+        let contacts: Vec<_> = (0..contacts)
+            .map(|i| {
+                json!({
+                    "name": {"family": format!("c{i}"), "given": ["a"]},
+                    "telecom": [{"system": "phone", "value": "555"}],
+                    "address": {"line": ["1 Main St"], "city": "X"},
+                    "period": {"start": "2020-01-01"}
+                })
+            })
+            .collect();
+        json!({"resourceType": "Patient", "contact": contacts})
+    }
+
+    /// The configured budget reaches the evaluator: a resource that runs it
+    /// out is reported invalid, with the constraints that did not run.
+    #[tokio::test]
+    async fn a_resource_that_runs_out_the_constraint_budget_is_an_error() {
+        let config = ValidationConfig {
+            constraint_budget_ms: 1,
+            ..Default::default()
+        };
+        let service = ValidationService::from_config(&config, None, FhirVersion::R4);
+        let issues = service
+            .validate_resource(FhirVersion::R4, &patient(3000), Vec::new(), None)
+            .await;
+
+        assert!(has_errors(&issues), "{issues:?}");
+        assert!(
+            issues.iter().any(|issue| {
+                issue.path == "Patient"
+                    && issue
+                        .message
+                        .contains("FHIRPath constraints were not evaluated")
+                    && issue.message.contains("(1 ms)")
+            }),
+            "{issues:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn only_a_large_resource_leaves_the_worker() {
+        assert!(!runs_off_the_async_workers(&patient(10)));
+        assert!(runs_off_the_async_workers(&patient(1000)));
+    }
+
+    #[tokio::test]
+    async fn nothing_leaves_a_current_thread_runtime() {
+        assert!(!runs_off_the_async_workers(&patient(1000)));
+    }
+
+    /// With one worker, a task validating a large resource used to be the
+    /// only thing that worker did until it finished (#3207). Another task
+    /// now keeps running meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn other_tasks_run_while_a_large_resource_is_validated() {
+        let service = Arc::new(ValidationService::new());
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = tokio::spawn({
+            let ticks = Arc::clone(&ticks);
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let resource = patient(1500);
+        let (issues, took, ticked) = tokio::spawn({
+            let ticks = Arc::clone(&ticks);
+            async move {
+                let before = ticks.load(Ordering::Relaxed);
+                let started = Instant::now();
+                let issues = service
+                    .validate_resource(FhirVersion::R4, &resource, Vec::new(), None)
+                    .await;
+                let took = started.elapsed();
+                (issues, took, ticks.load(Ordering::Relaxed) - before)
+            }
+        })
+        .await
+        .unwrap();
+        ticker.abort();
+
+        assert_eq!(issues, vec![], "the resource is valid");
+        assert!(
+            took < Duration::from_millis(20) || ticked > 0,
+            "no other task ran in the {took:?} the validation took"
+        );
+    }
 }
 
 #[cfg(test)]

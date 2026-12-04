@@ -87,6 +87,16 @@ whose `scopes_supported` lists them.
 `system/*.cruds` was also requested in the verified setup. `user/*.cruds`
 alone was not tested as sufficient.
 
+The cross-tenant admin API (`/admin/tenants`, `/console/metrics/tenants`,
+`/console/metrics/traffic`) takes only `system/*` scopes, with the bit the
+method implies: `r` to list tenants or read the metrics, `c` to register a
+tenant, and `d` to deregister or purge one. `system/Patient.rs` and
+`user/*.cruds` are refused there with `403`.
+
+A token that carries a tenant claim (`HFS_AUTH_TENANT_CLAIM`, default
+`tenant_id`) is also refused there with `403`, whatever its scopes: it is
+bound to one tenant. Administer tenants with a token that has no tenant claim.
+
 ## 3. Register the login application
 
 The web UI signs users in through an OIDC application.
@@ -397,7 +407,7 @@ refuses to start without them. The browser login is off unless
 | `HFS_AUTH_ENCOUNTER_CLAIM` | `encounter` | Claim read as the SMART launch encounter. Okta tokens need not carry it. |
 | `HFS_AUTH_FHIR_USER_CLAIM` | `fhirUser` | Claim read as the SMART `fhirUser`. Okta tokens need not carry it. |
 | `HFS_AUTH_ALGORITHMS` | `RS256,RS384,ES256,ES384` | Comma-separated signing algorithms HFS accepts. |
-| `HFS_AUTH_JWKS_MIN_REFRESH_INTERVAL` | `10` | Minimum seconds between JWKS refreshes. |
+| `HFS_AUTH_JWKS_MIN_REFRESH_INTERVAL` | `10` | Minimum seconds (at least 1) between JWKS fetches triggered by a token with an unknown `kid`, counted from the attempt whether it succeeded or failed. Also the floor of the background refresh's retry backoff when Okta's JWKS endpoint fails. |
 | `HFS_SMART_TOKEN_ENDPOINT` | *(unset)* | Token endpoint advertised in the SMART discovery document, which omits `token_endpoint` when this is unset. The login discovers it from the issuer when unset. |
 | `HFS_SMART_AUTHORIZE_ENDPOINT` | *(unset)* | Authorization endpoint. When set, the SMART discovery document advertises it plus `code` and `authorization_code`. The login discovers it from the issuer when unset. |
 | `HFS_SMART_JWKS_URL` | *(unset)* | JWKS URI advertised in the SMART discovery document. Falls back to `HFS_AUTH_JWKS_URL`. |

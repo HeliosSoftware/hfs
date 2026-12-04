@@ -689,12 +689,11 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         if cap_enforced {
                             if let Some(limit) = req.max_expansion_size {
                                 if codes.len() as u64 > u64::from(limit) {
-                                    return Err(HtsError::TooCostly(format!(
-                                        "Implicit ValueSet expansion contains {} codes which exceeds \
-                                         the server limit of {} (set HTS_MAX_EXPANSION_SIZE to raise it)",
+                                    return Err(HtsError::expansion_too_costly(
+                                        "Implicit ValueSet expansion",
                                         codes.len(),
-                                        limit
-                                    )));
+                                        limit,
+                                    ));
                                 }
                             }
                         }
@@ -1016,6 +1015,15 @@ impl ValueSetOperations for PostgresTerminologyBackend {
         // requested it. The IG `parameters/parameters-expand-enum-*`
         // fixtures rely on this. Mirrors sqlite/value_set.rs:1144.
         if req.hierarchical == Some(true) && !compose_is_enumerated {
+            // A tree ignores count and offset and returns every code, so the
+            // cap applies even when count was sent (`cap_enforced` is false
+            // then, and the checks above let the full set through).
+            enforce_cap(
+                &filtered,
+                true,
+                req.max_expansion_size,
+                /*implicit=*/ false,
+            )?;
             let total = filtered.len() as u32;
             let tree = build_hierarchical_expansion(&client, filtered).await?;
             return Ok(ExpandResponse {
@@ -3417,12 +3425,42 @@ async fn pg_filter_child_of(
 /// pre-narrows by `concept_properties` rows for that property name (resolving
 /// FHIR-canonical aliases via `cs_property_local_codes`), then anchored regex
 /// is applied to the value.
+/// Longest `regex` filter value accepted. PostgreSQL warns that a regular
+/// expression from an untrusted source can take arbitrary time and memory;
+/// the statement timeout bounds the time, and this bounds the pattern.
+pub(crate) const MAX_REGEX_FILTER_LEN: usize = 1024;
+
+/// Refuses a `regex` filter value longer than [`MAX_REGEX_FILTER_LEN`].
+fn check_regex_filter_len(value: &str) -> Result<(), HtsError> {
+    if value.len() > MAX_REGEX_FILTER_LEN {
+        return Err(HtsError::InvalidRequest(format!(
+            "regex filter value exceeds the maximum length of {MAX_REGEX_FILTER_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod regex_filter_tests {
+    use super::*;
+
+    #[test]
+    fn a_regex_filter_longer_than_the_maximum_is_refused() {
+        assert!(check_regex_filter_len(&"a".repeat(MAX_REGEX_FILTER_LEN)).is_ok());
+        assert!(matches!(
+            check_regex_filter_len(&"a".repeat(MAX_REGEX_FILTER_LEN + 1)),
+            Err(HtsError::InvalidRequest(_))
+        ));
+    }
+}
+
 async fn pg_filter_regex(
     client: &tokio_postgres::Client,
     system_id: &str,
     property: &str,
     value: &str,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
+    check_regex_filter_len(value)?;
     // The FHIR `regex` filter requires a full match. PG's `~` is POSIX
     // regex and matches substrings unless anchored, and Rust's `regex`
     // crate likewise matches anywhere unless anchored. Wrap once here
@@ -5384,12 +5422,7 @@ fn enforce_cap(
             } else {
                 "ValueSet expansion"
             };
-            return Err(HtsError::TooCostly(format!(
-                "{prefix} contains {} codes which exceeds \
-                     the server limit of {} (set HTS_MAX_EXPANSION_SIZE to raise it)",
-                codes.len(),
-                limit
-            )));
+            return Err(HtsError::expansion_too_costly(prefix, codes.len(), limit));
         }
     }
     Ok(())

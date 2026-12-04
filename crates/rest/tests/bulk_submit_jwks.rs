@@ -13,9 +13,12 @@ use axum::http::{StatusCode, header};
 use axum_test::TestServer;
 use helios_audit::ExclusionFilter;
 use helios_auth::{AuthConfig, AuthError, AuthProvider, Principal};
+use helios_persistence::TenantId;
 use helios_persistence::backends::sqlite::SqliteBackend;
 use helios_persistence::core::FileTokenProvider;
-use helios_rest::bulk_submit_oauth::JwtClientCredentialsTokenProvider;
+use helios_rest::bulk_submit_oauth::{
+    ClientTimeouts, JwtClientCredentialsTokenProvider, ProviderTenants, TrustedProviders,
+};
 use helios_rest::config::BulkSubmitConfig;
 use helios_rest::{AuthMiddlewareState, ServerConfig};
 use serde_json::{Value, json};
@@ -107,6 +110,7 @@ fn app(bulk_submit: BulkSubmitConfig) -> axum::Router {
         audit_exclusion_filter: ExclusionFilter::new(vec![]),
         tenant_url_routing: false,
         sessions: None,
+        public_base_url: "http://localhost:8080".to_string(),
     });
     helios_rest::create_app_with_auth(
         backend,
@@ -276,15 +280,24 @@ async fn the_served_key_verifies_the_assertion_the_provider_sends() {
     let hfs_app = app(bulk_submit(Some(TEST_ES384_PEM), "ES384"));
     tokio::spawn(async move { axum::serve(hfs, hfs_app).await.unwrap() });
 
-    let provider = JwtClientCredentialsTokenProvider::new("hfs-client", TEST_ES384_PEM, "ES384")
-        .expect("valid ES384 key");
+    let provider = JwtClientCredentialsTokenProvider::new_with(
+        "hfs-client",
+        TEST_ES384_PEM,
+        "ES384",
+        TrustedProviders::default().allowing_private_networks(true),
+        ProviderTenants::parse([format!("{idp_base}=t")]).expect("origin parses"),
+        ClientTimeouts::default(),
+    )
+    .expect("valid ES384 key");
     let token = provider
         .token(
+            &TenantId::new("t"),
             &[format!("{idp_base}/.well-known/smart-configuration")],
             "system/*.rs",
+            &format!("{idp_base}/bulk/manifest.json"),
         )
         .await;
-    assert_eq!(token.as_deref(), Some("tok"));
+    assert_eq!(token.as_deref(), Ok("tok"));
     let assertion = seen
         .lock()
         .unwrap()

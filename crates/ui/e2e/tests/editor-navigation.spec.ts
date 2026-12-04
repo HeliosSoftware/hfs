@@ -345,3 +345,32 @@ test("standalone format-only raw edit cannot bypass a failed unapplied guided mu
   await expect(page.locator("#editor .tag--unsaved")).toBeVisible();
   expect(writes).toBe(0);
 });
+
+test("an editor link that is not a type and an id fetches nothing", async ({ page, baseURL }) => {
+  const fetched: string[] = [];
+  page.on("request", (r) => {
+    if (r.resourceType() === "fetch") fetched.push(r.url());
+  });
+  for (const [type, id] of [
+    ["/example.invalid/x", "y"],
+    ["\\example.invalid\\x", "y"],
+    ["Patient/abc/_history", "1"],
+    ["Patient", ".."],
+    ["Patient", "."],
+    ["Patient", "$export?x="],
+  ]) {
+    fetched.length = 0;
+    const response = await page.goto(
+      `/ui/editor?type=${encodeURIComponent(type)}&id=${encodeURIComponent(id)}`,
+      { waitUntil: "networkidle" },
+    );
+    // The server answers the not-found page: no editor, so nothing to fetch.
+    expect(response!.status(), `${type} ${id}`).toBe(404);
+    await expect(page.locator("#editor")).toHaveCount(0);
+    // Only the UI's own chrome may fetch (settings, sidebar); never the API.
+    expect(
+      fetched.filter((u) => !u.startsWith(`${baseURL}/ui/`) && !u.startsWith(`${baseURL}/_user/`)),
+      `${type} ${id}`,
+    ).toEqual([]);
+  }
+});

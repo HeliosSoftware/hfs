@@ -2,6 +2,8 @@
 
 All server behavior is controlled through environment variables. No configuration files are required.
 
+At startup, `hfs` logs a warning for each `HFS_*` variable that is set but that no Helios component reads, naming the closest known variable when there is one (for example `HFS_AUTH_TENANT_CLAIMS is set but no Helios component reads it; did you mean HFS_AUTH_TENANT_CLAIM?`). A misspelt name otherwise leaves the setting it meant at its default. Values are never logged.
+
 ## Server
 
 | Variable | Default | Description |
@@ -88,7 +90,7 @@ are compressed when the client sends `Accept-Encoding`.
 | `HFS_DEFAULT_TENANT` | `default` | Default tenant ID |
 | `HFS_TENANT_ROUTING_MODE` | `header_only` | Routing mode: `header_only`, `url_path`, `both` |
 | `HFS_TENANT_STRICT_VALIDATION` | `false` | Error if URL and header tenant disagree |
-| `HFS_JWT_TENANT_CLAIM` | `tenant_id` | JWT claim name for tenant (future use) |
+| `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim carrying the tenant id when authentication is enabled |
 
 ## Behavior
 
@@ -117,3 +119,4 @@ sent to the model (never patient data), cost, and abuse prevention.
 | `HFS_NL_SEARCH_RATE_WINDOW_SECS` | `60` | Rate-limit window (seconds) |
 | `HFS_NL_SEARCH_DAILY_LIMIT` | `200` | Requests per caller per UTC day |
 | `HFS_NL_SEARCH_MAX_CHARS` | `500` | Maximum input length (characters) |
+| `HFS_RATE_LIMIT_IPV6_PREFIX` | `64` | Prefix length (0–128) an unauthenticated IPv6 client is rate limited by, for natural-language search and bulk-submit status polls; IPv4 clients are limited per address |

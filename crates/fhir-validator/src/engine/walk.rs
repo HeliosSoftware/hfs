@@ -56,6 +56,11 @@ pub(super) struct SchemaSet {
     /// Identity dedup (`Arc` pointer): the same schema reachable under
     /// several aliases (name and canonical URL) is added once.
     seen: HashSet<usize>,
+    /// Registry targets of the `elementReference`s already followed, by
+    /// `Arc` pointer. The schema added for a reference is a fresh copy
+    /// without cardinality, so `seen` cannot recognise it; this set ends a
+    /// reference that leads back to one already followed.
+    followed: HashSet<usize>,
 }
 
 impl SchemaSet {
@@ -229,13 +234,17 @@ pub(super) fn add_schemas_to_set(
 
     // `elementReference` pulls another element's schema into the set —
     // the mechanism behind recursive structures like Questionnaire.item.
-    // Cycles terminate via the identity dedup above.
+    // Each target is followed once per set, keyed on its registry `Arc`:
+    // the copy added for it is new every time, so a reference cycle is
+    // ended here rather than by the identity dedup above.
     if let Some(segments) = schema.element_reference.clone() {
         let ref_key = segments.join(".");
         match resolve_element_reference(ctx.resolver, &segments) {
             Some(target) => {
-                let stripped = Arc::new(target.without_cardinality());
-                add_schemas_to_set(ctx, set, stripped, &ref_key);
+                if set.followed.insert(Arc::as_ptr(&target) as usize) {
+                    let stripped = Arc::new(target.without_cardinality());
+                    add_schemas_to_set(ctx, set, stripped, &ref_key);
+                }
             }
             None => ctx.error(
                 ErrorKind::UnknownSchema,
@@ -280,14 +289,19 @@ pub(super) fn validate_node(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value
             .any(|s| s.type_.as_deref() == Some(RESOURCE_TYPE_NAME))
     {
         extended = set.clone();
-        if let Some(rt) = data.get("resourceType").and_then(Value::as_str) {
-            match ctx.resolver.resolve(rt) {
+        match data.get("resourceType") {
+            Some(Value::String(rt)) => match ctx.resolver.resolve(rt) {
                 Some(schema) => add_schemas_to_set(ctx, &mut extended, schema, rt),
                 None => ctx.error(ErrorKind::UnknownSchema, errors::msg_unknown_schema(rt)),
-            }
+            },
+            // Not a string: the base `Resource` layer reports the type.
+            Some(_) => {}
+            // An inline resource has to say what it is. Without the type
+            // there is no schema to check it against, and the typed model
+            // cannot load the resource that holds it. The static layers
+            // (e.g. the base `Resource` schema) still apply.
+            None => ctx.error(ErrorKind::Required, errors::msg_required("resourceType")),
         }
-        // No resourceType on a Resource-typed node: nothing to resolve; the
-        // static layers (e.g. the base `Resource` schema) still apply.
         &extended
     } else {
         set
@@ -809,7 +823,8 @@ fn merge_extension_schema(entry: &FhirSchema, resolved: Option<&FhirSchema>) -> 
 
 /// Lodash-style `_.isMatch`: partial deep match. Every key present in
 /// `pattern` must exist in `data` and match recursively; extra data keys are
-/// permitted. Arrays match index-wise as a prefix; scalars by equality.
+/// permitted. Each pattern array item must match at least one data array item,
+/// in any order (FHIR pattern[x]); scalars by equality.
 pub(crate) fn is_partial_match(data: &Value, pattern: &Value) -> bool {
     match pattern {
         Value::Object(pattern_map) => {
@@ -824,13 +839,28 @@ pub(crate) fn is_partial_match(data: &Value, pattern: &Value) -> bool {
             let Some(data_items) = data.as_array() else {
                 return false;
             };
-            pattern_items.len() <= data_items.len()
-                && pattern_items
-                    .iter()
-                    .zip(data_items.iter())
-                    .all(|(pv, dv)| is_partial_match(dv, pv))
+            pattern_items
+                .iter()
+                .all(|pv| data_items.iter().any(|dv| is_partial_match(dv, pv)))
         }
         scalar => data == scalar,
+    }
+}
+
+/// Slice membership for a `value`/`pattern` discriminator. The discriminator
+/// path is FHIRPath, so it reaches every item of a repeating element: where
+/// the data holds an array and the converter could not infer that shape from
+/// a sparse differential, one matching item is enough.
+pub(crate) fn is_slice_match(data: &Value, pattern: &Value) -> bool {
+    match (data, pattern) {
+        (Value::Array(items), p) if !p.is_array() => items.iter().any(|d| is_slice_match(d, p)),
+        (Value::Array(items), Value::Array(p)) => p
+            .iter()
+            .all(|pv| items.iter().any(|d| is_slice_match(d, pv))),
+        (Value::Object(d), Value::Object(p)) => p
+            .iter()
+            .all(|(k, pv)| d.get(k).is_some_and(|dv| is_slice_match(dv, pv))),
+        _ => is_partial_match(data, pattern),
     }
 }
 
@@ -901,7 +931,30 @@ mod tests {
             &json!({"a": {"b": 1}})
         ));
         assert!(is_partial_match(&json!([1, 2, 3]), &json!([1, 2])));
-        assert!(!is_partial_match(&json!([2, 1]), &json!([1])));
+        assert!(is_partial_match(&json!([2, 1]), &json!([1])));
         assert!(is_partial_match(&json!(5), &json!(5)));
+    }
+
+    #[test]
+    fn slice_match_reaches_into_repeating_elements() {
+        let pattern = json!({"coding": {"system": "s", "code": "vital-signs"}});
+        let item = json!({"coding": [
+            {"system": "x", "code": "local"},
+            {"system": "s", "code": "vital-signs"}
+        ]});
+        assert!(is_slice_match(&item, &pattern));
+        // Sibling discriminators must hold on the same coding.
+        let split = json!({"coding": [
+            {"system": "s", "code": "local"},
+            {"system": "x", "code": "vital-signs"}
+        ]});
+        assert!(!is_slice_match(&split, &pattern));
+        // A known array can hold an element whose shape was not known.
+        assert!(is_slice_match(
+            &json!({"coding": [{"extension": [{"url": "u"}]}]}),
+            &json!({"coding": [{"extension": {"url": "u"}}]}),
+        ));
+        // The general pattern keyword keeps strict shapes.
+        assert!(!is_partial_match(&item, &pattern));
     }
 }

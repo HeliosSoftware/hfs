@@ -57,22 +57,22 @@ pub fn aggregate_function(
     // Determine the starting index (0 if init provided, 1 if using first item as init)
     let start_idx = if init_value.is_some() { 0 } else { 1 };
 
+    // One child of the caller's context for the whole loop, as where() and
+    // select() use: it sees the caller's variables, resources and terminology
+    // server, and shares its terminology session, so the call budget, the
+    // answer cache and a rate-limit hold span every iteration. Built once,
+    // not per item: building a child copies the caller's variables.
+    let mut agg_context = context.create_child_context();
+    agg_context.current_index = None;
+
     // Iterate through the items
     for (_idx, item) in items_to_aggregate.iter().enumerate().skip(start_idx) {
-        // Create a new context for evaluating the aggregator expression.
-        // This context inherits variables and settings from the parent context.
-        let mut agg_context = EvaluationContext::new_empty(context.fhir_version);
-        agg_context.variables = context.variables.clone(); // Copy variables
-        agg_context.is_strict_mode = context.is_strict_mode; // Propagate strict mode
-        agg_context.check_ordered_functions = context.check_ordered_functions; // Propagate ordered check
-        agg_context.unresolved_identifier_policy = context.unresolved_identifier_policy;
-
         // Set the special $total accumulator for this iteration.
         // The $this context is handled by passing `Some(item)` to `evaluate`.
         // $index is not fully handled by Invocation::Index yet, but setting it as a variable
         // was incorrect for how $index is parsed. For now, we remove the incorrect variable setting.
         // TODO: Implement proper $index resolution via context.current_index if needed by other tests.
-        agg_context.current_aggregate_total = Some(total.clone());
+        agg_context.current_aggregate_total = Some(total);
 
         // Evaluate the aggregator expression. The `current_item` (Some(item)) sets the focus for $this.
         // The `agg_context` (passed as `context` to `evaluate`) provides $total via `current_aggregate_total`.

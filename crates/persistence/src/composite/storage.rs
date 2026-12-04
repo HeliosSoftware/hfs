@@ -254,6 +254,33 @@ impl Default for BackendHealth {
 }
 
 impl CompositeStorage {
+    /// Records the primary's health after an update and syncs the stored
+    /// version to the secondaries — what [`ResourceStorage::update`] and
+    /// [`ResourceStorage::update_verbatim`] share.
+    async fn finish_update(
+        &self,
+        result: StorageResult<StoredResource>,
+    ) -> StorageResult<StoredResource> {
+        let primary_id = self.config.primary_id().unwrap_or("primary");
+        self.update_health(
+            primary_id,
+            result.is_ok(),
+            result.as_ref().err().map(|e| e.to_string()),
+        );
+
+        let stored = result?;
+
+        // Sync to secondaries
+        if let Err(e) = self
+            .sync_to_secondaries(SyncEvent::updated(stored.clone()))
+            .await
+        {
+            warn!(error = %e, "Failed to sync update to secondaries; recorded as needing a reindex");
+        }
+
+        Ok(stored)
+    }
+
     fn has_dedicated_search_backend(&self) -> bool {
         self.config
             .backends_with_role(super::config::BackendRole::Search)
@@ -832,6 +859,15 @@ impl CompositeStorage {
                             Err(e) => return Err(e),
                         }
                     }
+                    // An auxiliary whose matches pass the drain's ceiling
+                    // has answered: the search is too wide. That is neither
+                    // a failed backend nor a filter to drop, which would
+                    // answer from a page the auxiliary never narrowed.
+                    Outcome::Auxiliary(Err(
+                        error @ StorageError::Search(crate::error::SearchError::TooManyResults {
+                            ..
+                        }),
+                    )) => return Err(error),
                     Outcome::Auxiliary(ids) => {
                         self.update_health(
                             &id,
@@ -1267,26 +1303,22 @@ impl ResourceStorage for CompositeStorage {
         current: &StoredResource,
         resource: Value,
     ) -> StorageResult<StoredResource> {
-        let result = self.primary.update(tenant, current, resource.clone()).await;
+        let result = self.primary.update(tenant, current, resource).await;
+        self.finish_update(result).await
+    }
 
-        let primary_id = self.config.primary_id().unwrap_or("primary");
-        self.update_health(
-            primary_id,
-            result.is_ok(),
-            result.as_ref().err().map(|e| e.to_string()),
-        );
-
-        let stored = result?;
-
-        // Sync to secondaries
-        if let Err(e) = self
-            .sync_to_secondaries(SyncEvent::updated(stored.clone()))
-            .await
-        {
-            warn!(error = %e, "Failed to sync update to secondaries; recorded as needing a reindex");
-        }
-
-        Ok(stored)
+    #[instrument(skip(self, tenant, resource), fields(resource_type = %current.resource_type(), id = %current.id()))]
+    async fn update_verbatim(
+        &self,
+        tenant: &TenantContext,
+        current: &StoredResource,
+        resource: Value,
+    ) -> StorageResult<StoredResource> {
+        let result = self
+            .primary
+            .update_verbatim(tenant, current, resource)
+            .await;
+        self.finish_update(result).await
     }
 
     #[instrument(skip(self, tenant), fields(resource_type = %resource_type, id = %id))]
@@ -1788,6 +1820,29 @@ impl SearchProvider for CompositeStorage {
             .get(self.config.primary_id().unwrap_or("primary"))
             .map(|p| p.modifiers_for_param_type(param_type))
             .unwrap_or_default()
+    }
+
+    fn serves_search_param(
+        &self,
+        resource_type: &str,
+        code: &str,
+        param_type: crate::types::SearchParamType,
+    ) -> bool {
+        // Same routing as `search`: defer to the dedicated Search backend when
+        // configured, otherwise the primary provider. No provider at all means
+        // `search` answers `UnsupportedCapability`, so `false`.
+        if let Some(search_backend) = self
+            .config
+            .backends_with_role(super::config::BackendRole::Search)
+            .next()
+        {
+            if let Some(provider) = self.search_providers.get(&search_backend.id) {
+                return provider.serves_search_param(resource_type, code, param_type);
+            }
+        }
+        self.search_providers
+            .get(self.config.primary_id().unwrap_or("primary"))
+            .is_some_and(|p| p.serves_search_param(resource_type, code, param_type))
     }
 
     /// A composite's search lags its primary on two axes, and this closes
@@ -3761,6 +3816,17 @@ mod tests {
             !self.unsupported.load(std::sync::atomic::Ordering::Relaxed)
         }
 
+        /// Serves only the parameter named like the provider, so a test can
+        /// tell which provider answered.
+        fn serves_search_param(
+            &self,
+            _resource_type: &str,
+            code: &str,
+            _param_type: SearchParamType,
+        ) -> bool {
+            code == self.name
+        }
+
         fn supports_native_reverse_chains(&self, _: &TenantContext, _: &SearchQuery) -> bool {
             self.native_reverse
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -4189,6 +4255,44 @@ mod tests {
         assert_eq!(aux_calls[0].offset, None);
         assert_eq!(aux_calls[0].cursor, None);
         assert_ne!(aux_calls[0].count, Some(2), "not the primary's page size");
+    }
+
+    /// An auxiliary whose matches pass the id drain's ceiling refuses the
+    /// search. Treated as a failed auxiliary it was "degraded" away, and the
+    /// primary's page came back without the auxiliary's filter.
+    #[tokio::test]
+    async fn split_search_auxiliary_past_the_drain_ceiling_refuses_the_search() {
+        let tenant = TenantContext::new(
+            TenantId::new("composite-test"),
+            TenantPermissions::full_access(),
+        );
+        // "d" and 300,000 others: one id past the ceiling.
+        let mut auxiliary: Vec<StoredResource> = (0..300_000)
+            .map(|i| fake_patient(&format!("x{i}")))
+            .collect();
+        auxiliary.push(fake_patient("d"));
+        let (composite, _primary, _terminology) = make_composite_with_terminology_split(
+            vec![fake_patient("c"), fake_patient("d")],
+            auxiliary,
+        );
+
+        let error = composite
+            .search(&tenant, &split_page_query())
+            .await
+            .expect_err("not the primary's unfiltered page");
+
+        assert!(
+            matches!(
+                error,
+                StorageError::Search(crate::error::SearchError::TooManyResults {
+                    count: 300_001,
+                    max: 300_000
+                })
+            ),
+            "{error:?}"
+        );
+        let health = composite.backend_health("terminology").unwrap();
+        assert_eq!(health.failure_count, 0, "a refusal is not a failed backend");
     }
 
     /// A primary without the routed feature hands the page to the auxiliary,
@@ -5071,6 +5175,7 @@ mod tests {
         // No provider at all: `search` is `UnsupportedCapability`.
         composite.search_providers.remove("primary");
         assert!(!composite.supports_search());
+        assert!(!composite.serves_search_param("Patient", "primary", SearchParamType::Token));
         assert!(is_unsupported(composite.search(&tenant, &query).await));
 
         // No Search backend configured: the primary's provider answers.
@@ -5081,6 +5186,34 @@ mod tests {
         primary.unsupported.store(true, Ordering::Relaxed);
         assert!(!composite.supports_search());
         assert!(is_unsupported(composite.search(&tenant, &query).await));
+    }
+
+    /// `serves_search_param` follows the provider `search` reaches, as
+    /// `supports_search` does: the dedicated Search backend when one is
+    /// configured, the primary's provider otherwise, and `false` with none.
+    #[test]
+    fn serves_search_param_follows_the_provider_search_reaches() {
+        let serves = |composite: &CompositeStorage, code: &str| {
+            composite.serves_search_param("Patient", code, SearchParamType::Token)
+        };
+        let (mut composite, _primary, _search) = make_composite_with_dedicated_search(
+            vec![fake_patient("primary-id")],
+            vec![fake_patient("search-id")],
+        );
+        assert!(serves(&composite, "search"));
+        assert!(!serves(&composite, "primary"));
+
+        composite.search_providers.remove("search");
+        assert!(serves(&composite, "primary"));
+        assert!(!serves(&composite, "search"));
+
+        composite.search_providers.remove("primary");
+        assert!(!serves(&composite, "primary"));
+
+        let (composite, _primary) =
+            make_composite_no_search_backend(vec![fake_patient("primary-id")]);
+        assert!(serves(&composite, "primary"));
+        assert!(!serves(&composite, "search"));
     }
 
     #[test]

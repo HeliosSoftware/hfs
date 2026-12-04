@@ -24,11 +24,11 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use futures::StreamExt;
-use helios_persistence::core::sof_runner::{RowStream, SofRunner, ViewFilters};
+use helios_persistence::core::sof_runner::{NativeSqlQuery, RowStream, SofRunner, ViewFilters};
 use helios_sof::columnar_stream::{ParquetStreamWriter, STREAM_BATCH_ROWS};
 use helios_sof::parquet_schema::{SCHEMA_SAMPLE_ROWS, resolve_arrow_schema};
 use helios_sof::sqlquery::engine::try_declared_columns;
-use helios_sof::sqlquery::{InMemorySqlEngine, QueryResult};
+use helios_sof::sqlquery::{NativeDialect, QueryResult, SqlQueryError};
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -67,8 +67,9 @@ struct JobFailure {
 /// says, as opposed to the detailed text the job log gets.
 #[derive(Debug)]
 enum ResultWording {
-    /// The request's own failure: the 4xx wording `$sql-run` gives the same
-    /// failure, which names no backend detail.
+    /// The request's own failure: the wording `$sql-run` gives the same
+    /// failure (a 4xx, or the 504 of a statement that ran out of its time
+    /// limit), which names no backend detail.
     Own,
     /// The store was unavailable: fixed wording naming `prefix`, the subject
     /// (the client's own input), and nothing of the backend's error, whose
@@ -124,7 +125,10 @@ impl JobFailure {
         let (status, code, message) = err.client_response();
         if status == StatusCode::SERVICE_UNAVAILABLE {
             Self::unavailable(prefix, detail)
-        } else if status.is_client_error() {
+        } else if status.is_client_error() || status == StatusCode::GATEWAY_TIMEOUT {
+            // A statement the store stopped at its time limit is a limit the
+            // request ran into, not a server fault: 504 `timeout`, with the
+            // REST wording, which names no backend (#2577).
             Self {
                 message: format!("{prefix}: {message}"),
                 status,
@@ -214,6 +218,23 @@ pub struct CleanupConfig {
     pub interval: Duration,
 }
 
+/// Who submitted a job: its tenant, and the subject of the principal that
+/// started it when auth was on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JobOwner {
+    tenant_id: String,
+    subject: Option<String>,
+}
+
+impl From<String> for JobOwner {
+    fn from(tenant_id: String) -> Self {
+        Self {
+            tenant_id,
+            subject: None,
+        }
+    }
+}
+
 /// In-memory export job controller.
 ///
 /// Jobs are tracked in a `DashMap` and execute in background `tokio` tasks,
@@ -224,9 +245,10 @@ pub struct CleanupConfig {
 /// in memory, so the queue is bounded per tenant.
 pub struct InMemoryController<Sink: ExportSink> {
     jobs: Arc<DashMap<String, JobStatus>>,
-    /// Tenant ID that submitted each job. Used to gate status / cancel /
-    /// download so one tenant cannot access another tenant's exports.
-    job_tenants: Arc<DashMap<String, String>>,
+    /// Tenant (and subject) that submitted each job. Used to gate status /
+    /// cancel / download so one tenant cannot access another tenant's exports,
+    /// and the handlers admit only the owner within the tenant.
+    job_tenants: Arc<DashMap<String, JobOwner>>,
     runner: Arc<dyn SofRunner>,
     sink: Sink,
     semaphore: Arc<Semaphore>,
@@ -389,7 +411,7 @@ impl<Sink: ExportSink> InMemoryController<Sink> {
     fn tenant_matches(&self, tenant_id: &str, job_id: &str) -> bool {
         self.job_tenants
             .get(job_id)
-            .map(|v| v.value() == tenant_id)
+            .map(|v| v.value().tenant_id == tenant_id)
             .unwrap_or(false)
     }
 }
@@ -411,8 +433,13 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
         let job_id = Uuid::new_v4().to_string();
         let submitted_at = Utc::now();
 
-        self.job_tenants
-            .insert(job_id.clone(), task.tenant.tenant_id().as_str().to_string());
+        self.job_tenants.insert(
+            job_id.clone(),
+            JobOwner {
+                tenant_id: task.tenant.tenant_id().as_str().to_string(),
+                subject: task.owner_subject.clone(),
+            },
+        );
 
         self.jobs.insert(
             job_id.clone(),
@@ -539,6 +566,7 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
                             submitted_at,
                             completed_at,
                             client_tracking_id: task.client_tracking_id.clone(),
+                            owner_subject: task.owner_subject.clone(),
                         };
                         if let Err(e) = sink.persist_completion(&jid, &manifest) {
                             // Degrade to pre-fix behaviour: the job still
@@ -628,6 +656,13 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
         });
 
         Ok(job_id)
+    }
+
+    fn owner_subject(&self, tenant_id: &str, job_id: &str) -> Option<String> {
+        self.job_tenants
+            .get(job_id)
+            .filter(|owner| owner.tenant_id == tenant_id)
+            .and_then(|owner| owner.subject.clone())
     }
 
     fn get_status(&self, tenant_id: &str, job_id: &str) -> Option<JobStatus> {
@@ -778,7 +813,7 @@ fn download_url_lifetime_cap(
 /// the server from starting.
 fn rehydrate_completed_jobs<Sink: ExportSink>(
     jobs: &DashMap<String, JobStatus>,
-    job_tenants: &DashMap<String, String>,
+    job_tenants: &DashMap<String, JobOwner>,
     sink: &Sink,
 ) {
     for (key, manifest) in sink.load_completed() {
@@ -803,7 +838,13 @@ fn rehydrate_completed_jobs<Sink: ExportSink>(
             })
             .collect();
 
-        job_tenants.insert(manifest.job_id.clone(), manifest.tenant_id.clone());
+        job_tenants.insert(
+            manifest.job_id.clone(),
+            JobOwner {
+                tenant_id: manifest.tenant_id.clone(),
+                subject: manifest.owner_subject.clone(),
+            },
+        );
         jobs.insert(
             manifest.job_id.clone(),
             JobStatus::Completed {
@@ -832,7 +873,7 @@ fn rehydrate_completed_jobs<Sink: ExportSink>(
 /// ([`JobStatus::terminal_at`] returns `None` for them).
 fn reap_expired<Sink: ExportSink>(
     jobs: &DashMap<String, JobStatus>,
-    job_tenants: &DashMap<String, String>,
+    job_tenants: &DashMap<String, JobOwner>,
     sink: &Sink,
     output_ttl: Duration,
 ) {
@@ -958,6 +999,28 @@ async fn until_not_running(jobs: Arc<DashMap<String, JobStatus>>, jid: String) {
 
 #[async_trait]
 impl SofRunner for StopWhenNotRunning {
+    fn native_sql_dialect(&self) -> Option<NativeDialect> {
+        self.inner.native_sql_dialect()
+    }
+
+    /// A SQL query the backend runs itself is one statement: a cancel or
+    /// expiry drops the call, which ends the statement's transaction, and the
+    /// backend stops the statement at the query's time limit.
+    async fn run_sql_query(
+        &self,
+        tenant: &TenantContext,
+        query: NativeSqlQuery,
+    ) -> Result<QueryResult, SqlQueryError> {
+        let cancelled = || SqlQueryError::SourceStream(SofError::Cancelled.to_string());
+        if !is_running(&self.jobs, &self.jid) {
+            return Err(cancelled());
+        }
+        tokio::select! {
+            result = self.inner.run_sql_query(tenant, query) => result,
+            () = until_not_running(Arc::clone(&self.jobs), self.jid.clone()) => Err(cancelled()),
+        }
+    }
+
     async fn run_view(
         &self,
         tenant: &TenantContext,
@@ -1003,6 +1066,18 @@ impl SofRunner for StopWhenNotRunning {
 
     fn runner_name(&self) -> &'static str {
         self.inner.runner_name()
+    }
+
+    /// The inner runner bounded by `budget`, still stopped with the job: a
+    /// SQL query subject's dependencies run their statements under the
+    /// query's time limit in a job as they do in `$sql-run` (#2577).
+    fn with_statement_timeout(&self, budget: Duration) -> Option<Arc<dyn SofRunner>> {
+        let inner = self.inner.with_statement_timeout(budget)?;
+        Some(Arc::new(StopWhenNotRunning {
+            inner,
+            jobs: Arc::clone(&self.jobs),
+            jid: self.jid.clone(),
+        }))
     }
 }
 
@@ -1142,7 +1217,14 @@ impl TextShardEncoder {
                         .map(|o| o.keys().cloned().collect())
                         .unwrap_or_default();
                     if self.header {
-                        self.buf.extend_from_slice(self.cols.join(",").as_bytes());
+                        // Column names are the artifact author's text: write
+                        // them as string cells, neutralised and quoted.
+                        let header: Vec<String> = self
+                            .cols
+                            .iter()
+                            .map(|c| csv_cell(&serde_json::Value::String(c.clone())))
+                            .collect();
+                        self.buf.extend_from_slice(header.join(",").as_bytes());
                         self.buf.push(b'\n');
                     }
                 }
@@ -1576,15 +1658,17 @@ async fn execute_sql_query(
     query: &NamedSqlQuery,
     limits: SqlExportLimits,
 ) -> Result<QueryResult, ExportError> {
-    let engine = InMemorySqlEngine::open().map_err(|e| ExportError::Runner(e.to_string()))?;
     let exec_limits = crate::handlers::sof::graph::ExecLimits {
         max_source_rows_per_vd: limits.max_source_rows_per_vd,
         max_rows: limits.max_rows,
         timeout_secs: limits.timeout_secs,
+        // A job reads a dependency for as long as it takes: its statements
+        // are bounded (by the runner, see `StopWhenNotRunning`), not the
+        // whole read, and a cancel or expiry stops it (#2577).
+        bound_materialization: false,
     };
 
     let (result, _leaf_schemas) = crate::handlers::sof::graph::execute_plan(
-        engine,
         runner,
         &task.tenant,
         &task.filters,
@@ -1596,14 +1680,16 @@ async fn execute_sql_query(
     .await
     .map_err(|e| {
         // A limit the request ran into, or a subject the engine refuses, is
-        // the client's answer; the REST wording of a server fault hides the
+        // the client's answer; so is a statement that ran out of the query's
+        // time limit (504 `timeout`, #2577), whose wording names the budget
+        // and no backend. The REST wording of a server fault hides the
         // backend detail, so that path keeps the engine's own text. The same
         // goes for an unavailable store: the job reports it as such (#2048),
         // but with the engine's text for the job log and fixed wording for
         // the stored result, because that text can name the backend.
         let detail = e.to_string();
         let (status, code, message) = sqlquery_err_to_rest(e).client_response();
-        if status.is_client_error() {
+        if status.is_client_error() || status == StatusCode::GATEWAY_TIMEOUT {
             ExportError::Client {
                 status,
                 code,
@@ -1718,7 +1804,11 @@ fn format_csv(rows: &[serde_json::Value], include_header: bool) -> Result<Vec<u8
 
     // Header (only when caller opts in, per the SoF `header` parameter).
     if include_header {
-        out.extend_from_slice(cols.join(",").as_bytes());
+        let header: Vec<String> = cols
+            .iter()
+            .map(|c| csv_cell(&serde_json::Value::String(c.clone())))
+            .collect();
+        out.extend_from_slice(header.join(",").as_bytes());
         out.push(b'\n');
     }
 
@@ -1830,6 +1920,7 @@ mod tests {
                 format: "ndjson".to_string(),
                 header: true,
                 client_tracking_id: None,
+                owner_subject: None,
             })
             .expect("job accepted");
 
@@ -1886,6 +1977,7 @@ mod tests {
                 format: "ndjson".to_string(),
                 header: true,
                 client_tracking_id: None,
+                owner_subject: None,
             })
             .expect("job accepted");
 
@@ -2006,6 +2098,7 @@ mod tests {
                 format: "ndjson".to_string(),
                 header: true,
                 client_tracking_id: None,
+                owner_subject: None,
             })
             .expect("job accepted");
 
@@ -2152,6 +2245,7 @@ mod tests {
                 format: "ndjson".to_string(),
                 header: true,
                 client_tracking_id: None,
+                owner_subject: None,
             })
             .expect("job accepted");
 
@@ -2268,6 +2362,7 @@ mod tests {
             format: "ndjson".to_string(),
             header: true,
             client_tracking_id: None,
+            owner_subject: None,
         })
         .expect("job accepted");
         match terminal_status(&controller, &job_id).await {
@@ -2338,6 +2433,7 @@ mod tests {
             format: "ndjson".to_string(),
             header: true,
             client_tracking_id: None,
+            owner_subject: None,
         })
         .expect("job accepted");
         match terminal_status(&controller, &job_id).await {
@@ -2513,6 +2609,80 @@ mod tests {
         );
     }
 
+    /// #2577: a job whose statement ran out of its time limit is a `504` /
+    /// `timeout` with wording the client can act on, not a server fault, for
+    /// a view subject and for a SQL Query subject; the store's text reaches
+    /// neither the stored result.
+    #[test]
+    fn a_timed_out_statement_fails_a_job_as_a_504_timeout() {
+        let view = JobFailure::from_sof(
+            "view 'v'",
+            SofError::Timeout("ERROR (SQLSTATE 57014): canceling statement".to_string()),
+        );
+        let (status, code, message) = crate::handlers::sof::sqlquery::sqlquery_err_to_rest(
+            helios_sof::sqlquery::SqlQueryError::Timeout { secs: 30 },
+        )
+        .client_response();
+        let query = JobFailure::from_export(
+            "query 'q'",
+            ExportError::Client {
+                status,
+                code,
+                message,
+            },
+        );
+        for (prefix, failure) in [("view 'v'", view), ("query 'q'", query)] {
+            assert_eq!(failure.status, StatusCode::GATEWAY_TIMEOUT, "{prefix}");
+            assert_eq!(failure.code, "timeout", "{prefix}");
+            let stored = failure.stored_message("job-1");
+            assert!(stored.starts_with(&format!("{prefix}: ")), "{stored}");
+            assert!(stored.contains("time limit"), "{stored}");
+            assert!(!stored.contains("57014"), "no backend text: {stored}");
+        }
+    }
+
+    /// #2577: the job's runner hands the statement budget to the runner it
+    /// wraps, so a SQL Query subject's dependencies are bounded per statement
+    /// in a job too; a runner with no statement to bound still answers `None`.
+    #[test]
+    fn the_job_runner_forwards_the_statement_budget() {
+        struct Budgeted(Arc<std::sync::Mutex<Option<Duration>>>);
+        #[async_trait]
+        impl SofRunner for Budgeted {
+            async fn run_view(
+                &self,
+                _tenant: &TenantContext,
+                _view_definition: serde_json::Value,
+                _filters: ViewFilters,
+            ) -> Result<RowStream, SofError> {
+                Ok(Box::pin(futures::stream::empty()))
+            }
+            fn runner_name(&self) -> &'static str {
+                "budgeted-test-runner"
+            }
+            fn with_statement_timeout(&self, budget: Duration) -> Option<Arc<dyn SofRunner>> {
+                *self.0.lock().unwrap() = Some(budget);
+                Some(Arc::new(Budgeted(Arc::clone(&self.0))))
+            }
+        }
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let wrap = |inner: Arc<dyn SofRunner>| StopWhenNotRunning {
+            inner,
+            jobs: Arc::new(DashMap::new()),
+            jid: "job-1".to_string(),
+        };
+        let bounded = wrap(Arc::new(Budgeted(Arc::clone(&seen))))
+            .with_statement_timeout(Duration::from_secs(7))
+            .expect("the inner runner bounds its statements");
+        assert_eq!(bounded.runner_name(), "budgeted-test-runner");
+        assert_eq!(*seen.lock().unwrap(), Some(Duration::from_secs(7)));
+        assert!(
+            wrap(Arc::new(UnavailableStoreRunner))
+                .with_statement_timeout(Duration::from_secs(7))
+                .is_none()
+        );
+    }
+
     /// #2048: the same for a SQL Query subject, whose dependency is read through
     /// the plan executor.
     #[tokio::test]
@@ -2556,6 +2726,7 @@ mod tests {
                 format: "csv".to_string(),
                 header: true,
                 client_tracking_id: None,
+                owner_subject: None,
             })
             .expect("job accepted");
         match terminal_status(&controller, &job_id).await {
@@ -2629,6 +2800,7 @@ mod tests {
                 format: "csv".to_string(),
                 header: true,
                 client_tracking_id: None,
+                owner_subject: None,
             })
             .expect("job accepted");
         match terminal_status(&controller, &job_id).await {
@@ -2700,6 +2872,7 @@ mod tests {
                 format: "csv".to_string(),
                 header: true,
                 client_tracking_id: None,
+                owner_subject: None,
             })
             .expect("job accepted");
         match terminal_status(&controller, &job_id).await {
@@ -2771,6 +2944,7 @@ mod tests {
                 format: "ndjson".to_string(),
                 header: true,
                 client_tracking_id: None,
+                owner_subject: None,
             })
             .expect("job accepted");
 
@@ -2842,6 +3016,7 @@ mod tests {
                 format: "ndjson".to_string(),
                 header: true,
                 client_tracking_id: None,
+                owner_subject: None,
             })
             .expect("job accepted");
 
@@ -2885,7 +3060,7 @@ mod tests {
     fn reap_expired_reclaims_terminal_jobs_only() {
         let sink = InMemorySink::new("http://localhost");
         let jobs: DashMap<String, JobStatus> = DashMap::new();
-        let job_tenants: DashMap<String, String> = DashMap::new();
+        let job_tenants: DashMap<String, JobOwner> = DashMap::new();
 
         // An old completed job with written output — should be reclaimed.
         let old = "old-completed".to_string();
@@ -2900,7 +3075,7 @@ mod tests {
                 client_tracking_id: None,
             },
         );
-        job_tenants.insert(old.clone(), "t1".to_string());
+        job_tenants.insert(old.clone(), "t1".to_string().into());
         sink.write_shard(&old, 0, b"old\n".to_vec(), "ndjson")
             .unwrap();
 
@@ -2916,7 +3091,7 @@ mod tests {
                 client_tracking_id: None,
             },
         );
-        job_tenants.insert(fresh.clone(), "t1".to_string());
+        job_tenants.insert(fresh.clone(), "t1".to_string().into());
 
         // A running job — never reclaimed regardless of age.
         let running = "still-running".to_string();
@@ -2929,7 +3104,7 @@ mod tests {
                 submitted_at: two_hours_ago,
             },
         );
-        job_tenants.insert(running.clone(), "t1".to_string());
+        job_tenants.insert(running.clone(), "t1".to_string().into());
 
         // Reap anything terminal for longer than one hour.
         reap_expired(&jobs, &job_tenants, &sink, Duration::from_secs(3600));
@@ -3004,6 +3179,7 @@ mod tests {
             submitted_at: Utc::now(),
             completed_at: Utc::now(),
             client_tracking_id: None,
+            owner_subject: None,
         }
     }
 
@@ -3030,7 +3206,7 @@ mod tests {
             ],
         };
         let jobs: DashMap<String, JobStatus> = DashMap::new();
-        let job_tenants: DashMap<String, String> = DashMap::new();
+        let job_tenants: DashMap<String, JobOwner> = DashMap::new();
 
         rehydrate_completed_jobs(&jobs, &job_tenants, &sink);
 
@@ -3051,7 +3227,10 @@ mod tests {
             "a matching key/job_id manifest must be rehydrated"
         );
         assert_eq!(
-            job_tenants.get(&uuid_c).as_deref().map(String::as_str),
+            job_tenants
+                .get(&uuid_c)
+                .map(|o| o.tenant_id.clone())
+                .as_deref(),
             Some("t1"),
             "a rehydrated job's tenant must be recorded in job_tenants"
         );
@@ -3189,6 +3368,55 @@ mod tests {
         assert_eq!(view, query);
     }
 
+    /// `TextShardEncoder` is what a `$sql-export` view job writes with;
+    /// `format_csv` above is only the tests' oracle. Every shard's header
+    /// goes through the same neutralisation and quoting as a data cell.
+    #[test]
+    fn text_shard_encoder_neutralizes_and_quotes_formula_column_names() {
+        use serde_json::json;
+        let rows = vec![
+            json!({"=1+2": "x", "b,c": "y", "@d": "z"}),
+            json!({"=1+2": "p", "b,c": "q", "@d": "r"}),
+        ];
+        let mut enc = TextShardEncoder::new("csv", true);
+        let mut shards = Vec::new();
+        for row in &rows {
+            enc.push(row).unwrap();
+            shards.push(String::from_utf8(enc.take_shard().unwrap().0).unwrap());
+        }
+        assert_eq!(
+            shards,
+            ["'=1+2,\"b,c\",'@d\nx,y,z\n", "'=1+2,\"b,c\",'@d\np,q,r\n"]
+        );
+        for (shard, row) in shards.iter().zip(&rows) {
+            let oracle = format_rows(std::slice::from_ref(row), "csv", true).unwrap();
+            assert_eq!(shard.as_bytes(), oracle);
+            let query = helios_sof::format_csv(
+                helios_sof::rows_to_processed_result(vec![row.clone()]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(shard.as_bytes(), query);
+        }
+    }
+
+    #[test]
+    fn view_and_query_csv_writers_agree_on_formula_column_names() {
+        use serde_json::json;
+        let rows = vec![json!({"=1+2": "x", "b,c": "y"})];
+        let view = format_csv(&rows, true).unwrap();
+        assert_eq!(
+            String::from_utf8(view.clone()).unwrap(),
+            "'=1+2,\"b,c\"
+x,y
+"
+        );
+        let query =
+            helios_sof::format_csv(helios_sof::rows_to_processed_result(rows.clone()), true)
+                .unwrap();
+        assert_eq!(view, query);
+    }
+
     #[test]
     fn download_url_lifetime_cap_is_the_remaining_retention_with_a_floor() {
         let ttl = Duration::from_secs(24 * 3600);
@@ -3297,7 +3525,7 @@ mod tests {
         );
         controller
             .job_tenants
-            .insert("job-1".to_string(), "t1".to_string());
+            .insert("job-1".to_string(), "t1".to_string().into());
         controller.jobs.insert("job-1".to_string(), completed());
         assert!(
             controller
@@ -3318,7 +3546,7 @@ mod tests {
         let no_reaper = InMemoryController::new(runner, sink, None);
         no_reaper
             .job_tenants
-            .insert("job-1".to_string(), "t1".to_string());
+            .insert("job-1".to_string(), "t1".to_string().into());
         no_reaper.jobs.insert("job-1".to_string(), completed());
         assert!(
             no_reaper
@@ -3397,7 +3625,7 @@ mod tests {
         let job_id = "job-1".to_string();
         controller
             .job_tenants
-            .insert(job_id.clone(), "t1".to_string());
+            .insert(job_id.clone(), "t1".to_string().into());
 
         // Two polls yield two distinct URLs — proof the URL is resolved fresh
         // rather than reused from write time.
@@ -3711,6 +3939,7 @@ mod tests {
             format: "ndjson".to_string(),
             header: true,
             client_tracking_id: None,
+            owner_subject: None,
         }
     }
 
@@ -3997,7 +4226,7 @@ mod tests {
         let sink = ScriptedSink::new();
         sink.fail_deletes.store(true, Ordering::SeqCst);
         let jobs: DashMap<String, JobStatus> = DashMap::new();
-        let job_tenants: DashMap<String, String> = DashMap::new();
+        let job_tenants: DashMap<String, JobOwner> = DashMap::new();
 
         let id = "old-completed".to_string();
         let two_hours_ago = Utc::now() - chrono::Duration::hours(2);
@@ -4011,7 +4240,7 @@ mod tests {
                 client_tracking_id: None,
             },
         );
-        job_tenants.insert(id.clone(), "t1".to_string());
+        job_tenants.insert(id.clone(), "t1".to_string().into());
         sink.write_shard(&id, 0, b"old\n".to_vec(), "ndjson")
             .unwrap();
 

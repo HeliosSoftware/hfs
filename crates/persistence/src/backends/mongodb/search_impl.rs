@@ -1,6 +1,6 @@
 //! Search and conditional-operation implementation for MongoDB backend.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -9,7 +9,7 @@ use mongodb::action::Action;
 use mongodb::{
     Cursor,
     bson::{self, Bson, DateTime as BsonDateTime, Document, doc},
-    options::Hint,
+    options::{Hint, ReadPreference, SelectionCriteria},
 };
 use regex::escape as regex_escape;
 use serde_json::Value;
@@ -32,7 +32,8 @@ use super::deferred_index::SEARCH_ROWS_PENDING_FIELD;
 use super::schema::{RESOURCES_IDENTITY_INDEX, RESOURCES_TYPE_SCAN_INDEX};
 use super::search_deadline::{self, SearchCommand};
 use super::search_index_catalog::{
-    COMPOSITE_SLOT_PROBE_INDEX, CONTAINED_COMPOSITE_SLOT_PROBE_INDEX, SEARCH_COMPOSITE_INDEX,
+    COMPOSITE_SLOT_PROBE_INDEX, CONTAINED_COMPOSITE_SLOT_PROBE_INDEX, QUANTITY_RANGE_HIGH_FIELD,
+    SEARCH_COMPOSITE_INDEX, SEARCH_DATE_END_INDEX, SEARCH_QUANTITY_HIGH_INDEX, value_index_led_by,
 };
 
 /// Candidate ids per `$in` chunk when the parameter-sort aggregation is
@@ -45,7 +46,9 @@ const DEFAULT_PAGE_SIZE: u32 = 100;
 
 mod search_access;
 mod search_plan;
-use search_access::{CandidateSource, PredicateAccess, matching_index_ids, with_hint_fallback};
+use search_access::{
+    CandidateSource, PredicateAccess, liveness_hint, matching_index_ids, with_hint_fallback,
+};
 pub(super) use search_plan::DEFAULT_PROBE_TIMEOUT_MS;
 use search_plan::{
     BatchSelection, NoTotalPagePolicy, PageTotalExecution, ProbeFacts, SearchFilterPlan,
@@ -128,6 +131,12 @@ fn chrono_to_bson(dt: DateTime<Utc>) -> BsonDateTime {
 /// The `search_index` field a date row stores the end of its range in
 /// (#1391); `value_date` holds the start.
 const VALUE_DATE_END: &str = "value_date_end";
+/// Upper end of a quantity row's closed interval (#2602); the lower end is
+/// `value_quantity_value`.
+const VALUE_QUANTITY_HIGH: &str = "value_quantity_high";
+/// Lower end of a stored quantity interval, and the field both value-led
+/// quantity indexes are partial on.
+const VALUE_QUANTITY_VALUE: &str = "value_quantity_value";
 
 /// Reads a date search value with the grammar every backend shares.
 ///
@@ -252,22 +261,141 @@ fn build_date_range_filter_doc(value: &SearchValue, param: &str) -> StorageResul
 /// A value filter is either one conjunction or `{ "$or": [conjunction, ..] }`
 /// (see [`build_date_range_filter_doc`]); comma-separated values are OR'd, so
 /// the union of all arms is the same set of rows as the nested form matched.
+///
+/// A quantity filter (#2602) is the same shape plus sibling conditions on the
+/// system and code; those sit beside the `$or`, so they join every arm of it.
 fn scoped_date_alternatives(scope: &Document, value_filters: Vec<Document>) -> Document {
     let mut arms: Vec<Bson> = Vec::new();
-    for value_filter in value_filters {
-        let alternatives = match value_filter.get_array("$or") {
-            Ok(alternatives) if value_filter.len() == 1 => alternatives.clone(),
-            _ => vec![Bson::Document(value_filter)],
+    for mut value_filter in value_filters {
+        let alternatives = match value_filter.remove("$or") {
+            Some(Bson::Array(alternatives)) => alternatives,
+            _ => Vec::new(),
         };
+        if alternatives.is_empty() {
+            let mut arm = scope.clone();
+            arm.extend(value_filter);
+            arms.push(Bson::Document(arm));
+            continue;
+        }
         for alternative in alternatives {
             if let Bson::Document(conditions) = alternative {
                 let mut arm = scope.clone();
                 arm.extend(conditions);
+                arm.extend(value_filter.clone());
                 arms.push(Bson::Document(arm));
             }
         }
     }
     doc! { "$or": arms }
+}
+
+/// The reply size that returns every match of an `id: {$in: [..n]}` liveness
+/// read at once: one more than `n`, so the reply also closes the cursor.
+fn in_reply_rows(n: usize) -> u32 {
+    u32::try_from(n.saturating_add(1)).unwrap_or(u32::MAX)
+}
+
+/// `:below` on a reference: `base` itself or anything under `base/`.
+///
+/// The regex alone (`^base(/|$)`) holds an alternation, so MongoDB derives no
+/// index bounds from its literal prefix and read every row of the parameter
+/// (#2601: 689,081 keys for 394 rows). The range `[base, base0)` (`0` is the
+/// character after `/`) holds every string that starts with `base` and goes on
+/// with nothing or a character up to `/`, so it bounds the scan to about the
+/// matches; the regex stays as the exact test, applied to the keys walked.
+fn reference_below_filter(base: &str) -> Document {
+    doc! {
+        "value_reference": {
+            "$gte": base,
+            "$lt": format!("{base}0"),
+            "$regex": format!("^{}(/|$)", regex_escape(base)),
+        }
+    }
+}
+
+/// Whether the alternatives of a parameter's value filters (each filter, or
+/// each arm of its `$or`) test more than one field, so that no single partial
+/// value index is implied by their disjunction.
+fn alternatives_span_fields(value_filters: &[Document]) -> bool {
+    let mut fields: HashSet<&str> = HashSet::new();
+    for filter in value_filters {
+        match filter.get_array("$or") {
+            Ok(arms) => {
+                for arm in arms {
+                    if let Bson::Document(arm) = arm {
+                        fields.extend(arm.keys().map(String::as_str));
+                    }
+                }
+            }
+            Err(_) => fields.extend(filter.keys().map(String::as_str)),
+        }
+    }
+    fields.len() > 1
+}
+
+/// Joins a parameter's value filters to its `scope` (tenant, resource type,
+/// parameter name) in the shape `build_search_index_filter` returns.
+fn scope_value_filters(
+    mut filter: Document,
+    param_type: SearchParamType,
+    value_filters: Vec<Document>,
+) -> Document {
+    // #1391: a date value can be several alternatives of its own (`ge`,
+    // `le`, `ne`), and a comma list adds more. MongoDB 5.0 answers an
+    // `$or` nested under the shared tenant/type/param conjuncts by
+    // reading the documents, not as a covered scan; an `$or` at the top,
+    // every arm carrying the scope itself, plans one index scan per arm.
+    // The alternatives and their OR are unchanged; only where they sit.
+    // #2602: a quantity is an interval, so `ap` and `ne` are alternatives
+    // of their own, and the same placement lets each arm seek its index.
+    if matches!(
+        param_type,
+        SearchParamType::Date | SearchParamType::Quantity
+    ) && (value_filters.len() > 1 || value_filters.iter().any(|f| f.contains_key("$or")))
+    {
+        return scoped_date_alternatives(&filter, value_filters);
+    }
+    // #2601: a bare-id reference on normalized rows is one arm on
+    // `value_reference` and one on `value_reference_target`. Nested under
+    // the shared scope, the `$or` implies neither partial index, so the
+    // planner read every row of the parameter through
+    // `idx_search_composite` and fetched it (2.8 M examined for 20 rows).
+    // At the top, each arm carries the scope and implies its own index.
+    if param_type == SearchParamType::Reference && alternatives_span_fields(&value_filters) {
+        return scoped_date_alternatives(&filter, value_filters);
+    }
+
+    if value_filters.len() == 1 {
+        if let Some(single) = value_filters.into_iter().next() {
+            for (key, value) in single {
+                filter.insert(key, value);
+            }
+        }
+        return filter;
+    }
+
+    // #1062: FHIR comma-separated values are OR for every parameter type
+    // (https://build.fhir.org/search.html#combining) — Date and Number
+    // used to get `$and` here, which was not merely stricter but wrong
+    // in a way that emptied the whole result. This filter is evaluated
+    // against a single `search_index` document (one value of one
+    // parameter, for one resource), so a disjoint AND can never be
+    // satisfied by any row: `distinct_resource_ids` then returns
+    // nothing, and `matching_resource_ids`'s empty-set short circuit
+    // empties the *entire* search result, not just this parameter. The
+    // AND semantics callers actually want is the *repeated*-parameter
+    // form (`?date=ge2020&date=le2021`), which arrives as separate
+    // `SearchParameter`s and is intersected in `matching_resource_ids` —
+    // unaffected by this change. Behavior change: a range-shaped comma
+    // list (`?date=ge2020,le2021`) widens from "in 2020-2021" to "any
+    // date >= 2020 OR any date <= 2021"; use the repeated form above for
+    // a closed range.
+    filter.insert(
+        "$or",
+        Bson::Array(value_filters.into_iter().map(Bson::Document).collect()),
+    );
+
+    filter
 }
 
 /// Drops the `tenant_id` / `resource_type` scope from a filter built by
@@ -276,7 +404,10 @@ fn scoped_date_alternatives(scope: &Document, value_filters: Vec<Document>) -> D
 fn strip_index_scope(filter: &mut Document, param_type: SearchParamType) {
     filter.remove("tenant_id");
     filter.remove("resource_type");
-    if param_type != SearchParamType::Date {
+    if !matches!(
+        param_type,
+        SearchParamType::Date | SearchParamType::Quantity | SearchParamType::Reference
+    ) {
         return;
     }
     if let Ok(arms) = filter.get_array_mut("$or") {
@@ -325,6 +456,104 @@ tokio::task_local! {
     static RESULT_ID_CAP_OVERRIDE: usize;
 }
 
+/// Rows of one equal-key group, beyond what the window still lacks, that an
+/// unfiltered sort walk reads to finish the group it is in (#2601). The walk
+/// reads a whole group to order it by id, and a parameter with few distinct
+/// values (a `status`, a `gender`) has groups of hundreds of thousands of rows.
+/// When a group reaches `UNFILTERED_WALK_TIE_PROBE_ROWS` rows the walk counts
+/// it once (`sort_key_rows_upto`); if more than the window's lack plus
+/// `max(UNFILTERED_WALK_TIE_ROWS, offset + _count + 1)` of its rows remain,
+/// grouping is cheaper and the grouped aggregate answers. Finishing costs at
+/// most about 5.6 microseconds a row, below the 8.6 microseconds a window row
+/// the grouped path pays (689,080 Observations, mongo:9.0.8). A window inside
+/// a long first group is normally read by id before the walk starts
+/// (`unfiltered_first_group_window`) and so does not reach this guard, and
+/// a group the window ends in that is much longer than the window still
+/// needs is read by id when the count shows it
+/// (`unfiltered_group_closed_by_id`); the guard applies when those reads do
+/// not.
+const UNFILTERED_WALK_TIE_ROWS: usize = 16 * CANDIDATE_BATCH_SIZE;
+
+/// Rows of one equal key after which the unfiltered walk asks the server how
+/// long the group is: one bounded, covered count (#2601).
+const UNFILTERED_WALK_TIE_PROBE_ROWS: usize = CANDIDATE_BATCH_SIZE;
+
+/// [`UNFILTERED_WALK_TIE_PROBE_ROWS`] for a window that already holds every
+/// id it needs and only waits for its open tie to close: the rest of that
+/// group can only reorder the tie, so the walk asks sooner (#2601), when it
+/// reads one stream and so may read the group by id.
+const UNFILTERED_WALK_FULL_TIE_PROBE_ROWS: usize = 128;
+
+/// Rows of the group a window ends in, beyond the rows already read and a
+/// quarter more than the window still lacks, past which the walk reads the
+/// group by id instead of walking it to its end (#2601,
+/// `unfiltered_closes_group_by_id`).
+const UNFILTERED_WALK_CLOSE_BY_ID_MARGIN: usize = 256;
+
+/// Rows an id-ordered read of one equal-key group asks for when it must
+/// yield `lacking` live members: those, a sixteenth more for stale and
+/// repeated rows, at least `UNFILTERED_WALK_MIN_BATCH` (#2601). Unlike
+/// [`unfiltered_walk_batch`] it is not cut at `SORT_ID_CHUNK`, which would
+/// leave no room for a stale row when `lacking` is close to it; the callers
+/// bound it.
+fn unfiltered_group_read_limit(lacking: usize) -> usize {
+    lacking
+        .saturating_add(lacking / 16)
+        .saturating_add(1)
+        .max(UNFILTERED_WALK_MIN_BATCH)
+}
+
+/// Whether the equal-key group the window ends in, of `rows` rows (a count
+/// bounded above this threshold), is long enough that the walk reads it by
+/// id rather than walking its remaining rows: more rows than the `tie_rows`
+/// read, the `lacking` ids the window still needs plus a quarter, and
+/// `UNFILTERED_WALK_CLOSE_BY_ID_MARGIN` (#2601).
+fn unfiltered_closes_group_by_id(rows: u64, tie_rows: usize, lacking: usize) -> bool {
+    let threshold = tie_rows
+        .saturating_add(lacking)
+        .saturating_add(lacking / 4)
+        .saturating_add(UNFILTERED_WALK_CLOSE_BY_ID_MARGIN);
+    rows > threshold as u64
+}
+
+/// Fewest ids the unfiltered walk checks for liveness at a time (#2601).
+const UNFILTERED_WALK_MIN_BATCH: usize = 32;
+
+/// Bounds of the unfiltered walk's sort-key cursor batch (#2601): from 128
+/// to 2,048 rows per round trip the covered scan costs the same per row
+/// (1.35-1.37 microseconds); below 128 it is about 30% dearer. A first batch
+/// that opens with at least the minimum of rows of one key is what makes
+/// `unfiltered_first_group_window` read that group by id.
+const UNFILTERED_WALK_MIN_CURSOR_BATCH: usize = 128;
+const UNFILTERED_WALK_MAX_CURSOR_BATCH: usize = 2_048;
+
+/// Ids the unfiltered walk reads and checks for liveness in its next batch
+/// when the window still lacks `need` live ids: about what it needs, plus a
+/// sixteenth for stale rows, so page 1 checks 32 ids rather than 512 (#2601).
+fn unfiltered_walk_batch(need: usize) -> usize {
+    need.saturating_add(need / 16)
+        .saturating_add(1)
+        .clamp(UNFILTERED_WALK_MIN_BATCH, SORT_ID_CHUNK)
+}
+
+/// The sort-key cursor batch of an unfiltered walk for a window of `wanted`
+/// live ids: its first batch, within the cursor bounds.
+fn unfiltered_walk_cursor_batch(wanted: usize) -> usize {
+    unfiltered_walk_batch(wanted).clamp(
+        UNFILTERED_WALK_MIN_CURSOR_BATCH,
+        UNFILTERED_WALK_MAX_CURSOR_BATCH,
+    )
+}
+
+/// The most rows an equal-key group may have for the unfiltered walk to finish
+/// it: the `tie_rows` already read, the `lacking` rows the window still needs,
+/// and `max(UNFILTERED_WALK_TIE_ROWS, wanted)` to close the group (#2601).
+fn unfiltered_walk_tie_allowance(tie_rows: usize, lacking: usize, wanted: usize) -> usize {
+    tie_rows
+        .saturating_add(lacking)
+        .saturating_add(UNFILTERED_WALK_TIE_ROWS.max(wanted))
+}
+
 /// The id-set cap in force: `MAX_RESULT_ID_SET`, or a lower value a test
 /// installed with `with_result_id_cap` for the duration of one future.
 fn result_id_cap() -> usize {
@@ -361,6 +590,329 @@ async fn collect_documents(mut cursor: Cursor<Document>) -> StorageResult<Vec<Do
         docs.push(doc);
     }
     Ok(docs)
+}
+
+/// The candidate set a parameter sort orders: none (the whole type), the
+/// matches, or matches over the id-set cap, which are never collected.
+enum SortCandidates {
+    Type,
+    Matched(HashSet<String>),
+    OverCap,
+}
+
+/// A search's parameters as `retain_matching_candidates` checks them, with
+/// its `:identifier` references resolved.
+struct SearchChecks<'q> {
+    normal: Vec<&'q SearchParameter>,
+    missing: Vec<&'q SearchParameter>,
+    not_params: Vec<&'q SearchParameter>,
+    identifier_filters: HashMap<usize, Document>,
+}
+
+/// One index-ordered stream of a sort key's rows: each row's `resource_id`
+/// and its key, read a batch at a time.
+struct SortRowStream {
+    cursor: Cursor<Document>,
+    key_field: &'static str,
+    /// Rows per batch: the cursor's `batchSize`.
+    batch: usize,
+    buffered: VecDeque<(String, Bson)>,
+    exhausted: bool,
+}
+
+impl SortRowStream {
+    /// Reads batches until a row is buffered or the cursor is done.
+    async fn fill(&mut self) -> StorageResult<()> {
+        let key_field = self.key_field;
+        while self.buffered.is_empty() && !self.exhausted {
+            let batch = read_cursor_batch(&mut self.cursor, self.batch).await?;
+            self.exhausted = batch.len() < self.batch;
+            self.buffered.extend(batch.into_iter().filter_map(|row| {
+                let id = row.get_str("resource_id").ok()?.to_string();
+                let key = row
+                    .get(key_field)
+                    .filter(|key| **key != Bson::Null)?
+                    .clone();
+                Some((id, key))
+            }));
+        }
+        Ok(())
+    }
+}
+
+/// The rows of the sort parameter whose key is `key`, and the index the
+/// unfiltered walk reads them from (#2601): a descending date selects the rows
+/// whose range ends at `key` on `idx_search_date_end`, a descending quantity
+/// those whose interval ends at `key` on `idx_search_quantity_high` (#2602),
+/// and every other sort the rows of its value field equal to `key` on the
+/// index that field leads. Rows without an end (a date written before #1391,
+/// a quantity not yet backfilled) are not selected by the descending forms.
+fn sort_key_group_filter(
+    tenant_id: &str,
+    resource_type: &str,
+    directive: &crate::types::SortDirective,
+    key: &Bson,
+) -> StorageResult<(Document, &'static str)> {
+    let value_field = sort_value_field(directive);
+    let mut filter = doc! {
+        "tenant_id": tenant_id,
+        "resource_type": resource_type,
+        "param_name": &directive.parameter,
+    };
+    let index = if value_field == "value_date"
+        && directive.direction == crate::types::SortDirection::Descending
+    {
+        filter.insert(value_field, doc! { "$ne": Bson::Null });
+        filter.insert(VALUE_DATE_END, key.clone());
+        SEARCH_DATE_END_INDEX
+    } else if value_field == "value_quantity_value"
+        && directive.direction == crate::types::SortDirection::Descending
+    {
+        // #2602: a descending quantity walks the interval end.
+        filter.insert(value_field, doc! { "$ne": Bson::Null });
+        filter.insert(VALUE_QUANTITY_HIGH, key.clone());
+        SEARCH_QUANTITY_HIGH_INDEX
+    } else {
+        filter.insert(value_field, key.clone());
+        value_index_led_by(value_field).ok_or_else(|| {
+            internal_error(format!("no search_index index is led by {value_field}"))
+        })?
+    };
+    Ok((filter, index))
+}
+
+/// The next row in key order across `streams`, each already in that order.
+async fn next_sort_row(
+    streams: &mut [SortRowStream],
+    direction: crate::types::SortDirection,
+) -> StorageResult<Option<(String, Bson)>> {
+    for stream in streams.iter_mut() {
+        stream.fill().await?;
+    }
+    let mut next: Option<usize> = None;
+    for (index, stream) in streams.iter().enumerate() {
+        let Some((_, key)) = stream.buffered.front() else {
+            continue;
+        };
+        let first = next.is_none_or(|best| {
+            let (_, best_key) = streams[best].buffered.front().expect("filled above");
+            let ordering = compare_sort_keys(key, best_key);
+            match direction {
+                crate::types::SortDirection::Ascending => ordering.is_lt(),
+                crate::types::SortDirection::Descending => ordering.is_gt(),
+            }
+        });
+        if first {
+            next = Some(index);
+        }
+    }
+    Ok(next.and_then(|index| streams[index].buffered.pop_front()))
+}
+
+/// Whether reading the next row of `streams` costs a round trip:
+/// `next_sort_row` fills every stream that is empty and not exhausted.
+fn sort_rows_need_fetch(streams: &[SortRowStream]) -> bool {
+    streams
+        .iter()
+        .any(|stream| stream.buffered.is_empty() && !stream.exhausted)
+}
+
+/// A prefix of matching resources in key order. Only the remaining window's
+/// best ids are retained within a tie; completed keys and the current tie
+/// together hold at most `wanted` ids. The separate first-key deduplication
+/// set belongs to the caller.
+#[derive(Clone)]
+struct ParamSortWindow {
+    wanted: usize,
+    id_direction: crate::types::SortDirection,
+    ordered: Vec<String>,
+    key: Option<Bson>,
+    tied: BTreeSet<String>,
+}
+
+impl ParamSortWindow {
+    fn new(wanted: usize, id_direction: crate::types::SortDirection) -> Self {
+        Self {
+            wanted,
+            id_direction,
+            ordered: Vec::new(),
+            key: None,
+            tied: BTreeSet::new(),
+        }
+    }
+
+    /// Observe every first-key candidate, including rejected ones: a new key
+    /// closes the preceding tie. Returns true once the window is complete.
+    fn push(&mut self, id: String, key: Bson, matches: bool) -> bool {
+        use crate::types::SortDirection;
+
+        if self
+            .key
+            .as_ref()
+            .is_none_or(|previous| compare_sort_keys(previous, &key).is_ne())
+        {
+            self.finish_key();
+            if self.ordered.len() == self.wanted {
+                return true;
+            }
+            self.key = Some(key);
+        }
+        if matches {
+            let remaining = self.wanted - self.ordered.len();
+            if self.tied.len() == remaining {
+                let replaces = match self.id_direction {
+                    SortDirection::Ascending => self.tied.last().is_some_and(|last| &id < last),
+                    SortDirection::Descending => self.tied.first().is_some_and(|first| &id > first),
+                };
+                if !replaces {
+                    return false;
+                }
+                match self.id_direction {
+                    SortDirection::Ascending => self.tied.pop_last(),
+                    SortDirection::Descending => self.tied.pop_first(),
+                };
+            }
+            self.tied.insert(id);
+        }
+        false
+    }
+
+    /// Whether `push(id, key, true)` could retain `id`. It is false only when
+    /// the open tie already holds every id the window still lacks and either
+    /// `key` is another key, whose row closes the window when pushed, or `key`
+    /// is the tie's and `id` does not displace the tie's worst id in the id
+    /// direction: `push` drops such a row, or completes the window on it,
+    /// whether it matches or not, so the walk need not check it (#2601).
+    /// Later pushes of the tie's key keep the tie full and only make its worst
+    /// id better, and the first push of another key completes the window, so
+    /// an answer taken before a batch still holds for every row of that batch.
+    fn may_keep(&self, id: &str, key: &Bson) -> bool {
+        use crate::types::SortDirection;
+
+        let Some(open) = self.key.as_ref() else {
+            return true;
+        };
+        if self.tied.len() < self.wanted.saturating_sub(self.ordered.len()) {
+            return true;
+        }
+        if compare_sort_keys(open, key).is_ne() {
+            return false;
+        }
+        match self.id_direction {
+            SortDirection::Ascending => self.tied.last().is_none_or(|last| id < last.as_str()),
+            SortDirection::Descending => self.tied.first().is_none_or(|first| id > first.as_str()),
+        }
+    }
+
+    /// Whether `key` is the key of the open tie.
+    fn in_tie(&self, key: &Bson) -> bool {
+        self.key
+            .as_ref()
+            .is_some_and(|open| compare_sort_keys(open, key).is_eq())
+    }
+
+    /// The ids ordered before the group of `key`, which follows every key
+    /// pushed so far or is the open tie's: the completed keys and, when the
+    /// open tie is of an earlier key, that tie in id order. The open tie of
+    /// `key` itself is left out. Every key before `key` is complete once a
+    /// row of `key` was read.
+    fn ordered_before(&self, key: &Bson) -> usize {
+        self.ordered.len() + if self.in_tie(key) { 0 } else { self.tied.len() }
+    }
+
+    /// The window closed by the group of `key` (see `ordered_before`):
+    /// the ids ordered before it, then `members`, its first members in id
+    /// order, up to `wanted` ids in all.
+    fn closed_with(mut self, key: &Bson, members: Vec<String>) -> Vec<String> {
+        if !self.in_tie(key) {
+            self.finish_key();
+        }
+        let lacking = self.wanted - self.ordered.len();
+        self.ordered.extend(members.into_iter().take(lacking));
+        self.ordered
+    }
+
+    /// Ids held so far: completed keys and the retained part of the open tie.
+    fn held(&self) -> usize {
+        self.ordered.len() + self.tied.len()
+    }
+
+    fn finish_key(&mut self) {
+        let tied = std::mem::take(&mut self.tied).into_iter();
+        match self.id_direction {
+            crate::types::SortDirection::Ascending => self.ordered.extend(tied),
+            crate::types::SortDirection::Descending => self.ordered.extend(tied.rev()),
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.finish_key();
+        self.ordered
+    }
+}
+
+/// What `unfiltered_first_group_window` made of the first equal-key group of
+/// an unfiltered walk (#2601).
+enum FirstGroupRead {
+    /// The window, read from the group by id.
+    Window(Vec<String>),
+    /// Not read: the walk runs unchanged.
+    Declined,
+    /// Not read because the group of this key holds fewer live members than
+    /// the window, with its size known and within any allowance the walk
+    /// would count it against: the walk need not count it again.
+    Short(Bson),
+}
+
+/// What `unfiltered_group_closed_by_id` made of the group a window ends in
+/// (#2601).
+enum GroupClose {
+    /// The group's first live members in the id direction, as many as the
+    /// window lacks.
+    Closed(Vec<String>),
+    /// Not closed: the walk goes on as before.
+    Open,
+    /// The walk's index was rejected: the grouped plan answers.
+    IndexGone,
+}
+
+/// What the unfiltered walk makes of the bounded count of the equal-key group
+/// it reads (#2601, `unfiltered_tie_count`).
+enum TieCount {
+    /// Within the walk's allowance: the walk finishes the group.
+    WalkOn,
+    /// Long enough to read by id (`unfiltered_closes_group_by_id`), and
+    /// whether it is also past the walk's allowance.
+    CloseById(bool),
+    /// Past the allowance, or the index was rejected: the grouped plan
+    /// answers.
+    GiveUp,
+}
+
+/// A search's parameters as `retain_matching_candidates` checks them:
+/// positive ones, `:missing` and `:not`. `_id` and `_lastUpdated` are
+/// resource-level and left out.
+fn split_parameters(
+    query: &SearchQuery,
+) -> (
+    Vec<&SearchParameter>,
+    Vec<&SearchParameter>,
+    Vec<&SearchParameter>,
+) {
+    let mut normal = Vec::new();
+    let mut missing = Vec::new();
+    let mut not_params = Vec::new();
+    for param in &query.parameters {
+        if matches!(param.name.as_str(), "_id" | "_lastUpdated") {
+            continue;
+        }
+        match &param.modifier {
+            Some(SearchModifier::Missing) => missing.push(param),
+            Some(SearchModifier::Not) => not_params.push(param),
+            _ => normal.push(param),
+        }
+    }
+    (normal, missing, not_params)
 }
 
 /// Orders `(resource_id, keys)` pairs the way the server's
@@ -401,16 +953,19 @@ fn order_sort_keys(
 
 /// Total order over the sort-key values the search index writes: dates by
 /// instant, strings byte-wise (the server's default, collation-free order),
-/// numbers numerically across the integer/double representations. Mixed
-/// types within one parameter do not occur (the writer emits one field per
-/// parameter type); they fall back to a fixed type rank so the order is
+/// numbers numerically across the integer/double representations, with
+/// `-0.0` equal to `0.0` as the server orders and matches them (#2601: a
+/// walk that told them apart split a group of zeros and lost its id order).
+/// Mixed types within one parameter do not occur (the writer emits one field
+/// per parameter type); they fall back to a fixed type rank so the order is
 /// still total.
 fn compare_sort_keys(a: &Bson, b: &Bson) -> std::cmp::Ordering {
+    let unsigned_zero = |value: f64| if value == 0.0 { 0.0 } else { value };
     match (a, b) {
         (Bson::DateTime(x), Bson::DateTime(y)) => x.cmp(y),
         (Bson::String(x), Bson::String(y)) => x.cmp(y),
         _ => match (sort_key_as_f64(a), sort_key_as_f64(b)) {
-            (Some(x), Some(y)) => x.total_cmp(&y),
+            (Some(x), Some(y)) => unsigned_zero(x).total_cmp(&unsigned_zero(y)),
             _ => sort_key_type_rank(a)
                 .cmp(&sort_key_type_rank(b))
                 .then_with(|| a.to_string().cmp(&b.to_string())),
@@ -610,6 +1165,14 @@ pub(super) fn value_field_for(param_type: SearchParamType) -> Option<&'static st
 fn sort_key_expression(value_field: &str, direction: crate::types::SortDirection) -> Bson {
     if value_field == "value_date" && direction == crate::types::SortDirection::Descending {
         Bson::Document(doc! { "$ifNull": [format!("${VALUE_DATE_END}"), "$value_date"] })
+    } else if value_field == "value_quantity_value"
+        && direction == crate::types::SortDirection::Descending
+    {
+        // #2602: a Range sorts descending by where it ends. A row written
+        // before the high was backfilled falls back to its value.
+        Bson::Document(
+            doc! { "$ifNull": [format!("${VALUE_QUANTITY_HIGH}"), "$value_quantity_value"] },
+        )
     } else {
         Bson::String(format!("${value_field}"))
     }
@@ -731,6 +1294,25 @@ fn missing_metadata_hint(filter: &Document) -> Option<Hint> {
     has_missing.then(|| Hint::Name(super::schema::RESOURCES_MISSING_INDEX.to_owned()))
 }
 
+/// The hint of `resource_level_ids` for `filter`: the liveness index (#2601)
+/// only when it checks chosen ids and `filter` is the scope and those ids.
+/// The liveness index covers only the scope and the ids. Any other
+/// resource-level predicate (`_lastUpdated`, `_id`, a stored version,
+/// `missing_params`) would make the hinted read fetch every candidate
+/// document, where the planner can answer from another index
+/// (`idx_resources_type_scan` for `_lastUpdated`).
+fn resource_level_ids_hint(
+    filter: &Document,
+    matched_ids: Option<&HashSet<String>>,
+) -> Option<Hint> {
+    let ids_only = filter
+        .get_array("$and")
+        .is_ok_and(|conditions| conditions.len() == 2);
+    matched_ids
+        .filter(|_| ids_only)
+        .and_then(|_| liveness_hint())
+}
+
 /// A resource that lacks `name`: its `missing_params` lists it, or it has no
 /// `missing_params` and its rows decide (`missing_fallback_stages`). A resource
 /// created by a deferred Bundle has neither until its batch writes both, so it
@@ -772,6 +1354,339 @@ fn missing_fallback_stages(presence: Document) -> Vec<Document> {
         doc! { "$match": { "_hfs_missing_present.0": { "$exists": false } } },
         doc! { "$unset": "_hfs_missing_present" },
     ]
+}
+
+/// The fallback stages of a total that the stamped/unstamped split can
+/// answer, or `None` when it cannot and today's single aggregation runs.
+///
+/// The split applies only when the plan scans the type with no index driver,
+/// no id set was materialized, and every search criterion is a
+/// metadata-answered `:missing=true` (`_id` and `_lastUpdated` are resource
+/// conditions both counts carry). Then the plan's stages are exactly
+/// `missing_fallback_stages`, which read only `id` and index rows, so they
+/// apply to the unstamped side alone. A `:not`, `:missing=false`, unsupported
+/// `:missing` or positive criterion adds lookups the stamped side would need
+/// too, so such a query is left to [`split_missing_checks`] or the single
+/// aggregation.
+fn split_missing_stages<'a>(
+    plan: Option<&'a SearchFilterPlan>,
+    matched_ids: Option<&HashSet<String>>,
+    query: &SearchQuery,
+    missing_support: &MissingSupport,
+) -> Option<&'a [Document]> {
+    let Some(SearchFilterPlan::ResourceLookups {
+        index_filter: None,
+        stages,
+    }) = plan
+    else {
+        return None;
+    };
+    if matched_ids.is_some() {
+        return None;
+    }
+    let mut metadata_missing = 0usize;
+    for param in &query.parameters {
+        if missing_support.is_resource_parameter(param) {
+            metadata_missing += 1;
+        } else if !matches!(param.name.as_str(), "_id" | "_lastUpdated") {
+            return None;
+        }
+    }
+    // The unstamped side runs the plan's stages as-is, so they must be exactly
+    // one set of fallback stages per metadata `:missing=true` parameter and
+    // nothing else (a `:not` or `:missing=false` stage would be skipped by the
+    // stamped count).
+    if metadata_missing == 0 {
+        return None;
+    }
+    debug_assert_eq!(
+        stages.len(),
+        metadata_missing * missing_fallback_stages(Document::new()).len(),
+        "split totals expect only missing fallback stages"
+    );
+    Some(stages.as_slice())
+}
+
+/// What an exact total counts: the request's own query, or the unsorted copy
+/// that stands in for a `_sort=<search parameter>` query whose matches exceed
+/// the id cap (#2588). The caller says which, because the copy no longer
+/// carries the sort that distinguishes the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CountOrigin {
+    /// `_summary=count`, `_total` next to a page, or `search_count`.
+    Query,
+    /// The total behind a parameter sort over the id cap. It keeps the
+    /// single aggregation it has always run; the split counts of #2233 are
+    /// not taken for it.
+    ParamSortOverCap,
+}
+
+/// Whether every command a split total issues is read from the primary: the
+/// database handle carries no read preference, or `primary`. A split total is
+/// several commands; with any other read preference each of them could reach
+/// a different member at a different point of replication, so such a
+/// deployment keeps today's single command instead (#2233).
+fn reads_from_primary(criteria: Option<&SelectionCriteria>) -> bool {
+    matches!(
+        criteria,
+        None | Some(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+    )
+}
+
+/// The hint both split counts carry: the index is fixed, so neither count can
+/// fall back to a full scan. The unstamped count and a single-name stamped
+/// count have fixed bounds; with several names the stamped count is bounded
+/// on one name and filters the others after the fetch, as the single
+/// aggregation did.
+fn missing_split_hint() -> Hint {
+    Hint::Name(super::schema::RESOURCES_MISSING_INDEX.to_owned())
+}
+
+/// `(stamped, unstamped)` count pipelines. The stamped side is a bare
+/// `$match` and `$count`; the unstamped side keeps the plan's stages.
+fn split_missing_pipelines(
+    stamped_filter: Document,
+    unstamped_filter: Document,
+    fallback_stages: Vec<Document>,
+) -> (Vec<Document>, Vec<Document>) {
+    let stamped = vec![
+        doc! { "$match": stamped_filter },
+        doc! { "$count": "total" },
+    ];
+    (
+        stamped,
+        unstamped_pipeline(unstamped_filter, fallback_stages),
+    )
+}
+
+/// The unstamped count: the unstamped `$match`, the plan's `stages` as-is,
+/// and `$count`.
+fn unstamped_pipeline(unstamped_filter: Document, stages: Vec<Document>) -> Vec<Document> {
+    let mut unstamped = vec![doc! { "$match": unstamped_filter }];
+    unstamped.extend(stages);
+    unstamped.push(doc! { "$count": "total" });
+    unstamped
+}
+
+/// One split count: `pipeline` on `resources`, hinted onto the missing-params
+/// index.
+async fn count_split_side(db: &mongodb::Database, pipeline: Vec<Document>) -> StorageResult<u64> {
+    let source = db.collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
+    let cursor = with_hint_fallback(Some(missing_split_hint()), |hint| {
+        let aggregate = source.aggregate(pipeline.clone()).allow_disk_use(true);
+        match hint {
+            Some(hint) => aggregate.hint(hint),
+            None => aggregate,
+        }
+    })
+    .await?
+    .or_query_error("Failed to count resource-filtered search results")?;
+    let documents = collect_documents(cursor).await?;
+    match documents.first() {
+        None => Ok(0),
+        Some(document) => search_plan::parse_total(document, "total"),
+    }
+}
+
+/// The count pipeline of the resources a split total watches (#2233): the
+/// unstamped side's filter with its unstamped conjunct (no `missing_params`,
+/// no pending marker) replaced by `{missing_params: null}`. Tenant, type,
+/// `is_deleted: false`, `_id` and `_lastUpdated` stay as the unstamped side
+/// has them; the pending marker is dropped, so a pending resource is watched
+/// too. `None` when `unstamped_filter` does not carry exactly one unstamped
+/// conjunct, and the caller then answers with the single aggregation.
+fn unstamped_population_pipeline(unstamped_filter: &Document) -> Option<Vec<Document>> {
+    let unstamped = doc! {
+        "missing_params": { "$exists": false },
+        SEARCH_ROWS_PENDING_FIELD: { "$exists": false },
+    };
+    let mut replaced = 0usize;
+    let conditions: Vec<Bson> = unstamped_filter
+        .get_array("$and")
+        .ok()?
+        .iter()
+        .map(|condition| {
+            if condition.as_document() == Some(&unstamped) {
+                replaced += 1;
+                Bson::Document(doc! { "missing_params": Bson::Null })
+            } else {
+                condition.clone()
+            }
+        })
+        .collect();
+    (replaced == 1).then(|| {
+        vec![
+            doc! { "$match": { "$and": conditions } },
+            doc! { "$count": "total" },
+        ]
+    })
+}
+
+/// How many resources in the scope of a split total have no `missing_params`
+/// array ([`unstamped_population_pipeline`]), read before its first side,
+/// between the two sides and after the second. A resource the split counts
+/// twice lost its array between the stamped read and the unstamped read, and
+/// one it misses gained it: either moves this number, so a total whose three
+/// readings differ is discarded and the single aggregation answers instead.
+/// Each reading is one `COUNT_SCAN` on `idx_resources_missing_params` (or an
+/// index scan with an `_id` condition) that reads no document. The check
+/// cannot see changes that cancel out inside one total: as many resources
+/// entering the no-array state (an array removed, an unstamped resource
+/// created) as leaving it (an array written, an unstamped resource deleted).
+struct UnstampedPopulation {
+    pipeline: Vec<Document>,
+    first: u64,
+}
+
+impl UnstampedPopulation {
+    /// The first reading, or `None` when the filter has no unstamped conjunct.
+    async fn read(
+        db: &mongodb::Database,
+        unstamped_filter: &Document,
+    ) -> StorageResult<Option<Self>> {
+        let Some(pipeline) = unstamped_population_pipeline(unstamped_filter) else {
+            debug_assert!(false, "split total without an unstamped conjunct");
+            return Ok(None);
+        };
+        let first = count_split_side(db, pipeline.clone()).await?;
+        Ok(Some(Self { pipeline, first }))
+    }
+
+    /// Reads the number again: whether it still equals the first reading.
+    async fn unchanged(&self, db: &mongodb::Database) -> StorageResult<bool> {
+        Ok(count_split_side(db, self.pipeline.clone()).await? == self.first)
+    }
+}
+
+/// A mixed `:missing` total the split counts can answer (#2233 Stage 2): a
+/// metadata `:missing=true` with `:not`, a metadata-supported
+/// `:missing=false` or an unsupported `:missing=true`, and no other criterion.
+struct MissingChecks {
+    /// Each criterion's row filter and check, in plan order, taken from the
+    /// plan's own stages.
+    checks: Vec<(Document, search_plan::RowCheck)>,
+    /// Every stage of the plan, which the unstamped count runs as-is.
+    stages: Vec<Document>,
+}
+
+/// The criteria of a total the stamped/unstamped split with row checks can
+/// answer, or `None` when it cannot and today's single aggregation runs.
+///
+/// The query must be a driverless resource-lookup plan with no materialized
+/// id set, at least one metadata `:missing=true`, at least one other
+/// criterion, and every other criterion one of: `:not` (not composite),
+/// `:missing=false` that `missing_params` supports (a stage, not a driver),
+/// `:missing=true` it does not answer (not composite). `_id` and
+/// `_lastUpdated` are resource conditions both sides carry. Anything else
+/// (positive criteria, chains, other `_` parameters, a stored-version filter,
+/// a compartment, `_has`, `_list`) keeps the single aggregation.
+///
+/// The plan's stages are then checked to be exactly what the planner builds
+/// for these parameters, in query order: [`missing_fallback_stages`] for each
+/// metadata `:missing=true` and [`search_plan::criterion_lookup_stages`] for
+/// each criterion, with the expected `$exists` direction. The row checks read
+/// their filters from those stages, so the stamped side evaluates the
+/// planner's own filters. Any difference fails closed.
+fn split_missing_checks(
+    plan: Option<&SearchFilterPlan>,
+    matched_ids: Option<&HashSet<String>>,
+    query: &SearchQuery,
+    missing_support: &MissingSupport,
+) -> Option<MissingChecks> {
+    use search_plan::RowCheck;
+    let Some(SearchFilterPlan::ResourceLookups {
+        index_filter: None,
+        stages,
+    }) = plan
+    else {
+        return None;
+    };
+    if matched_ids.is_some()
+        || query.fhir_version.is_some()
+        || query.compartment.is_some()
+        || !query.reverse_chains.is_empty()
+        || !query.list.is_empty()
+    {
+        return None;
+    }
+    // Per indexed parameter, in query order: `None` for a metadata
+    // `:missing=true`, the check of a criterion otherwise.
+    let mut expected = Vec::new();
+    for param in &query.parameters {
+        if matches!(param.name.as_str(), "_id" | "_lastUpdated") {
+            continue;
+        }
+        if param.name.starts_with('_')
+            || !param.chain.is_empty()
+            || !param.components.is_empty()
+            || matches!(
+                param.param_type,
+                SearchParamType::Composite | SearchParamType::Special
+            )
+        {
+            return None;
+        }
+        if missing_support.is_resource_parameter(param) {
+            expected.push(None);
+            continue;
+        }
+        let value = match param.values.as_slice() {
+            [value] => Some(value.value.as_str()),
+            _ => None,
+        };
+        expected.push(Some(match (&param.modifier, value) {
+            (Some(SearchModifier::Not), _) => RowCheck::Exclude,
+            (Some(SearchModifier::Missing), Some("false")) if missing_support.supports(param) => {
+                RowCheck::Require
+            }
+            (Some(SearchModifier::Missing), Some("true")) => RowCheck::Exclude,
+            _ => return None,
+        }));
+    }
+    if !expected.iter().any(Option::is_none)
+        || !expected.iter().any(Option::is_some)
+        || stages.len() != expected.len() * 3
+    {
+        return None;
+    }
+    let mut checks = Vec::new();
+    for (triplet, check) in stages.chunks(3).zip(expected) {
+        let filter = triplet[0]
+            .get_document("$lookup")
+            .ok()?
+            .get_array("pipeline")
+            .ok()?
+            .first()?
+            .as_document()?
+            .get_document("$match")
+            .ok()?
+            .get_array("$and")
+            .ok()?
+            .first()?
+            .as_document()?
+            .clone();
+        match check {
+            None => {
+                if triplet != missing_fallback_stages(filter).as_slice() {
+                    return None;
+                }
+            }
+            Some(check) => {
+                let built = search_plan::criterion_lookup_stages(
+                    filter.clone(),
+                    check == RowCheck::Exclude,
+                );
+                if triplet != built.as_slice() {
+                    return None;
+                }
+                checks.push((filter, check));
+            }
+        }
+    }
+    Some(MissingChecks {
+        checks,
+        stages: stages.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -848,6 +1763,11 @@ fn positive_id_seed(query: &SearchQuery) -> Option<HashSet<String>> {
 /// With `normalized` (the reference backfill is complete, so stored values
 /// carry no `/_history/` suffix) the filter is one exact match and the
 /// `_history` regex arm is dropped.
+///
+/// A membership that [matches nothing](CompartmentMembership::matches_nothing)
+/// gets a filter that matches no row (an empty `param_name` `$in`), never one
+/// that is looser than the membership: callers decide the empty case before
+/// they get here, and this is the backstop (#2509).
 fn compartment_membership_filter(
     tenant_id: &str,
     resource_type: &str,
@@ -855,7 +1775,11 @@ fn compartment_membership_filter(
     normalized: bool,
 ) -> Document {
     let base = strip_reference_version(&comp.reference);
-    let params: Vec<Bson> = comp.params.iter().cloned().map(Bson::String).collect();
+    let params: Vec<Bson> = if comp.matches_nothing() {
+        Vec::new()
+    } else {
+        comp.params.iter().cloned().map(Bson::String).collect()
+    };
     let mut filter = doc! {
         "tenant_id": tenant_id,
         "resource_type": resource_type,
@@ -1165,6 +2089,19 @@ impl SearchProvider for MongoBackend {
     ) -> Vec<&'static str> {
         Self::modifiers_for_type(param_type)
     }
+
+    /// Every parameter except a `special` one: `build_index_value_filter`
+    /// refuses each, `_text` and `_content` with `501`
+    /// (`TextSearchNotAvailable`) and the rest (`near`, and from R5
+    /// `contains`, `section-text` and `_filter`) with `400`.
+    fn serves_search_param(
+        &self,
+        _resource_type: &str,
+        _code: &str,
+        param_type: crate::types::SearchParamType,
+    ) -> bool {
+        param_type != crate::types::SearchParamType::Special
+    }
 }
 
 impl MongoBackend {
@@ -1217,6 +2154,7 @@ impl MongoBackend {
         page_query.count = Some(REFERENCE_VALUES_PAGE);
         let mut seen_cursors = HashSet::new();
         let mut values: HashSet<String> = HashSet::new();
+        let max_values = crate::search::chain_resolver::max_hop_ids();
         loop {
             let page = self
                 .search_rows(tenant, &page_query, RowShape::IdOnly)
@@ -1305,6 +2243,13 @@ impl MongoBackend {
                 }
             }
 
+            // The hop's ceiling, held page by page.
+            if values.len() > max_values {
+                return Err(crate::search::chain_resolver::hop_too_large(
+                    values.len(),
+                    max_values,
+                ));
+            }
             if !page.resources.page_info.has_next {
                 break;
             }
@@ -1398,6 +2343,7 @@ impl MongoBackend {
                     query,
                     &missing_support,
                     facts.count_selection(),
+                    CountOrigin::Query,
                     &mut probe_facts,
                 )
                 .await?;
@@ -1423,9 +2369,26 @@ impl MongoBackend {
                 &mut probe_facts,
             )
             .await?;
-        let (filter_plan, matched_ids) = self
+        let param_sorted = query
+            .sort
+            .iter()
+            .any(|d| !matches!(d.parameter.as_str(), "_id" | "_lastUpdated" | "_score"));
+        // A parameter sort whose matches exceed the id-set cap may still walk
+        // its sort index (#2588); it keeps the error in case it cannot.
+        let (filter_plan, matched_ids, over_cap) = match self
             .plan_or_matching_ids(&db, tenant_id, query, &missing_support, filter_plan)
-            .await?;
+            .await
+        {
+            Err(error @ StorageError::Search(SearchError::TooManyResults { .. }))
+                if param_sorted =>
+            {
+                (None, None, Some(error))
+            }
+            matched => {
+                let (filter_plan, matched_ids) = matched?;
+                (filter_plan, matched_ids, None)
+            }
+        };
         record_filter_strategy(
             "filter_strategy",
             filter_plan.as_ref(),
@@ -1439,11 +2402,7 @@ impl MongoBackend {
         // The resource id is already the last key of that order, so a final
         // `_id` directive only sets its direction. `_lastUpdated`, `_score`, or
         // `_id` anywhere else are not search-index keys and are refused.
-        if query
-            .sort
-            .iter()
-            .any(|d| !matches!(d.parameter.as_str(), "_id" | "_lastUpdated" | "_score"))
-        {
+        if param_sorted {
             let (directives, id_direction) = match query.sort.split_last() {
                 Some((last, rest)) if last.parameter == "_id" => (rest, last.direction),
                 _ => (
@@ -1479,6 +2438,7 @@ impl MongoBackend {
                     &db,
                     tenant_id,
                     matched_ids,
+                    over_cap,
                     directives,
                     id_direction,
                 )
@@ -1685,6 +2645,7 @@ impl MongoBackend {
                     query,
                     &missing_support,
                     facts.count_selection(),
+                    CountOrigin::Query,
                     &mut probe_facts,
                 )
                 .await?,
@@ -1768,7 +2729,7 @@ impl MongoBackend {
         }
 
         let _permit = self.admit_broad_search_for(query, true).await?;
-        self.count_standard(tenant, query).await
+        self.count_standard(tenant, query, CountOrigin::Query).await
     }
 }
 
@@ -2125,7 +3086,28 @@ pub(super) struct MissingSupport {
     indexed: HashSet<(String, SearchParamType)>,
 }
 
+/// Which side of the `missing_params` split a resource filter selects for
+/// each metadata-answered `:missing=true` parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MissingCondition {
+    /// Stamped with the name, or unstamped and not pending: the disjunction
+    /// every existing caller uses ([`missing_resource_condition`]).
+    Either,
+    /// Stamped with the name: `{missing_params: name}`, once per distinct name.
+    Stamped,
+    /// No `missing_params` array and no pending marker, added once.
+    Unstamped,
+}
+
 impl MissingSupport {
+    /// A support set answering exactly `indexed` from `missing_params`.
+    #[cfg(test)]
+    pub(super) fn for_tests(indexed: impl IntoIterator<Item = (String, SearchParamType)>) -> Self {
+        Self {
+            indexed: indexed.into_iter().collect(),
+        }
+    }
+
     /// For a query with no `:missing` parameter, or one whose parameters are
     /// all `_id` / `_lastUpdated`: nothing is answered from `missing_params`.
     pub(super) fn none() -> Self {
@@ -2347,6 +3329,11 @@ impl MongoBackend {
             return Ok(Vec::new());
         }
         let filter = with_cursor_condition(scope_filter, cursor_condition);
+        // The ids are chosen, so the identity index answers with one seek per
+        // id. Left to itself the planner could walk `idx_resources_type_scan`
+        // from the cursor to the end of the type (#2601: 33k-328k keys
+        // against 2k), which a sort on that index makes look cheap.
+        let limit = ids.len() as i64;
         collect_documents(
             resources
                 .find(doc! { "$and": [filter, { "id": { "$in": ids } }] })
@@ -2355,6 +3342,8 @@ impl MongoBackend {
                 })
                 .search_deadline()?
                 .sort(sort)
+                .hint(Hint::Name(RESOURCES_IDENTITY_INDEX.to_owned()))
+                .limit(limit)
                 .await
                 .or_query_error("Failed to fetch resource-filtered page")?,
         )
@@ -2420,6 +3409,7 @@ impl MongoBackend {
         &self,
         tenant: &TenantContext,
         query: &SearchQuery,
+        origin: CountOrigin,
     ) -> StorageResult<u64> {
         let selection = self.execution_facts(query).count_selection();
         let mut facts = ProbeFacts::default();
@@ -2427,13 +3417,23 @@ impl MongoBackend {
         let missing_support =
             self.classify_missing(tenant.tenant_id().as_str(), &query.resource_type, query);
         let result = self
-            .count_standard_with_facts(tenant, &db, query, &missing_support, selection, &mut facts)
+            .count_standard_with_facts(
+                tenant,
+                &db,
+                query,
+                &missing_support,
+                selection,
+                origin,
+                &mut facts,
+            )
             .await;
         facts.record();
         result
     }
 
-    /// `selection` is the batched count the request's execution facts allow.
+    /// `selection` is the batched count the request's execution facts allow;
+    /// `origin` says whether the split counts of #2233 may serve it.
+    #[allow(clippy::too_many_arguments)]
     async fn count_standard_with_facts(
         &self,
         tenant: &TenantContext,
@@ -2441,6 +3441,7 @@ impl MongoBackend {
         query: &SearchQuery,
         missing_support: &MissingSupport,
         selection: BatchSelection,
+        origin: CountOrigin,
         facts: &mut ProbeFacts,
     ) -> StorageResult<u64> {
         let resources = db.collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
@@ -2485,6 +3486,48 @@ impl MongoBackend {
             });
             return Ok(plan.execute(db, filter, None, selection).await?.count);
         }
+        // The split counts serve only the request's own query, and only when
+        // all of their commands read from the primary. A split total whose
+        // watched population moved while it ran (`None`) is discarded, and the
+        // single aggregation below answers.
+        let split = origin == CountOrigin::Query && reads_from_primary(db.selection_criteria());
+        let mut split_total = None;
+        if split
+            && let Some(fallback_stages) = split_missing_stages(
+                filter_plan.as_ref(),
+                matched_ids.as_ref(),
+                query,
+                missing_support,
+            )
+        {
+            record_total_strategy("exact_missing_split");
+            split_total = Some(
+                self.count_missing_split(
+                    db,
+                    tenant_id,
+                    query,
+                    missing_support,
+                    fallback_stages.to_vec(),
+                )
+                .await?,
+            );
+        } else if split
+            && let Some(checks) = split_missing_checks(
+                filter_plan.as_ref(),
+                matched_ids.as_ref(),
+                query,
+                missing_support,
+            )
+        {
+            record_total_strategy("exact_missing_checks");
+            split_total = Some(
+                self.count_missing_checks(db, tenant_id, query, missing_support, checks)
+                    .await?,
+            );
+        }
+        if let Some(Some(total)) = split_total {
+            return Ok(total);
+        }
         if let Some(plan) = filter_plan {
             record_total_strategy("exact_aggregation");
             let SearchPipeline {
@@ -2516,6 +3559,118 @@ impl MongoBackend {
             .search_deadline()?
             .await
             .or_query_error("Failed to count MongoDB search results")
+    }
+
+    /// Exact total of a pure metadata `:missing=true` search, as two counts
+    /// over disjoint sets: resources stamped with every name (equality on
+    /// `missing_params`, no per-resource lookup), and resources with no
+    /// `missing_params` and no pending marker, which keep today's value-index
+    /// check (`fallback_stages`) over the few unstamped resources.
+    ///
+    /// The two counts are separate commands read one after the other. A
+    /// resource that gains or loses `missing_params` between them would be
+    /// missed or counted twice, so the resources without an array are counted
+    /// before, between and after them ([`UnstampedPopulation`]); when the
+    /// three numbers differ the result is `None`, and the caller runs the
+    /// single aggregation. It runs only when the database handle reads from
+    /// the primary (no read preference, or `primary`), so every command is
+    /// read from the primary; any other read preference, `primaryPreferred`
+    /// included, keeps the single aggregation. No session is added.
+    async fn count_missing_split(
+        &self,
+        db: &mongodb::Database,
+        tenant_id: &str,
+        query: &SearchQuery,
+        missing_support: &MissingSupport,
+        fallback_stages: Vec<Document>,
+    ) -> StorageResult<Option<u64>> {
+        let filter_for = |missing| {
+            self.build_resource_filter_with(
+                tenant_id,
+                &query.resource_type,
+                query,
+                missing_support,
+                None,
+                None,
+                missing,
+            )
+        };
+        let unstamped_filter = filter_for(MissingCondition::Unstamped)?;
+        let Some(population) = UnstampedPopulation::read(db, &unstamped_filter).await? else {
+            return Ok(None);
+        };
+        let (stamped, unstamped) = split_missing_pipelines(
+            filter_for(MissingCondition::Stamped)?,
+            unstamped_filter,
+            fallback_stages,
+        );
+        let mut total = 0u64;
+        for pipeline in [stamped, unstamped] {
+            total += count_split_side(db, pipeline).await?;
+            if !population.unchanged(db).await? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(total))
+    }
+
+    /// Exact total of a mixed `:missing` search ([`split_missing_checks`]),
+    /// over the same two disjoint sets as [`Self::count_missing_split`]:
+    ///
+    /// * stamped resources are streamed as ids on the `missing_params` index
+    ///   and checked in batches against `search_index`, one membership command
+    ///   per criterion and batch ([`search_plan::count_checked_stamped`]); the
+    ///   fallback stages are not needed there;
+    /// * unstamped, not pending resources keep every stage of the plan in one
+    ///   aggregation, as the single aggregation ran them.
+    ///
+    /// The commands are read one after the other and are not a snapshot: a
+    /// row that changes between the stream and a check is judged when it is
+    /// checked, as the single aggregation judged each lookup when it ran. A
+    /// stamp that changes while the total runs is caught as in
+    /// [`Self::count_missing_split`]: the resources without an array are
+    /// counted before the stream, after its last check and after the
+    /// unstamped count, and any difference gives `None` (the caller runs the
+    /// single aggregation). Every command, these counts included, runs alone.
+    async fn count_missing_checks(
+        &self,
+        db: &mongodb::Database,
+        tenant_id: &str,
+        query: &SearchQuery,
+        missing_support: &MissingSupport,
+        checks: MissingChecks,
+    ) -> StorageResult<Option<u64>> {
+        let filter_for = |missing| {
+            self.build_resource_filter_with(
+                tenant_id,
+                &query.resource_type,
+                query,
+                missing_support,
+                None,
+                None,
+                missing,
+            )
+        };
+        let unstamped_filter = filter_for(MissingCondition::Unstamped)?;
+        let Some(population) = UnstampedPopulation::read(db, &unstamped_filter).await? else {
+            return Ok(None);
+        };
+        let stamped = search_plan::count_checked_stamped(
+            db,
+            filter_for(MissingCondition::Stamped)?,
+            missing_split_hint(),
+            &checks.checks,
+        )
+        .await?;
+        if !population.unchanged(db).await? {
+            return Ok(None);
+        }
+        let unstamped =
+            count_split_side(db, unstamped_pipeline(unstamped_filter, checks.stages)).await?;
+        if !population.unchanged(db).await? {
+            return Ok(None);
+        }
+        Ok(Some(stamped + unstamped))
     }
 
     /// Builds every component's scoped `search_index_contained` filter for a
@@ -2848,27 +4003,36 @@ impl MongoBackend {
         // parameter names, so it is left out of `distinct_names` — which sends
         // the pipeline down the per-occurrence path below.
         if let Some(comp) = &query.compartment {
-            if !comp.params.is_empty() && !comp.reference.is_empty() {
-                let base = strip_reference_version(&comp.reference);
-                let params: Vec<Bson> = comp.params.iter().cloned().map(Bson::String).collect();
-                // `search_index_contained` has no reference index, so only the
-                // completion marker (not index readiness) gates the exact form.
-                if self.references_marker_set() {
-                    branches.push(doc! {
-                        "param_name": { "$in": Bson::Array(params) },
-                        "value_reference": base,
-                    });
-                } else {
-                    branches.push(doc! {
-                        "param_name": { "$in": Bson::Array(params) },
-                        "$or": [
-                            { "value_reference": base },
-                            { "value_reference": {
-                                "$regex": format!("^{}/_history/", regex_escape(base))
-                            }},
-                        ],
-                    });
-                }
+            if comp.matches_nothing() {
+                // No contained resource is a member of a compartment through no
+                // parameter, or of one with no reference. Answered here, after
+                // the criteria above had their say on what they refuse, rather
+                // than by adding no branch: with no criterion at all every
+                // contained resource of the type matches (#2509).
+                return Ok(ContainedPage {
+                    keys: Vec::new(),
+                    total: want_total.then_some(0),
+                });
+            }
+            let base = strip_reference_version(&comp.reference);
+            let params: Vec<Bson> = comp.params.iter().cloned().map(Bson::String).collect();
+            // `search_index_contained` has no reference index, so only the
+            // completion marker (not index readiness) gates the exact form.
+            if self.references_marker_set() {
+                branches.push(doc! {
+                    "param_name": { "$in": Bson::Array(params) },
+                    "value_reference": base,
+                });
+            } else {
+                branches.push(doc! {
+                    "param_name": { "$in": Bson::Array(params) },
+                    "$or": [
+                        { "value_reference": base },
+                        { "value_reference": {
+                            "$regex": format!("^{}/_history/", regex_escape(base))
+                        }},
+                    ],
+                });
             }
         }
         // With no criterion at all, every contained resource of the type
@@ -3294,6 +4458,7 @@ impl MongoBackend {
         db: &mongodb::Database,
         tenant_id: &str,
         matched_ids: Option<HashSet<String>>,
+        over_cap: Option<StorageError>,
         directives: &[crate::types::SortDirective],
         id_direction: crate::types::SortDirection,
     ) -> StorageResult<SearchResult> {
@@ -3301,11 +4466,14 @@ impl MongoBackend {
         // collection: that folds in the resource-level predicates (`_id`,
         // `_lastUpdated`) AND makes the set live-only by construction, so a
         // stale search-index row can never occupy a page slot (#1056/#1040).
-        // With no filter at all `allowed` stays `None` and the ordering is
-        // computed over the whole type.
-        let allowed: Option<HashSet<String>> = match matched_ids {
-            Some(set) if set.is_empty() => Some(set),
-            Some(set) => Some(
+        // With no filter at all the ordering is computed over the whole type.
+        // Matches over the id-set cap have no set; they walk the sort index
+        // when it can serve them, and answer the error otherwise (#2588).
+        let candidates = match (over_cap, matched_ids) {
+            (Some(error), _) if !self.walks_param_sort(directives) => return Err(error),
+            (Some(_), _) => SortCandidates::OverCap,
+            (None, Some(set)) if set.is_empty() => SortCandidates::Matched(set),
+            (None, Some(set)) => SortCandidates::Matched(
                 self.resource_level_ids(
                     db,
                     tenant_id,
@@ -3316,8 +4484,8 @@ impl MongoBackend {
                 )
                 .await?,
             ),
-            None if has_resource_level_params(query, missing_support) => Some(
-                self.resource_level_ids(
+            (None, None) if has_resource_level_params(query, missing_support) => match self
+                .resource_level_ids(
                     db,
                     tenant_id,
                     &query.resource_type,
@@ -3325,20 +4493,27 @@ impl MongoBackend {
                     missing_support,
                     None,
                 )
-                .await?,
-            ),
-            None => None,
+                .await
+            {
+                Err(StorageError::Search(SearchError::TooManyResults { .. }))
+                    if self.walks_param_sort(directives) =>
+                {
+                    SortCandidates::OverCap
+                }
+                resolved => SortCandidates::Matched(resolved?),
+            },
+            (None, None) => SortCandidates::Type,
         };
 
         let page_size = query.count.unwrap_or(100).max(1) as usize;
         let offset = query.offset.unwrap_or(0) as usize;
         let has_previous = offset > 0;
         let mut total: Option<u64> = None;
-        let mut page_ids: Vec<String> = match allowed.as_ref() {
+        let mut page_ids: Vec<String> = match candidates {
             // No filter at all: these sorts have no cursor, so the offset is
             // the only way to page and it is bounded by the id-set cap
             // (#2285). Only the window is computed, never the whole type.
-            None => {
+            SortCandidates::Type => {
                 let reach = offset.saturating_add(page_size);
                 if reach > result_id_cap() {
                     return Err(StorageError::Search(SearchError::TooManyResults {
@@ -3352,18 +4527,73 @@ impl MongoBackend {
                             .await?,
                     );
                 }
-                self.param_sorted_window(
+                // The covered walk is cheaper than grouping at every offset
+                // the cap allows (#2601); it answers `None`, and the grouped
+                // aggregate the page, when an equal-key group is too long to
+                // finish or its index was dropped while running.
+                let walked = if self.walks_unfiltered_param_sort(directives) {
+                    self.unfiltered_param_sort_walk(
+                        db,
+                        tenant_id,
+                        query,
+                        missing_support,
+                        &directives[0],
+                        id_direction,
+                        offset,
+                        page_size + 1,
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                match walked {
+                    Some(ids) => ids,
+                    None => {
+                        self.param_sorted_window(
+                            db,
+                            tenant_id,
+                            &query.resource_type,
+                            directives,
+                            id_direction,
+                            offset,
+                            page_size + 1,
+                        )
+                        .await?
+                    }
+                }
+            }
+            // Bounded by the cap like the unfiltered window. The order does
+            // not change the count, so the total is the unsorted query's,
+            // which a query plan may count without collecting ids.
+            SortCandidates::OverCap => {
+                let reach = offset.saturating_add(page_size);
+                if reach > result_id_cap() {
+                    return Err(StorageError::Search(SearchError::TooManyResults {
+                        count: reach,
+                        max: result_id_cap(),
+                    }));
+                }
+                if query.wants_total() {
+                    let mut unsorted = query.clone();
+                    unsorted.sort.clear();
+                    total = Some(
+                        self.count_standard(tenant, &unsorted, CountOrigin::ParamSortOverCap)
+                            .await?,
+                    );
+                }
+                self.param_sorted_filtered_window(
                     db,
                     tenant_id,
-                    &query.resource_type,
-                    directives,
+                    query,
+                    missing_support,
+                    &directives[0],
                     id_direction,
                     offset,
                     page_size + 1,
                 )
                 .await?
             }
-            Some(allowed) => {
+            SortCandidates::Matched(allowed) => {
                 // Nothing can match: skip the ordering aggregation entirely.
                 let ordered: Vec<String> = if allowed.is_empty() {
                     Vec::new()
@@ -3374,7 +4604,7 @@ impl MongoBackend {
                         &query.resource_type,
                         directives,
                         id_direction,
-                        allowed,
+                        &allowed,
                     )
                     .await?
                 };
@@ -3404,14 +4634,19 @@ impl MongoBackend {
             None,
         )?;
         let resources_coll = db.collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
-        let docs = collect_documents(
-            resources_coll
-                .find(filter)
-                .search_deadline()?
-                .await
-                .or_query_error("Failed to execute MongoDB search")?,
-        )
-        .await?;
+        // An empty page has no bodies to read: skip the round trip (#2601).
+        let docs = if id_set.is_empty() {
+            Vec::new()
+        } else {
+            collect_documents(
+                resources_coll
+                    .find(filter)
+                    .search_deadline()?
+                    .await
+                    .or_query_error("Failed to execute MongoDB search")?,
+            )
+            .await?
+        };
         let mut by_id: std::collections::HashMap<String, StoredResource> = docs
             .into_iter()
             .map(|doc| self.document_to_stored_resource(tenant, &query.resource_type, doc))
@@ -3490,13 +4725,25 @@ impl MongoBackend {
             None,
         )?;
         let resources = db.collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
-        let cursor = resources
-            .find(filter)
-            .search_deadline()?
-            .projection(doc! { "_id": 0, "id": 1 })
-            .limit(result_id_cap() as i64 + 1)
-            .await
-            .or_query_error("Failed to resolve _id/_lastUpdated filters")?;
+        // With ids to check, one reply for the whole `$in` instead of 101 rows
+        // and a getMore, read from the keys of the liveness index (#2601).
+        let batch = matched_ids.map(|ids| in_reply_rows(ids.len()));
+        let hint = resource_level_ids_hint(&filter, matched_ids);
+        let cursor = with_hint_fallback(hint, |hint| {
+            let mut find = resources
+                .find(filter.clone())
+                .projection(doc! { "_id": 0, "id": 1 })
+                .limit(result_id_cap() as i64 + 1);
+            if let Some(batch) = batch {
+                find = find.batch_size(batch);
+            }
+            match hint {
+                Some(hint) => find.hint(hint),
+                None => find,
+            }
+        })
+        .await?
+        .or_query_error("Failed to resolve _id/_lastUpdated filters")?;
         let ids = collect_id_set(cursor, "id").await?;
         if ids.len() > result_id_cap() {
             return Err(StorageError::Search(SearchError::TooManyResults {
@@ -3842,6 +5089,1193 @@ impl MongoBackend {
         Ok(unkeyed.into_iter().skip(skip).take(take).collect())
     }
 
+    /// Reference `:identifier` (#1408) names its targets by their identifier,
+    /// which a filter document cannot join on: each such parameter of `normal`
+    /// is resolved to its complete filter here, once, keyed by its position.
+    /// `None` when one has no target at all, which empties the search
+    /// (parameters are ANDed).
+    async fn identifier_filters(
+        &self,
+        search_index: &mongodb::Collection<Document>,
+        tenant_id: &str,
+        resource_type: &str,
+        normal: &[&SearchParameter],
+    ) -> StorageResult<Option<HashMap<usize, Document>>> {
+        let mut filters = HashMap::new();
+        for (i, param) in normal.iter().enumerate() {
+            if param.param_type == SearchParamType::Reference
+                && matches!(param.modifier, Some(SearchModifier::Identifier))
+            {
+                match self
+                    .resolve_reference_identifier(search_index, tenant_id, resource_type, param)
+                    .await?
+                {
+                    Some(filter) => filters.insert(i, filter),
+                    None => return Ok(None),
+                };
+            }
+        }
+        Ok(Some(filters))
+    }
+
+    /// Whether a parameter sort whose matches exceed the id-set cap can walk
+    /// its sort index: a single search-parameter key, an index that orders
+    /// its rows, and the value indexes built (#2588).
+    fn walks_param_sort(&self, directives: &[crate::types::SortDirective]) -> bool {
+        self.search_indexes_ready()
+            && matches!(directives, [directive]
+                if value_index_led_by(sort_value_field(directive)).is_some()
+                    && (!matches!(
+                        sort_value_field(directive),
+                        "value_date" | "value_quantity_value"
+                    ) || directive.direction != crate::types::SortDirection::Descending
+                        || self.date_end_index_ready()))
+    }
+
+    /// One page window of a single-key parameter sort whose matches exceed
+    /// the id-set cap: the ids at positions `offset..offset + take` of the
+    /// order `param_sorted_ids` gives, without collecting the matches
+    /// (#2588). The sort parameter's rows are read in key order, so the first
+    /// row read for a resource holds its key. Membership is checked in
+    /// bounded batches; equal-key winners retain only the requested prefix
+    /// in id order. Matches without a key follow in id order. `take` includes
+    /// the extra match for `has_next`, beyond the caller's capped page reach.
+    #[allow(clippy::too_many_arguments)]
+    async fn param_sorted_filtered_window(
+        &self,
+        db: &mongodb::Database,
+        tenant_id: &str,
+        query: &SearchQuery,
+        missing_support: &MissingSupport,
+        directive: &crate::types::SortDirective,
+        id_direction: crate::types::SortDirection,
+        offset: usize,
+        take: usize,
+    ) -> StorageResult<Vec<String>> {
+        let search_index = db.collection::<Document>(MongoBackend::SEARCH_INDEX_COLLECTION);
+        let streams = self
+            .sort_row_streams(&search_index, tenant_id, &query.resource_type, directive)
+            .await?;
+        self.param_sorted_filtered_window_over(
+            streams,
+            db,
+            tenant_id,
+            query,
+            missing_support,
+            directive,
+            id_direction,
+            offset,
+            take,
+            false,
+            None,
+        )
+        .await?
+        .ok_or_else(|| internal_error("a filtered sort walk gave up".to_owned()))
+    }
+
+    /// Whether an unfiltered sort can walk its value index instead of
+    /// grouping every row of the parameter (#2601): the single-key sorts
+    /// `walks_param_sort` serves past the cap, on a parameter with a typed
+    /// value field. Every such sort has the same equivalence with the grouped
+    /// answer: a resource's first row in key order holds its `$min` (ascending)
+    /// or `$max` (descending) key, a descending date reading the range end
+    /// with null ends falling back to the start; rows without a key add no
+    /// resource, and resources with none follow in id order; ties break by id
+    /// in `id_direction`; deleted resources fail the liveness check. Types are
+    /// not special-cased: strings, tokens (by code), numbers, quantities
+    /// (by `value_quantity_value`), references and URIs all sort by the one
+    /// scalar field the grouped `$min`/`$max` reads. A parameter whose type is
+    /// unknown (the `value_string` fallback) keeps the grouped path.
+    fn walks_unfiltered_param_sort(&self, directives: &[crate::types::SortDirective]) -> bool {
+        self.walks_param_sort(directives)
+            && matches!(directives, [directive]
+                if directive.param_type.and_then(value_field_for).is_some())
+    }
+
+    /// The window of an unfiltered single-key sort, read in key order from
+    /// the sort's value index (a covered scan) and cut after `offset + take`
+    /// live ids. `None` when that index was rejected (dropped after the
+    /// readiness check) or the walk met an equal-key group it cannot finish
+    /// within `unfiltered_walk_tie_allowance` nor read by id, as a parameter
+    /// with few distinct values has: the caller then groups the rows as
+    /// before.
+    ///
+    /// A window that lies inside a long first group is read by
+    /// [`Self::unfiltered_first_group_window`] before the walk starts: one
+    /// id-ordered read of that group and one liveness check, rather than
+    /// walking the group whole or handing it to the grouped aggregate. A
+    /// window that ends in a long group after other keys is closed the same
+    /// way once the walk reaches it ([`Self::unfiltered_group_closed_by_id`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn unfiltered_param_sort_walk(
+        &self,
+        db: &mongodb::Database,
+        tenant_id: &str,
+        query: &SearchQuery,
+        missing_support: &MissingSupport,
+        directive: &crate::types::SortDirective,
+        id_direction: crate::types::SortDirection,
+        offset: usize,
+        take: usize,
+    ) -> StorageResult<Option<Vec<String>>> {
+        let search_index = db.collection::<Document>(MongoBackend::SEARCH_INDEX_COLLECTION);
+        let Some(mut streams) = self
+            .open_sort_row_streams(
+                &search_index,
+                tenant_id,
+                &query.resource_type,
+                directive,
+                unfiltered_walk_cursor_batch(offset.saturating_add(take)),
+            )
+            .await?
+        else {
+            tracing::warn!(
+                parameter = %directive.parameter,
+                "sort index rejected for the unfiltered parameter sort; grouping the rows"
+            );
+            return Ok(None);
+        };
+        let counted_group = match self
+            .unfiltered_first_group_window(
+                db,
+                &search_index,
+                tenant_id,
+                &query.resource_type,
+                directive,
+                &mut streams,
+                id_direction,
+                offset,
+                take,
+            )
+            .await?
+        {
+            FirstGroupRead::Window(window) => return Ok(Some(window)),
+            FirstGroupRead::Declined => None,
+            FirstGroupRead::Short(key) => Some(key),
+        };
+        self.param_sorted_filtered_window_over(
+            streams,
+            db,
+            tenant_id,
+            query,
+            missing_support,
+            directive,
+            id_direction,
+            offset,
+            take,
+            true,
+            counted_group,
+        )
+        .await
+    }
+
+    /// The window of an unfiltered sort when it lies inside the first
+    /// equal-key group (#2601), read by id instead of walked. The walk reads a
+    /// group whole to order it by id, and gives a long one to the grouped
+    /// aggregate: `_sort=status` on a type with one status, or `_sort=-date`
+    /// where many ranges share an open end (`9999-12-31`), paid for every row
+    /// of the group although the page needs `offset + take` ids.
+    ///
+    /// The first group's members are exactly the resources with a row of its
+    /// key `K`: no resource has a key before it, so `K` is the `$min`
+    /// (ascending) or `$max` (descending) of each of them, and the grouped path
+    /// orders them by id. So the group's rows are read from the walk's own
+    /// index ordered by `resource_id` in `id_direction`, limited to the window
+    /// plus a sixteenth (`unfiltered_group_read_limit`, not cut at
+    /// `SORT_ID_CHUNK`, so a window close to it keeps room for stale rows),
+    /// and checked for liveness in one command; the window is their first
+    /// `offset + take` live ids, with a resource's repeated rows (adjacent in
+    /// that order) counted once.
+    ///
+    /// It applies only when all of these hold, and otherwise declines and
+    /// leaves the walk to run unchanged (the rows it looked at stay buffered
+    /// in `streams`): the first cursor batch, already requested, opens with at
+    /// least `UNFILTERED_WALK_MIN_CURSOR_BATCH` rows of one key; a descending
+    /// date or quantity has no row without an end (its null-end stream is
+    /// empty), since such a row ties by its start, which this read does not
+    /// select; it does not show the group ending before `offset + take`
+    /// resources; a group that goes on past the batch has at least `offset +
+    /// take` rows (one count bounded there, so a group the window crosses
+    /// costs a count, not a read and a liveness check); and `offset + take` is
+    /// at most `SORT_ID_CHUNK`. It also declines when the group holds fewer
+    /// distinct or live ids than the window (a short group, stale rows of
+    /// deleted resources) or the index was dropped.
+    ///
+    /// A group declined for holding fewer members than the window whose size
+    /// that showed (it ends in the batch, the count, or a read not cut) is
+    /// within `unfiltered_walk_tie_allowance` answers `Short`: the walk then
+    /// treats it as counted, so it neither counts it again nor stops its
+    /// batches at the probe, and the group, too short to hold the window, is
+    /// never read by id there either.
+    #[allow(clippy::too_many_arguments)]
+    async fn unfiltered_first_group_window(
+        &self,
+        db: &mongodb::Database,
+        search_index: &mongodb::Collection<Document>,
+        tenant_id: &str,
+        resource_type: &str,
+        directive: &crate::types::SortDirective,
+        streams: &mut [SortRowStream],
+        id_direction: crate::types::SortDirection,
+        offset: usize,
+        take: usize,
+    ) -> StorageResult<FirstGroupRead> {
+        use crate::types::SortDirection;
+
+        let wanted = offset.saturating_add(take);
+        if wanted == 0 || wanted > SORT_ID_CHUNK {
+            return Ok(FirstGroupRead::Declined);
+        }
+        let Some((first, rest)) = streams.split_first_mut() else {
+            return Ok(FirstGroupRead::Declined);
+        };
+        // The first batch, which the walk reads anyway; `fill` keeps it
+        // buffered for the walk.
+        first.fill().await?;
+        let Some(key) = first.buffered.front().map(|(_, key)| key.clone()) else {
+            return Ok(FirstGroupRead::Declined);
+        };
+        let run = first
+            .buffered
+            .iter()
+            .take_while(|(_, other)| compare_sort_keys(other, &key).is_eq())
+            .count();
+        if run < UNFILTERED_WALK_MIN_CURSOR_BATCH {
+            return Ok(FirstGroupRead::Declined);
+        }
+        // Rows without an end: a descending date's or quantity's second
+        // stream, which the walk fills anyway. Any such row disables the read.
+        for stream in rest.iter_mut() {
+            stream.fill().await?;
+            if !stream.buffered.is_empty() {
+                return Ok(FirstGroupRead::Declined);
+            }
+        }
+        // A group of `rows` rows with fewer members than the window: the walk
+        // need not count it when no allowance it would count it against can
+        // be below it.
+        let short = |rows: usize| {
+            if rows <= unfiltered_walk_tie_allowance(0, 0, wanted) {
+                FirstGroupRead::Short(key.clone())
+            } else {
+                FirstGroupRead::Declined
+            }
+        };
+        let group_ends = run < first.buffered.len() || first.exhausted;
+        // A group that ends in the batch has as many members as distinct
+        // resources among its rows there.
+        if group_ends
+            && (run < wanted
+                || first
+                    .buffered
+                    .iter()
+                    .take(run)
+                    .map(|(id, _)| id.as_str())
+                    .collect::<HashSet<&str>>()
+                    .len()
+                    < wanted)
+        {
+            return Ok(short(run));
+        }
+        // A group that goes on past the first batch but has fewer rows than
+        // the window has fewer members too: one bounded count declines it
+        // before its rows are read and checked.
+        if run < wanted && !group_ends {
+            match self
+                .sort_key_rows_upto(
+                    search_index,
+                    tenant_id,
+                    resource_type,
+                    directive,
+                    &key,
+                    wanted - 1,
+                )
+                .await?
+            {
+                Some(rows) if rows >= wanted as u64 => {}
+                // Bounded at `wanted`, a smaller count is exact.
+                Some(rows) => return Ok(short(rows as usize)),
+                None => return Ok(FirstGroupRead::Declined),
+            }
+        }
+
+        let (filter, index) = sort_key_group_filter(tenant_id, resource_type, directive, &key)?;
+        let limit = unfiltered_group_read_limit(wanted);
+        let opened = search_index
+            .find(filter)
+            .search_deadline()?
+            .projection(doc! { "_id": 0, "resource_id": 1 })
+            .sort(doc! { "resource_id": match id_direction {
+                SortDirection::Ascending => 1,
+                SortDirection::Descending => -1,
+            } })
+            .hint(Hint::Name(index.to_owned()))
+            .limit(i64::try_from(limit).unwrap_or(i64::MAX))
+            .batch_size(u32::try_from(limit).unwrap_or(u32::MAX))
+            .await;
+        let mut cursor = match opened {
+            Err(error) if search_access::hint_rejected(&error) => {
+                return Ok(FirstGroupRead::Declined);
+            }
+            opened => opened.or_query_error("Failed to read the first sort-key group")?,
+        };
+        let rows = read_cursor_batch(&mut cursor, limit).await?;
+        // A read that was not cut holds the whole group.
+        let declined = if rows.len() < limit {
+            short(rows.len())
+        } else {
+            FirstGroupRead::Declined
+        };
+        let mut ids: Vec<String> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            if let Ok(id) = row.get_str("resource_id")
+                && ids.last().is_none_or(|previous| previous != id)
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        if ids.len() < wanted {
+            return Ok(declined);
+        }
+        let candidates: HashSet<String> = ids.iter().cloned().collect();
+        let live = self
+            .live_ids_among(db, tenant_id, resource_type, &candidates)
+            .await?;
+        let live: Vec<String> = ids.into_iter().filter(|id| live.contains(id)).collect();
+        if live.len() < wanted {
+            return Ok(declined);
+        }
+        Ok(FirstGroupRead::Window(
+            live.into_iter().skip(offset).take(take).collect(),
+        ))
+    }
+
+    /// The members of the equal-key group of `key` an unfiltered walk's
+    /// window ends in, read by id (#2601), instead of walking the group's
+    /// remaining rows to order it, or handing a long one to the grouped
+    /// aggregate. `window` has every row before the group pushed; `keyed`
+    /// maps every resource a row was read for to the ordinal of the group its
+    /// first row read is of, `group` is the ordinal of `key`'s, and `fresh` of
+    /// the `tie_rows` rows read of it are of resources first met there.
+    ///
+    /// The ids before the group are the window's (`ordered_before`); it lacks
+    /// `lacking` more, which are the group's first live members in the id
+    /// direction. The group's members are the resources with a row of `key`
+    /// and none before it: every row of an earlier key has been read, so they
+    /// are the resources with a row of `key` that are not in `keyed`, or are
+    /// keyed in `group`. The rows of `key` are read on the walk's index
+    /// ordered by `resource_id` in `id_direction` (a resource's repeated rows
+    /// are adjacent and count once), and the members checked for liveness in
+    /// one command, up to the `lacking`-th member already known live: one of
+    /// `known_live` (the current batch's live ids) or of the open tie of
+    /// `key`. That is the grouped answer: members ordered by id after every
+    /// earlier key.
+    ///
+    /// At most two reads. The first is sized by the members the walk met per
+    /// row of the group (`lacking * tie_rows / fresh` rows, through
+    /// `unfiltered_group_read_limit`), at most `SORT_ID_CHUNK`; when it was
+    /// cut before `lacking` live members, the group is read once more with
+    /// `SORT_ID_CHUNK` rows, and only the members not checked yet are checked.
+    ///
+    /// `Open`, with nothing changed, when no member of the group was met
+    /// (`fresh` is 0), `unfiltered_group_read_limit(lacking)` passes
+    /// `SORT_ID_CHUNK`, or the reads end with fewer live members: the walk
+    /// then goes on as before. `IndexGone` when the index was rejected. The
+    /// caller applies it only when the walk reads a single stream: a
+    /// descending date's or quantity's row without an end ties by its start,
+    /// which this read does not select.
+    #[allow(clippy::too_many_arguments)]
+    async fn unfiltered_group_closed_by_id(
+        &self,
+        db: &mongodb::Database,
+        search_index: &mongodb::Collection<Document>,
+        tenant_id: &str,
+        resource_type: &str,
+        directive: &crate::types::SortDirective,
+        key: &Bson,
+        window: &ParamSortWindow,
+        keyed: &HashMap<String, usize>,
+        group: usize,
+        fresh: usize,
+        tie_rows: usize,
+        known_live: &HashSet<String>,
+    ) -> StorageResult<GroupClose> {
+        use crate::types::SortDirection;
+
+        let in_tie = window.in_tie(key);
+        let lacking = window.wanted - window.ordered_before(key);
+        if lacking == 0 {
+            return Ok(GroupClose::Closed(Vec::new()));
+        }
+        if fresh == 0 || unfiltered_group_read_limit(lacking) > SORT_ID_CHUNK {
+            return Ok(GroupClose::Open);
+        }
+        // Rows of the group that hold `lacking` members at the density the
+        // walk met them; `fresh <= tie_rows`, so never fewer than `lacking`.
+        let expected_rows = lacking.saturating_mul(tie_rows).div_ceil(fresh);
+        let mut limit = unfiltered_group_read_limit(expected_rows).min(SORT_ID_CHUNK);
+        let mut live: HashSet<String> = HashSet::new();
+        let mut checked: HashSet<String> = HashSet::new();
+        loop {
+            let (filter, index) = sort_key_group_filter(tenant_id, resource_type, directive, key)?;
+            let opened = search_index
+                .find(filter)
+                .search_deadline()?
+                .projection(doc! { "_id": 0, "resource_id": 1 })
+                .sort(doc! { "resource_id": match window.id_direction {
+                    SortDirection::Ascending => 1,
+                    SortDirection::Descending => -1,
+                } })
+                .hint(Hint::Name(index.to_owned()))
+                .limit(i64::try_from(limit).unwrap_or(i64::MAX))
+                .batch_size(u32::try_from(limit).unwrap_or(u32::MAX))
+                .await;
+            let mut cursor = match opened {
+                Err(error) if search_access::hint_rejected(&error) => {
+                    return Ok(GroupClose::IndexGone);
+                }
+                opened => opened.or_query_error("Failed to read a sort-key group by id")?,
+            };
+            let rows = read_cursor_batch(&mut cursor, limit).await?;
+            let cut = rows.len() >= limit;
+            let mut members: Vec<String> = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if let Ok(id) = row.get_str("resource_id")
+                    && members.last().is_none_or(|previous| previous != id)
+                    && keyed.get(id).is_none_or(|first| *first == group)
+                {
+                    members.push(id.to_owned());
+                }
+            }
+            // Members past the `lacking`-th one known live cannot be among
+            // the first `lacking` live ones: they are not checked.
+            let mut known = 0usize;
+            let mut unchecked: HashSet<String> = HashSet::new();
+            for id in &members {
+                if live.contains(id)
+                    || known_live.contains(id)
+                    || (in_tie && window.tied.contains(id))
+                {
+                    live.insert(id.clone());
+                    known += 1;
+                    if known == lacking {
+                        break;
+                    }
+                } else if !checked.contains(id) {
+                    unchecked.insert(id.clone());
+                }
+            }
+            if !unchecked.is_empty() {
+                live.extend(
+                    self.live_ids_among(db, tenant_id, resource_type, &unchecked)
+                        .await?,
+                );
+                checked.extend(unchecked);
+            }
+            let members: Vec<String> = members
+                .into_iter()
+                .filter(|id| live.contains(id))
+                .take(lacking)
+                .collect();
+            if members.len() == lacking {
+                return Ok(GroupClose::Closed(members));
+            }
+            if !cut || limit >= SORT_ID_CHUNK {
+                return Ok(GroupClose::Open);
+            }
+            limit = SORT_ID_CHUNK;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn param_sorted_filtered_window_over(
+        &self,
+        mut streams: Vec<SortRowStream>,
+        db: &mongodb::Database,
+        tenant_id: &str,
+        query: &SearchQuery,
+        missing_support: &MissingSupport,
+        directive: &crate::types::SortDirective,
+        id_direction: crate::types::SortDirection,
+        offset: usize,
+        take: usize,
+        unfiltered: bool,
+        counted_group: Option<Bson>,
+    ) -> StorageResult<Option<Vec<String>>> {
+        use crate::types::SortDirection;
+
+        let resource_type = query.resource_type.as_str();
+        let search_index = db.collection::<Document>(MongoBackend::SEARCH_INDEX_COLLECTION);
+        let (normal, missing, not_params) = split_parameters(query);
+        let Some(identifier_filters) = self
+            .identifier_filters(&search_index, tenant_id, resource_type, &normal)
+            .await?
+        else {
+            return Ok(Some(Vec::new()));
+        };
+        let checks = SearchChecks {
+            normal,
+            missing,
+            not_params,
+            identifier_filters,
+        };
+
+        let wanted = offset.saturating_add(take);
+        // The filtered walk (#2588) checks search-index membership 512 ids at
+        // a time. The unfiltered walk (#2601) only checks liveness: its
+        // batches follow what the window still needs, from 32 ids for page 1
+        // up to `SORT_ID_CHUNK`, and it reads by id, or gives up on, an
+        // equal-key group it should not walk to its end
+        // (`sort_key_rows_upto`); the filtered walk never does.
+        let mut target = if unfiltered {
+            unfiltered_walk_batch(wanted)
+        } else {
+            CANDIDATE_BATCH_SIZE
+        };
+        // The current equal-key group of the unfiltered walk: its key, the
+        // rows read of it, whether it was counted and can be finished, its
+        // ordinal among the groups met, and how many resources its rows were
+        // the first read for. A first group `unfiltered_first_group_window`
+        // already sized (`counted_group`) starts counted.
+        let mut tie_rows = 0usize;
+        let mut tie_counted = counted_group.is_some();
+        let mut tie_key: Option<Bson> = counted_group;
+        let mut tie_group = 0usize;
+        let mut tie_fresh = 0usize;
+        // A group is read by id (`unfiltered_group_closed_by_id`) only when
+        // the walk reads one stream: a descending date or quantity has its
+        // stream of rows without an end empty from the start.
+        let mut single_stream = unfiltered;
+        if unfiltered {
+            for stream in streams.iter_mut().skip(1) {
+                stream.fill().await?;
+                single_stream &= stream.buffered.is_empty();
+            }
+        }
+        // Every resource a row was read for, matching or not, with the
+        // ordinal of the group of its first row: that row held its key, so
+        // its later rows are skipped.
+        let mut keyed: HashMap<String, usize> = HashMap::new();
+        let mut window = ParamSortWindow::new(wanted, id_direction);
+        let mut complete = false;
+        let mut first_batch = true;
+        while !complete {
+            let first = std::mem::replace(&mut first_batch, false);
+            // Live ids the window still lacks.
+            let need = wanted - window.held();
+            // A window that holds what it needs only waits for its open tie
+            // to close: count that group sooner, when the count can let the
+            // walk read it by id.
+            let probe_rows = if need == 0 && single_stream {
+                UNFILTERED_WALK_FULL_TIE_PROBE_ROWS
+            } else {
+                UNFILTERED_WALK_TIE_PROBE_ROWS
+            };
+            let mut batch: Vec<(String, Bson)> = Vec::with_capacity(target);
+            // The group the walk reads by id, and whether its count put it
+            // past the walk's allowance: `None` when it was not counted, which
+            // it then is only if the read leaves it open.
+            let mut close_by_id: Option<(Bson, Option<bool>)> = None;
+            while batch.len() < target {
+                // The next row would cost a round trip, and the batch holds
+                // what the window lacks.
+                if unfiltered && batch.len() >= need && sort_rows_need_fetch(&streams) {
+                    if need > 0 {
+                        // The walk's first batch checks the rows in hand
+                        // before fetching another cursor batch.
+                        if first {
+                            break;
+                        }
+                    } else if single_stream
+                        && !tie_counted
+                        && let Some(key) = tie_key.as_ref()
+                        && window.in_tie(key)
+                    {
+                        // A full window waits for its open tie: read that
+                        // group by id instead of fetching more of it.
+                        close_by_id = Some((key.clone(), None));
+                        break;
+                    }
+                }
+                match next_sort_row(&mut streams, directive.direction).await? {
+                    Some((id, key)) => {
+                        if unfiltered {
+                            if tie_key
+                                .as_ref()
+                                .is_some_and(|previous| compare_sort_keys(previous, &key).is_eq())
+                            {
+                                tie_rows += 1;
+                            } else {
+                                tie_rows = 1;
+                                tie_key = Some(key.clone());
+                                tie_counted = false;
+                                tie_group += 1;
+                                tie_fresh = 0;
+                            }
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            keyed.entry(id.clone())
+                        {
+                            slot.insert(tie_group);
+                            tie_fresh += 1;
+                            // Once the batch holds what the window lacks, a
+                            // resource with a new key closes the window: stop
+                            // there, so the walk never enters the group that
+                            // follows it.
+                            let closes = unfiltered
+                                && batch.len() >= need
+                                && batch
+                                    .last()
+                                    .map(|(_, previous)| previous)
+                                    .or(window.key.as_ref())
+                                    .is_some_and(|previous| {
+                                        compare_sort_keys(previous, &key).is_ne()
+                                    });
+                            batch.push((id, key));
+                            if closes {
+                                break;
+                            }
+                        }
+                        if unfiltered && !tie_counted && tie_rows >= probe_rows {
+                            break;
+                        }
+                    }
+                    None => {
+                        complete = true;
+                        break;
+                    }
+                }
+            }
+            // A group that reached the probe is counted, and read by id when
+            // the count shows it much longer than the window needs
+            // (`unfiltered_closes_group_by_id`).
+            let lacking = need.saturating_sub(batch.len());
+            if close_by_id.is_none()
+                && unfiltered
+                && !complete
+                && !tie_counted
+                && tie_rows >= probe_rows
+                && let Some(key) = tie_key.as_ref()
+            {
+                tie_counted = true;
+                match self
+                    .unfiltered_tie_count(
+                        &search_index,
+                        tenant_id,
+                        resource_type,
+                        directive,
+                        key,
+                        tie_rows,
+                        lacking,
+                        wanted,
+                        single_stream,
+                    )
+                    .await?
+                {
+                    TieCount::CloseById(exceeds) => {
+                        close_by_id = Some((key.clone(), Some(exceeds)));
+                    }
+                    TieCount::GiveUp => return Ok(None),
+                    TieCount::WalkOn => {}
+                }
+            }
+            if batch.is_empty() && close_by_id.is_none() {
+                if complete {
+                    break;
+                }
+                continue;
+            }
+            // Rows the window would drop whatever their check says are not
+            // checked; the answer is taken before the batch is pushed.
+            let ids: Vec<String> = batch
+                .iter()
+                .filter(|(id, key)| window.may_keep(id, key))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let passing: HashSet<String> = if ids.is_empty() {
+                HashSet::new()
+            } else {
+                self.matching_in_order(
+                    db,
+                    &search_index,
+                    tenant_id,
+                    query,
+                    missing_support,
+                    &checks,
+                    ids,
+                )
+                .await?
+                .into_iter()
+                .collect()
+            };
+            let (held, read) = (window.held(), batch.len());
+            // Before reading a group by id, push only the rows of earlier
+            // keys, which precede it in the batch.
+            let before_group = match &close_by_id {
+                Some((key, _)) => batch
+                    .iter()
+                    .position(|(_, other)| compare_sort_keys(other, key).is_eq())
+                    .unwrap_or(batch.len()),
+                None => batch.len(),
+            };
+            let mut rows = batch.into_iter();
+            for (id, key) in rows.by_ref().take(before_group) {
+                let matches = passing.contains(&id);
+                if window.push(id, key, matches) {
+                    return Ok(Some(
+                        window
+                            .finish()
+                            .into_iter()
+                            .skip(offset)
+                            .take(take)
+                            .collect(),
+                    ));
+                }
+            }
+            if let Some((key, counted)) = close_by_id {
+                match self
+                    .unfiltered_group_closed_by_id(
+                        db,
+                        &search_index,
+                        tenant_id,
+                        resource_type,
+                        directive,
+                        &key,
+                        &window,
+                        &keyed,
+                        tie_group,
+                        tie_fresh,
+                        tie_rows,
+                        &passing,
+                    )
+                    .await?
+                {
+                    GroupClose::Closed(members) => {
+                        return Ok(Some(
+                            window
+                                .closed_with(&key, members)
+                                .into_iter()
+                                .skip(offset)
+                                .take(take)
+                                .collect(),
+                        ));
+                    }
+                    // The walk's index is gone: so would its cursors be.
+                    GroupClose::IndexGone => return Ok(None),
+                    // Not read by id: the walk goes on as before, or gives
+                    // the group to the grouped aggregate as it would have. A
+                    // group read before it was counted is counted now.
+                    GroupClose::Open => {
+                        let exceeds = match counted {
+                            Some(exceeds) => exceeds,
+                            None => {
+                                tie_counted = true;
+                                matches!(
+                                    self.unfiltered_tie_count(
+                                        &search_index,
+                                        tenant_id,
+                                        resource_type,
+                                        directive,
+                                        &key,
+                                        tie_rows,
+                                        lacking,
+                                        wanted,
+                                        false,
+                                    )
+                                    .await?,
+                                    TieCount::GiveUp
+                                )
+                            }
+                        };
+                        if exceeds {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            for (id, key) in rows {
+                let matches = passing.contains(&id);
+                if window.push(id, key, matches) {
+                    return Ok(Some(
+                        window
+                            .finish()
+                            .into_iter()
+                            .skip(offset)
+                            .take(take)
+                            .collect(),
+                    ));
+                }
+            }
+            if unfiltered {
+                // A full window waits for its open tie to close, and a batch
+                // that gave the window less than half its ids met repeated
+                // resources or stale rows: read twice as far each time
+                // instead of 32 ids at a time. Otherwise size the next batch
+                // to what the window still lacks.
+                let need = wanted - window.held();
+                target = if need == 0 || (window.held() - held) * 2 < read {
+                    target.saturating_mul(2)
+                } else {
+                    unfiltered_walk_batch(need)
+                }
+                .clamp(UNFILTERED_WALK_MIN_BATCH, SORT_ID_CHUNK);
+            }
+        }
+        let mut window = window.finish();
+        if window.len() == wanted {
+            return Ok(Some(window.into_iter().skip(offset).take(take).collect()));
+        }
+
+        // Live ids in id order straight from the liveness index's keys
+        // (#2601); the identity index fetched each document for `is_deleted`.
+        let resources = db.collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
+        let live_filter = doc! {
+            "tenant_id": tenant_id,
+            "resource_type": resource_type,
+            "is_deleted": false,
+        };
+        let order = match id_direction {
+            SortDirection::Ascending => 1,
+            SortDirection::Descending => -1,
+        };
+        let mut cursor = with_hint_fallback(liveness_hint(), |hint| {
+            let find = resources
+                .find(live_filter.clone())
+                .projection(doc! { "_id": 0, "id": 1 })
+                .sort(doc! { "id": order })
+                .batch_size(CANDIDATE_BATCH_SIZE as u32);
+            match hint {
+                Some(hint) => find.hint(hint),
+                None => find,
+            }
+        })
+        .await?
+        .or_query_error("Failed to open the unkeyed resource cursor")?;
+        loop {
+            let batch = read_cursor_batch(&mut cursor, CANDIDATE_BATCH_SIZE).await?;
+            let docs_read = batch.len();
+            let unkeyed: Vec<String> = batch
+                .iter()
+                .filter_map(|doc| doc.get_str("id").ok())
+                .filter(|id| !keyed.contains_key(*id))
+                .map(ToString::to_string)
+                .collect();
+            if !unkeyed.is_empty() {
+                let remaining = wanted - window.len();
+                window.extend(
+                    self.matching_in_order(
+                        db,
+                        &search_index,
+                        tenant_id,
+                        query,
+                        missing_support,
+                        &checks,
+                        unkeyed,
+                    )
+                    .await?
+                    .into_iter()
+                    .take(remaining),
+                );
+            }
+            if window.len() >= wanted || docs_read < CANDIDATE_BATCH_SIZE {
+                break;
+            }
+        }
+        Ok(Some(window.into_iter().skip(offset).take(take).collect()))
+    }
+
+    /// The ids of `ids` that satisfy the search, in the order given: its
+    /// search-index conditions, then its resource-level ones and liveness.
+    #[allow(clippy::too_many_arguments)]
+    async fn matching_in_order(
+        &self,
+        db: &mongodb::Database,
+        search_index: &mongodb::Collection<Document>,
+        tenant_id: &str,
+        query: &SearchQuery,
+        missing_support: &MissingSupport,
+        checks: &SearchChecks<'_>,
+        ids: Vec<String>,
+    ) -> StorageResult<Vec<String>> {
+        // Both keyed and keyless callers bound ids before any `$in` is built:
+        // `CANDIDATE_BATCH_SIZE` for a search with conditions, `SORT_ID_CHUNK`
+        // for the unfiltered walk, which only checks liveness.
+        debug_assert!(
+            ids.len() <= CANDIDATE_BATCH_SIZE
+                || (ids.len() <= SORT_ID_CHUNK
+                    && checks.normal.is_empty()
+                    && checks.missing.is_empty()
+                    && checks.not_params.is_empty()
+                    && query.compartment.is_none())
+        );
+        let candidates = self
+            .retain_matching_candidates(
+                db,
+                search_index,
+                tenant_id,
+                &query.resource_type,
+                &checks.normal,
+                &checks.identifier_filters,
+                &checks.missing,
+                &checks.not_params,
+                missing_support,
+                query.compartment.as_ref(),
+                None,
+                ids.iter().cloned().collect(),
+            )
+            .await?;
+        // `build_resource_filter` refuses an id set over the cap, which a
+        // lowered test cap puts below one batch.
+        let candidates: Vec<String> = candidates.into_iter().collect();
+        let mut passing = HashSet::new();
+        for chunk in candidates.chunks(result_id_cap().max(1)) {
+            let chunk: HashSet<String> = chunk.iter().cloned().collect();
+            passing.extend(
+                self.resource_level_ids(
+                    db,
+                    tenant_id,
+                    &query.resource_type,
+                    query,
+                    missing_support,
+                    Some(&chunk),
+                )
+                .await?,
+            );
+        }
+        Ok(ids.into_iter().filter(|id| passing.contains(id)).collect())
+    }
+
+    /// The cursors that read a single sort key's rows in key order, each
+    /// hinted onto the index that orders them. A descending date sorts by the
+    /// end of each range (`sort_key_expression`): rows with an end come from
+    /// `idx_search_date_end`, and rows written before #1391, which have none
+    /// and sort by their start, from the null-end keys of the same index.
+    async fn sort_row_streams(
+        &self,
+        search_index: &mongodb::Collection<Document>,
+        tenant_id: &str,
+        resource_type: &str,
+        directive: &crate::types::SortDirective,
+    ) -> StorageResult<Vec<SortRowStream>> {
+        self.open_sort_row_streams(
+            search_index,
+            tenant_id,
+            resource_type,
+            directive,
+            CANDIDATE_BATCH_SIZE,
+        )
+        .await?
+        .ok_or_else(|| {
+            internal_error(format!(
+                "the sort index for {} is missing",
+                directive.parameter
+            ))
+        })
+    }
+
+    /// [`Self::sort_row_streams`], answering `None` when a hinted index does
+    /// not exist rather than failing. Each cursor reads `batch` rows per round
+    /// trip.
+    ///
+    /// The rows are selected with `<value_field>: {$ne: null}` alone (#2601).
+    /// It excludes a missing field as well as a null one and proves the
+    /// partial index's `$exists: true`, and it can be answered from the index
+    /// key, so the scan is covered (`PROJECTION_COVERED`, no document
+    /// examined). `$exists: true` cannot be answered from a key and made every
+    /// row a fetch of its `search_index` document: on 689,080 Observations,
+    /// 100,021 rows of `-date` took 4.5-9 s fetched and 45-55 ms covered. The
+    /// null-end stream of a descending date (rows written before #1391, with
+    /// no `value_date_end`) still fetches: `value_date_end: null` cannot be
+    /// told from a missing end by the key. It is empty once the date rows
+    /// are reindexed.
+    async fn open_sort_row_streams(
+        &self,
+        search_index: &mongodb::Collection<Document>,
+        tenant_id: &str,
+        resource_type: &str,
+        directive: &crate::types::SortDirective,
+        batch: usize,
+    ) -> StorageResult<Option<Vec<SortRowStream>>> {
+        use crate::types::SortDirection;
+
+        let order = match directive.direction {
+            SortDirection::Ascending => 1,
+            SortDirection::Descending => -1,
+        };
+        let value_field = sort_value_field(directive);
+        let rows = |value_field: &str| {
+            doc! {
+                "tenant_id": tenant_id,
+                "resource_type": resource_type,
+                "param_name": &directive.parameter,
+                value_field: { "$ne": Bson::Null },
+            }
+        };
+        let plans: Vec<(Document, Document, &'static str, &'static str)> = if value_field
+            == "value_quantity_value"
+            && directive.direction == SortDirection::Descending
+        {
+            // #2602: a descending quantity sorts by the interval end. Rows with
+            // a high come from `idx_search_quantity_high`, and rows not yet
+            // backfilled, which sort by their value, from its null-high keys.
+            let mut ended = rows(value_field);
+            ended.insert(VALUE_QUANTITY_HIGH, doc! { "$ne": Bson::Null });
+            let mut open = rows(value_field);
+            open.insert(VALUE_QUANTITY_HIGH, Bson::Null);
+            vec![
+                (
+                    ended,
+                    doc! { VALUE_QUANTITY_HIGH: order },
+                    SEARCH_QUANTITY_HIGH_INDEX,
+                    VALUE_QUANTITY_HIGH,
+                ),
+                (
+                    open,
+                    doc! { VALUE_QUANTITY_HIGH: order, "value_quantity_value": order },
+                    SEARCH_QUANTITY_HIGH_INDEX,
+                    "value_quantity_value",
+                ),
+            ]
+        } else if value_field == "value_date" && directive.direction == SortDirection::Descending {
+            let mut ended = rows(value_field);
+            ended.insert(VALUE_DATE_END, doc! { "$ne": Bson::Null });
+            let mut open = rows(value_field);
+            open.insert(VALUE_DATE_END, Bson::Null);
+            vec![
+                (
+                    ended,
+                    doc! { VALUE_DATE_END: order },
+                    SEARCH_DATE_END_INDEX,
+                    VALUE_DATE_END,
+                ),
+                (
+                    open,
+                    doc! { VALUE_DATE_END: order, "value_date": order },
+                    SEARCH_DATE_END_INDEX,
+                    "value_date",
+                ),
+            ]
+        } else {
+            let index = value_index_led_by(value_field).ok_or_else(|| {
+                internal_error(format!("no search_index index is led by {value_field}"))
+            })?;
+            vec![(
+                rows(value_field),
+                doc! { value_field: order },
+                index,
+                value_field,
+            )]
+        };
+        let mut streams = Vec::with_capacity(plans.len());
+        for (filter, sort, index, key_field) in plans {
+            let opened = search_index
+                .find(filter)
+                .search_deadline()?
+                .projection(doc! { "_id": 0, "resource_id": 1, key_field: 1 })
+                .sort(sort)
+                .hint(Hint::Name(index.to_owned()))
+                .batch_size(u32::try_from(batch).unwrap_or(u32::MAX))
+                .await;
+            let cursor = match opened {
+                Err(error) if search_access::hint_rejected(&error) => return Ok(None),
+                opened => opened.or_query_error("Failed to open a sort-key cursor")?,
+            };
+            streams.push(SortRowStream {
+                cursor,
+                key_field,
+                batch,
+                buffered: VecDeque::new(),
+                exhausted: false,
+            });
+        }
+        Ok(Some(streams))
+    }
+
+    /// How many rows of the sort parameter carry `key`, counted up to
+    /// `allowed + 1`: one covered count on the index the walk reads, bounded
+    /// at `allowed + 1` keys (#2601; 0.13 microseconds a key), so a result
+    /// above `allowed` means "more than `allowed`". A descending date counts
+    /// the rows whose range (or, for a quantity, interval) ends at `key`; rows
+    /// without an end that start at `key` tie with them but are not counted,
+    /// so the answer is a lower bound there, which can only let the walk
+    /// finish a group, never change the page. `None` when the index was
+    /// dropped while running: the caller gives the sort to the grouped
+    /// aggregate or declines its shortcut.
+    async fn sort_key_rows_upto(
+        &self,
+        search_index: &mongodb::Collection<Document>,
+        tenant_id: &str,
+        resource_type: &str,
+        directive: &crate::types::SortDirective,
+        key: &Bson,
+        allowed: usize,
+    ) -> StorageResult<Option<u64>> {
+        let (filter, index) = sort_key_group_filter(tenant_id, resource_type, directive, key)?;
+        let counted = search_index
+            .count_documents(filter)
+            .search_deadline()?
+            .hint(Hint::Name(index.to_owned()))
+            .limit((allowed as u64).saturating_add(1))
+            .await;
+        match counted {
+            Err(error) if search_access::hint_rejected(&error) => Ok(None),
+            counted => Ok(Some(
+                counted.or_query_error("Failed to count an equal-key sort group")?,
+            )),
+        }
+    }
+
+    /// The unfiltered walk's bounded count of the equal-key group of `key`
+    /// it reads (#2601): `tie_rows` rows read of it, `lacking` ids the window
+    /// still needs after the batch, `wanted` in all. Counted up to
+    /// `unfiltered_walk_tie_allowance`, which is above the by-id threshold, so
+    /// the bounded count decides both exactly: `CloseById` when `closable`,
+    /// the group is long enough to read by id and the read could hold what
+    /// the window lacks (`unfiltered_group_read_limit(lacking)` at most
+    /// `SORT_ID_CHUNK`), else `GiveUp` past the allowance (or when the index
+    /// was rejected), else `WalkOn`.
+    #[allow(clippy::too_many_arguments)]
+    async fn unfiltered_tie_count(
+        &self,
+        search_index: &mongodb::Collection<Document>,
+        tenant_id: &str,
+        resource_type: &str,
+        directive: &crate::types::SortDirective,
+        key: &Bson,
+        tie_rows: usize,
+        lacking: usize,
+        wanted: usize,
+        closable: bool,
+    ) -> StorageResult<TieCount> {
+        let allowed = unfiltered_walk_tie_allowance(tie_rows, lacking, wanted);
+        let Some(rows) = self
+            .sort_key_rows_upto(
+                search_index,
+                tenant_id,
+                resource_type,
+                directive,
+                key,
+                allowed,
+            )
+            .await?
+        else {
+            return Ok(TieCount::GiveUp);
+        };
+        let exceeds = rows > allowed as u64;
+        Ok(
+            if closable
+                && unfiltered_closes_group_by_id(rows, tie_rows, lacking)
+                && unfiltered_group_read_limit(lacking) <= SORT_ID_CHUNK
+            {
+                TieCount::CloseById(exceeds)
+            } else if exceeds {
+                TieCount::GiveUp
+            } else {
+                TieCount::WalkOn
+            },
+        )
+    }
+
     async fn matching_resource_ids(
         &self,
         db: &mongodb::Database,
@@ -3871,26 +6305,17 @@ impl MongoBackend {
         )
         .await?;
 
-        let mut normal: Vec<&SearchParameter> = Vec::new();
-        let mut missing: Vec<&SearchParameter> = Vec::new();
-        let mut not_params: Vec<&SearchParameter> = Vec::new();
+        let (normal, missing, not_params) = split_parameters(query);
 
-        for param in &query.parameters {
-            if matches!(param.name.as_str(), "_id" | "_lastUpdated") {
-                continue;
-            }
-            match &param.modifier {
-                Some(SearchModifier::Missing) => missing.push(param),
-                Some(SearchModifier::Not) => not_params.push(param),
-                _ => normal.push(param),
-            }
-        }
-
-        let has_compartment = query
-            .compartment
-            .as_ref()
-            .is_some_and(|c| !c.params.is_empty() && !c.reference.is_empty());
-        let compartment = query.compartment.as_ref().filter(|_| has_compartment);
+        // A compartment that matches nothing makes the overall AND certainly
+        // match nothing, exactly like an empty `_id` seed below, and is answered
+        // the same way. It is never read as "no compartment", which would
+        // widen the search to every resource of the type (#2509). Past that
+        // early return, a `Some` compartment is a real membership.
+        let compartment = query.compartment.as_ref();
+        let has_compartment = compartment.is_some();
+        let membership_matches_nothing =
+            compartment.is_some_and(CompartmentMembership::matches_nothing);
 
         // #1528: a positive `_id` parameter names a finite candidate universe
         // — chains, `_has` and `_list` all resolve to one before `search()`
@@ -3900,7 +6325,7 @@ impl MongoBackend {
         // `_id`", and every branch below falls back to today's behavior
         // unchanged in that case.
         let id_seed = positive_id_seed(query);
-        if id_seed.as_ref().is_some_and(HashSet::is_empty) {
+        if membership_matches_nothing || id_seed.as_ref().is_some_and(HashSet::is_empty) {
             // #1528: an empty seed (e.g. disjoint
             // repeated `_id` params) does make the overall AND certainly
             // match nothing, but short-circuiting here — before any sibling
@@ -3914,6 +6339,13 @@ impl MongoBackend {
             // trip to validate, which isn't worth paying for a query this
             // narrow (an unsatisfiable `_id` AND an unresolvable target is
             // "no results" either way).
+            //
+            // The same holds for a membership that matches nothing (#2509): what
+            // is validated later, past this return, is not reached — the
+            // composite checks of `composite_driver_probe` (an all-`ne`
+            // `InvalidComposite`), and the `:identifier` resolution. Such a
+            // query answers empty rather than 400, exactly as it does beside an
+            // empty `_id` seed.
             for param in &normal {
                 if param.param_type != SearchParamType::Composite
                     && !matches!(param.modifier, Some(SearchModifier::Identifier))
@@ -3980,8 +6412,7 @@ impl MongoBackend {
                     if count < seed.len() as u64 {
                         let members = self
                             .compartment_resource_ids(&search_index, tenant_id, resource_type, comp)
-                            .await?
-                            .unwrap_or_default();
+                            .await?;
                         let confirmed: HashSet<String> =
                             members.into_iter().filter(|id| seed.contains(id)).collect();
                         if confirmed.len() > result_id_cap() {
@@ -4024,30 +6455,23 @@ impl MongoBackend {
                 .await;
         }
 
-        // Reference `:identifier` (#1408) names its targets by their
-        // identifier, which a filter document cannot join on: each such
-        // parameter is resolved to its complete filter here, once, and no
-        // target at all empties the search (parameters are ANDed).
-        let mut identifier_filters: HashMap<usize, Document> = HashMap::new();
-        for (i, param) in normal.iter().enumerate() {
-            if param.param_type == SearchParamType::Reference
-                && matches!(param.modifier, Some(SearchModifier::Identifier))
-            {
-                match self
-                    .resolve_reference_identifier(&search_index, tenant_id, resource_type, param)
-                    .await?
-                {
-                    Some(filter) => identifier_filters.insert(i, filter),
-                    None => return Ok(Some(HashSet::new())),
-                };
-            }
-        }
+        let Some(identifier_filters) = self
+            .identifier_filters(&search_index, tenant_id, resource_type, &normal)
+            .await?
+        else {
+            return Ok(Some(HashSet::new()));
+        };
         let normal_predicate = |i: usize| -> StorageResult<(Document, PredicateAccess)> {
             let filter = match identifier_filters.get(&i) {
                 Some(filter) => filter.clone(),
                 None => self.build_search_index_filter(tenant_id, resource_type, normal[i])?,
             };
-            let access = PredicateAccess::new(&filter, normal[i], self.search_indexes_ready());
+            let access = PredicateAccess::new_with_date_end(
+                &filter,
+                normal[i],
+                self.search_indexes_ready(),
+                self.date_end_index_ready(),
+            );
             Ok((filter, access))
         };
 
@@ -4355,7 +6779,12 @@ impl MongoBackend {
                 Some(filter) => filter.clone(),
                 None => self.build_search_index_filter(tenant_id, resource_type, param)?,
             };
-            let access = PredicateAccess::new(&filter, param, self.search_indexes_ready());
+            let access = PredicateAccess::new_with_date_end(
+                &filter,
+                param,
+                self.search_indexes_ready(),
+                self.date_end_index_ready(),
+            );
             let passing = matching_index_ids(
                 search_index,
                 &candidates,
@@ -4521,10 +6950,14 @@ impl MongoBackend {
         missing_support: &MissingSupport,
         query: &SearchQuery,
     ) -> StorageResult<Option<HashSet<String>>> {
-        let compartment = query
-            .compartment
-            .as_ref()
-            .filter(|c| !c.params.is_empty() && !c.reference.is_empty());
+        let compartment = query.compartment.as_ref();
+        // `matching_resource_ids` answers a membership that matches nothing
+        // before it gets here; this is the backstop for any other caller. The
+        // membership rows would be none, and the walk below would otherwise
+        // fall through to every live resource of the type (#2509).
+        if compartment.is_some_and(CompartmentMembership::matches_nothing) {
+            return Ok(Some(HashSet::new()));
+        }
         let presence_driver = missing.iter().find(|param| {
             !missing_support.is_resource_parameter(param)
                 && !param
@@ -4635,18 +7068,24 @@ impl MongoBackend {
         let mut live = HashSet::new();
         for chunk in sorted.chunks(SORT_ID_CHUNK) {
             let ids: Vec<Bson> = chunk.iter().map(|id| Bson::String((*id).clone())).collect();
-            let cursor = resources
-                .find(doc! {
-                    "tenant_id": tenant_id,
-                    "resource_type": resource_type,
-                    "is_deleted": false,
-                    "id": { "$in": Bson::Array(ids) },
-                })
-                .search_deadline()?
-                .projection(doc! { "_id": 0, "id": 1 })
-                .hint(Hint::Name(RESOURCES_IDENTITY_INDEX.to_owned()))
-                .await
-                .or_query_error("Failed to check candidate liveness")?;
+            let filter = doc! {
+                "tenant_id": tenant_id,
+                "resource_type": resource_type,
+                "is_deleted": false,
+                "id": { "$in": Bson::Array(ids) },
+            };
+            let cursor = with_hint_fallback(liveness_hint(), |hint| {
+                let find = resources
+                    .find(filter.clone())
+                    .projection(doc! { "_id": 0, "id": 1 })
+                    .batch_size(in_reply_rows(chunk.len()));
+                match hint {
+                    Some(hint) => find.hint(hint),
+                    None => find,
+                }
+            })
+            .await?
+            .or_query_error("Failed to check candidate liveness")?;
             live.extend(collect_id_set(cursor, "id").await?);
         }
         Ok(live)
@@ -4658,17 +7097,18 @@ impl MongoBackend {
     /// (mirrors the reference handler): the stored reference must equal the base
     /// reference or carry a `/_history/<vid>` suffix.
     ///
-    /// Returns `Ok(None)` when `comp` carries no params or no reference (no
-    /// restriction to apply), otherwise `Ok(Some(ids))` (possibly empty).
+    /// A `comp` that [matches nothing](CompartmentMembership::matches_nothing)
+    /// has no members, so the answer is the empty set: never "no restriction",
+    /// which a caller would apply by keeping every resource (#2509).
     async fn compartment_resource_ids(
         &self,
         search_index: &mongodb::Collection<Document>,
         tenant_id: &str,
         resource_type: &str,
         comp: &CompartmentMembership,
-    ) -> StorageResult<Option<HashSet<String>>> {
-        if comp.params.is_empty() || comp.reference.is_empty() {
-            return Ok(None);
+    ) -> StorageResult<HashSet<String>> {
+        if comp.matches_nothing() {
+            return Ok(HashSet::new());
         }
 
         let filter = compartment_membership_filter(
@@ -4677,9 +7117,7 @@ impl MongoBackend {
             comp,
             self.references_normalized(),
         );
-        Ok(Some(
-            self.distinct_resource_ids(search_index, filter).await?,
-        ))
+        self.distinct_resource_ids(search_index, filter).await
     }
 
     pub(super) async fn metadata_missing_ids(
@@ -4789,7 +7227,7 @@ impl MongoBackend {
             return Ok(missing_presence_filter(tenant_id, resource_type, param));
         }
 
-        let mut filter = doc! {
+        let filter = doc! {
             "tenant_id": tenant_id,
             "resource_type": resource_type,
             "param_name": &param.name,
@@ -4816,49 +7254,7 @@ impl MongoBackend {
             .map(|value| self.build_index_value_filter(param, value, &targets))
             .collect::<StorageResult<Vec<_>>>()?;
 
-        // #1391: a date value can be several alternatives of its own (`ge`,
-        // `le`, `ne`), and a comma list adds more. MongoDB 5.0 answers an
-        // `$or` nested under the shared tenant/type/param conjuncts by
-        // reading the documents, not as a covered scan; an `$or` at the top,
-        // every arm carrying the scope itself, plans one index scan per arm.
-        // The alternatives and their OR are unchanged; only where they sit.
-        if param.param_type == SearchParamType::Date
-            && (value_filters.len() > 1 || value_filters.iter().any(|f| f.contains_key("$or")))
-        {
-            return Ok(scoped_date_alternatives(&filter, value_filters));
-        }
-
-        if value_filters.len() == 1 {
-            if let Some(single) = value_filters.into_iter().next() {
-                for (key, value) in single {
-                    filter.insert(key, value);
-                }
-            }
-            return Ok(filter);
-        }
-
-        // #1062: FHIR comma-separated values are OR for every parameter type
-        // (https://build.fhir.org/search.html#combining) — Date and Number
-        // used to get `$and` here, which was not merely stricter but wrong
-        // in a way that emptied the whole result. This filter is evaluated
-        // against a single `search_index` document (one value of one
-        // parameter, for one resource), so a disjoint AND can never be
-        // satisfied by any row: `distinct_resource_ids` then returns
-        // nothing, and `matching_resource_ids`'s empty-set short circuit
-        // empties the *entire* search result, not just this parameter. The
-        // AND semantics callers actually want is the *repeated*-parameter
-        // form (`?date=ge2020&date=le2021`), which arrives as separate
-        // `SearchParameter`s and is intersected in `matching_resource_ids` —
-        // unaffected by this change. Behavior change: a range-shaped comma
-        // list (`?date=ge2020,le2021`) widens from "in 2020-2021" to "any
-        // date >= 2020 OR any date <= 2021"; use the repeated form above for
-        // a closed range.
-        filter.insert(
-            "$or",
-            Bson::Array(value_filters.into_iter().map(Bson::Document).collect()),
-        );
-
-        Ok(filter)
+        Ok(scope_value_filters(filter, param.param_type, value_filters))
     }
 
     /// Builds every component's scoped `search_index` filter for a composite
@@ -5707,14 +8103,7 @@ impl MongoBackend {
         // the shapes `build_uri_filter` uses (#1408). Canonical `|version`
         // comparison is not implemented, as on the other backends.
         if matches!(param.modifier.as_ref(), Some(SearchModifier::Below)) {
-            return Ok(doc! {
-                "value_reference": {
-                    "$regex": format!(
-                        "^{}(/|$)",
-                        regex_escape(value.value.trim_end_matches('/'))
-                    )
-                }
-            });
+            return Ok(reference_below_filter(value.value.trim_end_matches('/')));
         }
         if matches!(param.modifier.as_ref(), Some(SearchModifier::Above)) {
             return Ok(doc! {
@@ -5912,9 +8301,10 @@ impl MongoBackend {
         let quantity = crate::search::FhirQuantityValue::parse(&value.value)
             .map_err(|error| invalid_number_value(param, &value.value, &error))?;
 
-        let mut filter = doc! {
-            "value_quantity_value": Self::numeric_condition(value.prefix, &quantity.number)?
-        };
+        // #2602: a row is the closed interval `[value_quantity_value,
+        // value_quantity_high]`; a point row is the case `low = high`.
+        let mut filter =
+            Self::quantity_interval_filter(&quantity.number.interval_predicate(value.prefix));
         if let Some(system) = quantity.system {
             filter.insert("value_quantity_system", system);
         }
@@ -5923,6 +8313,79 @@ impl MongoBackend {
         }
 
         Ok(filter)
+    }
+
+    /// The filter a [`QuantityIntervalPredicate`] makes on the stored interval:
+    /// one group is a flat document (one condition per bound, bounds on the
+    /// same field merged), several groups an `$or` of such documents.
+    ///
+    /// A group with no bound on the lower end (`gt`, `ge`, `eb`, the upper arm
+    /// of `ne`) also gets `value_quantity_value: {$ne: null}` (#2730).
+    /// `idx_search_quantity_v2` and `idx_search_quantity_high` are partial on
+    /// that field existing, and a condition on `value_quantity_high` alone
+    /// does not imply it, so without the guard the planner may use neither
+    /// and reads every row of the resource type. Every quantity row stores
+    /// its lower end (an open one as a finite sentinel), so the guard never
+    /// changes the result. `$ne: null` rather than `$exists`, as the date
+    /// filter does: the planner accepts it as implying the partial filter.
+    fn quantity_interval_filter(predicate: &crate::search::QuantityIntervalPredicate) -> Document {
+        use crate::search::{Cmp, QuantityBound};
+        let group_doc = |group: &[QuantityBound]| {
+            let mut doc = Document::new();
+            let high_field = if group.contains(&QuantityBound::RangeOnly) {
+                QUANTITY_RANGE_HIGH_FIELD
+            } else {
+                VALUE_QUANTITY_HIGH
+            };
+            for bound in group {
+                let (field, cmp, v) = match *bound {
+                    QuantityBound::Low(c, v) => (VALUE_QUANTITY_VALUE, c, v),
+                    QuantityBound::High(c, v) => (high_field, c, v),
+                    // A proper Range (low < high) is the one that carries the
+                    // sparse `value_quantity_range_high`, so the shared
+                    // predicate's `[Low(Lt,a), High(Ge,a), RangeOnly]` group
+                    // is `value < a AND range_high >= a`: its `High` bound
+                    // moves to that field (a `$gte` also implies it exists,
+                    // which is `RangeOnly`) and serves
+                    // `idx_search_quantity_range` with no hint.
+                    QuantityBound::RangeOnly => continue,
+                };
+                let op = match cmp {
+                    Cmp::Lt => "$lt",
+                    Cmp::Le => "$lte",
+                    Cmp::Gt => "$gt",
+                    Cmp::Ge => "$gte",
+                };
+                match doc.get_document_mut(field) {
+                    Ok(existing) => {
+                        existing.insert(op, v);
+                    }
+                    Err(_) => {
+                        doc.insert(field, doc! { op: v });
+                    }
+                }
+            }
+            // Decided from the bounds, not from the built document. A
+            // `RangeOnly` group always has a lower bound and is served by the
+            // range index, which is partial on its own field.
+            let bounds_low = group
+                .iter()
+                .any(|b| matches!(b, QuantityBound::Low(..) | QuantityBound::RangeOnly));
+            if !bounds_low {
+                doc.insert(VALUE_QUANTITY_VALUE, doc! { "$ne": Bson::Null });
+            }
+            doc
+        };
+        match predicate.any_of.as_slice() {
+            [only] => group_doc(only),
+            groups => {
+                let arms: Vec<Bson> = groups
+                    .iter()
+                    .map(|g| Bson::Document(group_doc(g)))
+                    .collect();
+                doc! { "$or": arms }
+            }
+        }
     }
 
     /// Builds a MongoDB filter for a number parameter, comparing against
@@ -5995,6 +8458,34 @@ impl MongoBackend {
         matched_ids: Option<&HashSet<String>>,
         cursor: Option<(&PageCursor, &CursorKeyset)>,
     ) -> StorageResult<Document> {
+        self.build_resource_filter_with(
+            tenant_id,
+            resource_type,
+            query,
+            missing_support,
+            matched_ids,
+            cursor,
+            MissingCondition::Either,
+        )
+    }
+
+    /// [`Self::build_resource_filter`] with the `:missing=true` condition
+    /// chosen by the caller. `MissingCondition::Either` is what every page,
+    /// cursor and candidate check uses and yields the same document as before
+    /// this parameter existed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_resource_filter_with(
+        &self,
+        tenant_id: &str,
+        resource_type: &str,
+        query: &SearchQuery,
+        missing_support: &MissingSupport,
+        matched_ids: Option<&HashSet<String>>,
+        cursor: Option<(&PageCursor, &CursorKeyset)>,
+        missing: MissingCondition,
+    ) -> StorageResult<Document> {
+        let mut stamped_seen: HashSet<&str> = HashSet::new();
+        let mut unstamped_pushed = false;
         let mut conditions = vec![doc! {
             "tenant_id": tenant_id,
             "resource_type": resource_type,
@@ -6025,7 +8516,25 @@ impl MongoBackend {
 
         for param in &query.parameters {
             if missing_support.is_resource_parameter(param) {
-                conditions.push(missing_resource_condition(&param.name));
+                match missing {
+                    MissingCondition::Either => {
+                        conditions.push(missing_resource_condition(&param.name));
+                    }
+                    MissingCondition::Stamped => {
+                        if stamped_seen.insert(param.name.as_str()) {
+                            conditions.push(doc! { "missing_params": param.name.as_str() });
+                        }
+                    }
+                    MissingCondition::Unstamped => {
+                        if !unstamped_pushed {
+                            unstamped_pushed = true;
+                            conditions.push(doc! {
+                                "missing_params": { "$exists": false },
+                                SEARCH_ROWS_PENDING_FIELD: { "$exists": false },
+                            });
+                        }
+                    }
+                }
                 continue;
             }
             match param.name.as_str() {
@@ -6155,8 +8664,9 @@ impl MongoBackend {
 
     /// The keyset predicate for `cursor` over `keyset`'s field, in the
     /// order [`Self::build_sort_document`] produces for the same query:
-    /// the sorted field first, then `id` descending (ascending in previous
-    /// mode) as the tie-break when the field is not `id` itself.
+    /// the sorted field first, then `id` in the same direction as the sorted
+    /// field (mirrored in previous mode) as the tie-break when the field is
+    /// not `id` itself.
     fn build_cursor_condition(
         &self,
         cursor: &PageCursor,
@@ -6208,9 +8718,9 @@ impl MongoBackend {
         // sort direction, flipped when walking back to the previous page.
         let ascending = (keyset.direction == crate::types::SortDirection::Ascending) != previous;
         let field_op = if ascending { "$gt" } else { "$lt" };
-        // `id` is the secondary key in descending order (see
-        // `build_sort_document`), so the tie-break is `$lt` going forward.
-        let id_op = if previous { "$gt" } else { "$lt" };
+        // `id` follows the direction of the sorted field (see
+        // `build_sort_document`), so the tie-break uses the same operator.
+        let id_op = field_op;
 
         let id = cursor.resource_id().to_string();
 
@@ -6218,7 +8728,15 @@ impl MongoBackend {
             return Ok(doc! { field: { field_op: boundary } });
         }
 
+        // The `$or` alone is only a filter: MongoDB then starts the index walk
+        // at the first row of the type and discards everything before the
+        // cursor, so a deep page reads every row ahead of it. The redundant
+        // inclusive bound on the sorted field (every row the `$or` accepts
+        // satisfies it) gives the planner a range to seek to on
+        // `RESOURCES_TYPE_SCAN_INDEX`.
+        let inclusive_op = if ascending { "$gte" } else { "$lte" };
         Ok(doc! {
+            field: { inclusive_op: boundary.clone() },
             "$or": [
                 { field: { field_op: boundary.clone() } },
                 { field: boundary, "id": { id_op: id } }
@@ -6267,8 +8785,14 @@ impl MongoBackend {
             sort.insert(field, dir);
         }
 
+        // The tie-break follows the direction of `last_updated` (already
+        // negated in previous mode) so the order is one that
+        // `RESOURCES_TYPE_SCAN_INDEX` serves forward or backward.
         if !sort.contains_key("id") {
-            sort.insert("id", if previous_mode { 1_i32 } else { -1_i32 });
+            let id_dir =
+                sort.get_i32("last_updated")
+                    .unwrap_or(if previous_mode { 1_i32 } else { -1_i32 });
+            sort.insert("id", id_dir);
         }
 
         Ok(sort)
@@ -7163,6 +9687,184 @@ mod date_filter_tests {
         );
     }
 
+    /// #2602: every prefix of a quantity search is a condition on the stored
+    /// closed interval, and a point row (`high = low`) behaves as before.
+    #[test]
+    fn quantity_prefixes_compare_the_stored_interval() {
+        let backend =
+            MongoBackend::new(crate::backends::mongodb::MongoBackendConfig::default()).unwrap();
+        let filter = |raw: &str| {
+            backend
+                .build_quantity_filter("onset-age", &SearchValue::parse(raw))
+                .unwrap()
+        };
+        let high = |raw: &str| {
+            filter(raw)
+                .get_document("value_quantity_high")
+                .unwrap()
+                .clone()
+        };
+        let low = |raw: &str| {
+            filter(raw)
+                .get_document("value_quantity_value")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(high("gt45"), doc! { "$gt": 45.0 });
+        assert_eq!(high("ge45"), doc! { "$gte": 45.0 });
+        assert_eq!(high("eb45"), doc! { "$lt": 45.0 });
+        assert_eq!(low("lt45"), doc! { "$lt": 45.0 });
+        assert_eq!(low("le45"), doc! { "$lte": 45.0 });
+        assert_eq!(low("sa45"), doc! { "$gt": 45.0 });
+        // `ap`: a point in the window, or a proper Range that starts below it
+        // and reaches it; the second arm is on the sparse range-high field.
+        let ap = filter("ap45");
+        let arms = ap.get_array("$or").unwrap();
+        assert_eq!(arms.len(), 2);
+        let (lo, hi) = crate::search::FhirNumberValue::parse("45")
+            .unwrap()
+            .approx_range();
+        assert_eq!(
+            arms[0].as_document().unwrap(),
+            &doc! { "value_quantity_value": { "$gte": lo, "$lte": hi } }
+        );
+        assert_eq!(
+            arms[1].as_document().unwrap(),
+            &doc! {
+                "value_quantity_value": { "$lt": lo },
+                "value_quantity_range_high": { "$gte": lo },
+            }
+        );
+        let ne = filter("ne45");
+        assert_eq!(ne.get_array("$or").unwrap().len(), 2);
+    }
+
+    /// #2602: `ap` reaches the index as a top-level `$or` whose arms each repeat
+    /// the scope and the system/code, so each arm seeks its own index: the
+    /// point window `idx_search_quantity_v2`, the Range-only arm
+    /// `idx_search_quantity_range` (with no hint).
+    #[test]
+    fn ap_is_a_scoped_top_level_or_with_the_range_arm_on_the_sparse_field() {
+        let backend =
+            MongoBackend::new(crate::backends::mongodb::MongoBackendConfig::default()).unwrap();
+        let param = SearchParameter {
+            name: "onset-age".to_string(),
+            param_type: SearchParamType::Quantity,
+            modifier: None,
+            values: vec![SearchValue::parse("ap45|http://unitsofmeasure.org|a")],
+            chain: vec![],
+            components: vec![],
+        };
+        let filter = backend
+            .build_search_index_filter("t1", "Condition", &param)
+            .unwrap();
+        assert_eq!(filter.keys().collect::<Vec<_>>(), vec!["$or"], "{filter:?}");
+        let (lo, hi) = crate::search::FhirNumberValue::parse("45")
+            .unwrap()
+            .approx_range();
+        let scope = |arm: Document| {
+            let mut full = doc! {
+                "tenant_id": "t1", "resource_type": "Condition", "param_name": "onset-age",
+            };
+            full.extend(arm);
+            full.insert("value_quantity_system", "http://unitsofmeasure.org");
+            full.insert("value_quantity_unit", "a");
+            Bson::Document(full)
+        };
+        assert_eq!(
+            filter.get_array("$or").unwrap(),
+            &vec![
+                scope(doc! { "value_quantity_value": { "$gte": lo, "$lte": hi } }),
+                scope(doc! {
+                    "value_quantity_value": { "$lt": lo },
+                    "value_quantity_range_high": { "$gte": lo },
+                }),
+            ]
+        );
+    }
+
+    /// A Range (low 40, high 50) is found by the filter the way the shared
+    /// predicate says, for every prefix: evaluates the produced documents.
+    #[test]
+    fn quantity_filter_agrees_with_the_shared_interval_predicate() {
+        let eval = |doc: &Document, low: f64, high: f64| -> bool {
+            let group = |d: &Document| {
+                d.iter().all(|(field, cond)| {
+                    let stored = match field.as_str() {
+                        "value_quantity_high" => high,
+                        // Sparse: present only on a proper Range, and a
+                        // condition on an absent field matches nothing.
+                        "value_quantity_range_high" if low < high => high,
+                        "value_quantity_range_high" => return false,
+                        _ => low,
+                    };
+                    cond.as_document().unwrap().iter().all(|(op, v)| {
+                        // The partial-index guard: every stored row has its
+                        // lower end, so it holds for all of them.
+                        if op == "$ne" && *v == Bson::Null {
+                            assert_eq!(field, "value_quantity_value");
+                            return true;
+                        }
+                        let v = v.as_f64().unwrap();
+                        match op.as_str() {
+                            "$lt" => stored < v,
+                            "$lte" => stored <= v,
+                            "$gt" => stored > v,
+                            "$gte" => stored >= v,
+                            other => panic!("{other}"),
+                        }
+                    })
+                })
+            };
+            match doc.get_array("$or") {
+                Ok(arms) => arms.iter().any(|a| group(a.as_document().unwrap())),
+                Err(_) => group(doc),
+            }
+        };
+        let backend =
+            MongoBackend::new(crate::backends::mongodb::MongoBackendConfig::default()).unwrap();
+        for prefix in ["eq", "ne", "gt", "lt", "ge", "le", "sa", "eb", "ap"] {
+            for text in ["35", "40", "45", "50", "55"] {
+                let raw = format!("{prefix}{text}");
+                let filter = backend
+                    .build_quantity_filter("onset-age", &SearchValue::parse(&raw))
+                    .unwrap();
+                let value = SearchValue::parse(&raw);
+                let number = crate::search::FhirQuantityValue::parse(&value.value)
+                    .unwrap()
+                    .number;
+                let expected = number.interval_predicate(value.prefix);
+                for (l, h) in [
+                    (40.0, 50.0),
+                    (45.0, 45.0),
+                    (40.0, 40.0),
+                    (f64::MIN, 10.0),
+                    (60.0, f64::MAX),
+                ] {
+                    assert_eq!(
+                        eval(&filter, l, h),
+                        expected.matches(l, h),
+                        "{raw} [{l},{h}]"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #2602: a descending quantity sort reads the interval end.
+    #[test]
+    fn descending_quantity_sort_reads_the_interval_end() {
+        use crate::types::SortDirection;
+        assert_eq!(
+            sort_key_expression("value_quantity_value", SortDirection::Descending),
+            Bson::Document(doc! { "$ifNull": ["$value_quantity_high", "$value_quantity_value"] })
+        );
+        assert_eq!(
+            sort_key_expression("value_quantity_value", SortDirection::Ascending),
+            Bson::String("$value_quantity_value".to_string())
+        );
+    }
+
     /// Garbage stays an error, not a silent full scan — under every prefix,
     /// and now for values chrono used to be the judge of.
     #[test]
@@ -7268,10 +9970,84 @@ mod date_filter_tests {
             Ok("http://example.org")
         );
         assert_eq!(filter.get_str("value_quantity_unit"), Ok("a|b"));
+        // `gt` on a closed interval bounds the high end (#2602).
         assert_eq!(
-            filter.get_document("value_quantity_value").unwrap(),
+            filter.get_document("value_quantity_high").unwrap(),
             &doc! { "$gt": 5.4 }
         );
+        // ... and names the lower end only through the guard that keeps the
+        // partial quantity indexes usable (#2730).
+        assert_eq!(
+            filter.get_document("value_quantity_value").unwrap(),
+            &doc! { "$ne": Bson::Null }
+        );
+    }
+
+    /// #2730: the rendered filter for each prefix. A group with no bound on
+    /// the lower end carries the non-null guard on `value_quantity_value`, so
+    /// the partial quantity indexes stay eligible; a group that bounds the
+    /// lower end does not get it.
+    #[test]
+    fn quantity_filter_guards_groups_without_a_low_bound() {
+        let backend =
+            MongoBackend::new(crate::backends::mongodb::MongoBackendConfig::default()).unwrap();
+        let filter = |raw: &str| {
+            backend
+                .build_quantity_filter("value-quantity", &SearchValue::parse(raw))
+                .unwrap()
+        };
+        let guard = doc! { "$ne": Bson::Null };
+
+        assert_eq!(
+            filter("gt5"),
+            doc! { "value_quantity_high": { "$gt": 5.0 }, "value_quantity_value": guard.clone() }
+        );
+        assert_eq!(
+            filter("ge5"),
+            doc! { "value_quantity_high": { "$gte": 5.0 }, "value_quantity_value": guard.clone() }
+        );
+        assert_eq!(
+            filter("eb5"),
+            doc! { "value_quantity_high": { "$lt": 5.0 }, "value_quantity_value": guard.clone() }
+        );
+        // `ne`: the low arm is already a bound on the field; only the high
+        // arm needs the guard.
+        assert_eq!(
+            filter("ne5"),
+            doc! { "$or": [
+                { "value_quantity_value": { "$lt": 4.5 } },
+                { "value_quantity_high": { "$gte": 5.5 }, "value_quantity_value": guard.clone() },
+            ]}
+        );
+        // `eq` keeps both ends bounded on both sides, with no guard.
+        assert_eq!(
+            filter("5"),
+            doc! {
+                "value_quantity_value": { "$gte": 4.5, "$lt": 5.5 },
+                "value_quantity_high": { "$lt": 5.5, "$gte": 4.5 },
+            }
+        );
+        // Low-bounded prefixes and both arms of `ap` are unchanged.
+        assert_eq!(
+            filter("lt5"),
+            doc! { "value_quantity_value": { "$lt": 5.0 } }
+        );
+        assert_eq!(
+            filter("le5"),
+            doc! { "value_quantity_value": { "$lte": 5.0 } }
+        );
+        assert_eq!(
+            filter("sa5"),
+            doc! { "value_quantity_value": { "$gt": 5.0 } }
+        );
+        let ap = filter("ap5");
+        for arm in ap.get_array("$or").unwrap() {
+            let low = arm
+                .as_document()
+                .unwrap()
+                .get_document("value_quantity_value");
+            assert!(!low.unwrap().contains_key("$ne"), "{ap:?}");
+        }
     }
 }
 
@@ -7297,6 +10073,50 @@ mod query_support_tests {
         });
 
         assert!(backend.validate_query_support(&query).is_ok());
+    }
+
+    /// `serves_search_param`, which `/metadata` reads, answers `false` for each
+    /// `special` parameter `build_index_value_filter` refuses (#2593): every one
+    /// the enabled specs register, and `_text` and `_content`, which answer
+    /// `501`.
+    #[test]
+    fn serves_search_param_is_false_for_each_special_parameter_the_filter_refuses() {
+        let backend = MongoBackend::new(MongoBackendConfig::default()).unwrap();
+        for code in crate::core::search::special_search_param_codes() {
+            let served = backend.serves_search_param("Location", &code, SearchParamType::Special);
+            assert!(!served, "{code}");
+            let param = SearchParameter {
+                name: code.clone(),
+                param_type: SearchParamType::Special,
+                values: vec![SearchValue::eq("x")],
+                ..Default::default()
+            };
+            let refused = backend
+                .build_index_value_filter(&param, &param.values[0], &[])
+                .unwrap_err();
+            let expected_501 = matches!(code.as_str(), "_text" | "_content");
+            assert!(
+                matches!(
+                    (&refused, expected_501),
+                    (
+                        StorageError::Search(SearchError::TextSearchNotAvailable),
+                        true
+                    ) | (
+                        StorageError::Search(SearchError::UnsupportedParameterType { .. }),
+                        false
+                    )
+                ),
+                "{code}: {refused:?}"
+            );
+        }
+        for param_type in [
+            SearchParamType::String,
+            SearchParamType::Token,
+            SearchParamType::Reference,
+            SearchParamType::Composite,
+        ] {
+            assert!(backend.serves_search_param("Patient", "x", param_type));
+        }
     }
 
     #[test]
@@ -7936,11 +10756,16 @@ mod number_quantity_precision_tests {
             .build_search_index_filter("t1", "Observation", &param)
             .expect("valid filter");
 
-        let bounds = filter
+        // `eq`: the stored interval lies inside the implicit-precision range:
+        // `s <= low` and `high < e` (#2602).
+        let low = filter
             .get_document("value_quantity_value")
             .expect("value_quantity_value condition");
-        assert!((bounds.get_f64("$gte").unwrap() - 59.95).abs() < 1e-9);
-        assert!((bounds.get_f64("$lt").unwrap() - 60.05).abs() < 1e-9);
+        assert!((low.get_f64("$gte").unwrap() - 59.95).abs() < 1e-9);
+        let high = filter
+            .get_document("value_quantity_high")
+            .expect("value_quantity_high condition");
+        assert!((high.get_f64("$lt").unwrap() - 60.05).abs() < 1e-9);
         assert_eq!(filter.get_str("value_quantity_unit").unwrap(), "kg");
     }
 
@@ -8127,13 +10952,23 @@ mod composite_component_filter_tests {
         // satisfy this `$not` -- this pins that the guard is present
         // alongside it, not merged into a single top-level key that a
         // sibling absence could still slip past.
+        // #2602: `ne` on the interval is `low < s OR high >= e`, an `$or`
+        // whose arms each name a quantity field, so a sibling row that lacks
+        // both matches neither arm.
         let predicate = and_arms[1].as_document().expect("typed predicate arm");
+        let arms = predicate.get_array("$or").expect("ne is an $or of bounds");
+        assert_eq!(arms.len(), 2, "{predicate:?}");
         assert!(
-            predicate
-                .get_document("value_quantity_value")
-                .expect("value_quantity_value condition")
-                .contains_key("$not"),
-            "quantity ne must build a $not-wrapped range predicate: {predicate:?}"
+            arms[0]
+                .as_document()
+                .unwrap()
+                .contains_key("value_quantity_value")
+        );
+        assert!(
+            arms[1]
+                .as_document()
+                .unwrap()
+                .contains_key("value_quantity_high")
         );
     }
 
@@ -8297,6 +11132,122 @@ mod reference_filter_tests {
                 .unwrap(),
             doc! { "value_reference": "Patient/123" }
         );
+    }
+
+    /// #2601: the two fields of a normalized bare id go to a root `$or`, each
+    /// arm scoped, so each arm implies its own partial value index; one field
+    /// keeps today's nested shape. Comma lists flatten the same way.
+    #[test]
+    fn normalized_bare_id_filters_put_each_field_in_a_scoped_root_arm() {
+        let backend = backend_with_subject_targets();
+        let targets = vec!["Patient".to_string(), "Group".to_string()];
+        let scope =
+            doc! { "tenant_id": "t1", "resource_type": "Observation", "param_name": "subject" };
+        let values = |param: &SearchParameter, normalized: bool| -> Vec<Document> {
+            param
+                .values
+                .iter()
+                .map(|value| {
+                    backend
+                        .build_reference_filter_for(param, value, &targets, normalized)
+                        .unwrap()
+                })
+                .collect()
+        };
+        let scoped = |param: &SearchParameter, normalized: bool| {
+            scope_value_filters(
+                scope.clone(),
+                SearchParamType::Reference,
+                values(param, normalized),
+            )
+        };
+        let arm = |condition: Document| {
+            let mut arm = scope.clone();
+            arm.extend(condition);
+            Bson::Document(arm)
+        };
+        assert_eq!(
+            scoped(&subject_param("123"), true),
+            doc! { "$or": [
+                arm(doc! { "value_reference": { "$in": ["123", "Patient/123", "Group/123"] } }),
+                arm(doc! { "value_reference_target": { "$in": ["Patient/123", "Group/123"] } }),
+            ] }
+        );
+
+        let mut list = subject_param("123");
+        list.values.push(SearchValue::eq("Patient/456"));
+        assert_eq!(
+            scoped(&list, true),
+            doc! { "$or": [
+                arm(doc! { "value_reference": { "$in": ["123", "Patient/123", "Group/123"] } }),
+                arm(doc! { "value_reference_target": { "$in": ["Patient/123", "Group/123"] } }),
+                arm(doc! { "value_reference": "Patient/456" }),
+            ] }
+        );
+
+        let mut stripped = scope_value_filters(
+            doc! { "tenant_id": "", "resource_type": "", "param_name": "subject" },
+            SearchParamType::Reference,
+            values(&subject_param("123"), true),
+        );
+        strip_index_scope(&mut stripped, SearchParamType::Reference);
+        for arm in or_arms(&stripped) {
+            assert!(!arm.contains_key("tenant_id") && !arm.contains_key("resource_type"));
+            assert_eq!(arm.get_str("param_name"), Ok("subject"));
+        }
+
+        // One field: the scope stays at the top, as before.
+        let mut expected = scope.clone();
+        expected.insert("value_reference", "Patient/123");
+        assert_eq!(scoped(&subject_param("Patient/123"), true), expected);
+        let legacy = scoped(&subject_param("123"), false);
+        assert_eq!(legacy.get_str("param_name"), Ok("subject"));
+        assert!(legacy.contains_key("$or"));
+        // The registry-driven builder still returns the legacy shape here.
+        assert_eq!(
+            backend
+                .build_search_index_filter("t1", "Observation", &subject_param("123"))
+                .unwrap(),
+            legacy
+        );
+    }
+
+    /// #2601: the `:below` range admits every string the regex matches, so
+    /// adding it changes the index bounds and never the matches.
+    #[test]
+    fn reference_below_range_admits_every_regex_match() {
+        let base = "Patient/1.5";
+        let filter = reference_below_filter(base);
+        let condition = filter.get_document("value_reference").unwrap();
+        let (low, high) = (
+            condition.get_str("$gte").unwrap(),
+            condition.get_str("$lt").unwrap(),
+        );
+        let regex = regex::Regex::new(condition.get_str("$regex").unwrap()).unwrap();
+        for candidate in [
+            "Patient/1.5",
+            "Patient/1.5/",
+            "Patient/1.5/_history/2",
+            "Patient/1.5\n",
+            "Patient/1.5-a",
+            "Patient/1.5.6",
+            "Patient/1.50",
+            "Patient/1.5a",
+            "Patient/1x5",
+            "Patient/1",
+            "Patient/1.5/\u{e9}",
+            "Patient/1.4",
+            "Patient/1.6",
+        ] {
+            if regex.is_match(candidate) {
+                assert!(
+                    low <= candidate && candidate < high,
+                    "{candidate:?} matches the regex but not [{low}, {high})"
+                );
+            }
+        }
+        assert!(regex.is_match("Patient/1.5") && regex.is_match("Patient/1.5/_history/2"));
+        assert!(!regex.is_match("Patient/1.5-a") && !regex.is_match("Patient/1x5"));
     }
 
     fn or_arms(filter: &Document) -> Vec<Document> {
@@ -9262,6 +12213,43 @@ mod cursor_keyset_tests {
         }
     }
 
+    /// #2603: the `id` tie-break follows the direction of `last_updated`
+    /// (mirrored for previous pages), so every order is one
+    /// `RESOURCES_TYPE_SCAN_INDEX` serves forward or backward.
+    #[test]
+    fn last_updated_sort_document_id_follows_the_sort_direction() {
+        for (sort, previous, expected) in [
+            (
+                "_lastUpdated",
+                false,
+                doc! { "last_updated": 1_i32, "id": 1_i32 },
+            ),
+            (
+                "_lastUpdated",
+                true,
+                doc! { "last_updated": -1_i32, "id": -1_i32 },
+            ),
+            (
+                "-_lastUpdated",
+                false,
+                doc! { "last_updated": -1_i32, "id": -1_i32 },
+            ),
+            (
+                "-_lastUpdated",
+                true,
+                doc! { "last_updated": 1_i32, "id": 1_i32 },
+            ),
+        ] {
+            let query =
+                SearchQuery::new("Patient").with_sort(crate::types::SortDirective::parse(sort));
+            assert_eq!(
+                backend().build_sort_document(&query, previous).unwrap(),
+                expected,
+                "{sort} previous={previous}"
+            );
+        }
+    }
+
     #[test]
     fn index_cursor_filter_excludes_timestamp_cursors_and_first_pages() {
         let backend = backend();
@@ -9281,8 +12269,8 @@ mod cursor_keyset_tests {
         }
     }
 
-    /// `_lastUpdated` keeps `id` (descending) as the tie-break, in both
-    /// explicit directions and for the default sort.
+    /// `_lastUpdated` uses `id` as the tie-break, in the same direction as
+    /// the sort, for both explicit directions and the default sort.
     #[test]
     fn last_updated_sort_cursor_compares_last_updated_then_id() {
         let r = resource("p-5", "2026-01-02T03:04:05Z");
@@ -9298,7 +12286,7 @@ mod cursor_keyset_tests {
         ));
         assert_eq!(
             backend().build_cursor_condition(&cursor, &default).unwrap(),
-            doc! { "$or": [
+            doc! { "last_updated": { "$lte": ts.clone() }, "$or": [
                 { "last_updated": { "$lt": ts.clone() } },
                 { "last_updated": ts.clone(), "id": { "$lt": "p-5" } }
             ]}
@@ -9315,9 +12303,9 @@ mod cursor_keyset_tests {
         let asc = keyset(&["_lastUpdated"]).unwrap();
         assert_eq!(
             backend().build_cursor_condition(&cursor, &asc).unwrap(),
-            doc! { "$or": [
+            doc! { "last_updated": { "$gte": ts.clone() }, "$or": [
                 { "last_updated": { "$gt": ts.clone() } },
-                { "last_updated": ts.clone(), "id": { "$lt": "p-5" } }
+                { "last_updated": ts.clone(), "id": { "$gt": "p-5" } }
             ]}
         );
 
@@ -9326,9 +12314,9 @@ mod cursor_keyset_tests {
                 .unwrap();
         assert_eq!(
             backend().build_cursor_condition(&prev, &asc).unwrap(),
-            doc! { "$or": [
+            doc! { "last_updated": { "$lte": ts.clone() }, "$or": [
                 { "last_updated": { "$lt": ts.clone() } },
-                { "last_updated": ts, "id": { "$gt": "p-5" } }
+                { "last_updated": ts, "id": { "$lt": "p-5" } }
             ]}
         );
     }
@@ -9640,7 +12628,11 @@ mod modifier_parity_filter_tests {
             subject(SearchModifier::Below, "http://example.org/fhir/"),
             with(
                 envelope("subject"),
-                doc! { "value_reference": { "$regex": "^http://example\\.org/fhir(/|$)" } }
+                doc! { "value_reference": {
+                    "$gte": "http://example.org/fhir",
+                    "$lt": "http://example.org/fhir0",
+                    "$regex": "^http://example\\.org/fhir(/|$)",
+                } }
             )
         );
         let above = subject(SearchModifier::Above, "http://example.org/fhir/Patient/1");
@@ -9775,6 +12767,50 @@ mod modifier_parity_filter_tests {
         assert!(
             compartment_membership_filter("t1", "Observation", &comp, false).contains_key("$or")
         );
+    }
+
+    /// #2509: the filter of a membership that matches nothing names no
+    /// parameter, so no row satisfies it — in both reference forms. An empty
+    /// reference with real parameters would otherwise be an exact match on
+    /// `""`, and no parameters would depend on `$in: []` being what the caller
+    /// built.
+    #[test]
+    fn compartment_filter_of_an_empty_membership_matches_no_row() {
+        for (label, comp) in [
+            (
+                "no params",
+                CompartmentMembership {
+                    params: vec![],
+                    reference: "Patient/p1".to_string(),
+                },
+            ),
+            (
+                "empty reference",
+                CompartmentMembership {
+                    params: vec!["subject".to_string(), "performer".to_string()],
+                    reference: String::new(),
+                },
+            ),
+            // The reference every backend matches on is the stripped one: this
+            // one names nothing, and would otherwise be an exact match on `""`.
+            (
+                "version-only reference",
+                CompartmentMembership {
+                    params: vec!["subject".to_string(), "performer".to_string()],
+                    reference: "/_history/1".to_string(),
+                },
+            ),
+            ("neither", CompartmentMembership::default()),
+        ] {
+            for normalized in [true, false] {
+                let filter = compartment_membership_filter("t1", "Observation", &comp, normalized);
+                assert_eq!(
+                    filter.get_document("param_name").unwrap(),
+                    &doc! { "$in": Bson::Array(Vec::new()) },
+                    "{label} (normalized: {normalized})"
+                );
+            }
+        }
     }
 
     /// Each resolved target is matched exactly or at any version — never as a
@@ -10038,6 +13074,744 @@ mod revinclude_reference_filter_tests {
                 1,
                 "{id} must appear in exactly one chunk"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod build_resource_filter_identity_tests {
+    use super::*;
+    use crate::backends::mongodb::MongoBackendConfig;
+    use crate::types::CursorValue;
+
+    fn backend() -> MongoBackend {
+        MongoBackend::new(MongoBackendConfig::default()).unwrap()
+    }
+
+    fn support() -> MissingSupport {
+        MissingSupport::for_tests(
+            ["specimen", "value-quantity", "value-concept"]
+                .map(|n| (n.to_string(), SearchParamType::Reference)),
+        )
+    }
+
+    fn missing_param(name: &str) -> SearchParameter {
+        plain(
+            name,
+            SearchParamType::Reference,
+            Some(SearchModifier::Missing),
+            &["true"],
+        )
+    }
+
+    fn plain(
+        name: &str,
+        ty: SearchParamType,
+        modifier: Option<SearchModifier>,
+        values: &[&str],
+    ) -> SearchParameter {
+        SearchParameter {
+            name: name.to_string(),
+            param_type: ty,
+            modifier,
+            values: values.iter().map(|v| SearchValue::parse(v)).collect(),
+            chain: vec![],
+            components: vec![],
+        }
+    }
+
+    fn either(name: &str) -> Document {
+        doc! { "$or": [
+            { "missing_params": name },
+            { "missing_params": { "$exists": false }, "search_rows_pending": { "$exists": false } },
+        ] }
+    }
+
+    fn scope() -> Document {
+        doc! { "tenant_id": "t", "resource_type": "Observation", "is_deleted": false }
+    }
+
+    fn and(conditions: Vec<Document>) -> Document {
+        doc! { "$and": Bson::Array(conditions.into_iter().map(Bson::Document).collect()) }
+    }
+
+    fn build(query: &SearchQuery, ids: Option<&HashSet<String>>) -> Document {
+        backend()
+            .build_resource_filter("t", "Observation", query, &support(), ids, None)
+            .expect("filter builds")
+    }
+
+    /// `build_resource_filter` is pinned to literal BSON for the shapes every
+    /// existing caller produces, so the `MissingCondition` refactor cannot
+    /// change a page, cursor or candidate-check filter.
+    #[test]
+    fn wrapper_output_is_byte_identical() {
+        let mut q = SearchQuery::new("Observation");
+        assert_eq!(build(&q, None), scope());
+
+        q = q.with_parameter(missing_param("specimen"));
+        assert_eq!(build(&q, None), and(vec![scope(), either("specimen")]));
+
+        q = q.with_parameter(missing_param("value-quantity"));
+        q = q.with_parameter(missing_param("value-concept"));
+        assert_eq!(
+            build(&q, None),
+            and(vec![
+                scope(),
+                either("specimen"),
+                either("value-quantity"),
+                either("value-concept")
+            ])
+        );
+
+        // Repeated names stay repeated.
+        let rep = SearchQuery::new("Observation")
+            .with_parameter(missing_param("specimen"))
+            .with_parameter(missing_param("specimen"));
+        assert_eq!(
+            build(&rep, None),
+            and(vec![scope(), either("specimen"), either("specimen")])
+        );
+
+        // `_id`: :not with one and several values, plain, :missing both ways.
+        let tok = SearchParamType::Token;
+        let ids = SearchQuery::new("Observation")
+            .with_parameter(plain("_id", tok, Some(SearchModifier::Not), &["a"]))
+            .with_parameter(plain("_id", tok, Some(SearchModifier::Not), &["a", "b"]))
+            .with_parameter(plain("_id", tok, None, &["c"]))
+            .with_parameter(plain("_id", tok, Some(SearchModifier::Missing), &["true"]))
+            .with_parameter(plain("_id", tok, Some(SearchModifier::Missing), &["false"]));
+        assert_eq!(
+            build(&ids, None),
+            and(vec![
+                scope(),
+                doc! { "id": { "$ne": "a" } },
+                doc! { "id": { "$nin": ["a", "b"] } },
+                doc! { "id": "c" },
+                doc! { "id": Bson::Null },
+                doc! { "id": { "$ne": Bson::Null } },
+            ])
+        );
+
+        // `_lastUpdated`: range and list, mixed with a missing parameter.
+        let date = SearchParamType::Date;
+        let lu = SearchQuery::new("Observation")
+            .with_parameter(missing_param("specimen"))
+            .with_parameter(plain("_lastUpdated", date, None, &["ge2019"]))
+            .with_parameter(plain("_lastUpdated", date, None, &["2019", "2021"]));
+        let b = backend();
+        let mut expected = vec![scope(), either("specimen")];
+        for p in &lu.parameters[1..] {
+            expected.extend(b.build_resource_last_updated_conditions(p).unwrap());
+        }
+        assert_eq!(expected.len(), 4);
+        assert!(expected[3].contains_key("$or"));
+        assert_eq!(build(&lu, None), and(expected));
+
+        // Matched ids sit right after the scope, before the parameters.
+        let set: HashSet<String> = ["x".to_string()].into();
+        let with_ids = SearchQuery::new("Observation").with_parameter(missing_param("specimen"));
+        assert_eq!(
+            build(&with_ids, Some(&set)),
+            and(vec![
+                scope(),
+                doc! { "id": { "$in": ["x"] } },
+                either("specimen")
+            ])
+        );
+    }
+
+    #[test]
+    fn wrapper_output_with_cursor_is_byte_identical() {
+        let query = SearchQuery::new("Observation").with_parameter(missing_param("specimen"));
+        let keyset = CursorKeyset::for_query(
+            &SearchQuery::new("Observation").with_sort(crate::types::SortDirective::parse("_id")),
+        )
+        .unwrap();
+        let cursor = PageCursor::new(vec![CursorValue::String("p-5".to_string())], "p-5");
+        let filter = backend()
+            .build_resource_filter(
+                "t",
+                "Observation",
+                &query,
+                &support(),
+                None,
+                Some((&cursor, &keyset)),
+            )
+            .unwrap();
+        assert_eq!(
+            filter,
+            and(vec![
+                scope(),
+                either("specimen"),
+                doc! { "id": { "$gt": "p-5" } }
+            ])
+        );
+    }
+
+    /// The new variants differ from `Either` only in the missing condition.
+    #[test]
+    fn stamped_and_unstamped_variants() {
+        let q = SearchQuery::new("Observation")
+            .with_parameter(missing_param("specimen"))
+            .with_parameter(missing_param("value-quantity"))
+            .with_parameter(missing_param("specimen"))
+            .with_parameter(plain(
+                "_id",
+                SearchParamType::Token,
+                Some(SearchModifier::Not),
+                &["a"],
+            ));
+        let with = |m| {
+            backend()
+                .build_resource_filter_with("t", "Observation", &q, &support(), None, None, m)
+                .unwrap()
+        };
+        assert_eq!(
+            with(MissingCondition::Stamped),
+            and(vec![
+                scope(),
+                doc! { "missing_params": "specimen" },
+                doc! { "missing_params": "value-quantity" },
+                doc! { "id": { "$ne": "a" } },
+            ])
+        );
+        assert_eq!(
+            with(MissingCondition::Unstamped),
+            and(vec![
+                scope(),
+                doc! { "missing_params": { "$exists": false }, "search_rows_pending": { "$exists": false } },
+                doc! { "id": { "$ne": "a" } },
+            ])
+        );
+        assert_eq!(with(MissingCondition::Either), build(&q, None));
+    }
+
+    fn lookups(stages: Vec<Document>) -> SearchFilterPlan {
+        SearchFilterPlan::ResourceLookups {
+            index_filter: None,
+            stages,
+        }
+    }
+
+    fn fallback() -> Vec<Document> {
+        missing_fallback_stages(doc! { "param_name": "specimen" })
+    }
+
+    #[test]
+    fn missing_split_gate_accepts_only_pure_metadata_missing_true() {
+        let sup = support();
+        let tok = SearchParamType::Token;
+        let pure = SearchQuery::new("Observation")
+            .with_parameter(missing_param("specimen"))
+            .with_parameter(plain(
+                "_lastUpdated",
+                SearchParamType::Date,
+                None,
+                &["ge2019"],
+            ))
+            .with_parameter(plain("_id", tok, Some(SearchModifier::Not), &["a"]));
+        let plan = lookups(fallback());
+        assert_eq!(
+            split_missing_stages(Some(&plan), None, &pure, &sup),
+            Some(fallback().as_slice())
+        );
+
+        // No metadata `:missing=true` at all.
+        let none = SearchQuery::new("Observation");
+        assert!(split_missing_stages(Some(&plan), None, &none, &sup).is_none());
+
+        // Mixed criteria keep the single aggregation.
+        let not =
+            pure.clone()
+                .with_parameter(plain("code", tok, Some(SearchModifier::Not), &["c1"]));
+        assert!(split_missing_stages(Some(&plan), None, &not, &sup).is_none());
+        let absent_false = pure.clone().with_parameter(plain(
+            "value-quantity",
+            SearchParamType::Reference,
+            Some(SearchModifier::Missing),
+            &["false"],
+        ));
+        assert!(split_missing_stages(Some(&plan), None, &absent_false, &sup).is_none());
+        let unsupported = pure.clone().with_parameter(plain(
+            "encounter",
+            SearchParamType::Reference,
+            Some(SearchModifier::Missing),
+            &["true"],
+        ));
+        assert!(split_missing_stages(Some(&plan), None, &unsupported, &sup).is_none());
+
+        // Other plans, a driver, or a materialized id set.
+        assert!(split_missing_stages(None, None, &pure, &sup).is_none());
+        let ids_plan = SearchFilterPlan::CandidateIds(vec!["a".into()]);
+        assert!(split_missing_stages(Some(&ids_plan), None, &pure, &sup).is_none());
+        let set: HashSet<String> = ["x".to_string()].into();
+        assert!(split_missing_stages(Some(&plan), Some(&set), &pure, &sup).is_none());
+    }
+
+    #[test]
+    fn missing_split_pipelines_have_the_two_shapes() {
+        let q = SearchQuery::new("Observation")
+            .with_parameter(missing_param("specimen"))
+            .with_parameter(missing_param("specimen"));
+        let with = |m| {
+            backend()
+                .build_resource_filter_with("t", "Observation", &q, &support(), None, None, m)
+                .unwrap()
+        };
+        let (stamped, unstamped) = split_missing_pipelines(
+            with(MissingCondition::Stamped),
+            with(MissingCondition::Unstamped),
+            fallback(),
+        );
+
+        // Stamped: bare match and count; equality once, no `$or`, no pending
+        // marker, no lookup.
+        assert_eq!(
+            stamped,
+            vec![
+                doc! { "$match": and(vec![scope(), doc! { "missing_params": "specimen" }]) },
+                doc! { "$count": "total" },
+            ]
+        );
+        let text = format!("{stamped:?}");
+        assert!(!text.contains("$or") && !text.contains("search_rows_pending"));
+        assert!(!text.contains("$lookup"));
+
+        // Unstamped: absence and no pending marker, the plan's stages
+        // unchanged, then the count.
+        let mut expected = vec![doc! { "$match": and(vec![scope(), doc! {
+            "missing_params": { "$exists": false },
+            "search_rows_pending": { "$exists": false },
+        }]) }];
+        expected.extend(fallback());
+        expected.push(doc! { "$count": "total" });
+        assert_eq!(unstamped, expected);
+    }
+
+    /// The population the split totals watch is the unstamped side's filter
+    /// with exactly its unstamped conjunct replaced by `missing_params: null`:
+    /// scope, `_id` and `_lastUpdated` kept, no pending marker, no `$or`, no
+    /// lookup. A filter without that conjunct (or with two) has none.
+    #[test]
+    fn unstamped_population_is_the_unstamped_filter_without_the_marker() {
+        let q = SearchQuery::new("Observation")
+            .with_parameter(missing_param("specimen"))
+            .with_parameter(missing_param("value-quantity"))
+            .with_parameter(plain(
+                "_lastUpdated",
+                SearchParamType::Date,
+                None,
+                &["lt2020"],
+            ))
+            .with_parameter(plain(
+                "_id",
+                SearchParamType::Token,
+                Some(SearchModifier::Not),
+                &["a"],
+            ));
+        let with = |m| {
+            backend()
+                .build_resource_filter_with("t", "Observation", &q, &support(), None, None, m)
+                .unwrap()
+        };
+        let unstamped = with(MissingCondition::Unstamped);
+        let mut conditions = unstamped.get_array("$and").unwrap().clone();
+        assert_eq!(
+            conditions[1],
+            Bson::Document(doc! {
+                "missing_params": { "$exists": false },
+                "search_rows_pending": { "$exists": false },
+            })
+        );
+        conditions[1] = Bson::Document(doc! { "missing_params": Bson::Null });
+        assert!(conditions.len() >= 4, "{conditions:?}");
+        assert_eq!(
+            unstamped_population_pipeline(&unstamped),
+            Some(vec![
+                doc! { "$match": { "$and": conditions } },
+                doc! { "$count": "total" },
+            ])
+        );
+        let text = format!("{:?}", unstamped_population_pipeline(&unstamped));
+        assert!(!text.contains("search_rows_pending") && !text.contains("$lookup"));
+        assert!(!text.contains("$or"));
+
+        assert_eq!(
+            unstamped_population_pipeline(&with(MissingCondition::Stamped)),
+            None
+        );
+        assert_eq!(
+            unstamped_population_pipeline(&with(MissingCondition::Either)),
+            None
+        );
+        let mut doubled = unstamped.clone();
+        let extra = doubled.get_array("$and").unwrap()[1].clone();
+        doubled.get_array_mut("$and").unwrap().push(extra);
+        assert_eq!(unstamped_population_pipeline(&doubled), None);
+    }
+
+    /// Stage 2: the gate accepts a metadata `:missing=true` with `:not`, a
+    /// supported `:missing=false` and an unsupported `:missing=true`, reads
+    /// each criterion's filter from the planner's own stages in query order,
+    /// and fails closed on any other parameter or any stage it does not
+    /// recognise.
+    #[test]
+    fn missing_checks_gate_parses_only_the_planner_stages() {
+        use search_plan::{RowCheck, criterion_lookup_stages};
+        let sup = support();
+        let tok = SearchParamType::Token;
+        let reference = SearchParamType::Reference;
+        let not_code = plain("code", tok, Some(SearchModifier::Not), &["c1"]);
+        let present = plain(
+            "value-quantity",
+            reference,
+            Some(SearchModifier::Missing),
+            &["false"],
+        );
+        let unsupported = plain(
+            "encounter",
+            reference,
+            Some(SearchModifier::Missing),
+            &["true"],
+        );
+        let not_filter = doc! { "param_name": "code", "value_token_code": "c1" };
+        let present_filter = doc! { "param_name": "value-quantity" };
+        let unsupported_filter = doc! { "param_name": "encounter" };
+        let query = SearchQuery::new("Observation")
+            .with_parameter(missing_param("specimen"))
+            .with_parameter(not_code.clone())
+            .with_parameter(plain(
+                "_lastUpdated",
+                SearchParamType::Date,
+                None,
+                &["ge2019"],
+            ))
+            .with_parameter(present.clone())
+            .with_parameter(unsupported.clone());
+        let mut stages = fallback();
+        stages.extend(criterion_lookup_stages(not_filter.clone(), true));
+        stages.extend(criterion_lookup_stages(present_filter.clone(), false));
+        stages.extend(criterion_lookup_stages(unsupported_filter.clone(), true));
+        let parsed = split_missing_checks(Some(&lookups(stages.clone())), None, &query, &sup)
+            .expect("mixed total accepted");
+        assert_eq!(
+            parsed.checks,
+            vec![
+                (not_filter.clone(), RowCheck::Exclude),
+                (present_filter.clone(), RowCheck::Require),
+                (unsupported_filter.clone(), RowCheck::Exclude),
+            ]
+        );
+        assert_eq!(parsed.stages, stages);
+        let accepted = |query: &SearchQuery, stages: Vec<Document>| {
+            split_missing_checks(Some(&lookups(stages)), None, query, &sup).is_some()
+        };
+        let mixed = |param: SearchParameter| {
+            SearchQuery::new("Observation")
+                .with_parameter(missing_param("specimen"))
+                .with_parameter(param)
+        };
+        let with = |filter: &Document, exclude: bool| {
+            let mut stages = fallback();
+            stages.extend(criterion_lookup_stages(filter.clone(), exclude));
+            stages
+        };
+        assert!(accepted(&mixed(not_code.clone()), with(&not_filter, true)));
+
+        // Pure Stage 1 shape, and criteria without a metadata `:missing=true`.
+        let pure = SearchQuery::new("Observation").with_parameter(missing_param("specimen"));
+        assert!(!accepted(&pure, fallback()));
+        let only_not = SearchQuery::new("Observation").with_parameter(not_code.clone());
+        assert!(!accepted(
+            &only_not,
+            criterion_lookup_stages(not_filter.clone(), true)
+        ));
+        // Other parameters keep the single aggregation.
+        let positive = plain("code", tok, None, &["c1"]);
+        assert!(!accepted(&mixed(positive), with(&not_filter, false)));
+        let mut composite = plain(
+            "code-value-quantity",
+            SearchParamType::Composite,
+            Some(SearchModifier::Missing),
+            &["true"],
+        );
+        assert!(!accepted(
+            &mixed(composite.clone()),
+            with(&not_filter, true)
+        ));
+        composite.modifier = Some(SearchModifier::Not);
+        assert!(!accepted(&mixed(composite), with(&not_filter, true)));
+        let mut chained = not_code.clone();
+        chained.chain = vec![crate::types::ChainedParameter {
+            reference_param: "subject".into(),
+            target_type: None,
+            target_param: "name".into(),
+            has: None,
+        }];
+        assert!(!accepted(&mixed(chained), with(&not_filter, true)));
+        let tag = plain("_tag", tok, Some(SearchModifier::Not), &["c1"]);
+        assert!(!accepted(&mixed(tag), with(&not_filter, true)));
+        let two_values = plain(
+            "value-quantity",
+            reference,
+            Some(SearchModifier::Missing),
+            &["false", "true"],
+        );
+        assert!(!accepted(&mixed(two_values), with(&present_filter, false)));
+        let mut versioned = mixed(not_code.clone());
+        versioned.fhir_version = Some(helios_fhir::FhirVersion::default());
+        assert!(!accepted(&versioned, with(&not_filter, true)));
+        // A driver, a materialized id set.
+        let driven = SearchFilterPlan::ResourceLookups {
+            index_filter: Some(not_filter.clone().into()),
+            stages: with(&not_filter, true),
+        };
+        assert!(
+            split_missing_checks(Some(&driven), None, &mixed(not_code.clone()), &sup).is_none()
+        );
+        let set: HashSet<String> = ["x".to_string()].into();
+        assert!(
+            split_missing_checks(
+                Some(&lookups(with(&not_filter, true))),
+                Some(&set),
+                &mixed(not_code.clone()),
+                &sup
+            )
+            .is_none()
+        );
+        // Stages that are not exactly the planner's, in query order.
+        assert!(!accepted(
+            &mixed(not_code.clone()),
+            with(&not_filter, false)
+        ));
+        assert!(!accepted(&mixed(not_code.clone()), fallback()));
+        let mut reordered = criterion_lookup_stages(not_filter.clone(), true);
+        reordered.extend(fallback());
+        assert!(!accepted(&mixed(not_code.clone()), reordered));
+        let mut extra = with(&not_filter, true);
+        extra[3]
+            .get_document_mut("$lookup")
+            .unwrap()
+            .insert("localField", "id");
+        assert!(!accepted(&mixed(not_code.clone()), extra));
+        let mut doubled = with(&not_filter, true);
+        doubled.extend(criterion_lookup_stages(not_filter.clone(), true));
+        assert!(!accepted(&mixed(not_code), doubled));
+    }
+
+    /// Both counts carry the hint, and it is the missing-params index.
+    #[test]
+    fn missing_split_hint_is_the_missing_params_index() {
+        assert!(matches!(
+            missing_split_hint(),
+            Hint::Name(name) if name == "idx_resources_missing_params"
+        ));
+    }
+
+    /// The split counts read only from the primary: no read preference or
+    /// `primary` splits; every other mode (with or without options) and a
+    /// predicate keep the single command.
+    #[test]
+    fn split_counts_read_only_from_the_primary() {
+        use mongodb::options::ReadPreferenceOptions;
+        let options = || {
+            Some(
+                ReadPreferenceOptions::builder()
+                    .max_staleness(std::time::Duration::from_secs(90))
+                    .build(),
+            )
+        };
+        let read = |preference| Some(SelectionCriteria::ReadPreference(preference));
+        assert!(reads_from_primary(None));
+        assert!(reads_from_primary(read(ReadPreference::Primary).as_ref()));
+        for (label, criteria) in [
+            (
+                "primaryPreferred",
+                read(ReadPreference::PrimaryPreferred { options: None }),
+            ),
+            (
+                "primaryPreferred+options",
+                read(ReadPreference::PrimaryPreferred { options: options() }),
+            ),
+            (
+                "secondary",
+                read(ReadPreference::Secondary { options: None }),
+            ),
+            (
+                "secondary+options",
+                read(ReadPreference::Secondary { options: options() }),
+            ),
+            (
+                "secondaryPreferred",
+                read(ReadPreference::SecondaryPreferred { options: None }),
+            ),
+            (
+                "secondaryPreferred+options",
+                read(ReadPreference::SecondaryPreferred { options: options() }),
+            ),
+            ("nearest", read(ReadPreference::Nearest { options: None })),
+            (
+                "nearest+options",
+                read(ReadPreference::Nearest { options: options() }),
+            ),
+            (
+                "predicate",
+                Some(SelectionCriteria::Predicate(std::sync::Arc::new(|_| true))),
+            ),
+        ] {
+            assert!(!reads_from_primary(criteria.as_ref()), "{label}");
+        }
+    }
+}
+
+/// #2601: `resource_level_ids` hints `idx_resources_live_id` only for a filter
+/// that is the scope and the chosen ids. With another resource-level
+/// predicate the hinted read fetched every candidate document to test it
+/// (`code=X&_lastUpdated=gt..&_sort=-date`: 0 to 119,746 documents), where
+/// the planner answers from another index. Pinned on the filters
+/// `build_resource_filter` builds, without a live MongoDB.
+#[cfg(test)]
+mod resource_level_ids_hint_tests {
+    use super::*;
+    use crate::backends::mongodb::MongoBackendConfig;
+
+    fn param(
+        name: &str,
+        param_type: SearchParamType,
+        modifier: Option<SearchModifier>,
+        value: &str,
+    ) -> SearchParameter {
+        SearchParameter {
+            name: name.to_string(),
+            param_type,
+            modifier,
+            values: vec![SearchValue::parse(value)],
+            chain: vec![],
+            components: vec![],
+        }
+    }
+
+    fn code() -> SearchParameter {
+        param("code", SearchParamType::Token, None, "8867-4")
+    }
+
+    fn value_concept_missing(value: &str) -> SearchParameter {
+        param(
+            "value-concept",
+            SearchParamType::Token,
+            Some(SearchModifier::Missing),
+            value,
+        )
+    }
+
+    /// The hint for `query`, with the ids `ids` to check.
+    fn hint(query: &SearchQuery, ids: Option<&HashSet<String>>) -> Option<Hint> {
+        let missing_support = MissingSupport {
+            indexed: HashSet::from([("value-concept".to_string(), SearchParamType::Token)]),
+        };
+        let backend = MongoBackend::new(MongoBackendConfig::default()).unwrap();
+        let filter = backend
+            .build_resource_filter("t", "Observation", query, &missing_support, ids, None)
+            .expect("filter should build");
+        resource_level_ids_hint(&filter, ids)
+    }
+
+    #[test]
+    fn scope_and_ids_take_the_liveness_index() {
+        let ids = HashSet::from(["a".to_string(), "b".to_string()]);
+        let none = HashSet::new();
+        for (label, query) in [
+            ("no parameters", SearchQuery::new("Observation")),
+            // Search-index parameters add nothing to the resources filter.
+            (
+                "search-index parameter",
+                SearchQuery::new("Observation").with_parameter(code()),
+            ),
+            // `:missing=false` is answered from the search index too.
+            (
+                ":missing=false",
+                SearchQuery::new("Observation").with_parameter(value_concept_missing("false")),
+            ),
+        ] {
+            assert_eq!(hint(&query, Some(&ids)), liveness_hint(), "{label}");
+            assert_eq!(
+                hint(&query, Some(&none)),
+                liveness_hint(),
+                "{label}, no ids"
+            );
+        }
+    }
+
+    #[test]
+    fn another_resource_level_predicate_leaves_the_index_to_mongodb() {
+        let ids = HashSet::from(["a".to_string(), "b".to_string()]);
+        let with = |extra: SearchParameter| {
+            SearchQuery::new("Observation")
+                .with_parameter(code())
+                .with_parameter(extra)
+        };
+        for (label, query) in [
+            (
+                "_lastUpdated",
+                with(param(
+                    "_lastUpdated",
+                    SearchParamType::Date,
+                    None,
+                    "gt2026-11-25",
+                )),
+            ),
+            (
+                "_lastUpdated range",
+                with(param(
+                    "_lastUpdated",
+                    SearchParamType::Date,
+                    None,
+                    "ge2026-11-20",
+                ))
+                .with_parameter(param(
+                    "_lastUpdated",
+                    SearchParamType::Date,
+                    None,
+                    "lt2026-11-25",
+                )),
+            ),
+            ("_id", with(param("_id", SearchParamType::Token, None, "a"))),
+            (
+                "_id:missing",
+                with(param(
+                    "_id",
+                    SearchParamType::Token,
+                    Some(SearchModifier::Missing),
+                    "false",
+                )),
+            ),
+            (
+                "stored version",
+                SearchQuery::new("Observation")
+                    .with_parameter(code())
+                    .with_fhir_version(FhirVersion::R4),
+            ),
+            (":missing=true", with(value_concept_missing("true"))),
+        ] {
+            assert_eq!(hint(&query, Some(&ids)), None, "{label}");
+        }
+    }
+
+    /// Without ids there is nothing to check: no hint, although scope and
+    /// one `_lastUpdated` condition are also a two-clause `$and`.
+    #[test]
+    fn no_ids_take_no_hint() {
+        for query in [
+            SearchQuery::new("Observation"),
+            SearchQuery::new("Observation").with_parameter(param(
+                "_lastUpdated",
+                SearchParamType::Date,
+                None,
+                "gt2026-11-25",
+            )),
+        ] {
+            assert_eq!(hint(&query, None), None, "{query:?}");
         }
     }
 }

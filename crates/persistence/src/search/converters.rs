@@ -47,9 +47,13 @@ pub enum IndexValue {
     Token {
         /// Code system URI (e.g., "http://loinc.org").
         system: Option<String>,
-        /// Code value.
+        /// Code value. Empty for display-only text (`CodeableConcept.text`, or
+        /// the display of a Coding that has nothing else), and for an
+        /// Identifier with a system and no value or a Coding with a system and
+        /// no code, which only `[system]|` matches (#2965).
         code: String,
-        /// Display text (Coding.display or CodeableConcept.text) for :text modifier.
+        /// Display text (Coding.display, CodeableConcept.text or
+        /// Identifier.type.text) for :text modifier.
         display: Option<String>,
         /// Identifier type system (for :of-type modifier).
         identifier_type_system: Option<String>,
@@ -84,6 +88,10 @@ pub enum IndexValue {
         system: Option<String>,
         /// Unit code (e.g., "kg").
         code: Option<String>,
+        /// Upper bound of the interval the row covers (#2602). `value` is
+        /// the lower bound; a `Quantity`/`Age` is a point.
+        #[serde(default)]
+        high: QuantityHigh,
     },
 
     /// Reference to another resource.
@@ -108,10 +116,16 @@ pub enum IndexValue {
 /// [`super::date_value::indexed_range`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DateEnd {
-    /// A point value (`date`, `dateTime`, `instant`): the range is one unit of
-    /// its own precision, so `2020-06` ends on July 1st.
+    /// A `date` or `dateTime`: the range is one unit of its own precision, so
+    /// `2020-06` ends on July 1st.
     #[default]
     Precision,
+    /// An `instant`: a point, "an interval with an effective width of 0"
+    /// (<https://hl7.org/fhir/R4/search.html#date>), whatever precision it is
+    /// written to. The range is one unit of the backend's storage resolution,
+    /// so `10:00:00Z` ends at `10:00:00.001` on a millisecond backend, not at
+    /// `10:00:01` (#2962).
+    Point,
     /// The `end` of a `Period`, as written; the range ends where the range of
     /// that value does, so `end: "2020-06"` also ends on July 1st.
     At(String),
@@ -119,7 +133,41 @@ pub enum DateEnd {
     Open,
 }
 
+/// Where the interval of an [`IndexValue::Quantity`] ends (#2602). The lower
+/// bound is the row's `value`; a `Range` without `low` stores
+/// [`super::range::QUANTITY_OPEN_LOW`] there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum QuantityHigh {
+    /// A point value (`Quantity`, `Age`, ...): high equals `value`.
+    #[default]
+    Point,
+    /// The `high` of a `Range`.
+    At(f64),
+    /// A `Range` without `high`: open above.
+    Open,
+}
+
+impl QuantityHigh {
+    /// The stored upper bound for a row whose lower bound is `value`.
+    pub fn resolve(self, value: f64) -> f64 {
+        match self {
+            QuantityHigh::Point => value,
+            QuantityHigh::At(h) => h,
+            QuantityHigh::Open => super::range::QUANTITY_OPEN_HIGH,
+        }
+    }
+}
+
 impl IndexValue {
+    /// The closed interval `(low, high)` an [`IndexValue::Quantity`] covers,
+    /// with open sides as the finite sentinels. `None` for other variants.
+    pub fn indexed_quantity_range(&self) -> Option<(f64, f64)> {
+        match self {
+            IndexValue::Quantity { value, high, .. } => Some((*value, high.resolve(*value))),
+            _ => None,
+        }
+    }
+
     /// Creates a string index value.
     pub fn string(s: impl Into<String>) -> Self {
         IndexValue::String(s.into())
@@ -196,8 +244,8 @@ impl IndexValue {
         }
     }
 
-    /// Creates a date index value for a point (`date`, `dateTime`,
-    /// `instant`), whose range is one unit of its own precision.
+    /// Creates a date index value for a `date` or `dateTime`, whose range is
+    /// one unit of its own precision.
     pub fn date(value: impl Into<String>) -> Self {
         let value = value.into();
         let precision = DatePrecision::from_date_string(&value);
@@ -205,6 +253,36 @@ impl IndexValue {
             value,
             precision,
             end: DateEnd::Precision,
+        }
+    }
+
+    /// Creates a date index value for an `instant`: the point
+    /// [`DateEnd::Point`] (#2962).
+    ///
+    /// An `instant` "SHALL" be written at least to the second
+    /// (<https://hl7.org/fhir/R4/datatypes.html#instant>). A value written
+    /// more coarsely is not a valid `instant`, so it keeps the range of what
+    /// it does say, as [`Self::date`] gives it: `2020-01-01` is still the whole
+    /// day.
+    pub fn instant(value: impl Into<String>) -> Self {
+        Self::date(value).into_instant()
+    }
+
+    /// This value read as an `instant` (see [`Self::instant`]): a `date` value
+    /// with second or finer precision becomes a point. Anything else is
+    /// returned unchanged.
+    pub fn into_instant(self) -> Self {
+        match self {
+            IndexValue::Date {
+                value,
+                precision: precision @ (DatePrecision::Second | DatePrecision::Millisecond),
+                end: DateEnd::Precision,
+            } => IndexValue::Date {
+                value,
+                precision,
+                end: DateEnd::Point,
+            },
+            other => other,
         }
     }
 
@@ -235,6 +313,7 @@ impl IndexValue {
             unit: unit.clone(),
             system,
             code: unit,
+            high: QuantityHigh::Point,
         }
     }
 
@@ -460,6 +539,16 @@ impl ValueConverter {
                         .map(String::from);
                     if !code.is_empty() {
                         results.push(IndexValue::token_with_display(system, code, display));
+                    } else if let Some(system) = named_system(obj) {
+                        // `"code": ""` reaches here only through the storage
+                        // API: every REST write path drops empty strings
+                        // (#2554). `[system]|` matches the Coding by its
+                        // system alone (#2965).
+                        results.push(IndexValue::token_with_display(Some(system), "", display));
+                    } else if let Some(display) = named_display(obj) {
+                        // Only a display: nothing for a code or system search
+                        // to match, but `:text` searches `Coding.display`.
+                        results.push(IndexValue::token_display_only(display));
                     }
                 }
 
@@ -467,11 +556,18 @@ impl ValueConverter {
                 if let Some(coding) = obj.get("coding").and_then(|v| v.as_array()) {
                     let first_coding_row = results.len();
                     for c in coding {
+                        let display = c.get("display").and_then(|v| v.as_str()).map(String::from);
                         if let Some(code) = c.get("code").and_then(|v| v.as_str()) {
                             let system = c.get("system").and_then(|v| v.as_str()).map(String::from);
-                            let display =
-                                c.get("display").and_then(|v| v.as_str()).map(String::from);
                             results.push(IndexValue::token_with_display(system, code, display));
+                        } else if let Some(system) = c.as_object().and_then(named_system) {
+                            // A Coding with a system and no code matches
+                            // `[system]|` (#2965).
+                            results.push(IndexValue::token_with_display(Some(system), "", display));
+                        } else if let Some(display) = c.as_object().and_then(named_display) {
+                            // A Coding with only a display: `:text` searches
+                            // `Coding.display` (search.html#token).
+                            results.push(IndexValue::token_display_only(display));
                         }
                     }
                     // Also index CodeableConcept.text for :text modifier searches —
@@ -485,8 +581,10 @@ impl ValueConverter {
                     }
                 }
 
-                // Identifier (has value, may have system and type)
-                if obj.contains_key("value")
+                // Identifier (has a value or a system, may have type). A bare
+                // Coding with a system and no `code` key and a ContactPoint
+                // have the same shape and land here too.
+                if (obj.contains_key("value") || obj.contains_key("system"))
                     && !obj.contains_key("code")
                     && !obj.contains_key("coding")
                 {
@@ -515,30 +613,68 @@ impl ValueConverter {
                             )
                         })
                         .unwrap_or((None, None));
+                    // `:text` on an Identifier searches `Identifier.type.text`
+                    // (search.html#token), so the row carries it as its
+                    // display.
+                    let type_text = obj
+                        .get("type")
+                        .and_then(|t| t.get("text"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
 
-                    if !value.is_empty() {
-                        results.push(IndexValue::identifier_with_type(
+                    if system.as_deref().is_some_and(is_contact_point_system) {
+                        // A ContactPoint: "the URI portion ([system]|) is not
+                        // used (only the [code] portion)" (search.html#token),
+                        // so its `system` (`phone`, `email`, ...) is not the
+                        // row's system. The value is indexed like a `code`
+                        // element: `value`, `|value` and `anything|value`
+                        // match it, and `phone|` does not. One with no value
+                        // has nothing to match and gets no row.
+                        //
+                        // The converter sees no datatype, so it goes by the
+                        // system's value: an Identifier or Coding whose system
+                        // is literally a ContactPointSystem code is indexed
+                        // this way too. That is a valid string, but not the
+                        // URL `Identifier.system` and `Coding.system` are
+                        // defined as.
+                        if !value.is_empty() {
+                            results.push(IndexValue::token_implicit_system(value));
+                        }
+                    } else if !value.is_empty() {
+                        results.push(IndexValue::Token {
                             system,
-                            value,
-                            type_system,
-                            type_code,
-                        ));
-                    }
-                }
-
-                // ContactPoint (for email/phone searches)
-                if let Some(val) = obj.get("value").and_then(|v| v.as_str()) {
-                    if obj.contains_key("system")
-                        && obj
-                            .get("system")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s == "phone" || s == "email")
-                            .unwrap_or(false)
+                            code: value.to_string(),
+                            display: type_text,
+                            identifier_type_system: type_system,
+                            identifier_type_code: type_code,
+                        });
+                    } else if obj.get("value").is_none_or(|v| v.as_str() == Some(""))
+                        && let Some(system) = named_system(obj)
                     {
-                        let system_type =
-                            obj.get("system").and_then(|v| v.as_str()).map(String::from);
-                        results.push(IndexValue::token(system_type, val));
+                        // `[system]|` is "any element where the value of
+                        // [system] matches the system property of the
+                        // Identifier or Coding" (search.html#token), and
+                        // `Identifier.value` and `Coding.code` are 0..1, so a
+                        // system alone is enough to match (#2965). The row's
+                        // code is empty: no `code`, `|code` or `system|code`
+                        // form can match it. A non-string `value` is not an
+                        // Identifier's.
+                        results.push(IndexValue::Token {
+                            system: Some(system),
+                            code: String::new(),
+                            display: named_display(obj).map(String::from).or(type_text),
+                            identifier_type_system: type_system,
+                            identifier_type_code: type_code,
+                        });
                     }
+                } else if !obj.contains_key("code")
+                    && !obj.contains_key("coding")
+                    && let Some(display) = named_display(obj)
+                {
+                    // A bare Coding with only a display (as in `meta.tag`):
+                    // `:text` searches `Coding.display`.
+                    results.push(IndexValue::token_display_only(display));
                 }
             }
             _ => {}
@@ -635,23 +771,73 @@ impl ValueConverter {
     /// Converts a value to quantity type.
     fn convert_to_quantity(
         value: &Value,
-        _param_name: &str,
+        param_name: &str,
     ) -> Result<Vec<IndexValue>, ExtractionError> {
         let mut results = Vec::new();
 
-        if let Value::Object(obj) = value {
-            if let Some(val) = obj.get("value").and_then(|v| v.as_f64()) {
-                let unit = obj.get("unit").and_then(|v| v.as_str()).map(String::from);
-                let system = obj.get("system").and_then(|v| v.as_str()).map(String::from);
-                let code = obj.get("code").and_then(|v| v.as_str()).map(String::from);
+        let Value::Object(obj) = value else {
+            return Ok(results);
+        };
+        let text = |o: &serde_json::Map<String, Value>, k: &str| {
+            o.get(k).and_then(|v| v.as_str()).map(String::from)
+        };
 
-                results.push(IndexValue::Quantity {
-                    value: val,
-                    unit: unit.or_else(|| code.clone()),
-                    system,
-                    code,
-                });
+        if let Some(val) = obj.get("value").and_then(|v| v.as_f64()) {
+            let unit = text(obj, "unit");
+            let system = text(obj, "system");
+            let code = text(obj, "code");
+
+            results.push(IndexValue::Quantity {
+                value: val,
+                unit: unit.or_else(|| code.clone()),
+                system,
+                code,
+                high: QuantityHigh::Point,
+            });
+        } else if obj.contains_key("low") || obj.contains_key("high") {
+            // A Range: the closed interval [low, high]; a missing bound is
+            // open on that side (#2602).
+            let low = obj.get("low").and_then(|v| v.as_object());
+            let high = obj.get("high").and_then(|v| v.as_object());
+            let low_v = low.and_then(|o| o.get("value")).and_then(|v| v.as_f64());
+            let high_v = high.and_then(|o| o.get("value")).and_then(|v| v.as_f64());
+            if low_v.is_none() && high_v.is_none() {
+                return Ok(results);
             }
+            if let (Some(l), Some(h)) = (low_v, high_v) {
+                if l > h {
+                    tracing::warn!(param = param_name, "Range with low > high is not indexed");
+                    return Ok(results);
+                }
+            }
+            // Unit identity comes from the bounds that carry a value.
+            let ident = |o: Option<&serde_json::Map<String, Value>>| {
+                o.map(|o| (text(o, "unit"), text(o, "system"), text(o, "code")))
+            };
+            let (l_id, h_id) = (
+                if low_v.is_some() { ident(low) } else { None },
+                if high_v.is_some() { ident(high) } else { None },
+            );
+            if let (Some(l), Some(h)) = (&l_id, &h_id) {
+                if l.1 != h.1 || l.2 != h.2 {
+                    tracing::warn!(
+                        param = param_name,
+                        "Range whose bounds use different units is not indexed"
+                    );
+                    return Ok(results);
+                }
+            }
+            let (unit, system, code) = l_id.or(h_id).unwrap_or((None, None, None));
+            results.push(IndexValue::Quantity {
+                value: low_v.unwrap_or(super::range::QUANTITY_OPEN_LOW),
+                unit: unit.or_else(|| code.clone()),
+                system,
+                code,
+                high: match high_v {
+                    Some(h) => QuantityHigh::At(h),
+                    None => QuantityHigh::Open,
+                },
+            });
         }
 
         Ok(results)
@@ -714,6 +900,34 @@ impl ValueConverter {
             _ => Ok(Vec::new()),
         }
     }
+}
+
+/// The `system` of a Coding or Identifier, when it names one: a non-empty
+/// string (#2965).
+fn named_system(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    obj.get("system")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// The `display` of a Coding, when it has one: a non-empty string.
+fn named_display(obj: &serde_json::Map<String, Value>) -> Option<&str> {
+    obj.get("display")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// Whether `system` is a `ContactPoint.system` code (the required
+/// ContactPointSystem value set, the same in R4, R4B and R5), so an object
+/// with that system is taken for a ContactPoint rather than an Identifier or
+/// Coding (#2965). An Identifier or Coding whose system is literally one of
+/// these codes is taken for one too.
+fn is_contact_point_system(system: &str) -> bool {
+    matches!(
+        system,
+        "phone" | "fax" | "email" | "pager" | "url" | "sms" | "other"
+    )
 }
 
 /// Places a `CodeableConcept.text` onto one of the concept's own coding rows,
@@ -1090,6 +1304,257 @@ mod tests {
         }
     }
 
+    /// A token row as `(system, code, display, type system, type code)`.
+    type TokenRow = (
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
+    /// The token rows `value` converts to.
+    fn token_rows(value: Value) -> Vec<TokenRow> {
+        ValueConverter::convert(&value, SearchParamType::Token, "identifier")
+            .unwrap()
+            .into_iter()
+            .map(|v| match v {
+                IndexValue::Token {
+                    system,
+                    code,
+                    display,
+                    identifier_type_system,
+                    identifier_type_code,
+                } => (
+                    system,
+                    code,
+                    display,
+                    identifier_type_system,
+                    identifier_type_code,
+                ),
+                other => panic!("expected a token, got {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The row of a system with an empty code and nothing else.
+    fn system_row(system: &str) -> TokenRow {
+        (Some(system.to_string()), String::new(), None, None, None)
+    }
+
+    /// #2965: `[system]|` matches an Identifier by its system alone, so one
+    /// with a system and no value keeps a row, with an empty code.
+    #[test]
+    fn an_identifier_with_a_system_and_no_value_keeps_its_system() {
+        const MRN: &str = "http://hospital.example/mrn";
+        assert_eq!(token_rows(json!({"system": MRN})), vec![system_row(MRN)]);
+        // `"value": ""` reaches the converter only through the storage API:
+        // REST drops empty strings before indexing (#2554).
+        assert_eq!(
+            token_rows(json!({"system": MRN, "value": ""})),
+            vec![system_row(MRN)]
+        );
+        assert_eq!(
+            token_rows(json!({"use": "official", "system": MRN})),
+            vec![system_row(MRN)]
+        );
+        // Its type still serves `:of-type`.
+        assert_eq!(
+            token_rows(json!({
+                "type": {"coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                    "code": "MR"
+                }]},
+                "system": MRN
+            })),
+            vec![(
+                Some(MRN.to_string()),
+                String::new(),
+                None,
+                Some("http://terminology.hl7.org/CodeSystem/v2-0203".to_string()),
+                Some("MR".to_string()),
+            )]
+        );
+        // The control: a value is indexed as before.
+        assert_eq!(
+            token_rows(json!({"system": MRN, "value": "123"})),
+            vec![(Some(MRN.to_string()), "123".to_string(), None, None, None)]
+        );
+    }
+
+    /// #2965: the same for a Coding with a system and no code, bare (as in
+    /// `meta.tag`) or inside a CodeableConcept.
+    #[test]
+    fn a_coding_with_a_system_and_no_code_keeps_its_system() {
+        const TAGS: &str = "http://example.org/tags";
+        const LOINC: &str = "http://loinc.org";
+        assert_eq!(token_rows(json!({"system": TAGS})), vec![system_row(TAGS)]);
+        // `"code": ""` reaches the converter only through the storage API.
+        assert_eq!(
+            token_rows(json!({"system": TAGS, "code": ""})),
+            vec![system_row(TAGS)]
+        );
+        assert_eq!(
+            token_rows(json!({"system": TAGS, "code": "", "display": "Tag"})),
+            vec![(
+                Some(TAGS.to_string()),
+                String::new(),
+                Some("Tag".to_string()),
+                None,
+                None
+            )]
+        );
+        assert_eq!(
+            token_rows(json!({"coding": [{"system": LOINC}, {"system": LOINC, "code": "1234-5"}]})),
+            vec![
+                system_row(LOINC),
+                (
+                    Some(LOINC.to_string()),
+                    "1234-5".to_string(),
+                    None,
+                    None,
+                    None
+                ),
+            ]
+        );
+        // The concept's text rides on the code-less coding, as on any coding
+        // without a display of its own.
+        assert_eq!(
+            token_rows(json!({"coding": [{"system": LOINC}], "text": "Heart rate"})),
+            vec![(
+                Some(LOINC.to_string()),
+                String::new(),
+                Some("Heart rate".to_string()),
+                None,
+                None
+            )]
+        );
+    }
+
+    /// #2965 changes nothing for an element with no system to match, nor for a
+    /// ContactPoint, whose `system` is not a token's URI portion.
+    #[test]
+    fn no_system_row_without_a_named_system() {
+        for value in [
+            json!({"use": "official"}),
+            json!({"system": ""}),
+            json!({"system": "", "value": ""}),
+            json!({"code": ""}),
+            json!({"coding": [{"system": ""}]}),
+            json!({"coding": [{"display": ""}]}),
+            // Not an Identifier's value.
+            json!({"system": "http://unitsofmeasure.org", "value": 5}),
+            // ContactPoints without a value.
+            json!({"system": "phone"}),
+            json!({"system": "email", "use": "home"}),
+            json!({"system": "url", "rank": 1}),
+        ] {
+            assert_eq!(token_rows(value.clone()), vec![], "{value}");
+        }
+    }
+
+    /// A ContactPoint's `system` is not a token's URI portion
+    /// (search.html#token: "the URI portion ([system]|) is not used"), so its
+    /// value is indexed like a `code` element, once.
+    #[test]
+    fn a_contact_point_is_indexed_by_its_value_alone() {
+        let implicit = |value: &str| {
+            (
+                Some(IMPLICIT_TOKEN_SYSTEM.to_string()),
+                value.to_string(),
+                None,
+                None,
+                None,
+            )
+        };
+        for system in ["phone", "fax", "email", "pager", "url", "sms", "other"] {
+            assert_eq!(
+                token_rows(json!({"system": system, "value": "555-0100", "use": "home"})),
+                vec![implicit("555-0100")],
+                "{system}"
+            );
+        }
+        // An Identifier's system is a URL and stays the row's system.
+        assert_eq!(
+            token_rows(json!({"system": "http://example.org/phone", "value": "555-0100"})),
+            vec![(
+                Some("http://example.org/phone".to_string()),
+                "555-0100".to_string(),
+                None,
+                None,
+                None
+            )]
+        );
+    }
+
+    /// `:text` on an Identifier searches `Identifier.type.text`
+    /// (search.html#token), so the row carries it as its display.
+    #[test]
+    fn an_identifier_row_carries_its_type_text() {
+        const MRN: &str = "http://hospital.example/mrn";
+        const V2_0203: &str = "http://terminology.hl7.org/CodeSystem/v2-0203";
+        let typed = |with_value: bool| {
+            let mut identifier = json!({
+                "type": {
+                    "coding": [{"system": V2_0203, "code": "MR"}],
+                    "text": "Medical record number"
+                },
+                "system": MRN
+            });
+            if with_value {
+                identifier["value"] = json!("123");
+            }
+            identifier
+        };
+        for (identifier, code) in [(typed(true), "123"), (typed(false), "")] {
+            assert_eq!(
+                token_rows(identifier),
+                vec![(
+                    Some(MRN.to_string()),
+                    code.to_string(),
+                    Some("Medical record number".to_string()),
+                    Some(V2_0203.to_string()),
+                    Some("MR".to_string()),
+                )]
+            );
+        }
+        // No type text, no display.
+        assert_eq!(
+            token_rows(json!({"type": {"text": ""}, "system": MRN, "value": "123"})),
+            vec![(Some(MRN.to_string()), "123".to_string(), None, None, None)]
+        );
+    }
+
+    /// A Coding with only a display has no code or system to match, but
+    /// `:text` searches `Coding.display`, so it keeps a display-only row.
+    #[test]
+    fn a_coding_with_only_a_display_keeps_a_text_row() {
+        let text_row = |display: &str| (None, String::new(), Some(display.to_string()), None, None);
+        // Inside a CodeableConcept, bare (as in `meta.tag`), and with the
+        // empty code the storage API can pass.
+        for value in [
+            json!({"coding": [{"display": "Heart rate"}]}),
+            json!({"display": "Heart rate"}),
+            json!({"code": "", "display": "Heart rate"}),
+        ] {
+            assert_eq!(
+                token_rows(value.clone()),
+                vec![text_row("Heart rate")],
+                "{value}"
+            );
+        }
+        // The concept's text is already carried when it equals the display,
+        // and keeps a row of its own when it differs.
+        assert_eq!(
+            token_rows(json!({"coding": [{"display": "Heart rate"}], "text": "heart rate"})),
+            vec![text_row("Heart rate")]
+        );
+        assert_eq!(
+            token_rows(json!({"coding": [{"display": "Heart rate"}], "text": "Pulse"})),
+            vec![text_row("Heart rate"), text_row("Pulse")]
+        );
+    }
+
     #[test]
     fn test_convert_date() {
         let value = json!("2024-01-15T10:30:00Z");
@@ -1143,6 +1608,40 @@ mod tests {
         assert_eq!(
             precision_of(json!("2016-01-23T17:07-04:00")),
             vec![DatePrecision::Minute]
+        );
+    }
+
+    /// An `instant` written to the second or finer is a point (#2962); a
+    /// value too coarse to be an `instant` keeps the range it says.
+    #[test]
+    fn an_instant_value_is_a_point_from_the_second_down() {
+        for (value, precision) in [
+            ("2020-01-01T10:00:00Z", DatePrecision::Second),
+            ("2020-01-01T10:00:00.000Z", DatePrecision::Millisecond),
+            (
+                "2020-01-01T10:00:00.123456+02:00",
+                DatePrecision::Millisecond,
+            ),
+        ] {
+            assert_eq!(
+                IndexValue::instant(value),
+                date_index(value, precision, DateEnd::Point),
+                "{value}"
+            );
+        }
+        for value in ["2020", "2020-01", "2020-01-01", "2020-01-01T10:00Z"] {
+            assert_eq!(
+                IndexValue::instant(value),
+                IndexValue::date(value),
+                "{value}"
+            );
+        }
+        // Only a point's end changes: a Period and a non-date are untouched.
+        let period = IndexValue::date_range(Some("2020-01-01T10:00:00Z"), None).unwrap();
+        assert_eq!(period.clone().into_instant(), period);
+        assert_eq!(
+            IndexValue::string("x").into_instant(),
+            IndexValue::string("x")
         );
     }
 
@@ -1234,6 +1733,68 @@ mod tests {
         );
     }
 
+    fn quantity_rows(v: serde_json::Value) -> Vec<IndexValue> {
+        ValueConverter::convert(&v, SearchParamType::Quantity, "onset-age").unwrap()
+    }
+
+    #[test]
+    fn test_convert_range_is_a_closed_interval() {
+        let rows = quantity_rows(json!({
+            "low": {"value": 40, "unit": "a", "system": "http://unitsofmeasure.org", "code": "a"},
+            "high": {"value": 50, "unit": "a", "system": "http://unitsofmeasure.org", "code": "a"}
+        }));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].indexed_quantity_range(), Some((40.0, 50.0)));
+        match &rows[0] {
+            IndexValue::Quantity { unit, system, .. } => {
+                assert_eq!(unit.as_deref(), Some("a"));
+                assert_eq!(system.as_deref(), Some("http://unitsofmeasure.org"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_convert_open_ranges() {
+        let low_only = quantity_rows(json!({"low": {"value": 60, "unit": "a"}}));
+        assert_eq!(
+            low_only[0].indexed_quantity_range(),
+            Some((60.0, super::super::range::QUANTITY_OPEN_HIGH))
+        );
+        let high_only = quantity_rows(json!({"high": {"value": 10, "unit": "a"}}));
+        assert_eq!(
+            high_only[0].indexed_quantity_range(),
+            Some((super::super::range::QUANTITY_OPEN_LOW, 10.0))
+        );
+        match &high_only[0] {
+            IndexValue::Quantity { unit, .. } => assert_eq!(unit.as_deref(), Some("a")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_convert_range_without_bounds_or_inconsistent_is_skipped() {
+        assert!(quantity_rows(json!({"low": {"unit": "a"}})).is_empty());
+        assert!(
+            quantity_rows(
+                json!({"low": {"value": 5, "code": "a"}, "high": {"value": 1, "code": "a"}})
+            )
+            .is_empty()
+        );
+        assert!(
+            quantity_rows(
+                json!({"low": {"value": 1, "code": "a"}, "high": {"value": 2, "code": "mo"}})
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_quantity_is_a_point() {
+        let rows = quantity_rows(json!({"value": 45, "unit": "a"}));
+        assert_eq!(rows[0].indexed_quantity_range(), Some((45.0, 45.0)));
+    }
+
     #[test]
     fn test_convert_quantity() {
         let value = json!({
@@ -1251,6 +1812,7 @@ mod tests {
             unit,
             system,
             code,
+            ..
         } = &results[0]
         {
             assert!((value - 120.5).abs() < f64::EPSILON);

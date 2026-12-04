@@ -24,9 +24,10 @@
 //! It is applied on these write paths: the REST create, update and
 //! conditional update bodies, batch and transaction `POST`/`PUT` entry
 //! resources, every PATCH result (instance, conditional, batch and
-//! transaction), and each `$bulk-submit` resource as written, after its
-//! import mode is applied. Writes that call a storage backend directly are
-//! not covered. On the REST paths it runs through
+//! transaction), each `$bulk-submit` resource as written, after its
+//! import mode is applied, and the `meta` of a `$meta-add` or `$meta-delete`
+//! (`crate::types::apply_meta_operation`). Writes that call a storage backend
+//! directly are not covered. On the REST paths it runs through
 //! `helios_rest::validation::ValidationService::prepare_write`, which cleans
 //! before validation, except under `HFS_VALIDATION_MODE=enforce`, where the
 //! raw body is validated first, so a client that opted into strict checking

@@ -108,6 +108,7 @@ fn limits() -> SubscriptionConfig {
         retry_max_delay: Duration::from_millis(20),
         error_threshold: 1_000,
         off_threshold: 1_000,
+        allow_private_endpoints: true, // receivers are on loopback
         ..SubscriptionConfig::default()
     }
 }
@@ -140,6 +141,10 @@ fn assert_bounded(snapshot: &DispatchSnapshot) {
     assert!(snapshot.evaluating_events <= 1, "{snapshot:?}");
     assert!(
         snapshot.resident_notifications <= snapshot.max_pending_notifications,
+        "{snapshot:?}"
+    );
+    assert!(
+        snapshot.max_pending_notifications_per_tenant <= snapshot.max_pending_notifications,
         "{snapshot:?}"
     );
     assert!(

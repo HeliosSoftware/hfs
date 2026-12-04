@@ -198,6 +198,65 @@ pub fn user_menu(i18n: &dyn ChromeLabels, user: UserIdentity<'_>) -> Result<Stri
     UserMenuTemplate { i18n, user }.render()
 }
 
+/// One caller-supplied value as a single URL path segment, or `None` when it
+/// cannot be one.
+///
+/// Both UIs build upstream URLs as `{base}/{type}/{id}` from ids that arrive
+/// in a query string, a form or a path parameter. Written into the URL as
+/// they are, `../Patient/1` or `x?_format=json` name a different resource or
+/// add a query. Every byte outside the RFC 3986 unreserved set is
+/// percent-encoded here, so `/`, `?`, `#` and `%` stay inside the segment.
+///
+/// Encoding cannot help with `.` and `..`: a URL parser removes dot segments
+/// in either spelling (`..` and `%2e%2e`). Those, and the empty string, have
+/// no segment form, so they answer `None`.
+#[must_use]
+pub fn path_segment(value: &str) -> Option<String> {
+    if value.is_empty() || value.bytes().all(|b| b == b'.') {
+        return None;
+    }
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod path_segment_tests {
+    use super::path_segment;
+
+    #[test]
+    fn ordinary_ids_pass_unchanged() {
+        for id in ["abc", "A.1-b", "ex_cs~2", "..a", "a.."] {
+            assert_eq!(path_segment(id).as_deref(), Some(id));
+        }
+    }
+
+    #[test]
+    fn separators_stay_inside_the_segment() {
+        assert_eq!(
+            path_segment("../Patient/1").as_deref(),
+            Some("..%2FPatient%2F1")
+        );
+        assert_eq!(path_segment("x?a=b#c").as_deref(), Some("x%3Fa%3Db%23c"));
+        assert_eq!(path_segment("%2e%2e").as_deref(), Some("%252e%252e"));
+        assert_eq!(path_segment("a|1.0").as_deref(), Some("a%7C1.0"));
+        assert_eq!(path_segment("é").as_deref(), Some("%C3%A9"));
+    }
+
+    #[test]
+    fn dot_segments_and_the_empty_string_have_no_segment_form() {
+        for bad in ["", ".", "..", "..."] {
+            assert_eq!(path_segment(bad), None, "{bad:?}");
+        }
+    }
+}
+
 /// Re-exported so consumers can name [`askama::Error`] — the error type of
 /// [`user_menu`] — without adding their own askama dependency, and without the
 /// two crates being able to drift onto different askama versions.

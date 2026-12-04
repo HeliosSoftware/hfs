@@ -20,7 +20,9 @@ use axum::{
     response::Response,
 };
 use helios_auth::Principal;
+use helios_auth::scope::SmartPermissions;
 use helios_persistence::TenantContext;
+use helios_persistence::core::bulk_submit_input::redact_url;
 use helios_persistence::core::{
     DownloadUrl, ExportPartKey, IMPORT_MODE_PARAMETER_URL, ImportMode, ManifestFetchParams,
     ManifestPhase, ManifestStatus, ResourceStorage, SubmissionId, SubmissionStatus, SubmitFileRow,
@@ -29,6 +31,7 @@ use helios_persistence::core::{
 use serde_json::{Value, json};
 
 use super::bulk_common::{first_value, parse_query_pairs};
+use crate::bulk_submit_oauth::{ProviderTenants, TrustedProviders};
 use crate::config::BulkSubmitConfig;
 use crate::error::{RestError, RestResult};
 use crate::extractors::{PeerIp, TenantExtractor};
@@ -200,24 +203,68 @@ fn resolve_visible_submit_artifacts<'a>(
     Ok(resolved_files)
 }
 
-/// Enforces the `system/bulk-submit` operation scope when auth is enabled.
+/// Enforces the `system/bulk-submit` operation scope, or a system wildcard
+/// that carries the create bit, when auth is enabled.
 fn check_submit_scope(principal: Option<&Principal>) -> RestResult<()> {
     if let Some(p) = principal {
-        if !p.scopes.grants_operation(SUBMIT_SCOPE) {
+        if !p
+            .scopes
+            .grants_operation(SUBMIT_SCOPE, SmartPermissions::CREATE)
+        {
             return Err(RestError::Forbidden {
-                message: "the `system/bulk-submit` scope is required".to_string(),
+                message:
+                    "the `system/bulk-submit` scope (or a `system/*` scope with `c`) is required"
+                        .to_string(),
             });
         }
     }
     Ok(())
 }
 
-/// Ownership check for status / cancel / file surfaces: the principal must own the
-/// submission (subject match) or hold a system wildcard scope. Auth-disabled → allowed.
-fn owns_submission(principal: Option<&Principal>, owner_subject: Option<&str>) -> bool {
+/// Ownership check for the status / cancel / file surfaces and for a kick-off
+/// that names an existing submission: the principal must own the submission
+/// (subject match) or hold a system wildcard scope carrying the bit the surface
+/// implies (`r` to look, `c` to continue, `d` to cancel or stop).
+/// Auth-disabled → allowed.
+fn owns_submission(
+    principal: Option<&Principal>,
+    owner_subject: Option<&str>,
+    wildcard_permission: SmartPermissions,
+) -> bool {
     match principal {
         None => true,
-        Some(p) => owner_subject == Some(p.subject.as_str()) || p.scopes.has_system_wildcard(),
+        Some(p) => {
+            owner_subject == Some(p.subject.as_str())
+                || p.scopes.has_system_scope(wildcard_permission)
+        }
+    }
+}
+
+/// The recorded owner of an existing submission. The job store keeps it on the
+/// submission row and exposes it on the poll-token target only, so the token
+/// is ensured (minted once, then reused) and resolved.
+async fn submission_owner(
+    jobs: &std::sync::Arc<dyn helios_persistence::core::BulkSubmitJobStore>,
+    ctx: &TenantContext,
+    sub_id: &SubmissionId,
+) -> RestResult<Option<String>> {
+    let token = jobs
+        .ensure_poll_token(ctx, sub_id)
+        .await
+        .map_err(RestError::from)?;
+    Ok(jobs
+        .resolve_poll_token(&token)
+        .await
+        .map_err(RestError::from)?
+        .and_then(|target| target.owner_subject))
+}
+
+/// The `404` for a submission the principal does not own: the surface does not
+/// confirm that another client's submission exists.
+fn not_owned(sub_id: &SubmissionId) -> RestError {
+    RestError::NotFound {
+        resource_type: "Submission".to_string(),
+        id: sub_id.to_string(),
     }
 }
 
@@ -225,15 +272,104 @@ fn owns_submission(principal: Option<&Principal>, owner_subject: Option<&str>) -
 // Status-poll rate limiting
 // ---------------------------------------------------------------------------
 
+/// Most buckets one status-poll limiter holds. A bucket is a few hundred bytes
+/// at the default limit, so a full map stays in the tens of megabytes; past it
+/// a new client or token is refused for a window rather than added.
+const POLL_LIMITER_MAX_KEYS: usize = 100_000;
+
 /// Buckets for the status-poll surface. Private to this module, so a hammering
 /// poller cannot spend another surface's budget.
-static POLL_LIMITER: RateLimiter = RateLimiter::new();
+static POLL_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_KEYS);
+
+/// One bucket per client (principal, else peer address), charged for each poll
+/// that answers `404`: a token that resolves to nothing, or to a submission the
+/// client may not see. The per-token limit cannot stop a client that invents a
+/// new token per request, since each one starts a fresh bucket; this one is
+/// shared by all of a client's tokens and is checked before the lookup, so once
+/// it is spent the made-up tokens cost a `429` and no job-store work. Polls of
+/// a client's own submissions never charge it.
+static POLL_MISS_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_KEYS);
+
+/// The client a poll miss is billed to: the principal, else the peer address.
+/// `None` with neither: there is no client to tell apart, and one bucket for
+/// every anonymous caller would let a few misses throttle all of them.
+fn poll_client_key(principal: Option<&Principal>, peer: Option<IpAddr>) -> Option<String> {
+    match principal {
+        Some(p) => Some(format!("sub:{}", p.subject)),
+        None => peer.map(|ip| format!("ip:{ip}")),
+    }
+}
+
+fn poll_miss_rejection(cfg: &BulkSubmitConfig, retry_after_secs: u64) -> RestError {
+    RestError::TooManyRequests {
+        message: format!(
+            "too many status polls of unknown submissions (max {} per {}s); honour the \
+             Retry-After header",
+            cfg.poll_rate_limit, cfg.poll_rate_window_secs
+        ),
+        retry_after_secs: Some(retry_after_secs),
+    }
+}
+
+/// Refuses a poll from a client that has spent its budget of `404`s, before
+/// any per-token bucket or lookup. Spends nothing.
+fn check_poll_miss_ceiling(
+    cfg: &BulkSubmitConfig,
+    principal: Option<&Principal>,
+    peer: Option<IpAddr>,
+) -> RestResult<()> {
+    let Some(client) = poll_client_key(principal, peer) else {
+        return Ok(());
+    };
+    if cfg.poll_rate_limit == 0 {
+        return Ok(());
+    }
+    POLL_MISS_LIMITER
+        .peek_window(
+            &client,
+            cfg.poll_rate_limit,
+            Duration::from_secs(cfg.poll_rate_window_secs),
+        )
+        .map_err(|limited| poll_miss_rejection(cfg, limited.retry_after_secs))
+}
+
+/// The `404` of a poll that found no submission the client may see, charged to
+/// the client's miss budget.
+fn poll_miss(
+    cfg: &BulkSubmitConfig,
+    principal: Option<&Principal>,
+    peer: Option<IpAddr>,
+    token: &str,
+) -> RestError {
+    if cfg.poll_rate_limit > 0
+        && let Some(client) = poll_client_key(principal, peer)
+    {
+        // Already over the ceiling only when another miss raced this one past
+        // the check; the answer is a 404 either way.
+        let _ = POLL_MISS_LIMITER.check_window(
+            &client,
+            cfg.poll_rate_limit,
+            Duration::from_secs(cfg.poll_rate_window_secs),
+        );
+    }
+    RestError::NotFound {
+        resource_type: "bulk-submit-status".to_string(),
+        id: token.to_string(),
+    }
+}
 
 /// Who a poll is billed to: the poll token scopes the bucket to one submission,
 /// and the principal (else the peer address) separates clients sharing it. A
 /// deployment with neither auth nor a recorded peer shares one bucket per
 /// token — the restrictive reading, since polling is what we are limiting.
+///
+/// The token enters the key as its SHA-256, not verbatim: the limiter runs
+/// before the token is resolved, so the segment is whatever the caller put in
+/// the path, up to the URI limit, and it must not size the bucket.
 fn poll_rate_limit_key(token: &str, principal: Option<&Principal>, peer: Option<IpAddr>) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(token));
     match principal {
         Some(p) => format!("{token}|sub:{}", p.subject),
         None => match peer {
@@ -272,6 +408,60 @@ fn check_poll_rate_limit(
             ),
             retry_after_secs: Some(limited.retry_after_secs),
         })
+}
+
+/// Refuses a kick-off whose `manifestUrl` or `oauthMetadataUrl` is outside
+/// the trusted Data Provider origins (`HFS_BULK_SUBMIT_TRUSTED_PROVIDERS`)
+/// before anything is stored: the worker would refuse the fetch anyway, and
+/// the submitter learns it now rather than from a failed manifest. With no
+/// list configured every origin is accepted.
+fn check_sources(req: &SubmitRequest, cfg: &BulkSubmitConfig) -> RestResult<()> {
+    let trusted = TrustedProviders::parse(&cfg.trusted_providers)
+        .unwrap_or_default()
+        .allowing_private_networks(cfg.allow_private_networks);
+    let named = req
+        .manifest_url
+        .iter()
+        .map(|url| ("manifestUrl", url))
+        .chain(
+            req.oauth_metadata_urls
+                .iter()
+                .map(|url| ("oauthMetadataUrl", url)),
+        );
+    for (parameter, url) in named {
+        if let Some(reason) = trusted.refusal(url) {
+            return Err(bad_request(format!(
+                "`{parameter}` {} {reason}",
+                redact_url(url)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a kick-off that would have HFS present its outbound client
+/// identity at a Data Provider the operator has not mapped to the request's
+/// tenant (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`), before anything is stored.
+/// HFS presents that identity only for an `oauthMetadataUrl` and only with
+/// outbound OAuth configured, so a kick-off without either is not checked.
+/// The worker checks the token endpoint the metadata names again.
+fn check_provider_tenants(
+    req: &SubmitRequest,
+    cfg: &BulkSubmitConfig,
+    tenant_id: &str,
+) -> RestResult<()> {
+    if !cfg.outbound_oauth_configured() {
+        return Ok(());
+    }
+    let bindings = ProviderTenants::parse(&cfg.provider_tenants).unwrap_or_default();
+    for url in &req.oauth_metadata_urls {
+        if let Some(reason) = bindings.refusal(url, tenant_id) {
+            return Err(RestError::Forbidden {
+                message: format!("`oauthMetadataUrl` {} {reason}", redact_url(url)),
+            });
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -444,6 +634,12 @@ fn parse_submit_request(body: &Value) -> RestResult<SubmitRequest> {
                 if let (Some(h), Some(v)) =
                     (part_scalar(p, "headerName"), part_scalar(p, "headerValue"))
                 {
+                    if crate::bulk_submit_fetcher::is_refused_file_request_header(&h) {
+                        return Err(bad_request(format!(
+                            "fileRequestHeader '{h}' is not accepted: a header that routes the \
+                             request or frames the transfer is set by the server"
+                        )));
+                    }
                     req.file_request_headers.push((h, v));
                 }
             }
@@ -554,6 +750,8 @@ where
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|e| bad_request(format!("invalid Parameters JSON: {e}")))?;
     let req = parse_submit_request(&body)?;
+    check_sources(&req, cfg)?;
+    check_provider_tenants(&req, cfg, tenant.tenant_id())?;
 
     validate_import_directives(&req.import_directives, strict)?;
 
@@ -566,6 +764,21 @@ where
         .await
         .map_err(RestError::from)?
     {
+        // An existing submission is continued by its owner only: the key is
+        // two client-chosen body values, and everything below (replace,
+        // attach, stop, complete) acts on that submission.
+        // A non-owner's wildcard needs the bit the kick-off implies: `d` to
+        // stop it, as the cancel handler asks; `c` to extend, replace or
+        // complete it, as the operation itself asks.
+        let wildcard_permission = if req.submission_status == "stopped" {
+            SmartPermissions::DELETE
+        } else {
+            SmartPermissions::CREATE
+        };
+        let owner = submission_owner(&jobs, ctx, &sub_id).await?;
+        if !owns_submission(principal.as_ref(), owner.as_deref(), wildcard_permission) {
+            return Err(not_owned(&sub_id));
+        }
         if existing_status.is_terminal() {
             // A status-only kick-off that restates the terminal status the
             // submission already has is not a further submission — it is the
@@ -767,10 +980,11 @@ where
     jobs.get_submission_status(ctx, &sub_id)
         .await
         .map_err(RestError::from)?
-        .ok_or_else(|| RestError::NotFound {
-            resource_type: "Submission".to_string(),
-            id: sub_id.to_string(),
-        })?;
+        .ok_or_else(|| not_owned(&sub_id))?;
+    let owner = submission_owner(&jobs, ctx, &sub_id).await?;
+    if !owns_submission(principal.as_ref(), owner.as_deref(), SmartPermissions::READ) {
+        return Err(not_owned(&sub_id));
+    }
 
     let token = jobs
         .ensure_poll_token(ctx, &sub_id)
@@ -874,28 +1088,27 @@ where
     check_submit_scope(principal.as_ref())?;
 
     // Throttle before any job-store work: a client ignoring the advertised
-    // Retry-After should cost a cheap 429, not a round trip per poll.
+    // Retry-After should cost a cheap 429, not a round trip per poll, and so
+    // should a client that has run through its budget of unknown tokens.
+    let peer = peer
+        .map(|ip| crate::extractors::rate_limit_peer(ip, state.config().rate_limit_ipv6_prefix));
+    check_poll_miss_ceiling(cfg, principal.as_ref(), peer)?;
     check_poll_rate_limit(cfg, &token, principal.as_ref(), peer)?;
 
-    let target = jobs
+    let Some(target) = jobs
         .resolve_poll_token(&token)
         .await
         .map_err(RestError::from)?
-        .ok_or_else(|| RestError::NotFound {
-            resource_type: "bulk-submit-status".to_string(),
-            id: token.clone(),
-        })?;
-    if !owns_submission(principal.as_ref(), target.owner_subject.as_deref()) {
-        return Err(RestError::NotFound {
-            resource_type: "bulk-submit-status".to_string(),
-            id: token.clone(),
-        });
-    }
-    if target.tenant.tenant_id().as_str() != tenant.tenant_id() {
-        return Err(RestError::NotFound {
-            resource_type: "bulk-submit-status".to_string(),
-            id: token.clone(),
-        });
+    else {
+        return Err(poll_miss(cfg, principal.as_ref(), peer, &token));
+    };
+    if !owns_submission(
+        principal.as_ref(),
+        target.owner_subject.as_deref(),
+        SmartPermissions::READ,
+    ) || target.tenant.tenant_id().as_str() != tenant.tenant_id()
+    {
+        return Err(poll_miss(cfg, principal.as_ref(), peer, &token));
     }
     let ctx = &target.tenant;
     let sub_id = &target.submission_id;
@@ -1286,7 +1499,11 @@ where
             resource_type: "bulk-submit-status".to_string(),
             id: token.clone(),
         })?;
-    if !owns_submission(principal.as_ref(), target.owner_subject.as_deref()) {
+    if !owns_submission(
+        principal.as_ref(),
+        target.owner_subject.as_deref(),
+        SmartPermissions::DELETE,
+    ) {
         return Err(RestError::NotFound {
             resource_type: "bulk-submit-status".to_string(),
             id: token.clone(),
@@ -1356,7 +1573,11 @@ where
             resource_type: "bulk-submit-file".to_string(),
             id: format!("{token}/{part}"),
         })?;
-    if !owns_submission(principal.as_ref(), target.owner_subject.as_deref()) {
+    if !owns_submission(
+        principal.as_ref(),
+        target.owner_subject.as_deref(),
+        SmartPermissions::READ,
+    ) {
         return Err(RestError::NotFound {
             resource_type: "bulk-submit-file".to_string(),
             id: format!("{token}/{part}"),
@@ -1624,6 +1845,99 @@ mod tests {
     }
 
     #[test]
+    fn test_check_sources_confines_the_kickoff_urls_to_the_trusted_providers() {
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "submitter", "valueIdentifier": {"system": "http://ehr", "value": "ehr-1"}},
+                {"name": "submissionId", "valueString": "s1"},
+                {"name": "manifestUrl", "valueUrl": "https://provider.example/manifest.json?sig=secret123"},
+                {"name": "fhirBaseUrl", "valueUrl": "https://provider.example/fhir"},
+                {"name": "oauthMetadataUrl", "valueUrl": "https://auth.example/.well-known/smart-configuration"}
+            ]
+        });
+        let req = parse_submit_request(&body).expect("valid");
+        let refusal = |trusted: &[&str]| {
+            let cfg = BulkSubmitConfig {
+                trusted_providers: trusted.iter().map(|s| s.to_string()).collect(),
+                ..BulkSubmitConfig::default()
+            };
+            match check_sources(&req, &cfg) {
+                Ok(()) => None,
+                Err(RestError::BadRequest { message }) => Some(message),
+                Err(other) => panic!("expected a 400, got {other:?}"),
+            }
+        };
+
+        assert_eq!(refusal(&[]), None, "no list permits every origin");
+        assert_eq!(
+            refusal(&["https://provider.example", "https://auth.example"]),
+            None
+        );
+
+        let err = refusal(&["https://provider.example"]).expect("the metadata origin is unlisted");
+        assert!(err.contains("oauthMetadataUrl"), "{err}");
+        assert!(err.contains("HFS_BULK_SUBMIT_TRUSTED_PROVIDERS"), "{err}");
+
+        let err = refusal(&["https://auth.example"]).expect("the manifest origin is unlisted");
+        assert!(err.contains("manifestUrl"), "{err}");
+        assert!(!err.contains("secret123"), "{err}");
+    }
+
+    #[test]
+    fn test_check_provider_tenants_refuses_an_unmapped_provider_with_outbound_oauth() {
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "submitter", "valueIdentifier": {"system": "http://ehr", "value": "ehr-1"}},
+                {"name": "submissionId", "valueString": "s1"},
+                {"name": "manifestUrl", "valueUrl": "https://provider.example/manifest.json"},
+                {"name": "fhirBaseUrl", "valueUrl": "https://provider.example/fhir"},
+                {"name": "oauthMetadataUrl", "valueUrl": "https://auth.example/.well-known/smart-configuration?k=secret123"}
+            ]
+        });
+        let req = parse_submit_request(&body).expect("valid");
+        let outbound = |bindings: &[&str]| BulkSubmitConfig {
+            client_id: Some("hfs".to_string()),
+            private_key: Some("pem".to_string()),
+            provider_tenants: bindings.iter().map(|s| s.to_string()).collect(),
+            ..BulkSubmitConfig::default()
+        };
+        let refusal = |cfg: &BulkSubmitConfig, tenant: &str| match check_provider_tenants(
+            &req, cfg, tenant,
+        ) {
+            Ok(()) => None,
+            Err(RestError::Forbidden { message }) => Some(message),
+            Err(other) => panic!("expected a 403, got {other:?}"),
+        };
+
+        assert_eq!(
+            refusal(&BulkSubmitConfig::default(), "t1"),
+            None,
+            "without outbound OAuth HFS presents no identity"
+        );
+
+        let err = refusal(&outbound(&[]), "t1").expect("no mapping refuses");
+        assert!(err.contains("https://auth.example"), "{err}");
+        assert!(err.contains("HFS_BULK_SUBMIT_PROVIDER_TENANTS"), "{err}");
+        assert!(err.contains("'t1'"), "{err}");
+        assert!(!err.contains("secret123"), "{err}");
+        assert!(!err.contains("  "), "one sentence, single-spaced: {err}");
+
+        let mapped = outbound(&["https://auth.example=t1|t2"]);
+        assert_eq!(refusal(&mapped, "t1"), None);
+        assert_eq!(refusal(&mapped, "t2"), None);
+        let err = refusal(&mapped, "t3").expect("another tenant is refused");
+        assert!(err.contains("'t3'"), "{err}");
+
+        let elsewhere = outbound(&["https://provider.example=t1"]);
+        assert!(
+            refusal(&elsewhere, "t1").is_some(),
+            "the metadata origin is the one that must be mapped"
+        );
+    }
+
+    #[test]
     fn test_fhir_base_url_required_with_manifest() {
         let body = json!({"resourceType": "Parameters", "parameter": [
             param("submitter", "valueIdentifier", json!({"value": "e"})),
@@ -1653,6 +1967,24 @@ mod tests {
             param("submissionStatus", "valueCoding", json!({"code": "bogus"})),
         ]});
         assert!(parse_submit_request(&body).is_err());
+    }
+
+    #[test]
+    fn test_refuses_a_routing_file_request_header() {
+        for name in ["Host", "range", "Proxy-Authorization"] {
+            let body = json!({"resourceType": "Parameters", "parameter": [
+                param("submitter", "valueIdentifier", json!({"value": "e"})),
+                param("submissionId", "valueString", json!("s")),
+                param("manifestUrl", "valueUrl", json!("https://p/m.json")),
+                param("fhirBaseUrl", "valueUrl", json!("https://p/fhir")),
+                json!({"name": "fileRequestHeader", "part": [
+                    {"name": "headerName", "valueString": name},
+                    {"name": "headerValue", "valueString": "other.internal"}
+                ]}),
+            ]});
+            let error = parse_submit_request(&body).expect_err(name);
+            assert!(error.to_string().contains(name), "{name}: {error}");
+        }
     }
 
     #[test]
@@ -1859,24 +2191,97 @@ mod tests {
         // Explicit operation scope → allowed.
         let p = principal_with("system/bulk-submit", "c1");
         assert!(check_submit_scope(Some(&p)).is_ok());
-        // System wildcard → allowed.
+        // System wildcard with the create bit → allowed.
         let p = principal_with("system/*.cruds", "c1");
         assert!(check_submit_scope(Some(&p)).is_ok());
+        // A read-only system wildcard does not ingest.
+        for scopes in ["system/*.rs", "system/*.ruds", "user/*.cruds"] {
+            let p = principal_with(scopes, "c1");
+            assert!(
+                matches!(
+                    check_submit_scope(Some(&p)),
+                    Err(RestError::Forbidden { .. })
+                ),
+                "{scopes}"
+            );
+        }
+    }
+
+    /// The poll limiter keys on a digest of the token: the caller's path
+    /// segment, however long, does not size the bucket, and distinct tokens
+    /// still get distinct buckets.
+    #[test]
+    fn poll_rate_limit_key_carries_a_digest_of_the_token_not_the_token() {
+        let peer: Option<IpAddr> = Some("203.0.113.7".parse().unwrap());
+        let short = poll_rate_limit_key("11111111-1111-4111-8111-111111111111", None, peer);
+        let long = poll_rate_limit_key(&"x".repeat(60_000), None, peer);
+        assert_eq!(short.len(), long.len(), "{short} vs {long}");
+        assert!(short.len() < 100, "{short}");
+        assert!(!long.contains("xxxx"));
+        assert_ne!(short, long);
+        assert_ne!(
+            poll_rate_limit_key("11111111-1111-4111-8111-111111111111", None, peer),
+            poll_rate_limit_key("22222222-2222-4222-8222-222222222222", None, peer)
+        );
+    }
+
+    /// A client that keeps polling tokens which resolve to nothing is refused
+    /// once its misses reach the poll limit, before any lookup, whatever token
+    /// it invents next; another client is unaffected, and a caller with
+    /// neither a principal nor a peer address is never billed (#2680).
+    #[test]
+    fn invented_poll_tokens_spend_one_budget_per_client() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 3,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let peer: Option<IpAddr> = Some("198.51.100.26".parse().unwrap());
+        for i in 0..3 {
+            check_poll_miss_ceiling(&cfg, None, peer).expect("misses left");
+            assert!(matches!(
+                poll_miss(&cfg, None, peer, &format!("made-up-{i}")),
+                RestError::NotFound { .. }
+            ));
+        }
+        assert!(matches!(
+            check_poll_miss_ceiling(&cfg, None, peer),
+            Err(RestError::TooManyRequests {
+                retry_after_secs: Some(1..=60),
+                ..
+            })
+        ));
+
+        let other: Option<IpAddr> = Some("198.51.100.27".parse().unwrap());
+        check_poll_miss_ceiling(&cfg, None, other).expect("another client has its own budget");
+
+        for i in 0..5 {
+            let _ = poll_miss(&cfg, None, None, &format!("anonymous-{i}"));
+        }
+        check_poll_miss_ceiling(&cfg, None, None).expect("no client identity, no shared bucket");
     }
 
     #[test]
     fn test_ownership_check() {
+        use SmartPermissions as P;
         // Auth disabled → owned.
-        assert!(owns_submission(None, Some("owner")));
-        // Matching subject → owned.
+        assert!(owns_submission(None, Some("owner"), P::READ));
+        // Matching subject → owned, whatever the surface.
         let p = principal_with("system/bulk-submit", "owner");
-        assert!(owns_submission(Some(&p), Some("owner")));
-        // Wildcard scope bypasses ownership.
+        assert!(owns_submission(Some(&p), Some("owner"), P::READ));
+        assert!(owns_submission(Some(&p), Some("owner"), P::DELETE));
+        // A system wildcard bypasses ownership for the surfaces its bits cover.
         let p = principal_with("system/*.rs", "someone-else");
-        assert!(owns_submission(Some(&p), Some("owner")));
+        assert!(owns_submission(Some(&p), Some("owner"), P::READ));
+        assert!(!owns_submission(Some(&p), Some("owner"), P::DELETE));
+        let p = principal_with("system/*.cruds", "someone-else");
+        assert!(owns_submission(Some(&p), Some("owner"), P::DELETE));
         // Mismatched subject without wildcard → not owned.
         let p = principal_with("system/bulk-submit", "someone-else");
-        assert!(!owns_submission(Some(&p), Some("owner")));
+        assert!(!owns_submission(Some(&p), Some("owner"), P::READ));
+        // A user-context wildcard is not a system scope.
+        let p = principal_with("user/*.cruds", "someone-else");
+        assert!(!owns_submission(Some(&p), Some("owner"), P::READ));
     }
 
     #[test]

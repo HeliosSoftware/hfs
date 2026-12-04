@@ -73,6 +73,13 @@ fn es_image_tag() -> String {
     std::env::var("HFS_TEST_ES_IMAGE_TAG").unwrap_or_else(|_| DEFAULT_ES_IMAGE_TAG.to_string())
 }
 const ES_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The client timeout for backends on the shared node, the same as
+/// `SHARED_NODE_REQUEST_TIMEOUT_MS` in `elasticsearch_tests.rs`: Elasticsearch
+/// applies index creations one at a time, so on a loaded host a create can wait
+/// past the 30 s default.
+const SHARED_NODE_REQUEST_TIMEOUT_MS: u64 = 120_000;
+
 const ES_START_ATTEMPTS: usize = 2;
 
 struct SharedEs {
@@ -162,6 +169,7 @@ fn build_search_registry() -> Arc<TenantSearchRegistries> {
 fn es_config(es: &SharedEs) -> ElasticsearchConfig {
     ElasticsearchConfig {
         nodes: vec![format!("http://{}:{}", es.host, es.port)],
+        request_timeout_ms: SHARED_NODE_REQUEST_TIMEOUT_MS,
         // A fresh prefix per backend keeps every test's indices apart.
         index_prefix: format!("hfs_{}", uuid::Uuid::new_v4().simple()),
         number_of_replicas: 0,
@@ -396,6 +404,15 @@ impl<S: ResourceStorage> ResourceStorage for Counting<S> {
 impl<S: SearchProvider> SearchProvider for Counting<S> {
     fn supports_search(&self) -> bool {
         self.inner.supports_search()
+    }
+    fn serves_search_param(
+        &self,
+        resource_type: &str,
+        code: &str,
+        param_type: helios_persistence::types::SearchParamType,
+    ) -> bool {
+        self.inner
+            .serves_search_param(resource_type, code, param_type)
     }
     fn supports_native_reverse_chains(&self, tenant: &TenantContext, query: &SearchQuery) -> bool {
         self.inner.supports_native_reverse_chains(tenant, query)

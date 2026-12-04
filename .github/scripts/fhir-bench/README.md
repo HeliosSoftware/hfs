@@ -38,7 +38,7 @@ Each run produces, in this order:
 - **Job summary text.** The comparison tables (unchanged), then a collapsed `### Charts` section: one for the compare job (`md_charts.py compare --in comparison.md`) and one per leg (`md_charts.py leg --box ... --leg ... --run-dir ...`). Both are display only and never fail the job.
 - **Run history block** (`history.py`): the last 10 runs of the branch plus the latest `main` run, as tables and one Mermaid chart per leg and row. Old and new row labels are joined (see `LABEL_ALIASES`); the old (deferred-indexing) Elasticsearch ingest and index cells are shown with the marker `ᵈ`, and their change is only computed against runs with the same indexing mode. See [Run history](#run-history).
 - **Standalone HTML report**, artifact `fhir-bench-report-<run id>`: one dark file (`report_html.py`, template `report_template.html`), uploaded with `archive: false` so it is not zipped. It opens in the browser through the `Full report (HTML)` link on the last line of the summary; that link works for signed-in viewers of the repository only.
-  Sections: run summary, 1 Is this run valid?, 2 Results, 3 Detail (timeline and host load, Bulk Import and Batch/Transaction Import by phase, import comparison, `$sql-run` by view, trend; on a release tag also the version trend), 4 Full data. CI passes `--no-shapes`, so there is no "Search by query shape" section.
+  Sections: run summary, 1 Is this run valid?, 2 Results, 3 Trend (on a release tag also the version trend), 4 Detail (timeline and host load, Bulk Import and Batch/Transaction Import by phase, import comparison, `$sql-run` by view), 5 Full data. CI passes `--no-shapes`, so there is no "Search by query shape" section.
 - **Report data**, artifact `fhir-bench-report-data-<run id>` (`report-data.json`). Later runs read it (`history.py --data-dir`) for the trend in the HTML report.
 
 All four artifacts and the summary are best effort (`continue-on-error`); a failure here never fails the benchmark.
@@ -46,8 +46,6 @@ All four artifacts and the summary are best effort (`continue-on-error`); a fail
 ## Run history
 
 How many earlier runs: the workflow input `history_runs` (number, default 10, clamped to 1..20; anything that is not an integer falls back to 10). It sets `history.py --max-runs` and, plus one for the current run, `report_html.py --trend-max`. Besides that many runs of the branch the block also takes the latest `main` run. Runs with no benchmark artifact left (never uploaded, or expired) are skipped and do not use up a slot.
-
-Runs before 2026-10-27 have no `fhir-bench-report-data` artifact, so the HTML trend would be empty. As a TEMPORARY fallback `history.py` (flag `--legacy-trend`, on by default) derives one point per leg from that run's `comparison.md` with `legacy_points.py` and writes `<data-dir>/<run id>/legacy-point.json`; `report_html.py` reads it when `report-data.json` is absent. Nothing is invented: values come only from the tables, are whole numbers (`"rounded": true`), `n/a` cells and failed legs give no point, and the date is the run start passed by the caller, not a value from the file. The fallback stops on its own after `legacy_points.EXPIRES` (2026-12-15) with a `::warning::`.
 
 ### Change against the nearest earlier run
 
@@ -64,24 +62,17 @@ Old Elasticsearch values of deferred runs are shown, with `ᵈ` after the number
 
 `host_changes.py` lists changes of the shared Docker host (for example CPUs 4 to 8 at ~2026-10-28 14:45Z) after which older runs are not strictly comparable. When such a change falls inside the span of the runs shown (each run's `created_at`; the current run counts as now; runs without it use their date), one italic legend line with the text from `host_changes.legend()` is added under the intro line and under each block that has data on both sides. Nothing else is marked and the change rule does not change. To record a new host change, add an entry to `HOST_CHANGES` in `host_changes.py` (`at`, `approximate`, `note`); `report_html.py` uses the same list. Tests: `test_host_changes.py`.
 
-### Removal
-
-Safe once report-data artifacts cover the window, about `history_runs` runs after 2026-10-27. Delete:
-
-- `legacy_points.py`, `test_legacy_points.py` and `legacy_testdata/`;
-- the tests that go away with the code: the legacy test classes in `test_history.py` (`LegacyAliases` is Markdown-history and can stay, `LegacyFetch` goes) and the legacy tests in `test_report_html.py`, such as `test_load_history_reads_legacy_only_when_no_report_data`;
-- the fallback branch in `history.py::fetch_data` (everything after the `if ok or not legacy` return) and the `--legacy-trend` flag with its `legacy` argument;
-- the `legacy-point.json` read in `report_html.py::load_history`.
-
-The row aliases in `history.py` (`LABEL_ALIASES`) are for the Markdown history and can stay.
-
-Caveats of the legacy points: for runs 37986575337, 38501925223 and 38564965562 the HTML (Bulk import table) and the Markdown history may differ for the non-ES ingest and index values. The oldest points also predate #2248 and may carry `$reindex` skew. Runs in the current format are never read by `legacy_points.py`.
-
 ### Version trend (release runs)
 
 Every `v*` tag gets one benchmark run: `ci.yml`'s `benchmark-release` job dispatches this workflow on the tag (default inputs) once the release jobs are done. Releases are tagged on Sunday afternoon, and no nightly workflow is scheduled on Monday (UTC), so that run has the runners and the Docker host as much to itself as possible (slot list in `ci-extended.yml`).
 
 On a run whose ref is a release tag (`vMAJOR.MINOR.PATCH[-pre]`), `history.py --version-dir` also downloads the `report-data.json` of the newest run (with an artifact left) of each OLDER tag, at most `--max-versions` minus one (10 with this run), from the last 300 completed runs of the workflow; `report_html.py --version-dir` then adds a second chart set under the branch trend, "Trend of <leg> across versions", one point per version in version order (`v0.2.10` after `v0.2.9`), with a table of the run, commit and runner behind each. A run of the same tag or of a newer one is never a point. On a branch run nothing is fetched and the block stays hidden; the branch trend (`--trend-dir`) is the same on both. Report data is kept 90 days, so weekly releases cover about 12 versions.
+
+### Compare branches (other branches' runs)
+
+The HTML trend can overlay other branches on one leg (`Compare branches`, shown when exactly one leg is selected and other branches have data for it). The step `Fetch other branches report data` runs `branch_data.py`, which reads only results that already exist: it lists the last 300 completed runs (success or failure) of the workflow on every branch, drops release tags (`^v?MAJOR.MINOR.PATCH`, they have the version trend) and the current branch (its runs are the normal trend), keeps the 8 branches with the most recent runs, and downloads the `fhir-bench-report-data-<run id>` artifact of the newest runs of each that still have one, at most 10 per branch, into `<out-dir>/<run id>/`, plus `<out-dir>/branches.json` (`{run id: {branch, date, number}}`). It never starts or re-runs a benchmark, stops starting downloads after `--time-budget` seconds (240; the step has an 8 minute timeout), always exits 0 and prints a one-line summary on stderr. It is a separate script so `history.py` and `history.md` do not change.
+
+`report_html.py --branch-trend-dir <out-dir>` groups those points per branch (from `branches.json`, else the point's `branch`), skips this run, this branch and tags again, keeps the newest `--trend-max` minus one per branch and embeds them as `legs[leg].trend_branches` (`{branch: [points]}`, only branches with a point for that leg). They are not written to `report-data.json` and do not change the branch trend, `prev` or `prev_by`. In the page only this run's branch and `main` are drawn at first; every other branch is a chip that starts off and is switched on with a click. Report data is kept 90 days, so older branches drop out on their own.
 
 ## Run time
 

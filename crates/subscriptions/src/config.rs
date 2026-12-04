@@ -17,6 +17,13 @@ pub struct SubscriptionConfig {
     /// its active notification. This is capped at the global budget.
     pub per_subscription_queue_capacity: usize,
 
+    /// Share of [`Self::max_pending_notifications`] one tenant's
+    /// subscriptions may hold together, so that one tenant's slow or failing
+    /// receivers cannot shed every other tenant's notifications. `None` is
+    /// half the global budget. The effective share is kept between
+    /// [`Self::per_subscription_queue_capacity`] and the global budget.
+    pub max_pending_notifications_per_tenant: Option<usize>,
+
     /// Maximum channel attempts running simultaneously. Retry sleeps do not
     /// hold an attempt slot. A value of one serializes channel attempts.
     pub dispatch_concurrency: usize,
@@ -63,6 +70,13 @@ pub struct SubscriptionConfig {
 
     /// Lifetime of WebSocket binding tokens in seconds.
     pub ws_token_lifetime_secs: i64,
+
+    /// When `true`, rest-hook delivery to private/loopback/link-local IPs is
+    /// permitted. Default `false`: the endpoint is chosen by whoever writes
+    /// the Subscription. Set `HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true`
+    /// to opt in (local development and CI). The messaging channel has its
+    /// own copy in [`MessagingSettings::allow_private_endpoints`].
+    pub allow_private_endpoints: bool,
 
     /// SMTP settings for the email channel. `None` disables the email dispatcher.
     pub smtp: Option<SmtpSettings>,
@@ -112,10 +126,20 @@ pub struct MessagingSettings {
     /// HFS base URL (`HFS_BASE_URL`).
     pub source_endpoint: String,
 
-    /// When `true`, dispatch to private/loopback/link-local IPs is permitted.
+    /// When `true`, dispatch to endpoints that are, or resolve to,
+    /// private/loopback/link-local IPs is permitted.
     /// Default `false` (SSRF guard on). Set
     /// `HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true` to opt in.
     pub allow_private_endpoints: bool,
+
+    /// Receivers (`host` or `host:port`) that may be sent the server's
+    /// outbound credential (`HFS_SUBSCRIPTION_MESSAGING_BEARER_TOKEN`, else
+    /// `HFS_OUTBOUND_BEARER_TOKEN`) when the
+    /// Subscription supplies no `Authorization` header of its own. Empty by
+    /// default: the endpoint is chosen by whoever writes the Subscription, so
+    /// no receiver gets the credential until the operator names it here
+    /// (`HFS_SUBSCRIPTION_MESSAGING_CREDENTIAL_HOSTS`).
+    pub credential_hosts: Vec<String>,
 }
 
 impl Default for SubscriptionConfig {
@@ -124,6 +148,7 @@ impl Default for SubscriptionConfig {
             event_queue_capacity: 1024,
             max_pending_notifications: 1024,
             per_subscription_queue_capacity: 32,
+            max_pending_notifications_per_tenant: None,
             dispatch_concurrency: 64,
             handshake_concurrency: 8,
             max_retries: 10,
@@ -139,6 +164,7 @@ impl Default for SubscriptionConfig {
             off_threshold: 10,
             supported_channel_types: vec!["rest-hook".to_string()],
             ws_token_lifetime_secs: 30,
+            allow_private_endpoints: false,
             smtp: None,
             messaging: None,
             persist_status: true,
@@ -199,6 +225,22 @@ impl SubscriptionConfig {
             );
             self.per_subscription_queue_capacity = self.max_pending_notifications;
         }
+        let share = match self.max_pending_notifications_per_tenant {
+            Some(share) if share == 0 || share > tokio::sync::Semaphore::MAX_PERMITS => {
+                tracing::warn!(
+                    setting = "max_pending_notifications_per_tenant",
+                    configured = share,
+                    "Invalid subscription dispatch limit; using half the global budget"
+                );
+                self.max_pending_notifications / 2
+            }
+            Some(share) => share,
+            None => self.max_pending_notifications / 2,
+        };
+        self.max_pending_notifications_per_tenant = Some(share.clamp(
+            self.per_subscription_queue_capacity,
+            self.max_pending_notifications,
+        ));
         self
     }
 }

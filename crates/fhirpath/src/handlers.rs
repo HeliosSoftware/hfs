@@ -20,18 +20,83 @@ use crate::type_inference::{InferredType, TypeContext};
 use crate::{EvaluationResult, evaluate_expression};
 use helios_fhir::{FhirResource, FhirVersion};
 
+/// The terminology servers a request's `terminologyServer` parameter may
+/// name. The server does not authenticate its callers, and the parameter
+/// becomes the base URL of the terminology client, so an unlisted value would
+/// let any caller make the server send requests to any host it can reach and
+/// read the answers. The operator's own `FHIRPATH_TERMINOLOGY_SERVER` is
+/// always allowed; others are listed in
+/// `FHIRPATH_SERVER_ALLOWED_TERMINOLOGY_SERVERS`.
+#[derive(Debug, Clone, Default)]
+pub struct TerminologyServerPolicy {
+    allowed: Vec<String>,
+}
+
+impl TerminologyServerPolicy {
+    /// A policy allowing `configured` (the operator's own server) and every
+    /// URL in `allowed`.
+    pub fn new(configured: Option<&str>, allowed: &[String]) -> Self {
+        Self {
+            allowed: configured
+                .into_iter()
+                .chain(allowed.iter().map(String::as_str))
+                .filter_map(normalized_base)
+                .collect(),
+        }
+    }
+
+    /// Whether `requested` names an allowed server: the same URL once parsed,
+    /// ignoring a trailing `/`.
+    pub fn allows(&self, requested: &str) -> bool {
+        normalized_base(requested).is_some_and(|url| self.allowed.contains(&url))
+    }
+
+    fn check(&self, requested: &str) -> Result<(), FhirPathError> {
+        if self.allows(requested) {
+            Ok(())
+        } else {
+            Err(FhirPathError::InvalidInput(
+                "terminologyServer is not a server this server allows; its operator lists them \
+                 in FHIRPATH_SERVER_ALLOWED_TERMINOLOGY_SERVERS"
+                    .to_string(),
+            ))
+        }
+    }
+}
+
+/// `url` parsed and printed back, without a trailing `/`; `None` when it is
+/// not an absolute URL.
+fn normalized_base(url: &str) -> Option<String> {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .map(|parsed| parsed.as_str().trim_end_matches('/').to_string())
+}
+
+/// The policy a handler applies: the one the router carries, else none.
+fn terminology_policy(
+    policy: Option<axum::Extension<std::sync::Arc<TerminologyServerPolicy>>>,
+) -> std::sync::Arc<TerminologyServerPolicy> {
+    policy
+        .map(|axum::Extension(policy)| policy)
+        .unwrap_or_default()
+}
+
 /// Handler for the main evaluation endpoint
 ///
 /// This endpoint accepts a FHIR Parameters resource and evaluates the FHIRPath
 /// expression against the provided resource, returning results in the format
 /// specified by the fhirpath-lab API.
 pub async fn evaluate_fhirpath(
+    policy: Option<axum::Extension<std::sync::Arc<TerminologyServerPolicy>>>,
     Json(params): Json<FhirPathParameters>,
 ) -> Result<Response, FhirPathError> {
     info!("Handling FHIRPath evaluation request");
 
     // Extract parameters
     let extracted = extract_parameters(params)?;
+    if let Some(requested) = &extracted.terminology_server {
+        terminology_policy(policy).check(requested)?;
+    }
     debug!("Extracted parameters: {:?}", extracted);
 
     // Get expression
@@ -231,6 +296,7 @@ pub async fn evaluate_fhirpath(
 async fn evaluate_fhirpath_with_version(
     params: FhirPathParameters,
     version: FhirVersion,
+    policy: std::sync::Arc<TerminologyServerPolicy>,
 ) -> Result<Response, FhirPathError> {
     info!(
         "Handling FHIRPath evaluation request for version {:?}",
@@ -274,6 +340,7 @@ async fn evaluate_fhirpath_with_version(
 
     // Set terminology server if provided
     if let Some(ts) = &extracted.terminology_server {
+        policy.check(ts)?;
         context.set_terminology_server(ts.clone());
     }
 
@@ -452,33 +519,37 @@ pub async fn health_check() -> impl IntoResponse {
 /// Handler for R4-specific evaluation
 #[cfg(feature = "R4")]
 pub async fn evaluate_fhirpath_r4(
+    policy: Option<axum::Extension<std::sync::Arc<TerminologyServerPolicy>>>,
     Json(params): Json<FhirPathParameters>,
 ) -> Result<Response, FhirPathError> {
-    evaluate_fhirpath_with_version(params, FhirVersion::R4).await
+    evaluate_fhirpath_with_version(params, FhirVersion::R4, terminology_policy(policy)).await
 }
 
 /// Handler for R4B-specific evaluation
 #[cfg(feature = "R4B")]
 pub async fn evaluate_fhirpath_r4b(
+    policy: Option<axum::Extension<std::sync::Arc<TerminologyServerPolicy>>>,
     Json(params): Json<FhirPathParameters>,
 ) -> Result<Response, FhirPathError> {
-    evaluate_fhirpath_with_version(params, FhirVersion::R4B).await
+    evaluate_fhirpath_with_version(params, FhirVersion::R4B, terminology_policy(policy)).await
 }
 
 /// Handler for R5-specific evaluation
 #[cfg(feature = "R5")]
 pub async fn evaluate_fhirpath_r5(
+    policy: Option<axum::Extension<std::sync::Arc<TerminologyServerPolicy>>>,
     Json(params): Json<FhirPathParameters>,
 ) -> Result<Response, FhirPathError> {
-    evaluate_fhirpath_with_version(params, FhirVersion::R5).await
+    evaluate_fhirpath_with_version(params, FhirVersion::R5, terminology_policy(policy)).await
 }
 
 /// Handler for R6-specific evaluation
 #[cfg(feature = "R6")]
 pub async fn evaluate_fhirpath_r6(
+    policy: Option<axum::Extension<std::sync::Arc<TerminologyServerPolicy>>>,
     Json(params): Json<FhirPathParameters>,
 ) -> Result<Response, FhirPathError> {
-    evaluate_fhirpath_with_version(params, FhirVersion::R6).await
+    evaluate_fhirpath_with_version(params, FhirVersion::R6, terminology_policy(policy)).await
 }
 
 /// Detect FHIR version from resource
@@ -585,7 +656,7 @@ fn preserve_underscore_properties(context: &mut EvaluationContext, resource_json
     if let Value::Object(obj) = resource_json {
         if let Some(Value::String(resource_type)) = obj.get("resourceType") {
             // Clone the existing resource from context
-            if let Some(existing_resource) = context.this.as_ref() {
+            if let Some(existing_resource) = context.this.as_deref() {
                 if let EvaluationResult::Object {
                     map: existing_map,
                     type_info,
@@ -626,12 +697,10 @@ fn json_value_to_evaluation_result(value: &Value) -> FhirPathResult<EvaluationRe
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Ok(EvaluationResult::integer(i))
-            } else if let Some(f) = n.as_f64() {
-                Ok(EvaluationResult::decimal(
-                    rust_decimal::Decimal::try_from(f).map_err(|e| {
-                        FhirPathError::InvalidInput(format!("Invalid decimal: {}", e))
-                    })?,
-                ))
+            } else if let Some(d) = EvaluationResult::decimal_from_text(&n.to_string()) {
+                // Parse the number's text, so a value beyond rust_decimal's range
+                // (`1e999999999`) is kept instead of failing through f64 (#2716).
+                Ok(d)
             } else {
                 Err(FhirPathError::InvalidInput("Invalid number".to_string()))
             }
@@ -729,6 +798,7 @@ fn convert_evaluation_result_to_json(result: &EvaluationResult) -> Value {
         EvaluationResult::String(s, _, _) => json!(s),
         EvaluationResult::Integer(i, _, _) => json!(i),
         EvaluationResult::Decimal(d, _, _) => json!(d.to_string()),
+        EvaluationResult::OutOfRangeDecimal(d, _, _) => json!(d.to_scientific_string()),
         EvaluationResult::Date(d, _, _) => json!(d),
         EvaluationResult::DateTime(dt, _, _) => json!(dt),
         EvaluationResult::Time(t, _, _) => json!(t),
@@ -835,6 +905,16 @@ fn evaluation_result_to_result_value(result: EvaluationResult) -> FhirPathResult
             Ok(json!({
                 "name": type_name,
                 "valueDecimal": d
+            }))
+        }
+        EvaluationResult::OutOfRangeDecimal(d, type_info, _) => {
+            let type_name = match type_info {
+                Some(info) => info.name.clone(),
+                None => "decimal".to_string(),
+            };
+            Ok(json!({
+                "name": type_name,
+                "valueDecimal": crate::json_utils::out_of_range_decimal_to_json(&d)
             }))
         }
         EvaluationResult::Date(d, type_info, _) => {

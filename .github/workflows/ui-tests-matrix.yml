@@ -58,7 +58,7 @@ jobs:
     runs-on: [self-hosted, Linux]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # GC *before* the matrix rather than after it. This suite pulls the
       # multi-GB Playwright image on top of Elasticsearch, Postgres and Mongo,
@@ -141,7 +141,7 @@ jobs:
       PW_CONTAINER: ui-e2e-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Download HFS binary
         uses: actions/download-artifact@v8
@@ -247,7 +247,7 @@ jobs:
             --label hfs-ci=true \
             --label github.run_id=${{ github.run_id }} \
             --label github.workflow=ui-tests-matrix \
-            mongo:7.0 --replSet rs0 --bind_ip_all
+            -e MONGO_TCMALLOC_PER_CPU_CACHE_SIZE_BYTES=10485760 mongo:9.0.8 --replSet rs0 --bind_ip_all
 
           echo "MONGO_CONTAINER=$MONGO_CONTAINER" >> "$GITHUB_ENV"
 
@@ -271,7 +271,7 @@ jobs:
 
           echo "Waiting for MongoDB replica set primary..."
           for i in {1..60}; do
-            PRIMARY_STATE=$(docker exec "$MONGO_CONTAINER" mongosh --quiet --eval 'try { rs.status().myState } catch (e) { 0 }' | tr -d '\r\n ')
+            PRIMARY_STATE=$(docker exec "$MONGO_CONTAINER" mongosh --quiet --eval 'try { db.hello().isWritablePrimary ? 1 : 0 } catch (e) { 0 }' | tr -d '\r\n ')
             if [ "$PRIMARY_STATE" = "1" ]; then
               MONGO_PORT=$(docker port "$MONGO_CONTAINER" 27017 | head -1 | sed 's/.*://')
               echo "MongoDB replica set is ready on port $MONGO_PORT"
@@ -376,6 +376,10 @@ jobs:
           export HFS_DATA_DIR="$GITHUB_WORKSPACE/data"
           export HFS_NL_SEARCH_API_KEY="e2e-placeholder-not-a-real-key"
           export HFS_DEFAULT_FHIR_VERSION=R4
+          # The Import page specs serve their bulk-submit sources from the
+          # Playwright container, a private address $bulk-submit refuses
+          # unless private networks are allowed.
+          export HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS=true
           # The browser runs in the Playwright container and reaches HFS over
           # the runner's IP, so that is the origin HFS must advertise: every
           # Bundle paging link, fullUrl and export manifest URL is built from

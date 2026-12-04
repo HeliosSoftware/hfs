@@ -4,10 +4,11 @@
 //! `helios_fhir` model (the `crates/sof` pattern) — helios-fhirpath
 //! evaluates against typed resources, not raw JSON. Each constraint is then
 //! evaluated in two phases: for a constraint attached below the root, the
-//! validator path is rendered as a relative FHIRPath and evaluated against
-//! the resource to obtain the focused nodes; the invariant is then
-//! evaluated once per node (as `$this`) and each result is coerced on its
-//! own:
+//! validator path is resolved against the resource to obtain the focused
+//! nodes (see `resolve_focus`: a walk by reference where the path allows
+//! it, so the cost of a constraint does not depend on the size of the
+//! arrays above its node); the invariant is then evaluated once per node
+//! (as `$this`) and each result is coerced on its own:
 //!
 //! ```text
 //! path Patient.contact.0, expr "name.exists() or telecom.exists()"
@@ -31,6 +32,10 @@
 //! Parsed expression ASTs are memoized per evaluator instance — core
 //! invariants repeat across every resource of a type.
 //!
+//! An evaluator may carry a time budget for one resource's constraints
+//! ([`FhirPathConstraintEvaluator::with_time_budget`]); constraints it does
+//! not reach are reported as not evaluated, never as passed.
+//!
 //! Known limitation (documented in the plan): helios-fhirpath resolves
 //! `%resource`/`%rootResource` to the root resource, so constraints that
 //! depend on nested-resource `%resource` semantics may misfire; and
@@ -42,19 +47,42 @@ use helios_fhirpath::{EvaluationContext, EvaluationResult};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Evaluates invariants with helios-fhirpath. Cheap to construct; hold one
 /// per service for the lifetime of the process to benefit from the AST
 /// cache.
 #[derive(Default)]
 pub struct FhirPathConstraintEvaluator {
-    /// Parse cache, keyed by expression text (focus paths and invariants).
+    /// Parse cache of invariant expressions, keyed by their text, holding at
+    /// most [`MAX_CACHED_ASTS`] entries. Focus paths are not cached: they carry
+    /// the array indices of the resource being validated (`contact[3]`), so
+    /// every caller could add entries that live as long as the process.
     asts: Mutex<HashMap<String, std::sync::Arc<helios_fhirpath::parser::Expression>>>,
+    /// See [`FhirPathConstraintEvaluator::with_time_budget`].
+    time_budget: Option<Duration>,
 }
+
+/// The most invariant ASTs the cache keeps. Past it a new expression is
+/// parsed for its own evaluation and not kept, so stored tenant profiles
+/// with ever more distinct invariants cannot grow the cache without bound.
+const MAX_CACHED_ASTS: usize = 4096;
 
 impl FhirPathConstraintEvaluator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bound the time one resource's constraints may take (`None`, the
+    /// default, is no bound). The clock starts when the resource is handed
+    /// over and is read before each constraint: once it is past `budget`
+    /// the remaining constraints are not evaluated and come back as
+    /// [`ConstraintOutcome::BudgetExhausted`]. A constraint that has started
+    /// runs to its end, so the bound is on how many are evaluated and not
+    /// on a single expensive expression.
+    pub fn with_time_budget(mut self, budget: Option<Duration>) -> Self {
+        self.time_budget = budget;
+        self
     }
 }
 
@@ -65,24 +93,42 @@ impl ConstraintEvaluator for FhirPathConstraintEvaluator {
         version: FhirVersion,
         constraints: &[DeferredConstraint<'_>],
     ) -> Vec<ConstraintOutcome> {
+        let started = Instant::now();
         let typed = match parse_typed(resource, version) {
             Ok(t) => t,
             Err(e) => {
-                // Structural errors are already on the report when the
-                // typed parse fails; constraints simply cannot run.
+                // No constraint can run. The structural walk usually has
+                // an error for whatever the typed model refused, but that is
+                // not relied on: the effects layer reports this as an error
+                // of its own.
                 let detail = format!("resource does not parse into the typed model: {e}");
                 return constraints
                     .iter()
-                    .map(|_| ConstraintOutcome::NotEvaluable(detail.clone()))
+                    .map(|_| ConstraintOutcome::ResourceNotLoaded(detail.clone()))
                     .collect();
             }
         };
         let context = EvaluationContext::new(vec![typed]);
 
-        constraints
-            .iter()
-            .map(|c| self.evaluate_one(c.path, c.expression, &context))
-            .collect()
+        let mut outcomes = Vec::with_capacity(constraints.len());
+        for (done, c) in constraints.iter().enumerate() {
+            if let Some(budget) = self.time_budget
+                && started.elapsed() >= budget
+            {
+                let detail = format!(
+                    "the time budget for one resource's constraints ({} ms) ran out",
+                    budget.as_millis()
+                );
+                outcomes.extend(
+                    constraints[done..]
+                        .iter()
+                        .map(|_| ConstraintOutcome::BudgetExhausted(detail.clone())),
+                );
+                break;
+            }
+            outcomes.push(self.evaluate_one(c.path, c.expression, &context));
+        }
+        outcomes
     }
 }
 
@@ -105,25 +151,21 @@ impl FhirPathConstraintEvaluator {
         };
 
         // Phase 1: the focused nodes. Phase 2: the invariant per node.
-        let focus = match self.parse(&relative) {
-            Ok(ast) => ast,
+        let focus = match resolve_focus(path, &relative, context) {
+            Ok(focus) => focus,
             Err(outcome) => return outcome,
         };
-        let nodes = match helios_fhirpath::evaluator::evaluate(&focus, context, None) {
-            Ok(EvaluationResult::Collection { items, .. }) => items,
-            Ok(EvaluationResult::Empty) => Vec::new(),
-            Ok(single) => vec![single],
-            Err(e) => {
-                return ConstraintOutcome::NotEvaluable(format!("evaluation error: {e}"));
-            }
-        };
+        let nodes = focus.nodes();
 
         let mut outcome = ConstraintOutcome::Passed;
-        for node in &nodes {
+        for node in nodes {
             match helios_fhirpath::evaluator::evaluate(&invariant, context, Some(node)) {
                 Ok(result) => match coerce(result) {
                     ConstraintOutcome::Failed => return ConstraintOutcome::Failed,
-                    ConstraintOutcome::NotEvaluable(detail) => {
+                    // `coerce` produces neither of the last two.
+                    ConstraintOutcome::NotEvaluable(detail)
+                    | ConstraintOutcome::ResourceNotLoaded(detail)
+                    | ConstraintOutcome::BudgetExhausted(detail) => {
                         if outcome == ConstraintOutcome::Passed {
                             outcome = ConstraintOutcome::NotEvaluable(detail);
                         }
@@ -152,12 +194,154 @@ impl FhirPathConstraintEvaluator {
         match helios_fhirpath::parse_expression(expression) {
             Ok(ast) => {
                 let ast = std::sync::Arc::new(ast);
-                cache.insert(expression.to_string(), std::sync::Arc::clone(&ast));
+                if cache.len() < MAX_CACHED_ASTS {
+                    cache.insert(expression.to_string(), std::sync::Arc::clone(&ast));
+                }
                 Ok(ast)
             }
             Err(e) => Err(ConstraintOutcome::NotEvaluable(format!("parse error: {e}"))),
         }
     }
+}
+
+/// The result of resolving a constraint's focus path: borrowed from the
+/// converted resource when the path could be walked directly, owned when it
+/// had to be evaluated as FHIRPath.
+enum Focus<'a> {
+    Borrowed(&'a EvaluationResult),
+    Owned(EvaluationResult),
+}
+
+impl Focus<'_> {
+    /// The focused nodes: the items of a collection, nothing for an empty
+    /// result, else the single value.
+    fn nodes(&self) -> &[EvaluationResult] {
+        let result = match self {
+            Focus::Borrowed(result) => *result,
+            Focus::Owned(result) => result,
+        };
+        match result {
+            EvaluationResult::Collection { items, .. } => items,
+            EvaluationResult::Empty => &[],
+            single => std::slice::from_ref(single),
+        }
+    }
+}
+
+/// Resolve the focus of a constraint attached at the dotted validator `path`
+/// (`relative` is the same path rendered as FHIRPath, see [`relative_path`]).
+///
+/// The path is walked through the already converted resource
+/// (`context.this`) by reference: a name step reads a key of an object, an
+/// index step an item of a collection. That is what evaluating the path as
+/// FHIRPath does for those two shapes, minus the copies: the evaluator
+/// returns every member access by value, so `contact[17].telecom` evaluated
+/// from the root copied the whole `contact` array to read one item of it, and
+/// a resource with N constrained array items paid for N copies of the array
+/// (#3207).
+///
+/// A step that is not one of those two shapes (a choice element addressed by
+/// its base name, a name applied across a collection, an index into a single
+/// value, a name FHIRPath would read as the resource's type) stops the walk,
+/// and the rest of the path is evaluated as FHIRPath from the node reached so
+/// far, so such paths keep their semantics and cost what the subtree under
+/// that node costs, not what the resource costs.
+fn resolve_focus<'a>(
+    path: &str,
+    relative: &str,
+    context: &'a EvaluationContext,
+) -> Result<Focus<'a>, ConstraintOutcome> {
+    let Some(root) = context.this.as_deref() else {
+        return evaluate_focus(relative, context, None);
+    };
+
+    let mut node = root;
+    for (position, segment) in path.split('.').skip(1).enumerate() {
+        let next = match (segment_index(segment), node) {
+            (Some(index), EvaluationResult::Collection { items, .. }) => match items.get(index) {
+                Some(item) => Some(item),
+                // Past the end: FHIRPath indexing is empty, and so is
+                // anything navigated from it.
+                None => return Ok(Focus::Owned(EvaluationResult::Empty)),
+            },
+            (None, EvaluationResult::Object { map, .. })
+                if position > 0 || !reads_as_type_name(segment, map) =>
+            {
+                map.get(segment)
+            }
+            _ => None,
+        };
+        match next {
+            Some(next) => node = next,
+            None if position == 0 => return evaluate_focus(relative, context, None),
+            None => {
+                let rest = remaining_path(path, position);
+                return evaluate_focus(&rest, context, Some(node));
+            }
+        }
+    }
+    Ok(Focus::Borrowed(node))
+}
+
+/// Evaluate a focus path as FHIRPath, from `from` (`$this`) or from the
+/// resource root.
+fn evaluate_focus<'a>(
+    expression: &str,
+    context: &EvaluationContext,
+    from: Option<&EvaluationResult>,
+) -> Result<Focus<'a>, ConstraintOutcome> {
+    let ast = helios_fhirpath::parse_expression(expression)
+        .map_err(|e| ConstraintOutcome::NotEvaluable(format!("parse error: {e}")))?;
+    helios_fhirpath::evaluator::evaluate(&ast, context, from)
+        .map(Focus::Owned)
+        .map_err(|e| ConstraintOutcome::NotEvaluable(format!("evaluation error: {e}")))
+}
+
+/// Whether FHIRPath would read `name`, as the first step of a path on the
+/// resource `map`, as the resource's type (`Patient`, `Resource`) and not as
+/// one of its elements. No FHIR element is named after its resource or
+/// starts with a capital, so this only keeps the direct walk from disagreeing
+/// with the evaluator on input the typed model would not produce.
+fn reads_as_type_name(name: &str, map: &HashMap<String, EvaluationResult>) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        || matches!(
+            map.get("resourceType"),
+            Some(EvaluationResult::String(resource_type, ..))
+                if name.eq_ignore_ascii_case(resource_type)
+        )
+}
+
+/// A path segment that is an array index.
+fn segment_index(segment: &str) -> Option<usize> {
+    if segment.is_empty() || !segment.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    // An index too large for `usize` is past the end of any collection.
+    Some(segment.parse().unwrap_or(usize::MAX))
+}
+
+/// The segments of the dotted validator `path` from `position` on (counted
+/// after the resource type), rendered as FHIRPath relative to the node the
+/// walk reached: `$this[3].x` when the first of them is an index, since a
+/// FHIRPath expression cannot start with an indexer.
+fn remaining_path(path: &str, position: usize) -> String {
+    let mut rest = String::new();
+    for segment in path.split('.').skip(1 + position) {
+        if segment_index(segment).is_some() {
+            if rest.is_empty() {
+                rest.push_str("$this");
+            }
+            rest.push('[');
+            rest.push_str(segment);
+            rest.push(']');
+        } else {
+            if !rest.is_empty() {
+                rest.push('.');
+            }
+            rest.push_str(segment);
+        }
+    }
+    rest
 }
 
 /// Render a dotted validator path as a FHIRPath relative to the resource
@@ -236,6 +420,231 @@ fn parse_typed(resource: &Value, version: FhirVersion) -> Result<FhirResource, S
 mod tests {
     use super::relative_path;
 
+    #[cfg(feature = "R4")]
+    #[test]
+    fn focus_paths_do_not_grow_the_ast_cache_and_invariants_are_capped() {
+        use super::{FhirPathConstraintEvaluator, MAX_CACHED_ASTS, parse_typed};
+        use helios_fhir::FhirVersion;
+
+        let contacts: Vec<_> = (0..50)
+            .map(|i| serde_json::json!({"name": {"family": format!("c{i}")}}))
+            .collect();
+        let patient = serde_json::json!({"resourceType": "Patient", "contact": contacts});
+        let typed = parse_typed(&patient, FhirVersion::R4).unwrap();
+        let context = helios_fhirpath::EvaluationContext::new(vec![typed]);
+        let evaluator = FhirPathConstraintEvaluator::new();
+
+        for i in 0..50 {
+            let outcome =
+                evaluator.evaluate_one(&format!("Patient.contact.{i}"), "name.exists()", &context);
+            assert_eq!(outcome, super::ConstraintOutcome::Passed, "contact {i}");
+        }
+        assert_eq!(
+            evaluator.asts.lock().unwrap().len(),
+            1,
+            "only the invariant is cached, not 50 focus paths"
+        );
+
+        for i in 0..MAX_CACHED_ASTS + 10 {
+            let _ = evaluator.evaluate_one("Patient", &format!("{i} = {i}"), &context);
+        }
+        assert_eq!(evaluator.asts.lock().unwrap().len(), MAX_CACHED_ASTS);
+    }
+
+    /// Every dotted path the validator can render for `resource`: each
+    /// object key and each array index, plus a few the walk cannot take
+    /// directly.
+    #[cfg(feature = "R4")]
+    fn paths_of(resource: &serde_json::Value) -> Vec<String> {
+        fn visit(value: &serde_json::Value, path: String, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, child) in map {
+                        visit(child, format!("{path}.{key}"), out);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for (i, child) in items.iter().enumerate() {
+                        visit(child, format!("{path}.{i}"), out);
+                    }
+                    // Past the end, and navigation from there.
+                    out.push(format!("{path}.{}", items.len()));
+                    out.push(format!("{path}.{}.id", items.len()));
+                }
+                _ => {
+                    // An index into a single value, and a member of it.
+                    out.push(format!("{path}.0"));
+                    out.push(format!("{path}.0.id"));
+                    out.push(format!("{path}.id"));
+                }
+            }
+            out.push(path);
+        }
+        let root = resource["resourceType"].as_str().unwrap().to_string();
+        let mut out = Vec::new();
+        visit(resource, root.clone(), &mut out);
+        out.retain(|p| p != &root);
+        out
+    }
+
+    /// The focus of every path is what evaluating the path as FHIRPath from
+    /// the resource root gives (how the focus was resolved before #3207).
+    #[cfg(feature = "R4")]
+    #[test]
+    fn focus_agrees_with_evaluating_the_path_from_the_root() {
+        use super::{parse_typed, resolve_focus};
+        use helios_fhir::FhirVersion;
+        use helios_fhirpath::EvaluationResult;
+
+        let resources = [
+            serde_json::json!({
+                "resourceType": "Patient",
+                "id": "p1",
+                "meta": {"profile": ["http://example.org/p"]},
+                "extension": [{"url": "http://example.org/e", "valueString": "x"}],
+                "birthDate": "1970-01-01",
+                "_birthDate": {"extension": [{
+                    "url": "http://hl7.org/fhir/StructureDefinition/patient-birthTime",
+                    "valueDateTime": "1970-01-01T01:02:03Z"
+                }]},
+                "gender": "male",
+                "name": [
+                    {"family": "A", "given": ["a", "b"], "_given": [null, {"id": "g2"}]},
+                    {"family": "B"}
+                ],
+                "deceasedBoolean": false,
+                "contact": [
+                    {"name": {"family": "c0", "given": ["a"]},
+                     "telecom": [{"system": "phone", "value": "555"}],
+                     "address": {"line": ["1 Main St"], "city": "X"},
+                     "period": {"start": "2020-01-01"}},
+                    {"gender": "female"}
+                ],
+                "contained": [{
+                    "resourceType": "Organization", "id": "o1", "name": "Org",
+                    "telecom": [{"system": "email", "value": "o@example.org"}]
+                }],
+                "managingOrganization": {"reference": "#o1"}
+            }),
+            serde_json::json!({
+                "resourceType": "Observation",
+                "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "1"}], "text": "t"},
+                "valueQuantity": {"value": 1.5, "unit": "mg"},
+                "component": [
+                    {"code": {"text": "a"}, "valueString": "s"},
+                    {"code": {"text": "b"}, "valueQuantity": {"value": 2, "unit": "kg"}}
+                ]
+            }),
+        ];
+        for resource in resources {
+            let typed = parse_typed(&resource, FhirVersion::R4).unwrap();
+            let context = helios_fhirpath::EvaluationContext::new(vec![typed]);
+            let mut paths = paths_of(&resource);
+            let root = resource["resourceType"].as_str().unwrap();
+            for extra in [
+                // A choice element by its base name, a name applied across
+                // a collection, names FHIRPath reads as the resource type,
+                // and a name that is not there.
+                "value",
+                "value.unit",
+                "component.value",
+                "name.given",
+                "contact.telecom.value",
+                "contact.name.given.0",
+                "Patient",
+                "patient.name",
+                "Resource.id",
+                "nothing.0.at",
+            ] {
+                paths.push(format!("{root}.{extra}"));
+            }
+
+            for path in paths {
+                let relative = relative_path(&path).unwrap();
+                let expected = helios_fhirpath::parse_expression(&relative)
+                    .map_err(|e| e.to_string())
+                    .and_then(|ast| {
+                        helios_fhirpath::evaluator::evaluate(&ast, &context, None)
+                            .map_err(|e| e.to_string())
+                    })
+                    .map(|result| match result {
+                        EvaluationResult::Collection { items, .. } => items,
+                        EvaluationResult::Empty => Vec::new(),
+                        single => vec![single],
+                    });
+                let actual = resolve_focus(&path, &relative, &context)
+                    .map(|focus| focus.nodes().to_vec())
+                    .map_err(|outcome| format!("{outcome:?}"));
+                match (expected, actual) {
+                    (Ok(expected), Ok(actual)) => assert_eq!(actual, expected, "{path}"),
+                    (Err(_), Err(_)) => {}
+                    (expected, actual) => {
+                        panic!("{path}: expected {expected:?}, got {actual:?}")
+                    }
+                }
+            }
+        }
+    }
+
+    /// The point of #3207: reaching one item of an array hands back the
+    /// item inside the converted resource, not a copy made by evaluating
+    /// the array.
+    #[cfg(feature = "R4")]
+    #[test]
+    fn an_array_item_is_focused_without_copying_the_array() {
+        use super::{Focus, parse_typed, resolve_focus};
+        use helios_fhir::FhirVersion;
+        use helios_fhirpath::EvaluationResult;
+
+        let patient = serde_json::json!({
+            "resourceType": "Patient",
+            "contact": [
+                {"name": {"family": "c0"}},
+                {"name": {"family": "c1"}, "telecom": [{"system": "phone", "value": "555"}]}
+            ]
+        });
+        let typed = parse_typed(&patient, FhirVersion::R4).unwrap();
+        let context = helios_fhirpath::EvaluationContext::new(vec![typed]);
+
+        let Some(EvaluationResult::Object { map, .. }) = context.this.as_deref() else {
+            panic!("the resource converts to an object");
+        };
+        let Some(EvaluationResult::Collection { items, .. }) = map.get("contact") else {
+            panic!("contact converts to a collection");
+        };
+        let Some(EvaluationResult::Object { map: contact, .. }) = items.get(1) else {
+            panic!("a contact converts to an object");
+        };
+        let Some(EvaluationResult::Collection { items: telecom, .. }) = contact.get("telecom")
+        else {
+            panic!("telecom converts to a collection");
+        };
+
+        for (path, expected) in [
+            ("Patient.contact.1", &items[1]),
+            ("Patient.contact.1.telecom.0", &telecom[0]),
+        ] {
+            let relative = relative_path(path).unwrap();
+            match resolve_focus(path, &relative, &context) {
+                Ok(Focus::Borrowed(node)) => assert!(std::ptr::eq(node, expected), "{path}"),
+                _ => panic!("{path} was not resolved by reference"),
+            }
+        }
+    }
+
+    #[test]
+    fn renders_the_rest_of_a_path_from_the_node_reached() {
+        use super::remaining_path;
+
+        assert_eq!(remaining_path("Patient.contact.0.name", 1), "$this[0].name");
+        assert_eq!(remaining_path("Patient.contact.0.name", 2), "name");
+        assert_eq!(
+            remaining_path("Observation.component.1.value.unit", 2),
+            "value.unit"
+        );
+    }
+
     #[test]
     fn renders_relative_focus_paths() {
         assert_eq!(relative_path("Patient"), None);
@@ -302,6 +711,40 @@ mod evaluation_tests {
     fn absent_focus_passes() {
         let result = outcome(patient(), "Patient.contact.3", "name.exists()");
         assert_eq!(result, ConstraintOutcome::Passed);
+    }
+
+    #[test]
+    fn constraints_past_the_time_budget_are_not_evaluated() {
+        let constraints: Vec<_> = ["name.exists()", "gender.exists()", "true"]
+            .into_iter()
+            .map(|expression| DeferredConstraint {
+                path: "Patient.contact.0",
+                id: "test-1",
+                expression,
+            })
+            .collect();
+        let evaluate = |budget| {
+            FhirPathConstraintEvaluator::new()
+                .with_time_budget(budget)
+                .evaluate_all(&patient(), FhirVersion::R4, &constraints)
+        };
+
+        let ran = vec![
+            ConstraintOutcome::Failed,
+            ConstraintOutcome::Passed,
+            ConstraintOutcome::Passed,
+        ];
+        assert_eq!(evaluate(None), ran);
+        assert_eq!(evaluate(Some(std::time::Duration::from_secs(3600))), ran);
+
+        let outcomes = evaluate(Some(std::time::Duration::ZERO));
+        assert_eq!(outcomes.len(), 3);
+        for outcome in outcomes {
+            assert!(
+                matches!(&outcome, ConstraintOutcome::BudgetExhausted(detail) if detail.contains("0 ms")),
+                "got {outcome:?}"
+            );
+        }
     }
 
     #[test]

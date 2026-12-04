@@ -778,6 +778,12 @@ pub struct SearchQuery {
     /// (`GET /{compartmentType}/{id}/{targetType}`). Restricts results to
     /// resources that reference the compartment via *any* of the membership
     /// params (OR), per the FHIR CompartmentDefinition.
+    ///
+    /// A `Some` always constrains the query, and it also carries patient-scope
+    /// confinement, so it is a security boundary: a membership with no
+    /// `params`, or with an empty `reference`, matches nothing (see
+    /// [`CompartmentMembership::matches_nothing`]). It is never skipped, which
+    /// would widen the search to every resource of the type.
     pub compartment: Option<CompartmentMembership>,
 
     /// Raw query parameters for debugging.
@@ -800,6 +806,10 @@ pub struct SearchQuery {
 /// A resource is in the compartment if it references `reference` through *any*
 /// of the `params` reference search parameters (logical OR). See
 /// https://hl7.org/fhir/compartmentdefinition.html.
+///
+/// A membership with no `params`, or with an empty `reference`, has no members:
+/// see [`CompartmentMembership::matches_nothing`]. It is a restriction that
+/// matches nothing, never the absence of a restriction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct CompartmentMembership {
     /// The membership reference search parameters (e.g. `patient`, `recorder`,
@@ -807,6 +817,27 @@ pub struct CompartmentMembership {
     pub params: Vec<String>,
     /// The compartment reference value, e.g. `Patient/123`.
     pub reference: String,
+}
+
+impl CompartmentMembership {
+    /// Whether this membership can match no resource at all: it names no
+    /// membership parameter, or no compartment reference.
+    ///
+    /// The reference is judged the way every backend matches on it, after
+    /// [`strip_reference_version`]: `/_history/1` strips to the empty string, so
+    /// it names no compartment, however non-empty it looks.
+    ///
+    /// No resource can be a member of a compartment through no parameter, or of
+    /// a compartment that has no reference, so such a membership matches
+    /// nothing. It must never be read as "no compartment restriction": a
+    /// compartment search is also how a request is confined to one patient, and
+    /// skipping the restriction would return every resource of the type. Every
+    /// backend that can search therefore answers an empty membership with zero
+    /// rows and a count of 0, and no error. (Standalone S3 refuses every search
+    /// that has no index to answer it, this one included.)
+    pub fn matches_nothing(&self) -> bool {
+        self.params.is_empty() || strip_reference_version(&self.reference).is_empty()
+    }
 }
 
 /// Mode for the `_contained` parameter — whether contained resources (nested in
@@ -901,6 +932,28 @@ pub fn absolute_reference_target(reference: &str) -> Option<String> {
     (type_ok && id_ok).then(|| format!("{resource_type}/{id}"))
 }
 
+/// Deepest `_offset` the ordered date-index walk serves (#2731). Past it the
+/// general statement keeps the request.
+///
+/// The walk reads and probes every skipped row (about 34 us each on SQLite at
+/// 1M resources), while the general sort touches each resource of the type
+/// once (about 4 us each), so the walk loses on a type of fewer than roughly
+/// eight times the offset in resources. On 1,000,000 Observations it won at
+/// every offset measured up to 100,000: at offset 10,000 SQLite took 340 ms
+/// against 4.5 s and PostgreSQL 114 ms against about 5 s, and the pages were
+/// identical (tracking issue #2180). 10,000 keeps the loss on a small type to
+/// a few hundred milliseconds (an estimate from those per-row costs, not
+/// measured on a small type) and leaves the gain on large ones.
+pub const DATE_WALK_MAX_OFFSET: usize = 10_000;
+
+/// Most rows of one equal-key group the ordered date-index walk reads for the
+/// head of a page (#2731). The walk orders `key, id` inside a group, so a group
+/// larger than this makes it read, probe and sort the whole group for every
+/// page (50,000 equal keys measured 2.9 s against 1.6 s for the general sort on
+/// SQLite). Past it the general statement serves the page, as the MongoDB walk
+/// does at the same size. The value is MongoDB's, not yet calibrated for SQL.
+pub const DATE_WALK_MAX_TIE_GROUP: usize = 8_192;
+
 impl SearchQuery {
     /// Creates a new search query for the given resource type.
     pub fn new(resource_type: impl Into<String>) -> Self {
@@ -917,6 +970,40 @@ impl SearchQuery {
     /// skip the extra count query (FHIR allows omitting `Bundle.total`).
     pub fn wants_total(&self) -> bool {
         matches!(self.total, Some(TotalMode::Estimate | TotalMode::Accurate))
+    }
+
+    /// The sort directive, and whether it is descending, when this query is an
+    /// unfiltered sort by exactly one date search parameter (#2731).
+    ///
+    /// Such a query can be served by an ordered walk of the date index instead
+    /// of computing the sort key for every resource of the type. It holds only
+    /// when nothing narrows or reshapes the candidate set: no parameters, no
+    /// `_has` chains, no `_list`, no compartment, no `_contained` mode, no
+    /// FHIR-version filter, no `_offset` above [`DATE_WALK_MAX_OFFSET`], and a
+    /// single resolved `Date` sort key that is not
+    /// `_id` / `_lastUpdated`.
+    pub fn unfiltered_single_date_sort(&self) -> Option<(&SortDirective, bool)> {
+        if !self.parameters.is_empty()
+            || !self.reverse_chains.is_empty()
+            || !self.list.is_empty()
+            || self.compartment.is_some()
+            || self.contained != ContainedMode::Off
+            || self.fhir_version.is_some()
+            || self
+                .offset
+                .is_some_and(|o| o as usize > DATE_WALK_MAX_OFFSET)
+        {
+            return None;
+        }
+        let [directive] = self.sort.as_slice() else {
+            return None;
+        };
+        if directive.param_type != Some(SearchParamType::Date)
+            || matches!(directive.parameter.as_str(), "_id" | "_lastUpdated")
+        {
+            return None;
+        }
+        Some((directive, directive.direction == SortDirection::Descending))
     }
 
     /// Adds a search parameter.
@@ -1451,5 +1538,140 @@ mod tests {
         assert_eq!(t("http://h/patient/p1"), None, "type must be capitalised");
         assert_eq!(t("http://h/Pat_ient/p1"), None);
         assert_eq!(t(&format!("http://h/Patient/{}", "a".repeat(65))), None);
+    }
+
+    /// #2509: a membership with no parameter or no reference can match nothing;
+    /// only one with both is a real restriction.
+    #[test]
+    fn membership_without_params_or_reference_matches_nothing() {
+        let membership = |params: &[&str], reference: &str| CompartmentMembership {
+            params: params.iter().map(|p| p.to_string()).collect(),
+            reference: reference.to_string(),
+        };
+        assert!(membership(&[], "Patient/p1").matches_nothing());
+        assert!(membership(&["patient"], "").matches_nothing());
+        assert!(membership(&[], "").matches_nothing());
+        assert!(CompartmentMembership::default().matches_nothing());
+        assert!(!membership(&["patient"], "Patient/p1").matches_nothing());
+        assert!(!membership(&["subject", "performer"], "Patient/p1").matches_nothing());
+    }
+
+    /// #2509: the reference is judged after its version is stripped, because
+    /// that is what every backend matches on. A bare `/_history/<vid>` strips to
+    /// the empty string and names no compartment; a versioned reference to a
+    /// real one is still a real restriction.
+    #[test]
+    fn a_reference_that_strips_to_nothing_matches_nothing() {
+        assert_eq!(strip_reference_version("/_history/1"), "");
+        assert_eq!(
+            strip_reference_version("Patient/p1/_history/2"),
+            "Patient/p1"
+        );
+        assert_eq!(strip_reference_version(""), "");
+
+        let membership = |reference: &str| CompartmentMembership {
+            params: vec!["subject".to_string()],
+            reference: reference.to_string(),
+        };
+        assert!(membership("/_history/1").matches_nothing());
+        assert!(membership("/_history/").matches_nothing());
+        assert!(!membership("Patient/p1/_history/2").matches_nothing());
+        assert!(!membership("Patient/p1").matches_nothing());
+        assert!(
+            CompartmentMembership {
+                params: vec![],
+                reference: "Patient/p1/_history/2".to_string(),
+            }
+            .matches_nothing()
+        );
+    }
+
+    /// #2731: only an unfiltered sort by one resolved `Date` key qualifies for
+    /// the ordered date-index walk.
+    #[test]
+    fn unfiltered_single_date_sort_requires_nothing_else() {
+        let date = |s: &str| SortDirective::parse(s).with_param_type(Some(SearchParamType::Date));
+        let base = || SearchQuery::new("Observation");
+
+        let descending = base().with_sort(date("-date"));
+        let (directive, desc) = descending
+            .unfiltered_single_date_sort()
+            .expect("descending date sort");
+        assert_eq!(directive.parameter, "date");
+        assert!(desc);
+        let ascending = base().with_sort(date("date"));
+        let (_, desc) = ascending
+            .unfiltered_single_date_sort()
+            .expect("ascending date sort");
+        assert!(!desc);
+
+        // No sort, an unresolved type, a non-date type and the built-in keys.
+        assert!(base().unfiltered_single_date_sort().is_none());
+        assert!(
+            base()
+                .with_sort(SortDirective::parse("date"))
+                .unfiltered_single_date_sort()
+                .is_none()
+        );
+        for (key, ty) in [
+            ("status", SearchParamType::Token),
+            ("_lastUpdated", SearchParamType::Date),
+            ("_id", SearchParamType::Date),
+        ] {
+            assert!(
+                base()
+                    .with_sort(SortDirective::parse(key).with_param_type(Some(ty)))
+                    .unfiltered_single_date_sort()
+                    .is_none(),
+                "{key}"
+            );
+        }
+
+        // More than one key.
+        assert!(
+            base()
+                .with_sort(date("date"))
+                .with_sort(date("-issued"))
+                .unfiltered_single_date_sort()
+                .is_none()
+        );
+
+        // Anything that narrows or reshapes the candidate set.
+        let sorted = || base().with_sort(date("date"));
+        assert!(
+            sorted()
+                .with_parameter(SearchParameter {
+                    name: "status".to_string(),
+                    ..Default::default()
+                })
+                .unfiltered_single_date_sort()
+                .is_none()
+        );
+        let mut q = sorted();
+        q.list = vec!["l1".to_string()];
+        assert!(q.unfiltered_single_date_sort().is_none());
+        let mut q = sorted();
+        q.compartment = Some(CompartmentMembership {
+            params: vec!["patient".to_string()],
+            reference: "Patient/1".to_string(),
+        });
+        assert!(q.unfiltered_single_date_sort().is_none());
+        let mut q = sorted();
+        q.contained = ContainedMode::Both;
+        assert!(q.unfiltered_single_date_sort().is_none());
+        let q = sorted().with_fhir_version(helios_fhir::FhirVersion::default());
+        assert!(q.unfiltered_single_date_sort().is_none());
+
+        // Paging and totals do not matter.
+        let mut q = sorted().with_count(5);
+        q.offset = Some(3);
+        q.total = Some(TotalMode::Accurate);
+        assert!(q.unfiltered_single_date_sort().is_some());
+
+        // A deep offset keeps the general statement (#2731).
+        q.offset = Some(DATE_WALK_MAX_OFFSET as u32);
+        assert!(q.unfiltered_single_date_sort().is_some());
+        q.offset = Some(DATE_WALK_MAX_OFFSET as u32 + 1);
+        assert!(q.unfiltered_single_date_sort().is_none());
     }
 }

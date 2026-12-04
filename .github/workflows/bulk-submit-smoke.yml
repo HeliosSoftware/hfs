@@ -62,7 +62,7 @@ jobs:
     needs: matrix-setup
     runs-on: [self-hosted, Linux]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
@@ -101,7 +101,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: hfs-bulk-submit-smoke-binary
@@ -181,7 +181,7 @@ jobs:
         run: |
           MONGO_CONTAINER="mongo-bulk-submit-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.fhir_version }}-${{ matrix.backend }}-${{ matrix.output }}"
           docker rm -fv "$MONGO_CONTAINER" 2>/dev/null || true
-          docker run -d --name "$MONGO_CONTAINER" -p 0:27017 mongo:7.0 --replSet rs0 --bind_ip_all
+          docker run -d --name "$MONGO_CONTAINER" -p 0:27017 -e MONGO_TCMALLOC_PER_CPU_CACHE_SIZE_BYTES=10485760 mongo:9.0.8 --replSet rs0 --bind_ip_all
           echo "MONGO_CONTAINER=$MONGO_CONTAINER" >> "$GITHUB_ENV"
 
           for i in {1..30}; do
@@ -312,6 +312,9 @@ jobs:
             HFS_BULK_SUBMIT_BATCH_SIZE=100
             HFS_BULK_SUBMIT_FILE_URL_TTL=3600
             HFS_BULK_SUBMIT_OUTPUT_TTL=3600
+            # The provider is a local http.server, which $bulk-submit refuses
+            # unless private networks are allowed.
+            HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS=true
           )
 
           BULK_ENV=()

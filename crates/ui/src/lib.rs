@@ -66,13 +66,15 @@ mod sql_views;
 mod subscriptions;
 // Public but hidden: the coordinator's counters and view are what #1849's
 // integration tests and evidence harnesses observe.
+mod cross_site;
 #[doc(hidden)]
 pub mod tenant_inventory;
 mod tenants;
 mod vd_complete;
 
+pub use bulk_import::set_bulk_submit_trusted_providers;
 pub use login::{LoginRuntime, SignedIn, set_interactive_login};
-pub use tenants::register_tenant_purge_output;
+pub use tenants::{register_tenant_purge_export_jobs, register_tenant_purge_output};
 
 #[doc(hidden)]
 pub use conformance::{
@@ -188,10 +190,6 @@ struct WebState {
     /// Trusted loopback base used for UI calls back into this HFS process.
     /// Unlike `public_base_url`, this never carries a reverse-proxy prefix.
     self_base_url: String,
-    /// Credential for the UI's self-calls that carry no caller identity
-    /// (the Import page's own kick-offs and polls, the Export workspace,
-    /// #1436/#1438): the same provider the conformance source uses.
-    outbound_auth: Arc<dyn helios_auth::outbound::OutboundAuthProvider>,
     /// Runtime capability cache. A standards-compliant 501 from Patient name
     /// search downgrades this process to exact-id lookup only.
     patient_name_search: Arc<AtomicBool>,
@@ -258,6 +256,17 @@ const SETTINGS_VERSION_KEY: &str = "fhirVersion";
 const SETTINGS_TENANT_KEY: &str = "tenantId";
 const LOCAL_USER_KEY: &str = "l2:";
 
+/// Whether the settings document `user_key` names is withheld from this
+/// request (#2802): in the bearer-only posture no principal ever reaches
+/// `/ui`, so every caller resolves to the `l2:` document reserved for the
+/// auth-disabled deployment. The pages that stay open there neither read it
+/// (the stored FHIR version, tenant, rail and dashboard state) nor write it
+/// (a page load recording a rail or chart selection); they render from the
+/// server defaults instead.
+pub(crate) fn settings_withheld(user_key: &str) -> bool {
+    user_key == LOCAL_USER_KEY && bearer_only_auth()
+}
+
 fn settings_user_key(principal: Option<&helios_auth::Principal>) -> String {
     match principal {
         Some(p) => format!("u2:{}:{}:{}", p.issuer().len(), p.issuer(), p.subject()),
@@ -307,6 +316,24 @@ pub(crate) struct RequestTenant {
     /// tenant, because it is the same per-request rendering context the
     /// topbar draws from.
     pub(crate) signed_in: Option<helios_auth::SessionPrincipal>,
+    /// The session's token was not accepted by the provider
+    /// (`login::Unverified`), so `id` is not backed by a verified claim and
+    /// nothing may be read for it from process state: see
+    /// [`RequestTenant::live_counts`].
+    pub(crate) unverified: bool,
+}
+
+impl RequestTenant {
+    /// The tenant's live per-type figures for a type rail, read from process
+    /// state. `None` for a session with no verified tenant, so the rail
+    /// renders without counts instead of with the default tenant's.
+    pub(crate) async fn live_counts(&self) -> Option<DashboardSnapshot> {
+        if self.unverified {
+            return None;
+        }
+        helios_observability::dashboard::snapshot(DashboardWindow::default(), &self.id, &[], false)
+            .await
+    }
 }
 
 impl<S> axum::extract::FromRequestParts<S> for RequestTenant
@@ -328,7 +355,47 @@ where
                 display: None,
                 multi: false,
                 signed_in: None,
+                unverified: false,
             }))
+    }
+}
+
+/// The tenant a signed-in principal is bound to: its token's tenant claim,
+/// else the server default. Without a login installed there is no principal
+/// to bind, and the default applies.
+fn claimed_tenant(state: &WebState, principal: Option<&helios_auth::Principal>) -> String {
+    match principal {
+        Some(principal) if state.login.is_some() => principal
+            .tenant_id
+            .clone()
+            .unwrap_or_else(|| state.default_tenant.clone()),
+        _ => state.default_tenant.clone(),
+    }
+}
+
+/// Whether this request may act in `choice`. With a login installed the
+/// answer comes from the verified token the session gate stamped: a
+/// `system/*.r` scope spans every registered tenant, as it does for the
+/// `/admin/tenants` roster; anything else is confined to the claimed tenant.
+/// Without a login installed every registered tenant stays selectable, as the
+/// bearer-only posture refuses the selector outright and the open posture has
+/// no principal to confine.
+fn tenant_allowed(
+    state: &WebState,
+    principal: Option<&helios_auth::Principal>,
+    choice: &str,
+) -> bool {
+    if state.login.is_none() {
+        return true;
+    }
+    match principal {
+        Some(principal) => {
+            principal
+                .scopes
+                .has_system_scope(helios_auth::SmartPermissions::READ)
+                || claimed_tenant(state, Some(principal)) == choice
+        }
+        None => false,
     }
 }
 
@@ -349,26 +416,34 @@ async fn resolve_prefs(
         return next.run(request).await;
     }
 
-    let user_key = settings_user_key(request.extensions().get::<helios_auth::Principal>());
+    let principal = request
+        .extensions()
+        .get::<helios_auth::Principal>()
+        .cloned();
+    let user_key = settings_user_key(principal.as_ref());
     // Stamped by the session gate (`login::require_session`), which runs
     // before this middleware, when the request carries a valid session.
     let signed_in = request
         .extensions()
         .get::<login::SignedIn>()
         .map(|s| s.0.clone());
+    let unverified = request.extensions().get::<login::Unverified>().is_some();
     let mut version = state.fhir_version;
     let mut tenant = RequestTenant {
-        id: state.default_tenant.clone(),
+        id: claimed_tenant(&state, principal.as_ref()),
         display: None,
         multi: false,
         signed_in: signed_in.clone(),
+        unverified,
     };
     // The single settings read every rail page's state (`rail_state::RequestSettings`,
     // stamped below) is built from too — reading it again per page would break
     // that module's zero-extra-reads contract.
     let stored = match &state.settings {
-        Some(store) => store.get_settings(&user_key).await.ok().flatten(),
-        None => None,
+        Some(store) if !settings_withheld(&user_key) => {
+            store.get_settings(&user_key).await.ok().flatten()
+        }
+        _ => None,
     };
     if let Some(stored) = &stored {
         let document = &stored.document;
@@ -381,6 +456,7 @@ async fn resolve_prefs(
         }
         if let Some(choice) = document.get(SETTINGS_TENANT_KEY).and_then(|v| v.as_str())
             && choice != tenant.id
+            && tenant_allowed(&state, principal.as_ref(), choice)
             && let Some(registry) = &state.tenants
             && let Ok(Some(record)) = registry.get_tenant(choice).await
         {
@@ -389,6 +465,7 @@ async fn resolve_prefs(
                 display: record.display_name,
                 multi: false,
                 signed_in: signed_in.clone(),
+                unverified,
             };
         }
     }
@@ -1391,9 +1468,11 @@ struct HistoryDiffFragment {
 /// The SearchParameter and CompartmentDefinition viewers read the server's own
 /// FHIR API over HTTP (storage is the source of truth): `self_base_url` is the
 /// loopback base URL the UI calls itself at, and `outbound_auth` supplies the
-/// credentials for that self-call (a service token when auth is enabled, a
-/// no-op otherwise). `data_dir` (`HFS_DATA_DIR`) and `fhir_version` are used to
-/// seed a newly-provisioned tenant from the tenant-maintenance page. `tenants`
+/// credentials for those conformance reads when the request brought none (a
+/// service token when auth is enabled, a no-op otherwise). It is never lent
+/// to a self-call that reads or writes tenant data (#2692). `data_dir`
+/// (`HFS_DATA_DIR`) and `fhir_version` are used to seed a newly-provisioned
+/// tenant from the tenant-maintenance page. `tenants`
 /// is the storage handle that page reads and writes; pass `None` to render the
 /// UI without a live registry (the page then reports it as unavailable).
 ///
@@ -1499,7 +1578,7 @@ pub fn mount_with_body_limit_and_tenant_routing(
 ) -> Router {
     let source: Arc<dyn ConformanceSource> = Arc::new(conformance::HttpConformanceSource::new(
         self_base_url.clone(),
-        outbound_auth.clone(),
+        outbound_auth,
         fhir_version,
         data_dir.clone(),
     ));
@@ -1519,7 +1598,6 @@ pub fn mount_with_body_limit_and_tenant_routing(
         tenant_path_routing,
         bulk_provider,
         self_base_url,
-        outbound_auth,
         patient_name_search,
         write_observer,
     )
@@ -1633,7 +1711,6 @@ pub fn mount_with_conformance_source_and_body_limit_and_tenant_routing(
         tenant_path_routing,
         bulk_provider,
         public_base_url,
-        Arc::new(helios_auth::outbound::NoOpOutboundAuthProvider),
         PatientNameSearchSupport::Enabled,
         None,
     )
@@ -1658,7 +1735,6 @@ pub fn mount_with_conformance_source_and_runtime(
     tenant_path_routing: bool,
     bulk_provider: Option<Arc<dyn BulkProviderStore>>,
     self_base_url: String,
-    outbound_auth: Arc<dyn helios_auth::outbound::OutboundAuthProvider>,
     patient_name_search: PatientNameSearchSupport,
     write_observer: Option<Arc<dyn helios_persistence::core::WriteObserver>>,
 ) -> Router {
@@ -1966,7 +2042,6 @@ pub fn mount_with_conformance_source_and_runtime(
         terminology,
         public_base_url,
         self_base_url,
-        outbound_auth,
         patient_name_search: Arc::new(AtomicBool::new(matches!(
             patient_name_search,
             PatientNameSearchSupport::Enabled
@@ -1984,6 +2059,21 @@ pub fn mount_with_conformance_source_and_runtime(
         // than act for an anonymous caller (#1619). Inside the locale layer
         // so the refusal is worded in the request's language.
         .layer(middleware::from_fn(refuse_anonymous_storage_access))
+        // With a login installed, the tenant registry and the bulk-import
+        // workspace act for the session only when its verified token carries
+        // a `system/*` scope with the method's permission, as `/admin/tenants`
+        // requires; a session without one is answered `403`. Inside the
+        // locale layer so the refusal is worded in the request's language.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            login::require_system_scope,
+        ))
+        // A session whose token the provider did not accept has no verified
+        // tenant, so the pages that read a tenant's figures from process
+        // state refuse it rather than fall back to the default tenant.
+        // Inside the locale layer so the refusal is worded in the request's
+        // language.
+        .layer(middleware::from_fn(login::refuse_unverified_tenant_reads))
         // Emit `Vary: HX-Request` on handlers that read the header, so caches
         // don't cross a fragment response with a full-page one.
         .layer(AutoVaryLayer)
@@ -1995,7 +2085,8 @@ pub fn mount_with_conformance_source_and_runtime(
         .layer(middleware::from_fn_with_state(state.clone(), resolve_prefs))
         // Every self-call a page makes on the user's behalf carries the
         // browser's credential, else the signed-in session's bearer, ahead
-        // of the outbound service credential (#1671).
+        // of the outbound service credential (#1671), which only the
+        // conformance reads may fall back to (#2692).
         .layer(middleware::from_fn_with_state(
             state.clone(),
             scope_request_authorization,
@@ -2007,6 +2098,13 @@ pub fn mount_with_conformance_source_and_runtime(
         .layer(middleware::from_fn_with_state(
             state.clone(),
             login::require_session,
+        ))
+        // Outside the session gate: a form posted by a page on another site
+        // is refused before it can ride the browser's session or, with
+        // authentication off, act for anyone who can reach the UI.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            cross_site::refuse_cross_site_writes,
         ))
         .with_state(state)
         // Registered after the UI layers so neither arm of `/` picks them up:
@@ -2069,8 +2167,10 @@ fn lowercase_ui_prefix(uri: &axum::http::Uri) -> Option<String> {
 /// Middleware (#1671): runs the rest of the request with its own credential
 /// in scope for every self-call — the browser's `Authorization`, else the
 /// signed-in session's bearer — so a page never depends on the outbound
-/// service token while its user has a valid session. Assets make no
-/// self-calls and skip the session lookup.
+/// service token while its user has a valid session. Without either, only
+/// the conformance reads fall back to that token; every other self-call goes
+/// out with no credential (#2692). Assets make no self-calls and skip the
+/// session lookup.
 async fn scope_request_authorization(
     State(state): State<WebState>,
     request: axum::extract::Request,
@@ -2085,10 +2185,19 @@ async fn scope_request_authorization(
     conformance::with_request_authorization(authorization, next.run(request)).await
 }
 
-/// The UI routes whose handlers act on storage themselves — the tenant
-/// registry and the bulk-submit store — rather than through the FHIR API.
-/// The API-backed pages carry the browser's credential on their self-call and
-/// so already answer `401` without one; these would act with none.
+/// The UI routes refused outright to an anonymous caller in the bearer-only
+/// posture. The tenant registry and the bulk-submit store act on storage
+/// themselves rather than through the FHIR API, so nothing downstream would
+/// refuse them. The bulk-export pages exist only to start, poll and download
+/// exports, none of which an anonymous caller can do (#2692): refusing them
+/// here answers with the shell's notice instead of a page of failed jobs.
+///
+/// Every other page reaches data through a self-call, and a self-call made
+/// for a caller that brought no credential carries none — only the
+/// SearchParameter, CompartmentDefinition and `/metadata` reads may fall back
+/// to the outbound service credential (`HFS_OUTBOUND_BEARER_TOKEN`), see
+/// `conformance::SelfCall` and `bulk_export::forward_credential` — so the API
+/// itself answers those `401`.
 fn acts_on_storage_directly(path: &str) -> bool {
     path == "/ui/tenants"
         || path.starts_with("/ui/tenants/")
@@ -2096,24 +2205,39 @@ fn acts_on_storage_directly(path: &str) -> bool {
         || path.starts_with("/ui/tenant/")
         || path == "/ui/bulk-import"
         || path.starts_with("/ui/bulk-import/")
+        || path == "/ui/bulk-export"
+        || path.starts_with("/ui/bulk-export/")
+        || path == "/ui/subscriptions"
+}
+
+/// The UI routes that read or write the caller's settings document with
+/// nothing but the request to key it on: the SQL Export workspace (its job
+/// records live in that document) and the preference writes. In the
+/// bearer-only posture no principal ever reaches `/ui`, so every caller,
+/// including one presenting a bearer, would share the `l2:` document that
+/// is reserved for the auth-disabled deployment; these are refused there.
+fn keeps_shared_settings(method: &axum::http::Method, path: &str) -> bool {
+    path == "/ui/sql/export"
+        || path.starts_with("/ui/sql/export/")
+        || (*method == axum::http::Method::POST
+            && matches!(path, "/ui/version" | "/ui/sql/views" | "/ui/sql/queries"))
 }
 
 /// Middleware (#1619): in the bearer-only posture — authentication enabled,
 /// no interactive login installed, so no session principal can ever be
-/// stamped — a request for a route that acts on storage directly is refused
-/// with `401` and the same notice the shell shows. With a login installed
-/// `require_session` gates every page instead, and with authentication off
-/// there is nothing to refuse.
+/// stamped — a request for a route that acts on storage directly, or that
+/// keeps settings for a caller it cannot name, is refused with `401` and the
+/// same notice the shell shows. With a login installed `require_session`
+/// gates every page instead, and with authentication off there is nothing to
+/// refuse.
 async fn refuse_anonymous_storage_access(
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
     if bearer_only_auth()
-        && acts_on_storage_directly(request.uri().path())
-        && request
-            .extensions()
-            .get::<helios_auth::SessionPrincipal>()
-            .is_none()
+        && (acts_on_storage_directly(request.uri().path())
+            || keeps_shared_settings(request.method(), request.uri().path()))
+        && request.extensions().get::<login::SignedIn>().is_none()
     {
         let locale = request
             .extensions()
@@ -2242,12 +2366,20 @@ fn initials_of(label: &str) -> String {
 
 /// `GET /ui/tenant/options` â€” the registry's provisioned tenants as selector
 /// options, with the effective tenant marked current.
-async fn tenant_options(State(state): State<WebState>, rt: RequestTenant) -> Response {
+async fn tenant_options(
+    State(state): State<WebState>,
+    principal: Option<axum::Extension<helios_auth::Principal>>,
+    rt: RequestTenant,
+) -> Response {
+    let principal = principal.as_ref().map(|e| &e.0);
     let mut options = Vec::new();
     if let Some(registry) = &state.tenants
         && let Ok(records) = registry.list_tenants().await
     {
-        for record in records {
+        for record in records
+            .into_iter()
+            .filter(|record| tenant_allowed(&state, principal, &record.id))
+        {
             let label = record
                 .display_name
                 .clone()
@@ -2291,6 +2423,13 @@ async fn set_tenant(
     axum::Form(form): axum::Form<TenantForm>,
 ) -> Response {
     let choice = form.tenant.trim();
+    if !tenant_allowed(&state, principal.as_ref().map(|e| &e.0), choice) {
+        return (
+            StatusCode::FORBIDDEN,
+            "tenant not permitted for this session",
+        )
+            .into_response();
+    }
     let known = choice == state.default_tenant
         || match &state.tenants {
             Some(registry) => matches!(registry.get_tenant(choice).await, Ok(Some(_))),
@@ -2835,9 +2974,7 @@ async fn search(
     let selected_type = explicit_type
         .map(str::to_string)
         .unwrap_or_else(|| resolve_stored_type(rail.last.as_deref(), &resource_types, "Patient"));
-    let live =
-        helios_observability::dashboard::snapshot(DashboardWindow::default(), &rt.id, &[], false)
-            .await;
+    let live = rt.live_counts().await;
     let counts = rail_counts(&live);
     let rail_entries = build_rail_entries(
         "/ui/search",
@@ -2940,9 +3077,7 @@ async fn resources(
     } else {
         i18n.t_arg("resources-create-typed", "type", selected_type.clone())
     };
-    let live =
-        helios_observability::dashboard::snapshot(DashboardWindow::default(), &rt.id, &[], false)
-            .await;
+    let live = rt.live_counts().await;
     let counts = rail_counts(&live);
     let rail_entries = build_rail_entries(
         "/ui/resources",
@@ -3732,6 +3867,7 @@ fn invalid_form_pane(
         // faithful to the caller's own host nonetheless.
         legend,
         needs_js: true, // #843: every caller's own inline render, always needs-js
+        too_large: false,
     }
 }
 
@@ -5125,6 +5261,11 @@ async fn resolve_terminology_reference(
     Some((target, concept_map))
 }
 
+/// The most distinct `depends-on` references one render of a Library's
+/// Tables card resolves: the number `$sql-run` accepts per Library by default
+/// (4 × the default `HFS_SOF_SQLQUERY_MAX_VDS` of 16).
+const MAX_RESOLVED_DEPENDENCIES: usize = 64;
+
 /// Resolves every dependency in `deps` via [`resolve_table_reference`],
 /// memoizing by `resource` so a dependency repeated under two labels — or
 /// two dependencies naming the same canonical URL — is only ever resolved
@@ -5133,6 +5274,11 @@ async fn resolve_terminology_reference(
 /// artifact's raw JSON (#842/04) — *Reads from*'s own render only needs the
 /// former; [`resolve_column_sources`] turns the pair into the table schemas
 /// the Columns card needs.
+///
+/// At most [`MAX_RESOLVED_DEPENDENCIES`] distinct references are looked up;
+/// each costs a read or search on the FHIR API and possibly the terminology
+/// server, so a Library declaring thousands would cost thousands of calls on
+/// every render of its page. The rest are shown as not looked up.
 async fn resolve_table_rows(
     state: &WebState,
     version: helios_fhir::FhirVersion,
@@ -5147,8 +5293,11 @@ async fn resolve_table_rows(
     let mut rows = Vec::with_capacity(deps.len());
     for dep in deps {
         if !cache.contains_key(&dep.resource) {
-            let resolved =
-                resolve_table_reference(state, version, tenant, &dep.resource, libraries).await;
+            let resolved = if cache.len() < MAX_RESOLVED_DEPENDENCIES {
+                resolve_table_reference(state, version, tenant, &dep.resource, libraries).await
+            } else {
+                (sql_libraries::TableTarget::Unresolved, None)
+            };
             cache.insert(dep.resource.clone(), resolved);
         }
         let (target, doc) = cache
@@ -5383,6 +5532,18 @@ fn table_row_view(i18n: &I18n, row: sql_libraries::TableRow, origin: &str) -> Ta
             link_href: None,
             link_label: None,
             detail: Some(i18n.t("lib-tables-target-not-a-table-detail")),
+            label: row.label,
+        },
+        sql_libraries::TableTarget::Unresolved => TableRowView {
+            chip: i18n.t("lib-tables-target-unresolved"),
+            chip_class: "failed",
+            link_href: None,
+            link_label: None,
+            detail: Some(i18n.t_arg(
+                "lib-tables-target-unresolved-detail",
+                "max",
+                MAX_RESOLVED_DEPENDENCIES as i64,
+            )),
             label: row.label,
         },
     }
@@ -8819,9 +8980,23 @@ async fn history_diff(locale: RequestLocale, axum::Form(form): axum::Form<DiffFo
         });
     };
 
+    // Diffing two posted documents is CPU work sized by the caller; keep it
+    // off the runtime's worker threads.
+    let diff = tokio::task::spawn_blocking(move || history::diff(&from, &to, show_metadata)).await;
+    let Ok(diff) = diff else {
+        return render(HistoryDiffFragment {
+            i18n,
+            diff: history::diff(&serde_json::Value::Null, &serde_json::Value::Null, true),
+            from_label: form.from_label,
+            to_label: form.to_label,
+            show_metadata,
+            deleted,
+            parse_error: true,
+        });
+    };
     render(HistoryDiffFragment {
         i18n,
-        diff: history::diff(&from, &to, show_metadata),
+        diff,
         from_label: form.from_label,
         to_label: form.to_label,
         show_metadata,
@@ -9434,6 +9609,26 @@ const SERIES_COLORS: usize = 6;
 /// will chart. The default selection is smaller (the provider's three).
 const CHART_MAX_SERIES: usize = 6;
 
+/// `value` as JSON that is safe as the raw text of a `<script>` element.
+///
+/// serde_json escapes only quotes, backslashes and control characters, so a
+/// string holding `</script>` would end the element and let the rest be read
+/// as markup. `<`, `>` and `&` are written as `<`, `>` and
+/// `&`, which `JSON.parse` reads back unchanged.
+fn json_for_script_element(value: &serde_json::Value) -> String {
+    let json = value.to_string();
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Computes the SVG geometry for one resource type's cumulative series. `window`
 /// decides only the x-axis label format â€” a calendar date over daily buckets, a
 /// UTC clock time over intraday ones. Under a legend `focus` (#602) the y axis
@@ -9598,7 +9793,7 @@ fn build_chart(
 
     // Everything the tooltip script needs, precomputed: it does no scaling of
     // its own beyond mapping the pointer to the nearest bucket x.
-    let tip_json = serde_json::json!({
+    let tip_json = json_for_script_element(&serde_json::json!({
         "labels": points
             .iter()
             .map(|p| axis_time_label(p.bucket_start, window))
@@ -9621,8 +9816,7 @@ fn build_chart(
                     .collect::<Vec<_>>(),
             }))
             .collect::<Vec<_>>(),
-    })
-    .to_string();
+    }));
 
     ChartView {
         has_data,
@@ -11384,6 +11578,31 @@ mod tests {
         assert!(!chart.series[0].partial);
         assert_eq!(chart.series[0].polyline.split(' ').count(), 3);
         assert_eq!(chart.table[0].values[0], "7,699,987");
+    }
+
+    /// A series name cannot end the chart's `<script type="application/json">`
+    /// element: type names come from stored data, which a bulk submission can
+    /// fill with any string.
+    #[test]
+    fn a_series_name_is_escaped_for_the_script_element() {
+        let name = "</script><img src=x onerror=alert(1)>&amp;";
+        let series = DashboardSeries {
+            resource_type: name.to_string(),
+            total: 3,
+            points: vec![point_at(1_752_503_400, 0, 3), point_at(1_752_503_460, 0, 3)],
+            recorded_from: None,
+        };
+        let chart = build_chart(
+            std::slice::from_ref(&series),
+            DashboardWindow::LastHour,
+            None,
+            "en",
+        );
+        for raw in ['<', '>', '&'] {
+            assert!(!chart.tip_json.contains(raw), "{raw} in {}", chart.tip_json);
+        }
+        let tip: serde_json::Value = serde_json::from_str(&chart.tip_json).expect("json");
+        assert_eq!(tip["series"][0]["type"], name);
     }
 
     /// A `recorded_from` past the last bucket (a skewed clock) still plots

@@ -11,8 +11,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Keys are unbounded in principle (one bucket per peer address), so a
-/// limiter's map is pruned of inactive buckets once it grows past this.
+/// Keys are unbounded in principle (one bucket per peer address, or per poll
+/// token), so a limiter's map is pruned of inactive buckets once it grows
+/// past this. After a prune the threshold is twice the surviving population
+/// (never below this), so the scan is amortised over the growth that
+/// triggers it rather than paid on every call once the map is large.
 const PRUNE_AT: usize = 10_000;
 
 /// Which ceiling a rejected request hit.
@@ -35,11 +38,57 @@ pub(crate) struct RateLimited {
 }
 
 /// Per-key state: the request instants inside the current window, plus the
-/// running count for the current UTC day.
+/// running count for the current UTC day. The count is kept only under a
+/// daily ceiling; a window-only bucket has nothing to remember once its
+/// window has lapsed, and is pruned then.
 struct RateState {
     window: VecDeque<Instant>,
     day: u64,
     day_count: u32,
+}
+
+/// How often a full map (see [`RateLimiter::with_max_keys`]) is scanned for
+/// buckets to drop. Between scans a new key is refused straight away, so a
+/// stream of new keys against a full map costs one scan per interval, not one
+/// per request.
+const FULL_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The bucket map, the size past which the next prune runs, and when the last
+/// one ran.
+struct Buckets {
+    map: HashMap<String, RateState>,
+    prune_at: usize,
+    last_prune: Option<Instant>,
+}
+
+impl Buckets {
+    /// Drops the buckets with nothing left to remember, then hands back the
+    /// memory they held: `retain` keeps the map's capacity, so a map that once
+    /// held a burst's buckets would otherwise stay that size.
+    fn prune(&mut self, now: Instant, window: Duration, today: u64) {
+        self.map.retain(|_, state| {
+            state
+                .window
+                .back()
+                .is_some_and(|t| now.duration_since(*t) <= window)
+                || (state.day == today && state.day_count > 0)
+        });
+        self.prune_at = self.map.len().saturating_mul(2).max(PRUNE_AT);
+        self.map.shrink_to(self.prune_at);
+        self.last_prune = Some(now);
+    }
+
+    /// Whether a prune is due: the map outgrew its threshold, or it holds more
+    /// than the floor and a whole window has passed since the last prune, so
+    /// the buckets of a burst that has lapsed go even when no new burst
+    /// pushes the map past the threshold the old one set.
+    fn prune_due(&self, now: Instant, window: Duration) -> bool {
+        self.map.len() > self.prune_at
+            || (self.map.len() > PRUNE_AT
+                && self
+                    .last_prune
+                    .is_none_or(|at| now.duration_since(at) > window))
+    }
 }
 
 /// A sliding-window rate limiter with an optional per-day ceiling.
@@ -48,16 +97,77 @@ struct RateState {
 /// ```ignore
 /// static POLL_LIMITER: RateLimiter = RateLimiter::new();
 /// ```
+///
+/// A key is what the caller passes: a surface whose key carries caller-chosen
+/// text (a path segment, a header) bounds it first, by hashing or by format,
+/// since every distinct key is a bucket until it is pruned.
 pub(crate) struct RateLimiter {
-    map: OnceLock<Mutex<HashMap<String, RateState>>>,
+    buckets: OnceLock<Mutex<Buckets>>,
+    max_keys: Option<usize>,
 }
 
 impl RateLimiter {
     /// Creates an empty limiter. `const` so it can back a `static`.
     pub(crate) const fn new() -> Self {
         Self {
-            map: OnceLock::new(),
+            buckets: OnceLock::new(),
+            max_keys: None,
         }
+    }
+
+    /// Creates an empty limiter that holds at most `max_keys` buckets. When
+    /// the map is full and a prune frees nothing, a request under a new key
+    /// is rejected for a window instead of adding a bucket, so a surface whose
+    /// keys a caller can invent cannot grow the map without bound.
+    pub(crate) const fn with_max_keys(max_keys: usize) -> Self {
+        Self {
+            buckets: OnceLock::new(),
+            max_keys: Some(max_keys),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Buckets> {
+        self.buckets
+            .get_or_init(|| {
+                Mutex::new(Buckets {
+                    map: HashMap::new(),
+                    prune_at: PRUNE_AT,
+                    last_prune: None,
+                })
+            })
+            .lock()
+            .expect("rate limiter lock")
+    }
+
+    /// Whether a request under `key` would be admitted by
+    /// [`RateLimiter::check_window`], without recording one or creating a
+    /// bucket. For a ceiling that is charged only after the request turns out
+    /// to deserve it.
+    pub(crate) fn peek_window(
+        &self,
+        key: &str,
+        limit: u32,
+        window: Duration,
+    ) -> Result<(), RateLimited> {
+        let buckets = self.lock();
+        let now = Instant::now();
+        let Some(state) = buckets.map.get(key) else {
+            return Ok(());
+        };
+        let live: Vec<Instant> = state
+            .window
+            .iter()
+            .copied()
+            .filter(|t| now.duration_since(*t) <= window)
+            .collect();
+        if live.len() >= limit as usize {
+            let oldest = live.first().copied().unwrap_or(now);
+            return Err(RateLimited {
+                kind: LimitKind::Window,
+                retry_after_secs: ceil_secs(window.saturating_sub(now.duration_since(oldest))),
+            });
+        }
+        Ok(())
     }
 
     /// Records a request against `key`, rejecting it when either ceiling is hit.
@@ -71,30 +181,49 @@ impl RateLimiter {
         window: Duration,
         daily_limit: u32,
     ) -> Result<(), RateLimited> {
-        let mut map = self
-            .map
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .expect("rate limiter lock");
+        self.admit(key, limit, window, Some(daily_limit))
+    }
+
+    fn admit(
+        &self,
+        key: &str,
+        limit: u32,
+        window: Duration,
+        daily_limit: Option<u32>,
+    ) -> Result<(), RateLimited> {
+        let mut buckets = self.lock();
         let now = Instant::now();
         let today = current_day();
 
-        if map.len() > PRUNE_AT {
-            map.retain(|_, state| {
-                state.day == today
-                    && (state.day_count > 0
-                        || state
-                            .window
-                            .back()
-                            .is_some_and(|t| now.duration_since(*t) <= window))
-            });
+        if buckets.prune_due(now, window) {
+            buckets.prune(now, window, today);
+        }
+        if let Some(max_keys) = self.max_keys
+            && buckets.map.len() >= max_keys
+            && !buckets.map.contains_key(key)
+        {
+            if buckets
+                .last_prune
+                .is_none_or(|at| now.duration_since(at) >= FULL_PRUNE_INTERVAL)
+            {
+                buckets.prune(now, window, today);
+            }
+            if buckets.map.len() >= max_keys {
+                return Err(RateLimited {
+                    kind: LimitKind::Window,
+                    retry_after_secs: ceil_secs(window),
+                });
+            }
         }
 
-        let state = map.entry(key.to_string()).or_insert_with(|| RateState {
-            window: VecDeque::new(),
-            day: today,
-            day_count: 0,
-        });
+        let state = buckets
+            .map
+            .entry(key.to_string())
+            .or_insert_with(|| RateState {
+                window: VecDeque::new(),
+                day: today,
+                day_count: 0,
+            });
 
         if state.day != today {
             state.day = today;
@@ -108,7 +237,7 @@ impl RateLimiter {
             state.window.pop_front();
         }
 
-        if state.day_count >= daily_limit {
+        if daily_limit.is_some_and(|daily_limit| state.day_count >= daily_limit) {
             return Err(RateLimited {
                 kind: LimitKind::Daily,
                 retry_after_secs: secs_until_utc_midnight(),
@@ -127,7 +256,9 @@ impl RateLimiter {
         }
 
         state.window.push_back(now);
-        state.day_count += 1;
+        if daily_limit.is_some() {
+            state.day_count += 1;
+        }
         Ok(())
     }
 
@@ -138,7 +269,28 @@ impl RateLimiter {
         limit: u32,
         window: Duration,
     ) -> Result<(), RateLimited> {
-        self.check(key, limit, window, u32::MAX)
+        self.admit(key, limit, window, None)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buckets
+            .get()
+            .map_or(0, |b| b.lock().expect("rate limiter lock").map.len())
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.buckets
+            .get()
+            .map_or(0, |b| b.lock().expect("rate limiter lock").map.capacity())
+    }
+
+    #[cfg(test)]
+    fn prune_threshold(&self) -> usize {
+        self.buckets
+            .get()
+            .map_or(PRUNE_AT, |b| b.lock().expect("rate limiter lock").prune_at)
     }
 }
 
@@ -269,6 +421,145 @@ mod tests {
             second.unwrap_err().retry_after_secs <= first.unwrap_err().retry_after_secs,
             "a rejected request must not be counted"
         );
+    }
+
+    /// Past the prune threshold, a window-only bucket whose window has lapsed
+    /// is dropped: an unknown poll token or a one-off peer does not hold its
+    /// bucket until the UTC day ends.
+    #[test]
+    fn window_only_buckets_are_dropped_once_their_window_lapses() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_millis(1);
+        for i in 0..=PRUNE_AT {
+            limiter
+                .check_window(&format!("k{i}"), 1, window)
+                .expect("first request for a fresh key");
+        }
+        assert_eq!(limiter.len(), PRUNE_AT + 1);
+        std::thread::sleep(Duration::from_millis(20));
+
+        limiter
+            .check_window("trigger", 1, window)
+            .expect("the triggering request");
+        assert_eq!(limiter.len(), 1, "only the triggering bucket survives");
+    }
+
+    /// A bucket under a daily ceiling keeps its count for the day, so the
+    /// ceiling cannot be reset by growing the map past the threshold.
+    #[test]
+    fn daily_buckets_survive_the_prune_within_the_day() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_millis(1);
+        limiter
+            .check("spent", 100, window, 1)
+            .expect("the one request of the day");
+        for i in 0..=PRUNE_AT {
+            limiter
+                .check(&format!("k{i}"), 100, window, 100)
+                .expect("first request for a fresh key");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        limiter
+            .check("trigger", 100, window, 100)
+            .expect("the triggering request");
+        assert_eq!(limiter.len(), PRUNE_AT + 3, "every daily bucket survives");
+        let err = limiter
+            .check("spent", 100, window, 1)
+            .expect_err("the daily ceiling still holds");
+        assert_eq!(err.kind, LimitKind::Daily);
+    }
+
+    /// After a prune the threshold follows the surviving population, so a
+    /// map that legitimately holds more than `PRUNE_AT` live buckets is not
+    /// scanned on every call.
+    #[test]
+    fn the_prune_threshold_grows_with_the_surviving_population() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        for i in 0..=PRUNE_AT {
+            limiter
+                .check_window(&format!("k{i}"), 1, window)
+                .expect("first request for a fresh key");
+        }
+        assert_eq!(limiter.prune_threshold(), PRUNE_AT);
+        limiter
+            .check_window("trigger", 1, window)
+            .expect("the triggering request");
+        assert_eq!(limiter.len(), PRUNE_AT + 2, "nothing had lapsed");
+        assert_eq!(limiter.prune_threshold(), 2 * (PRUNE_AT + 1));
+    }
+
+    /// The buckets of a burst that has lapsed are dropped, and their memory
+    /// handed back, once a window has passed, even though the map never grows
+    /// past the threshold the burst left behind (#2680).
+    #[test]
+    fn a_lapsed_burst_is_pruned_and_its_memory_returned() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_millis(500);
+        for i in 0..(2 * PRUNE_AT + 10) {
+            limiter
+                .check_window(&format!("k{i}"), 1, window)
+                .expect("first request for a fresh key");
+        }
+        let peak = limiter.capacity();
+        assert!(peak >= 2 * PRUNE_AT, "capacity {peak}");
+        assert!(limiter.prune_threshold() > 2 * PRUNE_AT);
+        std::thread::sleep(Duration::from_millis(600));
+
+        limiter
+            .check_window("after", 1, window)
+            .expect("a request after the burst");
+        assert_eq!(limiter.len(), 1, "the lapsed burst is gone");
+        assert_eq!(limiter.prune_threshold(), PRUNE_AT);
+        assert!(
+            limiter.capacity() < peak,
+            "capacity {} did not shrink from {peak}",
+            limiter.capacity()
+        );
+    }
+
+    /// A limiter with a key cap refuses a new key while it is full of live
+    /// buckets, and keeps serving the keys it holds.
+    #[test]
+    fn a_full_limiter_refuses_new_keys() {
+        let limiter = RateLimiter::with_max_keys(3);
+        let window = Duration::from_secs(60);
+        for key in ["a", "b", "c"] {
+            limiter
+                .check_window(key, 2, window)
+                .expect("room for a key");
+        }
+        let err = limiter
+            .check_window("d", 2, window)
+            .expect_err("the map is full");
+        assert_eq!(err.kind, LimitKind::Window);
+        assert!((1..=60).contains(&err.retry_after_secs));
+        assert_eq!(limiter.len(), 3, "the refused key got no bucket");
+        limiter
+            .check_window("a", 2, window)
+            .expect("a held key keeps its budget");
+    }
+
+    /// `peek_window` answers as `check_window` would, without recording a
+    /// request or creating a bucket.
+    #[test]
+    fn peek_window_records_nothing() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        for _ in 0..3 {
+            limiter
+                .peek_window("k", 2, window)
+                .expect("nothing recorded");
+        }
+        assert_eq!(limiter.len(), 0);
+        limiter.check_window("k", 2, window).expect("first");
+        limiter.peek_window("k", 2, window).expect("one left");
+        limiter.check_window("k", 2, window).expect("second");
+        let err = limiter
+            .peek_window("k", 2, window)
+            .expect_err("the budget is spent");
+        assert_eq!(err.kind, LimitKind::Window);
     }
 
     #[test]

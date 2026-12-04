@@ -26,16 +26,18 @@
 //! | `HFS_NL_SEARCH_RATE_WINDOW_SECS` | 60 | Rate-limit window size (seconds) |
 //! | `HFS_NL_SEARCH_DAILY_LIMIT` | 200 | NL search requests per key per UTC day (slow-drip backstop) |
 //! | `HFS_NL_SEARCH_MAX_CHARS` | 500 | Maximum accepted input length (characters) |
+//! | `HFS_RATE_LIMIT_IPV6_PREFIX` | 64 | Prefix length an unauthenticated IPv6 client is rate limited by (`$nl-search`, bulk-submit status polls); IPv4 clients are limited per address |
 //! | `HFS_DEFAULT_FHIR_VERSION` | R4 (a build without R4 uses its only enabled version, and refuses to start without this setting if it enables more than one) | Default FHIR version (R4, R4B, R5, R6) |
 //! | `HFS_TENANT_ROUTING_MODE` | header_only | Tenant routing mode (header_only, url_path, both) |
 //! | `HFS_TENANT_STRICT_VALIDATION` | false | Error if URL and header tenant disagree |
 //! | `HFS_TENANT_REQUIRE_PROVISIONED` | false | Reject tenants not provisioned via the admin API (registry backends only) |
-//! | `HFS_JWT_TENANT_CLAIM` | tenant_id | JWT claim name for tenant (future use) |
+//! | `HFS_AUTH_TENANT_CLAIM` | tenant_id | JWT claim carrying the tenant id when authentication is enabled (read by `helios-auth`) |
 //! | `HFS_TERMINOLOGY_SERVER` | (none) | HTS base URL for `:in`/`:not-in` search and FHIRPath terminology functions |
 //! | `HFS_VALIDATION_MODE` | off | Write-path validation: off, log, or enforce (422 on invalid) |
 //! | `HFS_VALIDATION_META_PROFILES` | true | Validate against `meta.profile` claims |
 //! | `HFS_VALIDATION_UNKNOWN_PROFILE` | warn | Unresolvable profiles: warn, error, or ignore |
 //! | `HFS_VALIDATION_CONSTRAINTS` | true | Evaluate FHIRPath invariants |
+//! | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | 10000 | Time one resource's FHIRPath invariants may take; the ones not reached are reported as one error (0 = no limit) |
 //! | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | dom-6 | Comma-separated constraint ids to skip |
 //! | `HFS_VALIDATION_TERMINOLOGY` | embedded | Required-binding checks: embedded (offline FHIR core value sets), remote (`$validate-code` against `HFS_TERMINOLOGY_SERVER`), or off |
 //! | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | 3000 | Per-check terminology timeout |
@@ -68,6 +70,102 @@ use helios_fhir::FhirVersion;
 use helios_observability::redact::redact_url;
 use helios_persistence::BackendKind;
 use helios_persistence::core::database_url::redact_database_url;
+
+/// Reads the `HFS_*` settings that are not command-line arguments (the
+/// tenancy, bulk-export, bulk-submit and validation settings), from the
+/// process environment or, in tests, from given pairs.
+///
+/// A variable that is set but is not a value of its type keeps its default
+/// and is recorded. [`ServerConfig::try_from_env`] then fails with its name and
+/// raw value, as it does for a command-line argument, rather than running on
+/// a default the operator meant to replace. An empty value is set, as it is
+/// for the command-line arguments.
+#[derive(Debug, Default)]
+struct EnvSettings {
+    vars: Option<std::collections::HashMap<String, String>>,
+    errors: Vec<String>,
+}
+
+impl EnvSettings {
+    /// Settings read from `pairs` instead of the process environment.
+    #[cfg(test)]
+    fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        Self {
+            vars: Some(
+                pairs
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+            ),
+            errors: Vec::new(),
+        }
+    }
+
+    /// The value of `key`; `None` when it is unset. A value that is not
+    /// Unicode is recorded without its bytes, since the variable may hold a
+    /// key.
+    fn string(&mut self, key: &str) -> Option<String> {
+        if let Some(vars) = &self.vars {
+            return vars.get(key).cloned();
+        }
+        match std::env::var_os(key)?.into_string() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                self.errors.push(format!("{key} is not valid Unicode"));
+                None
+            }
+        }
+    }
+
+    /// `key` read by `parse`, or `default` when it is unset or `parse` refuses
+    /// it, recorded as not being `expected`.
+    fn parsed<T>(
+        &mut self,
+        key: &str,
+        default: T,
+        expected: &str,
+        parse: impl FnOnce(&str) -> Option<T>,
+    ) -> T {
+        let Some(raw) = self.string(key) else {
+            return default;
+        };
+        parse(&raw).unwrap_or_else(|| {
+            self.errors.push(format!("{key}={raw:?} is not {expected}"));
+            default
+        })
+    }
+
+    /// `true` or `1`, `false` or `0`, in any case.
+    fn flag(&mut self, key: &str, default: bool) -> bool {
+        self.parsed(
+            key,
+            default,
+            "a boolean (true, false, 1 or 0)",
+            |raw| match raw.to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => None,
+            },
+        )
+    }
+
+    fn u64(&mut self, key: &str, default: u64) -> u64 {
+        self.parsed(key, default, "a non-negative integer", |raw| {
+            raw.parse().ok()
+        })
+    }
+
+    fn u32(&mut self, key: &str, default: u32) -> u32 {
+        self.parsed(key, default, "an integer from 0 to 4294967295", |raw| {
+            raw.parse().ok()
+        })
+    }
+
+    /// One message per variable that was set but could not be read.
+    fn into_errors(self) -> Vec<String> {
+        self.errors
+    }
+}
 
 /// Storage backend mode.
 ///
@@ -234,8 +332,6 @@ pub struct MultitenancyConfig {
     pub routing_mode: TenantRoutingMode,
     /// If true, error when URL path and header specify different tenants.
     pub strict_validation: bool,
-    /// JWT claim name containing tenant ID (for future JWT-based tenant resolution).
-    pub jwt_tenant_claim: String,
     /// If true, only tenants provisioned through the admin API are valid: a
     /// request resolving to a tenant absent from the registry is rejected rather
     /// than implicitly created. The default (`"default"`) tenant is
@@ -252,36 +348,49 @@ impl Default for MultitenancyConfig {
         Self {
             routing_mode: TenantRoutingMode::HeaderOnly,
             strict_validation: false,
-            jwt_tenant_claim: "tenant_id".to_string(),
             require_provisioned_tenant: false,
         }
     }
 }
 
+/// The startup error for a set `HFS_JWT_TENANT_CLAIM`.
+///
+/// The variable was read into a field nothing consumed; the claim the bearer
+/// provider reads is `HFS_AUTH_TENANT_CLAIM`. A deployment that named its
+/// claim through the dead variable kept reading `tenant_id`, so every token
+/// without that exact claim was served from the default tenant, silently.
+/// Refusing to start is the only answer that cannot be missed.
+pub(crate) fn dead_tenant_claim_variable(value: Option<std::ffi::OsString>) -> Option<String> {
+    value.map(|_| {
+        "HFS_JWT_TENANT_CLAIM is set but is not read by any component; the JWT tenant claim is \
+         configured with HFS_AUTH_TENANT_CLAIM (default tenant_id). Set that and unset \
+         HFS_JWT_TENANT_CLAIM."
+            .to_string()
+    })
+}
+
 impl MultitenancyConfig {
-    /// Creates a new MultitenancyConfig from environment variables.
+    /// Creates a new MultitenancyConfig from environment variables. A value
+    /// that cannot be read keeps its default; [`ServerConfig::try_from_env`]
+    /// reports it.
     pub fn from_env() -> Self {
-        let routing_mode = std::env::var("HFS_TENANT_ROUTING_MODE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_default();
+        Self::read_env(&mut EnvSettings::default())
+    }
 
-        let strict_validation = std::env::var("HFS_TENANT_STRICT_VALIDATION")
-            .map(|s| s.to_lowercase() == "true" || s == "1")
-            .unwrap_or(false);
-
-        let jwt_tenant_claim =
-            std::env::var("HFS_JWT_TENANT_CLAIM").unwrap_or_else(|_| "tenant_id".to_string());
-
-        let require_provisioned_tenant = std::env::var("HFS_TENANT_REQUIRE_PROVISIONED")
-            .map(|s| s.to_lowercase() == "true" || s == "1")
-            .unwrap_or(false);
-
+    fn read_env(env: &mut EnvSettings) -> Self {
+        let d = Self::default();
         Self {
-            routing_mode,
-            strict_validation,
-            jwt_tenant_claim,
-            require_provisioned_tenant,
+            routing_mode: env.parsed(
+                "HFS_TENANT_ROUTING_MODE",
+                d.routing_mode,
+                "a tenant routing mode (header_only, url_path or both)",
+                |raw| raw.parse().ok(),
+            ),
+            strict_validation: env.flag("HFS_TENANT_STRICT_VALIDATION", d.strict_validation),
+            require_provisioned_tenant: env.flag(
+                "HFS_TENANT_REQUIRE_PROVISIONED",
+                d.require_provisioned_tenant,
+            ),
         }
     }
 }
@@ -356,60 +465,47 @@ impl Default for BulkExportConfig {
 }
 
 impl BulkExportConfig {
-    /// Loads bulk-export configuration from `HFS_BULK_EXPORT_*` env vars.
+    /// Loads bulk-export configuration from `HFS_BULK_EXPORT_*` env vars. A
+    /// value that cannot be read keeps its default;
+    /// [`ServerConfig::try_from_env`] reports it.
     pub fn from_env() -> Self {
-        fn env_bool(key: &str, default: bool) -> bool {
-            std::env::var(key)
-                .map(|s| {
-                    let s = s.to_lowercase();
-                    s == "true" || s == "1"
-                })
-                .unwrap_or(default)
-        }
-        fn env_u64(key: &str, default: u64) -> u64 {
-            std::env::var(key)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(default)
-        }
-        fn env_u32(key: &str, default: u32) -> u32 {
-            std::env::var(key)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(default)
-        }
+        Self::read_env(&mut EnvSettings::default())
+    }
+
+    fn read_env(env: &mut EnvSettings) -> Self {
         let d = Self::default();
         Self {
-            enabled: env_bool("HFS_BULK_EXPORT_ENABLED", d.enabled),
-            output_backend: std::env::var("HFS_BULK_EXPORT_OUTPUT_BACKEND")
+            enabled: env.flag("HFS_BULK_EXPORT_ENABLED", d.enabled),
+            output_backend: env
+                .string("HFS_BULK_EXPORT_OUTPUT_BACKEND")
                 .unwrap_or(d.output_backend),
-            output_dir: std::env::var("HFS_BULK_EXPORT_OUTPUT_DIR").ok(),
-            s3_bucket: std::env::var("HFS_BULK_EXPORT_S3_BUCKET").ok(),
-            requires_access_token: std::env::var("HFS_BULK_EXPORT_REQUIRES_ACCESS_TOKEN")
+            output_dir: env.string("HFS_BULK_EXPORT_OUTPUT_DIR"),
+            s3_bucket: env.string("HFS_BULK_EXPORT_S3_BUCKET"),
+            requires_access_token: env
+                .string("HFS_BULK_EXPORT_REQUIRES_ACCESS_TOKEN")
                 .unwrap_or(d.requires_access_token),
-            file_url_ttl_secs: env_u64("HFS_BULK_EXPORT_FILE_URL_TTL", d.file_url_ttl_secs),
-            output_ttl_secs: env_u64("HFS_BULK_EXPORT_OUTPUT_TTL", d.output_ttl_secs),
-            worker_concurrency: env_u32("HFS_BULK_EXPORT_WORKER_CONCURRENCY", d.worker_concurrency),
-            disable_local_worker: env_bool(
+            file_url_ttl_secs: env.u64("HFS_BULK_EXPORT_FILE_URL_TTL", d.file_url_ttl_secs),
+            output_ttl_secs: env.u64("HFS_BULK_EXPORT_OUTPUT_TTL", d.output_ttl_secs),
+            worker_concurrency: env.u32("HFS_BULK_EXPORT_WORKER_CONCURRENCY", d.worker_concurrency),
+            disable_local_worker: env.flag(
                 "HFS_BULK_EXPORT_DISABLE_LOCAL_WORKER",
                 d.disable_local_worker,
             ),
-            max_concurrent_per_tenant: env_u32(
+            max_concurrent_per_tenant: env.u32(
                 "HFS_BULK_EXPORT_MAX_CONCURRENT_PER_TENANT",
                 d.max_concurrent_per_tenant,
             ),
-            max_attempts: env_u32("HFS_BULK_EXPORT_MAX_ATTEMPTS", d.max_attempts),
-            batch_size: env_u32("HFS_BULK_EXPORT_BATCH_SIZE", d.batch_size),
-            lease_duration_secs: env_u64("HFS_BULK_EXPORT_LEASE_DURATION", d.lease_duration_secs),
-            heartbeat_interval_secs: env_u64(
+            max_attempts: env.u32("HFS_BULK_EXPORT_MAX_ATTEMPTS", d.max_attempts),
+            batch_size: env.u32("HFS_BULK_EXPORT_BATCH_SIZE", d.batch_size),
+            lease_duration_secs: env.u64("HFS_BULK_EXPORT_LEASE_DURATION", d.lease_duration_secs),
+            heartbeat_interval_secs: env.u64(
                 "HFS_BULK_EXPORT_HEARTBEAT_INTERVAL",
                 d.heartbeat_interval_secs,
             ),
-            cleanup_interval_secs: env_u64(
-                "HFS_BULK_EXPORT_CLEANUP_INTERVAL",
-                d.cleanup_interval_secs,
-            ),
-            since_newly_added: std::env::var("HFS_BULK_EXPORT_SINCE_NEWLY_ADDED")
+            cleanup_interval_secs: env
+                .u64("HFS_BULK_EXPORT_CLEANUP_INTERVAL", d.cleanup_interval_secs),
+            since_newly_added: env
+                .string("HFS_BULK_EXPORT_SINCE_NEWLY_ADDED")
                 .unwrap_or(d.since_newly_added),
         }
     }
@@ -503,6 +599,11 @@ pub struct ValidationConfig {
     pub unknown_profile: String,
     /// Evaluate FHIRPath invariant constraints.
     pub constraints: bool,
+    /// How long one resource's FHIRPath invariants may take, in
+    /// milliseconds; `0` is no limit. Invariants not reached in that time
+    /// are reported as a single error issue, so under `enforce` a resource
+    /// that runs out the budget is rejected, not stored unchecked.
+    pub constraint_budget_ms: u64,
     /// Constraint ids never evaluated (comma-separated in the env var).
     pub suppress_constraints: Vec<String>,
     /// Terminology binding checking: `embedded` (default — offline checks
@@ -526,6 +627,7 @@ impl Default for ValidationConfig {
             meta_profiles: true,
             unknown_profile: "warn".to_string(),
             constraints: true,
+            constraint_budget_ms: 10_000,
             suppress_constraints: vec!["dom-6".to_string()],
             terminology: "embedded".to_string(),
             terminology_timeout_ms: 3000,
@@ -536,30 +638,28 @@ impl Default for ValidationConfig {
 }
 
 impl ValidationConfig {
-    /// Loads validation configuration from `HFS_VALIDATION_*` env vars.
+    /// Loads validation configuration from `HFS_VALIDATION_*` env vars. A
+    /// value that cannot be read keeps its default;
+    /// [`ServerConfig::try_from_env`] reports it.
     pub fn from_env() -> Self {
-        fn env_bool(key: &str, default: bool) -> bool {
-            std::env::var(key)
-                .map(|s| {
-                    let s = s.to_lowercase();
-                    s == "true" || s == "1"
-                })
-                .unwrap_or(default)
-        }
-        fn env_u64(key: &str, default: u64) -> u64 {
-            std::env::var(key)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(default)
-        }
+        Self::read_env(&mut EnvSettings::default())
+    }
+
+    fn read_env(env: &mut EnvSettings) -> Self {
         let d = Self::default();
         Self {
-            mode: std::env::var("HFS_VALIDATION_MODE").unwrap_or(d.mode),
-            meta_profiles: env_bool("HFS_VALIDATION_META_PROFILES", d.meta_profiles),
-            unknown_profile: std::env::var("HFS_VALIDATION_UNKNOWN_PROFILE")
+            mode: env.string("HFS_VALIDATION_MODE").unwrap_or(d.mode),
+            meta_profiles: env.flag("HFS_VALIDATION_META_PROFILES", d.meta_profiles),
+            unknown_profile: env
+                .string("HFS_VALIDATION_UNKNOWN_PROFILE")
                 .unwrap_or(d.unknown_profile),
-            constraints: env_bool("HFS_VALIDATION_CONSTRAINTS", d.constraints),
-            suppress_constraints: std::env::var("HFS_VALIDATION_SUPPRESS_CONSTRAINTS")
+            constraints: env.flag("HFS_VALIDATION_CONSTRAINTS", d.constraints),
+            constraint_budget_ms: env.u64(
+                "HFS_VALIDATION_CONSTRAINT_BUDGET_MS",
+                d.constraint_budget_ms,
+            ),
+            suppress_constraints: env
+                .string("HFS_VALIDATION_SUPPRESS_CONSTRAINTS")
                 .map(|s| {
                     s.split(',')
                         .map(str::trim)
@@ -568,14 +668,17 @@ impl ValidationConfig {
                         .collect()
                 })
                 .unwrap_or(d.suppress_constraints),
-            terminology: std::env::var("HFS_VALIDATION_TERMINOLOGY").unwrap_or(d.terminology),
-            terminology_timeout_ms: env_u64(
+            terminology: env
+                .string("HFS_VALIDATION_TERMINOLOGY")
+                .unwrap_or(d.terminology),
+            terminology_timeout_ms: env.u64(
                 "HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS",
                 d.terminology_timeout_ms,
             ),
-            terminology_fail: std::env::var("HFS_VALIDATION_TERMINOLOGY_FAIL")
+            terminology_fail: env
+                .string("HFS_VALIDATION_TERMINOLOGY_FAIL")
                 .unwrap_or(d.terminology_fail),
-            stored_profiles: env_bool("HFS_VALIDATION_STORED_PROFILES", d.stored_profiles),
+            stored_profiles: env.flag("HFS_VALIDATION_STORED_PROFILES", d.stored_profiles),
         }
     }
 
@@ -782,11 +885,42 @@ pub struct BulkSubmitConfig {
     /// This is the *configured* value: the engine caps it, and SQLite always
     /// writes a file's batches one at a time (one write lock, #942).
     pub batch_writers: u32,
+    /// Longest line of an NDJSON input file the ingest buffers before parsing
+    /// it. A longer line is rejected like a malformed one and its bytes are
+    /// discarded up to the next newline. Defaults to the REST API's body
+    /// ceiling (128 MiB). Set with `HFS_BULK_SUBMIT_MAX_LINE_BYTES`.
+    pub max_line_bytes: u64,
     /// How long the input-file fetcher waits for the next bytes of a
     /// response before treating the body as broken and resuming it with a
     /// `Range` request, in seconds (#1127). Set with
     /// `HFS_BULK_SUBMIT_FETCH_READ_TIMEOUT`.
     pub fetch_read_timeout_secs: u64,
+    /// Wall-clock budget, in seconds, for fetching one remote Bulk Export
+    /// manifest. The idle read timeout above cannot bound a body that keeps
+    /// producing bytes; past this budget the manifest fails with a fetch
+    /// error and the worker moves on. Set with
+    /// `HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT`.
+    pub manifest_fetch_timeout_secs: u64,
+    /// Claims one manifest may use. A run that crashes the worker, hangs, or
+    /// loses its lease leaves the manifest to be claimed again; the claim past
+    /// this cap fails it instead. A graceful-shutdown release does not count.
+    /// Set with `HFS_BULK_SUBMIT_MAX_ATTEMPTS`.
+    pub max_attempts: u32,
+    /// Wall-clock budget, in seconds, for downloading one JWE-encrypted input
+    /// file, which is buffered whole before it can be decrypted. As for the
+    /// manifest, the idle read timeout cannot bound a body that keeps
+    /// producing bytes; past this budget the file fails and is not fetched
+    /// again. Set with `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`.
+    pub encrypted_file_fetch_timeout_secs: u64,
+    /// Ceiling, in decoded bytes, on a Bulk Export manifest the worker
+    /// fetches; the manifest is read whole. Set with
+    /// `HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES`.
+    pub max_manifest_bytes: u64,
+    /// Ceiling, in decoded bytes, on a JWE-encrypted input file; encrypted
+    /// files are read whole, since the authentication tag trails the
+    /// ciphertext. Unencrypted NDJSON streams and has no ceiling. Set with
+    /// `HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES`.
+    pub max_encrypted_file_bytes: u64,
     /// Leave an existing resource untouched when a submitted resource is
     /// identical to it (ignoring `meta.versionId`/`meta.lastUpdated`), so
     /// replaying a manifest writes no new versions (#1127). Off by default.
@@ -836,6 +970,29 @@ pub struct BulkSubmitConfig {
     pub decryption_key: Option<String>,
     /// Read scope requested for the outbound file-retrieval token.
     pub outbound_scope: String,
+    /// Origins (`scheme://host[:port]`) trusted as Data Providers: the only
+    /// origins `$bulk-submit` fetches from (`manifestUrl`, `oauthMetadataUrl`,
+    /// manifest output URLs, redirects), where the client assertion may be
+    /// presented and where a token obtained there may be sent. Empty permits
+    /// every origin, confines each token to its token endpoint's origin, and
+    /// keeps the status or transport detail of a failed fetch out of the
+    /// submitter's error artifact.
+    pub trusted_providers: Vec<String>,
+    /// With no trusted provider listed, lets `$bulk-submit` reach loopback,
+    /// private (RFC 1918 / RFC 4193), link-local and shared addresses, cloud
+    /// instance metadata included. Off by default; for local development, CI
+    /// fixtures, and providers inside the operator's own network. Set with
+    /// `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`.
+    pub allow_private_networks: bool,
+    /// The Data Providers each tenant may have HFS fetch from with its
+    /// outbound client identity, as `origin=tenant1|tenant2` entries
+    /// (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`, comma-separated). The origin is
+    /// the `oauthMetadataUrl`'s or the token endpoint's. With outbound OAuth
+    /// configured (`client_id` and `private_key`), a kick-off that names an
+    /// `oauthMetadataUrl` at a provider not mapped to its tenant is refused,
+    /// and so is the token request; empty maps no provider. See
+    /// [`crate::bulk_submit_oauth::ProviderTenants`].
+    pub provider_tenants: Vec<String>,
     /// `Retry-After` (seconds) advertised on an in-progress status poll once
     /// ingestion is under way.
     pub retry_after_secs: u64,
@@ -880,7 +1037,13 @@ impl fmt::Debug for BulkSubmitConfig {
             max_concurrent_per_tenant,
             batch_size,
             batch_writers,
+            max_line_bytes,
             fetch_read_timeout_secs,
+            manifest_fetch_timeout_secs,
+            max_attempts,
+            encrypted_file_fetch_timeout_secs,
+            max_manifest_bytes,
+            max_encrypted_file_bytes,
             skip_unchanged,
             index_queue,
             index_concurrency,
@@ -896,6 +1059,9 @@ impl fmt::Debug for BulkSubmitConfig {
             signing_alg,
             decryption_key,
             outbound_scope,
+            trusted_providers,
+            allow_private_networks,
+            provider_tenants,
             retry_after_secs,
             pre_ingest_retry_after_secs,
             manifest_page_size,
@@ -920,7 +1086,16 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("max_concurrent_per_tenant", max_concurrent_per_tenant)
             .field("batch_size", batch_size)
             .field("batch_writers", batch_writers)
+            .field("max_line_bytes", max_line_bytes)
             .field("fetch_read_timeout_secs", fetch_read_timeout_secs)
+            .field("manifest_fetch_timeout_secs", manifest_fetch_timeout_secs)
+            .field("max_attempts", max_attempts)
+            .field(
+                "encrypted_file_fetch_timeout_secs",
+                encrypted_file_fetch_timeout_secs,
+            )
+            .field("max_manifest_bytes", max_manifest_bytes)
+            .field("max_encrypted_file_bytes", max_encrypted_file_bytes)
             .field("skip_unchanged", skip_unchanged)
             .field("index_queue", index_queue)
             .field("index_concurrency", index_concurrency)
@@ -939,6 +1114,9 @@ impl fmt::Debug for BulkSubmitConfig {
                 &decryption_key.as_ref().map(|_| "[redacted]"),
             )
             .field("outbound_scope", outbound_scope)
+            .field("trusted_providers", trusted_providers)
+            .field("allow_private_networks", allow_private_networks)
+            .field("provider_tenants", provider_tenants)
             .field("retry_after_secs", retry_after_secs)
             .field("pre_ingest_retry_after_secs", pre_ingest_retry_after_secs)
             .field("manifest_page_size", manifest_page_size)
@@ -968,7 +1146,14 @@ impl Default for BulkSubmitConfig {
             max_concurrent_per_tenant: 4,
             batch_size: 1000,
             batch_writers: 4,
+            max_line_bytes: helios_persistence::core::bulk_submit::DEFAULT_MAX_LINE_BYTES,
             fetch_read_timeout_secs: 60,
+            manifest_fetch_timeout_secs: 600,
+            max_attempts:
+                helios_persistence::core::bulk_submit_worker::DEFAULT_MAX_MANIFEST_ATTEMPTS,
+            encrypted_file_fetch_timeout_secs: 600,
+            max_manifest_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_MANIFEST_BYTES,
+            max_encrypted_file_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_ENCRYPTED_FILE_BYTES,
             skip_unchanged: false,
             index_queue: 16,
             index_concurrency: 4,
@@ -984,6 +1169,9 @@ impl Default for BulkSubmitConfig {
             signing_alg: "ES384".to_string(),
             decryption_key: None,
             outbound_scope: "system/*.rs".to_string(),
+            trusted_providers: Vec::new(),
+            allow_private_networks: false,
+            provider_tenants: Vec::new(),
             retry_after_secs: 120,
             pre_ingest_retry_after_secs: 10,
             manifest_page_size: 1000,
@@ -1016,6 +1204,12 @@ fn removed_index_during_ingest_error(raw: Option<&str>) -> Option<String> {
 }
 
 impl BulkSubmitConfig {
+    /// Whether HFS has an outbound client identity to fetch protected
+    /// provider files with: both `client_id` and `private_key` are set.
+    pub fn outbound_oauth_configured(&self) -> bool {
+        self.client_id.is_some() && self.private_key.is_some()
+    }
+
     /// The `Retry-After` to advertise while a submission is pre-ingest.
     ///
     /// Two clamps keep the configured value honest. It never exceeds
@@ -1074,102 +1268,126 @@ impl BulkSubmitConfig {
     }
 
     /// Loads bulk-submit configuration from `HFS_BULK_SUBMIT_*` env vars,
-    /// taking every unset variable from `d` (see [`Self::defaults_for`]).
+    /// taking every unset variable from `d` (see [`Self::defaults_for`]). A
+    /// value that cannot be read keeps its default;
+    /// [`ServerConfig::try_from_env`] reports it.
     pub fn from_env_with_defaults(d: Self) -> Self {
-        fn env_bool(key: &str, default: bool) -> bool {
-            std::env::var(key)
-                .map(|s| {
-                    let s = s.to_lowercase();
-                    s == "true" || s == "1"
-                })
-                .unwrap_or(default)
-        }
-        fn env_u64(key: &str, default: u64) -> u64 {
-            std::env::var(key)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(default)
-        }
-        fn env_u32(key: &str, default: u32) -> u32 {
-            std::env::var(key)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(default)
-        }
+        Self::read_env(&mut EnvSettings::default(), d)
+    }
+
+    fn read_env(env: &mut EnvSettings, d: Self) -> Self {
         Self {
-            enabled: env_bool("HFS_BULK_SUBMIT_ENABLED", d.enabled),
-            output_backend: std::env::var("HFS_BULK_SUBMIT_OUTPUT_BACKEND")
+            enabled: env.flag("HFS_BULK_SUBMIT_ENABLED", d.enabled),
+            output_backend: env
+                .string("HFS_BULK_SUBMIT_OUTPUT_BACKEND")
                 .unwrap_or(d.output_backend),
-            output_dir: std::env::var("HFS_BULK_SUBMIT_OUTPUT_DIR").ok(),
-            s3_bucket: std::env::var("HFS_BULK_SUBMIT_S3_BUCKET").ok(),
-            requires_access_token: std::env::var("HFS_BULK_SUBMIT_REQUIRES_ACCESS_TOKEN")
+            output_dir: env.string("HFS_BULK_SUBMIT_OUTPUT_DIR"),
+            s3_bucket: env.string("HFS_BULK_SUBMIT_S3_BUCKET"),
+            requires_access_token: env
+                .string("HFS_BULK_SUBMIT_REQUIRES_ACCESS_TOKEN")
                 .unwrap_or(d.requires_access_token),
-            file_url_ttl_secs: env_u64("HFS_BULK_SUBMIT_FILE_URL_TTL", d.file_url_ttl_secs),
-            output_ttl_secs: env_u64("HFS_BULK_SUBMIT_OUTPUT_TTL", d.output_ttl_secs),
-            worker_concurrency: env_u32("HFS_BULK_SUBMIT_WORKER_CONCURRENCY", d.worker_concurrency),
-            file_concurrency: env_u32("HFS_BULK_SUBMIT_FILE_CONCURRENCY", d.file_concurrency),
-            defer_indexing: env_bool("HFS_BULK_SUBMIT_DEFER_INDEXING", d.defer_indexing),
-            bulk_index_rebuild: env_bool(
-                "HFS_BULK_SUBMIT_BULK_INDEX_REBUILD",
-                d.bulk_index_rebuild,
-            ),
-            reindex_since_margin_secs: env_u64(
+            file_url_ttl_secs: env.u64("HFS_BULK_SUBMIT_FILE_URL_TTL", d.file_url_ttl_secs),
+            output_ttl_secs: env.u64("HFS_BULK_SUBMIT_OUTPUT_TTL", d.output_ttl_secs),
+            worker_concurrency: env.u32("HFS_BULK_SUBMIT_WORKER_CONCURRENCY", d.worker_concurrency),
+            file_concurrency: env.u32("HFS_BULK_SUBMIT_FILE_CONCURRENCY", d.file_concurrency),
+            defer_indexing: env.flag("HFS_BULK_SUBMIT_DEFER_INDEXING", d.defer_indexing),
+            bulk_index_rebuild: env
+                .flag("HFS_BULK_SUBMIT_BULK_INDEX_REBUILD", d.bulk_index_rebuild),
+            reindex_since_margin_secs: env.u64(
                 "HFS_BULK_SUBMIT_REINDEX_SINCE_MARGIN",
                 d.reindex_since_margin_secs,
             ),
-            reindex_ids_max: env_u64("HFS_BULK_SUBMIT_REINDEX_IDS_MAX", d.reindex_ids_max),
-            disable_local_worker: env_bool(
+            reindex_ids_max: env.u64("HFS_BULK_SUBMIT_REINDEX_IDS_MAX", d.reindex_ids_max),
+            disable_local_worker: env.flag(
                 "HFS_BULK_SUBMIT_DISABLE_LOCAL_WORKER",
                 d.disable_local_worker,
             ),
-            max_concurrent_per_tenant: env_u32(
+            max_concurrent_per_tenant: env.u32(
                 "HFS_BULK_SUBMIT_MAX_CONCURRENT_PER_TENANT",
                 d.max_concurrent_per_tenant,
             ),
-            batch_size: env_u32("HFS_BULK_SUBMIT_BATCH_SIZE", d.batch_size),
-            batch_writers: env_u32("HFS_BULK_SUBMIT_BATCH_WRITERS", d.batch_writers),
-            fetch_read_timeout_secs: env_u64(
+            batch_size: env.u32("HFS_BULK_SUBMIT_BATCH_SIZE", d.batch_size),
+            batch_writers: env.u32("HFS_BULK_SUBMIT_BATCH_WRITERS", d.batch_writers),
+            max_line_bytes: env.u64("HFS_BULK_SUBMIT_MAX_LINE_BYTES", d.max_line_bytes),
+            fetch_read_timeout_secs: env.u64(
                 "HFS_BULK_SUBMIT_FETCH_READ_TIMEOUT",
                 d.fetch_read_timeout_secs,
             ),
-            skip_unchanged: env_bool("HFS_BULK_SUBMIT_SKIP_UNCHANGED", d.skip_unchanged),
-            index_queue: env_u32("HFS_BULK_SUBMIT_INDEX_QUEUE", d.index_queue),
-            index_concurrency: env_u32("HFS_BULK_SUBMIT_INDEX_CONCURRENCY", d.index_concurrency),
-            index_coalesce: env_u32("HFS_BULK_SUBMIT_INDEX_COALESCE", d.index_coalesce),
-            index_max_wait_secs: env_u64("HFS_BULK_SUBMIT_INDEX_MAX_WAIT", d.index_max_wait_secs),
-            index_page_bytes: env_u64("HFS_BULK_SUBMIT_INDEX_PAGE_BYTES", d.index_page_bytes),
-            lease_duration_secs: env_u64("HFS_BULK_SUBMIT_LEASE_DURATION", d.lease_duration_secs),
-            heartbeat_interval_secs: env_u64(
+            manifest_fetch_timeout_secs: env.u64(
+                "HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT",
+                d.manifest_fetch_timeout_secs,
+            ),
+            max_attempts: env.u32("HFS_BULK_SUBMIT_MAX_ATTEMPTS", d.max_attempts),
+            encrypted_file_fetch_timeout_secs: env.u64(
+                "HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT",
+                d.encrypted_file_fetch_timeout_secs,
+            ),
+            max_manifest_bytes: env.u64("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES", d.max_manifest_bytes),
+            max_encrypted_file_bytes: env.u64(
+                "HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES",
+                d.max_encrypted_file_bytes,
+            ),
+            skip_unchanged: env.flag("HFS_BULK_SUBMIT_SKIP_UNCHANGED", d.skip_unchanged),
+            index_queue: env.u32("HFS_BULK_SUBMIT_INDEX_QUEUE", d.index_queue),
+            index_concurrency: env.u32("HFS_BULK_SUBMIT_INDEX_CONCURRENCY", d.index_concurrency),
+            index_coalesce: env.u32("HFS_BULK_SUBMIT_INDEX_COALESCE", d.index_coalesce),
+            index_max_wait_secs: env.u64("HFS_BULK_SUBMIT_INDEX_MAX_WAIT", d.index_max_wait_secs),
+            index_page_bytes: env.u64("HFS_BULK_SUBMIT_INDEX_PAGE_BYTES", d.index_page_bytes),
+            lease_duration_secs: env.u64("HFS_BULK_SUBMIT_LEASE_DURATION", d.lease_duration_secs),
+            heartbeat_interval_secs: env.u64(
                 "HFS_BULK_SUBMIT_HEARTBEAT_INTERVAL",
                 d.heartbeat_interval_secs,
             ),
-            cleanup_interval_secs: env_u64(
-                "HFS_BULK_SUBMIT_CLEANUP_INTERVAL",
-                d.cleanup_interval_secs,
-            ),
-            block_concurrent_submission: env_bool(
+            cleanup_interval_secs: env
+                .u64("HFS_BULK_SUBMIT_CLEANUP_INTERVAL", d.cleanup_interval_secs),
+            block_concurrent_submission: env.flag(
                 "HFS_BULK_SUBMIT_BLOCK_CONCURRENT_SUBMISSION",
                 d.block_concurrent_submission,
             ),
-            client_id: std::env::var("HFS_BULK_SUBMIT_CLIENT_ID").ok(),
-            private_key: std::env::var("HFS_BULK_SUBMIT_PRIVATE_KEY").ok(),
-            signing_alg: std::env::var("HFS_BULK_SUBMIT_SIGNING_ALG").unwrap_or(d.signing_alg),
-            decryption_key: std::env::var("HFS_BULK_SUBMIT_DECRYPTION_KEY")
-                .ok()
+            client_id: env.string("HFS_BULK_SUBMIT_CLIENT_ID"),
+            private_key: env.string("HFS_BULK_SUBMIT_PRIVATE_KEY"),
+            signing_alg: env
+                .string("HFS_BULK_SUBMIT_SIGNING_ALG")
+                .unwrap_or(d.signing_alg),
+            decryption_key: env
+                .string("HFS_BULK_SUBMIT_DECRYPTION_KEY")
                 .filter(|s| !s.trim().is_empty()),
-            outbound_scope: std::env::var("HFS_BULK_SUBMIT_OUTBOUND_SCOPE")
+            outbound_scope: env
+                .string("HFS_BULK_SUBMIT_OUTBOUND_SCOPE")
                 .unwrap_or(d.outbound_scope),
-            retry_after_secs: env_u64("HFS_BULK_SUBMIT_RETRY_AFTER", d.retry_after_secs),
-            pre_ingest_retry_after_secs: env_u64(
+            trusted_providers: env
+                .string("HFS_BULK_SUBMIT_TRUSTED_PROVIDERS")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or(d.trusted_providers),
+            allow_private_networks: env.flag(
+                "HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS",
+                d.allow_private_networks,
+            ),
+            provider_tenants: env
+                .string("HFS_BULK_SUBMIT_PROVIDER_TENANTS")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or(d.provider_tenants),
+            retry_after_secs: env.u64("HFS_BULK_SUBMIT_RETRY_AFTER", d.retry_after_secs),
+            pre_ingest_retry_after_secs: env.u64(
                 "HFS_BULK_SUBMIT_PRE_INGEST_RETRY_AFTER",
                 d.pre_ingest_retry_after_secs,
             ),
-            manifest_page_size: env_u32("HFS_BULK_SUBMIT_MANIFEST_PAGE_SIZE", d.manifest_page_size),
-            poll_rate_limit: env_u32("HFS_BULK_SUBMIT_POLL_RATE_LIMIT", d.poll_rate_limit),
-            poll_rate_window_secs: env_u64(
-                "HFS_BULK_SUBMIT_POLL_RATE_WINDOW",
-                d.poll_rate_window_secs,
-            ),
+            manifest_page_size: env.u32("HFS_BULK_SUBMIT_MANIFEST_PAGE_SIZE", d.manifest_page_size),
+            poll_rate_limit: env.u32("HFS_BULK_SUBMIT_POLL_RATE_LIMIT", d.poll_rate_limit),
+            poll_rate_window_secs: env
+                .u64("HFS_BULK_SUBMIT_POLL_RATE_WINDOW", d.poll_rate_window_secs),
         }
     }
 
@@ -1228,8 +1446,26 @@ impl BulkSubmitConfig {
         if self.batch_writers == 0 {
             errors.push("HFS_BULK_SUBMIT_BATCH_WRITERS must be >= 1".to_string());
         }
+        if self.max_line_bytes == 0 {
+            errors.push("HFS_BULK_SUBMIT_MAX_LINE_BYTES must be > 0".to_string());
+        }
         if self.fetch_read_timeout_secs == 0 {
             errors.push("HFS_BULK_SUBMIT_FETCH_READ_TIMEOUT must be > 0".to_string());
+        }
+        if self.manifest_fetch_timeout_secs == 0 {
+            errors.push("HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT must be > 0".to_string());
+        }
+        if self.max_attempts == 0 {
+            errors.push("HFS_BULK_SUBMIT_MAX_ATTEMPTS must be >= 1".to_string());
+        }
+        if self.encrypted_file_fetch_timeout_secs == 0 {
+            errors.push("HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT must be > 0".to_string());
+        }
+        if self.max_manifest_bytes == 0 {
+            errors.push("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES must be > 0".to_string());
+        }
+        if self.max_encrypted_file_bytes == 0 {
+            errors.push("HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES must be > 0".to_string());
         }
         if self.index_queue == 0 {
             errors.push("HFS_BULK_SUBMIT_INDEX_QUEUE must be >= 1".to_string());
@@ -1266,6 +1502,12 @@ impl BulkSubmitConfig {
             if let Err(e) = crate::jwe::load_private_keys(material) {
                 errors.push(format!("HFS_BULK_SUBMIT_DECRYPTION_KEY is invalid: {e}"));
             }
+        }
+        if let Err(e) = crate::bulk_submit_oauth::TrustedProviders::parse(&self.trusted_providers) {
+            errors.push(format!("HFS_BULK_SUBMIT_TRUSTED_PROVIDERS is invalid: {e}"));
+        }
+        if let Err(e) = crate::bulk_submit_oauth::ProviderTenants::parse(&self.provider_tenants) {
+            errors.push(format!("HFS_BULK_SUBMIT_PROVIDER_TENANTS is invalid: {e}"));
         }
         if errors.is_empty() {
             Ok(())
@@ -1753,6 +1995,19 @@ pub struct ServerConfig {
     /// Maximum accepted natural-language input length, in characters.
     #[arg(long, env = "HFS_NL_SEARCH_MAX_CHARS", default_value = "500")]
     pub nl_search_max_chars: usize,
+
+    /// Prefix length, 0 to 128, by which the per-peer rate limits bill an
+    /// unauthenticated IPv6 client (`$nl-search`, bulk-submit status polls).
+    /// A client normally holds a whole /64 and could otherwise take a fresh
+    /// budget from each of its addresses. Lower it for clients whose provider
+    /// hands out a /56 or a /48. IPv4 clients are billed per address.
+    #[arg(
+        long,
+        env = "HFS_RATE_LIMIT_IPV6_PREFIX",
+        default_value = "64",
+        value_parser = clap::value_parser!(u8).range(0..=128)
+    )]
+    pub rate_limit_ipv6_prefix: u8,
     /// Seed the spec conformance resources (SearchParameters and
     /// CompartmentDefinitions) into primary storage for every provisioned tenant
     /// — at startup and on tenant provisioning. Disable to leave storage
@@ -1849,12 +2104,15 @@ pub struct ServerConfig {
     pub sof_sqlquery_max_rows: usize,
 
     /// Maximum rows materialized per depends-on dependency (a ViewDefinition
-    /// or a nested SQL View) by `$sql-run` and `$sql-export`.
+    /// or a nested SQL View) by `$sql-run` and `$sql-export`, on the backends
+    /// that have no SQL engine (MongoDB, S3).
     ///
-    /// Each dependency is materialized in full before the query's own `WHERE`
-    /// runs, so a dependency that produces more rows than this fails the
-    /// request with a `422` naming the dependency. Narrow it with a
-    /// ViewDefinition `where`, or raise this limit.
+    /// There each dependency is materialized in full before the query's own
+    /// `WHERE` runs, so a dependency that produces more rows than this fails
+    /// the request with a `422` naming the dependency. Narrow it with a
+    /// ViewDefinition `where`, or raise this limit. SQLite and PostgreSQL run
+    /// the query inside the primary database and materialize nothing, so the
+    /// limit is not used there.
     #[arg(
         long,
         env = "HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD",
@@ -1872,10 +2130,51 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_SOF_SQLQUERY_MAX_VDS", default_value = "16")]
     pub sof_sqlquery_max_vds: usize,
 
-    /// Hard timeout (seconds) for each SQL statement a SQL Query runs — its
-    /// own SQL and each SQL View's — in `$sql-run` and `$sql-export` alike.
+    /// Hard timeout (seconds) for a SQL Query in `$sql-run` and `$sql-export`
+    /// alike: the one statement it is on SQLite and PostgreSQL, or each
+    /// statement it runs (its own SQL and each SQL View's) on MongoDB and S3.
     #[arg(long, env = "HFS_SOF_SQLQUERY_TIMEOUT_SECS", default_value = "30")]
     pub sof_sqlquery_timeout_secs: u64,
+
+    /// Keep a stored copy ("materialized view") of every stored
+    /// ViewDefinition's rows, which SQL Queries (`$sql-run`, `$sql-export`)
+    /// read in place of compiling the view over the JSON documents. PostgreSQL only; ignored
+    /// by the other backends. Triggers on `resources` keep each copy current
+    /// inside the writing transaction; a bulk load rebuilds them afterwards.
+    ///
+    /// `false` removes the triggers, the catalog and the tables of an earlier
+    /// run at startup, and every view is compiled on every query again.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS",
+        default_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    pub sof_materialized_views: bool,
+
+    /// Seconds between passes that make the materialized views match the
+    /// stored ViewDefinitions: build a new or changed view, rebuild after a
+    /// bulk load, retry a failed one, drop a deleted one. Writing a
+    /// ViewDefinition starts a pass at once, whatever the interval.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS_INTERVAL_SECS",
+        default_value = "5",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub sof_materialized_views_interval_secs: u64,
+
+    /// How many seconds after a ViewDefinition was written a SQL Query that
+    /// reads it waits for its materialized view, instead of compiling it
+    /// over the JSON documents at once. A query that comes later, or whose
+    /// view is not built by then, compiles it. `0` never waits; at most half
+    /// of `HFS_REQUEST_TIMEOUT` is used.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS",
+        default_value = "15"
+    )]
+    pub sof_materialized_views_wait_secs: u64,
 
     /// Add an `X-HFS-Runner` response header naming the SQL-on-FHIR runner
     /// that served a `$sql-run` ViewDefinition request (e.g. `sqlite-indb`,
@@ -1992,6 +2291,7 @@ impl fmt::Debug for ServerConfig {
             nl_search_rate_window_secs,
             nl_search_daily_limit,
             nl_search_max_chars,
+            rate_limit_ipv6_prefix,
             seed_conformance,
             export_sink,
             export_dir,
@@ -2010,6 +2310,9 @@ impl fmt::Debug for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd,
             sof_sqlquery_max_vds,
             sof_sqlquery_timeout_secs,
+            sof_materialized_views,
+            sof_materialized_views_interval_secs,
+            sof_materialized_views_wait_secs,
             sof_runner_header,
             terminology_server,
             multitenancy,
@@ -2113,6 +2416,7 @@ impl fmt::Debug for ServerConfig {
             .field("nl_search_rate_window_secs", nl_search_rate_window_secs)
             .field("nl_search_daily_limit", nl_search_daily_limit)
             .field("nl_search_max_chars", nl_search_max_chars)
+            .field("rate_limit_ipv6_prefix", rate_limit_ipv6_prefix)
             .field("seed_conformance", seed_conformance)
             .field("export_sink", export_sink)
             .field("export_dir", export_dir)
@@ -2137,6 +2441,15 @@ impl fmt::Debug for ServerConfig {
             )
             .field("sof_sqlquery_max_vds", sof_sqlquery_max_vds)
             .field("sof_sqlquery_timeout_secs", sof_sqlquery_timeout_secs)
+            .field("sof_materialized_views", sof_materialized_views)
+            .field(
+                "sof_materialized_views_interval_secs",
+                sof_materialized_views_interval_secs,
+            )
+            .field(
+                "sof_materialized_views_wait_secs",
+                sof_materialized_views_wait_secs,
+            )
             .field("sof_runner_header", sof_runner_header)
             .field(
                 "terminology_server",
@@ -2208,17 +2521,31 @@ impl ServerConfig {
         Ok((Self::finish_parsed(parsed)?, version_is_implicit))
     }
 
-    fn finish_parsed(mut config: Self) -> Result<Self, clap::Error> {
-        config.multitenancy = MultitenancyConfig::from_env();
-        config.bulk_export = BulkExportConfig::from_env();
-        config.bulk_submit = BulkSubmitConfig::from_env();
-        config.validation = ValidationConfig::from_env();
+    fn finish_parsed(config: Self) -> Result<Self, clap::Error> {
+        Self::finish_parsed_with(config, EnvSettings::default())
+    }
+
+    /// Reads the settings that are not command-line arguments from `env` and
+    /// validates the whole configuration. A setting `env` could not read is
+    /// an error, reported with the validation errors.
+    fn finish_parsed_with(mut config: Self, mut env: EnvSettings) -> Result<Self, clap::Error> {
+        config.multitenancy = MultitenancyConfig::read_env(&mut env);
+        config.bulk_export = BulkExportConfig::read_env(&mut env);
+        config.bulk_submit = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
+        config.validation = ValidationConfig::read_env(&mut env);
         config.normalize_public_base_url().map_err(|message| {
             clap::Error::raw(clap::error::ErrorKind::ValueValidation, message)
         })?;
-        config.validate().map_err(|errors| {
-            clap::Error::raw(clap::error::ErrorKind::ValueValidation, errors.join("\n"))
-        })?;
+        let mut errors = env.into_errors();
+        if let Err(mut invalid) = config.validate() {
+            errors.append(&mut invalid);
+        }
+        if !errors.is_empty() {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ValueValidation,
+                errors.join("\n"),
+            ));
+        }
         Ok(config)
     }
 
@@ -2302,6 +2629,7 @@ impl Default for ServerConfig {
             nl_search_rate_window_secs: 60,
             nl_search_daily_limit: 200,
             nl_search_max_chars: 500,
+            rate_limit_ipv6_prefix: 64,
             seed_conformance: true,
             large_bundle_concurrency: None,
             export_sink: "fs".to_string(),
@@ -2321,6 +2649,9 @@ impl Default for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_materialized_views: true,
+            sof_materialized_views_interval_secs: 5,
+            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
@@ -2438,6 +2769,10 @@ impl ServerConfig {
     /// Validates the configuration and returns errors if any.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+
+        if let Some(error) = dead_tenant_claim_variable(std::env::var_os("HFS_JWT_TENANT_CLAIM")) {
+            errors.push(error);
+        }
 
         if self.port == 0 {
             errors.push("Port cannot be 0".to_string());
@@ -2663,6 +2998,7 @@ impl ServerConfig {
             nl_search_rate_window_secs: 60,
             nl_search_daily_limit: 200,
             nl_search_max_chars: 500,
+            rate_limit_ipv6_prefix: 64,
             seed_conformance: true,
             large_bundle_concurrency: None,
             export_sink: "fs".to_string(),
@@ -2682,6 +3018,9 @@ impl ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_materialized_views: true,
+            sof_materialized_views_interval_secs: 5,
+            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
@@ -3246,7 +3585,72 @@ mod tests {
         let config = MultitenancyConfig::default();
         assert_eq!(config.routing_mode, TenantRoutingMode::HeaderOnly);
         assert!(!config.strict_validation);
-        assert_eq!(config.jwt_tenant_claim, "tenant_id");
+    }
+
+    /// `HFS_JWT_TENANT_CLAIM` never reached the bearer provider; a deployment
+    /// that set it to name its claim kept reading `tenant_id`, and every token
+    /// without that claim landed in the default tenant. Refused at startup.
+    #[test]
+    fn a_set_dead_tenant_claim_variable_is_a_startup_error() {
+        assert_eq!(dead_tenant_claim_variable(None), None);
+        let error = dead_tenant_claim_variable(Some("org".into())).expect("refused");
+        assert!(error.contains("HFS_JWT_TENANT_CLAIM"), "{error}");
+        assert!(error.contains("HFS_AUTH_TENANT_CLAIM"), "{error}");
+    }
+
+    #[test]
+    fn an_unparsable_setting_fails_startup_naming_it_and_its_value() {
+        let env = EnvSettings::from_pairs([
+            ("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES", "64MiB"),
+            ("HFS_BULK_EXPORT_WORKER_CONCURRENCY", "1_000"),
+            ("HFS_BULK_SUBMIT_BATCH_SIZE", "4294967296"),
+            ("HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS", ""),
+            ("HFS_VALIDATION_CONSTRAINTS", "yes"),
+            ("HFS_TENANT_ROUTING_MODE", "path_only"),
+        ]);
+        let error = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+            .expect_err("refused")
+            .to_string();
+        for expected in [
+            r#"HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES="64MiB" is not a non-negative integer"#,
+            r#"HFS_BULK_EXPORT_WORKER_CONCURRENCY="1_000" is not an integer from 0 to 4294967295"#,
+            r#"HFS_BULK_SUBMIT_BATCH_SIZE="4294967296" is not an integer from 0 to 4294967295"#,
+            r#"HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS="" is not a non-negative integer"#,
+            r#"HFS_VALIDATION_CONSTRAINTS="yes" is not a boolean (true, false, 1 or 0)"#,
+            r#"HFS_TENANT_ROUTING_MODE="path_only" is not a tenant routing mode"#,
+        ] {
+            assert!(error.contains(expected), "{expected}\nin\n{error}");
+        }
+    }
+
+    #[test]
+    fn set_settings_are_read_and_unset_ones_keep_their_default() {
+        let env = EnvSettings::from_pairs([
+            ("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES", "1048576"),
+            ("HFS_BULK_EXPORT_WORKER_CONCURRENCY", "3"),
+            ("HFS_BULK_EXPORT_ENABLED", "0"),
+            ("HFS_VALIDATION_CONSTRAINTS", "FALSE"),
+            ("HFS_VALIDATION_CONSTRAINT_BUDGET_MS", "0"),
+            ("HFS_TENANT_STRICT_VALIDATION", "True"),
+            ("HFS_TENANT_ROUTING_MODE", "url_path"),
+        ]);
+        let config = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+            .expect("a valid configuration");
+        assert_eq!(config.bulk_submit.max_manifest_bytes, 1_048_576);
+        assert_eq!(config.bulk_export.worker_concurrency, 3);
+        assert!(!config.bulk_export.enabled);
+        assert!(!config.validation.constraints);
+        assert_eq!(config.validation.constraint_budget_ms, 0);
+        assert!(config.multitenancy.strict_validation);
+        assert_eq!(config.multitenancy.routing_mode, TenantRoutingMode::UrlPath);
+        assert_eq!(
+            config.bulk_submit.batch_size,
+            BulkSubmitConfig::default().batch_size
+        );
+        assert_eq!(
+            config.validation.terminology_timeout_ms,
+            ValidationConfig::default().terminology_timeout_ms
+        );
     }
 
     // ── validate() – max_body_size == 0 ───────────────────────────
@@ -3855,12 +4259,10 @@ mod tests {
         let config = MultitenancyConfig {
             routing_mode: TenantRoutingMode::UrlPath,
             strict_validation: true,
-            jwt_tenant_claim: "custom_claim".to_string(),
             ..Default::default()
         };
         assert_eq!(config.routing_mode, TenantRoutingMode::UrlPath);
         assert!(config.strict_validation);
-        assert_eq!(config.jwt_tenant_claim, "custom_claim");
     }
 
     #[test]
@@ -4021,6 +4423,61 @@ mod tests {
         };
         let errs = cfg.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("SIGNING_ALG")));
+    }
+
+    #[test]
+    fn test_bulk_submit_config_trusted_providers_must_be_origins() {
+        let cfg = BulkSubmitConfig {
+            trusted_providers: vec![
+                "https://auth.example.org".to_string(),
+                "https://files.example.org/bulk".to_string(),
+            ],
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_TRUSTED_PROVIDERS")
+                    && e.contains("https://files.example.org/bulk")),
+            "{errs:?}"
+        );
+
+        let cfg = BulkSubmitConfig {
+            trusted_providers: vec![
+                "https://auth.example.org".to_string(),
+                "https://files.example.org:8443".to_string(),
+            ],
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_config_provider_tenants_must_name_an_origin_and_a_tenant() {
+        for (entry, reason) in [
+            ("https://p.example", "is not origin=tenant1|tenant2"),
+            ("https://p.example=", "names no tenant"),
+            ("https://p.example/fhir=t1", "names more than an origin"),
+        ] {
+            let cfg = BulkSubmitConfig {
+                provider_tenants: vec![entry.to_string()],
+                ..BulkSubmitConfig::default()
+            };
+            let errs = cfg.validate().unwrap_err();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("HFS_BULK_SUBMIT_PROVIDER_TENANTS") && e.contains(reason)),
+                "{entry}: {errs:?}"
+            );
+        }
+        let cfg = BulkSubmitConfig {
+            provider_tenants: vec![
+                "https://p.example=t1|t2".to_string(),
+                "https://auth.p.example:8443=t1".to_string(),
+            ],
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

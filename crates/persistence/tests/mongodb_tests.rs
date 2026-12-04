@@ -429,7 +429,7 @@ mod shared_mongo {
         NoAddress(testcontainers::TestcontainersError),
     }
 
-    /// Starts a mongo:7.0 single-member replica set (`rs0`) for one test or
+    /// Starts a mongo:9.0.8 single-member replica set (`rs0`) for one test or
     /// harness alone, and returns it with its URL. It has a writable primary when
     /// this returns. The container is removed when the first element is dropped.
     ///
@@ -452,12 +452,16 @@ mod shared_mongo {
             wt_cache_gb,
             "--replSet",
             "rs0",
+            // As in `shared()`: keep mongod 9.0 from dropping profiler entries.
+            "--setParameter",
+            "internalQueryGlobalProfilingLockDeadlineMs=10000",
         ]
         .into_iter()
         .chain(extra_flags.iter().copied());
         let container = super::container_cleanup::with_cleanup_label(
             Mongo::default()
-                .with_tag("7.0")
+                .with_tag("9.0.8")
+                .with_env_var("MONGO_TCMALLOC_PER_CPU_CACHE_SIZE_BYTES", "10485760")
                 .with_cmd(command)
                 .with_ulimit("nofile", 64000, Some(64000))
                 .with_startup_timeout(Duration::from_secs(120)),
@@ -497,7 +501,8 @@ mod shared_mongo {
                 // `SHARED` is a static and never dropped; the cleanup label
                 // lets the exit hook remove the container.
                 let container = super::container_cleanup::with_cleanup_label(
-                    Mongo::default().with_tag("7.0")
+                    Mongo::default().with_tag("9.0.8")
+                        .with_env_var("MONGO_TCMALLOC_PER_CPU_CACHE_SIZE_BYTES", "10485760")
                         .with_label("github.run_id", &run_id)
                         // Cap WiredTiger's cache. By default mongod sizes it to
                         // ~50% of *host* RAM (ignoring container limits), so on CI
@@ -528,6 +533,12 @@ mod shared_mongo {
                             // is only registered when test commands are enabled.
                             "--setParameter",
                             "enableTestCommands=1",
+                            // mongod 9.0 gives each profiler write 1 ms to get its
+                            // lock and silently drops the entry when it cannot;
+                            // the plan tests then read an empty system.profile
+                            // (#2636).
+                            "--setParameter",
+                            "internalQueryGlobalProfilingLockDeadlineMs=10000",
                             "--replSet",
                             "rs0",
                             "--oplogSize",
@@ -749,6 +760,89 @@ async fn mongodb_date_period_targets_are_ranges() {
     date_period_suite::period_targets_are_ranges(&backend, "date-period-1391").await;
 }
 
+/// The backend-agnostic suite for `instant` targets (#2962). Same `#[path]`
+/// arrangement.
+#[path = "search/date_instant_suite.rs"]
+mod date_instant_suite;
+
+/// #2962: an `instant` written to the second was indexed as the whole second,
+/// so `eq…:00.000Z` missed it and `gt…:00.500Z` found it. It is the point
+/// `[t, t + 1 ms)` now; a `dateTime` keeps its range. Needs the full registry
+/// so `DiagnosticReport.issued` extracts.
+#[tokio::test]
+async fn mongodb_date_instant_targets_are_points() {
+    let Some(backend) = create_backend_with_full_registry("date_instant").await else {
+        eprintln!("skipping: no MongoDB container available");
+        return;
+    };
+    date_instant_suite::instant_targets_are_points(&backend, "date-instant-2962").await;
+}
+
+/// A [`create_backend`] configured for `version`, with that version's search
+/// parameters loaded.
+async fn create_backend_for(test_name: &str, version: FhirVersion) -> Option<MongoBackend> {
+    let connection_string = shared_mongo::connection_string().await?;
+    build_backend(MongoBackendConfig {
+        connection_string,
+        database_name: build_test_database_name(test_name),
+        data_dir: Some(repo_data_dir()),
+        fhir_version: version,
+        ..Default::default()
+    })
+    .await
+}
+
+/// #2962: the backend's configured FHIR version decides which elements are
+/// `instant`s; R6 makes `DiagnosticReport.issued` a `dateTime`.
+#[cfg(feature = "R6")]
+#[tokio::test]
+async fn mongodb_date_instant_types_follow_an_r6_backend() {
+    let Some(backend) = create_backend_for("date_instant_r6", FhirVersion::R6).await else {
+        eprintln!("skipping: no MongoDB container available");
+        return;
+    };
+    date_instant_suite::r6_backend_types_by_r6(&backend, "date-instant-r6").await;
+}
+
+/// The R4 control for the R6 case.
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn mongodb_date_instant_types_follow_an_r4_backend() {
+    let Some(backend) = create_backend_for("date_instant_r4", FhirVersion::R4).await else {
+        eprintln!("skipping: no MongoDB container available");
+        return;
+    };
+    date_instant_suite::r4_backend_types_by_r4(&backend, "date-instant-r4").await;
+}
+
+/// R5's `ImagingSelection.issued`, an `instant` that R4 does not have.
+#[cfg(feature = "R5")]
+#[tokio::test]
+async fn mongodb_date_instant_types_follow_an_r5_backend() {
+    let Some(backend) = create_backend_for("date_instant_r5", FhirVersion::R5).await else {
+        eprintln!("skipping: no MongoDB container available");
+        return;
+    };
+    date_instant_suite::r5_backend_types_by_r5(&backend, "date-instant-r5").await;
+}
+
+/// The backend-agnostic suite for quantity `Range` targets (#2602).
+/// Same `#[path]` arrangement.
+#[path = "search/quantity_range_suite.rs"]
+mod quantity_range_suite;
+
+/// #2602: a `Range` was not indexed for quantity parameters. It is one
+/// closed `[value_quantity_value, value_quantity_high]` interval now. Needs
+/// the full registry so `Condition.onset-age` and friends extract.
+#[tokio::test]
+async fn mongodb_quantity_range_targets_are_intervals() {
+    let Some(backend) = create_backend_with_full_registry("quantity_range").await else {
+        eprintln!("skipping: no MongoDB container available");
+        return;
+    };
+    quantity_range_suite::quantity_ranges_are_intervals(&backend, "quantity-range-2602").await;
+}
+
 /// The backend-agnostic suite for where `_sort` puts a missing value (#1606).
 /// Same `#[path]` arrangement.
 #[path = "search/sort_missing_suite.rs"]
@@ -763,6 +857,39 @@ async fn mongodb_missing_sort_values_sort_last() {
         return;
     };
     sort_missing_suite::missing_sort_values_sort_last(&backend, "sort-missing-1606", true).await;
+}
+
+/// The backend-agnostic suite for paging through tied `last_updated` (#2603).
+#[path = "search/tiebreak_order_suite.rs"]
+mod tiebreak_order_suite;
+
+/// #2603: resources sharing one `last_updated` page forward and back with no
+/// gap or repeat, in the default, ascending and descending orders.
+#[tokio::test]
+async fn mongodb_tied_timestamps_page_without_gaps() {
+    let Some(backend) = create_backend_with_full_registry("tiebreak_2603").await else {
+        eprintln!("skipping: no MongoDB container available");
+        return;
+    };
+    let db = backend.get_database().await.unwrap();
+    tiebreak_order_suite::tied_timestamps_page_without_gaps(
+        &backend,
+        "tiebreak-2603",
+        async |tenant_id: &str, resource_type: &str| {
+            use mongodb::bson::{DateTime as BsonDateTime, Document, doc};
+            let at = BsonDateTime::from_millis(981_173_106_789);
+            let result = db
+                .collection::<Document>("resources")
+                .update_many(
+                    doc! { "tenant_id": tenant_id, "resource_type": resource_type },
+                    doc! { "$set": { "last_updated": at } },
+                )
+                .await
+                .unwrap();
+            assert!(result.matched_count > 0, "no {resource_type} rows to pin");
+        },
+    )
+    .await;
 }
 
 /// The backend-agnostic `_sort` suite for the `meta` parameters (#1711).
@@ -1207,10 +1334,20 @@ async fn mongodb_invalid_numbers_are_rejected_in_conditional_criteria() {
 #[path = "search/token_code_system_suite.rs"]
 mod token_code_system_suite;
 
+/// The backend-agnostic `[system]|` on a system-only Identifier or Coding
+/// suite (#2965). Same `#[path]` arrangement.
+#[path = "search/token_system_only_suite.rs"]
+mod token_system_only_suite;
+
 /// The backend-agnostic empty search value suite (#1380). Same `#[path]`
 /// arrangement.
 #[path = "search/empty_value_suite.rs"]
 mod empty_value_suite;
+
+/// The backend-agnostic empty compartment membership suite (#2509). Same
+/// `#[path]` arrangement.
+#[path = "search/empty_compartment_suite.rs"]
+mod empty_compartment_suite;
 
 /// The backend-agnostic `_total` suite (#2283). Same `#[path]` arrangement.
 #[path = "search/total_mode_suite.rs"]
@@ -1274,6 +1411,21 @@ async fn mongodb_system_qualified_tokens_in_chains() {
     .await;
 }
 
+/// #2965: `system|` matches an Identifier with no value and a Coding with no
+/// code. Needs the full registry: `identifier` is not embedded.
+#[tokio::test]
+async fn mongodb_system_only_tokens_match_system_pipe() {
+    let Some(backend) = create_backend_with_full_registry("token_system_only").await else {
+        eprintln!("skipping: no MongoDB container available");
+        return;
+    };
+    token_system_only_suite::system_only_tokens_match_system_pipe(
+        &backend,
+        "token-system-only-2965",
+    )
+    .await;
+}
+
 /// The backend-agnostic conditional `If-Match` suite (#1381). Same `#[path]`
 /// arrangement.
 #[path = "search/conditional_if_match_suite.rs"]
@@ -1320,6 +1472,23 @@ async fn mongodb_empty_values_are_rejected_on_every_path() {
         return;
     };
     empty_value_suite::empty_values_are_rejected_on_every_path(&backend, "empty-value-1380").await;
+}
+
+/// #2509: a compartment membership with no params or no reference matches
+/// nothing, on the plain, complement (`:not`/`:missing`), sorted, counted and
+/// `_contained` paths, where it used to be read as "no compartment". Needs the
+/// spec search parameters.
+#[tokio::test]
+async fn mongodb_empty_compartment_membership_matches_nothing() {
+    let Some(backend) = create_backend_with_full_registry("empty_compartment").await else {
+        eprintln!("skipping: no MongoDB container available");
+        return;
+    };
+    empty_compartment_suite::empty_membership_matches_nothing_on_every_path(
+        &backend,
+        "empty-compartment-2509",
+    )
+    .await;
 }
 
 /// #2394: `value_reference` is stored normalized and old rows are rewritten
@@ -1511,6 +1680,12 @@ mod transaction_retry;
 /// other than a lost race (a chunk migration's `StaleConfig`) is run again.
 #[path = "mongodb/write_abort_retry.rs"]
 mod write_abort_retry;
+
+/// A create of a minted id in a transaction sends no existence check and no
+/// search-index delete; duplicates and concurrent creates of one id still end
+/// as `AlreadyExists`.
+#[path = "mongodb/create_commands.rs"]
+mod create_commands;
 
 /// #2271: a transient driver failure of a single-document read is `Unavailable`
 /// (503); any other keeps its driver error as `Internal`'s source.
@@ -5794,6 +5969,81 @@ fn collect_index_names(doc: &Document, out: &mut Vec<String>) {
     }
 }
 
+/// #2603: checks that MongoDB serves the orders `(last_updated 1, id 1)` and
+/// `(last_updated -1, id -1)` straight from `idx_resources_type_scan`, with
+/// and without a cursor predicate, with no blocking SORT stage. The sort
+/// documents are written by hand here, so this does NOT exercise the
+/// backend's own sort; that is pinned by the unit test
+/// `last_updated_sort_document_id_follows_the_sort_direction`.
+#[tokio::test]
+async fn mongodb_last_updated_ascending_page_uses_type_scan_without_sort() {
+    let Some(backend) = create_backend("last_updated_asc_plan").await else {
+        eprintln!(
+            "Skipping mongodb_last_updated_ascending_page_uses_type_scan_without_sort (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let tenant = create_tenant("tenant-last-updated-asc-plan");
+    create_cursor_paging_patients(&backend, &tenant, 9).await;
+
+    let client = raw_test_client(&backend.config().connection_string)
+        .await
+        .expect("failed to connect raw MongoDB client");
+    let database = client.database(&backend.config().database_name);
+
+    let base = doc! {
+        "tenant_id": tenant.tenant_id().as_str(),
+        "resource_type": "Patient",
+        "is_deleted": false,
+    };
+    let mut with_cursor = base.clone();
+    with_cursor.insert(
+        "$or",
+        vec![
+            mongodb::bson::Bson::Document(
+                doc! { "last_updated": { "$gt": mongodb::bson::DateTime::from_millis(0) } },
+            ),
+            mongodb::bson::Bson::Document(
+                doc! { "last_updated": mongodb::bson::DateTime::from_millis(0), "id": { "$gt": "cp-1" } },
+            ),
+        ],
+    );
+
+    for (label, filter) in [("first page", base), ("cursor page", with_cursor)] {
+        for sort in [
+            doc! { "last_updated": 1_i32, "id": 1_i32 },
+            doc! { "last_updated": -1_i32, "id": -1_i32 },
+        ] {
+            let explain = database
+                .run_command(doc! {
+                    "explain": {
+                        "find": "resources",
+                        "filter": filter.clone(),
+                        "sort": sort.clone(),
+                        "limit": 21_i32,
+                    },
+                    "verbosity": "queryPlanner",
+                })
+                .await
+                .expect("explain failed");
+            let winning_plan = explain
+                .get_document("queryPlanner")
+                .and_then(|q| q.get_document("winningPlan"))
+                .expect("explain missing winningPlan");
+            assert!(
+                !contains_stage_named(winning_plan, "SORT"),
+                "{label} {sort:?}: winning plan has a blocking SORT: {winning_plan:?}"
+            );
+            let mut index_names = Vec::new();
+            collect_index_names(winning_plan, &mut index_names);
+            assert!(
+                index_names.iter().any(|n| n == "idx_resources_type_scan"),
+                "{label} {sort:?}: expected idx_resources_type_scan, got {index_names:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn mongodb_integration_history_delete_trial_use_not_supported() {
     let Some(backend) = create_backend("history_delete_not_supported").await else {
@@ -8336,7 +8586,7 @@ async fn mongodb_integration_uri_below_search_is_a_covered_v2_scan() {
             let r = backend.search(&tenant, &q).await.unwrap();
             assert_eq!(r.resources.items.len(), 20);
         },
-        "idx_search_uri_v2",
+        &["idx_search_uri_v2"],
     )
     .await;
 }
@@ -8572,7 +8822,8 @@ async fn mongodb_integration_param_sorted_page_is_one_result_set() {
 /// rather than a type-wide `distinct`.
 #[tokio::test]
 async fn mongodb_integration_param_sort_is_bounded_by_the_candidate_set() {
-    let Some(backend) = create_backend_with_full_registry("param_sort_bounded").await else {
+    // The plan guard below needs the bounded plan, which a timed-out probe changes.
+    let Some(backend) = create_backend_with_stable_probes("param_sort_bounded").await else {
         eprintln!(
             "Skipping mongodb_integration_param_sort_is_bounded_by_the_candidate_set (requires Docker or HFS_TEST_MONGODB_URL)"
         );
@@ -14298,6 +14549,7 @@ mod bulk_submit {
     impl SubmitInputFetcher for MockFetcher {
         async fn fetch_manifest(
             &self,
+            _tenant: &helios_persistence::TenantId,
             _url: &str,
             _headers: &[(String, String)],
             _oauth: &[String],
@@ -14308,6 +14560,7 @@ mod bulk_submit {
 
         async fn open_file_stream(
             &self,
+            _tenant: &helios_persistence::TenantId,
             url: &str,
             _headers: &[(String, String)],
             _requires_access_token: bool,
@@ -14390,12 +14643,17 @@ mod bulk_submit {
         }
 
         /// Waits until this configuration has matched `additional` commands.
+        ///
+        /// The limit only stops a hung test; it is not a latency check. Callers
+        /// wait for hit after hit of a failpoint that holds each one for up to
+        /// 10 s, with backend work between hits, and a loaded CI runner
+        /// stretched one such gap past the former 10 s limit (#3029).
         pub(super) async fn wait_until_entered(&self, additional: i64) {
             self.admin
                 .run_command(doc! {
                     "waitForFailPoint": "failCommand",
                     "timesEntered": self.initial_count + additional,
-                    "maxTimeMS": 10_000_i64,
+                    "maxTimeMS": 60_000_i64,
                 })
                 .await
                 .expect("waitForFailPoint failCommand");
@@ -15860,6 +16118,21 @@ mod bulk_submit {
         .await;
     }
 
+    /// See `claim_contract::a_tenant_with_work_in_flight_waits_behind_the_others`
+    /// (#2760). The database is this test's own, so its claim queue is empty.
+    #[tokio::test]
+    async fn test_a_tenant_with_work_in_flight_waits_behind_the_others() {
+        let Some(backend) = create_backend("submit_claim_fairness").await else {
+            return;
+        };
+        claim_contract::a_tenant_with_work_in_flight_waits_behind_the_others(
+            &backend,
+            &create_tenant("claim-fairness-busy"),
+            &create_tenant("claim-fairness-other"),
+        )
+        .await;
+    }
+
     #[async_trait::async_trait]
     impl receipt_paging_contract::ReceiptFixture for MongoBackend {
         async fn seed_receipts(
@@ -16782,10 +17055,16 @@ mod bulk_submit {
                 .await
                 .unwrap()
         );
-        // A TTL later it is purged.
+        // A TTL later it is purged. The cutoff is taken after the abort: `now`
+        // was taken before the listing and the abort, and on a loaded host the
+        // abort's `updated_at` can land more than a second past it.
         assert!(
             backend
-                .purge_submission(&tenant, &abandoned, now)
+                .purge_submission(
+                    &tenant,
+                    &abandoned,
+                    chrono::Utc::now() + chrono::Duration::seconds(1)
+                )
                 .await
                 .unwrap()
         );
@@ -19530,11 +19809,17 @@ async fn seed_generation1_indexes(db: &mongodb::Database) {
 /// Generation 4: `idx_search_date_v3` replaces `idx_search_date_v2` (#1391).
 /// Generation 5: `idx_search_reference_target_v2` is added (#2394).
 /// Generation 6: `idx_search_composite_tuple_qty` (token+quantity composites).
-const CURRENT_BACKGROUND_NAMES: [&str; 11] = [
+/// Generation 7: `idx_search_date_end` (descending date sorts, #2588).
+/// Generation 8: `idx_search_quantity_high` and `idx_search_quantity_range`
+/// (quantity `Range` intervals, #2602).
+const CURRENT_BACKGROUND_NAMES: [&str; 14] = [
     "idx_search_composite_tuple_qty",
+    "idx_search_date_end",
     "idx_search_date_v3",
     "idx_search_identifier_type_v2",
     "idx_search_number_v2",
+    "idx_search_quantity_high",
+    "idx_search_quantity_range",
     "idx_search_quantity_v2",
     "idx_search_reference_target_v2",
     "idx_search_reference_v2",
@@ -19673,7 +19958,7 @@ async fn mongodb_integration_builder_fresh_database_ends_with_generation2_set() 
             .get_document("search_indexes")
             .unwrap()
             .get_i32("generation"),
-        Ok(6)
+        Ok(8)
     );
 }
 
@@ -19798,7 +20083,7 @@ async fn mongodb_integration_builder_upgrades_a_generation3_database_and_drops_d
             .get_document("search_indexes")
             .unwrap()
             .get_i32("generation"),
-        Ok(6)
+        Ok(8)
     );
 }
 
@@ -19886,7 +20171,7 @@ async fn mongodb_integration_builder_moves_contained_rows_and_drops_the_old_part
         .unwrap()
         .unwrap();
     let si = sv.get_document("search_indexes").unwrap();
-    assert_eq!(si.get_i32("generation"), Ok(6));
+    assert_eq!(si.get_i32("generation"), Ok(8));
     assert_eq!(si.get_bool("contained_rows_moved"), Ok(true));
 
     // Second boot: nothing to move, nothing to build.
@@ -20153,7 +20438,7 @@ async fn mongodb_integration_builder_second_boot_issues_no_create_indexes() {
 async fn assert_search_index_ops_are_covered(
     db: &mongodb::Database,
     search: impl std::future::Future<Output = ()>,
-    expected_index_fragment: &str,
+    expected_indexes: &[&str],
 ) {
     use futures::stream::TryStreamExt;
 
@@ -20220,8 +20505,10 @@ async fn assert_search_index_ops_are_covered(
         let mut indexes = Vec::new();
         collect_index_names(winning_plan, &mut indexes);
         assert!(
-            indexes.iter().any(|name| name == expected_index_fragment),
-            "wrong winning index: expected {expected_index_fragment}, got {indexes:?}"
+            indexes
+                .iter()
+                .any(|name| expected_indexes.contains(&name.as_str())),
+            "wrong winning index: expected one of {expected_indexes:?}, got {indexes:?}"
         );
     }
 }
@@ -20229,9 +20516,11 @@ async fn assert_search_index_ops_are_covered(
 /// #1391: date rows are ranges `[value_date, value_date_end)`, so a date
 /// search bounds `value_date`, `value_date_end`, or both. Every prefix shape
 /// (`ge`, `le` and `ne` included) and a comma list must still be a covered
-/// scan on `idx_search_date_v3`, which carries both.
+/// scan. #2601: a search bounded only on the range end (`gt`, and one arm of
+/// `ge`/`ne`) is served by `idx_search_date_end`; the others by
+/// `idx_search_date_v3`. Both carry `value_date`, `value_date_end` and the id.
 #[tokio::test]
-async fn mongodb_integration_date_range_search_is_a_covered_v3_scan() {
+async fn mongodb_integration_date_range_search_is_a_covered_date_scan() {
     let Some(backend) = create_backend_with_stable_probes("covered_date").await else {
         eprintln!("Skipping (requires Docker or HFS_TEST_MONGODB_URL)");
         return;
@@ -20260,14 +20549,18 @@ async fn mongodb_integration_date_range_search_is_a_covered_v3_scan() {
     // have two alternatives, which are sent as an `$or` at the top of the
     // filter so that each arm is a covered scan too. Comma lists ride the
     // same top-level `$or`.
-    for (value, expected) in [
-        ("gt2016-01-10", 10),
-        ("2016-01-10", 1),
-        ("eb2016-01-10", 9),
-        ("ge2016-01-10", 11),
-        ("le2016-01-10", 10),
-        ("ne2016-01-10", 19),
-        ("ge2016-01-19,lt2016-01-03", 4),
+    const DATE_INDEXES: [&str; 2] = ["idx_search_date_v3", "idx_search_date_end"];
+    for (value, expected, expected_indexes) in [
+        ("gt2016-01-10", 10, &["idx_search_date_end"][..]),
+        ("2016-01-10", 1, &["idx_search_date_v3"][..]),
+        ("eb2016-01-10", 9, &["idx_search_date_v3"][..]),
+        // `le` is start-bounded: its root `$or` stays hinted to the v3 index.
+        ("le2016-01-10", 10, &["idx_search_date_v3"][..]),
+        // `ge` and `ne` (and a comma list holding one) run unhinted: the
+        // planner picks either date index for each arm.
+        ("ge2016-01-10", 11, &DATE_INDEXES[..]),
+        ("ne2016-01-10", 19, &DATE_INDEXES[..]),
+        ("ge2016-01-19,lt2016-01-03", 4, &DATE_INDEXES[..]),
     ] {
         let values: Vec<SearchValue> = value.split(',').map(SearchValue::parse).collect();
         let q = SearchQuery::new("Observation").with_parameter(SearchParameter {
@@ -20288,10 +20581,239 @@ async fn mongodb_integration_date_range_search_is_a_covered_v3_scan() {
                 let r = backend.search(&tenant, &q).await.unwrap();
                 assert_eq!(r.resources.items.len(), expected, "date={value}");
             },
-            "idx_search_date_v3",
+            expected_indexes,
         )
         .await;
     }
+}
+
+/// #2730: both value-led quantity indexes are partial on
+/// `value_quantity_value` existing, so a group that bounds only the high end
+/// (`gt`, `ge`, `eb`) carries a non-null guard on it; `eq` states both bounds
+/// on both ends. On a selective fixture, every unhinted quantity command a
+/// search sends must win with an index scan on a quantity index (either one),
+/// and for `eq` that scan bounds one quantity field on both sides. Only the
+/// winning plans are read, never the rejected ones.
+#[tokio::test]
+async fn mongodb_integration_quantity_search_keeps_quantity_index_access() {
+    use futures::stream::TryStreamExt;
+
+    let Some(backend) = create_backend_with_stable_probes("quantity_index_access").await else {
+        eprintln!("Skipping (requires Docker or HFS_TEST_MONGODB_URL)");
+        return;
+    };
+    let tenant = create_tenant("tenant-quantity-index-access");
+    for (id, value) in [("obs-q-0", 0.0), ("obs-q-500", 500.0), ("obs-q-999", 999.0)] {
+        backend
+            .seed_create(
+                &tenant,
+                "Observation",
+                json!({
+                    "resourceType": "Observation", "id": id, "status": "final",
+                    "code": { "coding": [{ "system": "http://loinc.org", "code": "29463-7" }] },
+                    "valueQuantity": {
+                        "value": value, "unit": "kg",
+                        "system": "http://unitsofmeasure.org", "code": "kg"
+                    }
+                }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let db = raw_test_client(&backend.config().connection_string)
+        .await
+        .unwrap()
+        .database(&backend.config().database_name);
+    // 20,000 point rows over 1,000 distinct values, 20 per value, so each
+    // search below matches about 0.1% of the parameter's rows. The synthetic
+    // ids are not live resources: they drop out at the resource fetch.
+    let synthetic: Vec<Document> = (0..20_000_i32)
+        .map(|n| {
+            let value = f64::from(n % 1000);
+            doc! {
+                "tenant_id": tenant.tenant_id().as_str(),
+                "resource_type": "Observation",
+                "resource_id": format!("syn-q-{n}"),
+                "param_name": "value-quantity",
+                "param_url": "http://hl7.org/fhir/SearchParameter/Observation-value-quantity",
+                "value_quantity_value": value,
+                "value_quantity_high": value,
+                "value_quantity_unit": "kg",
+                "value_quantity_system": "http://unitsofmeasure.org",
+            }
+        })
+        .collect();
+    db.collection::<Document>("search_index")
+        .insert_many(synthetic)
+        .await
+        .expect("failed to insert synthetic search_index quantity rows");
+    let build_info = db.run_command(doc! { "buildInfo": 1_i32 }).await.unwrap();
+    let version = build_info.get_str("version").unwrap_or("unknown");
+    eprintln!("quantity index access: MongoDB {version}");
+
+    for (value, expected, two_sided) in [
+        ("gt998", "obs-q-999", false),
+        ("ge999", "obs-q-999", false),
+        ("eb1", "obs-q-0", false),
+        ("eq500", "obs-q-500", true),
+    ] {
+        let q = SearchQuery::new("Observation").with_parameter(SearchParameter {
+            name: "value-quantity".into(),
+            param_type: SearchParamType::Quantity,
+            modifier: None,
+            values: vec![SearchValue::parse(value)],
+            chain: vec![],
+            components: vec![],
+        });
+        // Results first, so a server that refuses profiling still checks them.
+        let ids: Vec<String> = backend
+            .search(&tenant, &q)
+            .await
+            .unwrap()
+            .resources
+            .items
+            .iter()
+            .map(|r| r.id().to_string())
+            .collect();
+        assert_eq!(ids, vec![expected.to_string()], "value-quantity={value}");
+
+        let _ = db.run_command(doc! { "profile": 0_i32 }).await;
+        let _ = db.collection::<Document>("system.profile").drop().await;
+        if db.run_command(doc! { "profile": 2_i32 }).await.is_err() {
+            eprintln!("Skipping quantity winning-plan assertions: profiling not permitted");
+            return;
+        }
+        backend.search(&tenant, &q).await.unwrap();
+        let _ = db.run_command(doc! { "profile": 0_i32 }).await;
+        let ns = format!("{}.search_index", db.name());
+        let ops: Vec<Document> = db
+            .collection::<Document>("system.profile")
+            .find(doc! { "ns": &ns, "op": { "$in": ["query", "command"] } })
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut checked = 0;
+        for op in &ops {
+            let command = op
+                .get_document("command")
+                .expect("profile must include command");
+            let explainable = ["find", "aggregate", "distinct"]
+                .into_iter()
+                .any(|name| command.contains_key(name));
+            if !explainable
+                || command.contains_key("hint")
+                || !command.to_string().contains("value_quantity_")
+            {
+                continue;
+            }
+            let explain = db
+                .run_command(doc! {
+                    "explain": command_for_explain(command), "verbosity": "queryPlanner",
+                })
+                .await
+                .expect("explain captured quantity command");
+            for plan in winning_plans(&explain) {
+                let mut scans = Vec::new();
+                plan_ixscans(plan, &mut scans);
+                scans.retain(|scan| {
+                    matches!(
+                        scan.get_str("indexName"),
+                        Ok("idx_search_quantity_v2" | "idx_search_quantity_high")
+                    )
+                });
+                assert!(
+                    !scans.is_empty(),
+                    "{value} (MongoDB {version}): winning plan has no quantity IXSCAN: {plan:?}"
+                );
+                if two_sided {
+                    assert!(
+                        scans.iter().any(|scan| bounds_both_sides(scan)),
+                        "{value} (MongoDB {version}): no quantity field is bounded on both \
+                         sides: {plan:?}"
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "{value}: no unhinted quantity command on {ns} was profiled: {ops:?}"
+        );
+    }
+}
+
+/// The winning plans of one explain reply: `queryPlanner.winningPlan` of the
+/// command's source (an aggregate's `$cursor` stage, or the reply itself), or
+/// each shard's winning plan on a sharded cluster. Rejected plans are never
+/// read. The slot-based engine nests the plan tree under `queryPlan`.
+fn winning_plans(explain: &Document) -> Vec<&Document> {
+    if let Ok(shards) = explain.get_document("shards") {
+        return shards
+            .values()
+            .filter_map(Bson::as_document)
+            .flat_map(winning_plans)
+            .collect();
+    }
+    let source = explain
+        .get_array("stages")
+        .ok()
+        .and_then(|stages| {
+            stages
+                .iter()
+                .find_map(|stage| stage.as_document()?.get_document("$cursor").ok())
+        })
+        .unwrap_or(explain);
+    let winning = source
+        .get_document("queryPlanner")
+        .and_then(|planner| planner.get_document("winningPlan"))
+        .unwrap_or_else(|e| panic!("explain has no winningPlan: {e}: {explain:?}"));
+    let plans: Vec<&Document> = match winning.get_array("shards") {
+        Ok(shards) => shards
+            .iter()
+            .filter_map(|shard| shard.as_document()?.get_document("winningPlan").ok())
+            .collect(),
+        Err(_) => vec![winning],
+    };
+    plans
+        .into_iter()
+        .map(|plan| plan.get_document("queryPlan").unwrap_or(plan))
+        .collect()
+}
+
+/// The `IXSCAN` stages of one winning plan tree, following only its
+/// `inputStage`/`inputStages` children.
+fn plan_ixscans<'a>(plan: &'a Document, out: &mut Vec<&'a Document>) {
+    if plan.get_str("stage") == Ok("IXSCAN") {
+        out.push(plan);
+    }
+    if let Ok(input) = plan.get_document("inputStage") {
+        plan_ixscans(input, out);
+    }
+    if let Ok(inputs) = plan.get_array("inputStages") {
+        for input in inputs.iter().filter_map(Bson::as_document) {
+            plan_ixscans(input, out);
+        }
+    }
+}
+
+/// Whether an `IXSCAN` bounds a quantity field by one interval with two finite
+/// ends, such as `[499.5, 500.5)`.
+fn bounds_both_sides(scan: &Document) -> bool {
+    let Ok(bounds) = scan.get_document("indexBounds") else {
+        return false;
+    };
+    ["value_quantity_value", "value_quantity_high"]
+        .into_iter()
+        .any(|field| {
+            matches!(
+                bounds.get_array(field).map(Vec::as_slice),
+                Ok([Bson::String(interval)])
+                    if !["inf", "MinKey", "MaxKey"].iter().any(|open| interval.contains(open))
+            )
+        })
 }
 
 /// The ids a `date` search returns, sorted; each inner list is one occurrence
@@ -20522,7 +21044,7 @@ async fn mongodb_integration_bare_token_search_is_a_covered_v2_scan() {
             let r = backend.search(&tenant, &q).await.unwrap();
             assert_eq!(r.resources.items.len(), 10);
         },
-        "idx_search_token_v2",
+        &["idx_search_token_v2"],
     )
     .await;
 }
@@ -20574,7 +21096,7 @@ async fn mongodb_integration_missing_false_search_is_a_covered_v2_scan() {
             let r = backend.search(&tenant, &q).await.unwrap();
             assert_eq!(r.resources.items.len(), 10);
         },
-        "idx_search_token_v2",
+        &["idx_search_token_v2"],
     )
     .await;
 }
@@ -23690,7 +24212,7 @@ async fn mongodb_selective_reference_search_uses_existing_ordered_index() {
             assert_eq!(result.resources.items.len(), 1);
             assert_eq!(result.resources.items[0].id(), "o19");
         },
-        "idx_search_reference_v2",
+        &["idx_search_reference_v2"],
     )
     .await;
 }
@@ -23912,9 +24434,9 @@ async fn mongodb_predicate_plans_preserve_dates_live_scope_and_cursor_pages() {
                     };
                     let expected_total = (total_mode != TotalMode::None).then_some(expected_count);
                     expected.sort();
-                    if sort != "_id" {
+                    if sort != "_id" && sort != "_lastUpdated" {
                         expected.reverse();
-                    } // Timestamp ties use descending ID.
+                    } // Timestamp ties follow the sort direction (ID ascending for `_lastUpdated`).
                     let mut request = query.clone();
                     let mut pages = Vec::new();
                     let mut previous = loop {
@@ -25318,6 +25840,11 @@ mod composite_plan;
 #[path = "mongodb/composite_tuple.rs"]
 mod composite_tuple;
 
+/// #2233: the batched candidate consumer through every caller, above three
+/// 4,096-id batches, on the default and on a one-connection pool.
+#[path = "mongodb/batch_consumer.rs"]
+mod batch_consumer;
+
 /// #2254: searches and view runs restricted to one stored FHIR version. The
 /// same type is stored under R4 and R5, so both features are needed.
 #[cfg(all(feature = "R4", feature = "R5"))]
@@ -25408,6 +25935,19 @@ mongodb_bundle_identity_test!(
 
 #[path = "mongodb/missing_index.rs"]
 mod missing_index;
+
+/// #2233: characterization net of `:missing=true` totals and pages.
+#[path = "mongodb/missing_equivalence.rs"]
+mod missing_equivalence;
+
+/// #2233: `explain` of the two counts that make up a `:missing=true` total.
+#[path = "mongodb/missing_split_plans.rs"]
+mod missing_split_plans;
+
+/// #2233 Stage 2: net of exact totals that mix `:missing=true` with `:not`,
+/// `:missing=false`, an unsupported `:missing` and resource-level conditions.
+#[path = "mongodb/missing_mixed_net.rs"]
+mod missing_mixed_net;
 
 /// #2006: write, storage and cache cost of `missing_params` metadata.
 #[path = "mongodb/missing_params_cost_bench.rs"]

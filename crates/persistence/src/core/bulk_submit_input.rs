@@ -14,6 +14,7 @@ use tokio::io::AsyncBufRead;
 use crate::core::bulk_export::ExportJobId;
 use crate::core::bulk_submit::SubmissionId;
 use crate::error::StorageResult;
+use crate::tenant::TenantId;
 
 /// A single file entry in a fetched Bulk Export Manifest (`output` / `deleted`).
 #[derive(Debug, Clone, Deserialize)]
@@ -30,20 +31,112 @@ pub struct RemoteFile {
 
 /// A Bulk Export Manifest fetched from a Data Provider's `manifestUrl`.
 ///
-/// Parsed leniently (all fields default) so that provider-specific extensions or
-/// omitted optional fields do not fail the fetch.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// Parsed leniently, so that provider-specific extensions or omitted optional
+/// fields do not fail the fetch, except for `output`: the manifest requires
+/// it, and without it any JSON object a URL answered would pass as a manifest
+/// with no files and complete the submission empty. Only a JSON object is a
+/// manifest: the derived deserializer would also take an array as the fields
+/// in declaration order, so `[false,[]]` would pass as one.
+#[derive(Debug, Clone, Default)]
 pub struct RemoteManifest {
     /// Whether the referenced files require an OAuth bearer token to download.
-    #[serde(rename = "requiresAccessToken", default)]
     pub requires_access_token: bool,
     /// Files containing resources to ingest (create/update).
-    #[serde(default)]
     pub output: Vec<RemoteFile>,
     /// Files containing transaction Bundles describing resources to delete.
-    #[serde(default)]
     pub deleted: Vec<RemoteFile>,
 }
+
+impl<'de> Deserialize<'de> for RemoteManifest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(rename = "requiresAccessToken", default)]
+            requires_access_token: bool,
+            output: Vec<RemoteFile>,
+            #[serde(default)]
+            deleted: Vec<RemoteFile>,
+        }
+
+        struct ObjectOnly;
+
+        impl<'de> serde::de::Visitor<'de> for ObjectOnly {
+            type Value = Fields;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Bulk Export manifest object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Fields, A::Error> {
+                Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+
+        let fields = deserializer.deserialize_map(ObjectOnly)?;
+        Ok(Self {
+            requires_access_token: fields.requires_access_token,
+            output: fields.output,
+            deleted: fields.deleted,
+        })
+    }
+}
+
+/// Why a [`FileTokenProvider`] attached no bearer token to a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileTokenError {
+    /// The OAuth metadata URL, or the token endpoint it names, is outside the
+    /// providers the operator trusts; no client assertion was presented.
+    UntrustedProvider {
+        /// The metadata URL or token endpoint, reduced to its origin.
+        origin: String,
+    },
+    /// The request's destination is neither the token endpoint's origin nor a
+    /// trusted provider origin, so the token obtained there was withheld.
+    UntrustedDestination {
+        /// Origin of the URL the request was for.
+        destination: String,
+        /// Origin of the token endpoint that issued the token.
+        token_origin: String,
+    },
+    /// The Data Provider at `origin` is not mapped to the submission's
+    /// tenant (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`), so HFS does not spend its
+    /// outbound client identity there on that tenant's behalf.
+    UnboundProvider {
+        /// The metadata URL or token endpoint, reduced to its origin.
+        origin: String,
+        /// The tenant the submission belongs to.
+        tenant: String,
+    },
+    /// Discovery or the token request did not yield a token.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for FileTokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UntrustedProvider { origin } => write!(
+                f,
+                "{origin} is not a trusted bulk-submit provider (HFS_BULK_SUBMIT_TRUSTED_PROVIDERS)"
+            ),
+            Self::UntrustedDestination {
+                destination,
+                token_origin,
+            } => write!(
+                f,
+                "the token is withheld from {destination}: it is not the token endpoint's origin \
+                 ({token_origin}) and HFS_BULK_SUBMIT_TRUSTED_PROVIDERS does not list it"
+            ),
+            Self::UnboundProvider { origin, tenant } => write!(
+                f,
+                "{origin} is not a Data Provider of tenant '{tenant}': map it in \
+                 HFS_BULK_SUBMIT_PROVIDER_TENANTS ({origin}={tenant})"
+            ),
+            Self::Unavailable(reason) => write!(f, "no token could be obtained: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for FileTokenError {}
 
 /// Optional hook for acquiring an OAuth bearer token to fetch protected files.
 ///
@@ -53,9 +146,24 @@ pub struct RemoteManifest {
 /// operation scope (see the spec's file-retrieval authorization rule).
 #[async_trait]
 pub trait FileTokenProvider: Send + Sync {
-    /// Returns a bearer token (without the `Bearer ` prefix) for the given OAuth
-    /// metadata endpoints and scope, or `None` if a token cannot be obtained.
-    async fn token(&self, oauth_metadata_urls: &[String], scope: &str) -> Option<String>;
+    /// Returns a bearer token (without the `Bearer ` prefix) for a request to
+    /// `destination`, obtained through the given OAuth metadata endpoints with
+    /// `scope`.
+    ///
+    /// The metadata URLs and the destination both come from the submitter, so
+    /// the implementation decides whether the token may be presented to that
+    /// destination at all: a token minted at one provider's endpoint must not
+    /// travel to a host the submitter chose. `tenant` is the tenant the
+    /// submission belongs to: HFS uses its outbound identity only at a
+    /// provider the operator mapped to that tenant, and a token obtained for
+    /// one tenant is never served to another.
+    async fn token(
+        &self,
+        tenant: &TenantId,
+        oauth_metadata_urls: &[String],
+        scope: &str,
+        destination: &str,
+    ) -> Result<String, FileTokenError>;
 }
 
 /// Fetches the remote manifest and streams the NDJSON files it references.
@@ -67,8 +175,13 @@ pub trait SubmitInputFetcher: Send + Sync {
     /// `encryption_key` carries the `fileEncryptionKey` descriptor: the submit
     /// spec has the Data Provider encrypt the manifest as well as the files it
     /// lists, so implementations decrypt the response before parsing it.
+    ///
+    /// `tenant` is the tenant the submission belongs to, the one any token
+    /// is obtained for (see [`FileTokenProvider::token`]); the same holds for
+    /// the other methods.
     async fn fetch_manifest(
         &self,
+        tenant: &TenantId,
         url: &str,
         request_headers: &[(String, String)],
         oauth_metadata_urls: &[String],
@@ -87,6 +200,7 @@ pub trait SubmitInputFetcher: Send + Sync {
     /// `fileEncryptionKey` descriptor for JWE-encrypted files.
     async fn open_file_stream(
         &self,
+        tenant: &TenantId,
         url: &str,
         request_headers: &[(String, String)],
         requires_access_token: bool,
@@ -106,6 +220,7 @@ pub trait SubmitInputFetcher: Send + Sync {
     /// to lazy accumulation.
     async fn file_size(
         &self,
+        _tenant: &TenantId,
         _url: &str,
         _request_headers: &[(String, String)],
         _requires_access_token: bool,
@@ -199,6 +314,33 @@ pub fn submission_output_job_id(id: &SubmissionId) -> ExportJobId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manifest_needs_an_output_array() {
+        assert!(serde_json::from_str::<RemoteManifest>(r#"{"status":"ok"}"#).is_err());
+        // An array is not read as the fields in order.
+        for body in ["[false,[]]", "[false,[],[]]", "[[]]", "[]", "null", "\"x\""] {
+            assert!(
+                serde_json::from_str::<RemoteManifest>(body).is_err(),
+                "{body}"
+            );
+        }
+        let full: RemoteManifest = serde_json::from_str(
+            r#"{"transactionTime":"2026-01-01T00:00:00Z","request":"https://p/$export",
+                "requiresAccessToken":true,"error":[],"extension":{"x":1},
+                "output":[{"type":"Patient","url":"https://p/a.ndjson","count":2}],
+                "deleted":[{"url":"https://p/d.ndjson"}]}"#,
+        )
+        .unwrap();
+        assert!(full.requires_access_token);
+        assert_eq!(full.output[0].url, "https://p/a.ndjson");
+        assert_eq!(full.output[0].count, Some(2));
+        assert_eq!(full.deleted.len(), 1);
+        let empty: RemoteManifest = serde_json::from_str(r#"{"output":[]}"#).unwrap();
+        assert!(empty.output.is_empty());
+        assert!(empty.deleted.is_empty());
+        assert!(!empty.requires_access_token);
+    }
 
     #[test]
     fn redact_urls_in_rewrites_every_embedded_url() {

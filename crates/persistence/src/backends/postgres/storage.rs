@@ -35,7 +35,7 @@ use crate::search::reindex::{ReindexIdRange, ReindexSource, ReindexTarget, Resou
 use crate::tenant::{Operation, TenantContext};
 use crate::types::Pagination;
 use crate::types::SearchQuery;
-use crate::types::{CursorValue, Page, PageCursor, PageInfo, StoredResource};
+use crate::types::{CursorValue, Page, PageCursor, PageInfo, StoredResource, merge_update_meta};
 
 use super::PostgresBackend;
 use super::bundle_lock_plan::{BundleLockMode, MAX_BUNDLE_LOCK_KEYS, plan_bundle_locks};
@@ -1504,7 +1504,9 @@ impl ResourceStorage for PostgresBackend {
             "Creating SofRunner"
         );
         Some(std::sync::Arc::new(
-            PgInDbRunner::new(self.pool()).with_fhir_version(fhir_version),
+            PgInDbRunner::new(self.pool())
+                .with_fhir_version(fhir_version)
+                .with_stored_views(self.stored_views.clone()),
         ))
     }
 
@@ -1793,170 +1795,19 @@ impl ResourceStorage for PostgresBackend {
         current: &StoredResource,
         resource: Value,
     ) -> StorageResult<StoredResource> {
-        let resource_type = current.resource_type();
-        tenant.check_permission(Operation::Update, resource_type)?;
-
-        let mut client = self.guarded_client().await?;
-        let tenant_id = tenant.tenant_id().as_str();
-        let id = current.id();
-
-        // The expected version is `current`'s, and the UPDATE below only matches a
-        // row that still carries it — so the new version follows from what the
-        // caller already read, with no round trip to ask what is stored.
-        let expected_version = current.version_id().to_string();
-        let new_version: u64 = expected_version.parse().unwrap_or(0) + 1;
-        let new_version_str = new_version.to_string();
-
-        // Ensure the resource has correct type and id
+        // Tags and security labels the update leaves out are kept (#2562).
         let mut resource = resource;
-        if let Some(obj) = resource.as_object_mut() {
-            obj.insert(
-                "resourceType".to_string(),
-                Value::String(resource_type.to_string()),
-            );
-            obj.insert("id".to_string(), Value::String(id.to_string()));
-        }
+        merge_update_meta(current.content(), &mut resource);
+        self.store_update(tenant, current, resource).await
+    }
 
-        let now = Utc::now();
-        let fhir_version_str = current.fhir_version().as_mime_param();
-
-        // Version check, update and history row in one statement. The check used
-        // to be a separate `SELECT` — a round trip on every update, and a
-        // check-then-act besides: a concurrent writer could bump the version in
-        // between and this update would overwrite it while reporting success.
-        // Folding the expected version into the `WHERE` makes the two atomic.
-        //
-        // Zero rows means the update matched nothing; which of the two reasons it
-        // was costs a query, but only on the path that is already failing.
-        //
-        // Guarded foreground update: one transaction holds the advisory write
-        // lock, the resource/history write, and the search/FTS index writes.
-        // `SearchParameter` takes the exclusive tenant gate; every other type
-        // takes the shared gate plus its own resource key.
-        let transaction = client
-            .transaction()
-            .await
-            .map_err(|e| internal_error(format!("Failed to begin update: {e}")))?;
-        let write_result: StorageResult<()> = async {
-            if resource_type == "SearchParameter" {
-                acquire_exclusive_write_gate(&transaction, tenant_id).await?;
-            } else {
-                acquire_shared_write_locks(&transaction, tenant_id, &[(resource_type, id)]).await?;
-            }
-            let updated = execute_cached(
-                &transaction,
-                "WITH upd AS (
-                     UPDATE resources SET version_id = $1, data = $2, last_updated = $3
-                     WHERE tenant_id = $4 AND resource_type = $5 AND id = $6
-                       AND is_deleted = FALSE AND version_id = $7
-                     RETURNING tenant_id, resource_type, id, version_id, data, last_updated, is_deleted
-                 )
-                 INSERT INTO resource_history (tenant_id, resource_type, id, version_id, data, last_updated, is_deleted, fhir_version)
-                 SELECT tenant_id, resource_type, id, version_id, data, last_updated, is_deleted, $8 FROM upd",
-                &[
-                    &new_version_str,
-                    &resource,
-                    &now,
-                    &tenant_id,
-                    &resource_type,
-                    &id,
-                    &expected_version,
-                    &fhir_version_str,
-                ],
-            )
-            .await
-            .map_err(|e| internal_error(format!("Failed to update resource: {}", e)))?;
-
-            if updated == 0 {
-                let actual = transaction
-                    .query_opt(
-                        "SELECT version_id FROM resources
-                     WHERE tenant_id = $1 AND resource_type = $2 AND id = $3 AND is_deleted = FALSE",
-                        &[&tenant_id, &resource_type, &id],
-                    )
-                    .await
-                    .map_err(|e| internal_error(format!("Failed to get current version: {}", e)))?;
-
-                return match actual {
-                    Some(row) => Err(StorageError::Concurrency(
-                        ConcurrencyError::VersionConflict {
-                            resource_type: resource_type.to_string(),
-                            id: id.to_string(),
-                            expected_version,
-                            actual_version: row.get::<_, String>(0),
-                        },
-                    )),
-                    None => Err(StorageError::Resource(ResourceError::NotFound {
-                        resource_type: resource_type.to_string(),
-                        id: id.to_string(),
-                    })),
-                };
-            }
-
-            // Re-index the resource. `Replace` clears the old `search_index` rows
-            // inside the same statement that writes the new ones — the clearing
-            // `DELETE` used to be a `delete_search_index` call of its own here, i.e.
-            // a second statement and a second round trip binding the same three
-            // parameters. The `resource_fts` row stays either way:
-            // `index_fts_content_guarded` upserts over it on the same connection.
-            let extractor = self
-                .write_extractor(
-                    &transaction,
-                    tenant_id,
-                    !self.is_search_offloaded(),
-                    resource_type == "SearchParameter",
-                )
-                .await?;
-            self.index_resource_guarded(
-                &transaction,
-                &extractor,
-                tenant_id,
-                resource_type,
-                id,
-                now,
-                IndexWrite::Replace,
-                &resource,
-            )
-            .await
-        }
-        .await;
-        match write_result {
-            Ok(()) => {
-                transaction
-                    .commit()
-                    .await
-                    .map_err(|e| internal_error(format!("Failed to commit update: {e}")))?;
-                client.mark_settled();
-            }
-            Err(error) => {
-                transaction
-                    .rollback()
-                    .await
-                    .map_err(|e| internal_error(format!("Failed to rollback update: {e}")))?;
-                client.mark_settled();
-                return Err(error);
-            }
-        }
-        drop(client);
-
-        // A SearchParameter write invalidates the tenant overlays.
-        if resource_type == "SearchParameter" {
-            if let Err(e) = self.reload_stored_cache().await {
-                tracing::warn!("SearchParameter cache reload failed: {e}");
-            }
-        }
-
-        Ok(StoredResource::from_storage(
-            resource_type,
-            id,
-            new_version_str,
-            tenant.tenant_id().clone(),
-            resource,
-            now,
-            now,
-            None,
-            current.fhir_version(),
-        ))
+    async fn update_verbatim(
+        &self,
+        tenant: &TenantContext,
+        current: &StoredResource,
+        resource: Value,
+    ) -> StorageResult<StoredResource> {
+        self.store_update(tenant, current, resource).await
     }
 
     async fn delete(
@@ -2547,6 +2398,185 @@ impl ResourceStorage for PostgresBackend {
             );
         }
         Ok(removed.max(0) as u64)
+    }
+}
+
+impl PostgresBackend {
+    /// Stores `resource` as the next version of `current`, exactly as given.
+    ///
+    /// The body of both [`ResourceStorage::update`] (which merges `current`'s
+    /// tags and security labels in first, #2562) and
+    /// [`ResourceStorage::update_verbatim`].
+    async fn store_update(
+        &self,
+        tenant: &TenantContext,
+        current: &StoredResource,
+        resource: Value,
+    ) -> StorageResult<StoredResource> {
+        let resource_type = current.resource_type();
+        tenant.check_permission(Operation::Update, resource_type)?;
+
+        let mut client = self.guarded_client().await?;
+        let tenant_id = tenant.tenant_id().as_str();
+        let id = current.id();
+
+        // The expected version is `current`'s, and the UPDATE below only matches a
+        // row that still carries it — so the new version follows from what the
+        // caller already read, with no round trip to ask what is stored.
+        let expected_version = current.version_id().to_string();
+        let new_version: u64 = expected_version.parse().unwrap_or(0) + 1;
+        let new_version_str = new_version.to_string();
+
+        // Ensure the resource has correct type and id
+        let mut resource = resource;
+        if let Some(obj) = resource.as_object_mut() {
+            obj.insert(
+                "resourceType".to_string(),
+                Value::String(resource_type.to_string()),
+            );
+            obj.insert("id".to_string(), Value::String(id.to_string()));
+        }
+
+        let now = Utc::now();
+        let fhir_version_str = current.fhir_version().as_mime_param();
+
+        // Version check, update and history row in one statement. The check used
+        // to be a separate `SELECT` — a round trip on every update, and a
+        // check-then-act besides: a concurrent writer could bump the version in
+        // between and this update would overwrite it while reporting success.
+        // Folding the expected version into the `WHERE` makes the two atomic.
+        //
+        // Zero rows means the update matched nothing; which of the two reasons it
+        // was costs a query, but only on the path that is already failing.
+        //
+        // Guarded foreground update: one transaction holds the advisory write
+        // lock, the resource/history write, and the search/FTS index writes.
+        // `SearchParameter` takes the exclusive tenant gate; every other type
+        // takes the shared gate plus its own resource key.
+        let transaction = client
+            .transaction()
+            .await
+            .map_err(|e| internal_error(format!("Failed to begin update: {e}")))?;
+        let write_result: StorageResult<()> = async {
+            if resource_type == "SearchParameter" {
+                acquire_exclusive_write_gate(&transaction, tenant_id).await?;
+            } else {
+                acquire_shared_write_locks(&transaction, tenant_id, &[(resource_type, id)]).await?;
+            }
+            let updated = execute_cached(
+                &transaction,
+                "WITH upd AS (
+                     UPDATE resources SET version_id = $1, data = $2, last_updated = $3
+                     WHERE tenant_id = $4 AND resource_type = $5 AND id = $6
+                       AND is_deleted = FALSE AND version_id = $7
+                     RETURNING tenant_id, resource_type, id, version_id, data, last_updated, is_deleted
+                 )
+                 INSERT INTO resource_history (tenant_id, resource_type, id, version_id, data, last_updated, is_deleted, fhir_version)
+                 SELECT tenant_id, resource_type, id, version_id, data, last_updated, is_deleted, $8 FROM upd",
+                &[
+                    &new_version_str,
+                    &resource,
+                    &now,
+                    &tenant_id,
+                    &resource_type,
+                    &id,
+                    &expected_version,
+                    &fhir_version_str,
+                ],
+            )
+            .await
+            .map_err(|e| internal_error(format!("Failed to update resource: {}", e)))?;
+
+            if updated == 0 {
+                let actual = transaction
+                    .query_opt(
+                        "SELECT version_id FROM resources
+                     WHERE tenant_id = $1 AND resource_type = $2 AND id = $3 AND is_deleted = FALSE",
+                        &[&tenant_id, &resource_type, &id],
+                    )
+                    .await
+                    .map_err(|e| internal_error(format!("Failed to get current version: {}", e)))?;
+
+                return match actual {
+                    Some(row) => Err(StorageError::Concurrency(
+                        ConcurrencyError::VersionConflict {
+                            resource_type: resource_type.to_string(),
+                            id: id.to_string(),
+                            expected_version,
+                            actual_version: row.get::<_, String>(0),
+                        },
+                    )),
+                    None => Err(StorageError::Resource(ResourceError::NotFound {
+                        resource_type: resource_type.to_string(),
+                        id: id.to_string(),
+                    })),
+                };
+            }
+
+            // Re-index the resource. `Replace` clears the old `search_index` rows
+            // inside the same statement that writes the new ones — the clearing
+            // `DELETE` used to be a `delete_search_index` call of its own here, i.e.
+            // a second statement and a second round trip binding the same three
+            // parameters. The `resource_fts` row stays either way:
+            // `index_fts_content_guarded` upserts over it on the same connection.
+            let extractor = self
+                .write_extractor(
+                    &transaction,
+                    tenant_id,
+                    !self.is_search_offloaded(),
+                    resource_type == "SearchParameter",
+                )
+                .await?;
+            self.index_resource_guarded(
+                &transaction,
+                &extractor,
+                tenant_id,
+                resource_type,
+                id,
+                now,
+                IndexWrite::Replace,
+                &resource,
+            )
+            .await
+        }
+        .await;
+        match write_result {
+            Ok(()) => {
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|e| internal_error(format!("Failed to commit update: {e}")))?;
+                client.mark_settled();
+            }
+            Err(error) => {
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|e| internal_error(format!("Failed to rollback update: {e}")))?;
+                client.mark_settled();
+                return Err(error);
+            }
+        }
+        drop(client);
+
+        // A SearchParameter write invalidates the tenant overlays.
+        if resource_type == "SearchParameter" {
+            if let Err(e) = self.reload_stored_cache().await {
+                tracing::warn!("SearchParameter cache reload failed: {e}");
+            }
+        }
+
+        Ok(StoredResource::from_storage(
+            resource_type,
+            id,
+            new_version_str,
+            tenant.tenant_id().clone(),
+            resource,
+            now,
+            now,
+            None,
+            current.fhir_version(),
+        ))
     }
 }
 
@@ -9990,8 +10020,12 @@ mod count_by_tenant_ownership_tests {
             data_dir: Some(data_dir),
             ..Default::default()
         };
+        // Migrate under the default statement timeout, not the short one
+        // under test: on a loaded runner a migration statement (the v7->v8
+        // backfill) can outlast 1.5 s and fail setup (#3003).
         let schema_backend = PostgresBackend::new(PostgresConfig {
             max_connections: 5,
+            statement_timeout_ms: PostgresConfig::default().statement_timeout_ms,
             ..config.clone()
         })
         .await
@@ -10356,6 +10390,18 @@ mod count_by_tenant_ownership_tests {
         );
     }
 
+    /// The general `statement_timeout` of the count-budget tests below. It is
+    /// far above [`BUDGET_CEILING`], so a count that ended inside the ceiling
+    /// was ended by its budget and not by this timeout, however slow the
+    /// runner is. A shared CI runner has taken 10.5 s to finish a count with
+    /// a 1 s budget.
+    const GENERAL_TIMEOUT_MS: u64 = 120_000;
+    /// `GENERAL_TIMEOUT_MS` as `SHOW statement_timeout` reports it.
+    const GENERAL_TIMEOUT_SHOWN: &str = "2min";
+    /// The most a budgeted count may take, or an abandoned one may hold its
+    /// session, before the test decides the budget did not end it.
+    const BUDGET_CEILING: Duration = Duration::from_secs(60);
+
     /// The session's own `statement_timeout`, as `SHOW` reports it.
     async fn session_statement_timeout(client: &deadpool_postgres::Client) -> String {
         client
@@ -10371,7 +10417,7 @@ mod count_by_tenant_ownership_tests {
     /// general timeout, and runs a statement longer than the budget.
     #[tokio::test]
     async fn count_budget_ends_a_blocked_count_without_leaking_to_the_session() {
-        let (backend, dbname) = isolated_with_budget(1, 30_000, 1_000).await;
+        let (backend, dbname) = isolated_with_budget(1, GENERAL_TIMEOUT_MS, 1_000).await;
         let observer = raw(&dbname).await;
         let blocker = raw(&dbname).await;
         let blocker_pid = block_resources(&blocker).await;
@@ -10383,7 +10429,9 @@ mod count_by_tenant_ownership_tests {
             .await
             .expect_err("count must hit its budget");
         let elapsed = started.elapsed();
-        println!("count budget 1000 ms (general 30000 ms) ended the count after {elapsed:?}");
+        println!(
+            "count budget 1000 ms (general {GENERAL_TIMEOUT_MS} ms) ended the count after {elapsed:?}"
+        );
         match &error {
             StorageError::Backend(BackendError::Timeout {
                 backend_name,
@@ -10398,8 +10446,8 @@ mod count_by_tenant_ownership_tests {
             other => panic!("the budget is a Timeout, got {other:?}"),
         }
         assert!(
-            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(10),
-            "the count budget, not the 30 s session timeout, ended it: {elapsed:?}"
+            elapsed >= Duration::from_millis(900) && elapsed < BUDGET_CEILING,
+            "the count budget, not the general session timeout, ended it: {elapsed:?}"
         );
 
         let client = timeout(NOT_HANDED_OUT, backend.get_client())
@@ -10409,7 +10457,10 @@ mod count_by_tenant_ownership_tests {
         assert_eq!(checkout_pid(&client).await, pid);
         let (state, _, _) = activity(&observer, pid).await.expect("session kept");
         assert_eq!(state, "idle", "the count's transaction was closed");
-        assert_eq!(session_statement_timeout(&client).await, "30s");
+        assert_eq!(
+            session_statement_timeout(&client).await,
+            GENERAL_TIMEOUT_SHOWN
+        );
         client
             .batch_execute("SELECT pg_sleep(1.5)")
             .await
@@ -10431,7 +10482,7 @@ mod count_by_tenant_ownership_tests {
     /// transaction and with its general timeout, while the lock is still held.
     #[tokio::test]
     async fn count_budget_settles_an_abandoned_count_before_reuse() {
-        let (backend, dbname) = isolated_with_budget(1, 30_000, 2_000).await;
+        let (backend, dbname) = isolated_with_budget(1, GENERAL_TIMEOUT_MS, 2_000).await;
         let observer = raw(&dbname).await;
         let blocker = raw(&dbname).await;
         let blocker_pid = block_resources(&blocker).await;
@@ -10448,14 +10499,17 @@ mod count_by_tenant_ownership_tests {
             timeout(NOT_HANDED_OUT, backend.get_client()).await.is_err(),
             "busy session handed out before its budget expired"
         );
-        let client = timeout(Duration::from_secs(10), backend.get_client())
+        let client = timeout(BUDGET_CEILING, backend.get_client())
             .await
             .expect("the budget settles the abandoned count")
             .expect("checkout");
         assert_eq!(checkout_pid(&client).await, count_pid);
         let (state, _, _) = activity(&observer, count_pid).await.expect("session kept");
         assert_eq!(state, "idle");
-        assert_eq!(session_statement_timeout(&client).await, "30s");
+        assert_eq!(
+            session_statement_timeout(&client).await,
+            GENERAL_TIMEOUT_SHOWN
+        );
         let (state, _, _) = activity(&observer, blocker_pid).await.expect("blocker");
         assert_eq!(state, "idle in transaction", "the lock was never released");
         drop(client);

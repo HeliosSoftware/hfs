@@ -697,6 +697,16 @@ mod date_precision_suite;
 #[path = "search/date_period_suite.rs"]
 mod date_period_suite;
 
+/// The backend-agnostic suite for `instant` targets (#2962). Same `#[path]`
+/// arrangement.
+#[path = "search/date_instant_suite.rs"]
+mod date_instant_suite;
+
+/// The backend-agnostic suite for quantity `Range` targets (#2602).
+/// Same `#[path]` arrangement.
+#[path = "search/quantity_range_suite.rs"]
+mod quantity_range_suite;
+
 /// The backend-agnostic suite for where `_sort` puts a missing value (#1606).
 /// Same `#[path]` arrangement.
 #[path = "search/sort_missing_suite.rs"]
@@ -735,6 +745,11 @@ mod numeric_validation_suite;
 /// `#[path]` arrangement.
 #[path = "search/token_code_system_suite.rs"]
 mod token_code_system_suite;
+
+/// The backend-agnostic `[system]|` on a system-only Identifier or Coding
+/// suite (#2965). Same `#[path]` arrangement.
+#[path = "search/token_system_only_suite.rs"]
+mod token_system_only_suite;
 
 /// The backend-agnostic empty search value suite (#1380). Same `#[path]`
 /// arrangement.
@@ -914,13 +929,18 @@ mod es_integration {
 
     /// Builds a search parameter registry loaded from the FHIR spec data files.
     fn build_search_registry() -> Arc<TenantSearchRegistries> {
+        build_search_registry_for(FhirVersion::default())
+    }
+
+    /// [`build_search_registry`] for `version`'s spec data files.
+    fn build_search_registry_for(version: FhirVersion) -> Arc<TenantSearchRegistries> {
         let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(|p| p.parent())
             .map(|p| p.join("data"))
             .unwrap_or_else(|| PathBuf::from("data"));
 
-        let loader = SearchParameterLoader::new(FhirVersion::default());
+        let loader = SearchParameterLoader::new(version);
         let registries = Arc::new(TenantSearchRegistries::base_only());
         let mut registry = registries.base().write();
 
@@ -2070,6 +2090,72 @@ mod es_integration {
         super::date_period_suite::period_targets_are_ranges(&backend, "date-period-1391").await;
     }
 
+    /// #2962: an `instant` written to the second was indexed as the whole
+    /// second, so `eq…:00.000Z` missed it and `gt…:00.500Z` found it. It is
+    /// the point `[t, t + 1 ms)` now; a `dateTime` keeps its range.
+    #[tokio::test]
+    async fn es_date_instant_targets_are_points() {
+        let backend = create_backend().await;
+        super::date_instant_suite::instant_targets_are_points(&backend, "date-instant-2962").await;
+    }
+
+    /// [`create_backend`] configured for `version`, with that version's
+    /// search parameters loaded.
+    async fn create_backend_for(version: FhirVersion) -> ElasticsearchBackend {
+        let es = shared_es().await;
+        let config = ElasticsearchConfig {
+            nodes: vec![format!("http://{}:{}", es.host, es.port)],
+            request_timeout_ms: SHARED_NODE_REQUEST_TIMEOUT_MS,
+            index_prefix: format!("hfs_{}", uuid::Uuid::new_v4().simple()),
+            number_of_replicas: 0,
+            refresh_interval: "1ms".to_string(),
+            fhir_version: version,
+            ..Default::default()
+        };
+        let backend =
+            ElasticsearchBackend::with_shared_registry(config, build_search_registry_for(version))
+                .expect("Failed to create ElasticsearchBackend");
+        backend
+            .initialize()
+            .await
+            .expect("Failed to initialize ES backend");
+        backend
+    }
+
+    /// #2962: the backend's configured FHIR version decides which elements
+    /// are `instant`s; R6 makes `DiagnosticReport.issued` a `dateTime`.
+    #[cfg(feature = "R6")]
+    #[tokio::test]
+    async fn es_date_instant_types_follow_an_r6_backend() {
+        let backend = create_backend_for(FhirVersion::R6).await;
+        super::date_instant_suite::r6_backend_types_by_r6(&backend, "date-instant-r6").await;
+    }
+
+    /// The R4 control for the R6 case.
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn es_date_instant_types_follow_an_r4_backend() {
+        let backend = create_backend_for(FhirVersion::R4).await;
+        super::date_instant_suite::r4_backend_types_by_r4(&backend, "date-instant-r4").await;
+    }
+
+    /// R5's `ImagingSelection.issued`, an `instant` that R4 does not have.
+    #[cfg(feature = "R5")]
+    #[tokio::test]
+    async fn es_date_instant_types_follow_an_r5_backend() {
+        let backend = create_backend_for(FhirVersion::R5).await;
+        super::date_instant_suite::r5_backend_types_by_r5(&backend, "date-instant-r5").await;
+    }
+
+    /// #2602: a `Range` was not indexed for quantity parameters. It is one
+    /// nested `{value, high}` interval now.
+    #[tokio::test]
+    async fn es_quantity_range_targets_are_intervals() {
+        let backend = create_backend().await;
+        super::quantity_range_suite::quantity_ranges_are_intervals(&backend, "quantity-range-2602")
+            .await;
+    }
+
     /// #1606: a missing value came first on a descending sort. It comes last
     /// both ways now, and a `Previous` page still mirrors a `Next` one.
     #[tokio::test]
@@ -2204,6 +2290,18 @@ mod es_integration {
         super::token_code_system_suite::system_qualified_tokens_in_chains(
             &backend,
             "token-code-system-chain-1379",
+        )
+        .await;
+    }
+
+    /// #2965: `system|` matches an Identifier with no value and a Coding with
+    /// no code.
+    #[tokio::test]
+    async fn es_system_only_tokens_match_system_pipe() {
+        let backend = create_backend().await;
+        super::token_system_only_suite::system_only_tokens_match_system_pipe(
+            &backend,
+            "token-system-only-2965",
         )
         .await;
     }
@@ -2930,18 +3028,22 @@ mod es_integration {
                 .await
                 .unwrap_or_else(|e| panic!("[{label}] create through composite: {e}"));
 
-            // The asynchronous worker indexes behind the write; poll for it.
+            // The asynchronous worker indexes behind the write: wait until it
+            // has written everything queued (a no-op without a worker). As
+            // long as an index creation may queue on the shared node.
+            let drain = composite
+                .drain_sync_queue(std::time::Duration::from_millis(
+                    SHARED_NODE_REQUEST_TIMEOUT_MS,
+                ))
+                .await;
+            assert!(
+                drain.drained,
+                "[{label}] the sync queue did not reach Elasticsearch in time ({} recorded for reindex)",
+                drain.recorded
+            );
             let by_name = param_query("Patient", &[("family", Str, "Baddate")]);
-            let mut found = std::collections::BTreeSet::new();
-            for _ in 0..50 {
-                found = found_ids(&composite, &tenant, &by_name).await;
-                if !found.is_empty() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
             assert_eq!(
-                found,
+                found_ids(&composite, &tenant, &by_name).await,
                 std::collections::BTreeSet::from(["bad-birthdate".to_string()]),
                 "[{label}] a resource with one bad date must stay searchable"
             );
@@ -5798,9 +5900,12 @@ mod es_integration {
     /// `create_many` is one `_bulk` request per batch, so under
     /// `refresh=wait_for` a batch pays one refresh wait — not one per
     /// document. With a 5s refresh interval, 40 per-document writes would
-    /// take over three minutes; the batch must finish in a few seconds. This
-    /// is the shape of the startup conformance seed that stalled the
-    /// sqlite-elasticsearch server past its readiness timeout.
+    /// take over three minutes; the batch finishes in a few seconds. The
+    /// bound is 60s, not tighter: a loaded CI runner has taken 20s for the
+    /// batch path (#2961), and 60s still sits far below the ~200s that one
+    /// wait per document costs. This is the shape of the startup conformance
+    /// seed that stalled the sqlite-elasticsearch server past its readiness
+    /// timeout.
     #[tokio::test]
     async fn es_integration_create_many_pays_one_refresh_wait_per_batch() {
         use helios_persistence::core::SearchProvider;
@@ -5834,7 +5939,7 @@ mod es_integration {
             assert_eq!(stored.version_id(), "1");
         }
         assert!(
-            elapsed < std::time::Duration::from_secs(20),
+            elapsed < std::time::Duration::from_secs(60),
             "40 resources under wait_for with a 5s refresh interval took {elapsed:?}; \
              a batch must not pay one refresh wait per document"
         );
@@ -6023,6 +6128,183 @@ mod es_integration {
             !ids.contains(&"obs-other".to_string()),
             "compartment must exclude resources of another patient"
         );
+    }
+
+    /// #2509: a compartment membership with no params or no reference matches
+    /// nothing. It used to be read as "no compartment", so `search` returned
+    /// every Observation of the type and `search_count` counted them all.
+    #[tokio::test]
+    async fn es_integration_empty_compartment_membership_matches_nothing() {
+        use helios_persistence::core::SearchProvider;
+        use helios_persistence::types::{
+            CompartmentMembership, SearchModifier, SearchParamType, SearchParameter, SearchQuery,
+            SearchValue, TotalMode,
+        };
+
+        let backend = create_backend().await;
+        let tenant = create_tenant("empty-compartment-2509");
+
+        for (id, patient) in [("obs-p1", "p1"), ("obs-p2", "p2")] {
+            backend
+                .create(
+                    &tenant,
+                    "Observation",
+                    json!({
+                        "resourceType": "Observation",
+                        "id": id,
+                        "status": "final",
+                        "code": {"text": "hr"},
+                        "subject": {"reference": format!("Patient/{patient}")}
+                    }),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let membership = |params: &[&str], reference: &str| {
+            Some(CompartmentMembership {
+                params: params.iter().map(|p| p.to_string()).collect(),
+                reference: reference.to_string(),
+            })
+        };
+        let status_final = SearchParameter {
+            name: "status".to_string(),
+            param_type: SearchParamType::Token,
+            values: vec![SearchValue::eq("final")],
+            ..Default::default()
+        };
+
+        // The control first: the real membership holds its member, once the
+        // index has caught up. Without it "returns nothing" would pass on an
+        // index that has not.
+        let mut control = SearchQuery::new("Observation");
+        control.compartment = membership(&["subject", "performer"], "Patient/p1");
+        let mut seen = Vec::new();
+        for _ in 0..50 {
+            seen = backend
+                .search(&tenant, &control)
+                .await
+                .unwrap()
+                .resources
+                .items
+                .iter()
+                .map(|r| r.id().to_string())
+                .collect();
+            if seen == ["obs-p1".to_string()] {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+        }
+        assert_eq!(seen, ["obs-p1".to_string()], "the control must find p1's");
+        assert_eq!(backend.search_count(&tenant, &control).await.unwrap(), 1);
+
+        // `_id` and `:missing=true` beside a membership: the id of a member is
+        // found, the id of a non-member is not, and p1's observation is not
+        // missing a status.
+        let id = |id: &str| SearchParameter {
+            name: "_id".to_string(),
+            param_type: SearchParamType::Token,
+            values: vec![SearchValue::eq(id)],
+            ..Default::default()
+        };
+        let missing = |name: &str, param_type: SearchParamType| SearchParameter {
+            name: name.to_string(),
+            param_type,
+            modifier: Some(SearchModifier::Missing),
+            values: vec![SearchValue::eq("true")],
+            ..Default::default()
+        };
+        for (label, parameter, expected) in [
+            ("_id=obs-p1", id("obs-p1"), vec!["obs-p1".to_string()]),
+            ("_id=obs-p2", id("obs-p2"), vec![]),
+            (
+                "status:missing=true",
+                missing("status", SearchParamType::Token),
+                vec![],
+            ),
+            (
+                "performer:missing=true",
+                missing("performer", SearchParamType::Reference),
+                vec!["obs-p1".to_string()],
+            ),
+        ] {
+            let mut query = SearchQuery::new("Observation").with_parameter(parameter);
+            query.compartment = membership(&["subject", "performer"], "Patient/p1");
+            let found: Vec<String> = backend
+                .search(&tenant, &query)
+                .await
+                .unwrap()
+                .resources
+                .items
+                .iter()
+                .map(|r| r.id().to_string())
+                .collect();
+            assert_eq!(found, expected, "control + {label}");
+            assert_eq!(
+                backend.search_count(&tenant, &query).await.unwrap(),
+                expected.len() as u64,
+                "control + {label}: search_count"
+            );
+        }
+
+        for (label, empty) in [
+            ("no params", membership(&[], "Patient/p1")),
+            ("empty reference", membership(&["subject"], "")),
+            // Matched on with its version stripped, which leaves nothing.
+            (
+                "version-only reference",
+                membership(&["subject"], "/_history/1"),
+            ),
+            ("neither", membership(&[], "")),
+        ] {
+            for (criteria, parameters) in [
+                ("alone", vec![]),
+                ("status=final", vec![status_final.clone()]),
+                ("_id=obs-p1", vec![id("obs-p1")]),
+                (
+                    "status:missing=true",
+                    vec![missing("status", SearchParamType::Token)],
+                ),
+                (
+                    "performer:missing=true",
+                    vec![missing("performer", SearchParamType::Reference)],
+                ),
+            ] {
+                let mut query = SearchQuery::new("Observation");
+                query.compartment = empty.clone();
+                query.total = Some(TotalMode::Accurate);
+                query.parameters = parameters;
+                let context = format!("{label} + {criteria}");
+
+                let found = backend.search(&tenant, &query).await.unwrap();
+                assert!(
+                    found.resources.items.is_empty(),
+                    "{context}: search returned {:?}",
+                    found
+                        .resources
+                        .items
+                        .iter()
+                        .map(|r| r.id().to_string())
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(found.total, Some(0), "{context}: _total=accurate");
+                assert_eq!(
+                    backend.search_count(&tenant, &query).await.unwrap(),
+                    0,
+                    "{context}: search_count"
+                );
+                assert!(
+                    backend
+                        .search_ids(&tenant, &query)
+                        .await
+                        .unwrap()
+                        .items
+                        .is_empty(),
+                    "{context}: search_ids"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -8053,6 +8335,102 @@ mod es_integration {
         assert_eq!(
             include_type_ids(&subjects),
             vec![("Patient".to_string(), "pat-1".to_string())]
+        );
+    }
+
+    /// #2923: a resource type becomes part of an Elasticsearch index
+    /// expression, where `*` is a wildcard and `,` starts a second expression
+    /// outside the prefix and the tenant. Neither a stored reference's type
+    /// (`_include` follows whatever precedes the `/`) nor a directive's source
+    /// type may widen the search beyond one type's index.
+    #[tokio::test]
+    async fn es_integration_a_type_that_is_not_one_cannot_widen_an_include() {
+        use helios_persistence::core::{IncludeProvider, RevincludeProvider, SearchProvider};
+        use helios_persistence::types::{IncludeDirective, IncludeType, SearchQuery};
+
+        let backend = create_backend().await;
+        let tenant = create_tenant("include-2923");
+        seed_include_fixture(&backend, &tenant).await;
+
+        let mut sources = Vec::new();
+        for (id, reference) in [
+            ("enc-wild", "*/pat-1"),
+            ("enc-prefix", "Pat*/pat-1"),
+            ("enc-comma", "zz*,*/org-1"),
+        ] {
+            sources.push(
+                backend
+                    .create(
+                        &tenant,
+                        "Encounter",
+                        json!({
+                            "resourceType": "Encounter",
+                            "id": id,
+                            "status": "finished",
+                            "class": {"code": "AMB"},
+                            "subject": {"reference": reference}
+                        }),
+                        FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        // Forward: the reference's "type" is data, and is not followed.
+        let subject = IncludeDirective {
+            include_type: IncludeType::Include,
+            source_type: "Encounter".to_string(),
+            search_param: "subject".to_string(),
+            target_type: None,
+            iterate: false,
+        };
+        let included = backend
+            .resolve_includes(&tenant, &sources, std::slice::from_ref(&subject))
+            .await
+            .unwrap();
+        assert!(
+            included.is_empty(),
+            "followed a reference to something that is not a resource type: {:?}",
+            include_type_ids(&included)
+        );
+
+        // The index name itself: a search of such a "type" finds nothing,
+        // whatever its caller checked.
+        for resource_type in ["*", "Enc*", "zz*,*"] {
+            let found = backend
+                .search(&tenant, &SearchQuery::new(resource_type))
+                .await
+                .unwrap();
+            assert!(
+                found.resources.items.is_empty(),
+                "a search of '{resource_type}' returned {} resources",
+                found.resources.items.len()
+            );
+        }
+
+        // Reverse: a directive whose source type is a wildcard.
+        let patient = backend
+            .read(&tenant, "Patient", "pat-1")
+            .await
+            .unwrap()
+            .expect("pat-1 must exist");
+        let wildcard = IncludeDirective {
+            include_type: IncludeType::Revinclude,
+            source_type: "*".to_string(),
+            search_param: "subject".to_string(),
+            target_type: None,
+            iterate: false,
+        };
+        let revincluded = backend
+            .resolve_revincludes(&tenant, std::slice::from_ref(&patient), &[wildcard])
+            .await
+            .unwrap();
+        assert!(
+            revincluded.is_empty(),
+            "a wildcard source type returned: {:?}",
+            include_type_ids(&revincluded)
         );
     }
 

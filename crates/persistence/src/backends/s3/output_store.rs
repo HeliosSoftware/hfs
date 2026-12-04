@@ -24,7 +24,7 @@ use crate::core::bulk_export_output::{
     DownloadUrl, ExportOutputStore, ExportPartKey, ExportPartWriter, FinalizedPart,
 };
 use crate::error::{BackendError, StorageError, StorageResult};
-use crate::tenant::TenantContext;
+use crate::tenant::{TenantContext, tenant_path_segment};
 
 use super::client::S3Api;
 
@@ -59,6 +59,9 @@ pub struct S3OutputStore {
     file_url_ttl: Duration,
     /// Local scratch directory for in-flight (pre-finalize) part files.
     scratch_dir: PathBuf,
+    /// Owns the default scratch directory, which is removed when the store
+    /// is dropped. `None` once [`Self::with_scratch_dir`] picked another.
+    _private_scratch: Option<Arc<tempfile::TempDir>>,
 }
 
 impl S3OutputStore {
@@ -70,7 +73,31 @@ impl S3OutputStore {
         access_token_mode: AccessTokenMode,
         file_url_ttl: Duration,
     ) -> Self {
-        let scratch_dir = std::env::temp_dir().join("hfs-export-scratch");
+        // The scratch files hold export output, patient data included, until
+        // it is uploaded. A fixed path under the shared temp directory could
+        // be created first by another local user, who would then read the
+        // files or plant links among them; a private directory (random name,
+        // owner-only on Unix) cannot.
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("hfs-export-scratch-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let (scratch_dir, private_scratch) = match builder.tempdir() {
+            Ok(dir) => (dir.path().to_path_buf(), Some(Arc::new(dir))),
+            Err(error) => {
+                tracing::warn!(%error, "could not create a private export scratch directory");
+                (
+                    std::env::temp_dir().join(format!(
+                        "hfs-export-scratch-{}",
+                        uuid::Uuid::new_v4().simple()
+                    )),
+                    None,
+                )
+            }
+        };
         Self {
             client,
             bucket: bucket.into(),
@@ -78,23 +105,25 @@ impl S3OutputStore {
             access_token_mode,
             file_url_ttl,
             scratch_dir,
+            _private_scratch: private_scratch,
         }
     }
 
     /// Overrides the local scratch directory used for in-flight parts.
     ///
-    /// Defaults to `{temp_dir}/hfs-export-scratch`.
+    /// Defaults to a private directory created under the system temp
+    /// directory for this store, and removed with it.
     pub fn with_scratch_dir(mut self, scratch_dir: impl Into<PathBuf>) -> Self {
         self.scratch_dir = scratch_dir.into();
+        self._private_scratch = None;
         self
     }
 
     /// The S3 object key for a finalized part.
     fn object_key(key: &ExportPartKey) -> String {
         format!(
-            "{}/exports/{}/{}-{}-{}-{}.ndjson",
-            key.tenant_id,
-            key.job_id,
+            "{}/{}-{}-{}-{}.ndjson",
+            Self::job_prefix(&key.tenant_id, &key.job_id).trim_end_matches('/'),
             key.file_type,
             key.resource_type,
             key.part_index,
@@ -102,9 +131,15 @@ impl S3OutputStore {
         )
     }
 
+    /// The S3 key prefix covering every export of a tenant: one component per
+    /// tenant id, so a hierarchical id never sits inside another's sweep.
+    fn tenant_prefix(tenant_id: &str) -> String {
+        format!("{}/exports/", tenant_path_segment(tenant_id))
+    }
+
     /// The S3 key prefix covering all parts of a job.
     fn job_prefix(tenant_id: &str, job_id: &ExportJobId) -> String {
-        format!("{}/exports/{}/", tenant_id, job_id)
+        format!("{}{}/", Self::tenant_prefix(tenant_id), job_id)
     }
 
     /// The local scratch directory holding every in-flight part of a job.
@@ -114,7 +149,9 @@ impl S3OutputStore {
     /// leftovers in one call, including parts whose writer was cancelled
     /// before `finalize_part` could clean up.
     fn job_scratch_dir(&self, tenant_id: &str, job_id: &ExportJobId) -> PathBuf {
-        self.scratch_dir.join(tenant_id).join(job_id.as_str())
+        self.scratch_dir
+            .join(tenant_path_segment(tenant_id))
+            .join(job_id.as_str())
     }
 
     /// The local scratch path for an in-flight part.
@@ -273,13 +310,12 @@ impl ExportOutputStore for S3OutputStore {
     }
 
     async fn delete_tenant_outputs(&self, tenant_id: &str) -> StorageResult<()> {
-        if tenant_id.is_empty() || tenant_id.contains('/') || tenant_id == ".." || tenant_id == "."
-        {
+        if tenant_id.is_empty() || tenant_id == ".." || tenant_id == "." {
             return Err(s3_err(format!(
                 "refusing tenant output prefix {tenant_id:?}"
             )));
         }
-        let prefix = format!("{tenant_id}/exports/");
+        let prefix = Self::tenant_prefix(tenant_id);
         let mut continuation: Option<String> = None;
         loop {
             let page = self
@@ -298,7 +334,7 @@ impl ExportOutputStore for S3OutputStore {
                 None => break,
             }
         }
-        delete_dir_idempotent(&self.scratch_dir.join(tenant_id)).await
+        delete_dir_idempotent(&self.scratch_dir.join(tenant_path_segment(tenant_id))).await
     }
 }
 
@@ -481,6 +517,71 @@ mod tests {
         assert_eq!(
             store.scratch_path(&key),
             expected_dir.join("output-Patient-0-1.tmp")
+        );
+    }
+
+    #[tokio::test]
+    async fn purging_a_tenant_leaves_a_hierarchical_siblings_objects() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (store, client) = test_store(scratch.path());
+        let mut keys = Vec::new();
+        for tenant in ["t1", "t1/exports"] {
+            let key = ExportPartKey::output(tenant, ExportJobId::new(), "Patient", 0, 1);
+            let mut writer = store.open_writer(&key).await.unwrap();
+            writer.write_line("{}").await.unwrap();
+            store.finalize_part(&key, writer).await.unwrap();
+            keys.push(key);
+        }
+        let child_key = S3OutputStore::object_key(&keys[1]);
+        assert!(
+            child_key.starts_with("t1%2Fexports/exports/"),
+            "{child_key}"
+        );
+
+        store.delete_tenant_outputs("t1").await.unwrap();
+        assert_eq!(client.keys(), vec![child_key.clone()]);
+        assert!(!scratch.path().join("t1").exists());
+
+        store.delete_tenant_outputs("t1/exports").await.unwrap();
+        assert!(client.keys().is_empty());
+    }
+
+    /// The default scratch directory is private to the store: not a fixed
+    /// path another local user could create first, owner-only on Unix, and
+    /// removed with the store.
+    #[tokio::test]
+    async fn the_default_scratch_directory_is_private_to_the_store() {
+        let new_store = || {
+            S3OutputStore::new(
+                Arc::new(MockS3::default()) as Arc<dyn S3Api>,
+                BUCKET,
+                "http://localhost:8080",
+                AccessTokenMode::Auto,
+                Duration::from_secs(60),
+            )
+        };
+        let store = new_store();
+        let other = new_store();
+        let dir = store.scratch_dir.clone();
+        assert_ne!(dir, std::env::temp_dir().join("hfs-export-scratch"));
+        assert_ne!(dir, other.scratch_dir);
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "scratch dir mode {mode:o}");
+        }
+
+        let key = ExportPartKey::output("t1", ExportJobId::new(), "Patient", 0, 1);
+        let mut writer = store.open_writer(&key).await.unwrap();
+        writer.write_line("{}").await.unwrap();
+        store.finalize_part(&key, writer).await.unwrap();
+
+        drop(store);
+        assert!(
+            !dir.exists(),
+            "the private scratch directory outlived its store"
         );
     }
 

@@ -37,6 +37,14 @@
 //! covered range scan. Rows written before it have no `tuple_code`; the planner
 //! uses the index only for a tenant whose rows are known complete
 //! (`composite_layout`).
+//!
+//! Generation 7 (#2588, #2601) adds `idx_search_date_end`, the date rows
+//! ordered by the end of their range. A descending date sort over more matches
+//! than the id-set cap reads its rows in sort order, an unfiltered `-date`
+//! sort walks it instead of grouping the parameter, and the date filters
+//! bounded on the range end (`gt`, one arm of `ge`/`ne`) seek on its leading
+//! key. It is partial on `value_date`, like `idx_search_date_v3`, so rows
+//! written before #1391 are in it too, with a null end.
 
 use mongodb::{
     IndexModel,
@@ -51,6 +59,25 @@ pub(crate) const SEARCH_INDEX_COLLECTION: &str = "search_index";
 /// from a standard search by construction.
 pub(crate) const SEARCH_INDEX_CONTAINED_COLLECTION: &str = "search_index_contained";
 pub(crate) const SEARCH_DATE_RANGE_INDEX: &str = "idx_search_date_v3";
+/// Date rows by range end, then start: the order of a descending date sort.
+pub(crate) const SEARCH_DATE_END_INDEX: &str = "idx_search_date_end";
+
+/// Quantity rows by interval upper bound, then lower bound (#2602): a search
+/// bounded on the high end (`gt`, `ge`, `eb`, `ap`, ...) and a descending
+/// quantity sort lead with `value_quantity_high`.
+pub(crate) const SEARCH_QUANTITY_HIGH_INDEX: &str = "idx_search_quantity_high";
+
+/// Proper quantity `Range` rows by upper bound, then lower bound (#2602): the
+/// `ap` arm "a proper Range whose low is below the value and whose high
+/// reaches it". Partial on the sparse `value_quantity_range_high`, which the
+/// writer sets only when the high differs from the low, so a point (almost
+/// every row) is not a key here. A partial filter cannot compare two fields,
+/// hence the sparse field.
+pub(crate) const SEARCH_QUANTITY_RANGE_INDEX: &str = "idx_search_quantity_range";
+
+/// The sparse field behind [`SEARCH_QUANTITY_RANGE_INDEX`]: the interval end of a
+/// quantity row whose end differs from its start; absent on a point.
+pub(crate) const QUANTITY_RANGE_HIGH_FIELD: &str = "value_quantity_range_high";
 
 /// The composite search index that composite and filtered sort queries hint.
 pub(crate) const SEARCH_COMPOSITE_INDEX: &str = "idx_search_composite";
@@ -70,7 +97,20 @@ pub(crate) const CONTAINED_COMPOSITE_SLOT_PROBE_INDEX: &str =
 /// Generation 5 = generation 4 plus `idx_search_reference_target_v2` over the
 /// absolute-reference side field `value_reference_target` (#2394).
 /// Generation 6 = generation 5 plus [`COMPOSITE_TUPLE_INDEX`] (cq-p3).
-pub(crate) const SEARCH_INDEX_GENERATION: i32 = 6;
+/// Generation 7 = generation 6 plus [`SEARCH_DATE_END_INDEX`] (#2588).
+/// Generation 8 = generation 7 plus [`SEARCH_QUANTITY_HIGH_INDEX`] and
+/// [`SEARCH_QUANTITY_RANGE_INDEX`] (#2602); quantity rows gain
+/// `value_quantity_high`, backfilled to `value_quantity_value`, and a proper
+/// Range row also `value_quantity_range_high`.
+pub(crate) const SEARCH_INDEX_GENERATION: i32 = 8;
+
+/// The generation that writes `value_quantity_high` (#2602). Pinned like
+/// [`DATE_RANGE_GENERATION`]: a database recorded below it has no `Range`
+/// quantity rows, because a `Range` produced none before, so the `$reindex`
+/// reminder fires only on a transition from below it.
+pub(crate) const QUANTITY_RANGE_GENERATION: i32 = 8;
+
+const _: () = assert!(QUANTITY_RANGE_GENERATION <= SEARCH_INDEX_GENERATION);
 
 /// The generation that added `value_date_end` to every date row (#1391), and
 /// so the one the `$reindex` reminder in `search_index_builder.rs` is about: a
@@ -177,6 +217,18 @@ fn value_v1(name: &'static str, value_keys: &[&str]) -> SearchIndexSpec {
     }
 }
 
+/// The value index whose first value key is `field`, so its rows come in
+/// value order: what a parameter sort past the id-set cap walks.
+pub(crate) fn value_index_led_by(field: &str) -> Option<&'static str> {
+    current_specs()
+        .into_iter()
+        .find(|spec| {
+            spec.build == IndexBuild::Background
+                && spec.keys.keys().nth(LEADING.len()).map(String::as_str) == Some(field)
+        })
+        .map(|spec| spec.name)
+}
+
 /// Every index `search_index` should have once the current generation is
 /// complete.
 pub(crate) fn current_specs() -> Vec<SearchIndexSpec> {
@@ -193,11 +245,60 @@ pub(crate) fn current_specs() -> Vec<SearchIndexSpec> {
         // `[value_date, value_date_end)` and a search may bound either end.
         // Partial on `value_date` only, which every date row carries.
         value_v2(SEARCH_DATE_RANGE_INDEX, &["value_date", "value_date_end"]),
+        // Generation 7 (#2588, #2601): a descending date sort and the date
+        // filters bounded on the range end order or seek by it. Partial on `value_date`, not on the end, so a row written
+        // before #1391 is a null-end key here rather than absent.
+        SearchIndexSpec {
+            name: SEARCH_DATE_END_INDEX,
+            keys: doc! {
+                "tenant_id": 1_i32,
+                "resource_type": 1_i32,
+                "param_name": 1_i32,
+                "value_date_end": 1_i32,
+                "value_date": 1_i32,
+                "resource_id": 1_i32,
+            },
+            partial: Some(doc! { "value_date": { "$exists": true } }),
+            build: IndexBuild::Background,
+        },
         value_v2("idx_search_number_v2", &["value_number"]),
         value_v2(
             "idx_search_quantity_v2",
             &["value_quantity_value", "value_quantity_unit"],
         ),
+        // Generation 8 (#2602): a quantity row is the closed interval
+        // `[value_quantity_value, value_quantity_high]` and a search may bound
+        // either end. Partial on `value_quantity_value`, not on the high, so a
+        // row not yet backfilled is a null-high key here rather than absent.
+        SearchIndexSpec {
+            name: SEARCH_QUANTITY_HIGH_INDEX,
+            keys: doc! {
+                "tenant_id": 1_i32,
+                "resource_type": 1_i32,
+                "param_name": 1_i32,
+                "value_quantity_high": 1_i32,
+                "value_quantity_value": 1_i32,
+                "resource_id": 1_i32,
+            },
+            partial: Some(doc! { "value_quantity_value": { "$exists": true } }),
+            build: IndexBuild::Background,
+        },
+        // Generation 8 (#2602): the `ap` arm for proper Ranges only. Partial on
+        // the sparse `value_quantity_range_high`, so a point is not a key; a
+        // `Range` produced no quantity row before #2602, so no backfill.
+        SearchIndexSpec {
+            name: SEARCH_QUANTITY_RANGE_INDEX,
+            keys: doc! {
+                "tenant_id": 1_i32,
+                "resource_type": 1_i32,
+                "param_name": 1_i32,
+                "value_quantity_range_high": 1_i32,
+                "value_quantity_value": 1_i32,
+                "resource_id": 1_i32,
+            },
+            partial: Some(doc! { "value_quantity_range_high": { "$exists": true } }),
+            build: IndexBuild::Background,
+        },
         // Generation 6: equality on the group's code, then the quantity range,
         // then `resource_id` (ESR), so a code+value composite is covered.
         // `tuple_code` is an array (the bare code and `system|code` of each
@@ -475,8 +576,11 @@ mod tests {
                 "idx_search_string_v2",
                 "idx_search_token_v2",
                 "idx_search_date_v3",
+                SEARCH_DATE_END_INDEX,
                 "idx_search_number_v2",
                 "idx_search_quantity_v2",
+                SEARCH_QUANTITY_HIGH_INDEX,
+                SEARCH_QUANTITY_RANGE_INDEX,
                 COMPOSITE_TUPLE_INDEX,
                 "idx_search_reference_v2",
                 "idx_search_reference_target_v2",
@@ -488,8 +592,9 @@ mod tests {
                 COMPOSITE_SLOT_PROBE_INDEX,
             ]
         );
-        assert_eq!(SEARCH_INDEX_GENERATION, 6);
+        assert_eq!(SEARCH_INDEX_GENERATION, 8);
         assert_eq!(COMPOSITE_TUPLE_GENERATION, 6);
+        assert_eq!(QUANTITY_RANGE_GENERATION, 8);
     }
 
     #[test]
@@ -515,6 +620,97 @@ mod tests {
             Some(doc! { "value_date": { "$exists": true } })
         );
         assert_eq!(date.build, IndexBuild::Background);
+    }
+
+    #[test]
+    fn date_end_orders_by_the_range_end_and_is_partial_on_the_start() {
+        let date = current_specs()
+            .into_iter()
+            .find(|s| s.name == SEARCH_DATE_END_INDEX)
+            .unwrap();
+        let keys: Vec<&str> = date.keys.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "tenant_id",
+                "resource_type",
+                "param_name",
+                "value_date_end",
+                "value_date",
+                "resource_id"
+            ]
+        );
+        assert_eq!(
+            date.partial,
+            Some(doc! { "value_date": { "$exists": true } })
+        );
+        assert_eq!(date.build, IndexBuild::Background);
+    }
+
+    #[test]
+    fn quantity_high_orders_by_the_interval_end_and_is_partial_on_the_low() {
+        let spec = current_specs()
+            .into_iter()
+            .find(|s| s.name == SEARCH_QUANTITY_HIGH_INDEX)
+            .unwrap();
+        let keys: Vec<&str> = spec.keys.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "tenant_id",
+                "resource_type",
+                "param_name",
+                "value_quantity_high",
+                "value_quantity_value",
+                "resource_id"
+            ]
+        );
+        assert_eq!(
+            spec.partial,
+            Some(doc! { "value_quantity_value": { "$exists": true } })
+        );
+        assert_eq!(spec.build, IndexBuild::Background);
+    }
+
+    #[test]
+    fn quantity_range_index_is_sparse_on_the_range_high() {
+        let spec = current_specs()
+            .into_iter()
+            .find(|s| s.name == SEARCH_QUANTITY_RANGE_INDEX)
+            .unwrap();
+        let keys: Vec<&str> = spec.keys.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "tenant_id",
+                "resource_type",
+                "param_name",
+                QUANTITY_RANGE_HIGH_FIELD,
+                "value_quantity_value",
+                "resource_id"
+            ]
+        );
+        assert_eq!(
+            spec.partial,
+            Some(doc! { QUANTITY_RANGE_HIGH_FIELD: { "$exists": true } })
+        );
+        assert_eq!(spec.build, IndexBuild::Background);
+    }
+
+    #[test]
+    fn every_sortable_value_field_has_an_index_led_by_it() {
+        for (field, index) in [
+            ("value_string", "idx_search_string_v2"),
+            ("value_token_code", "idx_search_token_v2"),
+            ("value_date", "idx_search_date_v3"),
+            ("value_number", "idx_search_number_v2"),
+            ("value_quantity_value", "idx_search_quantity_v2"),
+            ("value_reference", "idx_search_reference_v2"),
+            ("value_uri", "idx_search_uri_v2"),
+        ] {
+            assert_eq!(value_index_led_by(field), Some(index), "{field}");
+        }
+        assert_eq!(value_index_led_by("value_token_system"), None);
     }
 
     #[test]
@@ -631,7 +827,20 @@ mod tests {
                 spec.name
             );
             assert_eq!(keys.last(), Some(&"resource_id"), "{}", spec.name);
-            let leading_value = keys[3];
+            // The date-end index keeps rows without an end, so it is
+            // partial on the start that every date row carries.
+            let leading_value = if spec.name == SEARCH_DATE_END_INDEX {
+                "value_date"
+            } else if spec.name == SEARCH_QUANTITY_RANGE_INDEX {
+                // Its own sparse field leads the partial filter, not the key
+                // after the prefix (which is the same field here).
+                "value_quantity_range_high"
+            } else if spec.name == SEARCH_QUANTITY_HIGH_INDEX {
+                // Same reason, for the interval end (#2602).
+                "value_quantity_value"
+            } else {
+                keys[3]
+            };
             let partial = spec
                 .partial
                 .as_ref()
@@ -756,7 +965,7 @@ mod tests {
         let cmd = create_indexes_command(&background);
         assert_eq!(cmd.get_str("createIndexes"), Ok("search_index"));
         let indexes = cmd.get_array("indexes").unwrap();
-        assert_eq!(indexes.len(), 11);
+        assert_eq!(indexes.len(), 14);
         let first = indexes[0].as_document().unwrap();
         assert_eq!(first.get_str("name"), Ok("idx_search_string_v2"));
         assert_eq!(first.get_document("key").unwrap(), &background[0].keys);

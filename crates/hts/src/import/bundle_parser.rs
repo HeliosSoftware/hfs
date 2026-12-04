@@ -120,6 +120,37 @@ pub fn authority_rank_for(url: &str, package_canonical: Option<&str>) -> i32 {
     }
 }
 
+/// Refuse to let a weaker-ranked source replace the content of a stored
+/// `(url, version)` row. The import upsert keeps the strongest rank ever
+/// asserted for a row, so without this check an unattributed import could
+/// put its own content on a row that stays authoritative.
+pub fn check_authority(
+    kind: &str,
+    url: &str,
+    version: Option<&str>,
+    existing_rank: i32,
+    incoming_rank: i32,
+) -> Result<(), HtsError> {
+    if existing_rank < incoming_rank {
+        return Err(HtsError::Conflict(format!(
+            "{kind} {url}|{} is owned by an authoritative source; an unattributed import cannot replace it",
+            version.unwrap_or("")
+        )));
+    }
+    Ok(())
+}
+
+/// Whether an import of `incoming_rank` may take a ConceptMap id away from the
+/// stored map that holds it (or move the map it is replacing onto its own id).
+///
+/// Only a strictly stronger source does: between equal ranks the first holder
+/// keeps the id, so ids stay stable across re-imports. An unranked holder
+/// counts as [`AUTHORITY_UNKNOWN`] here, not as unclaimed, so an unattributed
+/// import cannot move a map stored before the column existed.
+pub fn claims_id(incoming_rank: i32, holder_rank: Option<i32>) -> bool {
+    incoming_rank < holder_rank.unwrap_or(AUTHORITY_UNKNOWN)
+}
+
 /// `true` when `url` sits under the canonical `base`, respecting path
 /// boundaries: `http://hl7.org/fhir` owns `http://hl7.org/fhir/CodeSystem/x`
 /// but NOT `http://hl7.org/fhirpath/x`. A bare `starts_with` would claim the
@@ -221,6 +252,9 @@ pub struct ParsedConceptMap {
     /// Flat list of all source→target mappings across all groups.
     pub elements: Vec<ParsedMapElement>,
     pub resource_json: Value,
+    /// Provenance precedence of the source, as for CodeSystems and ValueSets.
+    /// See [`authority_rank_for`].
+    pub authority_rank: i32,
 }
 
 /// One row in `concept_map_elements`.
@@ -303,7 +337,10 @@ pub fn parse_bundle_from_package(
                 )),
             },
             Some("ConceptMap") => match parse_concept_map(resource) {
-                Some(cm) => bundle.concept_maps.push(cm),
+                Some(mut cm) => {
+                    cm.authority_rank = authority_rank_for(&cm.url, package_canonical);
+                    bundle.concept_maps.push(cm);
+                }
                 None => bundle.parse_errors.push(format!(
                     "ConceptMap '{rid}' skipped: missing required field 'url'"
                 )),
@@ -606,6 +643,7 @@ fn parse_concept_map(cm: &Value) -> Option<ParsedConceptMap> {
         status: cm["status"].as_str().unwrap_or("active").to_owned(),
         elements,
         resource_json: cm.clone(),
+        authority_rank: AUTHORITY_UNKNOWN,
     })
 }
 

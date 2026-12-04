@@ -26,11 +26,24 @@ test("forCreate encodes an id that needs escaping and still uses PUT", () => {
 });
 
 test("isValidId accepts FHIR ids and rejects everything else", () => {
-  for (const ok of ["manual-group", "A.1-b", "a".repeat(64)]) {
+  for (const ok of ["manual-group", "A.1-b", "a".repeat(64), ".a", "a..", "1.2"]) {
     assert.equal(saveTarget.isValidId(ok), true, ok);
   }
   for (const bad of ["", "a".repeat(65), "a b", "a/b", null, 5]) {
     assert.equal(saveTarget.isValidId(bad), false, String(bad));
+  }
+  // The browser removes dot segments: "/Patient/.." is "/".
+  for (const dots of [".", "..", "..."]) {
+    assert.equal(saveTarget.isValidId(dots), false, dots);
+  }
+});
+
+test("isValidType accepts resource type names and rejects everything else", () => {
+  for (const ok of ["Patient", "ViewDefinition", "A"]) {
+    assert.equal(saveTarget.isValidType(ok), true, ok);
+  }
+  for (const bad of ["", "patient", "/example.invalid/x", "\\host\\x", "Patient/1", "Patient?x", "..", "A".repeat(65), null]) {
+    assert.equal(saveTarget.isValidType(bad), false, String(bad));
   }
 });
 

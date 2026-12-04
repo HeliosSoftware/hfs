@@ -12,6 +12,8 @@
 
 use std::collections::HashSet;
 
+use helios_fhir::FhirVersion;
+
 use crate::core::SearchProvider;
 use crate::error::{SearchError, StorageError, StorageResult};
 use crate::tenant::TenantContext;
@@ -58,6 +60,30 @@ pub trait TerminologyExpander: Send + Sync {
     async fn expand(&self, modifier: &SearchModifier, value: &str) -> TerminologyExpansion;
 }
 
+/// Judges each search a chained or `_has` search runs on a resource type
+/// other than its base, as a direct search on that type would be judged
+/// (#2501).
+///
+/// The base query of a search is authorized and confined by the caller before
+/// the resolver runs. Every hop, though, is a search the resolver builds from
+/// scratch: without a guard it runs over the whole tenant, so a chain could
+/// select the caller's resources by data the caller may not read, one value
+/// per request. The REST layer's guard checks the hop's type against the
+/// token's scopes and confines it to the launch patient's compartment under a
+/// `patient/` scope.
+pub trait ChainHopGuard: Send + Sync {
+    /// Called with every hop query before it runs; `query.resource_type` is
+    /// the hop's type. Narrow `query` to what the caller may see (a
+    /// compartment filter, an `_id` pin), or refuse it with
+    /// [`SearchError::ChainHopRefused`].
+    ///
+    /// Where an untyped, polymorphic hop has several candidate types
+    /// (`Observation?subject.name=…` reaches Patient, Group, Device and
+    /// Location), a refused type contributes nothing and the search is refused
+    /// only when every candidate is; a typed hop has one candidate.
+    fn confine_hop(&self, query: &mut SearchQuery) -> StorageResult<()>;
+}
+
 /// What the caller can do for the resolver.
 #[derive(Clone, Copy, Default)]
 pub struct ChainResolveOptions<'a> {
@@ -72,13 +98,67 @@ pub struct ChainResolveOptions<'a> {
     /// no backend can answer it, and the terminal search would otherwise match
     /// literally or not at all (#1317).
     pub terminology: Option<&'a dyn TerminologyExpander>,
+
+    /// The caller's judge of every hop query ([`ChainHopGuard`]). `None` — the
+    /// default — runs every hop over the whole tenant, which is right only for
+    /// a caller with access to all of it.
+    pub hop_guard: Option<&'a dyn ChainHopGuard>,
 }
 
 impl std::fmt::Debug for ChainResolveOptions<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChainResolveOptions")
             .field("terminology", &self.terminology.is_some())
+            .field("hop_guard", &self.hop_guard.is_some())
             .finish()
+    }
+}
+
+impl ChainResolveOptions<'_> {
+    /// Runs the guard, if any, on one hop query.
+    fn confine_hop(&self, query: &mut SearchQuery) -> StorageResult<()> {
+        match self.hop_guard {
+            Some(guard) => guard.confine_hop(query),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs the guard on one query per candidate type of a hop, keeping the
+    /// admitted ones. A refused candidate contributes nothing; when every
+    /// candidate is refused, so is the search, with the first refusal.
+    fn confine_candidates(
+        &self,
+        queries: Vec<(String, SearchQuery)>,
+    ) -> StorageResult<Vec<(String, SearchQuery)>> {
+        if self.hop_guard.is_none() || queries.is_empty() {
+            return Ok(queries);
+        }
+        let mut admitted = Vec::with_capacity(queries.len());
+        let mut first_refusal = None;
+        for (resource_type, mut query) in queries {
+            match self.confine_hop(&mut query) {
+                Ok(()) => admitted.push((resource_type, query)),
+                Err(e) => {
+                    first_refusal.get_or_insert(e);
+                }
+            }
+        }
+        match (admitted.is_empty(), first_refusal) {
+            (true, Some(e)) => Err(e),
+            _ => Ok(admitted),
+        }
+    }
+
+    /// Whether the guard leaves a search on `resource_type` as it is, so a
+    /// provider's native reverse-chain path (which runs the hop itself) may
+    /// stand in for the iterative resolver. Refused types are an error.
+    fn leaves_unchanged(&self, resource_type: &str) -> StorageResult<bool> {
+        if self.hop_guard.is_none() {
+            return Ok(true);
+        }
+        let mut probe = SearchQuery::new(resource_type);
+        self.confine_hop(&mut probe)?;
+        Ok(probe.parameters.is_empty() && probe.compartment.is_none())
     }
 }
 
@@ -124,6 +204,7 @@ where
     if query.reverse_chains.len() == 1
         && query.reverse_chains[0].nested.is_none()
         && query.parameters.iter().all(|param| param.chain.is_empty())
+        && options.leaves_unchanged(&query.reverse_chains[0].source_type)?
         && storage.supports_native_reverse_chains(tenant, query)
     {
         // Only a plain terminal may bypass iterative resolution. Reuse its
@@ -264,6 +345,58 @@ fn intersect(mut sets: Vec<HashSet<String>>) -> HashSet<String> {
 /// drains every page.
 const RESOLVER_PAGE: u32 = 1000;
 
+/// Most ids one hop may collect ([`search_all_ids`]). Every hop is drained
+/// whole into memory and then turned into an `_id` filter, so without a
+/// ceiling one chained search, `Patient?_has:Observation:subject:status=final`
+/// on a large tenant, holds every match of every hop at once. The same
+/// ceiling MongoDB puts on its result id sets.
+const MAX_HOP_IDS: usize = 300_000;
+
+/// Most resources one hop may collect ([`search_all_pages`]), which keeps
+/// whole resource bodies rather than ids.
+const MAX_HOP_RESOURCES: usize = 100_000;
+
+#[cfg(test)]
+tokio::task_local! {
+    static HOP_CAP_OVERRIDE: usize;
+}
+
+/// `cap`, or a lower ceiling a test installed for the duration of one future.
+fn hop_cap(cap: usize) -> usize {
+    #[cfg(test)]
+    if let Ok(lowered) = HOP_CAP_OVERRIDE.try_with(|c| *c) {
+        return lowered;
+    }
+    cap
+}
+
+/// The error for a hop whose matches pass its ceiling: the search is refused
+/// (`422`) rather than answered from a truncated hop.
+pub(crate) fn hop_too_large(count: usize, max: usize) -> StorageError {
+    StorageError::Search(SearchError::TooManyResults { count, max })
+}
+
+/// The id ceiling of one hop, for a provider's
+/// [`SearchProvider::search_reference_values`]: that read answers a `_has`
+/// hop in one pass, without [`search_all_ids`] or [`search_all_pages`], so it
+/// holds the ceiling itself. Read it on the calling task, before any
+/// `spawn_blocking`: a test lowers it with a task-local.
+pub(crate) fn max_hop_ids() -> usize {
+    hop_cap(MAX_HOP_IDS)
+}
+
+/// Refuses a hop that has collected `count` ids or references, more than
+/// [`max_hop_ids`]. [`search_all_ids`] bounds one search; a hop is the union
+/// of several (one per chunk of the previous hop, per candidate type), and
+/// this bounds the union.
+fn check_hop_ids(count: usize) -> StorageResult<()> {
+    let max = max_hop_ids();
+    if count > max {
+        return Err(hop_too_large(count, max));
+    }
+    Ok(())
+}
+
 /// Maximum number of reference values passed to a single intermediate hop
 /// search. A backend expands a multi-value reference param into an OR of one
 /// condition per value; the SQLite builder folds them with a helper that
@@ -307,6 +440,10 @@ where
         let has_next = result.has_next();
         let next_cursor = result.next_cursor().cloned();
         items.extend(result.resources.items);
+        let max = hop_cap(MAX_HOP_RESOURCES);
+        if items.len() > max {
+            return Err(hop_too_large(items.len(), max));
+        }
         if !has_next {
             return Ok(items);
         }
@@ -370,6 +507,10 @@ where
         let has_next = result.page_info.has_next;
         let next_cursor = result.page_info.next_cursor.clone();
         ids.extend(result.items);
+        let max = hop_cap(MAX_HOP_IDS);
+        if ids.len() > max {
+            return Err(hop_too_large(ids.len(), max));
+        }
         if !has_next {
             return Ok(ids);
         }
@@ -550,7 +691,7 @@ where
     }
 
     // Deepest hop: search each candidate terminal type, union the refs.
-    let mut current_refs: Vec<String> = Vec::new();
+    let mut terminal_queries = Vec::with_capacity(terminal_types.len());
     for terminal_target in &terminal_types {
         // The implied system of a `code` element is the terminal type's (#1395).
         let mut terminal = terminal.clone();
@@ -571,16 +712,28 @@ where
             chain: vec![],
             components: vec![],
         });
+        terminal_queries.push((terminal_target.clone(), terminal_query));
+    }
+    let mut current_refs: Vec<String> = Vec::new();
+    for (terminal_target, terminal_query) in options.confine_candidates(terminal_queries)? {
         let ids = search_all_ids(storage, tenant, terminal_query).await?;
         current_refs.extend(ids.into_iter().map(|id| format!("{terminal_target}/{id}")));
+        check_hop_ids(current_refs.len())?;
     }
     if current_refs.is_empty() {
         return Ok(Some(Vec::new()));
     }
 
-    walk_back_out(storage, tenant, hops, &parent_types_per_hop, current_refs)
-        .await
-        .map(Some)
+    walk_back_out(
+        storage,
+        tenant,
+        hops,
+        &parent_types_per_hop,
+        current_refs,
+        options,
+    )
+    .await
+    .map(Some)
 }
 
 /// Resolves a forward chain that ends in `_has` (`patient._has:Group:member:_id`,
@@ -627,29 +780,48 @@ where
     else {
         return Ok(None);
     };
+    // The last hop's candidate types are searched (by id) too, so they are
+    // judged like any other hop.
+    let admitted = options.confine_candidates(
+        terminal_types
+            .iter()
+            .map(|t| (t.clone(), SearchQuery::new(t)))
+            .collect(),
+    )?;
     let mut current_refs: Vec<String> = Vec::new();
     for (target, ids) in terminal_types.iter().zip(referenced) {
+        let Some((_, scope)) = admitted.iter().find(|(t, _)| t == target) else {
+            continue;
+        };
         // The `_has` yields the ids its sources *refer to*. Only those of
         // resources that exist are reached by the chain, as a terminal
         // search's matches are and a top-level `_has`'s final search is.
-        let live = existing_ids(storage, tenant, target, ids).await?;
+        let live = existing_ids(storage, tenant, scope, ids).await?;
         current_refs.extend(live.into_iter().map(|id| format!("{target}/{id}")));
     }
     if current_refs.is_empty() {
         return Ok(Some(Vec::new()));
     }
 
-    walk_back_out(storage, tenant, hops, &parent_types_per_hop, current_refs)
-        .await
-        .map(Some)
+    walk_back_out(
+        storage,
+        tenant,
+        hops,
+        &parent_types_per_hop,
+        current_refs,
+        options,
+    )
+    .await
+    .map(Some)
 }
 
-/// The distinct ids among `ids` of `resource_type` resources that exist in the
-/// tenant, read without resource bodies, `CHAIN_VALUE_CHUNK` ids per search.
+/// The distinct ids among `ids` of resources that exist in the tenant and
+/// match `scope` (a query on their type that the hop guard may have narrowed),
+/// read without resource bodies, `CHAIN_VALUE_CHUNK` ids per search.
 async fn existing_ids<S>(
     storage: &S,
     tenant: &TenantContext,
-    resource_type: &str,
+    scope: &SearchQuery,
     ids: Vec<String>,
 ) -> StorageResult<Vec<String>>
 where
@@ -662,7 +834,7 @@ where
         .collect();
     let mut live = Vec::new();
     for chunk in ids.chunks(CHAIN_VALUE_CHUNK) {
-        let query = SearchQuery::new(resource_type).with_parameter(SearchParameter {
+        let query = scope.clone().with_parameter(SearchParameter {
             name: "_id".to_string(),
             param_type: SearchParamType::Token,
             modifier: None,
@@ -720,6 +892,7 @@ async fn walk_back_out<S>(
     hops: &[ChainedParameter],
     parent_types_per_hop: &[Vec<String>],
     mut current_refs: Vec<String>,
+    options: ChainResolveOptions<'_>,
 ) -> StorageResult<Vec<String>>
 where
     S: SearchProvider + ?Sized,
@@ -735,10 +908,18 @@ where
         // referencing refs in two chunks does not inflate the next hop.
         let mut seen: HashSet<String> = HashSet::new();
         let mut next_refs: Vec<String> = Vec::new();
-        for parent_type in &parent_types_per_hop[i] {
+        // Each candidate parent type is judged once, as an empty query on it,
+        // and that (possibly narrowed) query is the base of every chunk.
+        let parents = options.confine_candidates(
+            parent_types_per_hop[i]
+                .iter()
+                .map(|t| (t.clone(), SearchQuery::new(t)))
+                .collect(),
+        )?;
+        for (parent_type, scope) in &parents {
             for chunk in current_refs.chunks(CHAIN_VALUE_CHUNK) {
                 let values: Vec<SearchValue> = chunk.iter().map(SearchValue::eq).collect();
-                let query = SearchQuery::new(parent_type).with_parameter(SearchParameter {
+                let query = scope.clone().with_parameter(SearchParameter {
                     name: ref_param.clone(),
                     param_type: SearchParamType::Reference,
                     modifier: None,
@@ -757,6 +938,7 @@ where
                         next_refs.push(r);
                     }
                 }
+                check_hop_ids(next_refs.len())?;
             }
         }
         current_refs = next_refs;
@@ -899,6 +1081,11 @@ where
         })
     };
 
+    // The source resources are a hop of their own: judged, and narrowed to
+    // what the caller may see, before they decide anything.
+    let mut source_query = source_query;
+    options.confine_hop(&mut source_query)?;
+
     let mut ids: Vec<Vec<String>> = vec![Vec::new(); base_types.len()];
     let mut keep = |reference: &str| {
         if let Some((ref_type, ref_id)) = reference.split_once('/') {
@@ -915,13 +1102,21 @@ where
         .search_reference_values(tenant, &source_query, &reverse_chain.reference_param)
         .await?
     {
+        // The provider holds the ceiling as it reads; this is for one that
+        // does not.
+        check_hop_ids(references.len())?;
         references.iter().for_each(|reference| keep(reference));
         return Ok(Some(ids));
     }
 
     let items = search_all_pages(storage, tenant, source_query).await?;
 
-    let extractor = SearchParameterExtractor::new(storage.search_param_registry(tenant));
+    // `_has` extracts `Reference` values only, which do not depend on the
+    // FHIR version; the version decides only which dates are `instant`s.
+    let extractor = SearchParameterExtractor::new(
+        storage.search_param_registry(tenant),
+        FhirVersion::default_enabled(),
+    );
     for resource in items {
         let refs = extract_references(
             &extractor,
@@ -1535,6 +1730,165 @@ mod tests {
         assert_eq!(ids, vec!["o1"], "only Smith's observation matches");
     }
 
+    /// #2501: the hop guard sees every hop the resolver runs and decides it.
+    /// A guard that narrows a hop (here, to one patient's Observations) changes
+    /// what a `_has` finds; one that refuses a hop's only type refuses the
+    /// search; one that refuses some candidates of a polymorphic hop leaves the
+    /// others to answer.
+    #[tokio::test]
+    async fn the_hop_guard_judges_every_hop() {
+        struct Guard;
+        impl ChainHopGuard for Guard {
+            fn confine_hop(&self, query: &mut SearchQuery) -> StorageResult<()> {
+                match query.resource_type.as_str() {
+                    // Only p1's own Observations.
+                    "Observation" => {
+                        query.compartment = Some(crate::types::CompartmentMembership {
+                            params: vec!["subject".into()],
+                            reference: "Patient/p1".into(),
+                        });
+                        Ok(())
+                    }
+                    "Practitioner" | "Location" => {
+                        Err(StorageError::Search(SearchError::ChainHopRefused {
+                            message: format!("no {}", query.resource_type),
+                        }))
+                    }
+                    _ => Ok(()),
+                }
+            }
+        }
+        let b = backend();
+        let t = tenant();
+        for (resource_type, body) in [
+            (
+                "Patient",
+                json!({"resourceType": "Patient", "id": "p1", "name": [{"family": "One"}]}),
+            ),
+            ("Patient", json!({"resourceType": "Patient", "id": "p2"})),
+            (
+                "Location",
+                json!({"resourceType": "Location", "id": "l1", "name": "One"}),
+            ),
+            (
+                "Practitioner",
+                json!({"resourceType": "Practitioner", "id": "pr1"}),
+            ),
+            (
+                "Observation",
+                json!({"resourceType": "Observation", "id": "o-leak",
+                "status": "final", "code": {"coding": [{"code": "LEAK-1"}]},
+                "subject": {"reference": "Patient/p2"},
+                "focus": [{"reference": "Patient/p1"}]}),
+            ),
+            (
+                "Observation",
+                json!({"resourceType": "Observation", "id": "o1",
+                "status": "final", "code": {"coding": [{"code": "X"}]},
+                "subject": {"reference": "Patient/p1"},
+                "performer": [{"reference": "Practitioner/pr1"}]}),
+            ),
+            (
+                "Observation",
+                json!({"resourceType": "Observation", "id": "o-location",
+                "status": "final", "code": {"coding": [{"code": "X"}]},
+                "subject": {"reference": "Location/l1"}}),
+            ),
+        ] {
+            b.create(&t, resource_type, body, FhirVersion::default())
+                .await
+                .unwrap();
+        }
+        let guarded = ChainResolveOptions {
+            hop_guard: Some(&Guard),
+            ..Default::default()
+        };
+        let ids_of = |query: SearchQuery, options: ChainResolveOptions<'static>| {
+            let (b, t) = (&b, &t);
+            async move {
+                let rewritten = resolve_chains_with(b, t, &query, options).await?;
+                let mut ids: Vec<String> = b
+                    .search(t, &rewritten)
+                    .await?
+                    .resources
+                    .items
+                    .iter()
+                    .map(|r| r.id().to_string())
+                    .collect();
+                ids.sort();
+                StorageResult::Ok(ids)
+            }
+        };
+
+        // Patient?_has:Observation:focus:code=LEAK-1
+        let mut has = SearchQuery::new("Patient");
+        has.reverse_chains.push(ReverseChainedParameter {
+            source_type: "Observation".to_string(),
+            reference_param: "focus".to_string(),
+            search_param: "code".to_string(),
+            modifier: None,
+            value: Some(SearchValue::eq("LEAK-1")),
+            nested: None,
+        });
+        assert_eq!(
+            ids_of(has.clone(), ChainResolveOptions::default())
+                .await
+                .unwrap(),
+            ["p1"]
+        );
+        assert!(ids_of(has, guarded).await.unwrap().is_empty());
+
+        // Observation?performer:Practitioner._id=pr1: the only hop is refused.
+        let mut performer = SearchQuery::new("Observation");
+        performer.parameters.push(SearchParameter {
+            name: "performer".to_string(),
+            param_type: SearchParamType::Reference,
+            modifier: None,
+            values: vec![SearchValue::eq("pr1")],
+            chain: vec![ChainedParameter {
+                reference_param: "performer".to_string(),
+                target_type: Some("Practitioner".to_string()),
+                target_param: "_id".to_string(),
+                has: None,
+            }],
+            components: vec![],
+        });
+        assert_eq!(
+            ids_of(performer.clone(), ChainResolveOptions::default())
+                .await
+                .unwrap(),
+            ["o1"]
+        );
+        assert!(matches!(
+            ids_of(performer, guarded).await,
+            Err(StorageError::Search(SearchError::ChainHopRefused { .. }))
+        ));
+
+        // Observation?subject.name=One: Patient answers, the refused Location
+        // candidate contributes nothing.
+        let mut subject_name = SearchQuery::new("Observation");
+        subject_name.parameters.push(SearchParameter {
+            name: "subject".to_string(),
+            param_type: SearchParamType::Reference,
+            modifier: None,
+            values: vec![SearchValue::eq("One")],
+            chain: vec![ChainedParameter {
+                reference_param: "subject".to_string(),
+                target_type: None,
+                target_param: "name".to_string(),
+                has: None,
+            }],
+            components: vec![],
+        });
+        assert_eq!(
+            ids_of(subject_name.clone(), ChainResolveOptions::default())
+                .await
+                .unwrap(),
+            ["o-location", "o1"]
+        );
+        assert_eq!(ids_of(subject_name, guarded).await.unwrap(), ["o1"]);
+    }
+
     #[tokio::test]
     async fn reverse_chain_has() {
         let b = backend();
@@ -1626,7 +1980,8 @@ mod tests {
             chain: vec![],
             components: vec![],
         });
-        let extractor = SearchParameterExtractor::new(b.search_param_registry(&t));
+        let extractor =
+            SearchParameterExtractor::new(b.search_param_registry(&t), FhirVersion::default());
         for param in ["subject", "patient"] {
             let indexed: std::collections::BTreeSet<String> = b
                 .search_reference_values(&t, &source, param)
@@ -2798,6 +3153,7 @@ mod tests {
             ChainResolveOptions::default(),
             ChainResolveOptions {
                 terminology: Some(&expander),
+                ..Default::default()
             },
         ] {
             for q in [
@@ -2935,6 +3291,7 @@ mod tests {
     ) -> StorageResult<Vec<String>> {
         let options = ChainResolveOptions {
             terminology: Some(expander),
+            ..Default::default()
         };
         let rewritten = resolve_chains_with(b, t, query, options).await?;
         let mut ids: Vec<String> = b
@@ -3206,6 +3563,138 @@ mod tests {
             N,
             "every observation whose encounter's patient is female matches"
         );
+    }
+
+    #[tokio::test]
+    async fn a_hop_past_its_ceiling_is_refused_not_truncated() {
+        for ids_only in [true, false] {
+            let storage = ScriptedPages::new(vec![
+                scripted_page(&["a", "b"], Some("c1"), true),
+                scripted_page(&["c", "d"], None, false),
+            ]);
+            let result = HOP_CAP_OVERRIDE
+                .scope(3, drain_scripted(&storage, ids_only))
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(StorageError::Search(SearchError::TooManyResults {
+                        count: 4,
+                        max: 3
+                    }))
+                ),
+                "ids_only={ids_only}: {result:?}"
+            );
+
+            let storage = ScriptedPages::new(vec![
+                scripted_page(&["a", "b"], Some("c1"), true),
+                scripted_page(&["c"], None, false),
+            ]);
+            let drained = HOP_CAP_OVERRIDE
+                .scope(3, drain_scripted(&storage, ids_only))
+                .await
+                .unwrap();
+            assert_eq!(drained, ["a", "b", "c"], "ids_only={ids_only}");
+        }
+    }
+
+    fn too_many(result: &StorageResult<SearchQuery>) -> Option<(usize, usize)> {
+        match result {
+            Err(StorageError::Search(SearchError::TooManyResults { count, max })) => {
+                Some((*count, *max))
+            }
+            _ => None,
+        }
+    }
+
+    /// A `_has` hop the provider answers from its reference index
+    /// (`search_reference_values`) never reaches `search_all_pages`, and has
+    /// the hop's ceiling all the same.
+    #[tokio::test]
+    async fn a_has_hop_read_from_the_reference_index_has_the_ceiling() {
+        let b = backend();
+        let t = tenant();
+        for i in 0..5 {
+            b.create(
+                &t,
+                "Observation",
+                json!({ "resourceType": "Observation", "id": format!("o{i}"), "status": "final",
+                        "subject": { "reference": format!("Patient/p{i}") } }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        }
+        let query = has("Patient", "Observation", "subject", "status", "final");
+
+        let refused = HOP_CAP_OVERRIDE
+            .scope(4, resolve_chains(&b, &t, &query))
+            .await;
+        assert_eq!(too_many(&refused), Some((5, 4)), "{refused:?}");
+
+        let resolved = HOP_CAP_OVERRIDE
+            .scope(5, resolve_chains(&b, &t, &query))
+            .await
+            .unwrap();
+        assert_positive_id_rewrite(&resolved, &["p0", "p1", "p2", "p3", "p4"]);
+    }
+
+    /// The ceiling is the hop's, not one search's: a hop is searched in
+    /// chunks of the previous hop's references, and every chunk here stays
+    /// under the ceiling while their union passes it.
+    #[tokio::test]
+    async fn a_hop_whose_chunks_together_pass_the_ceiling_is_refused() {
+        let b = backend();
+        let t = tenant();
+        const PATIENTS: usize = 300;
+        // 350 Observations: one per patient, and a second for 50 of them. No
+        // chunk of 250 patients has more than 300.
+        for i in 0..PATIENTS {
+            b.create(
+                &t,
+                "Patient",
+                json!({ "resourceType": "Patient", "id": format!("p{i}"), "gender": "female" }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+            for j in 0..(if i < 50 { 2 } else { 1 }) {
+                b.create(
+                    &t,
+                    "Observation",
+                    json!({ "resourceType": "Observation", "id": format!("o{i}-{j}"),
+                            "status": "final",
+                            "subject": { "reference": format!("Patient/p{i}") } }),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let query = forward(
+            "Observation",
+            &[("subject", "Patient", "gender")],
+            &["female"],
+        );
+
+        let refused = HOP_CAP_OVERRIDE
+            .scope(PATIENTS, resolve_chains(&b, &t, &query))
+            .await;
+        let (count, max) = too_many(&refused).unwrap_or_else(|| panic!("{refused:?}"));
+        assert_eq!(max, PATIENTS);
+        assert!(count > PATIENTS && count <= 350, "{count}");
+
+        let resolved = HOP_CAP_OVERRIDE
+            .scope(350, resolve_chains(&b, &t, &query))
+            .await
+            .unwrap();
+        let ids: usize = resolved
+            .parameters
+            .iter()
+            .filter(|p| p.name == "_id")
+            .map(|p| p.values.len())
+            .sum();
+        assert_eq!(ids, 350);
     }
 
     #[tokio::test]

@@ -2061,6 +2061,146 @@ async fn edit(form: &str) -> String {
     body_text(response).await
 }
 
+/// Posts `pairs` as a form to `uri` and returns the status and the body.
+async fn post_form(uri: &str, pairs: &[(&str, &str)]) -> (StatusCode, String) {
+    let mut serializer = form_urlencoded::Serializer::new(String::new());
+    for (name, value) in pairs {
+        serializer.append_pair(name, value);
+    }
+    let response = app()
+        .oneshot(
+            Request::post(uri)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(serializer.finish()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    (status, body_text(response).await)
+}
+
+/// A Patient with more nodes than the guided form builds rows for.
+fn patient_past_the_node_budget() -> Value {
+    serde_json::json!({
+        "resourceType": "Patient",
+        "name": (0..3_000).map(|i| serde_json::json!({"family": format!("f{i}")})).collect::<Vec<_>>()
+    })
+}
+
+/// A Patient under the node limit whose rows' add pickers (an empty object
+/// lists every element it allows) exceed the render budget.
+fn patient_past_the_render_budget() -> Value {
+    serde_json::json!({
+        "resourceType": "Patient",
+        "contact": vec![serde_json::json!({}); 4_000]
+    })
+}
+
+/// What every response for a document past the budget has in common: the
+/// notice instead of rows, and a body of bounded size. Unbounded, either
+/// document above renders tens of megabytes.
+fn assert_too_large_for_the_form(body: &str, sent: usize) {
+    assert!(body.contains("data-editor-too-large"), "no notice");
+    assert!(!body.contains(" data-path=\""), "rows were rendered");
+    assert!(!body.contains("editor-add__item"), "a picker was rendered");
+    assert!(
+        body.len() < 16 * sent + 200_000,
+        "{} bytes for a {sent}-byte document",
+        body.len()
+    );
+}
+
+/// The guided form does not render a document without bound: one with more
+/// nodes than it builds rows for, and one whose add pickers exceed the render
+/// budget, get a notice in place of the rows. The rest of the response is as
+/// usual, so the JSON view still edits and saves the document. An ordinary
+/// resource still gets its rows.
+#[tokio::test]
+async fn editor_render_replaces_the_rows_of_a_document_past_its_budget() {
+    for doc in [
+        patient_past_the_node_budget(),
+        patient_past_the_render_budget(),
+    ] {
+        let doc = doc.to_string();
+        for pane in ["", "form"] {
+            let (status, body) =
+                post_form("/ui/editor/render", &[("doc", &doc), ("pane", pane)]).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_too_large_for_the_form(&body, doc.len());
+            // What the editor scripts need to mount, mirror and save.
+            assert!(body.contains("id=\"editor-form\""));
+            assert!(body.contains("data-error-count=\"0\""));
+            assert!(body.contains("id=\"editor-doc\""));
+            assert!(body.contains("id=\"editor-pretty\""));
+            assert_eq!(body.contains("id=\"editor-source\""), pane.is_empty());
+        }
+    }
+
+    for pane in ["", "form"] {
+        let (status, body) = post_form(
+            "/ui/editor/render",
+            &[
+                ("doc", r#"{"resourceType":"Patient","contact":[{}]}"#),
+                ("pane", pane),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("data-editor-too-large"));
+        assert!(body.contains(" data-path=\""));
+    }
+}
+
+/// A document past the budget is still validated: its issue count gates Save
+/// as it does for any other document, and the issues are listed under the
+/// notice, a bounded number of them, because there are no rows to carry them.
+#[tokio::test]
+async fn editor_render_still_validates_a_document_past_its_budget() {
+    let doc = serde_json::json!({
+        "resourceType": "Patient",
+        "gender": "not-a-gender",
+        "name": (0..3_000).map(|i| serde_json::json!({"nope": i})).collect::<Vec<_>>()
+    })
+    .to_string();
+    let (status, body) = post_form("/ui/editor/render", &[("doc", &doc)]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_too_large_for_the_form(&body, doc.len());
+
+    let dom = Dom::fragment(&body);
+    let count: usize = dom
+        .one("#editor-form")
+        .attr("data-error-count")
+        .and_then(|count| count.parse().ok())
+        .expect("an error count");
+    assert!(count > 3_000, "every issue is counted, got {count}");
+    assert_eq!(dom.count(".editor__orphan"), 200);
+    let issues: Value =
+        serde_json::from_str(dom.one(".editor-validity").attr("data-issues").unwrap()).unwrap();
+    assert_eq!(issues.as_array().unwrap().len(), 200);
+}
+
+/// The SQL on FHIR pages build the same guided form inline when a Save is
+/// refused, from the document that was posted. They meet the same budget.
+#[tokio::test]
+async fn sql_save_error_pages_replace_the_rows_of_a_document_past_the_budget() {
+    for doc in [
+        patient_past_the_node_budget(),
+        patient_past_the_render_budget(),
+    ] {
+        let doc = doc.to_string();
+        for uri in [
+            "/ui/sql/view-definitions",
+            "/ui/sql/queries",
+            "/ui/sql/views",
+        ] {
+            let (status, body) = post_form(uri, &[("json", &doc), ("sql", "")]).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_too_large_for_the_form(&body, doc.len());
+        }
+    }
+}
+
 /// Builds a `pane=form` request body (#843): `doc` plus any extra fields
 /// (`op`, `path`, `name`, ...), form-urlencoded the way the browser would.
 fn form_pane_body(doc: &Value, extra: &[(&str, &str)]) -> String {
@@ -2365,6 +2505,42 @@ async fn editor_page_renders_the_shell() {
     // The resource is fetched by the browser from the FHIR API; the UI crate
     // never touches storage.
     assert!(html.contains(r#"data-type="Patient""#));
+}
+
+/// #2942: the editor's script fetches `/{type}/{id}`, so a link whose type or
+/// id is anything else gets the not-found page and no editor shell.
+#[tokio::test]
+async fn editor_page_refuses_a_type_or_id_that_is_not_one() {
+    for request in [
+        "/ui/editor?type=%2Fexample.invalid%2Fx&id=y",
+        "/ui/editor?type=%5Cexample.invalid%5Cx&id=y",
+        "/ui/editor?type=Patient%2Fabc%2F_history&id=1",
+        "/ui/editor?type=patient&id=abc",
+        "/ui/editor?type=Patient&id=..",
+        "/ui/editor?type=Patient&id=.",
+        "/ui/editor?type=Patient&id=a%2F..%2Fb",
+        "/ui/editor?type=Patient&id=%24export%3Fx%3D",
+    ] {
+        let response = app()
+            .oneshot(Request::get(request).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{request}");
+        let html = body_text(response).await;
+        assert!(!html.contains(r#"id="editor""#), "{request}");
+        assert!(!html.contains("example.invalid"), "{request}");
+    }
+    // Ids that only look unusual still open.
+    for request in [
+        "/ui/editor?type=Patient&id=.a",
+        "/ui/editor?type=Patient&id=1.2-b",
+    ] {
+        let response = app()
+            .oneshot(Request::get(request).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{request}");
+    }
 }
 
 #[tokio::test]
@@ -7466,6 +7642,54 @@ async fn seed_export_job(store: &InMemorySettingsStore, job_id: &str, job: Value
         .expect("seed sql export job");
 }
 
+/// A Library declaring more distinct dependencies than one render resolves
+/// looks up only the first 64; the rest are shown as not looked up rather
+/// than costing a read or search each on every render.
+#[tokio::test]
+async fn a_library_with_too_many_dependencies_looks_up_only_the_first_64() {
+    let deps: Vec<Value> = (0..70)
+        .map(|i| {
+            serde_json::json!({"type": "depends-on", "label": format!("t{i}"),
+                "resource": format!("http://example.org/ViewDefinition/vd-{i}")})
+        })
+        .collect();
+    let library = serde_json::json!({
+        "resourceType": "Library", "id": "wide", "name": "wide_view", "status": "active",
+        "url": "http://example.org/Library/wide_view",
+        "type": {"coding": [{"system": LIBRARY_TYPES_SYSTEM, "code": "sql-view"}]},
+        "content": [{"contentType": "application/sql", "data": BASE64.encode("SELECT 1")}],
+        "relatedArtifact": deps,
+    });
+    let source = helios_ui::StaticConformanceSource::empty().with(
+        "Library",
+        helios_fhir::FhirVersion::R4,
+        vec![library],
+    );
+    let app = library_app(source);
+    let response = app
+        .oneshot(
+            Request::get("/ui/sql/views?lib=wide")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_text(response).await;
+    let reads_from = text_between(&html, r#"id="lib-tables""#, r#"id="lib-tables-add-table""#);
+    assert_eq!(
+        reads_from.matches("Not looked up").count(),
+        6,
+        "{reads_from}"
+    );
+    assert_eq!(
+        reads_from.matches(">Not found<").count(),
+        64,
+        "{reads_from}"
+    );
+    assert!(reads_from.contains("Only the first 64 distinct dependencies are looked up."));
+}
+
 /// #842: the SQL View's own page resolves *Reads from* (one row to
 /// the stored ViewDefinition by canonical URL, one to nothing) and lists
 /// *Used by* — the SQL Query depending on it by `url`, and the export job
@@ -10345,4 +10569,21 @@ async fn resources_page_hands_the_history_operation_labels_to_the_script() {
             "missing data-msg-op-{op}"
         );
     }
+}
+
+/// Page snapshots must not be cached in localStorage, where they outlive the
+/// session: htmx reads its config from this meta before it loads.
+#[tokio::test]
+async fn layout_keeps_no_htmx_history_cache() {
+    let response = app()
+        .oneshot(Request::get("/ui/resources").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_text(response).await;
+    let config = html
+        .find(r#"<meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":true}'>"#)
+        .expect("htmx-config meta in the layout");
+    let htmx = html.find("htmx.min.js").expect("htmx in the layout");
+    assert!(config < htmx, "the config must precede htmx");
 }

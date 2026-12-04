@@ -51,19 +51,19 @@ otel = ["helios-observability/otel"]
 
 [dependencies]
 # Core dependencies
-helios-fhir = { path = "../fhir", version = "0.2.8", default-features = false }
-helios-persistence = { path = "../persistence", version = "0.2.8", default-features = false }
-helios-serde = { path = "../serde", version = "0.2.8", optional = true, default-features = false }
-helios-sof = { path = "../sof", version = "0.2.8", default-features = false }
-helios-auth = { path = "../auth", version = "0.2.8" }
+helios-fhir = { path = "../fhir", version = "0.2.12", default-features = false }
+helios-persistence = { path = "../persistence", version = "0.2.12", default-features = false }
+helios-serde = { path = "../serde", version = "0.2.12", optional = true, default-features = false }
+helios-sof = { path = "../sof", version = "0.2.12", default-features = false }
+helios-auth = { path = "../auth", version = "0.2.12" }
 # `SearchProvider::search_param_registry` returns a `parking_lot::RwLock`; the
 # patient-compartment confinement (#1618) names it, as do the batch unit
 # tests' mock storage.
 parking_lot = "0.12"
-helios-audit = { path = "../audit", version = "0.2.8", default-features = false }
-helios-subscriptions = { path = "../subscriptions", version = "0.2.8", optional = true, default-features = false }
-helios-fhir-validator = { path = "../fhir-validator", version = "0.2.8", default-features = false, features = ["fhirpath"] }
-helios-observability = { path = "../observability", version = "0.2.8" }
+helios-audit = { path = "../audit", version = "0.2.12", default-features = false }
+helios-subscriptions = { path = "../subscriptions", version = "0.2.12", optional = true, default-features = false }
+helios-fhir-validator = { path = "../fhir-validator", version = "0.2.12", default-features = false, features = ["fhirpath"] }
+helios-observability = { path = "../observability", version = "0.2.12" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -79,8 +79,11 @@ async-trait = "0.1"
 
 # Web framework
 axum = { version = "0.8", features = ["json", "query", "matched-path", "ws"] }
+# Names the size-limit error of axum's WebSocket, so an over-limit message is
+# answered with close code 1009. Must stay the version axum is built on.
+tungstenite = "0.29"
 tower = { version = "0.5", features = ["full"] }
-tower-http = { version = "0.6", features = ["cors", "trace", "timeout", "request-id", "compression-full", "decompression-full"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "timeout", "request-id", "compression-full", "decompression-full", "set-header"] }
 http = "1.0"
 # Names the length-limit error of `axum::body::to_bytes`, so an over-limit
 # batch body maps to 413 instead of a generic 400.
@@ -94,7 +97,6 @@ serde_urlencoded = "0.7"
 
 # Error handling
 thiserror = "2"
-anyhow = "1.0"
 
 # Logging and tracing
 tracing = "0.1"
@@ -154,6 +156,8 @@ libc = "0.2"
 
 [dev-dependencies]
 http-body = "1"
+# WebSocket client for the subscription bind route tests
+tokio-tungstenite = "0.29"
 wiremock = "0.6" # terminology server stub for SQL query terminology dependencies
 # HTTP testing
 axum-test = "18.0"
