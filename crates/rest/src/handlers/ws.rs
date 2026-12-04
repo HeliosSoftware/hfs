@@ -150,13 +150,17 @@ async fn handle_ws_connection(
         }
     };
 
-    // Register this client with the WebSocket manager.
-    let Some((client_id, mut rx)) = engine
+    // Register this client with the WebSocket manager. A bind past a client
+    // limit is closed with a reason naming the limit it reached.
+    let (client_id, mut rx) = match engine
         .ws_manager()
         .register_client(&tenant_id, &subscription_id)
-    else {
-        close_with_policy_violation(&mut socket, "too-many-clients").await;
-        return;
+    {
+        Ok(client) => client,
+        Err(refused) => {
+            close_with_policy_violation(&mut socket, refused.close_reason()).await;
+            return;
+        }
     };
     let ws_manager = Arc::clone(engine.ws_manager());
 

@@ -79,6 +79,23 @@ pub struct SubscriptionConfig {
     /// `full-resource` content).
     pub ws_max_queued_bytes: usize,
 
+    /// Share of [`Self::ws_max_queued_bytes`] the WebSocket clients of one
+    /// tenant may hold between them, so that one tenant's clients that stop
+    /// reading cannot make every other tenant's notifications miss the
+    /// budget. A notification that does not fit in its tenant's share is not
+    /// queued, and only that tenant's clients are dropped. `None` is the
+    /// whole budget; the effective share is at most the budget.
+    pub ws_max_queued_bytes_per_tenant: Option<usize>,
+
+    /// WebSocket clients that may be bound at once across every tenant and
+    /// subscription. A bind past it is refused. `None` is no limit.
+    pub ws_max_clients: Option<usize>,
+
+    /// WebSocket clients one tenant may have bound at once across its
+    /// subscriptions. A bind past it is refused. `None` leaves only
+    /// [`Self::ws_max_clients`].
+    pub ws_max_clients_per_tenant: Option<usize>,
+
     /// When `true`, rest-hook delivery to private/loopback/link-local IPs is
     /// permitted. Default `false`: the endpoint is chosen by whoever writes
     /// the Subscription. Set `HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true`
@@ -173,6 +190,9 @@ impl Default for SubscriptionConfig {
             supported_channel_types: vec!["rest-hook".to_string()],
             ws_token_lifetime_secs: 30,
             ws_max_queued_bytes: crate::channels::ws_manager::DEFAULT_MAX_QUEUED_BYTES,
+            ws_max_queued_bytes_per_tenant: None,
+            ws_max_clients: None,
+            ws_max_clients_per_tenant: None,
             allow_private_endpoints: false,
             smtp: None,
             messaging: None,
@@ -255,6 +275,36 @@ impl SubscriptionConfig {
             self.per_subscription_queue_capacity,
             self.max_pending_notifications,
         ));
+        let ws_share = match self.ws_max_queued_bytes_per_tenant {
+            Some(share) if share == 0 || share > tokio::sync::Semaphore::MAX_PERMITS => {
+                tracing::warn!(
+                    setting = "ws_max_queued_bytes_per_tenant",
+                    configured = share,
+                    effective = self.ws_max_queued_bytes,
+                    "Invalid subscription dispatch limit; using the whole WebSocket byte budget"
+                );
+                self.ws_max_queued_bytes
+            }
+            Some(share) => share,
+            None => self.ws_max_queued_bytes,
+        };
+        self.ws_max_queued_bytes_per_tenant = Some(ws_share.min(self.ws_max_queued_bytes));
+        for (name, limit) in [
+            ("ws_max_clients", &mut self.ws_max_clients),
+            (
+                "ws_max_clients_per_tenant",
+                &mut self.ws_max_clients_per_tenant,
+            ),
+        ] {
+            if *limit == Some(0) {
+                tracing::warn!(
+                    setting = name,
+                    configured = 0,
+                    "Invalid WebSocket client limit; no limit applies"
+                );
+                *limit = None;
+            }
+        }
         self
     }
 }
@@ -385,6 +435,46 @@ mod tests {
         }
         .normalize_dispatch_limits();
         assert_eq!(config.ws_max_queued_bytes, 4096);
+    }
+
+    #[test]
+    fn the_websocket_tenant_share_defaults_to_and_is_capped_at_the_byte_budget() {
+        let share = |configured: Option<usize>| {
+            SubscriptionConfig {
+                ws_max_queued_bytes: 4096,
+                ws_max_queued_bytes_per_tenant: configured,
+                ..SubscriptionConfig::default()
+            }
+            .normalize_dispatch_limits()
+            .ws_max_queued_bytes_per_tenant
+        };
+        assert_eq!(share(None), Some(4096));
+        assert_eq!(share(Some(0)), Some(4096));
+        assert_eq!(share(Some(1024)), Some(1024));
+        assert_eq!(share(Some(1 << 20)), Some(4096));
+    }
+
+    #[test]
+    fn websocket_client_limits_default_to_none_and_zero_means_none() {
+        let config = SubscriptionConfig::default().normalize_dispatch_limits();
+        assert_eq!(config.ws_max_clients, None);
+        assert_eq!(config.ws_max_clients_per_tenant, None);
+        let config = SubscriptionConfig {
+            ws_max_clients: Some(0),
+            ws_max_clients_per_tenant: Some(0),
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(config.ws_max_clients, None);
+        assert_eq!(config.ws_max_clients_per_tenant, None);
+        let config = SubscriptionConfig {
+            ws_max_clients: Some(500),
+            ws_max_clients_per_tenant: Some(50),
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(config.ws_max_clients, Some(500));
+        assert_eq!(config.ws_max_clients_per_tenant, Some(50));
     }
 
     #[test]
