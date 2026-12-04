@@ -106,6 +106,8 @@ HFS skills:
 - `$work-with-ui` - The `crates/ui` web UI: Askama templates, htmx fragments, `/ui` routes, vendored assets, i18n, and the Rust + Playwright test rings.
 - `$hts-api-skill` - Reference for building UI on the HTS HTTP API: routes, content negotiation, OperationOutcome rendering, the `HFS_TERMINOLOGY_SERVER` proxy pattern, and client gaps.
 - `$create-issue` - File a GitHub issue describing work to be done, and stop there; never implements the fix.
+- `$review-pr` - Review a pull request in new worktrees: test with and without the change, assess security and performance impact, file follow-up issues not already recorded, and give a clear merge verdict.
+- `$babysit-pr` - Monitor a pull request through CI and review: wait without polling, diagnose failed checks against the HFS workflows, separate flakes from real failures, report when it is ready to merge.
 - `$work-with-book` - Writing and editing pages of the mdBook documentation site under `book/`: format conventions, page template, link check, local build, and tag-only publishing.
 - `$bulk-data-export` - FHIR Bulk Data Access `$export` jobs, manifests, output storage, and behavior notes.
 - `$bulk-data-submit` - FHIR Bulk Data Submit `$bulk-submit` ingestion, status, OAuth, JWE, and worker settings.
