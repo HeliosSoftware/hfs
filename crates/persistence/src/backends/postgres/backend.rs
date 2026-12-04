@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use deadpool_postgres::{Config, GenericClient, Pool, Runtime};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -103,18 +102,19 @@ fn fresh_overlay_registry(
         .flatten()
 }
 
-/// A cheap summary of a tenant's live `SearchParameter` rows (#1897).
+/// A cheap summary of a tenant's `SearchParameter` rows (#1897): the tenant's
+/// row of `search_parameter_epoch` (schema v58).
 ///
-/// Every mutation of a live row moves it: a create or update bumps the newest
-/// `last_updated`, a delete lowers the live count (or, for the newest row,
-/// the maximum). Only a delete paired with a create whose timestamp does not
-/// exceed the previous maximum — clock skew between HFS processes within one
-/// write — leaves both unchanged, and the TTL refresh bounds that case as it
-/// does every other backend's cache.
+/// Database triggers on `resources` bump `epoch` in the same transaction as
+/// every insert, update, delete or truncate that touches a `SearchParameter`
+/// row, whoever the writer is, so a reader sees the new epoch exactly when it
+/// sees the changed row. `row_version` is the row's `xmin`, so even a row
+/// deleted and re-created at a lower epoch reads as a change. A tenant with no
+/// row reads as `(0, None)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OverlayFingerprint {
-    live: i64,
-    newest: Option<DateTime<Utc>>,
+    epoch: i64,
+    row_version: Option<i64>,
 }
 
 /// PostgreSQL backend for FHIR resource storage.
@@ -1493,20 +1493,20 @@ impl PostgresBackend {
         Ok(count)
     }
 
-    /// The statement a write runs to validate its cached overlay (#1897):
-    /// the tenant's live `SearchParameter` count and newest `last_updated`.
-    /// Both come from `idx_resources_search (tenant_id, resource_type,
-    /// last_updated DESC, id) WHERE is_deleted = FALSE`, so this is an
-    /// index-only scan of the tenant's ~1,400 seeded entries, not a read and
-    /// decode of their ~1.5 MB of JSONB.
+    /// The statement a write runs to validate its cached overlay (#1897): the
+    /// tenant's SearchParameter epoch, one primary-key lookup of
+    /// `search_parameter_epoch` (see [`OverlayFingerprint`]).
     ///
-    /// `#[doc(hidden)] pub` only so the integration tests can `EXPLAIN` the
-    /// exact statement and pin that plan.
+    /// It replaced `COUNT(*), MAX(last_updated)` over the tenant's live
+    /// `SearchParameter` rows, which on a database autovacuum had not yet
+    /// visited read every one of the ~1,400 seeded rows from the heap: 2.1 ms
+    /// a call, two thirds of all statement time in the CRUD benchmark.
+    ///
+    /// `#[doc(hidden)] pub` only so the integration tests can run and
+    /// `EXPLAIN` the exact statement.
     #[doc(hidden)]
-    pub const OVERLAY_FINGERPRINT_SQL: &'static str = "SELECT COUNT(*)::bigint, MAX(last_updated) \
-         FROM resources \
-         WHERE tenant_id = $1 AND resource_type = 'SearchParameter' \
-           AND is_deleted = FALSE";
+    pub const OVERLAY_FINGERPRINT_SQL: &'static str =
+        "SELECT epoch, xmin::text::bigint FROM search_parameter_epoch WHERE tenant_id = $1";
 
     async fn overlay_fingerprint<C>(
         &self,
@@ -1516,20 +1516,33 @@ impl PostgresBackend {
     where
         C: GenericClient + Sync + ?Sized,
     {
-        let row = client
-            .query_one(Self::OVERLAY_FINGERPRINT_SQL, &[&tenant_id])
+        let failed = |e: tokio_postgres::Error| {
+            crate::error::StorageError::Backend(BackendError::Internal {
+                backend_name: "postgres".to_string(),
+                message: format!("Failed to fingerprint tenant SearchParameters: {e}"),
+                source: None,
+            })
+        };
+        // Fixed text and a primary-key lookup: the prepared-statement cache's
+        // own rules (see `cached.rs`), and one round trip instead of two.
+        let statement = client
+            .prepare_cached(Self::OVERLAY_FINGERPRINT_SQL)
             .await
-            .map_err(|e| {
-                crate::error::StorageError::Backend(BackendError::Internal {
-                    backend_name: "postgres".to_string(),
-                    message: format!("Failed to fingerprint tenant SearchParameters: {e}"),
-                    source: None,
-                })
-            })?;
-        Ok(OverlayFingerprint {
-            live: row.get(0),
-            newest: row.get(1),
-        })
+            .map_err(failed)?;
+        let row = client
+            .query_opt(&statement, &[&tenant_id])
+            .await
+            .map_err(failed)?;
+        Ok(row.map_or(
+            OverlayFingerprint {
+                epoch: 0,
+                row_version: None,
+            },
+            |row| OverlayFingerprint {
+                epoch: row.get(0),
+                row_version: row.get(1),
+            },
+        ))
     }
 
     /// Reads the tenant's stored overlay on the caller's connection: every
@@ -1718,8 +1731,8 @@ impl PostgresBackend {
     /// it (#1897). Before this, every indexed write ran the authoritative
     /// read: one query and one JSONB decode per stored SearchParameter (1,372
     /// seeded, ~1.5 MB) per call, 93% of the database's time in the benchmark
-    /// crud suite at 24.8 ms a call. Now it fingerprints the tenant's live
-    /// `SearchParameter` rows with one index-only probe
+    /// crud suite at 24.8 ms a call. Now it fingerprints the tenant's
+    /// `SearchParameter` rows with one primary-key read of their epoch
     /// ([`Self::OVERLAY_FINGERPRINT_SQL`]) on the same guarded connection, so
     /// a SearchParameter committed by another HFS process is still seen by the
     /// next write here, and only a changed fingerprint pays the full read,
@@ -2199,8 +2212,8 @@ mod tests {
     fn overlay(validated_at: Option<std::time::Instant>) -> StoredOverlay {
         StoredOverlay {
             fingerprint: Some(OverlayFingerprint {
-                live: 1,
-                newest: None,
+                epoch: 1,
+                row_version: None,
             }),
             definitions: Vec::new(),
             registry: Some(Arc::new(RwLock::new(SearchParameterRegistry::new()))),

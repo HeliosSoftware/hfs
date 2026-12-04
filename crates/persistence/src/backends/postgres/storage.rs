@@ -2346,6 +2346,10 @@ impl ResourceStorage for PostgresBackend {
             "DELETE FROM resource_fts WHERE tenant_id = $1",
             "DELETE FROM resource_history WHERE tenant_id = $1",
             "DELETE FROM resources WHERE tenant_id = $1",
+            // After `resources`, whose SearchParameter deletes bump it. A
+            // cached overlay fingerprint includes the row's `xmin`, so a row
+            // re-created later at a lower epoch still reads as a change.
+            "DELETE FROM search_parameter_epoch WHERE tenant_id = $1",
         ] {
             tx.execute(sql, &[&id])
                 .await

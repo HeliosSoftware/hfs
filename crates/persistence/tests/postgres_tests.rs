@@ -5784,6 +5784,8 @@ mod postgres_integration {
          SELECT 'seed-p', 'Patient', $1, 'seed', 'seed' \
          WHERE NOT EXISTS (SELECT 1 FROM resource_fts WHERE tenant_id = $1)",
         "INSERT INTO bulk_provider_submissions (tenant_id, id, data) VALUES ($1, 'seed-prov', '{}'::jsonb)",
+        "INSERT INTO search_parameter_epoch (tenant_id, epoch) VALUES ($1, 7) \
+         ON CONFLICT (tenant_id) DO UPDATE SET epoch = search_parameter_epoch.epoch + 7",
         "INSERT INTO sof_terminology_relations (tenant_id, canonical, kind, row_count, materialized_at) \
          VALUES ($1, 'http://example.org/vs', 'valueset', 1, NOW())",
         "INSERT INTO sof_terminology_refs (tenant_id, library_id, canonical) \
@@ -32203,9 +32205,9 @@ mod postgres_integration {
     }
 
     /// #1897: the fingerprint is what a write trusts. A change to a stored
-    /// SearchParameter's body that leaves the tenant's live count and newest
-    /// `last_updated` untouched — only raw SQL can do that; every HFS write
-    /// path bumps `last_updated` — is served from the cache, which is the
+    /// SearchParameter's body that leaves the tenant's epoch untouched — only
+    /// raw SQL with the epoch triggers disabled can do that; every other
+    /// write of the row bumps it — is served from the cache, which is the
     /// proof that the full read no longer runs on every write. The TTL
     /// refresh then picks it up, as on every other backend.
     #[tokio::test]
@@ -32236,8 +32238,13 @@ mod postgres_integration {
             vec!["warm".to_string()]
         );
 
-        // Repoint the parameter at `Patient.name.family` behind the cache's back.
+        // Repoint the parameter at `Patient.name.family` behind the cache's
+        // back, with the epoch trigger off so the fingerprint stays put.
         let client = reindex_test_client_for(&dbname).await;
+        client
+            .batch_execute("ALTER TABLE resources DISABLE TRIGGER hfs_sp_epoch_update")
+            .await
+            .unwrap();
         let rewritten = client
             .execute(
                 "UPDATE resources SET data = jsonb_set(data, '{expression}', '\"Patient.name.family\"')
@@ -32247,6 +32254,10 @@ mod postgres_integration {
             .await
             .unwrap();
         assert_eq!(rewritten, 1);
+        client
+            .batch_execute("ALTER TABLE resources ENABLE TRIGGER hfs_sp_epoch_update")
+            .await
+            .unwrap();
 
         // Same fingerprint: the write extracts with the cached expression.
         backend
@@ -32292,38 +32303,26 @@ mod postgres_integration {
         );
     }
 
-    /// #1897: the fingerprint probe is an index-only scan of
-    /// `idx_resources_search`, seeking on tenant and resource type. It never
-    /// fetches the rows' JSONB, which is what made the read it replaces cost
-    /// 24.8 ms a call.
+    /// #1897: the fingerprint probe reads one row of `search_parameter_epoch`
+    /// by its primary key and never touches `resources`, however many
+    /// SearchParameters the tenant stores. The aggregate it replaced visited
+    /// every one of the tenant's ~1,400 seeded rows, from the heap on a
+    /// database autovacuum had not yet visited (2.1 ms a call).
     #[tokio::test]
-    async fn postgres_overlay_fingerprint_is_an_index_only_scan() {
-        fn scans_on_resources<'a>(
-            plan: &'a serde_json::Value,
-            out: &mut Vec<&'a serde_json::Value>,
-        ) {
+    async fn postgres_overlay_fingerprint_reads_one_epoch_row() {
+        fn relations<'a>(plan: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
             match plan {
                 serde_json::Value::Object(fields) => {
-                    let on_resources = fields
-                        .get("Relation Name")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("resources")
-                        || fields
-                            .get("Index Name")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|name| {
-                                name == "resources_pkey" || name.starts_with("idx_resources_")
-                            });
-                    if on_resources {
+                    if fields.contains_key("Relation Name") || fields.contains_key("Index Name") {
                         out.push(plan);
                     }
                     for value in fields.values() {
-                        scans_on_resources(value, out);
+                        relations(value, out);
                     }
                 }
                 serde_json::Value::Array(values) => {
                     for value in values {
-                        scans_on_resources(value, out);
+                        relations(value, out);
                     }
                 }
                 _ => {}
@@ -32335,11 +32334,6 @@ mod postgres_integration {
         seed_startup_search_parameters(&backend, &tenants).await;
 
         let client = reindex_test_client_for(&dbname).await;
-        // Set the visibility map so the planner can price an index-only scan.
-        client
-            .batch_execute("VACUUM ANALYZE resources")
-            .await
-            .unwrap();
         client
             .batch_execute("BEGIN; SET LOCAL enable_seqscan = off")
             .await
@@ -32358,24 +32352,261 @@ mod postgres_integration {
         client.batch_execute("ROLLBACK").await.unwrap();
 
         let mut scans = Vec::new();
-        scans_on_resources(&plan, &mut scans);
-        assert_eq!(scans.len(), 1, "one scan of resources: {plan}");
+        relations(&plan, &mut scans);
+        assert_eq!(scans.len(), 1, "one scan: {plan}");
         let scan = scans[0];
         assert_eq!(
-            scan["Node Type"].as_str(),
-            Some("Index Only Scan"),
-            "the fingerprint must not fetch heap rows: {plan}"
+            scan["Relation Name"].as_str(),
+            Some("search_parameter_epoch"),
+            "the probe must not read resources: {plan}"
         );
         assert_eq!(
             scan["Index Name"].as_str(),
-            Some("idx_resources_search"),
+            Some("search_parameter_epoch_pkey"),
             "{plan}"
         );
-        let cond = scan["Index Cond"].as_str().unwrap_or_default();
-        assert!(
-            cond.contains("tenant_id") && cond.contains("resource_type"),
-            "the probe must seek on tenant and type, got {cond}: {plan}"
+    }
+
+    /// Reads the overlay probe for `tenant` the way a write does.
+    async fn overlay_probe(client: &tokio_postgres::Client, tenant: &str) -> (i64, Option<i64>) {
+        client
+            .query_opt(PostgresBackend::OVERLAY_FINGERPRINT_SQL, &[&tenant])
+            .await
+            .unwrap()
+            .map_or((0, None), |row| (row.get(0), row.get(1)))
+    }
+
+    /// Schema v58: the epoch the overlay probe reads moves with every write
+    /// of a tenant's `SearchParameter` rows by ANY writer of `resources` (here
+    /// raw SQL on its own connection, as another process or tool would),
+    /// and only with those: a Patient write, or another tenant's
+    /// SearchParameter, leaves it alone. Covers insert, a body-only update
+    /// that keeps `last_updated` (which the old count/max probe missed), soft
+    /// delete, hard delete, a type change, and `TRUNCATE`.
+    #[tokio::test]
+    async fn postgres_overlay_probe_moves_with_any_search_parameter_write() {
+        let (_backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+        let tenant = "sp-epoch-raw";
+        let other = "sp-epoch-other";
+        let insert = |t: &'static str, rtype: &'static str, id: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .execute(
+                        "INSERT INTO resources
+                             (tenant_id, resource_type, id, version_id, data, last_updated, is_deleted)
+                         VALUES ($1, $2, $3, '1',
+                                 jsonb_build_object('resourceType', $2::text, 'id', $3::text),
+                                 now(), FALSE)",
+                        &[&t, &rtype, &id],
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let start = overlay_probe(&client, tenant).await;
+        assert_eq!(
+            start,
+            (0, None),
+            "a tenant with no SearchParameter reads as epoch 0"
         );
+
+        insert(tenant, "Patient", "p1").await;
+        assert_eq!(
+            overlay_probe(&client, tenant).await,
+            start,
+            "a Patient insert"
+        );
+
+        insert(tenant, "SearchParameter", "sp1").await;
+        let created = overlay_probe(&client, tenant).await;
+        assert_ne!(created, start, "a SearchParameter insert");
+
+        insert(other, "SearchParameter", "sp1").await;
+        assert_eq!(
+            overlay_probe(&client, tenant).await,
+            created,
+            "another tenant's SearchParameter"
+        );
+
+        client
+            .execute(
+                "UPDATE resources SET data = data || '{\"name\":\"x\"}'
+                  WHERE tenant_id = $1 AND resource_type = 'Patient'",
+                &[&tenant],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            overlay_probe(&client, tenant).await,
+            created,
+            "a Patient update"
+        );
+
+        client
+            .execute(
+                "UPDATE resources SET data = jsonb_set(data, '{expression}', '\"Patient.name\"')
+                  WHERE tenant_id = $1 AND resource_type = 'SearchParameter' AND id = 'sp1'",
+                &[&tenant],
+            )
+            .await
+            .unwrap();
+        let updated = overlay_probe(&client, tenant).await;
+        assert_ne!(updated, created, "a body-only SearchParameter update");
+
+        client
+            .execute(
+                "UPDATE resources SET is_deleted = TRUE, deleted_at = now()
+                  WHERE tenant_id = $1 AND resource_type = 'SearchParameter' AND id = 'sp1'",
+                &[&tenant],
+            )
+            .await
+            .unwrap();
+        let soft_deleted = overlay_probe(&client, tenant).await;
+        assert_ne!(soft_deleted, updated, "a SearchParameter soft delete");
+
+        client
+            .execute(
+                "DELETE FROM resources
+                  WHERE tenant_id = $1 AND resource_type = 'SearchParameter' AND id = 'sp1'",
+                &[&tenant],
+            )
+            .await
+            .unwrap();
+        let hard_deleted = overlay_probe(&client, tenant).await;
+        assert_ne!(hard_deleted, soft_deleted, "a SearchParameter hard delete");
+
+        client
+            .execute(
+                "DELETE FROM resources WHERE tenant_id = $1 AND resource_type = 'Patient'",
+                &[&tenant],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            overlay_probe(&client, tenant).await,
+            hard_deleted,
+            "a Patient delete"
+        );
+
+        // A row that becomes a SearchParameter by a type change.
+        insert(tenant, "Basic", "b1").await;
+        assert_eq!(overlay_probe(&client, tenant).await, hard_deleted);
+        client
+            .execute(
+                "UPDATE resources SET resource_type = 'SearchParameter'
+                  WHERE tenant_id = $1 AND resource_type = 'Basic' AND id = 'b1'",
+                &[&tenant],
+            )
+            .await
+            .unwrap();
+        let retyped = overlay_probe(&client, tenant).await;
+        assert_ne!(retyped, hard_deleted, "an update into SearchParameter");
+
+        // A rolled-back SearchParameter write leaves the epoch as it was.
+        client.batch_execute("BEGIN").await.unwrap();
+        insert(tenant, "SearchParameter", "rolled-back").await;
+        assert_ne!(
+            overlay_probe(&client, tenant).await,
+            retyped,
+            "the writer's own transaction sees its bump"
+        );
+        client.batch_execute("ROLLBACK").await.unwrap();
+        assert_eq!(overlay_probe(&client, tenant).await, retyped, "a rollback");
+
+        let other_before = overlay_probe(&client, other).await;
+        client.batch_execute("TRUNCATE resources").await.unwrap();
+        assert_ne!(overlay_probe(&client, tenant).await, retyped, "TRUNCATE");
+        assert_ne!(
+            overlay_probe(&client, other).await,
+            other_before,
+            "TRUNCATE moves every tenant"
+        );
+    }
+
+    /// Schema v58 end to end: a SearchParameter create, update and delete
+    /// written by raw SQL on another connection — not through any HFS cache
+    /// — is seen by this backend's very next write, which indexes with
+    /// exactly the definitions then stored. The update changes only the
+    /// body (no `last_updated` bump), which the pre-v58 probe could not see.
+    #[tokio::test]
+    async fn postgres_write_sees_raw_sql_search_parameter_changes_at_once() {
+        let (backend, dbname) = isolated_reindex_backend().await;
+        let backend = backend.with_overlay_fingerprint_ttl(std::time::Duration::ZERO);
+        let tenant = create_tenant("sp-epoch-raw-e2e");
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let write = |id: &'static str, given: &'static str, family: &'static str| {
+            let backend = &backend;
+            let tenant = &tenant;
+            async move {
+                backend
+                    .create(
+                        tenant,
+                        "Patient",
+                        json!({"resourceType":"Patient","id":id,
+                               "name":[{"given":[given],"family":family}]}),
+                        FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        // Warm and validate the overlay.
+        write("warm", "Warm", "Warm").await;
+
+        let client = reindex_test_client_for(&dbname).await;
+        client
+            .execute(
+                "INSERT INTO resources
+                     (tenant_id, resource_type, id, version_id, data, last_updated, is_deleted)
+                 VALUES ($1, 'SearchParameter', 'rawfp', '1', $2, now(), FALSE)",
+                &[&tenant_id, &custom_given_search_parameter("rawfp", "rawfp")],
+            )
+            .await
+            .unwrap();
+        write("created", "Created", "Alpha").await;
+        assert_eq!(
+            search_patients_by(&backend, &tenant, "rawfp", "Created").await,
+            vec!["created".to_string()],
+            "a raw SearchParameter insert is seen by the next write"
+        );
+
+        client
+            .execute(
+                "UPDATE resources SET data = jsonb_set(data, '{expression}', '\"Patient.name.family\"')
+                  WHERE tenant_id = $1 AND resource_type = 'SearchParameter' AND id = 'rawfp'",
+                &[&tenant_id],
+            )
+            .await
+            .unwrap();
+        write("updated", "Gamma", "Beta").await;
+        assert_eq!(
+            search_patients_by(&backend, &tenant, "rawfp", "Beta").await,
+            vec!["updated".to_string()],
+            "a raw body-only update is seen by the next write"
+        );
+
+        client
+            .execute(
+                "DELETE FROM resources
+                  WHERE tenant_id = $1 AND resource_type = 'SearchParameter' AND id = 'rawfp'",
+                &[&tenant_id],
+            )
+            .await
+            .unwrap();
+        write("deleted", "Delta", "Delta").await;
+        let indexed: i64 = client
+            .query_one(
+                "SELECT count(*) FROM search_index
+                  WHERE tenant_id = $1 AND resource_id = 'deleted' AND param_name = 'rawfp'",
+                &[&tenant_id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(indexed, 0, "a raw delete is seen by the next write");
     }
 
     /// Seeds the stored SearchParameter fixtures for the #1664 startup tests:
