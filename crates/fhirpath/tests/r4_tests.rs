@@ -569,7 +569,7 @@ fn test_r4_test_suite() {
             let mut expected_results: Vec<EvaluationResult> = Vec::new();
             let mut parse_error: Option<String> = None;
             for (output_type, output_value) in &test.outputs {
-                match parse_output_value(output_type, output_value, loader.get_fhir_version()) {
+                match parse_output_value(output_type, output_value) {
                     Ok(result) => expected_results.push(result),
                     Err(e) => {
                         parse_error = Some(format!("could not parse expected output: {e}"));
