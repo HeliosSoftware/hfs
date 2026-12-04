@@ -1860,3 +1860,121 @@ async fn mongodb_an_old_generation_or_the_upgrade_block_keeps_the_check_off() {
     );
     assert!(tuple_path_used(&unblocked, &tenant).await);
 }
+
+/// #3438 measurement harness: the cost of the background coverage check on a
+/// large clean tenant, its worst case (no unstamped row stops the scan
+/// early). Seeds `HFS_TEST_COVERAGE_BENCH_ROWS` Observations (default
+/// 100,000), each with `code`, `valueQuantity` and one coded quantity
+/// component (three composite quantity rows per resource), then times one
+/// check from the search that starts it to the marker, and prints what the
+/// profiler recorded for its reads.
+///
+/// ```text
+/// HFS_TEST_COVERAGE_BENCH_ROWS=100000 \
+///   cargo test -p helios-persistence --features R4,mongodb --test mongodb_tests \
+///   composite_coverage_check_bench -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "#3438 measurement harness; run with --ignored"]
+async fn composite_coverage_check_bench() {
+    use futures::StreamExt;
+    use std::time::Instant;
+
+    let rows: usize = std::env::var("HFS_TEST_COVERAGE_BENCH_ROWS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(100_000);
+    let Some(backend) = create_backend_with_auto_check("composite_coverage_bench").await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let tenant = create_tenant("composite-coverage-bench");
+    let started = Instant::now();
+    futures::stream::iter(0..rows)
+        .map(|n| {
+            let (backend, tenant) = (&backend, &tenant);
+            async move {
+                let resource = json!({
+                    "resourceType": "Observation", "id": format!("b-{n:08}"),
+                    "status": "final",
+                    "code": {"coding": [{"system": LOINC, "code": format!("c-{}", n % 50)}]},
+                    "valueQuantity": {"value": (n % 200) as f64, "unit": "cm", "system": UCUM},
+                    "component": [{
+                        "code": {"coding": [{"system": LOINC, "code": "8480-6"}]},
+                        "valueQuantity": {"value": (n % 90) as f64 + 90.0, "unit": "mm[Hg]", "system": UCUM},
+                    }],
+                });
+                backend
+                    .seed_create(tenant, "Observation", resource, FhirVersion::default())
+                    .await
+                    .unwrap();
+            }
+        })
+        .buffer_unordered(64)
+        .collect::<Vec<_>>()
+        .await;
+    eprintln!("seeded {rows} Observations in {:?}", started.elapsed());
+
+    let db = raw_db(&backend).await;
+    let quantity_rows = db
+        .collection::<Document>("search_index")
+        .count_documents(doc! {
+            "tenant_id": "composite-coverage-bench",
+            "value_quantity_value": { "$exists": true },
+            "composite_group": { "$exists": true },
+        })
+        .await
+        .unwrap();
+    let ((elapsed, ids), operations) = profiled(&db, async {
+        let started = Instant::now();
+        let ids = found(&backend, &tenant, "c-7$gt100").await;
+        backend.wait_for_composite_coverage_checks().await;
+        (started.elapsed(), ids)
+    })
+    .await;
+    assert_eq!(
+        markers(&backend).await,
+        vec!["composite-coverage-bench|composite_tuple_code_v2".to_string()],
+        "the check did not mark the clean tenant"
+    );
+    println!(
+        "rows={rows} composite_quantity_rows={quantity_rows} matches={} \
+         search_plus_check_ms={}",
+        ids.len(),
+        elapsed.as_millis()
+    );
+    println!("| read | millis | keysExamined | docsExamined | planSummary |");
+    println!("|---|---:|---:|---:|---|");
+    for read in coverage_check_reads(&operations, "composite-coverage-bench") {
+        let number = |key: &str| {
+            read.get_i64(key)
+                .or_else(|_| read.get_i32(key).map(i64::from))
+                .unwrap_or(-1)
+        };
+        println!(
+            "| {} | {} | {} | {} | {} |",
+            command_of(read)
+                .get_array("pipeline")
+                .ok()
+                .and_then(|pipeline| pipeline.first())
+                .and_then(Bson::as_document)
+                .and_then(|stage| stage.get_document("$match").ok())
+                .and_then(|filter| filter.get_str("resource_type").ok())
+                .unwrap_or("?"),
+            number("millis"),
+            number("keysExamined"),
+            number("docsExamined"),
+            read.get_str("planSummary").unwrap_or("?"),
+        );
+    }
+    // The same search once the tenant is marked, for comparison.
+    let started = Instant::now();
+    let marked = found(&backend, &tenant, "c-7$gt100").await;
+    println!(
+        "marked search_ms={} matches={}",
+        started.elapsed().as_millis(),
+        marked.len()
+    );
+    // One page of 100: without `_sort` the two paths may pick other matches.
+    assert_eq!(marked.len(), ids.len());
+}
