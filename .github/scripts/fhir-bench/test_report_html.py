@@ -354,7 +354,7 @@ class Timing(unittest.TestCase):
             self.assertNotIn(lit, tpl)
 
 
-class TrendPoints(unittest.TestCase):
+class LegacyTrend(unittest.TestCase):
     """Pure-Python side of the trend: index mode, failed rebuild, --trend-max."""
     @classmethod
     def setUpClass(cls):
@@ -537,7 +537,7 @@ class TrendPoints(unittest.TestCase):
 
     def test_reference_is_nearest_earlier_point_with_value(self):
         a = self.pt("21", None, False)
-        b = self.pt("22", None, False)
+        b = self.pt("22", "comparison.md", False)
         b["suites"] = {"crud": {"rps": 9, "p95": 1}}  # no import value
         prev, _, by = self.refs(self.pt("30", None, False), [a, b])
         self.assertEqual(prev["run"], "22")          # immediately previous run

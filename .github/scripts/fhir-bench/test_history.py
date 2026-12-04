@@ -238,8 +238,6 @@ class T(unittest.TestCase):
 
 
 import json
-import contextlib
-import io
 import os
 import tempfile
 import unittest.mock as mock
@@ -256,7 +254,7 @@ def have_fixtures():
     return os.path.isdir(TESTDATA)
 
 
-class RowAliases(unittest.TestCase):
+class LegacyAliases(unittest.TestCase):
     def rows(self, run_id):
         t = history.parse_tables(fixture(run_id))["throughput"]
         return t["legs"], {l: v for l, v in t["rows"]}
