@@ -89,6 +89,16 @@ three. A few checks that depend on evaluation context rather than structure
 `unionAll`) stay as `validate_view_definition`'s own residual checks; the
 lint does not model them.
 
+`validate_view_definition` also refuses a view whose rows cross more than
+`MAX_CROSSED_ITERATIONS` (8) iterations: sibling `forEach`/`forEachOrNull`/
+`repeat` clauses, counted by `helios_sof::crossed_iterations` (nested
+iterations count as their innermost ones, a `unionAll` as its widest branch)
+(#3130). The in-DB compiler's `build_plan` (`helios-persistence`) calls the
+same `check_crossed_iterations`, so SQLite, PostgreSQL, MongoDB and the
+in-process engine refuse the same views with the same `InvalidViewDefinition`
+message (`422`). Raising the limit means changing that one constant; the
+largest view in the repository's fixtures (`ConditionFlat`) crosses four.
+
 The ViewDefinition editor's own `POST /ui/sql/view-definitions/lint` and
 `POST /ui/sql/view-definitions/complete` endpoints (`helios-ui`, see
 `/work-with-ui`) build directly on this module — `/lint` translates `code` +

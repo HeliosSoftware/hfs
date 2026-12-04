@@ -2864,6 +2864,10 @@ fn validate_view_definition<VD: ViewDefinitionTrait + Serialize>(
         };
     }
 
+    if let Some(selects) = json.get("select").and_then(serde_json::Value::as_array) {
+        check_crossed_iterations(selects)?;
+    }
+
     // Checks that depend on the relationship between selects — how a
     // `collection` attribute reads against an ancestor's `forEach`/
     // `forEachOrNull`/`repeat`, and whether `unionAll` branches agree on
@@ -3860,6 +3864,64 @@ pub const MAX_REPEAT_DEPTH: usize = 64;
 /// same children (or one path listed twice) visit each node once per path at
 /// every level, so the list can grow exponentially with the data's depth.
 pub const MAX_REPEAT_NODES: usize = 10_000;
+
+/// Most iterations one output row may cross (#3130). Sibling `forEach`,
+/// `forEachOrNull` and `repeat` clauses form a cross product, so the rows of
+/// one resource grow as the product of their sizes. See
+/// [`crossed_iterations`] for how a view is counted.
+pub const MAX_CROSSED_ITERATIONS: usize = 8;
+
+/// Number of iterations each output row of `selects` crosses: the
+/// `forEach`, `forEachOrNull` and `repeat` clauses a row takes one element
+/// from, none of them nested in another.
+///
+/// Sibling clauses add up. An iterating clause counts once, or as the
+/// iterations nested in it when there are any, since those already run once
+/// per element of it. A `unionAll` counts as its widest branch, because its
+/// branches add rows rather than multiply them.
+pub fn crossed_iterations(selects: &[serde_json::Value]) -> usize {
+    selects
+        .iter()
+        .map(clause_crossed_iterations)
+        .fold(0, usize::saturating_add)
+}
+
+fn clause_crossed_iterations(clause: &serde_json::Value) -> usize {
+    let Some(clause) = clause.as_object() else {
+        return 0;
+    };
+    let nested = clause
+        .get("select")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, |selects| crossed_iterations(selects.as_slice()));
+    let widest_branch = clause
+        .get("unionAll")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|branches| branches.iter().map(clause_crossed_iterations).max())
+        .unwrap_or(0);
+    let inner = nested.saturating_add(widest_branch);
+    let iterates = ["forEach", "forEachOrNull", "repeat"]
+        .iter()
+        .any(|key| clause.get(*key).is_some_and(|value| !value.is_null()));
+    if iterates { inner.max(1) } else { inner }
+}
+
+/// Refuses `selects` with [`SofError::InvalidViewDefinition`] when its rows
+/// cross more than [`MAX_CROSSED_ITERATIONS`] iterations. Every runner
+/// checks this before it reads a resource: the in-process engine in
+/// [`PreparedViewDefinition::new`], and the SQLite, PostgreSQL and MongoDB
+/// runners when they compile the view.
+pub fn check_crossed_iterations(selects: &[serde_json::Value]) -> Result<(), SofError> {
+    let count = crossed_iterations(selects);
+    if count > MAX_CROSSED_ITERATIONS {
+        return Err(SofError::InvalidViewDefinition(format!(
+            "each row of this view crosses {count} iterations, more than the limit of \
+             {MAX_CROSSED_ITERATIONS}: sibling forEach, forEachOrNull and repeat clauses \
+             multiply each other's rows"
+        )));
+    }
+    Ok(())
+}
 
 /// Flatten a `repeat` recursive traversal into a pre-order list of descendant nodes.
 ///
@@ -4995,6 +5057,83 @@ mod tests {
             "select": [{ "column": [{ "name": "id", "path": "id" }] }]
         }));
         assert!(validate_view_definition(&vd).is_ok());
+    }
+
+    /// Sibling iterations add up, nested ones count as the deepest
+    /// iterations under them, and a `unionAll` as its widest branch (#3130).
+    #[test]
+    fn crossed_iterations_counts_siblings_not_nesting() {
+        use serde_json::json;
+        let column = json!([{ "name": "c", "path": "id" }]);
+        let each = |path: &str| json!({ "forEach": path, "column": column.clone() });
+        let cases = [
+            (json!([{ "column": column.clone() }]), 0),
+            (json!([each("name")]), 1),
+            (json!([each("name"), each("telecom"), each("address")]), 3),
+            (
+                json!([{ "forEachOrNull": "contact", "select": [{ "forEach": "telecom",
+                    "select": [{ "repeat": ["extension"], "column": column.clone() }] }] }]),
+                1,
+            ),
+            (
+                json!([{ "forEach": "contact", "select": [each("telecom"), each("name.given")] }]),
+                2,
+            ),
+            (
+                json!([each("name"), { "unionAll": [
+                    each("telecom"),
+                    { "select": [each("address"), each("identifier")] },
+                    { "column": column.clone() }
+                ] }]),
+                3,
+            ),
+            (
+                json!([{ "forEach": "contact", "unionAll": [
+                    { "column": column.clone() },
+                    { "select": [each("telecom"), each("name.given")] }
+                ] }]),
+                2,
+            ),
+        ];
+        for (selects, expected) in cases {
+            let selects = selects.as_array().expect("cases are select arrays").clone();
+            assert_eq!(crossed_iterations(&selects), expected, "{selects:?}");
+        }
+    }
+
+    /// A view whose rows cross more sibling iterations than
+    /// `MAX_CROSSED_ITERATIONS` is refused before any resource is read, with
+    /// a message that names the limit (#3130).
+    #[cfg(feature = "R4")]
+    #[test]
+    fn validate_view_definition_refuses_more_crossed_iterations_than_the_limit() {
+        let view = |iterations: usize| {
+            let select: Vec<serde_json::Value> = (0..iterations)
+                .map(|index| {
+                    serde_json::json!({
+                        "forEach": "name",
+                        "column": [{ "name": format!("family_{index}"), "path": "family" }]
+                    })
+                })
+                .collect();
+            view_definition_from_json(serde_json::json!({
+                "status": "active",
+                "resource": "Patient",
+                "select": select
+            }))
+        };
+        assert!(validate_view_definition(&view(MAX_CROSSED_ITERATIONS)).is_ok());
+        let message = invalid_view_definition_message(
+            validate_view_definition(&view(MAX_CROSSED_ITERATIONS + 1))
+                .expect_err("one iteration over the limit must fail"),
+        );
+        assert!(
+            message.contains(&format!(
+                "crosses {} iterations, more than the limit of {MAX_CROSSED_ITERATIONS}",
+                MAX_CROSSED_ITERATIONS + 1
+            )),
+            "got: {message}"
+        );
     }
 
     /// #821: the generated FHIR struct's own `Serialize` impl carries no
