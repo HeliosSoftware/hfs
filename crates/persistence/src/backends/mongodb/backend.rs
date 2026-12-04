@@ -175,6 +175,9 @@ pub struct MongoBackend {
     pub(super) probe_cache: super::probe_cache::ProbeCache,
     /// Per-tenant cache of the `tuple_code` completeness marker.
     pub(super) composite_marker_cache: Arc<super::composite_layout::MarkerCache>,
+    /// The background `tuple_code` coverage checks running on this instance
+    /// (#3438), shared by every clone so one tenant is checked once at a time.
+    pub(super) composite_coverage_checks: Arc<super::composite_layout::CoverageChecks>,
     /// The Bulk Data Submit writes of each manifest that are running on this
     /// instance (see [`super::bulk_submit::ManifestWritesInFlight`], #2310).
     /// Shared (`Arc`) so the clones the bulk-submit stream driver hands its
@@ -347,6 +350,13 @@ pub struct MongoBackendConfig {
     /// through the value-index route, which returns the same results.
     #[serde(default = "default_missing_metadata")]
     pub missing_metadata: bool,
+
+    /// Lets a token+quantity composite search on a tenant that has no
+    /// `tuple_code` marker start a background check that records the marker
+    /// without `$reindex` when every quantity row already carries `tuple_code`
+    /// (#3438). `false` leaves `$reindex` as the only way to record it.
+    #[serde(default = "default_composite_tuple_auto_check")]
+    pub composite_tuple_auto_check: bool,
 
     /// Server execution budget for optional planning probes, in milliseconds.
     /// Does not bound network latency or resource/count execution.
@@ -872,6 +882,18 @@ impl MongoBackendConfig {
                 _ => return Err("HFS_MONGODB_MISSING_METADATA must be true or false".into()),
             }
         }
+        if let Some(raw) = env("HFS_MONGODB_COMPOSITE_TUPLE_AUTO_CHECK") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "" => {}
+                "true" | "1" | "yes" | "on" => self.composite_tuple_auto_check = true,
+                "false" | "0" | "no" | "off" => self.composite_tuple_auto_check = false,
+                _ => {
+                    return Err(
+                        "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_CHECK must be true or false".into(),
+                    );
+                }
+            }
+        }
         if let Some(raw) = env("HFS_MONGODB_PROBE_TIMEOUT_MS") {
             let raw = raw.trim();
             if !raw.is_empty() {
@@ -1078,6 +1100,10 @@ fn default_missing_metadata() -> bool {
     true
 }
 
+fn default_composite_tuple_auto_check() -> bool {
+    true
+}
+
 fn default_reindex_page_budget() -> Duration {
     super::retry::REINDEX_PAGE_BUDGET
 }
@@ -1113,6 +1139,7 @@ impl Debug for MongoBackendConfig {
         let Self {
             adaptive_offset_paging,
             missing_metadata,
+            composite_tuple_auto_check,
             probe_timeout_ms,
             search_timeout_ms,
             connection_string,
@@ -1148,6 +1175,7 @@ impl Debug for MongoBackendConfig {
         f.debug_struct("MongoBackendConfig")
             .field("adaptive_offset_paging", adaptive_offset_paging)
             .field("missing_metadata", missing_metadata)
+            .field("composite_tuple_auto_check", composite_tuple_auto_check)
             .field("probe_timeout_ms", probe_timeout_ms)
             .field("search_timeout_ms", search_timeout_ms)
             .field(
@@ -1229,6 +1257,7 @@ impl Default for MongoBackendConfig {
         Self {
             adaptive_offset_paging: default_adaptive_offset_paging(),
             missing_metadata: default_missing_metadata(),
+            composite_tuple_auto_check: default_composite_tuple_auto_check(),
             probe_timeout_ms: default_probe_timeout_ms(),
             search_timeout_ms: None,
             connection_string: default_connection_string(),
@@ -1443,6 +1472,7 @@ impl MongoBackend {
         Ok(Self {
             probe_cache: super::probe_cache::ProbeCache::default(),
             composite_marker_cache: Arc::default(),
+            composite_coverage_checks: Arc::default(),
             manifest_writes: Arc::default(),
             config,
             client: Arc::new(OnceCell::new()),
@@ -3002,6 +3032,44 @@ mod tests {
                     .then(|| "sometimes".to_string()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn composite_tuple_auto_check_defaults_on_and_can_be_disabled() {
+        let default = MongoBackendConfig::default();
+        assert!(default.composite_tuple_auto_check);
+        let mut serialized = serde_json::to_value(&default).unwrap();
+        serialized
+            .as_object_mut()
+            .unwrap()
+            .remove("composite_tuple_auto_check");
+        assert!(
+            serde_json::from_value::<MongoBackendConfig>(serialized)
+                .unwrap()
+                .composite_tuple_auto_check
+        );
+        for (raw, enabled) in [
+            ("on", true),
+            (" TRUE ", true),
+            ("off", false),
+            ("0", false),
+            ("", true),
+        ] {
+            let mut config = default.clone();
+            config
+                .apply_search_env(|name| {
+                    (name == "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_CHECK").then(|| raw.to_string())
+                })
+                .unwrap();
+            assert_eq!(config.composite_tuple_auto_check, enabled, "{raw:?}");
+        }
+        assert!(
+            MongoBackendConfig::default()
+                .apply_search_env(|name| (name == "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_CHECK")
+                    .then(|| "sometimes".to_string()))
+                .is_err()
+        );
+        assert!(format!("{default:?}").contains("composite_tuple_auto_check: true"));
     }
 
     #[test]

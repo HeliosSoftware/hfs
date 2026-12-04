@@ -2240,6 +2240,9 @@ async fn create_backend_with_search_offloaded(
         database_name: build_test_database_name(test_name),
         search_offloaded,
         data_dir: Some(repo_data_dir()),
+        // #3438: a composite search must not mark the tenant behind the
+        // test's back; `composite_tuple` builds its own backends with it on.
+        composite_tuple_auto_check: false,
         ..Default::default()
     };
 
@@ -2334,6 +2337,8 @@ async fn create_backend_with_stable_probes(test_name: &str) -> Option<MongoBacke
         database_name: build_test_database_name(test_name),
         data_dir: Some(repo_data_dir()),
         probe_timeout_ms: 10_000,
+        // #3438: the plan assertions expect pair validation until a `$reindex`.
+        composite_tuple_auto_check: false,
         ..Default::default()
     })
     .await

@@ -1,8 +1,13 @@
 //! `tuple_code` of token+quantity composites: the quantity row of a group
 //! carries the group's codes, and a `code$value` search with one code is one
 //! scan of `idx_search_composite_tuple_qty` instead of a pair validation,
-//! once a `$reindex` has marked the tenant (or the type) complete. Child
-//! module of the `mongodb_tests` root.
+//! once a `$reindex` has marked the tenant (or the type) complete, or a
+//! background coverage check started by a composite search has (#3438).
+//! Child module of the `mongodb_tests` root.
+//!
+//! The shared backend helpers turn that background check off, so every test
+//! that expects pair validation until a `$reindex` keeps it; the tests of the
+//! check build their backends with [`create_backend_with_auto_check`].
 
 use super::*;
 use futures::TryStreamExt;
@@ -18,6 +23,9 @@ const LOINC: &str = "http://loinc.org";
 const UCUM: &str = "http://unitsofmeasure.org";
 const LOCAL: &str = "http://local";
 const LAYOUT: &str = "search_layout";
+const MARKER_LAYOUT: &str = "composite_tuple_code_v2";
+const NEGATIVE_LAYOUT: &str = "composite_tuple_unstamped_v2";
+const AUTO_BLOCK_ID: &str = "*|composite_tuple_auto_blocked";
 
 fn observation(id: &str, code: &str, value: f64) -> serde_json::Value {
     json!({
@@ -107,11 +115,24 @@ async fn unstamp(backend: &MongoBackend, tenant: &str, resource_id: Option<&str>
         .unwrap();
 }
 
+/// The `_id`s of the `tuple_code` markers (tenant and type), sorted. Negative
+/// results and the upgrade block are other layouts: see [`negatives`] and
+/// [`layout_ids`].
 async fn markers(backend: &MongoBackend) -> Vec<String> {
+    layout_ids(backend, doc! { "layout": MARKER_LAYOUT }).await
+}
+
+/// The `_id`s of the negative results of background coverage checks, sorted.
+async fn negatives(backend: &MongoBackend) -> Vec<String> {
+    layout_ids(backend, doc! { "layout": NEGATIVE_LAYOUT }).await
+}
+
+/// The sorted `_id`s of the `search_layout` documents matching `filter`.
+async fn layout_ids(backend: &MongoBackend, filter: Document) -> Vec<String> {
     let mut ids: Vec<String> = raw_db(backend)
         .await
         .collection::<Document>(LAYOUT)
-        .find(doc! {})
+        .find(filter)
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -163,6 +184,57 @@ async fn tuple_path_used(backend: &MongoBackend, tenant: &TenantContext) -> bool
         .is_empty();
     rows.delete_one(doc! { "_id": inserted }).await.unwrap();
     hit
+}
+
+/// A backend whose composite searches start the background coverage check
+/// (#3438), with the post-boot `search_index` build finished so the planner
+/// reaches the marker read on the first search.
+async fn create_backend_with_auto_check(test_name: &str) -> Option<MongoBackend> {
+    let connection_string = shared_mongo::connection_string().await?;
+    let backend = build_backend(MongoBackendConfig {
+        connection_string,
+        database_name: build_test_database_name(test_name),
+        data_dir: Some(repo_data_dir()),
+        probe_timeout_ms: 10_000,
+        composite_tuple_auto_check: true,
+        ..Default::default()
+    })
+    .await?;
+    backend.wait_for_search_index_build().await;
+    Some(backend)
+}
+
+/// One composite search of `tenant`, which starts the background coverage
+/// check when `search_layout` records nothing for it, then the end of every
+/// check of the backend. Returns what the search found.
+async fn search_and_settle(backend: &MongoBackend, tenant: &TenantContext) -> Vec<String> {
+    let ids = found(backend, tenant, "8302-2$gt160").await;
+    backend.wait_for_composite_coverage_checks().await;
+    ids
+}
+
+/// The background coverage check's reads of `tenant`: aggregations over
+/// `search_index` that look for quantity rows without `tuple_code`.
+fn coverage_check_reads<'a>(operations: &'a [Document], tenant: &str) -> Vec<&'a Document> {
+    operations
+        .iter()
+        .filter(|operation| {
+            let command = command_of(operation);
+            command.get_str("aggregate") == Ok("search_index")
+                && command.get_array("pipeline").is_ok_and(|pipeline| {
+                    pipeline
+                        .first()
+                        .and_then(Bson::as_document)
+                        .and_then(|stage| stage.get_document("$match").ok())
+                        .is_some_and(|filter| {
+                            filter.get_str("tenant_id") == Ok(tenant)
+                                && filter
+                                    .get_document("tuple_code")
+                                    .is_ok_and(|exists| exists.get_bool("$exists") == Ok(false))
+                        })
+                })
+        })
+        .collect()
 }
 
 async fn reindex(
@@ -230,10 +302,12 @@ async fn mongodb_quantity_rows_carry_the_group_codes_and_the_tuple_index_exists(
 
 /// I2: a database that is empty at boot gets no all-tenant marker, so a row
 /// written without `tuple_code` after the boot (a restored dump, an older
-/// replica, a direct write) is still found.
+/// replica, a direct write) is still found. With the background check on
+/// (#3438), the first composite search checks the tenant, finds that row and
+/// records a negative result, never a marker.
 #[tokio::test]
 async fn mongodb_a_fresh_database_has_no_all_tenant_marker_and_late_rows_stay_visible() {
-    let Some(backend) = create_backend_with_full_registry("composite_tuple_fresh").await else {
+    let Some(backend) = create_backend_with_auto_check("composite_tuple_fresh").await else {
         eprintln!("Skipping composite_tuple (requires Docker or HFS_TEST_MONGODB_URL)");
         return;
     };
@@ -242,10 +316,19 @@ async fn mongodb_a_fresh_database_has_no_all_tenant_marker_and_late_rows_stay_vi
     // A row restored after the boot, without `tuple_code`.
     unstamp(&backend, "composite-tuple-fresh", Some("h-30")).await;
     assert_eq!(
+        search_and_settle(&backend, &tenant).await,
+        sorted(tall.clone())
+    );
+    assert_eq!(markers(&backend).await, Vec::<String>::new());
+    assert_eq!(
+        negatives(&backend).await,
+        vec!["composite-tuple-fresh|composite_tuple_unstamped_v2".to_string()]
+    );
+    assert!(!tuple_path_used(&backend, &tenant).await);
+    assert_eq!(
         found(&backend, &tenant, "8302-2$gt160").await,
         sorted(tall.clone())
     );
-    assert!(!tuple_path_used(&backend, &tenant).await);
     assert_eq!(markers(&backend).await, Vec::<String>::new());
 }
 
@@ -1016,27 +1099,10 @@ async fn answer(
     (pages, total, count)
 }
 
-/// The tuple path (a tenant marked by a real `$reindex`) and pair validation
-/// (an identical tenant without a marker) give the same pages, totals and
-/// counts for every shape the planner sends to `tuple_code`: the three
-/// token+quantity composites, several codings and components per resource,
-/// every quantity prefix, units, codes without system or holding `|`, deleted
-/// resources, `_sort`, and a composite combined with other parameters.
-#[tokio::test]
-async fn mongodb_tuple_path_answers_like_pair_validation() {
-    let Some(backend) = create_backend_with_full_registry("composite_tuple_oracle").await else {
-        eprintln!("Skipping composite_tuple (requires Docker or HFS_TEST_MONGODB_URL)");
-        return;
-    };
-    let backend = Arc::new(backend);
-    let fast = create_tenant("composite-tuple-fast");
-    let slow = create_tenant("composite-tuple-slow");
-    seed_corpus(&backend, &fast).await;
-    seed_corpus(&backend, &slow).await;
-    reindex(&backend, &fast, ReindexRequest::default()).await;
-    assert!(tuple_path_used(&backend, &fast).await);
-    assert!(!tuple_path_used(&backend, &slow).await);
-
+/// The query shapes of the oracle: the three token+quantity composites with
+/// every quantity prefix, units, several codings, codes without system or
+/// holding `|`, combined with other parameters and sorted.
+fn oracle_queries() -> Vec<(String, SearchQuery)> {
     let ucum_cm = format!("8302-2$gt100|{UCUM}|cm");
     let ucum_kg = format!("29463-7$gt55|{UCUM}|kg");
     let ucum_lb = format!("29463-7$gt0|{UCUM}|[lb_av]");
@@ -1134,6 +1200,31 @@ async fn mongodb_tuple_path_answers_like_pair_validation() {
                 .with_sort(SortDirective::parse("_id")),
         ),
     ]);
+    queries
+}
+
+/// The tuple path (a tenant marked by a real `$reindex`) and pair validation
+/// (an identical tenant without a marker) give the same pages, totals and
+/// counts for every shape the planner sends to `tuple_code`: the three
+/// token+quantity composites, several codings and components per resource,
+/// every quantity prefix, units, codes without system or holding `|`, deleted
+/// resources, `_sort`, and a composite combined with other parameters.
+#[tokio::test]
+async fn mongodb_tuple_path_answers_like_pair_validation() {
+    let Some(backend) = create_backend_with_full_registry("composite_tuple_oracle").await else {
+        eprintln!("Skipping composite_tuple (requires Docker or HFS_TEST_MONGODB_URL)");
+        return;
+    };
+    let backend = Arc::new(backend);
+    let fast = create_tenant("composite-tuple-fast");
+    let slow = create_tenant("composite-tuple-slow");
+    seed_corpus(&backend, &fast).await;
+    seed_corpus(&backend, &slow).await;
+    reindex(&backend, &fast, ReindexRequest::default()).await;
+    assert!(tuple_path_used(&backend, &fast).await);
+    assert!(!tuple_path_used(&backend, &slow).await);
+
+    let queries = oracle_queries();
 
     let mut non_empty = 0;
     for (label, query) in &queries {
@@ -1425,4 +1516,347 @@ async fn mongodb_generation_6_over_a_generation_5_database_with_normalized_refer
 #[tokio::test]
 async fn mongodb_generation_6_over_a_generation_4_database_mid_reference_backfill() {
     upgrade_from(EarlierBuild::Generation4MidBackfill).await;
+}
+
+// ---------------------------------------------------------------------------
+// #3438: the background coverage check turns the tuple path on without a
+// `$reindex`, under the guarantee the `$reindex` marker gives.
+// ---------------------------------------------------------------------------
+
+const SKIP: &str = "Skipping composite_tuple (requires Docker or HFS_TEST_MONGODB_URL)";
+
+/// Another instance of `backend`'s database: a new boot, with its own caches
+/// and its own record of background checks.
+async fn reboot(backend: &MongoBackend) -> MongoBackend {
+    let rebooted = build_backend(backend.config().clone())
+        .await
+        .expect("second boot");
+    rebooted.wait_for_search_index_build().await;
+    rebooted
+}
+
+/// A1: a database loaded with plain writes and never reindexed. The first
+/// composite search keeps pair validation and checks the tenant in the
+/// background; once the check finds every quantity row stamped, it records
+/// the tenant marker and later searches scan `idx_search_composite_tuple_qty`,
+/// with the same pages, totals and counts as pair validation on an identical
+/// database that never turns the path on.
+#[tokio::test]
+async fn mongodb_a_database_loaded_without_reindex_turns_the_tuple_path_on() {
+    let Some(backend) = create_backend_with_auto_check("composite_tuple_auto").await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let Some(pairs) = create_backend_with_full_registry("composite_tuple_auto_pairs").await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let tenant = create_tenant("composite-tuple-auto");
+    seed_corpus(&backend, &tenant).await;
+    seed_corpus(&pairs, &tenant).await;
+    assert_eq!(markers(&backend).await, Vec::<String>::new());
+
+    let db = raw_db(&backend).await;
+    let (first, operations) = profiled(&db, search_and_settle(&backend, &tenant)).await;
+    assert!(
+        !coverage_check_reads(&operations, "composite-tuple-auto").is_empty(),
+        "the first composite search started no coverage check"
+    );
+    assert_eq!(first, found(&pairs, &tenant, "8302-2$gt160").await);
+    assert_eq!(
+        markers(&backend).await,
+        vec!["composite-tuple-auto|composite_tuple_code_v2".to_string()]
+    );
+    assert_eq!(negatives(&backend).await, Vec::<String>::new());
+
+    // The plan: the tuple reads scan the tuple index (the only index keyed
+    // on `tuple_code`), for a bare code and for `system|code`.
+    for value in ["8302-2$gt160", "http://loinc.org|8302-2$gt160"] {
+        let (ids, operations) = profiled(&db, found(&backend, &tenant, value)).await;
+        assert_eq!(ids, found(&pairs, &tenant, value).await, "{value}");
+        let tuple_reads: Vec<&Document> = operations
+            .iter()
+            .filter(|operation| mentions_tuple_code(&Bson::Document(command_of(operation).clone())))
+            .collect();
+        assert!(
+            !tuple_reads.is_empty(),
+            "{value}: no read filtered on tuple_code"
+        );
+        for read in tuple_reads {
+            let plan = read.get_str("planSummary").unwrap_or_default();
+            assert!(
+                plan.contains("tuple_code"),
+                "{value}: the tuple read used {plan}, not {COMPOSITE_TUPLE_INDEX}: {read}"
+            );
+        }
+    }
+    assert!(tuple_path_used(&backend, &tenant).await);
+    // The reference database stays on pair validation: the switch is off.
+    assert!(!tuple_path_used(&pairs, &tenant).await);
+    assert_eq!(markers(&pairs).await, Vec::<String>::new());
+
+    let queries = oracle_queries();
+    let mut non_empty = 0;
+    for (label, query) in &queries {
+        let tuple = answer(&backend, &tenant, query).await;
+        let pair = answer(&pairs, &tenant, query).await;
+        assert_eq!(tuple, pair, "{label}");
+        if tuple.2 > 0 {
+            non_empty += 1;
+        }
+    }
+    assert!(non_empty >= 20, "{non_empty} of {} matched", queries.len());
+}
+
+/// A2: a tenant holding a quantity row without `tuple_code` gets no marker
+/// from the background check, but a negative result naming the type, and its
+/// searches still find that row; a clean tenant of the same database is
+/// marked.
+#[tokio::test]
+async fn mongodb_the_background_check_does_not_mark_a_tenant_with_unstamped_rows() {
+    let Some(backend) = create_backend_with_auto_check("composite_tuple_auto_unstamped").await
+    else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let clean = create_tenant("composite-tuple-auto-clean");
+    let late = create_tenant("composite-tuple-auto-late");
+    let (tall, _) = seed(&backend, &clean).await;
+    seed(&backend, &late).await;
+    unstamp(&backend, "composite-tuple-auto-late", Some("h-30")).await;
+
+    assert_eq!(
+        search_and_settle(&backend, &clean).await,
+        sorted(tall.clone())
+    );
+    assert_eq!(
+        search_and_settle(&backend, &late).await,
+        sorted(tall.clone())
+    );
+    assert_eq!(
+        markers(&backend).await,
+        vec!["composite-tuple-auto-clean|composite_tuple_code_v2".to_string()]
+    );
+    assert_eq!(
+        negatives(&backend).await,
+        vec!["composite-tuple-auto-late|composite_tuple_unstamped_v2".to_string()]
+    );
+    let negative = raw_db(&backend)
+        .await
+        .collection::<Document>(LAYOUT)
+        .find_one(doc! { "_id": "composite-tuple-auto-late|composite_tuple_unstamped_v2" })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        negative.get_str("tenant_id"),
+        Ok("composite-tuple-auto-late")
+    );
+    assert_eq!(
+        negative.get_array("resource_types").unwrap(),
+        &vec![Bson::from("Observation")]
+    );
+    assert!(tuple_path_used(&backend, &clean).await);
+    assert!(!tuple_path_used(&backend, &late).await);
+    assert_eq!(
+        found(&backend, &late, "8302-2$gt160").await,
+        sorted(tall.clone())
+    );
+}
+
+/// A3: the negative result is persisted: later searches, on this instance
+/// and on a new one, read it and do not scan the tenant again. A `$reindex`
+/// stamps the rows, marks the tenant and deletes the negative result.
+#[tokio::test]
+async fn mongodb_the_negative_result_is_kept_until_a_reindex() {
+    let Some(backend) = create_backend_with_auto_check("composite_tuple_auto_negative").await
+    else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let backend = Arc::new(backend);
+    let tenant = create_tenant("composite-tuple-auto-negative");
+    let (tall, _) = seed(&backend, &tenant).await;
+    unstamp(&backend, "composite-tuple-auto-negative", Some("h-30")).await;
+    let db = raw_db(&backend).await;
+
+    let (ids, operations) = profiled(&db, search_and_settle(&backend, &tenant)).await;
+    assert_eq!(ids, sorted(tall.clone()));
+    assert!(!coverage_check_reads(&operations, "composite-tuple-auto-negative").is_empty());
+    assert_eq!(
+        negatives(&backend).await,
+        vec!["composite-tuple-auto-negative|composite_tuple_unstamped_v2".to_string()]
+    );
+
+    let (ids, operations) = profiled(&db, search_and_settle(&backend, &tenant)).await;
+    assert_eq!(ids, sorted(tall.clone()));
+    let again = coverage_check_reads(&operations, "composite-tuple-auto-negative");
+    assert!(again.is_empty(), "scanned the tenant again: {again:?}");
+
+    let other = reboot(&backend).await;
+    let (ids, operations) = profiled(&db, search_and_settle(&other, &tenant)).await;
+    assert_eq!(ids, sorted(tall.clone()));
+    let again = coverage_check_reads(&operations, "composite-tuple-auto-negative");
+    assert!(again.is_empty(), "a new instance scanned again: {again:?}");
+
+    reindex(&backend, &tenant, ReindexRequest::default()).await;
+    assert_eq!(negatives(&backend).await, Vec::<String>::new());
+    assert_eq!(
+        markers(&backend).await,
+        vec!["composite-tuple-auto-negative|composite_tuple_code_v2".to_string()]
+    );
+    assert!(tuple_path_used(&backend, &tenant).await);
+    assert_eq!(
+        found(&backend, &tenant, "8302-2$gt160").await,
+        sorted(tall.clone())
+    );
+}
+
+/// A4: concurrent composite searches of one unmarked tenant start one check:
+/// they read the tenant exactly as often as one search of an identical
+/// tenant does.
+#[tokio::test]
+async fn mongodb_concurrent_searches_start_one_coverage_check() {
+    let Some(backend) = create_backend_with_auto_check("composite_tuple_auto_single").await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let alone = create_tenant("composite-tuple-auto-alone");
+    let crowd = create_tenant("composite-tuple-auto-crowd");
+    let (tall, _) = seed(&backend, &alone).await;
+    seed(&backend, &crowd).await;
+    let db = raw_db(&backend).await;
+
+    let (_, operations) = profiled(&db, search_and_settle(&backend, &alone)).await;
+    let one_check = coverage_check_reads(&operations, "composite-tuple-auto-alone").len();
+    assert!(one_check > 0, "one search started no check");
+
+    let (results, operations) = profiled(&db, async {
+        let results =
+            futures::future::join_all((0..8).map(|_| found(&backend, &crowd, "8302-2$gt160")))
+                .await;
+        backend.wait_for_composite_coverage_checks().await;
+        results
+    })
+    .await;
+    for ids in results {
+        assert_eq!(ids, sorted(tall.clone()));
+    }
+    assert_eq!(
+        coverage_check_reads(&operations, "composite-tuple-auto-crowd").len(),
+        one_check,
+        "8 concurrent searches checked the tenant more than once"
+    );
+    assert_eq!(
+        markers(&backend).await,
+        vec![
+            "composite-tuple-auto-alone|composite_tuple_code_v2".to_string(),
+            "composite-tuple-auto-crowd|composite_tuple_code_v2".to_string(),
+        ]
+    );
+}
+
+/// A5: a tenant purge racing the background check leaves nothing in
+/// `search_layout` for the tenant, whichever ends first (#2310): the check
+/// re-reads `resources` after its writes. A tenant with no resource is never
+/// marked either; another tenant is marked as usual.
+#[tokio::test]
+async fn mongodb_a_tenant_purge_during_the_coverage_check_leaves_no_marker() {
+    let Some(backend) = create_backend_with_auto_check("composite_tuple_auto_purge").await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let purged = create_tenant("composite-tuple-auto-purged");
+    let kept = create_tenant("composite-tuple-auto-kept");
+    let empty = create_tenant("composite-tuple-auto-empty");
+    seed(&backend, &purged).await;
+    seed(&backend, &kept).await;
+
+    // The search claims the check before it returns; the purge then runs
+    // while the check may be anywhere between its first read and its re-read.
+    found(&backend, &purged, "8302-2$gt160").await;
+    backend
+        .purge_tenant_data("composite-tuple-auto-purged")
+        .await
+        .unwrap();
+    backend.wait_for_composite_coverage_checks().await;
+    search_and_settle(&backend, &empty).await;
+    search_and_settle(&backend, &kept).await;
+
+    for tenant in ["composite-tuple-auto-purged", "composite-tuple-auto-empty"] {
+        assert_eq!(
+            layout_ids(&backend, doc! { "tenant_id": tenant }).await,
+            Vec::<String>::new(),
+            "{tenant}"
+        );
+    }
+    assert_eq!(
+        markers(&backend).await,
+        vec!["composite-tuple-auto-kept|composite_tuple_code_v2".to_string()]
+    );
+}
+
+/// A6: the background check writes nothing while the recorded generation is
+/// below the tuple generation (an older binary booted), and nothing on a
+/// database upgraded from such a generation until the operator deletes the
+/// block document; then a new instance marks the tenant.
+#[tokio::test]
+async fn mongodb_an_old_generation_or_the_upgrade_block_keeps_the_check_off() {
+    let Some(backend) = create_backend_with_auto_check("composite_tuple_auto_generation").await
+    else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let tenant = create_tenant("composite-tuple-auto-generation");
+    let (tall, _) = seed(&backend, &tenant).await;
+
+    // An instance of the rollback binary (generation 5) booted.
+    set_recorded_generation(&backend, 5).await;
+    assert_eq!(
+        search_and_settle(&backend, &tenant).await,
+        sorted(tall.clone())
+    );
+    assert_eq!(
+        layout_ids(&backend, doc! {}).await,
+        Vec::<String>::new(),
+        "a check under generation 5 wrote to search_layout"
+    );
+
+    // This binary boots again over generation 5: the builder blocks the
+    // background check before it records the current generation.
+    let upgraded = reboot(&backend).await;
+    assert_eq!(
+        layout_ids(&upgraded, doc! { "_id": AUTO_BLOCK_ID }).await,
+        vec![AUTO_BLOCK_ID.to_string()]
+    );
+    assert_eq!(
+        search_and_settle(&upgraded, &tenant).await,
+        sorted(tall.clone())
+    );
+    assert_eq!(markers(&upgraded).await, Vec::<String>::new());
+    assert_eq!(negatives(&upgraded).await, Vec::<String>::new());
+    assert!(!tuple_path_used(&upgraded, &tenant).await);
+
+    // The operator deletes the block once no older instance runs.
+    raw_db(&upgraded)
+        .await
+        .collection::<Document>(LAYOUT)
+        .delete_one(doc! { "_id": AUTO_BLOCK_ID })
+        .await
+        .unwrap();
+    let unblocked = reboot(&upgraded).await;
+    assert_eq!(
+        layout_ids(&unblocked, doc! { "_id": AUTO_BLOCK_ID }).await,
+        Vec::<String>::new(),
+        "a boot over the current generation blocked the check again"
+    );
+    assert_eq!(
+        search_and_settle(&unblocked, &tenant).await,
+        sorted(tall.clone())
+    );
+    assert_eq!(
+        markers(&unblocked).await,
+        vec!["composite-tuple-auto-generation|composite_tuple_code_v2".to_string()]
+    );
+    assert!(tuple_path_used(&unblocked, &tenant).await);
 }

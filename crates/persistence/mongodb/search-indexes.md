@@ -699,7 +699,7 @@ The `tuple_code` format changed during development: the first form joined system
 
 ### Turning the tuple path on: `$reindex` per tenant
 
-Rows written before generation 6, or by an older instance, have no `tuple_code` and would silently drop out of a tuple scan. The planner therefore uses the index only for a tenant, or a tenant and resource type, that a completed `$reindex` marked complete. The markers are documents in the `search_layout` collection, `_id` `<tenant>|composite_tuple_code_v2` or `<tenant>|<type>|composite_tuple_code_v2`. A new database and a new tenant have none, so they use pair validation (correct, slower) until their first `$reindex`.
+Rows written before generation 6, or by an older instance, have no `tuple_code` and would silently drop out of a tuple scan. The planner therefore uses the index only for a tenant, or a tenant and resource type, that is marked complete. The markers are documents in the `search_layout` collection, `_id` `<tenant>|composite_tuple_code_v2` or `<tenant>|<type>|composite_tuple_code_v2`. There are two ways to get one: a completed `$reindex` (this section), or the background check a search starts for a tenant without a marker ([Turning the tuple path on automatically](#turning-the-tuple-path-on-automatically-background-check)). A new database and a new tenant have none, so they use pair validation (correct, slower) until one of the two writes it.
 
 A run writes a marker only when it finishes with no error, and only when it rebuilt every resource of its types:
 
@@ -712,7 +712,9 @@ A run writes a marker only when it finishes with no error, and only when it rebu
 
 Before writing the marker, HFS checks each type in scope for a quantity row of a token+quantity composite without `tuple_code` whose group has a coded token row. If it finds one (an older instance wrote it while the run went on), it writes no marker for that type, or no tenant marker, and logs a `warn`. The check reads each composite quantity row of the scope once. It sees only rows written before it reads them: a row an older instance writes after that is the case [Deployment order](#deployment-order) rules out.
 
-After writing the markers, HFS reads `resources` once for the tenant. If the tenant has no resource left, a tenant purge ran during the run (on any instance), and HFS removes the markers it just wrote, so a tenant id reused later does not start out marked. A tenant that was empty when the run ended gets no marker either; that only means pair validation until its next `$reindex`.
+After writing the markers, HFS reads `resources` once for the tenant. If the tenant has no resource left, a tenant purge ran during the run (on any instance), and HFS removes the markers it just wrote, so a tenant id reused later does not start out marked. A tenant that was empty when the run ended gets no marker either; that only means pair validation until its next `$reindex`, or until the background check marks it.
+
+Every completed run also deletes the tenant's negative result of the background check (below), whatever its coverage and whether or not it wrote a marker: the rows the check found may have been rebuilt, so the next composite search may check again.
 
 The planner also needs the recorded generation to be 6 or more, the value indexes ready, one composite value, no modifier, a token part that is a code or `system|code`, and a quantity prefix other than `ne`. Any other search keeps pair validation. Markers are cached per instance for 30 seconds.
 
@@ -722,6 +724,31 @@ To check a tenant, in `mongosh` against the HFS database:
 db.schema_version.findOne({ _id: "schema_version" }).search_indexes.generation  // 7
 db.search_layout.find({ tenant_id: "<tenant>" })
 ```
+
+### Turning the tuple path on automatically (background check)
+
+A database loaded with ordinary writes (creates, updates, transaction Bundles) already has `tuple_code` on every row, but no `$reindex` ever marks it. So a token+quantity composite search that finds no marker for its tenant, and no negative result, starts a coverage check in the background:
+
+- **It does not delay the search.** The search that started the check, and every search until a marker exists, uses pair validation.
+- **One check per tenant at a time, per instance.** A search that finds a check of its tenant already running on that instance starts nothing. Two instances can each run one; both write the same documents.
+- **The check is the `$reindex` one.** It reads the recorded generation first and does nothing below 6. It then runs the same check as a tenant-wide `$reindex`: every type of the tenant with a token+quantity composite, looking for a quantity row without `tuple_code` whose group has a coded token row. It modifies no data.
+- **Nothing found: it writes the tenant marker** (`<tenant>|composite_tuple_code_v2`), through the same code a `$reindex` uses, then reads `resources` once for the tenant and removes what it wrote if a purge ran meanwhile, as described above. Every instance sees the marker within 30 seconds.
+- **Rows found: it writes the negative result** `<tenant>|composite_tuple_unstamped_v2` (`layout: "composite_tuple_unstamped_v2"`, the types it found and `checked_at`) and logs an `info`. Searches of that tenant read it in the same lookup as the markers and start no new check. The tenant keeps pair validation until a `$reindex` marks it, as before this check existed. The same purge re-read removes the negative result too.
+- **A check that fails** (a read error, a dropped connection) writes nothing. The instance does not retry it for a while, so a persistent error does not rescan the tenant on every search.
+
+The negative result is deleted by any completed `$reindex` of the tenant, by a tenant purge (it carries `tenant_id`), and by hand: `db.search_layout.deleteOne({ _id: "<tenant>|composite_tuple_unstamped_v2" })` makes the next search check the tenant again, for example after the older resources were rewritten one by one. Booting at generation 6 over a lower generation keeps it; it only means pair validation, never a missing result.
+
+Searches of a tenant that is already marked pay nothing for this: the marker comes from the per-instance cache, as before. A search that starts a check pays only the spawn. The check itself costs what the `$reindex` check costs: one read of each composite quantity row of the tenant, once per tenant (it stops at the first unstamped row).
+
+**After an upgrade from generation 5 or lower, the check does not run.** When this binary records generation 6 or more over a database that recorded a lower one, it also writes `_id: "*|composite_tuple_auto_blocked"` in `search_layout`. While that document exists, no instance starts a background check: an instance of the older binary may still be writing rows without `tuple_code`, and the check cannot see a row written after it reads (see [Deployment order](#deployment-order)). A new database (no recorded generation) never gets it. The `$reindex` route works as before. Once no older instance is left, delete it to turn the check on:
+
+```javascript
+db.search_layout.deleteOne({ _id: "*|composite_tuple_auto_blocked" })
+```
+
+It has no `tenant_id`, so a tenant purge leaves it.
+
+**Turning the check off.** `HFS_MONGODB_COMPOSITE_TUPLE_AUTO_CHECK=false` (default `true`) stops this instance from starting checks; markers and negative results already written are still read, and `$reindex` still marks tenants. Set it on every instance to turn the route off entirely.
 
 ### Deployment order
 
@@ -734,7 +761,9 @@ A `$reindex` that completes before step 2 is done normally loses its markers: wh
 
 An older instance that is still running writes rows without `tuple_code`. It records its generation only when it boots, so HFS cannot see it. If it writes after a tenant was marked, those rows are missing from tuple-path searches of that tenant until the next `$reindex`. Do not run the activating `$reindex` while one is alive.
 
+The background check follows the same order without a manual step 4: after an upgrade from generation 5 or lower it stays off until the `*|composite_tuple_auto_blocked` document is deleted (see [Turning the tuple path on automatically](#turning-the-tuple-path-on-automatically-background-check)). Delete it at step 4 instead of, or as well as, running `$reindex`. A new database has no such document, so its tenants are checked from the first composite search.
+
 ### Rollback and restore
 
-- **Rollback.** An older binary records its own generation at boot: 5 for a build with #2394 and without this one, 4 before #2394. Every instance of this binary stops trusting the markers within 30 seconds, and searches fall back to pair validation. When this binary records generation 6 again, it first deletes every marker; if it cannot delete them, it records nothing and the markers stay untrusted. After the return, run the activating `$reindex` again, in the order above. To leave generation 6 for good (or before handing the database to a generation-5 build), run `composite-tuple-rollback.mongosh.js`; see [Downgrading](#downgrading).
-- **Restore.** A `mongorestore` into a database whose tenants are marked, or any tool that writes `search_index` directly, leaves rows without `tuple_code` behind a marker. After a restore, delete the markers and reindex: `db.search_layout.deleteMany({ layout: "composite_tuple_code_v2" })`, then `$reindex` per tenant. A tenant purge deletes that tenant's markers, including one written by a `$reindex` of that tenant that finishes after the purge.
+- **Rollback.** An older binary records its own generation at boot: 5 for a build with #2394 and without this one, 4 before #2394. Every instance of this binary stops trusting the markers within 30 seconds, and searches fall back to pair validation. When this binary records generation 6 again, it first deletes every marker and writes the `*|composite_tuple_auto_blocked` document, so the background check stays off; if it cannot delete them, it records nothing and the markers stay untrusted. After the return, run the activating `$reindex` again, or delete the block document once no older instance is left, in the order above. To leave generation 6 for good (or before handing the database to a generation-5 build), run `composite-tuple-rollback.mongosh.js`; see [Downgrading](#downgrading).
+- **Restore.** A `mongorestore` into a database whose tenants are marked, or any tool that writes `search_index` directly, leaves rows without `tuple_code` behind a marker. After a restore, delete the markers and the negative results, then reindex: `db.search_layout.deleteMany({ layout: { $in: ["composite_tuple_code_v2", "composite_tuple_unstamped_v2"] } })`, then `$reindex` per tenant. Without the `$reindex`, the background check re-examines each tenant on its next composite search and marks only those with no unstamped row; to keep it from running until the restore is settled, write the block document by hand first: `db.search_layout.insertOne({ _id: "*|composite_tuple_auto_blocked" })`. A tenant purge deletes that tenant's markers and negative result, including one written by a `$reindex` or a background check of that tenant that finishes after the purge.
