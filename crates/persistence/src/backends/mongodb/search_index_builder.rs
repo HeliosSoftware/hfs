@@ -91,11 +91,11 @@ use super::schema::{
     set_search_index_empty_at_generation, set_search_index_generation,
 };
 use super::search_index_catalog::{
-    DATE_RANGE_GENERATION, IndexBuild, QUANTITY_RANGE_GENERATION, SEARCH_DATE_END_INDEX,
-    SEARCH_INDEX_COLLECTION, SEARCH_INDEX_CONTAINED_COLLECTION, SEARCH_INDEX_GENERATION,
-    SEARCH_QUANTITY_HIGH_INDEX, SEARCH_QUANTITY_RANGE_INDEX, SearchIndexSpec,
-    create_indexes_command, current_specs, superseded_contained_spec, superseded_date_v2_spec,
-    superseded_v1_specs,
+    COMPOSITE_TUPLE_INDEX, DATE_RANGE_GENERATION, IndexBuild, QUANTITY_RANGE_GENERATION,
+    SEARCH_DATE_END_INDEX, SEARCH_INDEX_COLLECTION, SEARCH_INDEX_CONTAINED_COLLECTION,
+    SEARCH_INDEX_GENERATION, SEARCH_QUANTITY_HIGH_INDEX, SEARCH_QUANTITY_RANGE_INDEX,
+    SearchIndexSpec, create_indexes_command, current_specs, superseded_composite_tuple_spec,
+    superseded_contained_spec, superseded_date_v2_spec, superseded_v1_specs,
 };
 use crate::types::{absolute_reference_target, strip_reference_version};
 
@@ -191,6 +191,10 @@ struct Inspection {
     /// generation-2 `idx_search_date_v2` (#1391), plus the generation-2
     /// `search_index` contained-row index name if it is still there.
     superseded_present: Vec<String>,
+    /// Generation 6's `idx_search_composite_tuple_qty` is present with its
+    /// catalog spec, visible and not building (#3438): the tuple search can
+    /// still read it while generation 9's index is missing.
+    superseded_tuple_index_ready: bool,
 }
 
 impl Inspection {
@@ -212,23 +216,151 @@ impl Inspection {
             }
         }
         inspection.superseded_present = superseded_present(existing);
+        let superseded_tuple = superseded_composite_tuple_spec();
+        inspection.superseded_tuple_index_ready = existing.iter().any(|actual| {
+            actual.name == superseded_tuple.name
+                && classify_spec(&superseded_tuple, actual) == SpecStatus::Ready
+        });
         inspection
     }
 
-    /// An unavailable generation-7 date-end index or generation-8 quantity
-    /// high index must not disable verified generation-6 plans. Every older
-    /// background index still has to pass the same key, partial-filter,
-    /// options and buildUUID checks as a full build.
+    /// An unavailable generation-7 date-end index, generation-8 quantity
+    /// high index or generation-9 tuple index must not disable verified
+    /// generation-6 plans. Every older background index still has to pass the
+    /// same key, partial-filter, options and buildUUID checks as a full build.
+    ///
+    /// The generation-9 tuple index replaces generation 6's under a new name
+    /// (#3438). While it builds, the tuple search still has the old one, which
+    /// is dropped only after the build. A database with neither keeps pair
+    /// validation: the tuple path is gated on
+    /// [`Self::composite_tuple_search_usable`]. The planner never hints either
+    /// index; the coverage check waits for
+    /// [`Self::composite_tuple_index_ready`].
     fn existing_indexes_ready(&self) -> bool {
         let additive = |name: &str| {
             name == SEARCH_DATE_END_INDEX
                 || name == SEARCH_QUANTITY_HIGH_INDEX
                 || name == SEARCH_QUANTITY_RANGE_INDEX
+                || name == COMPOSITE_TUPLE_INDEX
         };
         self.missing.iter().all(|spec| additive(spec.name))
             && self.in_progress.iter().all(|name| additive(name))
             && self.conflicting.iter().all(|(name, _)| additive(name))
     }
+
+    /// Whether [`COMPOSITE_TUPLE_INDEX`] is present with its exact spec,
+    /// visible and not building: the condition for hinting it (#3438).
+    fn composite_tuple_index_ready(&self) -> bool {
+        !self
+            .missing
+            .iter()
+            .any(|spec| spec.name == COMPOSITE_TUPLE_INDEX)
+            && !self
+                .in_progress
+                .iter()
+                .any(|name| name == COMPOSITE_TUPLE_INDEX)
+            && !self
+                .conflicting
+                .iter()
+                .any(|(name, _)| name == COMPOSITE_TUPLE_INDEX)
+    }
+
+    /// Whether some tuple index can serve the tuple search (#3438):
+    /// [`COMPOSITE_TUPLE_INDEX`] ready, or generation 6's superseded one
+    /// present and built. With neither, the planner keeps pair validation.
+    fn composite_tuple_search_usable(&self) -> bool {
+        self.composite_tuple_index_ready() || self.superseded_tuple_index_ready
+    }
+
+    fn tuple_index_readiness(&self) -> TupleIndexReadiness {
+        TupleIndexReadiness {
+            hint_ready: self.composite_tuple_index_ready(),
+            usable: self.composite_tuple_search_usable(),
+        }
+    }
+}
+
+/// What one `listIndexes` reading says about the tuple indexes (#3438).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct TupleIndexReadiness {
+    /// [`COMPOSITE_TUPLE_INDEX`] is present with its exact spec, visible and
+    /// built: the coverage check may hint it.
+    pub(super) hint_ready: bool,
+    /// That index, or generation 6's superseded one, is present and built:
+    /// the planner may take the tuple path.
+    pub(super) usable: bool,
+}
+
+/// The tuple-index readiness the backend shares with its builder (#3438):
+/// set by every builder inspection, by the background coverage check's own
+/// inspection, and cleared by a coverage check whose hint the server
+/// rejected. Clones share the flags.
+#[derive(Debug, Clone, Default)]
+pub(super) struct TupleIndexFlags {
+    hint_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    usable: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TupleIndexFlags {
+    pub(super) fn publish(&self, readiness: TupleIndexReadiness) {
+        self.set_hint_ready(readiness.hint_ready);
+        self.set_usable(readiness.usable);
+    }
+
+    pub(super) fn hint_ready(&self) -> bool {
+        self.hint_ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn usable(&self) -> bool {
+        self.usable.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn set_hint_ready(&self, ready: bool) {
+        self.hint_ready
+            .store(ready, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn set_usable(&self, usable: bool) {
+        self.usable
+            .store(usable, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// One `listIndexes` of `search_index`, for the tuple indexes only (#3438):
+/// what the background coverage check reads when its flag says the index is
+/// not ready, so an index built while this process runs (by an operator in
+/// `HFS_MONGODB_INDEX_BUILD=off`) is picked up without a restart. The same
+/// classification as the builder's ([`classify_spec`]).
+pub(super) async fn inspect_tuple_indexes(
+    database: &Database,
+) -> StorageResult<TupleIndexReadiness> {
+    Ok(inspect_search_index(database)
+        .await?
+        .tuple_index_readiness())
+}
+
+/// Raw `listIndexes` of `search_index`, classified against the catalog.
+async fn inspect_search_index(database: &Database) -> StorageResult<Inspection> {
+    let reply = match database
+        .run_command(list_indexes_command(SEARCH_INDEX_COLLECTION))
+        .await
+    {
+        Ok(reply) => reply,
+        // NamespaceNotFound (26): the collection has never been written.
+        // Every background spec is then "missing" and the build is instant.
+        Err(e) if is_namespace_not_found(&e) => {
+            return Ok(Inspection {
+                missing: current_specs()
+                    .into_iter()
+                    .filter(|s| s.build == IndexBuild::Background)
+                    .collect(),
+                ..Default::default()
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let existing = listed_indexes(&reply, SEARCH_INDEX_COLLECTION)?;
+    Ok(Inspection::from_existing(&existing))
 }
 
 /// One `listIndexes` `firstBatch` entry, normalised to the fields this module
@@ -490,6 +622,9 @@ pub(super) struct SearchIndexBuilder {
     /// Independent readiness of the pre-generation-7 indexes, after the
     /// existing maintenance steps. None in builder-only tests.
     existing_readiness_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Readiness of the tuple indexes (#3438), set on every inspection. None
+    /// in builder-only tests.
+    tuple_index_flags: Option<TupleIndexFlags>,
 }
 
 impl SearchIndexBuilder {
@@ -500,6 +635,7 @@ impl SearchIndexBuilder {
             rows_at_boot,
             references_flag: None,
             existing_readiness_flag: None,
+            tuple_index_flags: None,
         }
     }
 
@@ -518,6 +654,13 @@ impl SearchIndexBuilder {
         flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         self.existing_readiness_flag = Some(flag);
+        self
+    }
+
+    /// Sets the flags each inspection sets to what it found of the tuple
+    /// indexes (#3438).
+    pub(super) fn with_tuple_index_flags(mut self, flags: TupleIndexFlags) -> Self {
+        self.tuple_index_flags = Some(flags);
         self
     }
 
@@ -845,32 +988,19 @@ impl SearchIndexBuilder {
                 .as_ref()
                 .is_ok_and(Inspection::existing_indexes_ready),
         );
+        if let Some(flags) = &self.tuple_index_flags {
+            flags.publish(
+                inspection
+                    .as_ref()
+                    .map(Inspection::tuple_index_readiness)
+                    .unwrap_or_default(),
+            );
+        }
         inspection
     }
 
     async fn inspect_specs(&self) -> StorageResult<Inspection> {
-        let reply = match self
-            .database
-            .run_command(list_indexes_command(SEARCH_INDEX_COLLECTION))
-            .await
-        {
-            Ok(reply) => reply,
-            // NamespaceNotFound (26): the collection has never been written.
-            // Every background spec is then "missing" and the build is instant.
-            Err(e) if is_namespace_not_found(&e) => {
-                return Ok(Inspection {
-                    missing: current_specs()
-                        .into_iter()
-                        .filter(|s| s.build == IndexBuild::Background)
-                        .collect(),
-                    ..Default::default()
-                });
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let existing = listed_indexes(&reply, SEARCH_INDEX_COLLECTION)?;
-
-        Ok(Inspection::from_existing(&existing))
+        inspect_search_index(&self.database).await
     }
 
     /// One-time move of contained rows out of `search_index` (#1160). Runs
@@ -1059,12 +1189,14 @@ impl SearchIndexBuilder {
 
 /// The superseded names present in `existing` (a `search_index`
 /// `listIndexes` reading): the generation-1 value indexes, the generation-2
-/// `idx_search_date_v2` (#1391), and the generation-2 contained-row index.
-/// Pure so it is unit-testable without a live server.
+/// `idx_search_date_v2` (#1391), the generation-6
+/// `idx_search_composite_tuple_qty` (#3438), and the generation-2
+/// contained-row index. Pure so it is unit-testable without a live server.
 fn superseded_present(existing: &[ListedIndex]) -> Vec<String> {
     let mut present: Vec<String> = superseded_v1_specs()
         .into_iter()
         .chain(std::iter::once(superseded_date_v2_spec()))
+        .chain(std::iter::once(superseded_composite_tuple_spec()))
         .filter(|old| existing.iter().any(|d| d.name == old.name))
         .map(|old| old.name.to_string())
         .collect();
@@ -1324,17 +1456,34 @@ mod builder_tests {
     }
 
     #[test]
-    fn existing_index_readiness_ignores_only_the_additive_date_end_and_quantity_high_indexes() {
+    fn existing_index_readiness_ignores_only_the_additive_date_end_quantity_high_and_tuple_indexes()
+    {
+        let additive = |name: &str| {
+            name == SEARCH_DATE_END_INDEX
+                || name == SEARCH_QUANTITY_HIGH_INDEX
+                || name == SEARCH_QUANTITY_RANGE_INDEX
+                || name == COMPOSITE_TUPLE_INDEX
+        };
         let ready = ready_background_indexes();
         assert!(Inspection::from_existing(&ready).existing_indexes_ready());
+        assert!(Inspection::from_existing(&ready).composite_tuple_index_ready());
         for name in ready.iter().map(|index| index.name.as_str()) {
             let mut missing = ready.clone();
             missing.retain(|index| index.name != name);
             assert_eq!(
                 Inspection::from_existing(&missing).existing_indexes_ready(),
-                name == SEARCH_DATE_END_INDEX
-                    || name == SEARCH_QUANTITY_HIGH_INDEX
-                    || name == SEARCH_QUANTITY_RANGE_INDEX,
+                additive(name),
+                "missing {name}"
+            );
+            assert_eq!(
+                Inspection::from_existing(&missing).composite_tuple_index_ready(),
+                name != COMPOSITE_TUPLE_INDEX,
+                "missing {name}"
+            );
+            // No generation-6 index here: usable only through generation 9's.
+            assert_eq!(
+                Inspection::from_existing(&missing).composite_tuple_search_usable(),
+                name != COMPOSITE_TUPLE_INDEX,
                 "missing {name}"
             );
             for defect in ["keys", "partial", "hidden", "building"] {
@@ -1349,14 +1498,119 @@ mod builder_tests {
                 }
                 assert_eq!(
                     Inspection::from_existing(&changed).existing_indexes_ready(),
-                    name == SEARCH_DATE_END_INDEX
-                        || name == SEARCH_QUANTITY_HIGH_INDEX
-                        || name == SEARCH_QUANTITY_RANGE_INDEX,
+                    additive(name),
+                    "{defect}: {name}"
+                );
+                assert_eq!(
+                    Inspection::from_existing(&changed).composite_tuple_index_ready(),
+                    name != COMPOSITE_TUPLE_INDEX,
                     "{defect}: {name}"
                 );
             }
         }
         assert!(!Inspection::from_existing(&[]).existing_indexes_ready());
+        assert!(!Inspection::from_existing(&[]).composite_tuple_index_ready());
+        assert!(!Inspection::from_existing(&[]).composite_tuple_search_usable());
+    }
+
+    /// #3438: the tuple search is usable through generation 9's index, or
+    /// through generation 6's while it is present and built; with neither
+    /// (or the old one hidden, building or re-keyed) it is not.
+    #[test]
+    fn the_tuple_search_is_usable_through_either_tuple_index() {
+        let old = superseded_composite_tuple_spec();
+        let old_listed = ListedIndex {
+            name: old.name.to_string(),
+            key: old.keys.clone(),
+            partial: old.partial.clone(),
+            in_progress: false,
+            extra_options: Vec::new(),
+        };
+        let mut without_new = ready_background_indexes();
+        without_new.retain(|index| index.name != COMPOSITE_TUPLE_INDEX);
+        let readiness =
+            |existing: &[ListedIndex]| Inspection::from_existing(existing).tuple_index_readiness();
+        assert_eq!(
+            readiness(&without_new),
+            TupleIndexReadiness {
+                hint_ready: false,
+                usable: false
+            }
+        );
+        let mut with_old = without_new.clone();
+        with_old.push(old_listed.clone());
+        assert_eq!(
+            readiness(&with_old),
+            TupleIndexReadiness {
+                hint_ready: false,
+                usable: true
+            }
+        );
+        for defect in ["keys", "hidden", "building"] {
+            let mut changed = old_listed.clone();
+            match defect {
+                "keys" => changed.key = doc! { "resource_id": 1 },
+                "hidden" => changed.extra_options.push("hidden".into()),
+                "building" => changed.in_progress = true,
+                _ => unreachable!(),
+            }
+            let mut existing = without_new.clone();
+            existing.push(changed);
+            assert_eq!(
+                readiness(&existing),
+                TupleIndexReadiness::default(),
+                "{defect}"
+            );
+        }
+        let mut both = ready_background_indexes();
+        both.push(old_listed);
+        assert_eq!(
+            readiness(&both),
+            TupleIndexReadiness {
+                hint_ready: true,
+                usable: true
+            }
+        );
+    }
+
+    /// #3438: the shared flags publish both readings and a cleared hint
+    /// leaves the usable flag alone.
+    #[test]
+    fn tuple_index_flags_publish_and_clear() {
+        let flags = TupleIndexFlags::default();
+        let clone = flags.clone();
+        assert!(!flags.hint_ready() && !flags.usable());
+        flags.publish(TupleIndexReadiness {
+            hint_ready: true,
+            usable: true,
+        });
+        assert!(clone.hint_ready() && clone.usable());
+        clone.set_hint_ready(false);
+        assert!(!flags.hint_ready() && flags.usable());
+    }
+
+    /// #3438: generation 6's tuple index is superseded by name, and the
+    /// generation-9 one (the same keys under a new name) is not.
+    #[test]
+    fn superseded_present_includes_the_generation6_tuple_index() {
+        let mut existing = ready_background_indexes();
+        assert!(superseded_present(&existing).is_empty());
+        let old = superseded_composite_tuple_spec();
+        existing.push(ListedIndex {
+            name: old.name.to_string(),
+            key: old.keys,
+            partial: old.partial,
+            in_progress: false,
+            extra_options: Vec::new(),
+        });
+        assert_eq!(
+            superseded_present(&existing),
+            vec!["idx_search_composite_tuple_qty".to_string()]
+        );
+        // Ready with the old index beside it: an upgrade mid-way.
+        let inspection = Inspection::from_existing(&existing);
+        assert!(inspection.existing_indexes_ready());
+        assert!(inspection.composite_tuple_index_ready());
     }
 
     #[test]
@@ -1746,6 +2000,7 @@ mod builder_tests {
             in_progress: Vec::new(),
             conflicting: Vec::new(),
             superseded_present: vec!["idx_search_contained".to_string()],
+            superseded_tuple_index_ready: false,
         };
 
         assert_eq!(

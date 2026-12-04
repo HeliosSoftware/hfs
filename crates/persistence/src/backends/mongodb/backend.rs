@@ -201,6 +201,12 @@ pub struct MongoBackend {
     /// Verified pre-generation-7 value indexes. Published independently of
     /// the new date-end build so existing query plans remain available.
     existing_search_indexes_ready: Arc<std::sync::atomic::AtomicBool>,
+    /// What the last inspection found of the tuple indexes (#3438): whether
+    /// `idx_search_composite_tuple_qty_v2` is present with its exact spec,
+    /// visible and built (the `tuple_code` coverage check hints it), and
+    /// whether it or generation 6's index is (the planner's tuple path).
+    /// Set by the post-boot builder and by the background coverage check.
+    composite_tuple_index_flags: super::search_index_builder::TupleIndexFlags,
     /// The sending half, taken (leaving `None`) by `init_schema` the one time
     /// it runs; `wait_for_search_index_build` reads "already taken" as
     /// "`init_schema` has run". A `Mutex` only to make `take()` safe from
@@ -1509,6 +1515,7 @@ impl MongoBackend {
             stored_by_tenant,
             search_index_rx,
             existing_search_indexes_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            composite_tuple_index_flags: Default::default(),
             search_index_tx: Arc::new(tokio::sync::Mutex::new(Some(search_index_tx))),
             missing_index_rx,
             missing_index_tx: Arc::new(tokio::sync::Mutex::new(Some(missing_index_tx))),
@@ -1839,7 +1846,8 @@ impl MongoBackend {
             let builder =
                 SearchIndexBuilder::new(db.clone(), self.config.index_build, rows_at_boot)
                     .with_references_flag(self.references_normalized_flag())
-                    .with_existing_readiness_flag(Arc::clone(&self.existing_search_indexes_ready));
+                    .with_existing_readiness_flag(Arc::clone(&self.existing_search_indexes_ready))
+                    .with_tuple_index_flags(self.composite_tuple_index_flags.clone());
             // An already-maintained database can use its verified existing
             // indexes as soon as boot returns, before the new index builds.
             if let Err(error) = builder.prime_existing_readiness().await {
@@ -1904,6 +1912,51 @@ impl MongoBackend {
         self.existing_search_indexes_ready
             .load(std::sync::atomic::Ordering::Acquire)
             || self.date_end_index_ready()
+    }
+
+    /// Whether the generation-9 tuple index `idx_search_composite_tuple_qty_v2`
+    /// is ready to hint (#3438): the background `tuple_code` coverage check
+    /// waits for it, and the `$reindex` marker check runs unhinted until then.
+    pub(super) fn composite_tuple_index_ready(&self) -> bool {
+        self.composite_tuple_index_flags.hint_ready()
+    }
+
+    /// Whether some tuple index can serve the tuple path (#3438):
+    /// `idx_search_composite_tuple_qty_v2` or generation 6's
+    /// `idx_search_composite_tuple_qty`, present and built. Without one the
+    /// planner keeps pair validation.
+    pub(super) fn composite_tuple_search_index_usable(&self) -> bool {
+        self.composite_tuple_index_flags.usable()
+    }
+
+    /// The tuple-index flags, shared with the builder and the coverage check.
+    pub(super) fn composite_tuple_index_flags(
+        &self,
+    ) -> &super::search_index_builder::TupleIndexFlags {
+        &self.composite_tuple_index_flags
+    }
+
+    /// Overrides what the builder published about the tuple index. For tests:
+    /// the coverage check while the index builds, without a slow build.
+    #[doc(hidden)]
+    pub fn set_composite_tuple_index_ready_for_tests(&self, ready: bool) {
+        self.composite_tuple_index_flags.set_hint_ready(ready);
+    }
+
+    /// Overrides whether some tuple index serves the tuple path. For tests:
+    /// a database with neither tuple index, without dropping one.
+    #[doc(hidden)]
+    pub fn set_composite_tuple_search_index_usable_for_tests(&self, usable: bool) {
+        self.composite_tuple_index_flags.set_usable(usable);
+    }
+
+    /// `(hint_ready, usable)` of the tuple-index flags. For tests.
+    #[doc(hidden)]
+    pub fn composite_tuple_index_flags_for_tests(&self) -> (bool, bool) {
+        (
+            self.composite_tuple_index_flags.hint_ready(),
+            self.composite_tuple_index_flags.usable(),
+        )
     }
 
     /// Every use of `idx_search_date_end` waits for the full current build:

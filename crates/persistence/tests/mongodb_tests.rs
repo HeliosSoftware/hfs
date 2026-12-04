@@ -19831,8 +19831,10 @@ async fn seed_generation1_indexes(db: &mongodb::Database) {
 /// Generation 7: `idx_search_date_end` (descending date sorts, #2588).
 /// Generation 8: `idx_search_quantity_high` and `idx_search_quantity_range`
 /// (quantity `Range` intervals, #2602).
+/// Generation 9: `idx_search_composite_tuple_qty_v2` replaces generation 6's
+/// tuple index, partial on the composite quantity rows (#3438).
 const CURRENT_BACKGROUND_NAMES: [&str; 14] = [
-    "idx_search_composite_tuple_qty",
+    "idx_search_composite_tuple_qty_v2",
     "idx_search_date_end",
     "idx_search_date_v3",
     "idx_search_identifier_type_v2",
@@ -19977,7 +19979,7 @@ async fn mongodb_integration_builder_fresh_database_ends_with_generation2_set() 
             .get_document("search_indexes")
             .unwrap()
             .get_i32("generation"),
-        Ok(8)
+        Ok(9)
     );
 }
 
@@ -20102,7 +20104,7 @@ async fn mongodb_integration_builder_upgrades_a_generation3_database_and_drops_d
             .get_document("search_indexes")
             .unwrap()
             .get_i32("generation"),
-        Ok(8)
+        Ok(9)
     );
 }
 
@@ -20190,7 +20192,7 @@ async fn mongodb_integration_builder_moves_contained_rows_and_drops_the_old_part
         .unwrap()
         .unwrap();
     let si = sv.get_document("search_indexes").unwrap();
-    assert_eq!(si.get_i32("generation"), Ok(8));
+    assert_eq!(si.get_i32("generation"), Ok(9));
     assert_eq!(si.get_bool("contained_rows_moved"), Ok(true));
 
     // Second boot: nothing to move, nothing to build.

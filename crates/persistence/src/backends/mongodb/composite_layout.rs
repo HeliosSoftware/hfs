@@ -1,7 +1,7 @@
 //! Completeness marker for the `tuple_code` of token+quantity composite rows.
 //!
 //! The quantity row of a token+quantity composite group carries the codes of
-//! its group's token row as `tuple_code`, and `idx_search_composite_tuple_qty`
+//! its group's token row as `tuple_code`, and `idx_search_composite_tuple_qty_v2`
 //! answers `code=X AND value>N` with one range scan. That is only correct when
 //! EVERY quantity row in scope carries `tuple_code`: a row written by an
 //! earlier binary has none, and would silently vanish from results. Row
@@ -25,12 +25,20 @@
 //! keeps pair validation and starts the same coverage check a `$reindex` runs
 //! ([`MongoBackend::composite_tuple_codes_complete`]): at most one per tenant
 //! at a time, and one at a time on this instance (the others queue for its
-//! slot and read `search_layout` again once they get it). A clean tenant gets
-//! the tenant marker through the same writes and purge re-read as the
-//! `$reindex` hook. A tenant with rows the tuple path would miss gets a
-//! negative result (`_id = "<tenant>|composite_tuple_unstamped_v2"`), so later
-//! searches do not scan again; a `$reindex` of the tenant that completes with
-//! no error over whole types deletes it. The check is skipped while the
+//! slot and read `search_layout` again once they get it). It seeks the
+//! unstamped rows in `idx_search_composite_tuple_qty_v2` (a null-`tuple_code`
+//! key there), so it waits until that index is built
+//! ([`MongoBackend::composite_tuple_index_ready`]; when that flag says no, the
+//! check reads `listIndexes` itself, so an index built since is picked up at
+//! its next attempt), and the whole check has [`COVERAGE_CHECK_TIME_BUDGET`],
+//! shared by its aggregations. A clean
+//! tenant gets the tenant marker through the same writes and purge re-read as
+//! the `$reindex` hook. A tenant with rows the tuple path would miss, or one
+//! the budget could not finish, gets a negative result
+//! (`_id = "<tenant>|composite_tuple_unstamped_v2"`, `reason` `unstamped_rows`
+//! or `time_budget`), so later searches do not scan again; a `$reindex` of the
+//! tenant that completes with no error over whole types deletes it, and so
+//! does a tenant purge. The check is skipped while the
 //! recorded generation is below [`COMPOSITE_TUPLE_GENERATION`], and on a
 //! database upgraded from such a generation, which carries the block document
 //! `_id = "*|composite_tuple_auto_blocked"`: an instance of the older binary
@@ -69,7 +77,9 @@ use mongodb::bson::{Document, doc};
 
 use super::backend::MongoBackend;
 use super::composite_search::TUPLE_CODE_FIELD;
-use super::search_index_catalog::{COMPOSITE_TUPLE_GENERATION, SEARCH_INDEX_COLLECTION};
+use super::search_index_catalog::{
+    COMPOSITE_TUPLE_GENERATION, COMPOSITE_TUPLE_INDEX, SEARCH_INDEX_COLLECTION,
+};
 use crate::error::StorageResult;
 use crate::search::ReindexCoverage;
 use crate::types::SearchParamType;
@@ -99,6 +109,30 @@ const BLOCK_REMOVAL_ATTEMPTS: u32 = 3;
 /// Background coverage checks that run at once on one instance: each scans a
 /// whole tenant, so the others queue rather than compete with searches.
 const MAX_CONCURRENT_COVERAGE_CHECKS: usize = 1;
+/// The server error code of `MaxTimeMSExpired`.
+const MAX_TIME_MS_EXPIRED_CODE: i32 = 50;
+/// The server error code of `BadValue`, which a hint of a missing or hidden
+/// index gets.
+const BAD_VALUE_CODE: i32 = 2;
+/// Time the whole background coverage check may spend in its aggregations
+/// (#3438), counted from the start of its first one and shared by all of them:
+/// each carries what is left as `maxTimeMS`, and a type reached once it is
+/// spent is recorded unfinished without a read. On a clean tenant the check reads one
+/// index key per parameter and no document, so it never comes near this. What
+/// it costs is the composite quantity rows without `tuple_code` whose group has
+/// no coded token row (a `CodeableConcept` with only `text`), which the tuple
+/// path legitimately ignores: each is a fetch plus a `$lookup`, about 36 µs on
+/// MongoDB 9.0.8, so 60 s is about 1.6 million such rows. A tenant past that
+/// gets the negative result with `reason: "time_budget"` and keeps pair
+/// validation until a `$reindex`, instead of a scan every
+/// [`COVERAGE_RETRY_AFTER`]. The `$reindex` hook has no budget.
+const COVERAGE_CHECK_TIME_BUDGET: Duration = Duration::from_secs(60);
+/// `reason` of a negative result: the check found a row the tuple path would
+/// miss.
+const REASON_UNSTAMPED: &str = "unstamped_rows";
+/// `reason` of a negative result: a type's aggregation ran out of
+/// [`COVERAGE_CHECK_TIME_BUDGET`] before it could tell.
+const REASON_TIME_BUDGET: &str = "time_budget";
 
 fn tenant_marker_id(tenant_id: &str) -> String {
     format!("{tenant_id}|{LAYOUT_COMPOSITE_TUPLE_CODE}")
@@ -177,7 +211,7 @@ fn block_doc_in_force(block: &mongodb::bson::RawDocument, grace_hours: u64) -> b
 /// its generation and writes rows the markers would then cover. An error is
 /// returned, not logged: the builder must not record a generation that trusts
 /// markers it could not delete. The tenants they held need a `$reindex` to
-/// use `idx_search_composite_tuple_qty` again.
+/// use `idx_search_composite_tuple_qty_v2` again.
 ///
 /// A database recorded at a lower generation (an upgrade, or a return after a
 /// rollback) also gets the block document [`AUTO_BLOCK_ID`], with a fresh
@@ -326,6 +360,9 @@ pub(super) struct CoverageChecks {
     idle: tokio::sync::Notify,
     /// The running slots; a claimed check waits for one before its first read.
     slots: Arc<tokio::sync::Semaphore>,
+    /// The time budget of one whole check, [`COVERAGE_CHECK_TIME_BUDGET`]
+    /// unless a test lowers it.
+    time_budget: parking_lot::Mutex<Duration>,
 }
 
 impl Default for CoverageChecks {
@@ -334,6 +371,7 @@ impl Default for CoverageChecks {
             state: parking_lot::Mutex::default(),
             idle: tokio::sync::Notify::new(),
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_COVERAGE_CHECKS)),
+            time_budget: parking_lot::Mutex::new(COVERAGE_CHECK_TIME_BUDGET),
         }
     }
 }
@@ -377,6 +415,10 @@ impl CoverageChecks {
 
     fn running(&self) -> usize {
         self.state.lock().running.len()
+    }
+
+    fn time_budget(&self) -> Duration {
+        *self.time_budget.lock()
     }
 
     /// Returns once no check is running.
@@ -426,6 +468,16 @@ enum CoverageCheckOutcome {
     Marked,
     /// The negative result was written and kept, naming these types.
     Unstamped(Vec<String>),
+    /// No row was found that the tuple path would miss, but the check's
+    /// [`COVERAGE_CHECK_TIME_BUDGET`] ran out before these types were read
+    /// to the end (or at all): the negative result was written and kept, with
+    /// `reason: "time_budget"`.
+    OutOfTime(Vec<String>),
+    /// `idx_search_composite_tuple_qty_v2` is not built (by the flag and then
+    /// by the check's own `listIndexes`), or the server rejected its hint: no
+    /// marker or negative result was written, and the tenant is tried again
+    /// after [`COVERAGE_RETRY_AFTER`].
+    IndexNotReady,
     /// What it wrote was removed again: the tenant holds no resource (empty,
     /// or purged while the check ran).
     TenantGone,
@@ -529,6 +581,19 @@ impl MongoBackend {
                      tuple_code: its composite searches keep pair validation until \
                      `$reindex` rebuilds it"
                 ),
+                Ok(CoverageCheckOutcome::OutOfTime(types)) => tracing::info!(
+                    tenant_id,
+                    resource_types = ?types,
+                    budget_s = backend.composite_coverage_checks.time_budget().as_secs_f64(),
+                    "the tuple_code coverage check ran out of its time budget: recorded a \
+                     negative result (reason time_budget); the tenant's composite searches \
+                     keep pair validation until `$reindex` rebuilds it"
+                ),
+                Ok(CoverageCheckOutcome::IndexNotReady) => tracing::debug!(
+                    tenant_id,
+                    "tuple_code coverage check skipped: idx_search_composite_tuple_qty_v2 is \
+                     not built yet (or not usable)"
+                ),
                 Ok(CoverageCheckOutcome::TenantGone) => tracing::debug!(
                     tenant_id,
                     "tuple_code coverage check: the tenant holds no resource"
@@ -558,6 +623,7 @@ impl MongoBackend {
                 outcome,
                 Ok(CoverageCheckOutcome::Marked
                     | CoverageCheckOutcome::Unstamped(_)
+                    | CoverageCheckOutcome::OutOfTime(_)
                     | CoverageCheckOutcome::AlreadySettled)
             );
             drop(guard);
@@ -571,7 +637,12 @@ impl MongoBackend {
     /// result. After the writes it reads the block again (removing them when
     /// it appeared, [`remove_markers_written_under_the_block`]) and the
     /// tenant's resources against a concurrent tenant purge (#2310). Writes
-    /// nothing under an untrusted generation or the upgrade block.
+    /// nothing under an untrusted generation or the upgrade block, and reads
+    /// nothing before `idx_search_composite_tuple_qty_v2` is built. When the
+    /// flag says it is not, one `listIndexes` reads it again (and updates the
+    /// flags), so an index built since boot is used without a restart; when
+    /// the server rejects its hint, the flag is cleared and nothing is
+    /// written.
     async fn check_composite_coverage(
         &self,
         tenant_id: &str,
@@ -580,6 +651,13 @@ impl MongoBackend {
         let recorded = super::schema::get_search_index_generation(&db).await?;
         if !markers_trusted(recorded) {
             return Ok(CoverageCheckOutcome::Untrusted(recorded));
+        }
+        if !self.composite_tuple_index_ready() {
+            let readiness = super::search_index_builder::inspect_tuple_indexes(&db).await?;
+            self.composite_tuple_index_flags().publish(readiness);
+            if !readiness.hint_ready {
+                return Ok(CoverageCheckOutcome::IndexNotReady);
+            }
         }
         let grace_hours = self.config().composite_tuple_auto_block_hours;
         let found = read_layout_ids(
@@ -600,17 +678,18 @@ impl MongoBackend {
             return Ok(CoverageCheckOutcome::AlreadySettled);
         }
         let mut written = Vec::new();
+        let scan = CoverageScan::background(self.composite_coverage_checks.time_budget());
         let checked = self
-            .write_verified_markers(&db, tenant_id, ReindexCoverage::Tenant, &mut written)
+            .write_verified_markers(&db, tenant_id, ReindexCoverage::Tenant, scan, &mut written)
             .await;
         let checked = match checked {
-            Ok(unstamped) if !unstamped.is_empty() => {
+            Ok(findings) if !findings.is_clean() && !findings.index_missing => {
                 let id = unstamped_result_id(tenant_id);
                 // Listed before the write: a failed write may still land.
                 written.push(id.clone());
-                self.upsert_unstamped_result(&db, id, tenant_id, &unstamped)
+                self.upsert_unstamped_result(&db, id, tenant_id, &findings)
                     .await
-                    .map(|()| unstamped)
+                    .map(|()| findings)
             }
             other => other,
         };
@@ -619,18 +698,30 @@ impl MongoBackend {
             remove_markers_written_under_the_block(&db, tenant_id, &written, grace_hours).await;
         let settled = remove_markers_of_a_purged_tenant(&db, tenant_id, &written).await;
         self.composite_marker_cache.forget_tenant(tenant_id);
-        let unstamped = checked?;
+        let findings = checked?;
         if blocked? {
             return Ok(CoverageCheckOutcome::Blocked);
         }
         if settled? {
             return Ok(CoverageCheckOutcome::TenantGone);
         }
-        Ok(if unstamped.is_empty() {
+        Ok(if findings.index_missing {
+            CoverageCheckOutcome::IndexNotReady
+        } else if findings.is_clean() {
             CoverageCheckOutcome::Marked
+        } else if findings.unstamped.is_empty() {
+            CoverageCheckOutcome::OutOfTime(findings.out_of_time)
         } else {
-            CoverageCheckOutcome::Unstamped(unstamped)
+            CoverageCheckOutcome::Unstamped(findings.unstamped)
         })
+    }
+
+    /// Lowers (or restores) the time budget of a whole background coverage
+    /// check, for every clone of this backend. For tests: a budget too small
+    /// to finish.
+    #[doc(hidden)]
+    pub fn set_composite_coverage_time_budget_for_tests(&self, budget: Duration) {
+        *self.composite_coverage_checks.time_budget.lock() = budget;
     }
 
     /// Returns once no background coverage check of this instance is running.
@@ -662,9 +753,17 @@ impl MongoBackend {
     /// may be reused. [`remove_markers_of_a_purged_tenant`] settles that once
     /// the markers are written.
     ///
-    /// A run that reaches this hook (no error, whole types) also deletes the
-    /// tenant's negative result of a background check: the rows it found may
-    /// have been rebuilt, so the next composite search may check again.
+    /// A run that reaches this hook (no error, whole types) and whose check
+    /// here completes also deletes the tenant's negative result of a
+    /// background check: the rows it found may have been rebuilt, so the next
+    /// composite search may check again. A failed check keeps it.
+    ///
+    /// The check here has no time budget, and hints
+    /// `idx_search_composite_tuple_qty_v2` only once it is built; before that
+    /// (or when the server rejects the hint: the flag is then cleared and the
+    /// read runs again unhinted) it lets MongoDB plan, which reads every
+    /// composite quantity row of the scope (`idx_search_quantity_v2` and a
+    /// fetch each).
     pub(super) async fn record_composite_tuple_codes_complete(
         &self,
         tenant_id: &str,
@@ -672,71 +771,87 @@ impl MongoBackend {
     ) -> StorageResult<()> {
         let db = self.get_database().await?;
         let mut written = Vec::new();
+        let scan = CoverageScan::reindex(self.composite_tuple_index_ready());
         let wrote = self
-            .write_verified_markers(&db, tenant_id, coverage, &mut written)
+            .write_verified_markers(&db, tenant_id, coverage, scan, &mut written)
             .await
-            .map(|unstamped| {
-                if !unstamped.is_empty() {
-                    warn_unstamped(tenant_id, &unstamped);
+            .map(|findings| {
+                if !findings.unstamped.is_empty() {
+                    warn_unstamped(tenant_id, &findings.unstamped);
                 }
             });
         // Also after a failed write: the markers written before it count.
         let settled = remove_markers_of_a_purged_tenant(&db, tenant_id, &written)
             .await
             .map(|_| ());
-        let cleared = db
-            .collection::<Document>(LAYOUT_COLLECTION)
-            .delete_one(doc! { "_id": unstamped_result_id(tenant_id) })
-            .await
-            .map(|_| ())
-            .map_err(|e| {
-                super::storage::internal_error(format!(
-                    "Failed to remove the negative tuple_code result: {e}"
-                ))
-            });
+        // Only after a completed check: a failed one proved nothing about the
+        // rows the negative result names.
+        let cleared = if wrote.is_ok() {
+            db.collection::<Document>(LAYOUT_COLLECTION)
+                .delete_one(doc! { "_id": unstamped_result_id(tenant_id) })
+                .await
+                .map(|_| ())
+                .map_err(|e| {
+                    super::storage::internal_error(format!(
+                        "Failed to remove the negative tuple_code result: {e}"
+                    ))
+                })
+        } else {
+            Ok(())
+        };
         self.composite_marker_cache.forget_tenant(tenant_id);
         self.composite_coverage_checks.forget_tenant(tenant_id);
         wrote.and(settled).and(cleared)
     }
 
     /// The marker writes of [`Self::record_composite_tuple_codes_complete`]
-    /// and of the background check, each after its scope was checked;
-    /// `written` collects their ids. Returns the types of the scope that hold
-    /// quantity rows the tuple path would miss (for [`ReindexCoverage::Tenant`],
-    /// a non-empty list means no tenant marker); the caller reports them.
+    /// and of the background check, each after its scope was checked with
+    /// `scan`; `written` collects their ids. Returns the types of the scope
+    /// that hold quantity rows the tuple path would miss, and those whose
+    /// check ran out of time (for [`ReindexCoverage::Tenant`], anything listed
+    /// means no tenant marker); the caller reports them.
     async fn write_verified_markers(
         &self,
         db: &mongodb::Database,
         tenant_id: &str,
         coverage: ReindexCoverage<'_>,
+        mut scan: CoverageScan,
         written: &mut Vec<String>,
-    ) -> StorageResult<Vec<String>> {
+    ) -> StorageResult<CoverageFindings> {
+        let mut findings = CoverageFindings::default();
         match coverage {
             ReindexCoverage::Tenant => {
-                let mut unstamped = Vec::new();
                 for (resource_type, params) in self.token_quantity_params(tenant_id, None) {
-                    if has_unstamped_quantity_rows(db, tenant_id, &resource_type, &params).await? {
-                        unstamped.push(resource_type);
+                    let rows = self
+                        .check_type_coverage(db, tenant_id, &resource_type, &params, &mut scan)
+                        .await?;
+                    findings.add(resource_type, rows);
+                    if findings.index_missing {
+                        break;
                     }
                 }
-                if unstamped.is_empty() {
+                if findings.is_clean() {
                     // Listed before the write: a failed write may still land.
                     written.push(tenant_marker_id(tenant_id));
                     self.upsert_layout_marker(db, tenant_marker_id(tenant_id), tenant_id, None)
                         .await?;
                 }
-                Ok(unstamped)
             }
             ReindexCoverage::Types(types) => {
                 let checked = self.token_quantity_params(tenant_id, Some(types));
-                let mut unstamped = Vec::new();
                 for resource_type in types {
                     let params = checked
                         .iter()
                         .find(|(checked_type, _)| checked_type == resource_type)
                         .map_or(&[][..], |(_, params)| params.as_slice());
-                    if has_unstamped_quantity_rows(db, tenant_id, resource_type, params).await? {
-                        unstamped.push(resource_type.clone());
+                    let rows = self
+                        .check_type_coverage(db, tenant_id, resource_type, params, &mut scan)
+                        .await?;
+                    if rows != UnstampedRows::None {
+                        findings.add(resource_type.clone(), rows);
+                        if findings.index_missing {
+                            break;
+                        }
                         continue;
                     }
                     let id = type_marker_id(tenant_id, resource_type);
@@ -744,9 +859,56 @@ impl MongoBackend {
                     self.upsert_layout_marker(db, id, tenant_id, Some(resource_type))
                         .await?;
                 }
-                Ok(unstamped)
             }
         }
+        Ok(findings)
+    }
+
+    /// [`has_unstamped_quantity_rows`] for one type under `scan`: the hinted
+    /// read, within what is left of the scan's time budget. When the server
+    /// rejects the hint (the index was dropped or hidden since the flag was
+    /// set), the flag is cleared, and then the `$reindex` scan reads the type
+    /// again unhinted (and the rest of its types unhinted too), while the
+    /// background scan returns [`UnstampedRows::IndexMissing`].
+    async fn check_type_coverage(
+        &self,
+        db: &mongodb::Database,
+        tenant_id: &str,
+        resource_type: &str,
+        params: &[String],
+        scan: &mut CoverageScan,
+    ) -> StorageResult<UnstampedRows> {
+        if params.is_empty() {
+            return Ok(UnstampedRows::None);
+        }
+        let Some(max_time) = scan.next_max_time() else {
+            return Ok(UnstampedRows::OutOfTime);
+        };
+        let rows = has_unstamped_quantity_rows(
+            db,
+            tenant_id,
+            resource_type,
+            params,
+            scan.hinted,
+            max_time,
+        )
+        .await?;
+        if rows != UnstampedRows::IndexMissing {
+            return Ok(rows);
+        }
+        self.composite_tuple_index_flags().set_hint_ready(false);
+        tracing::info!(
+            tenant_id,
+            resource_type,
+            index = COMPOSITE_TUPLE_INDEX,
+            "the server rejected the tuple_code coverage check's hint: the index is missing \
+             or hidden; marked it not ready"
+        );
+        if !scan.retry_unhinted {
+            return Ok(UnstampedRows::IndexMissing);
+        }
+        scan.hinted = false;
+        has_unstamped_quantity_rows(db, tenant_id, resource_type, params, false, max_time).await
     }
 
     /// The codes of the two-component token+quantity composites of each
@@ -802,13 +964,16 @@ impl MongoBackend {
         Ok(())
     }
 
-    /// Writes the negative result of a background check of `tenant_id`.
+    /// Writes the negative result of a background check of `tenant_id`:
+    /// `reason` is `unstamped_rows` when it found a row the tuple path would
+    /// miss (`resource_types`), otherwise `time_budget`; `unfinished_types`
+    /// are the types whose aggregation ran out of time.
     async fn upsert_unstamped_result(
         &self,
         db: &mongodb::Database,
         id: String,
         tenant_id: &str,
-        resource_types: &[String],
+        findings: &CoverageFindings,
     ) -> StorageResult<()> {
         db.collection::<Document>(LAYOUT_COLLECTION)
             .update_one(
@@ -817,7 +982,9 @@ impl MongoBackend {
                     "tenant_id": tenant_id,
                     "resource_type": mongodb::bson::Bson::Null,
                     "layout": LAYOUT_COMPOSITE_TUPLE_UNSTAMPED,
-                    "resource_types": resource_types,
+                    "reason": findings.reason(),
+                    "resource_types": &findings.unstamped,
+                    "unfinished_types": &findings.out_of_time,
                     "checked_at": mongodb::bson::DateTime::now(),
                 } },
             )
@@ -921,25 +1088,152 @@ async fn read_layout_ids(
     Ok(found)
 }
 
+/// How one coverage check reads ([`MongoBackend::check_type_coverage`]):
+/// whether it hints `idx_search_composite_tuple_qty_v2` (only once it is
+/// built), what it does when the server rejects that hint, and the time
+/// budget of the whole check (`None`: no limit), whose deadline starts with
+/// its first aggregation.
+#[derive(Clone, Copy, Debug)]
+struct CoverageScan {
+    hinted: bool,
+    /// On a rejected hint, read again unhinted (the `$reindex` hook) instead
+    /// of stopping (the background check).
+    retry_unhinted: bool,
+    budget: Option<Duration>,
+    deadline: Option<Instant>,
+}
+
+impl CoverageScan {
+    /// The background check: hinted, within `budget` in all.
+    fn background(budget: Duration) -> Self {
+        Self {
+            hinted: true,
+            retry_unhinted: false,
+            budget: Some(budget),
+            deadline: None,
+        }
+    }
+
+    /// The `$reindex` hook: hinted when the index is `ready`, no time limit.
+    fn reindex(ready: bool) -> Self {
+        Self {
+            hinted: ready,
+            retry_unhinted: true,
+            budget: None,
+            deadline: None,
+        }
+    }
+
+    /// The `maxTimeMS` of the next aggregation: `Some(None)` with no budget,
+    /// `Some(Some(left))` with what is left of it (the first call starts the
+    /// deadline), and `None` once it is spent: the type is not read.
+    fn next_max_time(&mut self) -> Option<Option<Duration>> {
+        let Some(budget) = self.budget else {
+            return Some(None);
+        };
+        let now = Instant::now();
+        let deadline = *self.deadline.get_or_insert(now + budget);
+        let left = deadline.saturating_duration_since(now);
+        (!left.is_zero()).then_some(Some(left))
+    }
+}
+
+/// Whether a failed aggregation was refused because its hint names no
+/// usable index: MongoDB answers a hint of a missing or hidden index with
+/// `BadValue` (2) and "hint provided does not correspond to an existing
+/// index". Matched on the message wording first (any code), then on the code
+/// with a message that mentions the hint, so a reworded message under the same
+/// code still counts. Pure, for unit tests.
+fn is_hint_rejection(code: Option<i32>, message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("does not correspond to an existing index")
+        || (code == Some(BAD_VALUE_CODE) && message.contains("hint"))
+}
+
+/// [`is_hint_rejection`] of a driver error.
+fn hint_rejected(error: &mongodb::error::Error) -> bool {
+    let message = match error.kind.as_ref() {
+        mongodb::error::ErrorKind::Command(command) => command.message.clone(),
+        _ => error.to_string(),
+    };
+    is_hint_rejection(crate::error::mongodb_error_code(error), &message)
+}
+
+/// What [`has_unstamped_quantity_rows`] found for one resource type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnstampedRows {
+    /// No row the tuple path would miss.
+    None,
+    /// At least one.
+    Found,
+    /// The aggregation ran out of the check's time budget before it could
+    /// tell, or the budget was spent before the type was read.
+    OutOfTime,
+    /// The server rejected the hint of `idx_search_composite_tuple_qty_v2`
+    /// (missing or hidden): nothing could be told.
+    IndexMissing,
+}
+
+/// The types of a coverage check's scope that hold rows the tuple path
+/// would miss, and those whose aggregation ran out of time.
+#[derive(Debug, Default)]
+struct CoverageFindings {
+    unstamped: Vec<String>,
+    out_of_time: Vec<String>,
+    /// The server rejected the hint: the check stopped and settles nothing.
+    index_missing: bool,
+}
+
+impl CoverageFindings {
+    fn add(&mut self, resource_type: String, rows: UnstampedRows) {
+        match rows {
+            UnstampedRows::None => {}
+            UnstampedRows::Found => self.unstamped.push(resource_type),
+            UnstampedRows::OutOfTime => self.out_of_time.push(resource_type),
+            UnstampedRows::IndexMissing => self.index_missing = true,
+        }
+    }
+
+    /// Every type of the scope checked and clean: the marker may be written.
+    fn is_clean(&self) -> bool {
+        self.unstamped.is_empty() && self.out_of_time.is_empty() && !self.index_missing
+    }
+
+    /// The `reason` of the negative result these findings write.
+    fn reason(&self) -> &'static str {
+        if self.unstamped.is_empty() {
+            REASON_TIME_BUDGET
+        } else {
+            REASON_UNSTAMPED
+        }
+    }
+}
+
 /// Whether `resource_type` of `tenant_id` holds a quantity row of one of the
 /// token+quantity composites `params` without `tuple_code` whose group has a
 /// token row with a code: a row the tuple path would miss. A group whose token
 /// rows carry no code (a `CodeableConcept` with only `text`) is legitimately
 /// left unstamped and is not counted.
 ///
-/// Cost: the first stage reads `idx_search_quantity_v2` over
-/// `(tenant_id, resource_type, param_name)` and fetches each quantity row of
-/// those parameters to test `tuple_code` (no index can find an absent field
-/// under the partial `idx_search_composite_tuple_qty`); each unstamped row then
-/// costs one point lookup on `idx_search_composite`, and the first one with a
-/// coded token row ends the scan. So at most one document read per composite
-/// quantity value of the scope, on two routes:
+/// Cost, hinted to `idx_search_composite_tuple_qty_v2` (#3438): that index
+/// holds every composite quantity row, an unstamped one under a null
+/// `tuple_code`, so the first stage seeks `tuple_code: null` under each
+/// parameter. A clean tenant costs one key per parameter and no document,
+/// whatever its size. Each unstamped row costs a fetch (null and missing share
+/// the key) and one point lookup on `idx_search_composite`, and the first one
+/// with a coded token row ends the scan; rows whose group has only text are the
+/// ones that cost, about 36 µs each on MongoDB 9.0.8. Unhinted (the `$reindex`
+/// hook before that index is built), MongoDB reads `idx_search_quantity_v2`
+/// and fetches every composite quantity row of the scope instead. Two routes:
 /// * the `$reindex` hook, once per completed run that just rewrote every one
-///   of those rows: a fraction of the reindex itself;
+///   of those rows, with no time limit;
 /// * the background check, once per tenant the planner finds unrecorded, one
-///   at a time per instance; a clean tenant is the worst case (nothing stops
-///   the scan early), and it is then marked, so the scan does not repeat
-///   until a purge or a rollback deletes the marker.
+///   at a time per instance, its aggregations sharing
+///   [`COVERAGE_CHECK_TIME_BUDGET`] (`max_time` is what is left;
+///   [`UnstampedRows::OutOfTime`]).
+///
+/// A hint the server rejects (the index missing or hidden) is
+/// [`UnstampedRows::IndexMissing`].
 ///
 /// The aggregate carries the comment `hfs:composite_tuple_coverage_check`, so
 /// the profiler and `currentOp` name it.
@@ -948,9 +1242,11 @@ async fn has_unstamped_quantity_rows(
     tenant_id: &str,
     resource_type: &str,
     params: &[String],
-) -> StorageResult<bool> {
+    hinted: bool,
+    max_time: Option<Duration>,
+) -> StorageResult<UnstampedRows> {
     if params.is_empty() {
-        return Ok(false);
+        return Ok(UnstampedRows::None);
     }
     let pipeline = vec![
         doc! { "$match": {
@@ -988,17 +1284,39 @@ async fn has_unstamped_quantity_rows(
         doc! { "$limit": 1 },
         doc! { "$project": { "_id": 1 } },
     ];
-    let mut cursor = db
-        .collection::<Document>(SEARCH_INDEX_COLLECTION)
-        .aggregate(pipeline)
-        .comment("hfs:composite_tuple_coverage_check")
-        .await
-        .map_err(|e| {
-            super::storage::internal_error(format!("Failed to check tuple_code coverage: {e}"))
-        })?;
-    cursor.advance().await.map_err(|e| {
+    let out_of_time = |e: &mongodb::error::Error| {
+        max_time.is_some() && crate::error::mongodb_error_code(e) == Some(MAX_TIME_MS_EXPIRED_CODE)
+    };
+    let index_missing = |e: &mongodb::error::Error| hinted && hint_rejected(e);
+    let failed = |e: mongodb::error::Error| {
         super::storage::internal_error(format!("Failed to check tuple_code coverage: {e}"))
-    })
+    };
+    let collection = db.collection::<Document>(SEARCH_INDEX_COLLECTION);
+    let mut aggregate = collection
+        .aggregate(pipeline)
+        .comment("hfs:composite_tuple_coverage_check");
+    if hinted {
+        aggregate = aggregate.hint(mongodb::options::Hint::Name(
+            COMPOSITE_TUPLE_INDEX.to_string(),
+        ));
+    }
+    if let Some(max_time) = max_time {
+        // `maxTimeMS: 0` is no limit to the server.
+        aggregate = aggregate.max_time(max_time.max(Duration::from_millis(1)));
+    }
+    let mut cursor = match aggregate.await {
+        Ok(cursor) => cursor,
+        Err(e) if out_of_time(&e) => return Ok(UnstampedRows::OutOfTime),
+        Err(e) if index_missing(&e) => return Ok(UnstampedRows::IndexMissing),
+        Err(e) => return Err(failed(e)),
+    };
+    match cursor.advance().await {
+        Ok(true) => Ok(UnstampedRows::Found),
+        Ok(false) => Ok(UnstampedRows::None),
+        Err(e) if out_of_time(&e) => Ok(UnstampedRows::OutOfTime),
+        Err(e) if index_missing(&e) => Ok(UnstampedRows::IndexMissing),
+        Err(e) => Err(failed(e)),
+    }
 }
 
 /// Removes the markers just `written` for `tenant_id` when the tenant holds no
@@ -1182,17 +1500,21 @@ mod tests {
         assert!(!markers_trusted(Some(5)));
     }
 
-    /// The hand-written 6 -> 5 rollback script names what this code uses.
+    /// The hand-written 6 -> 5 rollback script names what this code uses,
+    /// and drops the tuple index under both of its names (generation 6's and
+    /// generation 9's, #3438).
     #[test]
     fn the_rollback_script_matches_the_names_in_the_code() {
         let script = include_str!("../../../mongodb/composite-tuple-rollback.mongosh.js");
         assert!(script.contains(&format!(
             "db.{LAYOUT_COLLECTION}.deleteMany({{ layout: \"{LAYOUT_COMPOSITE_TUPLE_CODE}\" }})"
         )));
-        let index = super::super::search_index_catalog::COMPOSITE_TUPLE_INDEX;
+        let old = super::super::search_index_catalog::SUPERSEDED_COMPOSITE_TUPLE_INDEX;
         assert!(script.contains(&format!(
-            "db.{}.dropIndex(\"{index}\")",
-            SEARCH_INDEX_COLLECTION
+            "for (const name of [\"{old}\", \"{COMPOSITE_TUPLE_INDEX}\"])"
+        )));
+        assert!(script.contains(&format!(
+            "printjson(db.{SEARCH_INDEX_COLLECTION}.dropIndex(name));"
         )));
         assert!(script.contains(&format!(
             "\"search_indexes.generation\": {COMPOSITE_TUPLE_GENERATION} }}"
@@ -1377,6 +1699,97 @@ mod tests {
             cache.get("u", "Observation"),
             Some(TupleCoverage::KnownIncomplete)
         );
+    }
+
+    /// #3438: a found row outranks a timed-out type in the negative result's
+    /// `reason`, and only a check with neither may write the marker.
+    #[test]
+    fn findings_give_the_reason_of_the_negative_result() {
+        let mut findings = CoverageFindings::default();
+        findings.add("Patient".into(), UnstampedRows::None);
+        assert!(findings.is_clean());
+        findings.add("Observation".into(), UnstampedRows::OutOfTime);
+        assert!(!findings.is_clean());
+        assert_eq!(findings.reason(), "time_budget");
+        assert_eq!(findings.out_of_time, vec!["Observation".to_string()]);
+        findings.add("Encounter".into(), UnstampedRows::Found);
+        assert_eq!(findings.reason(), "unstamped_rows");
+        assert_eq!(findings.unstamped, vec!["Encounter".to_string()]);
+    }
+
+    /// #3438: a rejected hint stops the check without a marker or a negative
+    /// result (its reason would be meaningless).
+    #[test]
+    fn a_rejected_hint_leaves_the_findings_unclean_and_unsettled() {
+        let mut findings = CoverageFindings::default();
+        findings.add("Observation".into(), UnstampedRows::IndexMissing);
+        assert!(findings.index_missing);
+        assert!(!findings.is_clean());
+        assert!(findings.unstamped.is_empty() && findings.out_of_time.is_empty());
+    }
+
+    /// #3438: the server's answer to a hint of a missing or hidden index is
+    /// recognised by its wording or by `BadValue` naming the hint; other
+    /// errors are not.
+    #[test]
+    fn a_hint_rejection_is_classified_by_code_and_message() {
+        let wording = "hint provided does not correspond to an existing index";
+        assert!(is_hint_rejection(Some(2), wording));
+        assert!(is_hint_rejection(
+            None,
+            &format!("Command failed: {wording}")
+        ));
+        assert!(is_hint_rejection(
+            Some(17_007),
+            "Hint provided does not correspond to an existing index"
+        ));
+        assert!(is_hint_rejection(
+            Some(2),
+            "error processing query: bad hint"
+        ));
+        assert!(!is_hint_rejection(Some(2), "$in needs an array"));
+        assert!(!is_hint_rejection(
+            Some(50),
+            "operation exceeded time limit"
+        ));
+        assert!(!is_hint_rejection(
+            Some(96),
+            "hint: executor error during aggregate"
+        ));
+        assert!(!is_hint_rejection(None, "connection reset"));
+    }
+
+    /// #3438: one deadline for the whole background check, started by its
+    /// first aggregation; once spent, no type is read. The `$reindex` scan
+    /// has none.
+    #[test]
+    fn the_background_scan_shares_one_deadline() {
+        let mut reindex = CoverageScan::reindex(false);
+        assert_eq!(reindex.next_max_time(), Some(None));
+        assert_eq!(reindex.next_max_time(), Some(None));
+
+        let mut scan = CoverageScan::background(Duration::from_secs(60));
+        assert!(scan.deadline.is_none());
+        let first = scan.next_max_time().unwrap().unwrap();
+        assert!(first <= Duration::from_secs(60) && first > Duration::from_secs(59));
+        let deadline = scan.deadline.unwrap();
+        let second = scan.next_max_time().unwrap().unwrap();
+        assert!(second <= first);
+        assert_eq!(scan.deadline, Some(deadline), "the deadline does not move");
+
+        let mut spent = CoverageScan::background(Duration::from_millis(1));
+        assert!(spent.next_max_time().unwrap().is_some());
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(spent.next_max_time(), None);
+        assert_eq!(spent.next_max_time(), None);
+    }
+
+    #[test]
+    fn the_background_budget_defaults_to_a_minute_and_can_be_lowered() {
+        let checks = CoverageChecks::default();
+        assert_eq!(checks.time_budget(), Duration::from_secs(60));
+        *checks.time_budget.lock() = Duration::from_millis(1);
+        assert_eq!(checks.time_budget(), Duration::from_millis(1));
     }
 
     #[test]
