@@ -18,7 +18,7 @@ use axum::{
 use helios_persistence::TenantId;
 use helios_persistence::core::{FileTokenError, FileTokenProvider};
 use helios_rest::bulk_submit_oauth::{
-    JwtClientCredentialsTokenProvider, ProviderTenants, TrustedProviders,
+    JwtClientCredentialsTokenProvider, ProviderClients, ProviderTenants, TrustedProviders,
 };
 use serde_json::json;
 
@@ -86,6 +86,7 @@ fn provider(trusted: &[&str], mapping: &[String]) -> Arc<JwtClientCredentialsTok
             .expect("test origins parse")
             .allowing_private_networks(true),
         ProviderTenants::parse(mapping).expect("test mapping parses"),
+        ProviderClients::default(),
     )
     .expect("parse ES384 key")
 }
@@ -118,6 +119,7 @@ async fn a_shared_authorization_server_does_not_open_another_tenants_data_origin
         let err = provider
             .token(
                 &TenantId::new("tx"),
+                None,
                 &discovery,
                 "system/*.rs",
                 &destination,
@@ -140,6 +142,7 @@ async fn a_shared_authorization_server_does_not_open_another_tenants_data_origin
     let token = provider
         .token(
             &TenantId::new("ty"),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{data}/bulk/manifest.json"),
@@ -152,6 +155,7 @@ async fn a_shared_authorization_server_does_not_open_another_tenants_data_origin
     let err = provider
         .token(
             &TenantId::new("tx"),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{data}/bulk/manifest.json"),
@@ -177,6 +181,7 @@ async fn a_cached_token_is_not_attached_to_an_unmapped_destination() {
     let token = provider
         .token(
             &tx,
+            None,
             &discovery,
             "system/*.rs",
             &format!("{idp}/bulk/manifest.json"),
@@ -188,6 +193,7 @@ async fn a_cached_token_is_not_attached_to_an_unmapped_destination() {
     let err = provider
         .token(
             &tx,
+            None,
             &discovery,
             "system/*.rs",
             &format!("{data}/bulk/Patient.ndjson"),
@@ -224,7 +230,7 @@ async fn providers_sharing_one_origin_are_told_apart_by_path() {
         format!("{host}/manifest.json"),
     ] {
         let err = provider
-            .token(&tx, &discovery, "system/*.rs", &destination)
+            .token(&tx, None, &discovery, "system/*.rs", &destination)
             .await
             .unwrap_err();
         assert_eq!(err, unbound(&host, "tx"), "{destination}");
@@ -234,6 +240,7 @@ async fn providers_sharing_one_origin_are_told_apart_by_path() {
     let token = provider
         .token(
             &tx,
+            None,
             &discovery,
             "system/*.rs",
             &format!("{host}/org-a/bulk/manifest.json"),
@@ -244,6 +251,7 @@ async fn providers_sharing_one_origin_are_told_apart_by_path() {
     let token = provider
         .token(
             &TenantId::new("ty"),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{host}/org-b/bulk/manifest.json"),
@@ -270,6 +278,7 @@ async fn a_metadata_url_under_another_tenants_path_is_refused_before_discovery()
     let err = provider
         .token(
             &TenantId::new("tx"),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{host}/realms/a/manifest.json"),
@@ -299,6 +308,7 @@ async fn a_token_endpoint_under_another_tenants_path_gets_no_client_assertion() 
     let err = provider
         .token(
             &TenantId::new("tx"),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{host}/realms/a/manifest.json"),

@@ -20,7 +20,8 @@ use axum::{
 use helios_persistence::TenantId;
 use helios_persistence::core::{FileTokenError, FileTokenProvider};
 use helios_rest::bulk_submit_oauth::{
-    ClientTimeouts, JwtClientCredentialsTokenProvider, ProviderTenants, TrustedProviders,
+    ClientTimeouts, JwtClientCredentialsTokenProvider, ProviderClients, ProviderTenants,
+    TrustedProviders,
 };
 use serde_json::json;
 
@@ -76,12 +77,12 @@ async fn test_outbound_client_credentials_discovery_and_cache() {
 
     let file = format!("{base}/bulk/Patient.ndjson");
     let t1 = provider
-        .token(&tenant(), &discovery, "system/*.rs", &file)
+        .token(&tenant(), None, &discovery, "system/*.rs", &file)
         .await;
     assert_eq!(t1.as_deref(), Ok("tok-abc"));
 
     let t2 = provider
-        .token(&tenant(), &discovery, "system/*.rs", &file)
+        .token(&tenant(), None, &discovery, "system/*.rs", &file)
         .await;
     assert_eq!(t2.as_deref(), Ok("tok-abc"));
 
@@ -150,6 +151,7 @@ fn loopback_provider(origins: &[&str]) -> Option<Arc<JwtClientCredentialsTokenPr
         "ES384",
         TrustedProviders::default().allowing_private_networks(true),
         mapped(origins),
+        ProviderClients::default(),
         ClientTimeouts::default(),
     )
 }
@@ -162,6 +164,7 @@ async fn test_outbound_discovery_failure_returns_none() {
     let err = provider
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             "http://127.0.0.1:1/manifest.json",
@@ -229,6 +232,7 @@ fn provider(trusted: &[&str], origins: &[&str]) -> Arc<JwtClientCredentialsToken
             .expect("test origins parse")
             .allowing_private_networks(true),
         mapped(origins),
+        ProviderClients::default(),
     )
     .expect("parse ES384 key")
 }
@@ -240,6 +244,7 @@ async fn token_travels_to_the_token_endpoints_origin() {
     let token = provider(&[], &[&idp])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{idp}/bulk/manifest.json"),
@@ -257,6 +262,7 @@ async fn token_is_withheld_from_a_destination_on_another_origin() {
     let err = provider(&[], &[&idp])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{elsewhere}/bulk/manifest.json"),
@@ -286,6 +292,7 @@ async fn a_trusted_provider_origin_may_receive_the_token() {
     let token = provider
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{files}/bulk/Patient.ndjson"),
@@ -298,6 +305,7 @@ async fn a_trusted_provider_origin_may_receive_the_token() {
     let token = provider
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{idp}/bulk/manifest.json"),
@@ -310,6 +318,7 @@ async fn a_trusted_provider_origin_may_receive_the_token() {
     let err = provider
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{stranger}/bulk/Patient.ndjson"),
@@ -330,6 +339,7 @@ async fn a_configured_list_refuses_an_unlisted_metadata_url_before_discovery() {
     let err = provider(&[&trusted], &[&idp])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{trusted}/bulk/manifest.json"),
@@ -360,6 +370,7 @@ async fn a_configured_list_refuses_an_unlisted_token_endpoint() {
     let err = provider(&[&front], &[&front, &real_idp])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{front}/bulk/manifest.json"),
@@ -386,6 +397,7 @@ async fn a_metadata_document_cannot_redirect_a_token_to_its_own_host() {
     let err = provider(&[], &[&attacker, &real_idp])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{attacker}/bulk/manifest.json"),
@@ -419,12 +431,13 @@ async fn a_provider_not_mapped_to_the_tenant_is_refused_before_discovery() {
                 "ES384",
                 TrustedProviders::default().allowing_private_networks(true),
                 ProviderTenants::parse([format!("{idp}=other")]).unwrap(),
+                ProviderClients::default(),
             )
             .unwrap()
         }),
     ] {
         let err = provider
-            .token(&tenant(), &discovery, "system/*.rs", &destination)
+            .token(&tenant(), None, &discovery, "system/*.rs", &destination)
             .await
             .unwrap_err();
         assert_eq!(
@@ -454,6 +467,7 @@ async fn an_unmapped_token_endpoint_gets_no_client_assertion() {
     let err = provider(&[], &[&front])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{real_idp}/bulk/manifest.json"),
@@ -480,6 +494,7 @@ async fn a_token_is_cached_per_tenant() {
         "ES384",
         TrustedProviders::default().allowing_private_networks(true),
         ProviderTenants::parse([format!("{idp}=t|u")]).unwrap(),
+        ProviderClients::default(),
     )
     .unwrap();
     let discovery = vec![format!("{idp}/.well-known/smart-configuration")];
@@ -492,6 +507,7 @@ async fn a_token_is_cached_per_tenant() {
             provider
                 .token(
                     &TenantId::new(tenant),
+                    None,
                     &discovery,
                     "system/*.rs",
                     &destination,
@@ -543,7 +559,7 @@ async fn a_huge_expires_in_is_bounded_not_a_panic() {
     let destination = format!("{base}/file.ndjson");
     assert_eq!(
         provider
-            .token(&tenant(), &discovery, "system/*.rs", &destination)
+            .token(&tenant(), None, &discovery, "system/*.rs", &destination)
             .await
             .ok()
             .as_deref(),
@@ -552,7 +568,7 @@ async fn a_huge_expires_in_is_bounded_not_a_panic() {
     // And it is cached like any other token.
     assert_eq!(
         provider
-            .token(&tenant(), &discovery, "system/*.rs", &destination)
+            .token(&tenant(), None, &discovery, "system/*.rs", &destination)
             .await
             .ok()
             .as_deref(),
@@ -579,6 +595,7 @@ async fn a_provider_that_never_answers_is_given_up_on() {
         "ES384",
         TrustedProviders::default().allowing_private_networks(true),
         mapped(&[&base]),
+        ProviderClients::default(),
         ClientTimeouts {
             connect: Duration::from_secs(1),
             read: Duration::from_secs(1),
@@ -592,6 +609,7 @@ async fn a_provider_that_never_answers_is_given_up_on() {
         Duration::from_secs(10),
         provider.token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{base}/file.ndjson"),
@@ -677,6 +695,7 @@ async fn a_configured_list_confines_the_oauth_clients_redirects() {
     let err = provider
         .token(
             &tenant(),
+            None,
             &[format!("{listed}/redirecting-metadata")],
             "system/*.rs",
             &destination,
@@ -688,6 +707,7 @@ async fn a_configured_list_confines_the_oauth_clients_redirects() {
     let err = provider
         .token(
             &tenant(),
+            None,
             &[format!("{listed}/.well-known/smart-configuration")],
             "system/*.rs",
             &destination,

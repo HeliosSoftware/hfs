@@ -994,6 +994,17 @@ pub struct BulkSubmitConfig {
     /// attaches a token only for URLs at such locations; empty maps no
     /// provider. See [`crate::bulk_submit_oauth::ProviderTenants`].
     pub provider_tenants: Vec<String>,
+    /// The Data Provider locations at which HFS uses its outbound client
+    /// identity only on behalf of listed clients (token `sub`), as
+    /// `location=client1|client2` entries (`HFS_BULK_SUBMIT_PROVIDER_CLIENTS`,
+    /// comma-separated, #3249). A location is written as in
+    /// `provider_tenants`. With outbound OAuth configured, a kick-off that
+    /// names an `oauthMetadataUrl` is refused with `403` when that URL or the
+    /// `manifestUrl` is at a listed location that does not list its client,
+    /// and the worker obtains or attaches a token for a URL at such a
+    /// location only when it lists the submission's owner; empty restricts no
+    /// location. See [`crate::bulk_submit_oauth::ProviderClients`].
+    pub provider_clients: Vec<String>,
     /// The submitter Identifiers each authenticated client (token `sub`) may
     /// use, as `client=system|value` entries (`HFS_BULK_SUBMIT_SUBMITTERS`,
     /// comma-separated). Set, a kick-off or status kick-off naming a
@@ -1070,6 +1081,7 @@ impl fmt::Debug for BulkSubmitConfig {
             trusted_providers,
             allow_private_networks,
             provider_tenants,
+            provider_clients,
             submitters,
             retry_after_secs,
             pre_ingest_retry_after_secs,
@@ -1126,6 +1138,7 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("trusted_providers", trusted_providers)
             .field("allow_private_networks", allow_private_networks)
             .field("provider_tenants", provider_tenants)
+            .field("provider_clients", provider_clients)
             .field("submitters", submitters)
             .field("retry_after_secs", retry_after_secs)
             .field("pre_ingest_retry_after_secs", pre_ingest_retry_after_secs)
@@ -1182,6 +1195,7 @@ impl Default for BulkSubmitConfig {
             trusted_providers: Vec::new(),
             allow_private_networks: false,
             provider_tenants: Vec::new(),
+            provider_clients: Vec::new(),
             submitters: Vec::new(),
             retry_after_secs: 120,
             pre_ingest_retry_after_secs: 10,
@@ -1390,6 +1404,16 @@ impl BulkSubmitConfig {
                         .collect()
                 })
                 .unwrap_or(d.provider_tenants),
+            provider_clients: env
+                .string("HFS_BULK_SUBMIT_PROVIDER_CLIENTS")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or(d.provider_clients),
             submitters: env
                 .string("HFS_BULK_SUBMIT_SUBMITTERS")
                 .map(|s| {
@@ -1529,6 +1553,9 @@ impl BulkSubmitConfig {
         }
         if let Err(e) = crate::bulk_submit_oauth::ProviderTenants::parse(&self.provider_tenants) {
             errors.push(format!("HFS_BULK_SUBMIT_PROVIDER_TENANTS is invalid: {e}"));
+        }
+        if let Err(e) = crate::bulk_submit_oauth::ProviderClients::parse(&self.provider_clients) {
+            errors.push(format!("HFS_BULK_SUBMIT_PROVIDER_CLIENTS is invalid: {e}"));
         }
         if let Err(e) = crate::bulk_submit_submitters::SubmitterClients::parse(&self.submitters) {
             errors.push(format!("HFS_BULK_SUBMIT_SUBMITTERS is invalid: {e}"));
@@ -4450,6 +4477,43 @@ mod tests {
             ..BulkSubmitConfig::default()
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn a_malformed_provider_clients_entry_fails_startup() {
+        for (raw, reason) in [
+            ("https://p.example", "is not location=client1|client2"),
+            ("https://p.example=", "names no client"),
+            ("https://p.example/fhir?a=c1", "has a query or fragment"),
+        ] {
+            let env = EnvSettings::from_pairs([("HFS_BULK_SUBMIT_PROVIDER_CLIENTS", raw)]);
+            let error = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                error.contains("HFS_BULK_SUBMIT_PROVIDER_CLIENTS is invalid")
+                    && error.contains(reason),
+                "{raw}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_provider_clients_are_read_as_comma_separated_entries() {
+        let env = EnvSettings::from_pairs([(
+            "HFS_BULK_SUBMIT_PROVIDER_CLIENTS",
+            " https://ehr.example/org-a=client-a|client-b,,https://lab.example=client-c ",
+        )]);
+        let config = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+            .expect("a valid configuration");
+        assert_eq!(
+            config.bulk_submit.provider_clients,
+            [
+                "https://ehr.example/org-a=client-a|client-b",
+                "https://lab.example=client-c"
+            ]
+        );
+        assert!(BulkSubmitConfig::default().provider_clients.is_empty());
     }
 
     #[test]

@@ -3591,6 +3591,23 @@ async fn build_bulk_submit(
             "HFS_BULK_SUBMIT_PROVIDER_TENANTS has no effect: outbound OAuth is not configured (HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY)"
         );
     }
+    // Which provider locations HFS presents its outbound identity at only on
+    // behalf of listed clients (HFS_BULK_SUBMIT_PROVIDER_CLIENTS, #3249);
+    // empty restricts none.
+    let provider_clients =
+        helios_rest::bulk_submit_oauth::ProviderClients::parse(&cfg.provider_clients)
+            .map_err(|e| anyhow::anyhow!("HFS_BULK_SUBMIT_PROVIDER_CLIENTS is invalid: {e}"))?;
+    if !provider_clients.is_empty() {
+        if !cfg.outbound_oauth_configured() {
+            tracing::warn!(
+                "HFS_BULK_SUBMIT_PROVIDER_CLIENTS has no effect: outbound OAuth is not configured (HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY)"
+            );
+        } else if !AuthConfig::from_env().enabled {
+            tracing::warn!(
+                "HFS_BULK_SUBMIT_PROVIDER_CLIENTS is set but authentication is disabled: there is no client to match, so every $bulk-submit kick-off that names an oauthMetadataUrl or a manifestUrl at a location it lists is refused with 403, and HFS obtains no token there"
+            );
+        }
+    }
     // Which submitter Identifiers each client may use (#2701).
     let submitters = helios_rest::bulk_submit_submitters::SubmitterClients::parse(&cfg.submitters)
         .map_err(|e| anyhow::anyhow!("HFS_BULK_SUBMIT_SUBMITTERS is invalid: {e}"))?;
@@ -3616,6 +3633,7 @@ async fn build_bulk_submit(
                     &cfg.signing_alg,
                     trusted_providers.clone(),
                     provider_tenants,
+                    provider_clients,
                 ) {
                     Some(p) => Some(p),
                     None => anyhow::bail!(

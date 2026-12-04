@@ -228,6 +228,12 @@ pub struct ManifestWorkerView {
     pub completed_output_files: Vec<String>,
     /// FHIR version this submission ingests against.
     pub fhir_version: FhirVersion,
+    /// The submission's recorded owner: the token `sub` of the client that
+    /// kicked it off ([`SubmitWorkerStorage::set_submission_kickoff_meta`]),
+    /// or `None` when authentication was off or none is recorded. Handed to
+    /// the fetcher so HFS uses its outbound identity at a client-restricted
+    /// Data Provider location only for a listed owner (#3249).
+    pub owner_subject: Option<String>,
 }
 
 /// The kickoff-supplied parameters a worker needs to fetch and ingest a manifest.
@@ -277,6 +283,7 @@ impl std::fmt::Debug for ManifestWorkerView {
             file_resume_lines,
             completed_output_files,
             fhir_version,
+            owner_subject,
         } = self;
         let file_resume_lines: Vec<(String, u64)> = file_resume_lines
             .iter()
@@ -303,6 +310,7 @@ impl std::fmt::Debug for ManifestWorkerView {
             .field("file_resume_lines", &file_resume_lines)
             .field("completed_output_files", &completed_output_files)
             .field("fhir_version", fhir_version)
+            .field("owner_subject", owner_subject)
             .finish()
     }
 }
@@ -1327,6 +1335,8 @@ struct OwnedFileRunContext {
     manifest_url: String,
     request_headers: Vec<(String, String)>,
     oauth_metadata_urls: Vec<String>,
+    /// See [`ManifestWorkerView::owner_subject`].
+    owner_subject: Option<String>,
     encryption_key: Option<Value>,
     requires_access_token: bool,
     options: BulkProcessingOptions,
@@ -2192,6 +2202,7 @@ where
                 self.manifest_fetch_timeout,
                 self.fetcher.fetch_manifest(
                     lease.tenant.tenant_id(),
+                    view.owner_subject.as_deref(),
                     &manifest_url,
                     &view.file_request_headers,
                     &view.oauth_metadata_urls,
@@ -2351,6 +2362,7 @@ where
                         .fetcher
                         .file_size(
                             lease_ref.tenant.tenant_id(),
+                            view_ref.owner_subject.as_deref(),
                             &file.url,
                             &view_ref.file_request_headers,
                             manifest_ref.requires_access_token,
@@ -2421,6 +2433,7 @@ where
             manifest_url: manifest_url.clone(),
             request_headers: view.file_request_headers.clone(),
             oauth_metadata_urls: view.oauth_metadata_urls.clone(),
+            owner_subject: view.owner_subject.clone(),
             encryption_key: view.file_encryption_key.clone(),
             requires_access_token: manifest.requires_access_token,
             options: opts,
@@ -2540,6 +2553,7 @@ where
                 .fetcher
                 .open_file_stream(
                     lease.tenant.tenant_id(),
+                    view.owner_subject.as_deref(),
                     &file.url,
                     &view.file_request_headers,
                     manifest.requires_access_token,
@@ -3658,6 +3672,7 @@ where
     let (inner, file_bytes_total) = match fetcher
         .open_file_stream(
             run.lease.tenant.tenant_id(),
+            run.owner_subject.as_deref(),
             &context.file.url,
             &run.request_headers,
             run.requires_access_token,
@@ -4337,6 +4352,7 @@ mod tests {
             file_resume_lines: vec![("https://p.example/a.ndjson?sig=res-s3cret".to_string(), 3)],
             completed_output_files: vec!["https://p.example/b.ndjson?sig=done-s3cret".to_string()],
             fhir_version: FhirVersion::default(),
+            owner_subject: Some("client-a".to_string()),
         };
         let params = ManifestFetchParams {
             file_request_headers: &headers,
@@ -4895,6 +4911,7 @@ mod tests {
             async fn fetch_manifest(
                 &self,
                 _tenant: &crate::tenant::TenantId,
+                _owner: Option<&str>,
                 _url: &str,
                 _headers: &[(String, String)],
                 _oauth: &[String],
@@ -4906,6 +4923,7 @@ mod tests {
             async fn open_file_stream(
                 &self,
                 _tenant: &crate::tenant::TenantId,
+                _owner: Option<&str>,
                 _url: &str,
                 _headers: &[(String, String)],
                 _requires_access_token: bool,
@@ -4919,6 +4937,7 @@ mod tests {
             async fn file_size(
                 &self,
                 _tenant: &crate::tenant::TenantId,
+                _owner: Option<&str>,
                 _url: &str,
                 _headers: &[(String, String)],
                 _requires_access_token: bool,
@@ -5674,6 +5693,7 @@ mod tests {
         async fn fetch_manifest(
             &self,
             _tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
             _url: &str,
             _headers: &[(String, String)],
             _oauth: &[String],
@@ -5685,6 +5705,7 @@ mod tests {
         async fn open_file_stream(
             &self,
             _tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
             url: &str,
             _headers: &[(String, String)],
             _requires_access_token: bool,
@@ -5702,6 +5723,7 @@ mod tests {
         async fn file_size(
             &self,
             _tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
             url: &str,
             _headers: &[(String, String)],
             _requires_access_token: bool,
@@ -5718,19 +5740,21 @@ mod tests {
         async fn fetch_manifest(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             oauth: &[String],
             encryption_key: Option<&Value>,
         ) -> StorageResult<RemoteManifest> {
             self.0
-                .fetch_manifest(tenant, url, headers, oauth, encryption_key)
+                .fetch_manifest(tenant, owner, url, headers, oauth, encryption_key)
                 .await
         }
 
         async fn open_file_stream(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             requires_access_token: bool,
@@ -5740,6 +5764,7 @@ mod tests {
             self.0
                 .open_file_stream(
                     tenant,
+                    owner,
                     url,
                     headers,
                     requires_access_token,
@@ -5752,13 +5777,14 @@ mod tests {
         async fn file_size(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             requires_access_token: bool,
             oauth: &[String],
         ) -> StorageResult<Option<u64>> {
             self.0
-                .file_size(tenant, url, headers, requires_access_token, oauth)
+                .file_size(tenant, owner, url, headers, requires_access_token, oauth)
                 .await
         }
     }
@@ -5931,6 +5957,7 @@ mod tests {
             manifest_url: "http://provider/manifest.json".to_string(),
             request_headers: Vec::new(),
             oauth_metadata_urls: Vec::new(),
+            owner_subject: None,
             encryption_key: None,
             requires_access_token: false,
             options: BulkProcessingOptions::new(),
@@ -6418,19 +6445,21 @@ mod tests {
         async fn fetch_manifest(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             oauth: &[String],
             encryption_key: Option<&Value>,
         ) -> StorageResult<RemoteManifest> {
             self.inner
-                .fetch_manifest(tenant, url, headers, oauth, encryption_key)
+                .fetch_manifest(tenant, owner, url, headers, oauth, encryption_key)
                 .await
         }
 
         async fn open_file_stream(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             requires_access_token: bool,
@@ -6449,6 +6478,7 @@ mod tests {
             self.inner
                 .open_file_stream(
                     tenant,
+                    owner,
                     url,
                     headers,
                     requires_access_token,
@@ -6461,13 +6491,14 @@ mod tests {
         async fn file_size(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             requires_access_token: bool,
             oauth: &[String],
         ) -> StorageResult<Option<u64>> {
             self.inner
-                .file_size(tenant, url, headers, requires_access_token, oauth)
+                .file_size(tenant, owner, url, headers, requires_access_token, oauth)
                 .await
         }
     }
@@ -6573,6 +6604,7 @@ mod tests {
         async fn fetch_manifest(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             oauth: &[String],
@@ -6580,13 +6612,14 @@ mod tests {
         ) -> StorageResult<RemoteManifest> {
             self.observe("fetch_manifest").await;
             self.inner
-                .fetch_manifest(tenant, url, headers, oauth, encryption_key)
+                .fetch_manifest(tenant, owner, url, headers, oauth, encryption_key)
                 .await
         }
 
         async fn open_file_stream(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             requires_access_token: bool,
@@ -6597,6 +6630,7 @@ mod tests {
             self.inner
                 .open_file_stream(
                     tenant,
+                    owner,
                     url,
                     headers,
                     requires_access_token,
@@ -6609,6 +6643,7 @@ mod tests {
         async fn file_size(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             requires_access_token: bool,
@@ -6616,7 +6651,7 @@ mod tests {
         ) -> StorageResult<Option<u64>> {
             let size = self
                 .inner
-                .file_size(tenant, url, headers, requires_access_token, oauth)
+                .file_size(tenant, owner, url, headers, requires_access_token, oauth)
                 .await;
             self.observe("file_size").await;
             size
@@ -6995,19 +7030,21 @@ mod tests {
         async fn fetch_manifest(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             oauth: &[String],
             encryption_key: Option<&Value>,
         ) -> StorageResult<RemoteManifest> {
             self.0
-                .fetch_manifest(tenant, url, headers, oauth, encryption_key)
+                .fetch_manifest(tenant, owner, url, headers, oauth, encryption_key)
                 .await
         }
 
         async fn open_file_stream(
             &self,
             _tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
             url: &str,
             _headers: &[(String, String)],
             _requires_access_token: bool,
@@ -9297,6 +9334,7 @@ mod tests {
         async fn fetch_manifest(
             &self,
             _tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
             _url: &str,
             _h: &[(String, String)],
             _o: &[String],
@@ -9313,6 +9351,7 @@ mod tests {
         async fn open_file_stream(
             &self,
             _tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
             _url: &str,
             _h: &[(String, String)],
             _r: bool,
@@ -9334,6 +9373,7 @@ mod tests {
         async fn fetch_manifest(
             &self,
             _tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
             _url: &str,
             _h: &[(String, String)],
             _o: &[String],
@@ -9344,6 +9384,7 @@ mod tests {
         async fn open_file_stream(
             &self,
             _tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
             _url: &str,
             _h: &[(String, String)],
             _r: bool,
@@ -9452,6 +9493,7 @@ mod tests {
         async fn fetch_manifest(
             &self,
             _tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
             _url: &str,
             _h: &[(String, String)],
             _o: &[String],
@@ -9462,6 +9504,7 @@ mod tests {
         async fn open_file_stream(
             &self,
             _tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
             _url: &str,
             _h: &[(String, String)],
             _r: bool,
@@ -9850,6 +9893,7 @@ mod tests {
         async fn file_size(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             requires_token: bool,
@@ -9857,26 +9901,28 @@ mod tests {
         ) -> StorageResult<Option<u64>> {
             self.probed.lock().unwrap().push(url.to_string());
             self.inner
-                .file_size(tenant, url, headers, requires_token, oauth)
+                .file_size(tenant, owner, url, headers, requires_token, oauth)
                 .await
         }
 
         async fn fetch_manifest(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             oauth: &[String],
             key: Option<&Value>,
         ) -> StorageResult<RemoteManifest> {
             self.inner
-                .fetch_manifest(tenant, url, headers, oauth, key)
+                .fetch_manifest(tenant, owner, url, headers, oauth, key)
                 .await
         }
 
         async fn open_file_stream(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             requires_token: bool,
@@ -9885,7 +9931,7 @@ mod tests {
         ) -> StorageResult<(Box<dyn tokio::io::AsyncBufRead + Send + Unpin>, Option<u64>)> {
             self.opened.lock().unwrap().push(url.to_string());
             self.inner
-                .open_file_stream(tenant, url, headers, requires_token, oauth, key)
+                .open_file_stream(tenant, owner, url, headers, requires_token, oauth, key)
                 .await
         }
     }
@@ -9901,6 +9947,7 @@ mod tests {
         async fn fetch_manifest(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             oauth: &[String],
@@ -9911,13 +9958,14 @@ mod tests {
                 .unwrap()
                 .push(("manifest", tenant.as_str().to_string()));
             self.inner
-                .fetch_manifest(tenant, url, headers, oauth, key)
+                .fetch_manifest(tenant, owner, url, headers, oauth, key)
                 .await
         }
 
         async fn open_file_stream(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             requires_token: bool,
@@ -9929,13 +9977,14 @@ mod tests {
                 .unwrap()
                 .push(("file", tenant.as_str().to_string()));
             self.inner
-                .open_file_stream(tenant, url, headers, requires_token, oauth, key)
+                .open_file_stream(tenant, owner, url, headers, requires_token, oauth, key)
                 .await
         }
 
         async fn file_size(
             &self,
             tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
             _url: &str,
             _headers: &[(String, String)],
             _requires_token: bool,
@@ -10391,19 +10440,21 @@ mod tests {
         async fn fetch_manifest(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             oauth: &[String],
             key: Option<&Value>,
         ) -> StorageResult<RemoteManifest> {
             self.inner
-                .fetch_manifest(tenant, url, headers, oauth, key)
+                .fetch_manifest(tenant, owner, url, headers, oauth, key)
                 .await
         }
 
         async fn open_file_stream(
             &self,
             tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
             url: &str,
             headers: &[(String, String)],
             requires_token: bool,
@@ -10413,7 +10464,7 @@ mod tests {
             self.shutdown.cancel();
             tokio::task::yield_now().await;
             self.inner
-                .open_file_stream(tenant, url, headers, requires_token, oauth, key)
+                .open_file_stream(tenant, owner, url, headers, requires_token, oauth, key)
                 .await
         }
     }
