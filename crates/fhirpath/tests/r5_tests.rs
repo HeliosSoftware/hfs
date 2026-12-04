@@ -25,10 +25,6 @@ impl TestResourceLoader for R5ResourceLoader {
     fn load_resource(&self, filename: &str) -> Result<EvaluationContext, String> {
         load_test_resource_r5(filename)
     }
-
-    fn get_fhir_version(&self) -> &str {
-        "R5"
-    }
 }
 
 #[cfg(feature = "R5")]

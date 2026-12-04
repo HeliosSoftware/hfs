@@ -20,10 +20,6 @@ impl TestResourceLoader for R4ResourceLoader {
     fn load_resource(&self, filename: &str) -> Result<EvaluationContext, String> {
         load_test_resource_r4(filename)
     }
-
-    fn get_fhir_version(&self) -> &str {
-        "R4"
-    }
 }
 
 // This function loads a JSON test resource and creates an evaluation context with it
