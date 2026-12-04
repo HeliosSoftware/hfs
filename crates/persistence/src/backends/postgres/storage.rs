@@ -1308,6 +1308,10 @@ SET narrative_tsvector = EXCLUDED.narrative_tsvector, content_tsvector = EXCLUDE
 WHERE resource_fts.content_tsvector IS DISTINCT FROM EXCLUDED.content_tsvector \
    OR resource_fts.narrative_tsvector IS DISTINCT FROM EXCLUDED.narrative_tsvector";
 
+/// Removes a resource's FTS row when it has no searchable text.
+const FTS_DELETE_SQL: &str =
+    "DELETE FROM resource_fts WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3";
+
 /// The page writer's version of [`FTS_UPSERT_SQL`]: the same row for up to
 /// [`FTS_BATCH_SIZE`] resources per statement.
 ///
@@ -3139,6 +3143,25 @@ impl PostgresBackend {
     }
 
     /// A failed `to_tsvector` statement aborts its savepoint, not the mutation.
+    ///
+    /// `SAVEPOINT`, the FTS statement and `RELEASE SAVEPOINT` are sent back to
+    /// back and answered together, so the success path costs one round trip
+    /// instead of three. The FTS statement is prepared (through the
+    /// connection's statement cache) *before* anything is sent, so each of the
+    /// three requests is fully written to the connection's request queue on its
+    /// future's first poll; `join3` polls them in argument order, tokio-postgres
+    /// writes requests in queue order and PostgreSQL runs one connection's
+    /// messages strictly in order. The server therefore sees exactly the
+    /// sequence the awaited version sent.
+    ///
+    /// On failure the end state is the old one too. If the FTS statement fails,
+    /// the transaction is aborted and the pipelined `RELEASE` fails with
+    /// `25P02` without touching the savepoint stack, which is the state the old
+    /// code left before it decided what to do: a `program_limit_exceeded`
+    /// still rolls back to `guarded_fts`, retries truncated and releases; any
+    /// other error is still returned with the transaction aborted. A failed
+    /// `SAVEPOINT` makes the other two fail with `25P02` and is reported as
+    /// before.
     pub(super) async fn index_fts_content_guarded<C>(
         &self,
         client: &C,
@@ -3153,34 +3176,67 @@ impl PostgresBackend {
         if !self.fts_table_exists(client).await? {
             return Ok(());
         }
-        client
-            .batch_execute("SAVEPOINT guarded_fts")
-            .await
-            .map_err(|e| internal_error(format!("Failed to create FTS savepoint: {e}")))?;
-        let result = self
-            .index_fts_content_page(client, tenant_id, resource_type, resource_id, resource)
-            .await;
-        let result = match result {
-            Ok(()) => Ok(()),
-            Err(PageFtsError::ProgramLimitExceeded { content, .. }) => {
-                client
-                    .batch_execute("ROLLBACK TO SAVEPOINT guarded_fts")
-                    .await
-                    .map_err(|e| {
-                        internal_error(format!("Failed to rollback FTS savepoint: {e}"))
-                    })?;
-                Self::retry_truncated_fts(client, tenant_id, resource_type, resource_id, &content)
-                    .await
-            }
-            Err(PageFtsError::Other(error)) => Err(error),
+        let content = extract_searchable_content(resource);
+        let sql = if content.is_empty() {
+            FTS_DELETE_SQL
+        } else {
+            FTS_UPSERT_SQL
         };
-        if result.is_ok() {
-            client
-                .batch_execute("RELEASE SAVEPOINT guarded_fts")
-                .await
-                .map_err(|e| internal_error(format!("Failed to release FTS savepoint: {e}")))?;
+        let statement = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| Self::fatal_fts_error(e, &content))?;
+        let upsert_params: [&(dyn tokio_postgres::types::ToSql + Sync); 5] = [
+            &resource_id,
+            &resource_type,
+            &tenant_id,
+            &content.narrative,
+            &content.full_content,
+        ];
+        let delete_params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
+            [&tenant_id, &resource_type, &resource_id];
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = if content.is_empty() {
+            &delete_params
+        } else {
+            &upsert_params
+        };
+        let (savepoint, fts, release) = futures::future::join3(
+            client.batch_execute("SAVEPOINT guarded_fts"),
+            client.execute(&statement, params),
+            client.batch_execute("RELEASE SAVEPOINT guarded_fts"),
+        )
+        .await;
+        savepoint.map_err(|e| internal_error(format!("Failed to create FTS savepoint: {e}")))?;
+        match fts {
+            Ok(_) => {
+                release.map_err(|e| internal_error(format!("Failed to release FTS savepoint: {e}")))
+            }
+            Err(error) => match Self::page_fts_error(error, content) {
+                PageFtsError::ProgramLimitExceeded { content, .. } => {
+                    client
+                        .batch_execute("ROLLBACK TO SAVEPOINT guarded_fts")
+                        .await
+                        .map_err(|e| {
+                            internal_error(format!("Failed to rollback FTS savepoint: {e}"))
+                        })?;
+                    Self::retry_truncated_fts(
+                        client,
+                        tenant_id,
+                        resource_type,
+                        resource_id,
+                        &content,
+                    )
+                    .await?;
+                    client
+                        .batch_execute("RELEASE SAVEPOINT guarded_fts")
+                        .await
+                        .map_err(|e| {
+                            internal_error(format!("Failed to release FTS savepoint: {e}"))
+                        })
+                }
+                PageFtsError::Other(error) => Err(error),
+            },
         }
-        result
     }
 
     /// Whether `resource_fts` exists, asked of the catalog at most once.
@@ -3292,7 +3348,7 @@ impl PostgresBackend {
         if content.is_empty() {
             execute_cached(
                 client,
-                "DELETE FROM resource_fts WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3",
+                FTS_DELETE_SQL,
                 &[&tenant_id, &resource_type, &resource_id],
             )
             .await?;
@@ -3369,21 +3425,27 @@ impl PostgresBackend {
             .await
         {
             Ok(()) => Ok(()),
-            Err(error)
-                if error.code()
-                    == Some(&tokio_postgres::error::SqlState::PROGRAM_LIMIT_EXCEEDED) =>
-            {
-                Err(PageFtsError::ProgramLimitExceeded { error, content })
-            }
-            Err(error) if content.is_empty() => {
-                let message = format!("Failed to delete empty FTS index: {error}");
-                Err(PageFtsError::Other(internal_postgres_error(message, error)))
-            }
-            Err(error) => {
-                let message = format!("Failed to insert FTS content: {error}");
-                Err(PageFtsError::Other(internal_postgres_error(message, error)))
-            }
+            Err(error) => Err(Self::page_fts_error(error, content)),
         }
+    }
+
+    /// Classifies a failed FTS statement for `content`: the 1 MB `tsvector`
+    /// cap is retryable truncated, anything else is fatal.
+    fn page_fts_error(error: tokio_postgres::Error, content: SearchableContent) -> PageFtsError {
+        if error.code() == Some(&tokio_postgres::error::SqlState::PROGRAM_LIMIT_EXCEEDED) {
+            return PageFtsError::ProgramLimitExceeded { error, content };
+        }
+        PageFtsError::Other(Self::fatal_fts_error(error, &content))
+    }
+
+    /// A failed FTS statement for `content` as a storage error.
+    fn fatal_fts_error(error: tokio_postgres::Error, content: &SearchableContent) -> StorageError {
+        let message = if content.is_empty() {
+            format!("Failed to delete empty FTS index: {error}")
+        } else {
+            format!("Failed to insert FTS content: {error}")
+        };
+        internal_postgres_error(message, error)
     }
 
     /// Writes one FTS group. Its arrays are dropped before the caller replays
