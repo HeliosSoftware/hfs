@@ -6577,7 +6577,7 @@ mod tests {
                 "request": { "method": method, "url": url },
                 "resource": { "resourceType": "Parameters" }
             });
-            match parse_bundle_entry(&entry) {
+            match parse_bundle_entry(entry) {
                 Err(EntryParseError::OperationUrl(OperationUrlRefusal::Operation { .. })) => {}
                 other => panic!("{method} {url}: expected an operation refusal, got {other:?}"),
             }
@@ -6587,7 +6587,7 @@ mod tests {
         let head =
             serde_json::json!({ "request": { "method": "HEAD", "url": "Patient/p1/$everything" } });
         assert!(matches!(
-            parse_bundle_entry(&head),
+            parse_bundle_entry(head),
             Err(EntryParseError::Method(EntryMethodRefusal::Head))
         ));
     }

@@ -510,12 +510,13 @@ impl<S: ResourceStorage> AppState<S> {
         Arc::clone(&self.storage)
     }
 
-    /// Returns a reference to the server configuration.
+    /// Returns the admission gate for large Bundle requests, or `None` when
+    /// the gate is off (#2020).
     pub(crate) fn large_bundle_gate(&self) -> Option<&Arc<tokio::sync::Semaphore>> {
         self.large_bundle_gate.as_ref()
     }
 
-    /// Returns the server configuration.
+    /// Returns a reference to the server configuration.
     pub fn config(&self) -> &ServerConfig {
         &self.config
     }

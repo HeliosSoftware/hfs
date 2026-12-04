@@ -2557,6 +2557,12 @@ impl ServerConfig {
     /// The large-Bundle admission gate size actually in effect: the
     /// operator's explicit `HFS_LARGE_BUNDLE_CONCURRENCY` if set, otherwise 2
     /// on SQLite-primary backends and 0 (off) elsewhere (#2020).
+    ///
+    /// The backend is read from `storage_backend`, not from the storage value
+    /// handed to the app, and `storage_backend` defaults to `sqlite`. Code
+    /// that embeds this crate with another backend must set `storage_backend`
+    /// to match, or set `large_bundle_concurrency` explicitly; otherwise it
+    /// gets the SQLite default of 2.
     pub fn effective_large_bundle_concurrency(&self) -> usize {
         self.large_bundle_concurrency.unwrap_or_else(|| {
             match self
