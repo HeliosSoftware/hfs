@@ -1609,7 +1609,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_get_hands_the_submission_owner_to_the_provider() {
         let (fetcher, provider) = fetcher_with(Ok("tok".to_string()));
-        fetcher
+        let _request = fetcher
             .build_get(
                 &tenant(),
                 Some("client-a"),
