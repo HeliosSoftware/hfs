@@ -76,8 +76,12 @@ pub(super) fn lookup_property_codes(
     }
     let codes = Arc::new(cs_property_local_codes(conn, system_url, canonical));
     if let Ok(mut w) = cache.write() {
-        w.entry(system_url.to_owned())
-            .or_insert_with(|| codes.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            system_url.to_owned(),
+            codes.clone(),
+            CS_URL_CACHE_MAX,
+        );
     }
     codes
 }
@@ -134,10 +138,11 @@ pub(super) fn lookup_response_cache_max() -> usize {
     LOOKUP_RESPONSE_CACHE_MAX
 }
 
-/// Entry bound for the caches keyed by a CodeSystem URL the caller names
-/// (version, existence, language). A URL that names no CodeSystem is cached
-/// too, so without a bound these grow with every distinct URL asked for.
-const CS_URL_CACHE_MAX: usize = 4096;
+/// Entry bound for the caches keyed by a CodeSystem or ValueSet URL the
+/// caller names (version, existence, language, content, property codes). A
+/// URL that names nothing is cached too, so without a bound these grow with
+/// every distinct URL asked for.
+pub(super) const CS_URL_CACHE_MAX: usize = 4096;
 
 // ─── Per-instance ValueSet/$validate-code response cache ────────────────────
 //
