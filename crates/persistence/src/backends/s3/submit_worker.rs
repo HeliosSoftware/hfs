@@ -718,6 +718,15 @@ impl SubmitWorkerStorage for S3Backend {
         if !holds_lease(&state, lease) {
             return Err(lease_lost(lease));
         }
+        let submission_key = location.keyspace.submit_state_key(
+            &lease.submission_id.submitter,
+            &lease.submission_id.submission_id,
+        );
+        let owner_subject = self
+            .get_json_object::<super::models::SubmissionState>(&location.bucket, &submission_key)
+            .await
+            .map_err(LeaseError::Storage)?
+            .and_then(|(submission, _)| submission.owner_subject);
 
         Ok(ManifestWorkerView {
             manifest_id: lease.manifest_id.clone(),
@@ -733,6 +742,7 @@ impl SubmitWorkerStorage for S3Backend {
             last_processed_line: state.last_processed_line,
             file_resume_lines: Vec::new(),
             completed_output_files: state.completed_output_files,
+            owner_subject,
         })
     }
 

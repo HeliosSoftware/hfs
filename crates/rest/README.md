@@ -414,6 +414,12 @@ them, and exposes results through a status manifest.
 - **Scope**: every surface requires the `system/bulk-submit` SMART scope when auth is
   enabled; status, cancel and file surfaces, and a kick-off or status kick-off that
   names an existing submission, also enforce submission ownership.
+- **Submitter binding**: with `HFS_BULK_SUBMIT_SUBMITTERS` set, a kick-off or status
+  kick-off may name only a submitter Identifier mapped to its client; see
+  [Binding submitters to clients](#binding-submitters-to-clients).
+- **Provider clients**: with `HFS_BULK_SUBMIT_PROVIDER_CLIENTS` set, HFS uses its
+  outbound identity at a listed Data Provider location only for the clients listed
+  for it; see [Restricting providers to clients](#restricting-providers-to-clients).
 - **Poll pacing**: an in-progress poll advertises `Retry-After`
   (`HFS_BULK_SUBMIT_RETRY_AFTER`). While the submission is still pre-ingest — queued,
   reading the remote manifest, sizing or downloading files — the shorter
@@ -525,7 +531,9 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_OUTBOUND_SCOPE` | `system/*.rs` | Read scope requested for file-retrieval tokens (never `system/bulk-submit`). |
 | `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` | *(none)* | Comma-separated origins (`scheme://host[:port]`) trusted as Data Providers. Unset, `$bulk-submit` fetches from any public origin the submitter names (see `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`), a file-retrieval token is sent only to the origin of the token endpoint that issued it, and the HTTP status, transport error or body detail (a manifest parse error, a failed decryption, a body above its ceiling) of a failed fetch stays in the server log rather than in the submitter's error artifact. A body that is not a JSON object with an `output` array is not a manifest and fails the manifest instead of completing it empty. Set, the `manifestUrl`, the `oauthMetadataUrl`, the token endpoint it names, every manifest output URL and every redirect must be at listed origins (the token endpoint's own origin always qualifies as a token destination); a kick-off naming another origin is refused with `400`, and fetch failures then carry their detail. An entry with a path, query or fragment fails startup. The web UI's Import page presents the server's bulk-submit client assertion only to token endpoints at listed origins; unset, its backend-services authentication is refused. |
 | `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS` | `false` | With no `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` listed, lets `$bulk-submit` reach loopback, private, link-local and shared addresses. Off, a kick-off naming such an address literally is `400`, and a fetch whose host resolves only to such addresses fails. For local development and CI fixtures; list an internal provider's origin in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` instead. No effect when that list is set. |
-| `HFS_BULK_SUBMIT_PROVIDER_TENANTS` | *(none)* | Comma-separated `origin=tenant1|tenant2` entries: the Data Providers each tenant may have HFS fetch from with its outbound client identity. The origin (`scheme://host[:port]`) is the `oauthMetadataUrl`'s or the token endpoint's; list a provider whose token endpoint is on another origin under both. With `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set, a kick-off naming an `oauthMetadataUrl` at a provider not mapped to its tenant is refused with `403`, and so is the worker's token request; unset maps no provider, so every such kick-off is refused (**breaking change**, see below). Tokens are cached per tenant. An entry that is not `origin=tenant`, or whose origin has a path, query or fragment, fails startup. No effect without outbound OAuth. |
+| `HFS_BULK_SUBMIT_PROVIDER_TENANTS` | *(none)* | Comma-separated `location=tenant1|tenant2` entries: the Data Provider locations each tenant may have HFS fetch from with its outbound client identity. A location is an origin (`scheme://host[:port]`), or an origin and a path prefix (`https://ehr.example/org-a`, matched by whole path segments) when several providers share one origin. The `oauthMetadataUrl`, the token endpoint it names, the `manifestUrl` and every manifest output URL must each be at a location mapped to the submission's tenant, so a provider whose authorization server and data are at different locations is listed under each, and a mapping to an authorization server that several providers share grants nothing at their data locations. With `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set, a kick-off naming an `oauthMetadataUrl` is refused with `403` when that URL or the `manifestUrl` is not at a location mapped to its tenant, and the worker refuses the token request the same way for each URL it fetches; unset maps no provider, so every such kick-off is refused (**breaking change**, see below). Tokens are cached per tenant. An entry that is not `location=tenant`, or whose location has a query, a fragment or a percent-encoded slash, fails startup. No effect without outbound OAuth. |
+| `HFS_BULK_SUBMIT_PROVIDER_CLIENTS` | *(none)* | Comma-separated `location=client1\|client2` entries: the Data Provider locations at which HFS uses its outbound client identity only for the listed authenticated clients (the access token's `sub`, byte for byte). A location is written and matched as in `HFS_BULK_SUBMIT_PROVIDER_TENANTS`; when several listed locations cover a URL, the one with the longest path decides, and a location no entry covers is not restricted. It narrows the tenant mapping, it does not replace it. With outbound OAuth configured, a kick-off naming an `oauthMetadataUrl` is refused with `403`, before anything is stored, when that URL or the `manifestUrl` is at a listed location that does not list its client; the worker checks the metadata URL, the token endpoint, the manifest and every output URL again against the submission's recorded owner (#3249). Unset restricts no location, as before. With authentication disabled there is no client, so a listed location admits no submission, and the server warns at startup; it also warns when outbound OAuth is not configured. A malformed entry fails startup. See [Restricting providers to clients](#restricting-providers-to-clients). |
+| `HFS_BULK_SUBMIT_SUBMITTERS` | *(none)* | Comma-separated `client=system\|value` entries: the submitter Identifiers each authenticated client may use. The client is the access token's `sub`; list a client once per Identifier. Set, a `$bulk-submit` or `$bulk-submit-status` kick-off whose `submitter` the client is not mapped to is refused with `403` before any submission is looked up or created (#2701). Unset, any `system/bulk-submit` client may name any submitter, as before, and the server warns at startup when authentication is on. A malformed entry fails startup. No effect with authentication disabled. See [Binding submitters to clients](#binding-submitters-to-clients). |
 | `HFS_BULK_SUBMIT_DECRYPTION_KEY` | *(none)* | P-256/P-384 private key(s) for `ECDH-ES*` JWE key management — PEM (PKCS#8/SEC1) or a JWK / JWK Set. |
 
 ##### `$bulk-submit` indexing mode per storage backend
@@ -572,11 +580,47 @@ HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://ehr.example.org=clinic-a|clinic-b,http
 A kick-off whose `oauthMetadataUrl` is at a provider not mapped to the
 request's tenant is refused with `403`; the OperationOutcome names the origin
 and the entry to add. The worker checks again when it asks for a token, for the
-metadata's origin and for the token endpoint that the metadata names, so a
+metadata URL and for the token endpoint that the metadata names, so a
 submission queued before the mapping changed is refused too, with a
 manifest-level error. A token is cached per tenant, never shared between
 tenants. With authentication disabled any caller can kick off a submission for
 a mapped tenant, and the server logs a warning at startup.
+
+The mapping covers where the data is fetched from as well as where the token is
+obtained. An authorization server often issues tokens for more than one
+provider, and the token it issues to HFS is good at all of them, so a tenant
+mapped to the authorization server alone could otherwise name another tenant's
+provider as its `manifestUrl`. The token is therefore attached only to a
+request at a location mapped to the submission's tenant: the kick-off refuses a
+`manifestUrl` elsewhere with `403` when it names an `oauthMetadataUrl`, and the
+worker refuses the manifest and each output URL the same way. List the
+authorization server and the data location of each provider:
+
+```bash
+# One authorization server, two providers on their own origins.
+HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://auth.example=clinic-a|clinic-b,https://a.data.example=clinic-a,https://b.data.example=clinic-b"
+```
+
+Providers that share one origin (a vendor-hosted EHR, the realms of one
+identity provider) are told apart by a path prefix. A prefix matches whole path
+segments (`/org-a` covers `/org-a/bulk/x.ndjson`, not `/org-a-2/...`), after
+`.` and `..` segments are resolved, and never a path with a percent-encoded
+slash or backslash:
+
+```bash
+HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://ehr.example/oauth=clinic-a|clinic-b,https://ehr.example/org-a=clinic-a,https://ehr.example/org-b=clinic-b"
+```
+
+An entry without a path maps the whole origin: every path on it, and so every
+provider hosted there, to the listed tenants.
+
+**Breaking change (data on another origin than the authorization server).**
+A deployment whose provider serves its manifest or files from an origin that
+was listed in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` but not in
+`HFS_BULK_SUBMIT_PROVIDER_TENANTS` must now add that origin to the mapping
+with the tenants that pull from it. Until then a kick-off whose `manifestUrl`
+is there is refused with `403`, and a file there fails with a manifest-level
+error.
 
 **Breaking change (outbound OAuth without a mapping).** Before this mapping
 existed, a server with `HFS_BULK_SUBMIT_CLIENT_ID` and
@@ -597,7 +641,8 @@ HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://ehr.example.org=default"
 The `oauthMetadataUrl`, the `manifestUrl` and the file URLs all come from the
 submitter, so the token never leaves for a host the submitter chose: it is
 attached only to a request whose origin is the token endpoint's own, or one
-listed in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS`. Any other request fails with a
+listed in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS`, and which is at a location
+mapped to the tenant (above). Any other request fails with a
 manifest-level error that names the origin to list. A provider whose files live
 on a different host from its authorization server (presigned object storage, a
 separate FHIR server) therefore needs its origins listed.
@@ -638,6 +683,102 @@ can pick the matching key from the set. Two limits:
   band.
 - One key is published, so there is no overlap window in which an old and a
   new key are both served.
+
+#### Restricting providers to clients
+
+`HFS_BULK_SUBMIT_PROVIDER_TENANTS` decides which tenants may have HFS use its
+outbound identity at a provider, but every client of a mapped tenant that may
+kick off `$bulk-submit` may then name every provider mapped to that tenant. In a
+tenant with several Data Providers, provider A's client could name provider B's
+`oauthMetadataUrl` and manifest, and what B releases to HFS would be ingested
+under a submission A owns and can poll. `HFS_BULK_SUBMIT_PROVIDER_CLIENTS`
+restricts a provider location to the clients allowed to use it (#3249):
+
+```bash
+HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://ehr.example/oauth=clinic,https://ehr.example/org-a=clinic,https://ehr.example/org-b=clinic"
+HFS_BULK_SUBMIT_PROVIDER_CLIENTS="https://ehr.example/org-a=org-a-client,https://ehr.example/org-b=org-b-client|org-b-backup"
+```
+
+- **Entries** are comma-separated `location=client1|client2`. The location is
+  parsed and matched exactly like a `HFS_BULK_SUBMIT_PROVIDER_TENANTS` location:
+  an origin, or an origin and a path prefix matched by whole path segments. A
+  location listed twice admits the clients of both entries.
+- **The client** is the access token's `sub`, compared byte for byte, as in
+  `HFS_BULK_SUBMIT_SUBMITTERS` (see below for what `sub` holds on common
+  authorization servers). It is also the identity recorded as the submission's
+  owner.
+- **Matching**: a URL at a listed location is admitted only for a client listed
+  there. When several listed locations cover a URL (an origin and a path under
+  it), the one with the longest path decides, so
+  `https://ehr.example=ops,https://ehr.example/org-b=org-b-client` admits only
+  `org-b-client` under `/org-b` and only `ops` elsewhere on the origin, an
+  authorization server there included; give that server its own entry
+  (`https://ehr.example/oauth=ops|org-b-client`) when both use it. A URL no
+  entry covers is not restricted. The tenant mapping still applies to every
+  URL.
+- **Kick-off**: with outbound OAuth configured, a kick-off that names an
+  `oauthMetadataUrl` is refused with `403` when that URL or the `manifestUrl` is
+  at a listed location that does not list the caller. The OperationOutcome names
+  the location and the entry to add, never the clients already listed. The
+  check runs before anything is stored.
+- **Worker**: before it obtains or attaches a token, the worker checks the
+  metadata URL, the token endpoint the metadata names, the manifest and each
+  output URL against the owner recorded on the submission, so a submission
+  queued before the setting changed is refused with a manifest-level error, and
+  no client assertion is spent. A submission with no recorded owner matches no
+  listed location.
+- **Without authentication** there is no client: a listed location admits no
+  kick-off and no submission, and the server warns at startup. It also warns
+  when outbound OAuth is not configured, since the setting then has no effect.
+- **Unset** (the default) restricts no location, as before. A malformed entry
+  (no `=`, no client, or a location with a query, a fragment or a
+  percent-encoded slash) fails startup.
+
+#### Binding submitters to clients
+
+A submission is keyed on the `submitter` Identifier and the `submissionId` in
+the kick-off body, and the first client to kick off a key owns it. Both values
+are chosen by the client, so without a binding a second `system/bulk-submit`
+client of the same tenant can name a Data Provider's submitter and claim its
+`submissionId` first; the real provider then gets `404` for its own key (#2701).
+`HFS_BULK_SUBMIT_SUBMITTERS` maps each client to the submitter Identifiers it
+may use:
+
+```bash
+HFS_BULK_SUBMIT_SUBMITTERS="ehr-client=http://ehr.example.org|ehr-1,ehr-client=http://ehr.example.org|ehr-2,lab-client=|lab"
+```
+
+- **Entries** are comma-separated `client=system|value`. A client that uses
+  several submitters is listed once per Identifier. Whitespace around an entry,
+  the client, the system or the value is ignored.
+- **The client** is the access token's `sub` claim, compared byte for byte. It
+  is the identity HFS records as the owner of the submissions it creates, so
+  the client that may name a submitter is the one that owns its submissions.
+  For a SMART Backend Services (`client_credentials`) token the `sub` is the
+  client: on many authorization servers (Okta among them) it is the
+  `client_id`, on Keycloak the
+  client's service-account user id, on Microsoft Entra ID the service
+  principal's object id. Read it from a token the client obtained. A token
+  issued to a signed-in user (the web UI's Import page submitting to this
+  server) carries the user's `sub`, so map that user.
+- **The Identifier** is split at the first `|`: the system before it, the value
+  after it, so a value may contain `|` but not `,`. A kick-off's `submitter`
+  matches when its `system` and `value` are equal to the entry's, byte for byte
+  (no URL normalisation, no case folding). `client=|value` matches a `submitter`
+  with no `system`, or an empty one. There are no wildcards.
+- **Enforcement**: a `$bulk-submit` or `$bulk-submit-status` kick-off whose
+  client is not mapped to the `submitter` it names is refused with `403` and an
+  OperationOutcome naming the client and the entry to add. The check runs
+  before any submission is looked up or created, so a refused client cannot
+  claim a key and learns nothing about whether it exists. It applies to every
+  client, a system wildcard scope included. The poll, cancel and file URLs name
+  no submitter; they stay limited to the submission's owner.
+- **Unset** (the default), any `system/bulk-submit` client may name any
+  submitter, as before, and with authentication enabled the server logs a
+  warning at startup that submitters are not bound to clients. With
+  authentication disabled there is no client to bind, so the setting has no
+  effect, and the server warns if it is set.
+- A malformed entry (no `=`, no client, no `|`, or no value) fails startup.
 
 #### Encrypted submissions (`fileEncryptionKey`)
 

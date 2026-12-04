@@ -2517,12 +2517,17 @@ impl SubmitWorkerStorage for SqliteBackend {
             i64,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let row: Row = conn
             .query_row(
                 "SELECT manifest_url, fhir_base_url, output_format, file_request_headers,
                         oauth_metadata_urls, file_encryption_key, last_processed_line,
-                        import_directives, submission_metadata
+                        import_directives, submission_metadata,
+                        (SELECT s.owner_subject FROM bulk_submissions s
+                         WHERE s.tenant_id = bulk_manifests.tenant_id
+                           AND s.submitter = bulk_manifests.submitter
+                           AND s.submission_id = bulk_manifests.submission_id)
                  FROM bulk_manifests
                  WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
                    AND manifest_id = ?4 AND status = 'processing'
@@ -2546,6 +2551,7 @@ impl SubmitWorkerStorage for SqliteBackend {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get(9)?,
                     ))
                 },
             )
@@ -2570,6 +2576,7 @@ impl SubmitWorkerStorage for SqliteBackend {
             last_processed_line,
             import_json,
             metadata_json,
+            owner_subject,
         ) = row;
 
         let decode_json = |field: &str, json: Option<&str>| -> StorageResult<Value> {
@@ -2629,6 +2636,7 @@ impl SubmitWorkerStorage for SqliteBackend {
             file_resume_lines,
             completed_output_files,
             fhir_version,
+            owner_subject,
         })
     }
 

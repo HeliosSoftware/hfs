@@ -14550,6 +14550,7 @@ mod bulk_submit {
         async fn fetch_manifest(
             &self,
             _tenant: &helios_persistence::TenantId,
+            _owner: Option<&str>,
             _url: &str,
             _headers: &[(String, String)],
             _oauth: &[String],
@@ -14561,6 +14562,7 @@ mod bulk_submit {
         async fn open_file_stream(
             &self,
             _tenant: &helios_persistence::TenantId,
+            _owner: Option<&str>,
             url: &str,
             _headers: &[(String, String)],
             _requires_access_token: bool,

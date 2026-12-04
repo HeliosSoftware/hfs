@@ -4209,18 +4209,7 @@ fn call_function(
                     }
                 }
                 EvaluationResult::String(s, _, _) => {
-                    if s.contains('T') {
-                        if let Some(date_part) = s.split('T').next() {
-                            if date_part.len() == 4 || date_part.len() == 7 || date_part.len() == 10
-                            {
-                                EvaluationResult::date(date_part.to_string())
-                            } else {
-                                EvaluationResult::Empty
-                            }
-                        } else {
-                            EvaluationResult::Empty
-                        }
-                    } else if s.len() == 4 || s.len() == 7 || s.len() == 10 {
+                    if crate::datetime_impl::is_date_string(s) {
                         EvaluationResult::date(s.clone())
                     } else {
                         EvaluationResult::Empty
@@ -4253,11 +4242,7 @@ fn call_function(
                 EvaluationResult::Date(_, _, _) => EvaluationResult::boolean(true),
                 EvaluationResult::DateTime(_, _, _) => EvaluationResult::boolean(true), // Can extract date part
                 EvaluationResult::String(s, _, _) => {
-                    // Basic check: Does it look like YYYY, YYYY-MM, YYYY-MM-DD, or start like a DateTime?
-                    let is_date_like = s.len() == 4 || s.len() == 7 || s.len() == 10;
-                    let is_datetime_like = s.contains('T')
-                        && (s.starts_with(|c: char| c.is_ascii_digit()) && s.len() >= 5); // Basic check
-                    EvaluationResult::boolean(is_date_like || is_datetime_like)
+                    EvaluationResult::boolean(crate::datetime_impl::is_date_string(s))
                 }
                 _ => EvaluationResult::boolean(false),
             })
@@ -9291,37 +9276,7 @@ pub(crate) fn compare_equality(
                     }
 
                     // Standard Object vs Object comparison (e.g. for complex types)
-                    if map_l.len() != map_r.len() {
-                        EvaluationResult::boolean(false)
-                    } else {
-                        let mut all_fields_definitively_equal = true;
-                        for (key_l, value_l) in map_l {
-                            match map_r.get(key_l) {
-                                Some(value_r) => {
-                                    match compare_equality(value_l, "=", value_r, context) {
-                                        Ok(EvaluationResult::Boolean(true, _, _)) => { /* field is equal, continue */
-                                        }
-                                        Ok(EvaluationResult::Boolean(false, _, _))
-                                        | Ok(EvaluationResult::Empty) => {
-                                            all_fields_definitively_equal = false;
-                                            break;
-                                        }
-                                        Err(e) => return Err(e),
-                                        _ => {
-                                            return Err(EvaluationError::TypeError(
-                                                "Unexpected non-boolean/non-empty result from field equality check".to_string()
-                                            ));
-                                        }
-                                    }
-                                }
-                                None => {
-                                    all_fields_definitively_equal = false;
-                                    break;
-                                }
-                            }
-                        }
-                        EvaluationResult::boolean(all_fields_definitively_equal)
-                    }
+                    EvaluationResult::boolean(complex_values_match(map_l, map_r, "=", context)?)
                 }
                 // Comparison between an Object (potentially FHIR primitive wrapper) and a direct Primitive
                 (
@@ -9531,6 +9486,12 @@ pub(crate) fn compare_equality(
                     let q_r = fhir_quantity_from_object(map_r, type_r.as_ref()).unwrap();
                     compare_equality(&q_l, "~", &q_r, context)?
                 }
+                // Complex values are equivalent when their children are, recursively,
+                // so string children compare ignoring case and whitespace (#3448).
+                (
+                    EvaluationResult::Object { map: map_l, .. },
+                    EvaluationResult::Object { map: map_r, .. },
+                ) => EvaluationResult::boolean(complex_values_match(map_l, map_r, "~", context)?),
                 // Primitive equivalence falls back to strict equality ('=') for other types
                 // Use original left/right for recursive call to ensure consistent behavior.
                 // Equivalence is never empty for non-empty operands, so an empty '='
@@ -9568,6 +9529,162 @@ pub(crate) fn compare_equality(
             op
         ))), // Return error
     }
+}
+
+/// Whether two items are equal under the `=` operator. An empty result (for
+/// example dates of different precision) counts as not equal, as do errors.
+pub(crate) fn items_are_equal(
+    left: &EvaluationResult,
+    right: &EvaluationResult,
+    context: &EvaluationContext,
+) -> bool {
+    matches!(
+        compare_equality(left, "=", right, context),
+        Ok(EvaluationResult::Boolean(true, _, _))
+    )
+}
+
+/// Equality (`op` is `=`) or equivalence (`op` is `~`) of two complex values:
+/// both have the same children, and each child matches the other's
+/// recursively. An absent child and an empty one are the same.
+fn complex_values_match(
+    map_l: &HashMap<String, EvaluationResult>,
+    map_r: &HashMap<String, EvaluationResult>,
+    op: &str,
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    fn has_child(map: &HashMap<String, EvaluationResult>, key: &str) -> bool {
+        map.get(key).is_some_and(|value| value.count() > 0)
+    }
+    if map_l
+        .keys()
+        .chain(map_r.keys())
+        .any(|key| has_child(map_l, key) != has_child(map_r, key))
+    {
+        return Ok(false);
+    }
+    for (key, value_l) in map_l {
+        if let Some(value_r) = map_r.get(key)
+            && !child_values_match(value_l, value_r, op, context)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Compares the values of one child of two complex values. A repeating child
+/// must have the same number of repeats; for `=` they pair up in order, for `~`
+/// in any order.
+fn child_values_match(
+    left: &EvaluationResult,
+    right: &EvaluationResult,
+    op: &str,
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    fn items(value: &EvaluationResult) -> &[EvaluationResult] {
+        match value {
+            EvaluationResult::Collection { items, .. } => items,
+            EvaluationResult::Empty => &[],
+            single => std::slice::from_ref(single),
+        }
+    }
+    child_item_lists_match(items(left), items(right), op, context)
+}
+
+/// Compares the repeats of one child of two complex values (see
+/// [`child_values_match`]).
+fn child_item_lists_match(
+    l_items: &[EvaluationResult],
+    r_items: &[EvaluationResult],
+    op: &str,
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    if l_items.len() != r_items.len() {
+        return Ok(false);
+    }
+    if op == "~" {
+        let mut matched = vec![false; r_items.len()];
+        for l_item in l_items {
+            let mut found = false;
+            for (j, r_item) in r_items.iter().enumerate() {
+                if !matched[j] && child_item_matches(l_item, r_item, op, context)? {
+                    matched[j] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    for (l_item, r_item) in l_items.iter().zip(r_items) {
+        if !child_item_matches(l_item, r_item, op, context)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Compares one item of a child of two complex values. The id and extensions
+/// of a primitive (`_family` in JSON) are part of it, so two primitives with
+/// the same value but different extensions do not match (#3448).
+fn child_item_matches(
+    left: &EvaluationResult,
+    right: &EvaluationResult,
+    op: &str,
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    // A primitive with extensions but no value has no system value to compare,
+    // so its id and extensions are all of it.
+    match (
+        left.is_valueless_primitive_element(),
+        right.is_valueless_primitive_element(),
+    ) {
+        (true, true) => {
+            if let (
+                EvaluationResult::Object { map: map_l, .. },
+                EvaluationResult::Object { map: map_r, .. },
+            ) = (left, right)
+            {
+                return complex_values_match(map_l, map_r, op, context);
+            }
+            return Ok(false);
+        }
+        (true, false) | (false, true) => return Ok(false),
+        (false, false) => {}
+    }
+    if !matches!(
+        compare_equality(left, op, right, context)?,
+        EvaluationResult::Boolean(true, _, _)
+    ) {
+        return Ok(false);
+    }
+    primitive_elements_match(left, right, op, context)
+}
+
+/// Whether two primitives carry the same id and the same extensions.
+fn primitive_elements_match(
+    left: &EvaluationResult,
+    right: &EvaluationResult,
+    op: &str,
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    let (meta_l, meta_r) = (left.primitive_element(), right.primitive_element());
+    let id_l = meta_l.and_then(|meta| meta.id.as_deref());
+    let id_r = meta_r.and_then(|meta| meta.id.as_deref());
+    if id_l != id_r {
+        return Ok(false);
+    }
+    let ext_l = meta_l
+        .map(|meta| meta.extension.as_slice())
+        .unwrap_or_default();
+    let ext_r = meta_r
+        .map(|meta| meta.extension.as_slice())
+        .unwrap_or_default();
+    child_item_lists_match(ext_l, ext_r, op, context)
 }
 
 /// Checks membership of a value in a collection
@@ -9750,4 +9867,245 @@ fn fhir_quantity_from_object(
         _ => "1".to_string(),
     };
     Some(EvaluationResult::Quantity(value, unit, None, None))
+}
+
+#[cfg(test)]
+mod complex_equality_tests {
+    use super::*;
+
+    fn context() -> EvaluationContext {
+        EvaluationContext::new_empty_with_default_version()
+    }
+
+    fn fhir_string(value: &str) -> EvaluationResult {
+        EvaluationResult::fhir_string(value.to_string(), "string")
+    }
+
+    fn extension(url: &str, value: EvaluationResult) -> EvaluationResult {
+        let mut map = HashMap::new();
+        map.insert(
+            "url".to_string(),
+            EvaluationResult::fhir_string(url.to_string(), "uri"),
+        );
+        map.insert("valueString".to_string(), value);
+        EvaluationResult::typed_object(map, "FHIR", "Extension")
+    }
+
+    fn with_extension(value: EvaluationResult, ext: EvaluationResult) -> EvaluationResult {
+        value.with_primitive_element(PrimitiveElement {
+            extension: vec![ext],
+            ..Default::default()
+        })
+    }
+
+    fn human_name(family: EvaluationResult, given: Vec<EvaluationResult>) -> EvaluationResult {
+        let mut map = HashMap::new();
+        map.insert("family".to_string(), family);
+        map.insert("given".to_string(), EvaluationResult::collection(given));
+        EvaluationResult::typed_object(map, "FHIR", "HumanName")
+    }
+
+    fn smith_john() -> EvaluationResult {
+        human_name(fhir_string("Smith"), vec![fhir_string("John")])
+    }
+
+    fn check(left: &EvaluationResult, op: &str, right: &EvaluationResult) -> EvaluationResult {
+        compare_equality(left, op, right, &context()).unwrap()
+    }
+
+    #[test]
+    fn same_children_are_equal() {
+        assert_eq!(
+            check(&smith_john(), "=", &smith_john()),
+            EvaluationResult::boolean(true)
+        );
+        assert_eq!(
+            check(&smith_john(), "~", &smith_john()),
+            EvaluationResult::boolean(true)
+        );
+    }
+
+    #[test]
+    fn extension_on_a_primitive_child_is_part_of_the_child() {
+        let ext = extension("http://example.org/ext", fhir_string("x"));
+        let with_family_ext = human_name(
+            with_extension(fhir_string("Smith"), ext.clone()),
+            vec![fhir_string("John")],
+        );
+        let with_given_ext = human_name(
+            fhir_string("Smith"),
+            vec![with_extension(fhir_string("John"), ext)],
+        );
+        for other in [&with_family_ext, &with_given_ext] {
+            assert_eq!(
+                check(&smith_john(), "=", other),
+                EvaluationResult::boolean(false)
+            );
+            assert_eq!(
+                check(other, "=", &smith_john()),
+                EvaluationResult::boolean(false)
+            );
+            assert_eq!(
+                check(&smith_john(), "!=", other),
+                EvaluationResult::boolean(true)
+            );
+            assert_eq!(
+                check(&smith_john(), "~", other),
+                EvaluationResult::boolean(false)
+            );
+            assert_eq!(check(other, "=", other), EvaluationResult::boolean(true));
+        }
+
+        let other_ext = extension("http://example.org/ext", fhir_string("y"));
+        let with_other_family_ext = human_name(
+            with_extension(fhir_string("Smith"), other_ext),
+            vec![fhir_string("John")],
+        );
+        assert_eq!(
+            check(&with_family_ext, "=", &with_other_family_ext),
+            EvaluationResult::boolean(false)
+        );
+    }
+
+    #[test]
+    fn primitive_child_id_is_part_of_the_child() {
+        let with_id = human_name(
+            fhir_string("Smith").with_primitive_element(PrimitiveElement {
+                id: Some("f1".to_string()),
+                ..Default::default()
+            }),
+            vec![fhir_string("John")],
+        );
+        assert_eq!(
+            check(&smith_john(), "=", &with_id),
+            EvaluationResult::boolean(false)
+        );
+        assert_eq!(
+            check(&with_id, "=", &with_id),
+            EvaluationResult::boolean(true)
+        );
+    }
+
+    #[test]
+    fn primitive_extensions_do_not_affect_primitive_equality() {
+        let ext = extension("http://example.org/ext", fhir_string("x"));
+        let smith = with_extension(fhir_string("Smith"), ext);
+        assert_eq!(
+            check(&smith, "=", &fhir_string("Smith")),
+            EvaluationResult::boolean(true)
+        );
+    }
+
+    #[test]
+    fn equivalence_ignores_case_and_whitespace_in_string_children() {
+        let upper = human_name(fhir_string("SMITH"), vec![fhir_string("  john ")]);
+        assert_eq!(
+            check(&smith_john(), "=", &upper),
+            EvaluationResult::boolean(false)
+        );
+        assert_eq!(
+            check(&smith_john(), "~", &upper),
+            EvaluationResult::boolean(true)
+        );
+        assert_eq!(
+            check(&smith_john(), "!~", &upper),
+            EvaluationResult::boolean(false)
+        );
+    }
+
+    #[test]
+    fn equivalence_is_recursive_and_needs_the_same_children() {
+        let mut period_l = HashMap::new();
+        period_l.insert(
+            "start".to_string(),
+            EvaluationResult::date("2020-01-01".to_string()),
+        );
+        let mut period_r = period_l.clone();
+        period_r.insert(
+            "end".to_string(),
+            EvaluationResult::date("2021-01-01".to_string()),
+        );
+        let mut name_l = HashMap::new();
+        name_l.insert("family".to_string(), fhir_string("smith"));
+        name_l.insert(
+            "period".to_string(),
+            EvaluationResult::typed_object(period_l, "FHIR", "Period"),
+        );
+        let mut name_r = name_l.clone();
+        name_r.insert(
+            "period".to_string(),
+            EvaluationResult::typed_object(period_r, "FHIR", "Period"),
+        );
+        let name_l = EvaluationResult::typed_object(name_l, "FHIR", "HumanName");
+        let name_r = EvaluationResult::typed_object(name_r, "FHIR", "HumanName");
+        assert_eq!(
+            check(&name_l, "~", &name_r),
+            EvaluationResult::boolean(false)
+        );
+        assert_eq!(
+            check(&name_r, "~", &name_l),
+            EvaluationResult::boolean(false)
+        );
+
+        let family_only = human_name(fhir_string("Smith"), vec![]);
+        let mut map = HashMap::new();
+        map.insert("family".to_string(), fhir_string("smith"));
+        let family_only_lower = EvaluationResult::typed_object(map, "FHIR", "HumanName");
+        assert_eq!(
+            check(&family_only, "~", &family_only_lower),
+            EvaluationResult::boolean(true)
+        );
+        assert_eq!(
+            check(&family_only, "~", &smith_john()),
+            EvaluationResult::boolean(false)
+        );
+    }
+
+    #[test]
+    fn repeats_pair_up_in_order_for_equality_and_in_any_order_for_equivalence() {
+        let john_paul = human_name(
+            fhir_string("Smith"),
+            vec![fhir_string("John"), fhir_string("Paul")],
+        );
+        let paul_john = human_name(
+            fhir_string("Smith"),
+            vec![fhir_string("Paul"), fhir_string("John")],
+        );
+        assert_eq!(
+            check(&john_paul, "=", &paul_john),
+            EvaluationResult::boolean(false)
+        );
+        assert_eq!(
+            check(&john_paul, "~", &paul_john),
+            EvaluationResult::boolean(true)
+        );
+        assert_eq!(
+            check(&john_paul, "=", &smith_john()),
+            EvaluationResult::boolean(false)
+        );
+        assert_eq!(
+            check(&john_paul, "~", &smith_john()),
+            EvaluationResult::boolean(false)
+        );
+    }
+
+    #[test]
+    fn items_are_equal_uses_complex_equality() {
+        let ext = extension("http://example.org/ext", fhir_string("x"));
+        let with_family_ext = human_name(
+            with_extension(fhir_string("Smith"), ext),
+            vec![fhir_string("John")],
+        );
+        assert!(items_are_equal(&smith_john(), &smith_john(), &context()));
+        assert!(!items_are_equal(
+            &smith_john(),
+            &with_family_ext,
+            &context()
+        ));
+        assert!(!items_are_equal(
+            &EvaluationResult::date("2020".to_string()),
+            &EvaluationResult::date("2020-01-01".to_string()),
+            &context()
+        ));
+    }
 }

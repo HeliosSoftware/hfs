@@ -38,6 +38,7 @@ impl SubmitInputFetcher for MockFetcher {
     async fn fetch_manifest(
         &self,
         _tenant: &helios_persistence::TenantId,
+        _owner: Option<&str>,
         _url: &str,
         _headers: &[(String, String)],
         _oauth: &[String],
@@ -61,6 +62,7 @@ impl SubmitInputFetcher for MockFetcher {
     async fn open_file_stream(
         &self,
         _tenant: &helios_persistence::TenantId,
+        _owner: Option<&str>,
         url: &str,
         _headers: &[(String, String)],
         _requires_access_token: bool,
@@ -1076,7 +1078,10 @@ async fn test_kickoff_refuses_a_provider_not_mapped_to_the_tenant() {
         BulkSubmitConfig {
             client_id: Some("hfs-client".to_string()),
             private_key: Some("unused".to_string()),
-            provider_tenants: vec!["https://auth.example=test-tenant".to_string()],
+            provider_tenants: vec![
+                "https://auth.example=test-tenant".to_string(),
+                "https://provider=test-tenant".to_string(),
+            ],
             ..Default::default()
         },
     )

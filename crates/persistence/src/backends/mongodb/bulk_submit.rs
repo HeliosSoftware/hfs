@@ -2266,6 +2266,17 @@ impl SubmitWorkerStorage for MongoBackend {
             .map_err(|e| LeaseError::Storage(internal_error(format!("read leased manifest: {e}"))))?
             .ok_or_else(|| lease_lost(lease))?;
 
+        let owner_subject = self
+            .submissions()
+            .await
+            .map_err(LeaseError::Storage)?
+            .find_one(submission_filter(&lease.tenant, &lease.submission_id))
+            .await
+            .map_err(|e| {
+                LeaseError::Storage(internal_error(format!("read submission owner: {e}")))
+            })?
+            .and_then(|submission| opt_str(&submission, "owner_subject"));
+
         let output_format = opt_str(&document, "output_format");
         let (completed_output_files, file_resume_lines) =
             split_file_progress(&file_progress_rows(&document));
@@ -2283,6 +2294,7 @@ impl SubmitWorkerStorage for MongoBackend {
             last_processed_line: document.get_i64("last_processed_line").unwrap_or(0).max(0) as u64,
             file_resume_lines,
             completed_output_files,
+            owner_subject,
         })
     }
 

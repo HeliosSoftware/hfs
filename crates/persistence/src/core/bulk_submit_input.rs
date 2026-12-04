@@ -98,14 +98,28 @@ pub enum FileTokenError {
         /// Origin of the token endpoint that issued the token.
         token_origin: String,
     },
-    /// The Data Provider at `origin` is not mapped to the submission's
+    /// A URL at `origin` is not at a location mapped to the submission's
     /// tenant (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`), so HFS does not spend its
-    /// outbound client identity there on that tenant's behalf.
+    /// outbound client identity, or a token obtained with it, there on that
+    /// tenant's behalf.
     UnboundProvider {
-        /// The metadata URL or token endpoint, reduced to its origin.
+        /// The metadata URL, the token endpoint or the request's
+        /// destination, reduced to its origin.
         origin: String,
         /// The tenant the submission belongs to.
         tenant: String,
+    },
+    /// A URL is at a Data Provider location the operator restricted to
+    /// listed clients (`HFS_BULK_SUBMIT_PROVIDER_CLIENTS`, #3249), and the
+    /// client that owns the submission is not one of them, so HFS does not
+    /// spend its outbound client identity there on that client's behalf.
+    UnboundClient {
+        /// The restricted location: an origin, or an origin and a path
+        /// prefix.
+        location: String,
+        /// The submission's recorded owner (the token `sub` of the client
+        /// that kicked it off); `None` when no owner is recorded.
+        client: Option<String>,
     },
     /// Discovery or the token request did not yield a token.
     Unavailable(String),
@@ -130,6 +144,23 @@ impl std::fmt::Display for FileTokenError {
                 f,
                 "{origin} is not a Data Provider of tenant '{tenant}': map it in \
                  HFS_BULK_SUBMIT_PROVIDER_TENANTS ({origin}={tenant})"
+            ),
+            Self::UnboundClient {
+                location,
+                client: Some(client),
+            } => write!(
+                f,
+                "{location} admits only the clients listed for it in \
+                 HFS_BULK_SUBMIT_PROVIDER_CLIENTS, and client '{client}', which owns the \
+                 submission, is not one of them ({location}={client})"
+            ),
+            Self::UnboundClient {
+                location,
+                client: None,
+            } => write!(
+                f,
+                "{location} admits only the clients listed for it in \
+                 HFS_BULK_SUBMIT_PROVIDER_CLIENTS, and the submission has no recorded owner"
             ),
             Self::Unavailable(reason) => write!(f, "no token could be obtained: {reason}"),
         }
@@ -156,10 +187,15 @@ pub trait FileTokenProvider: Send + Sync {
     /// travel to a host the submitter chose. `tenant` is the tenant the
     /// submission belongs to: HFS uses its outbound identity only at a
     /// provider the operator mapped to that tenant, and a token obtained for
-    /// one tenant is never served to another.
+    /// one tenant is never served to another. `owner` is the submission's
+    /// recorded owner, the token `sub` of the client that kicked it off
+    /// (`None` when none is recorded): at a provider location the operator
+    /// restricted to listed clients, HFS uses its identity only for a listed
+    /// owner (#3249).
     async fn token(
         &self,
         tenant: &TenantId,
+        owner: Option<&str>,
         oauth_metadata_urls: &[String],
         scope: &str,
         destination: &str,
@@ -177,11 +213,12 @@ pub trait SubmitInputFetcher: Send + Sync {
     /// lists, so implementations decrypt the response before parsing it.
     ///
     /// `tenant` is the tenant the submission belongs to, the one any token
-    /// is obtained for (see [`FileTokenProvider::token`]); the same holds for
-    /// the other methods.
+    /// is obtained for, and `owner` the client that owns the submission (see
+    /// [`FileTokenProvider::token`]); the same holds for the other methods.
     async fn fetch_manifest(
         &self,
         tenant: &TenantId,
+        owner: Option<&str>,
         url: &str,
         request_headers: &[(String, String)],
         oauth_metadata_urls: &[String],
@@ -198,9 +235,11 @@ pub trait SubmitInputFetcher: Send + Sync {
     /// and transparently decompress, and — when `requires_access_token` is true —
     /// attach a read-scoped bearer token. `encryption_key` carries the
     /// `fileEncryptionKey` descriptor for JWE-encrypted files.
+    #[allow(clippy::too_many_arguments)]
     async fn open_file_stream(
         &self,
         tenant: &TenantId,
+        owner: Option<&str>,
         url: &str,
         request_headers: &[(String, String)],
         requires_access_token: bool,
@@ -221,6 +260,7 @@ pub trait SubmitInputFetcher: Send + Sync {
     async fn file_size(
         &self,
         _tenant: &TenantId,
+        _owner: Option<&str>,
         _url: &str,
         _request_headers: &[(String, String)],
         _requires_access_token: bool,

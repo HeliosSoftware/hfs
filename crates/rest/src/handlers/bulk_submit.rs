@@ -31,7 +31,8 @@ use helios_persistence::core::{
 use serde_json::{Value, json};
 
 use super::bulk_common::{first_value, parse_query_pairs};
-use crate::bulk_submit_oauth::{ProviderTenants, TrustedProviders};
+use crate::bulk_submit_oauth::{ProviderClients, ProviderTenants, TrustedProviders};
+use crate::bulk_submit_submitters::SubmitterClients;
 use crate::config::BulkSubmitConfig;
 use crate::error::{RestError, RestResult};
 use crate::extractors::{PeerIp, TenantExtractor};
@@ -444,24 +445,107 @@ fn check_sources(req: &SubmitRequest, cfg: &BulkSubmitConfig) -> RestResult<()> 
 /// tenant (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`), before anything is stored.
 /// HFS presents that identity only for an `oauthMetadataUrl` and only with
 /// outbound OAuth configured, so a kick-off without either is not checked.
-/// The worker checks the token endpoint the metadata names again.
+/// With both, the `manifestUrl` is fetched with the token obtained there, so
+/// it must be at a location mapped to the tenant as well. The worker checks
+/// again, and also checks the token endpoint the metadata names and every
+/// manifest output URL.
 fn check_provider_tenants(
     req: &SubmitRequest,
     cfg: &BulkSubmitConfig,
     tenant_id: &str,
 ) -> RestResult<()> {
-    if !cfg.outbound_oauth_configured() {
+    if !cfg.outbound_oauth_configured() || req.oauth_metadata_urls.is_empty() {
         return Ok(());
     }
     let bindings = ProviderTenants::parse(&cfg.provider_tenants).unwrap_or_default();
-    for url in &req.oauth_metadata_urls {
+    let named = req
+        .oauth_metadata_urls
+        .iter()
+        .map(|url| ("oauthMetadataUrl", url))
+        .chain(req.manifest_url.iter().map(|url| ("manifestUrl", url)));
+    for (parameter, url) in named {
         if let Some(reason) = bindings.refusal(url, tenant_id) {
             return Err(RestError::Forbidden {
-                message: format!("`oauthMetadataUrl` {} {reason}", redact_url(url)),
+                message: format!("`{parameter}` {} {reason}", redact_url(url)),
             });
         }
     }
     Ok(())
+}
+
+/// Refuses a kick-off that would have HFS present its outbound client
+/// identity, on behalf of a client the operator has not listed, at a Data
+/// Provider location restricted to listed clients
+/// (`HFS_BULK_SUBMIT_PROVIDER_CLIENTS`, #3249), before anything is stored.
+/// Checked under the same conditions and for the same URLs as
+/// [`check_provider_tenants`]. The client is the token `sub`, the identity
+/// recorded as the submission's owner; with authentication disabled there is
+/// none, and a restricted location admits no kick-off. The worker checks
+/// again against the owner recorded on the submission, for the token
+/// endpoint and every manifest output URL too.
+fn check_provider_clients(
+    req: &SubmitRequest,
+    cfg: &BulkSubmitConfig,
+    principal: Option<&Principal>,
+) -> RestResult<()> {
+    if !cfg.outbound_oauth_configured()
+        || req.oauth_metadata_urls.is_empty()
+        || cfg.provider_clients.is_empty()
+    {
+        return Ok(());
+    }
+    let clients =
+        ProviderClients::parse(&cfg.provider_clients).map_err(|e| RestError::InternalError {
+            message: format!("HFS_BULK_SUBMIT_PROVIDER_CLIENTS is invalid: {e}"),
+        })?;
+    let client = principal.map(|p| p.subject.as_str());
+    let named = req
+        .oauth_metadata_urls
+        .iter()
+        .map(|url| ("oauthMetadataUrl", url))
+        .chain(req.manifest_url.iter().map(|url| ("manifestUrl", url)));
+    for (parameter, url) in named {
+        if let Some(reason) = clients.refusal(url, client) {
+            return Err(RestError::Forbidden {
+                message: format!("`{parameter}` {} {reason}", redact_url(url)),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a kick-off or status kick-off that names a submitter Identifier
+/// its authenticated client is not mapped to (`HFS_BULK_SUBMIT_SUBMITTERS`,
+/// #2701), before any submission is looked up or created, so a key cannot be
+/// claimed in advance and the answer says nothing about whether it exists.
+/// Not checked when no mapping is configured or authentication is disabled.
+fn check_submitter_client(
+    cfg: &BulkSubmitConfig,
+    principal: Option<&Principal>,
+    system: Option<&str>,
+    value: &str,
+) -> RestResult<()> {
+    let Some(principal) = principal else {
+        return Ok(());
+    };
+    if cfg.submitters.is_empty() {
+        return Ok(());
+    }
+    let clients =
+        SubmitterClients::parse(&cfg.submitters).map_err(|e| RestError::InternalError {
+            message: format!("HFS_BULK_SUBMIT_SUBMITTERS is invalid: {e}"),
+        })?;
+    if clients.permits(&principal.subject, system, value) {
+        return Ok(());
+    }
+    let identifier = format!("{}|{value}", system.unwrap_or(""));
+    Err(RestError::Forbidden {
+        message: format!(
+            "client '{}' may not use submitter '{identifier}': the server operator maps \
+             clients to submitter Identifiers in HFS_BULK_SUBMIT_SUBMITTERS ({}={identifier})",
+            principal.subject, principal.subject
+        ),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -750,8 +834,15 @@ where
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|e| bad_request(format!("invalid Parameters JSON: {e}")))?;
     let req = parse_submit_request(&body)?;
+    check_submitter_client(
+        cfg,
+        principal.as_ref(),
+        req.submitter_system.as_deref(),
+        &req.submitter_value,
+    )?;
     check_sources(&req, cfg)?;
     check_provider_tenants(&req, cfg, tenant.tenant_id())?;
+    check_provider_clients(&req, cfg, principal.as_ref())?;
 
     validate_import_directives(&req.import_directives, strict)?;
 
@@ -973,8 +1064,12 @@ where
         .map_err(|e| bad_request(format!("failed to read request body: {e}")))?;
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|e| bad_request(format!("invalid Parameters JSON: {e}")))?;
-    let req = parse_status_request(&body)?;
-    let sub_id = SubmissionId::new(req.0, req.1);
+    let (system, value, submission_id) = parse_status_request(&body)?;
+    check_submitter_client(cfg, principal.as_ref(), system.as_deref(), &value)?;
+    let sub_id = SubmissionId::new(
+        format!("{}|{value}", system.as_deref().unwrap_or("")),
+        submission_id,
+    );
     let ctx = tenant.context();
 
     jobs.get_submission_status(ctx, &sub_id)
@@ -1000,8 +1095,9 @@ where
         })
 }
 
-/// Parses a `$bulk-submit-status` body into `(submitter_key, submissionId)`.
-fn parse_status_request(body: &Value) -> RestResult<(String, String)> {
+/// Parses a `$bulk-submit-status` body into
+/// `(submitter.system, submitter.value, submissionId)`.
+fn parse_status_request(body: &Value) -> RestResult<(Option<String>, String, String)> {
     let params = body
         .get("parameter")
         .and_then(|p| p.as_array())
@@ -1036,10 +1132,7 @@ fn parse_status_request(body: &Value) -> RestResult<(String, String)> {
     }
     let value = value.ok_or_else(|| bad_request("submitter.value is required"))?;
     let submission_id = submission_id.ok_or_else(|| bad_request("submissionId is required"))?;
-    Ok((
-        format!("{}|{}", system.as_deref().unwrap_or(""), value),
-        submission_id,
-    ))
+    Ok((system, value, submission_id))
 }
 
 /// Parses the 1-based `?page=N` status-manifest page selector; absent → page 1.
@@ -1924,7 +2017,10 @@ mod tests {
         assert!(!err.contains("secret123"), "{err}");
         assert!(!err.contains("  "), "one sentence, single-spaced: {err}");
 
-        let mapped = outbound(&["https://auth.example=t1|t2"]);
+        let mapped = outbound(&[
+            "https://auth.example=t1|t2",
+            "https://provider.example=t1|t2",
+        ]);
         assert_eq!(refusal(&mapped, "t1"), None);
         assert_eq!(refusal(&mapped, "t2"), None);
         let err = refusal(&mapped, "t3").expect("another tenant is refused");
@@ -1933,8 +2029,73 @@ mod tests {
         let elsewhere = outbound(&["https://provider.example=t1"]);
         assert!(
             refusal(&elsewhere, "t1").is_some(),
-            "the metadata origin is the one that must be mapped"
+            "the metadata origin must be mapped"
         );
+    }
+
+    #[test]
+    fn test_check_provider_tenants_refuses_a_manifest_at_another_tenants_provider() {
+        let request = |manifest_url: &str, with_metadata: bool| {
+            let mut parameter = vec![
+                json!({"name": "submitter", "valueIdentifier": {"system": "http://ehr", "value": "ehr-1"}}),
+                json!({"name": "submissionId", "valueString": "s1"}),
+                json!({"name": "manifestUrl", "valueUrl": manifest_url}),
+                json!({"name": "fhirBaseUrl", "valueUrl": "https://data.example/fhir"}),
+            ];
+            if with_metadata {
+                parameter.push(json!({
+                    "name": "oauthMetadataUrl",
+                    "valueUrl": "https://auth.example/.well-known/smart-configuration"
+                }));
+            }
+            parse_submit_request(&json!({"resourceType": "Parameters", "parameter": parameter}))
+                .expect("valid")
+        };
+        let cfg = |bindings: &[&str]| BulkSubmitConfig {
+            client_id: Some("hfs".to_string()),
+            private_key: Some("pem".to_string()),
+            provider_tenants: bindings.iter().map(|s| s.to_string()).collect(),
+            ..BulkSubmitConfig::default()
+        };
+        let refusal = |req: &SubmitRequest, cfg: &BulkSubmitConfig, tenant: &str| {
+            match check_provider_tenants(req, cfg, tenant) {
+                Ok(()) => None,
+                Err(RestError::Forbidden { message }) => Some(message),
+                Err(other) => panic!("expected a 403, got {other:?}"),
+            }
+        };
+
+        // One authorization server issues tokens for both tenants' providers;
+        // the data of `ty`'s provider is on its own origin.
+        let shared = cfg(&["https://auth.example=tx|ty", "https://data.example=ty"]);
+        let manifest = request(
+            "https://data.example/bulk/manifest.json?sig=secret123",
+            true,
+        );
+        assert_eq!(refusal(&manifest, &shared, "ty"), None);
+        let err = refusal(&manifest, &shared, "tx").expect("tx is not mapped to the data origin");
+        assert!(err.contains("`manifestUrl`"), "{err}");
+        assert!(err.contains("https://data.example"), "{err}");
+        assert!(err.contains("'tx'"), "{err}");
+        assert!(err.contains("HFS_BULK_SUBMIT_PROVIDER_TENANTS"), "{err}");
+        assert!(!err.contains("secret123"), "{err}");
+
+        // Providers that share one origin are told apart by path.
+        let by_path = cfg(&[
+            "https://auth.example=tx|ty",
+            "https://data.example/org-a=tx",
+            "https://data.example/org-b=ty",
+        ]);
+        let org_b = request("https://data.example/org-b/manifest.json", true);
+        assert_eq!(refusal(&org_b, &by_path, "ty"), None);
+        assert!(refusal(&org_b, &by_path, "tx").is_some());
+        let org_a = request("https://data.example/org-a/manifest.json", true);
+        assert_eq!(refusal(&org_a, &by_path, "tx"), None);
+
+        // Without an oauthMetadataUrl no token is obtained, so the manifest
+        // is fetched anonymously and the mapping does not apply.
+        let anonymous = request("https://data.example/bulk/manifest.json", false);
+        assert_eq!(refusal(&anonymous, &shared, "tx"), None);
     }
 
     #[test]
@@ -2176,6 +2337,146 @@ mod tests {
             custom_claims: serde_json::Map::new(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_check_provider_clients_refuses_an_unlisted_client_at_a_restricted_location() {
+        let request = |manifest_url: &str, with_metadata: bool| {
+            let mut parameter = vec![
+                json!({"name": "submitter", "valueIdentifier": {"system": "http://ehr", "value": "ehr-1"}}),
+                json!({"name": "submissionId", "valueString": "s1"}),
+                json!({"name": "manifestUrl", "valueUrl": manifest_url}),
+                json!({"name": "fhirBaseUrl", "valueUrl": "https://ehr.example/fhir"}),
+            ];
+            if with_metadata {
+                parameter.push(json!({
+                    "name": "oauthMetadataUrl",
+                    "valueUrl": "https://ehr.example/oauth/.well-known/smart-configuration"
+                }));
+            }
+            parse_submit_request(&json!({"resourceType": "Parameters", "parameter": parameter}))
+                .expect("valid")
+        };
+        let cfg = |outbound: bool, clients: &[&str]| BulkSubmitConfig {
+            client_id: outbound.then(|| "hfs".to_string()),
+            private_key: outbound.then(|| "pem".to_string()),
+            provider_tenants: vec!["https://ehr.example=t1".to_string()],
+            provider_clients: clients.iter().map(|s| s.to_string()).collect(),
+            ..BulkSubmitConfig::default()
+        };
+        let refusal = |req: &SubmitRequest, cfg: &BulkSubmitConfig, client: Option<&str>| {
+            let principal = client.map(|subject| principal_with("system/bulk-submit", subject));
+            match check_provider_clients(req, cfg, principal.as_ref()) {
+                Ok(()) => None,
+                Err(RestError::Forbidden { message }) => Some(message),
+                Err(other) => panic!("expected a 403, got {other:?}"),
+            }
+        };
+        let restricted = cfg(true, &["https://ehr.example/org-a=client-a"]);
+        let org_a = request(
+            "https://ehr.example/org-a/manifest.json?sig=secret123",
+            true,
+        );
+        let org_b = request("https://ehr.example/org-b/manifest.json", true);
+
+        assert_eq!(refusal(&org_a, &restricted, Some("client-a")), None);
+        let err = refusal(&org_a, &restricted, Some("client-b")).expect("unlisted client");
+        assert!(err.contains("manifestUrl"), "{err}");
+        assert!(err.contains("https://ehr.example/org-a"), "{err}");
+        assert!(err.contains("'client-b'"), "{err}");
+        assert!(err.contains("HFS_BULK_SUBMIT_PROVIDER_CLIENTS"), "{err}");
+        assert!(!err.contains("secret123"), "{err}");
+        assert!(!err.contains("  "), "one sentence, single-spaced: {err}");
+        let err = refusal(&org_a, &restricted, None).expect("no principal matches");
+        assert!(err.contains("no authenticated client"), "{err}");
+
+        assert_eq!(
+            refusal(&org_b, &restricted, Some("client-b")),
+            None,
+            "a location not listed is not restricted"
+        );
+        assert_eq!(refusal(&org_b, &restricted, None), None);
+
+        let metadata_restricted = cfg(true, &["https://ehr.example/oauth=client-a"]);
+        let err = refusal(&org_b, &metadata_restricted, Some("client-b"))
+            .expect("the metadata location is restricted");
+        assert!(err.contains("oauthMetadataUrl"), "{err}");
+
+        assert_eq!(
+            refusal(
+                &request("https://ehr.example/org-a/m.json", false),
+                &restricted,
+                Some("client-b")
+            ),
+            None,
+            "without an oauthMetadataUrl HFS presents no identity"
+        );
+        assert_eq!(
+            refusal(
+                &org_a,
+                &cfg(false, &["https://ehr.example/org-a=client-a"]),
+                Some("client-b")
+            ),
+            None,
+            "without outbound OAuth HFS presents no identity"
+        );
+        assert_eq!(refusal(&org_a, &cfg(true, &[]), Some("client-b")), None);
+    }
+
+    #[test]
+    fn test_check_submitter_client_binds_submitters_to_clients() {
+        let mapped = BulkSubmitConfig {
+            submitters: vec![
+                "client-a=http://ehr|ehr-1".to_string(),
+                "client-b=|lab".to_string(),
+            ],
+            ..BulkSubmitConfig::default()
+        };
+        let a = principal_with("system/bulk-submit", "client-a");
+        let b = principal_with("system/bulk-submit", "client-b");
+        let c = principal_with("system/bulk-submit", "client-c");
+        let wildcard = principal_with("system/*.cruds", "operator");
+        let refusal =
+            |cfg: &BulkSubmitConfig, p: Option<&Principal>, system: Option<&str>, value: &str| {
+                match check_submitter_client(cfg, p, system, value) {
+                    Ok(()) => None,
+                    Err(RestError::Forbidden { message }) => Some(message),
+                    Err(other) => panic!("expected a 403, got {other:?}"),
+                }
+            };
+
+        assert_eq!(
+            refusal(&mapped, Some(&a), Some("http://ehr"), "ehr-1"),
+            None
+        );
+        assert_eq!(refusal(&mapped, Some(&b), None, "lab"), None);
+        assert_eq!(refusal(&mapped, Some(&b), Some(""), "lab"), None);
+
+        let err = refusal(&mapped, Some(&b), Some("http://ehr"), "ehr-1")
+            .expect("a client mapped to another submitter is refused");
+        assert!(err.contains("'client-b'"), "{err}");
+        assert!(err.contains("http://ehr|ehr-1"), "{err}");
+        assert!(err.contains("HFS_BULK_SUBMIT_SUBMITTERS"), "{err}");
+        assert!(
+            refusal(&mapped, Some(&c), Some("http://ehr"), "ehr-1").is_some(),
+            "an unmapped client is refused"
+        );
+        assert!(
+            refusal(&mapped, Some(&wildcard), Some("http://ehr"), "ehr-1").is_some(),
+            "a system wildcard is not a mapping"
+        );
+
+        let unmapped = BulkSubmitConfig::default();
+        assert_eq!(
+            refusal(&unmapped, Some(&c), Some("http://ehr"), "ehr-1"),
+            None,
+            "no mapping binds no submitter"
+        );
+        assert_eq!(
+            refusal(&mapped, None, Some("http://ehr"), "ehr-1"),
+            None,
+            "authentication disabled"
+        );
     }
 
     #[test]

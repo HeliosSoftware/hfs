@@ -153,6 +153,7 @@ pub mod bulk_export_auth;
 mod bulk_submit_egress;
 pub mod bulk_submit_fetcher;
 pub mod bulk_submit_oauth;
+pub mod bulk_submit_submitters;
 pub mod chain_access;
 pub mod config;
 mod dashboard;
