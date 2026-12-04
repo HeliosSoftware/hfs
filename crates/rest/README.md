@@ -414,6 +414,9 @@ them, and exposes results through a status manifest.
 - **Scope**: every surface requires the `system/bulk-submit` SMART scope when auth is
   enabled; status, cancel and file surfaces, and a kick-off or status kick-off that
   names an existing submission, also enforce submission ownership.
+- **Submitter binding**: with `HFS_BULK_SUBMIT_SUBMITTERS` set, a kick-off or status
+  kick-off may name only a submitter Identifier mapped to its client; see
+  [Binding submitters to clients](#binding-submitters-to-clients).
 - **Poll pacing**: an in-progress poll advertises `Retry-After`
   (`HFS_BULK_SUBMIT_RETRY_AFTER`). While the submission is still pre-ingest — queued,
   reading the remote manifest, sizing or downloading files — the shorter
@@ -526,6 +529,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` | *(none)* | Comma-separated origins (`scheme://host[:port]`) trusted as Data Providers. Unset, `$bulk-submit` fetches from any public origin the submitter names (see `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`), a file-retrieval token is sent only to the origin of the token endpoint that issued it, and the HTTP status, transport error or body detail (a manifest parse error, a failed decryption, a body above its ceiling) of a failed fetch stays in the server log rather than in the submitter's error artifact. A body that is not a JSON object with an `output` array is not a manifest and fails the manifest instead of completing it empty. Set, the `manifestUrl`, the `oauthMetadataUrl`, the token endpoint it names, every manifest output URL and every redirect must be at listed origins (the token endpoint's own origin always qualifies as a token destination); a kick-off naming another origin is refused with `400`, and fetch failures then carry their detail. An entry with a path, query or fragment fails startup. The web UI's Import page presents the server's bulk-submit client assertion only to token endpoints at listed origins; unset, its backend-services authentication is refused. |
 | `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS` | `false` | With no `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` listed, lets `$bulk-submit` reach loopback, private, link-local and shared addresses. Off, a kick-off naming such an address literally is `400`, and a fetch whose host resolves only to such addresses fails. For local development and CI fixtures; list an internal provider's origin in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` instead. No effect when that list is set. |
 | `HFS_BULK_SUBMIT_PROVIDER_TENANTS` | *(none)* | Comma-separated `location=tenant1|tenant2` entries: the Data Provider locations each tenant may have HFS fetch from with its outbound client identity. A location is an origin (`scheme://host[:port]`), or an origin and a path prefix (`https://ehr.example/org-a`, matched by whole path segments) when several providers share one origin. The `oauthMetadataUrl`, the token endpoint it names, the `manifestUrl` and every manifest output URL must each be at a location mapped to the submission's tenant, so a provider whose authorization server and data are at different locations is listed under each, and a mapping to an authorization server that several providers share grants nothing at their data locations. With `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set, a kick-off naming an `oauthMetadataUrl` is refused with `403` when that URL or the `manifestUrl` is not at a location mapped to its tenant, and the worker refuses the token request the same way for each URL it fetches; unset maps no provider, so every such kick-off is refused (**breaking change**, see below). Tokens are cached per tenant. An entry that is not `location=tenant`, or whose location has a query, a fragment or a percent-encoded slash, fails startup. No effect without outbound OAuth. |
+| `HFS_BULK_SUBMIT_SUBMITTERS` | *(none)* | Comma-separated `client=system\|value` entries: the submitter Identifiers each authenticated client may use. The client is the access token's `sub`; list a client once per Identifier. Set, a `$bulk-submit` or `$bulk-submit-status` kick-off whose `submitter` the client is not mapped to is refused with `403` before any submission is looked up or created (#2701). Unset, any `system/bulk-submit` client may name any submitter, as before, and the server warns at startup when authentication is on. A malformed entry fails startup. No effect with authentication disabled. See [Binding submitters to clients](#binding-submitters-to-clients). |
 | `HFS_BULK_SUBMIT_DECRYPTION_KEY` | *(none)* | P-256/P-384 private key(s) for `ECDH-ES*` JWE key management — PEM (PKCS#8/SEC1) or a JWK / JWK Set. |
 
 ##### `$bulk-submit` indexing mode per storage backend
@@ -676,6 +680,52 @@ can pick the matching key from the set. Two limits:
 - One key is published, so there is no overlap window in which an old and a
   new key are both served.
 
+#### Binding submitters to clients
+
+A submission is keyed on the `submitter` Identifier and the `submissionId` in
+the kick-off body, and the first client to kick off a key owns it. Both values
+are chosen by the client, so without a binding a second `system/bulk-submit`
+client of the same tenant can name a Data Provider's submitter and claim its
+`submissionId` first; the real provider then gets `404` for its own key (#2701).
+`HFS_BULK_SUBMIT_SUBMITTERS` maps each client to the submitter Identifiers it
+may use:
+
+```bash
+HFS_BULK_SUBMIT_SUBMITTERS="ehr-client=http://ehr.example.org|ehr-1,ehr-client=http://ehr.example.org|ehr-2,lab-client=|lab"
+```
+
+- **Entries** are comma-separated `client=system|value`. A client that uses
+  several submitters is listed once per Identifier. Whitespace around an entry,
+  the client, the system or the value is ignored.
+- **The client** is the access token's `sub` claim, compared byte for byte. It
+  is the identity HFS records as the owner of the submissions it creates, so
+  the client that may name a submitter is the one that owns its submissions.
+  For a SMART Backend Services (`client_credentials`) token the `sub` is the
+  client: on many authorization servers (Okta among them) it is the
+  `client_id`, on Keycloak the
+  client's service-account user id, on Microsoft Entra ID the service
+  principal's object id. Read it from a token the client obtained. A token
+  issued to a signed-in user (the web UI's Import page submitting to this
+  server) carries the user's `sub`, so map that user.
+- **The Identifier** is split at the first `|`: the system before it, the value
+  after it, so a value may contain `|` but not `,`. A kick-off's `submitter`
+  matches when its `system` and `value` are equal to the entry's, byte for byte
+  (no URL normalisation, no case folding). `client=|value` matches a `submitter`
+  with no `system`, or an empty one. There are no wildcards.
+- **Enforcement**: a `$bulk-submit` or `$bulk-submit-status` kick-off whose
+  client is not mapped to the `submitter` it names is refused with `403` and an
+  OperationOutcome naming the client and the entry to add. The check runs
+  before any submission is looked up or created, so a refused client cannot
+  claim a key and learns nothing about whether it exists. It applies to every
+  client, a system wildcard scope included. The poll, cancel and file URLs name
+  no submitter; they stay limited to the submission's owner.
+- **Unset** (the default), any `system/bulk-submit` client may name any
+  submitter, as before, and with authentication enabled the server logs a
+  warning at startup that submitters are not bound to clients. With
+  authentication disabled there is no client to bind, so the setting has no
+  effect, and the server warns if it is set.
+- A malformed entry (no `=`, no client, no `|`, or no value) fails startup.
+
 #### Encrypted submissions (`fileEncryptionKey`)
 
 JWE decryption is built unconditionally — the old `bulk-submit-jwe` feature is a
@@ -768,6 +818,9 @@ which subject failed without parsing the message.
 | `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` | `1000000` | MongoDB and S3 only: maximum rows materialized per SQL Query dependency (a `depends-on` ViewDefinition or SQL View). There each dependency is materialized before the query's `WHERE` runs; one that produces more fails the request with a `422` naming it (narrow the view with its own `where`, or raise this limit). Not used on SQLite and PostgreSQL, which run the query inside the primary database and materialize nothing |
 | `HFS_SOF_SQLQUERY_MAX_VDS` | `16` | Maximum nodes in a SQL Query's resolved dependency graph: every ViewDefinition and SQL View Library reached, not just the direct `depends-on` entries. Resolution stops with a `422` at the first node past this limit, before any further dependency is fetched. A Library may also declare at most 4 × this many `depends-on` entries (64 by default). |
 | `HFS_SOF_SQLQUERY_TIMEOUT_SECS` | `30` | Timeout, seconds, for a SQL Query. On SQLite and PostgreSQL the query is one statement in the primary database and this bounds it (on PostgreSQL as `SET LOCAL statement_timeout`, so `HFS_PG_STATEMENT_TIMEOUT_MS` does not cut it short). On MongoDB and S3 it bounds each step: the query's own SQL, each SQL View's, and the materialization of each ViewDefinition it depends on; a `$sql-export` job there bounds each statement but not the read of a dependency as a whole. Exceeding it answers `504` with code `timeout` |
+| `HFS_SOF_MATERIALIZED_VIEWS` | `true` | PostgreSQL only. Keep a stored copy ("materialized view") of every stored ViewDefinition's rows, which a SQL Query (`$sql-run`, `$sql-export`) reads in place of compiling the view over the JSON documents. Triggers on `resources` keep each copy current inside the writing transaction, so a query never sees a copy that is behind; a `$bulk-submit` load skips that and the copies of the loaded types are rebuilt once the load has been quiet for 10 seconds (queries compile those views live until then). `false` removes the triggers and tables at startup. |
+| `HFS_SOF_MATERIALIZED_VIEWS_INTERVAL_SECS` | `5` | PostgreSQL only. Seconds between passes that build the copy of a new or changed ViewDefinition, rebuild after a bulk load, retry a failed copy and drop the copy of a deleted one. Writing a ViewDefinition starts a pass at once, whatever the interval. |
+| `HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS` | `15` | PostgreSQL only. How many seconds after a ViewDefinition was written a SQL Query that reads it waits for its copy instead of compiling the view at once, so a query sent right after the `POST` or `PUT` reads the finished copy. A query that comes later, or whose copy is not built by then, compiles the view. `0` never waits; at most half of `HFS_REQUEST_TIMEOUT` is used. |
 | `HFS_SOF_RUNNER_HEADER` | `false` | Add an `X-HFS-Runner` response header naming the runner that served a `$sql-run` ViewDefinition request (`sqlite-indb`, `postgres-indb`, `in-process`). Off by default: it discloses the storage backend; turn it on for debugging. |
 | `HFS_EXPORT_SINK` | `fs` | Output sink for finished shards: `fs` (local filesystem) or `s3`. Any other value fails startup, and `s3` fails startup on a build without the `s3` feature. Not checked when `HFS_SOF_ENABLED=false`. |
 | `HFS_EXPORT_DIR` | `./exports` | Root directory for the `fs` sink. Job directories and output files are created owner-only (`0700` / `0600`) on Unix. |

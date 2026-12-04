@@ -994,6 +994,13 @@ pub struct BulkSubmitConfig {
     /// attaches a token only for URLs at such locations; empty maps no
     /// provider. See [`crate::bulk_submit_oauth::ProviderTenants`].
     pub provider_tenants: Vec<String>,
+    /// The submitter Identifiers each authenticated client (token `sub`) may
+    /// use, as `client=system|value` entries (`HFS_BULK_SUBMIT_SUBMITTERS`,
+    /// comma-separated). Set, a kick-off or status kick-off naming a
+    /// submitter its client is not mapped to is refused with `403`; empty
+    /// binds no submitter to a client (#2701). See
+    /// [`crate::bulk_submit_submitters::SubmitterClients`].
+    pub submitters: Vec<String>,
     /// `Retry-After` (seconds) advertised on an in-progress status poll once
     /// ingestion is under way.
     pub retry_after_secs: u64,
@@ -1063,6 +1070,7 @@ impl fmt::Debug for BulkSubmitConfig {
             trusted_providers,
             allow_private_networks,
             provider_tenants,
+            submitters,
             retry_after_secs,
             pre_ingest_retry_after_secs,
             manifest_page_size,
@@ -1118,6 +1126,7 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("trusted_providers", trusted_providers)
             .field("allow_private_networks", allow_private_networks)
             .field("provider_tenants", provider_tenants)
+            .field("submitters", submitters)
             .field("retry_after_secs", retry_after_secs)
             .field("pre_ingest_retry_after_secs", pre_ingest_retry_after_secs)
             .field("manifest_page_size", manifest_page_size)
@@ -1173,6 +1182,7 @@ impl Default for BulkSubmitConfig {
             trusted_providers: Vec::new(),
             allow_private_networks: false,
             provider_tenants: Vec::new(),
+            submitters: Vec::new(),
             retry_after_secs: 120,
             pre_ingest_retry_after_secs: 10,
             manifest_page_size: 1000,
@@ -1380,6 +1390,16 @@ impl BulkSubmitConfig {
                         .collect()
                 })
                 .unwrap_or(d.provider_tenants),
+            submitters: env
+                .string("HFS_BULK_SUBMIT_SUBMITTERS")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or(d.submitters),
             retry_after_secs: env.u64("HFS_BULK_SUBMIT_RETRY_AFTER", d.retry_after_secs),
             pre_ingest_retry_after_secs: env.u64(
                 "HFS_BULK_SUBMIT_PRE_INGEST_RETRY_AFTER",
@@ -1509,6 +1529,9 @@ impl BulkSubmitConfig {
         }
         if let Err(e) = crate::bulk_submit_oauth::ProviderTenants::parse(&self.provider_tenants) {
             errors.push(format!("HFS_BULK_SUBMIT_PROVIDER_TENANTS is invalid: {e}"));
+        }
+        if let Err(e) = crate::bulk_submit_submitters::SubmitterClients::parse(&self.submitters) {
+            errors.push(format!("HFS_BULK_SUBMIT_SUBMITTERS is invalid: {e}"));
         }
         if errors.is_empty() {
             Ok(())
@@ -2126,6 +2149,46 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_SOF_SQLQUERY_TIMEOUT_SECS", default_value = "30")]
     pub sof_sqlquery_timeout_secs: u64,
 
+    /// Keep a stored copy ("materialized view") of every stored
+    /// ViewDefinition's rows, which SQL Queries (`$sql-run`, `$sql-export`)
+    /// read in place of compiling the view over the JSON documents. PostgreSQL only; ignored
+    /// by the other backends. Triggers on `resources` keep each copy current
+    /// inside the writing transaction; a bulk load rebuilds them afterwards.
+    ///
+    /// `false` removes the triggers, the catalog and the tables of an earlier
+    /// run at startup, and every view is compiled on every query again.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS",
+        default_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    pub sof_materialized_views: bool,
+
+    /// Seconds between passes that make the materialized views match the
+    /// stored ViewDefinitions: build a new or changed view, rebuild after a
+    /// bulk load, retry a failed one, drop a deleted one. Writing a
+    /// ViewDefinition starts a pass at once, whatever the interval.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS_INTERVAL_SECS",
+        default_value = "5",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub sof_materialized_views_interval_secs: u64,
+
+    /// How many seconds after a ViewDefinition was written a SQL Query that
+    /// reads it waits for its materialized view, instead of compiling it
+    /// over the JSON documents at once. A query that comes later, or whose
+    /// view is not built by then, compiles it. `0` never waits; at most half
+    /// of `HFS_REQUEST_TIMEOUT` is used.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS",
+        default_value = "15"
+    )]
+    pub sof_materialized_views_wait_secs: u64,
+
     /// Add an `X-HFS-Runner` response header naming the SQL-on-FHIR runner
     /// that served a `$sql-run` ViewDefinition request (e.g. `sqlite-indb`,
     /// `postgres-indb`, `in-process`).
@@ -2259,6 +2322,9 @@ impl fmt::Debug for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd,
             sof_sqlquery_max_vds,
             sof_sqlquery_timeout_secs,
+            sof_materialized_views,
+            sof_materialized_views_interval_secs,
+            sof_materialized_views_wait_secs,
             sof_runner_header,
             terminology_server,
             multitenancy,
@@ -2386,6 +2452,15 @@ impl fmt::Debug for ServerConfig {
             )
             .field("sof_sqlquery_max_vds", sof_sqlquery_max_vds)
             .field("sof_sqlquery_timeout_secs", sof_sqlquery_timeout_secs)
+            .field("sof_materialized_views", sof_materialized_views)
+            .field(
+                "sof_materialized_views_interval_secs",
+                sof_materialized_views_interval_secs,
+            )
+            .field(
+                "sof_materialized_views_wait_secs",
+                sof_materialized_views_wait_secs,
+            )
             .field("sof_runner_header", sof_runner_header)
             .field(
                 "terminology_server",
@@ -2569,6 +2644,9 @@ impl Default for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_materialized_views: true,
+            sof_materialized_views_interval_secs: 5,
+            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
@@ -2934,6 +3012,9 @@ impl ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_materialized_views: true,
+            sof_materialized_views_interval_secs: 5,
+            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
@@ -4369,6 +4450,44 @@ mod tests {
             ..BulkSubmitConfig::default()
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn a_malformed_submitter_mapping_fails_startup() {
+        for (raw, reason) in [
+            ("client-a", "is not client=system|value"),
+            ("=http://ehr|ehr-1", "names no client"),
+            ("client-a=ehr-1", "names no submitter system|value"),
+            ("client-a=http://ehr|", "names no submitter value"),
+        ] {
+            let env = EnvSettings::from_pairs([("HFS_BULK_SUBMIT_SUBMITTERS", raw)]);
+            let error = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                error.contains("HFS_BULK_SUBMIT_SUBMITTERS is invalid") && error.contains(reason),
+                "{raw}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_submitter_mapping_is_read_as_comma_separated_entries() {
+        let env = EnvSettings::from_pairs([(
+            "HFS_BULK_SUBMIT_SUBMITTERS",
+            " client-a=http://ehr|ehr-1, client-a=http://ehr|ehr-2,,client-b=|lab ",
+        )]);
+        let config = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+            .expect("a valid configuration");
+        assert_eq!(
+            config.bulk_submit.submitters,
+            [
+                "client-a=http://ehr|ehr-1",
+                "client-a=http://ehr|ehr-2",
+                "client-b=|lab"
+            ]
+        );
+        assert!(BulkSubmitConfig::default().submitters.is_empty());
     }
 
     #[test]
