@@ -1,5 +1,5 @@
-WITH RECURSIVE rec_0(rid, node, ord_path) AS (
-  SELECT r.id AS rid, je.value AS node, printf('%010d', je.key) AS ord_path
+WITH RECURSIVE rec_0(rid, node, ord_path, depth) AS (
+  SELECT r.id AS rid, je.value AS node, printf('%010d', je.key) AS ord_path, sof_repeat_guard('rec_0', r.id, '', 0) AS depth
   FROM resources r, json_each(CASE WHEN json_type(CAST(r.data AS TEXT), '$.item') = 'array' THEN json_extract(CAST(r.data AS TEXT), '$.item') WHEN json_type(CAST(r.data AS TEXT), '$.item') IN ('object', 'array') THEN json_array(json(json_extract(CAST(r.data AS TEXT), '$.item'))) WHEN json_type(CAST(r.data AS TEXT), '$.item') IS NOT NULL THEN json_array(json_extract(CAST(r.data AS TEXT), '$.item')) ELSE '[]' END) je
   WHERE r.tenant_id = ?1
   AND r.resource_type = ?2
@@ -7,7 +7,7 @@ WITH RECURSIVE rec_0(rid, node, ord_path) AS (
   AND r.last_updated >= ?3
   AND EXISTS (SELECT 1 FROM search_index si WHERE si.tenant_id = ?1 AND si.resource_type = ?2 AND si.resource_id = r.id AND si.param_name IN (?4,?5) AND si.value_reference IN (SELECT value FROM json_each(?6)))
   UNION ALL
-  SELECT r.id AS rid, je.value AS node, printf('%010d', je.key) AS ord_path
+  SELECT r.id AS rid, je.value AS node, printf('%010d', je.key) AS ord_path, sof_repeat_guard('rec_0', r.id, '', 0) AS depth
   FROM resources r, json_each(CASE WHEN json_type(CAST(r.data AS TEXT), '$.answer.item') = 'array' THEN json_extract(CAST(r.data AS TEXT), '$.answer.item') WHEN json_type(CAST(r.data AS TEXT), '$.answer.item') IN ('object', 'array') THEN json_array(json(json_extract(CAST(r.data AS TEXT), '$.answer.item'))) WHEN json_type(CAST(r.data AS TEXT), '$.answer.item') IS NOT NULL THEN json_array(json_extract(CAST(r.data AS TEXT), '$.answer.item')) ELSE '[]' END) je
   WHERE r.tenant_id = ?1
   AND r.resource_type = ?2
@@ -15,10 +15,10 @@ WITH RECURSIVE rec_0(rid, node, ord_path) AS (
   AND r.last_updated >= ?3
   AND EXISTS (SELECT 1 FROM search_index si WHERE si.tenant_id = ?1 AND si.resource_type = ?2 AND si.resource_id = r.id AND si.param_name IN (?4,?5) AND si.value_reference IN (SELECT value FROM json_each(?6)))
   UNION ALL
-  SELECT rec_0.rid, rs0.value AS node, rec_0.ord_path || '.' || printf('%010d', rs0.key) AS ord_path
+  SELECT rec_0.rid, rs0.value AS node, rec_0.ord_path || '.' || printf('%010d', rs0.key) AS ord_path, sof_repeat_guard('rec_0', rec_0.rid, '', rec_0.depth) AS depth
   FROM rec_0, json_each(CASE WHEN json_type(rec_0.node, '$.item') = 'array' THEN json_extract(rec_0.node, '$.item') WHEN json_type(rec_0.node, '$.item') IN ('object', 'array') THEN json_array(json(json_extract(rec_0.node, '$.item'))) WHEN json_type(rec_0.node, '$.item') IS NOT NULL THEN json_array(json_extract(rec_0.node, '$.item')) ELSE '[]' END) rs0
   UNION ALL
-  SELECT rec_0.rid, rs1.value AS node, rec_0.ord_path || '.' || printf('%010d', rs1.key) AS ord_path
+  SELECT rec_0.rid, rs1.value AS node, rec_0.ord_path || '.' || printf('%010d', rs1.key) AS ord_path, sof_repeat_guard('rec_0', rec_0.rid, '', rec_0.depth) AS depth
   FROM rec_0, json_each(CASE WHEN json_type(rec_0.node, '$.answer') = 'array' THEN json_extract(rec_0.node, '$.answer') WHEN json_type(rec_0.node, '$.answer') IN ('object', 'array') THEN json_array(json(json_extract(rec_0.node, '$.answer'))) WHEN json_type(rec_0.node, '$.answer') IS NOT NULL THEN json_array(json_extract(rec_0.node, '$.answer')) ELSE '[]' END) rs0, json_each(CASE WHEN json_type(rs0.value, '$.item') = 'array' THEN json_extract(rs0.value, '$.item') WHEN json_type(rs0.value, '$.item') IN ('object', 'array') THEN json_array(json(json_extract(rs0.value, '$.item'))) WHEN json_type(rs0.value, '$.item') IS NOT NULL THEN json_array(json_extract(rs0.value, '$.item')) ELSE '[]' END) rs1
 )
 SELECT
