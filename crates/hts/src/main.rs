@@ -96,7 +96,8 @@ async fn run_server(config: HtsConfig) -> anyhow::Result<()> {
     let state = AppState::new(backend)
         .with_resource_store(resource_store)
         .with_max_expansion_size(config.max_expansion_size)
-        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling);
+        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling)
+        .with_max_search_page_bytes(config.max_search_page_bytes);
 
     let app = helios_hts::server::create_app(&config, state);
 
@@ -173,7 +174,8 @@ async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
     let state = helios_hts::state::AppState::new(backend)
         .with_resource_store_pg(resource_store)
         .with_max_expansion_size(config.max_expansion_size)
-        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling);
+        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling)
+        .with_max_search_page_bytes(config.max_search_page_bytes);
 
     let app = helios_hts::server::create_app(&config, state);
 
