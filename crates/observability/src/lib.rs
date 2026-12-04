@@ -32,6 +32,8 @@
 //!   PostgreSQL connection pools (ceiling, open, idle, waiting callers),
 //!   sampled at scrape time from sources the server registers (#1907). Only
 //!   a fixed `pool` label.
+//! - [`panics`] — answers a request whose handler panicked with `500` and an
+//!   OperationOutcome instead of a closed connection, and logs it (#3145).
 //! - [`shutdown`] — the SIGINT/SIGTERM future every server drains on.
 //! - [`redact`] — strips credentials from URLs before they reach logs or
 //!   responses (#2149).
@@ -72,6 +74,7 @@ pub mod deferred_index_metrics;
 pub mod metrics;
 pub mod middleware;
 pub mod mode;
+pub mod panics;
 pub mod pool_metrics;
 pub mod redact;
 pub mod reqlog;

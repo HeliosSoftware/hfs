@@ -7,11 +7,13 @@
 //! - [`content_type`] - Content negotiation
 //! - [`conditional`] - Conditional request headers (If-Match, etc.)
 //! - [`prefer`] - Prefer header handling
+//! - [`panics`] - Answers a panicked handler with 500 and logs it with the tenant
 //! - [`resource_type`] - Refuses paths whose type segment is not a resource type
 
 pub mod auth;
 pub mod conditional;
 pub mod content_type;
+pub mod panics;
 pub mod prefer;
 pub mod resource_type;
 pub mod tenant;
