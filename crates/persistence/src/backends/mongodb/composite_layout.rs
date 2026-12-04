@@ -22,19 +22,22 @@
 //!
 //! A tenant that holds neither marker nor a negative result is checked in the
 //! background instead (#3438): the first composite search that finds nothing
-//! keeps pair validation and starts, at most once per tenant at a time on this
-//! instance, the same coverage check a `$reindex` runs
-//! ([`MongoBackend::composite_tuple_codes_complete`]). A clean tenant gets the
-//! tenant marker through the same writes and purge re-read as the `$reindex`
-//! hook. A tenant with rows the tuple path would miss gets a negative result
-//! (`_id = "<tenant>|composite_tuple_unstamped_v2"`), so later searches do not
-//! scan again; the next `$reindex` of the tenant deletes it. The check is
-//! skipped while the recorded generation is below
-//! [`COMPOSITE_TUPLE_GENERATION`], and on a database upgraded from such a
-//! generation, which carries the block document
+//! keeps pair validation and starts the same coverage check a `$reindex` runs
+//! ([`MongoBackend::composite_tuple_codes_complete`]): at most one per tenant
+//! at a time, and one at a time on this instance (the others queue for its
+//! slot and read `search_layout` again once they get it). A clean tenant gets
+//! the tenant marker through the same writes and purge re-read as the
+//! `$reindex` hook. A tenant with rows the tuple path would miss gets a
+//! negative result (`_id = "<tenant>|composite_tuple_unstamped_v2"`), so later
+//! searches do not scan again; a `$reindex` of the tenant that completes with
+//! no error over whole types deletes it. The check is skipped while the
+//! recorded generation is below [`COMPOSITE_TUPLE_GENERATION`], and on a
+//! database upgraded from such a generation, which carries the block document
 //! `_id = "*|composite_tuple_auto_blocked"` until an operator deletes it: an
 //! instance of the older binary may still be writing rows without
-//! `tuple_code`, and only the operator knows when the last one is gone.
+//! `tuple_code`, and only the operator knows when the last one is gone. The
+//! block is read again after the check's writes, which are removed when it
+//! appeared meanwhile ([`remove_markers_written_under_the_block`]).
 //! `MongoBackendConfig::composite_tuple_auto_check` turns the check off.
 //!
 //! A marker is trusted only while the recorded `search_index` generation is at
@@ -78,10 +81,17 @@ const LAYOUT_COMPOSITE_TUPLE_UNSTAMPED: &str = "composite_tuple_unstamped_v2";
 const LAYOUT_COMPOSITE_TUPLE_AUTO_BLOCKED: &str = "composite_tuple_auto_blocked";
 const AUTO_BLOCK_ID: &str = "*|composite_tuple_auto_blocked";
 const MARKER_TTL: Duration = Duration::from_secs(30);
-/// How long a background check that could not settle the tenant (an error,
-/// an empty or purged tenant, an untrusted generation) waits before this
-/// instance tries the tenant again.
+/// How long a background check that could not settle the tenant waits
+/// before this instance tries the tenant again: an error, an empty or purged
+/// tenant, an untrusted generation, the upgrade block (found at the start or
+/// after the writes), a panic or a cancelled task.
 const COVERAGE_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+/// How many times the background check tries to delete what it wrote once
+/// it finds the upgrade block, before reporting the error.
+const BLOCK_REMOVAL_ATTEMPTS: u32 = 3;
+/// Background coverage checks that run at once on one instance: each scans a
+/// whole tenant, so the others queue rather than compete with searches.
+const MAX_CONCURRENT_COVERAGE_CHECKS: usize = 1;
 
 fn tenant_marker_id(tenant_id: &str) -> String {
     format!("{tenant_id}|{LAYOUT_COMPOSITE_TUPLE_CODE}")
@@ -167,14 +177,16 @@ pub(super) async fn drop_untrusted_tuple_markers(
             markers = deleted.deleted_count,
             "search_index was last recorded below generation {COMPOSITE_TUPLE_GENERATION}, so \
              rows without tuple_code may exist: removed the tuple_code markers; token+quantity \
-             composite searches use pair validation until `$reindex` rebuilds each tenant"
+             composite searches use pair validation until `$reindex` rebuilds each tenant or, \
+             once `{AUTO_BLOCK_ID}` is deleted, the background check marks it"
         );
     } else if recorded.is_some() {
         tracing::info!(
             recorded_generation = ?recorded,
             "token+quantity composite searches use pair validation until `$reindex` \
-             rebuilds each tenant (rows written before generation \
-             {COMPOSITE_TUPLE_GENERATION} have no tuple_code)"
+             rebuilds each tenant or, once `{AUTO_BLOCK_ID}` is deleted, the background \
+             check marks it (rows written before generation {COMPOSITE_TUPLE_GENERATION} \
+             have no tuple_code)"
         );
     }
     Ok(())
@@ -246,13 +258,25 @@ impl MarkerCache {
 }
 
 /// The background coverage checks of this instance: at most one per tenant at
-/// a time, and none for a tenant whose last check could not settle it until
-/// [`COVERAGE_RETRY_AFTER`] has passed.
-#[derive(Default)]
+/// a time, one running on the instance while the others queue for its slot
+/// ([`MAX_CONCURRENT_COVERAGE_CHECKS`]), and none for a tenant whose last
+/// check could not settle it until [`COVERAGE_RETRY_AFTER`] has passed.
 pub(super) struct CoverageChecks {
     state: parking_lot::Mutex<CoverageCheckState>,
     /// Woken each time a check ends; see [`Self::settled`].
     idle: tokio::sync::Notify,
+    /// The running slots; a claimed check waits for one before its first read.
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for CoverageChecks {
+    fn default() -> Self {
+        Self {
+            state: parking_lot::Mutex::default(),
+            idle: tokio::sync::Notify::new(),
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_COVERAGE_CHECKS)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -264,7 +288,8 @@ struct CoverageCheckState {
 impl CoverageChecks {
     /// Claims the check of `tenant_id`, or `None` when one is running or the
     /// tenant waits for its retry. The guard releases it when dropped, also
-    /// when the task panics or is cancelled.
+    /// when the task panics or is cancelled; unless the check marked it
+    /// settled, the tenant then waits [`COVERAGE_RETRY_AFTER`].
     fn begin(self: &Arc<Self>, tenant_id: &str) -> Option<CoverageCheckGuard> {
         let mut state = self.state.lock();
         if state
@@ -281,15 +306,8 @@ impl CoverageChecks {
         Some(CoverageCheckGuard {
             checks: Arc::clone(self),
             tenant_id: tenant_id.to_string(),
+            settled: false,
         })
-    }
-
-    /// Makes `tenant_id` wait [`COVERAGE_RETRY_AFTER`] before its next check.
-    fn retry_later(&self, tenant_id: &str) {
-        self.state
-            .lock()
-            .retry_at
-            .insert(tenant_id.to_string(), Instant::now() + COVERAGE_RETRY_AFTER);
     }
 
     /// Forgets the retry wait of `tenant_id` (a purge or a `$reindex` changed
@@ -320,11 +338,24 @@ impl CoverageChecks {
 struct CoverageCheckGuard {
     checks: Arc<CoverageChecks>,
     tenant_id: String,
+    /// Set when the check settled the tenant (marker, negative result, or
+    /// already recorded); otherwise the drop makes the tenant wait
+    /// [`COVERAGE_RETRY_AFTER`], also after a panic or a cancelled task.
+    settled: bool,
 }
 
 impl Drop for CoverageCheckGuard {
     fn drop(&mut self) {
-        self.checks.state.lock().running.remove(&self.tenant_id);
+        {
+            let mut state = self.checks.state.lock();
+            state.running.remove(&self.tenant_id);
+            if !self.settled {
+                state.retry_at.insert(
+                    self.tenant_id.clone(),
+                    Instant::now() + COVERAGE_RETRY_AFTER,
+                );
+            }
+        }
         self.checks.idle.notify_waiters();
     }
 }
@@ -341,8 +372,12 @@ enum CoverageCheckOutcome {
     TenantGone,
     /// The recorded generation does not trust markers.
     Untrusted(Option<i32>),
-    /// The database carries [`AUTO_BLOCK_ID`].
+    /// The database carries [`AUTO_BLOCK_ID`]: found at the start, or after
+    /// the writes, with what was written removed.
     Blocked,
+    /// `search_layout` already held the tenant marker or the negative result
+    /// when the check got its slot (another instance or a `$reindex`).
+    AlreadySettled,
 }
 
 impl MongoBackend {
@@ -404,11 +439,17 @@ impl MongoBackend {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let Some(guard) = self.composite_coverage_checks.begin(tenant_id) else {
+        let Some(mut guard) = self.composite_coverage_checks.begin(tenant_id) else {
             return;
         };
         let backend = self.clone();
         runtime.spawn(async move {
+            let Ok(_slot) = Arc::clone(&backend.composite_coverage_checks.slots)
+                .acquire_owned()
+                .await
+            else {
+                return;
+            };
             let tenant_id = guard.tenant_id.clone();
             let outcome = backend.check_composite_coverage(&tenant_id).await;
             match &outcome {
@@ -438,26 +479,34 @@ impl MongoBackend {
                     tenant_id,
                     "tuple_code coverage check skipped: `{AUTO_BLOCK_ID}` is present"
                 ),
+                Ok(CoverageCheckOutcome::AlreadySettled) => tracing::debug!(
+                    tenant_id,
+                    "tuple_code coverage check skipped: search_layout already records the tenant"
+                ),
                 Err(e) => tracing::warn!(
                     tenant_id,
                     error = %e,
                     "tuple_code coverage check failed: the tenant keeps pair validation"
                 ),
             }
-            if !matches!(
+            guard.settled = matches!(
                 outcome,
-                Ok(CoverageCheckOutcome::Marked | CoverageCheckOutcome::Unstamped(_))
-            ) {
-                backend.composite_coverage_checks.retry_later(&tenant_id);
-            }
+                Ok(CoverageCheckOutcome::Marked
+                    | CoverageCheckOutcome::Unstamped(_)
+                    | CoverageCheckOutcome::AlreadySettled)
+            );
             drop(guard);
         });
     }
 
-    /// The background check of `tenant_id`: the coverage check of a `$reindex`
-    /// over every type, then the tenant marker or the negative result, each
-    /// re-read against a concurrent tenant purge (#2310). Writes nothing under
-    /// an untrusted generation or the upgrade block.
+    /// The background check of `tenant_id`, run once it holds its slot: one
+    /// read of `search_layout` for the upgrade block and for a marker or
+    /// negative result recorded while it queued; then the coverage check of a
+    /// `$reindex` over every type, then the tenant marker or the negative
+    /// result. After the writes it reads the block again (removing them when
+    /// it appeared, [`remove_markers_written_under_the_block`]) and the
+    /// tenant's resources against a concurrent tenant purge (#2310). Writes
+    /// nothing under an untrusted generation or the upgrade block.
     async fn check_composite_coverage(
         &self,
         tenant_id: &str,
@@ -467,18 +516,21 @@ impl MongoBackend {
         if !markers_trusted(recorded) {
             return Ok(CoverageCheckOutcome::Untrusted(recorded));
         }
-        let blocked = db
-            .collection::<Document>(LAYOUT_COLLECTION)
-            .find_one(doc! { "_id": AUTO_BLOCK_ID })
-            .projection(doc! { "_id": 1 })
-            .await
-            .map_err(|e| {
-                super::storage::internal_error(format!(
-                    "Failed to read the tuple_code check block: {e}"
-                ))
-            })?;
-        if blocked.is_some() {
+        let found = read_layout_ids(
+            &db,
+            vec![
+                tenant_marker_id(tenant_id),
+                unstamped_result_id(tenant_id),
+                AUTO_BLOCK_ID.to_string(),
+            ],
+        )
+        .await?;
+        if found.contains(AUTO_BLOCK_ID) {
             return Ok(CoverageCheckOutcome::Blocked);
+        }
+        if !found.is_empty() {
+            self.composite_marker_cache.forget_tenant(tenant_id);
+            return Ok(CoverageCheckOutcome::AlreadySettled);
         }
         let mut written = Vec::new();
         let checked = self
@@ -496,9 +548,13 @@ impl MongoBackend {
             other => other,
         };
         // Also after a failed write: the documents written before it count.
+        let blocked = remove_markers_written_under_the_block(&db, tenant_id, &written).await;
         let settled = remove_markers_of_a_purged_tenant(&db, tenant_id, &written).await;
         self.composite_marker_cache.forget_tenant(tenant_id);
         let unstamped = checked?;
+        if blocked? {
+            return Ok(CoverageCheckOutcome::Blocked);
+        }
         if settled? {
             return Ok(CoverageCheckOutcome::TenantGone);
         }
@@ -516,6 +572,17 @@ impl MongoBackend {
         self.composite_coverage_checks.settled().await;
     }
 
+    /// Holds the running slot of the background coverage checks until the
+    /// permit drops. For tests: checks claimed meanwhile queue before their
+    /// first read.
+    #[doc(hidden)]
+    pub async fn hold_composite_coverage_check_slot(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.composite_coverage_checks.slots)
+            .acquire_owned()
+            .await
+            .expect("the coverage check slots are never closed")
+    }
+
     /// Records that every row of `coverage` in `tenant_id` now carries
     /// `tuple_code`, after checking it: a scope that still holds a quantity row
     /// the planner would miss (written during the `$reindex` by an older
@@ -527,9 +594,9 @@ impl MongoBackend {
     /// may be reused. [`remove_markers_of_a_purged_tenant`] settles that once
     /// the markers are written.
     ///
-    /// Any run also deletes the tenant's negative result of a background
-    /// check: the rows it found may have been rebuilt, so the next composite
-    /// search may check again.
+    /// A run that reaches this hook (no error, whole types) also deletes the
+    /// tenant's negative result of a background check: the rows it found may
+    /// have been rebuilt, so the next composite search may check again.
     pub(super) async fn record_composite_tuple_codes_complete(
         &self,
         tenant_id: &str,
@@ -730,26 +797,16 @@ async fn read_tuple_coverage(
     tenant_id: &str,
     resource_type: &str,
 ) -> StorageResult<TupleCoverage> {
-    let read_error = |e: mongodb::error::Error| {
-        super::storage::internal_error(format!("Failed to read the tuple_code markers: {e}"))
-    };
-    let mut cursor = db
-        .collection::<Document>(LAYOUT_COLLECTION)
-        .find(doc! { "_id": { "$in": [
+    let found = read_layout_ids(
+        db,
+        vec![
             tenant_marker_id(tenant_id),
             type_marker_id(tenant_id, resource_type),
             unstamped_result_id(tenant_id),
-            AUTO_BLOCK_ID,
-        ] } })
-        .projection(doc! { "_id": 1 })
-        .await
-        .map_err(read_error)?;
-    let mut found = HashSet::new();
-    while cursor.advance().await.map_err(read_error)? {
-        if let Ok(id) = cursor.current().get_str("_id") {
-            found.insert(id.to_string());
-        }
-    }
+            AUTO_BLOCK_ID.to_string(),
+        ],
+    )
+    .await?;
     Ok(match classify_layout(&found, tenant_id, resource_type) {
         LayoutFound::Marker => {
             if markers_trusted(super::schema::get_search_index_generation(db).await?) {
@@ -763,6 +820,29 @@ async fn read_tuple_coverage(
     })
 }
 
+/// Which of the `search_layout` documents `ids` exist: one read.
+async fn read_layout_ids(
+    db: &mongodb::Database,
+    ids: Vec<String>,
+) -> StorageResult<HashSet<String>> {
+    let read_error = |e: mongodb::error::Error| {
+        super::storage::internal_error(format!("Failed to read the tuple_code markers: {e}"))
+    };
+    let mut cursor = db
+        .collection::<Document>(LAYOUT_COLLECTION)
+        .find(doc! { "_id": { "$in": ids } })
+        .projection(doc! { "_id": 1 })
+        .await
+        .map_err(read_error)?;
+    let mut found = HashSet::new();
+    while cursor.advance().await.map_err(read_error)? {
+        if let Ok(id) = cursor.current().get_str("_id") {
+            found.insert(id.to_string());
+        }
+    }
+    Ok(found)
+}
+
 /// Whether `resource_type` of `tenant_id` holds a quantity row of one of the
 /// token+quantity composites `params` without `tuple_code` whose group has a
 /// token row with a code: a row the tuple path would miss. A group whose token
@@ -773,9 +853,18 @@ async fn read_tuple_coverage(
 /// `(tenant_id, resource_type, param_name)` and fetches each quantity row of
 /// those parameters to test `tuple_code` (no index can find an absent field
 /// under the partial `idx_search_composite_tuple_qty`); each unstamped row then
-/// costs one point lookup on `idx_search_composite`. So one document read per
-/// composite quantity value of the scope, once per completed `$reindex` that
-/// just rewrote every one of those rows: a fraction of the reindex itself.
+/// costs one point lookup on `idx_search_composite`, and the first one with a
+/// coded token row ends the scan. So at most one document read per composite
+/// quantity value of the scope, on two routes:
+/// * the `$reindex` hook, once per completed run that just rewrote every one
+///   of those rows: a fraction of the reindex itself;
+/// * the background check, once per tenant the planner finds unrecorded, one
+///   at a time per instance; a clean tenant is the worst case (nothing stops
+///   the scan early), and it is then marked, so the scan does not repeat
+///   until a purge or a rollback deletes the marker.
+///
+/// The aggregate carries the comment `hfs:composite_tuple_coverage_check`, so
+/// the profiler and `currentOp` name it.
 async fn has_unstamped_quantity_rows(
     db: &mongodb::Database,
     tenant_id: &str,
@@ -824,6 +913,7 @@ async fn has_unstamped_quantity_rows(
     let mut cursor = db
         .collection::<Document>(SEARCH_INDEX_COLLECTION)
         .aggregate(pipeline)
+        .comment("hfs:composite_tuple_coverage_check")
         .await
         .map_err(|e| {
             super::storage::internal_error(format!("Failed to check tuple_code coverage: {e}"))
@@ -847,7 +937,8 @@ async fn has_unstamped_quantity_rows(
 /// [`super::bulk_submit::primary_selection`]).
 ///
 /// A tenant that is simply empty loses its marker too. That only costs it the
-/// tuple path until its next `$reindex`; pair validation is correct.
+/// tuple path until its next `$reindex` or background check; pair validation
+/// is correct.
 ///
 /// Returns whether it removed them.
 async fn remove_markers_of_a_purged_tenant(
@@ -887,6 +978,90 @@ async fn remove_markers_of_a_purged_tenant(
         markers = ?written,
         "found no resource of the tenant after writing its tuple_code layout (a tenant purge \
          ran) or could not check: removed what was written"
+    );
+    present.map(|_| true)
+}
+
+/// Removes the markers and the negative result just `written` for `tenant_id`
+/// when the database now carries [`AUTO_BLOCK_ID`]: an upgrade from a
+/// generation without `tuple_code` booted while the background check ran.
+///
+/// The read comes after the writes, the shape of
+/// [`remove_markers_of_a_purged_tenant`]. The `search_index` builder
+/// ([`drop_untrusted_tuple_markers`]) and an operator both write the block
+/// before they delete markers. A re-read that misses the block ran before the
+/// block was written, so the marker write before it ran before the builder's
+/// delete of the markers, which removes it. A re-read that sees the block
+/// removes the marker here. Read on the primary with read concern `local`
+/// (see [`super::bulk_submit::primary_selection`]).
+///
+/// The proof is about markers: the builder deletes only those. A negative
+/// result written after a re-read that missed the block stays; it only keeps
+/// pair validation.
+///
+/// Returns whether it removed them; an unanswered read removes them and
+/// returns the error. The delete is tried [`BLOCK_REMOVAL_ATTEMPTS`] times,
+/// since a marker wins over the block when searches read the layout.
+async fn remove_markers_written_under_the_block(
+    db: &mongodb::Database,
+    tenant_id: &str,
+    written: &[String],
+) -> StorageResult<bool> {
+    if written.is_empty() {
+        return Ok(false);
+    }
+    let present = db
+        .collection::<Document>(LAYOUT_COLLECTION)
+        .find_one(doc! { "_id": AUTO_BLOCK_ID })
+        .projection(doc! { "_id": 1 })
+        .selection_criteria(super::bulk_submit::primary_selection())
+        .read_concern(mongodb::options::ReadConcern::local())
+        .await
+        .map_err(|e| {
+            super::storage::internal_error(format!(
+                "Failed to read the tuple_code check block before keeping the tenant's \
+                 tuple_code layout: {e}"
+            ))
+        });
+    // An unanswered read is treated as a block: dropping a marker is safe.
+    if matches!(present, Ok(None)) {
+        return Ok(false);
+    }
+    // A marker wins over the block when searches classify the layout, so a
+    // marker this delete fails to remove would be trusted: try a few times
+    // before giving up (the error is then logged by the caller).
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match db
+            .collection::<Document>(LAYOUT_COLLECTION)
+            .delete_many(doc! { "_id": { "$in": written } })
+            .await
+        {
+            Ok(_) => break,
+            Err(e) if attempt < BLOCK_REMOVAL_ATTEMPTS => {
+                tracing::warn!(
+                    tenant_id,
+                    attempt,
+                    error = %e,
+                    "could not remove the tuple_code layout written under the check block; \
+                     retrying"
+                );
+                tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+            }
+            Err(e) => {
+                return Err(super::storage::internal_error(format!(
+                    "Failed to remove the tuple_code layout written under the check block \
+                     after {attempt} attempts: {e}"
+                )));
+            }
+        }
+    }
+    tracing::info!(
+        tenant_id,
+        markers = ?written,
+        "found `{AUTO_BLOCK_ID}` after writing the tenant's tuple_code layout (an upgrade \
+         booted meanwhile) or could not check: removed what was written"
     );
     present.map(|_| true)
 }
@@ -1046,6 +1221,8 @@ mod tests {
         assert!(checks.begin("t").is_none(), "second claim while running");
         let other = checks.begin("u").expect("another tenant");
         assert_eq!(checks.running(), 2);
+        let mut first = first;
+        first.settled = true;
         drop(first);
         assert_eq!(checks.running(), 1);
         assert!(checks.begin("t").is_some(), "claim after the first ended");
@@ -1055,13 +1232,26 @@ mod tests {
     #[test]
     fn a_check_that_did_not_settle_waits_for_its_retry() {
         let checks = Arc::new(CoverageChecks::default());
+        // Dropped unsettled: an error, a panic or a cancelled task.
         drop(checks.begin("t"));
-        checks.retry_later("t");
         assert!(checks.begin("t").is_none(), "within the retry wait");
-        assert!(checks.begin("u").is_some(), "other tenants are not held");
+        let mut other = checks.begin("u").expect("other tenants are not held");
+        other.settled = true;
+        drop(other);
+        assert!(checks.begin("u").is_some(), "a settled check sets no wait");
         // A `$reindex` or a purge clears the wait.
         checks.forget_tenant("t");
         assert!(checks.begin("t").is_some());
+    }
+
+    #[test]
+    fn one_check_runs_at_a_time_on_an_instance() {
+        let checks = CoverageChecks::default();
+        assert_eq!(checks.slots.available_permits(), 1);
+        let held = Arc::clone(&checks.slots).try_acquire_owned().unwrap();
+        assert!(checks.slots.try_acquire().is_err(), "a second slot");
+        drop(held);
+        assert!(checks.slots.try_acquire().is_ok());
     }
 
     #[tokio::test]

@@ -2180,7 +2180,21 @@ mod seeding_retry;
 /// A short bounded retry absorbs a transient dropped handshake ("unexpected end
 /// of file") that can hit `createCollection`/`createIndexes` (not retryable
 /// writes) under load, without masking real bugs — those fail every attempt.
+///
+/// Turns the background `tuple_code` coverage check off (#3438): a composite
+/// search in any test or timing harness (the `composite_plan` harnesses, for
+/// one) must not start a background scan, or mark the tenant behind the
+/// test's back. The tests of the check opt in through
+/// [`build_backend_with_config_auto_check`].
 async fn build_backend(mut config: MongoBackendConfig) -> Option<MongoBackend> {
+    config.composite_tuple_auto_check = false;
+    build_backend_with_config_auto_check(config).await
+}
+
+/// [`build_backend`], keeping `config.composite_tuple_auto_check` as given.
+async fn build_backend_with_config_auto_check(
+    mut config: MongoBackendConfig,
+) -> Option<MongoBackend> {
     const MAX_ATTEMPTS: u32 = 3;
     config.max_connections = Some(config.effective_max_pool_size().min(TEST_BACKEND_MAX_POOL));
     // Generation-2 indexes are built after boot by default; tests assert

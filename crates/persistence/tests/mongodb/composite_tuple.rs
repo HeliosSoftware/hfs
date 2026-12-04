@@ -5,9 +5,9 @@
 //! background coverage check started by a composite search has (#3438).
 //! Child module of the `mongodb_tests` root.
 //!
-//! The shared backend helpers turn that background check off, so every test
-//! that expects pair validation until a `$reindex` keeps it; the tests of the
-//! check build their backends with [`create_backend_with_auto_check`].
+//! `build_backend` turns that background check off, so every test that
+//! expects pair validation until a `$reindex` keeps it; the tests of the check
+//! build their backends with [`create_backend_with_auto_check`].
 
 use super::*;
 use futures::TryStreamExt;
@@ -190,13 +190,23 @@ async fn tuple_path_used(backend: &MongoBackend, tenant: &TenantContext) -> bool
 /// (#3438), with the post-boot `search_index` build finished so the planner
 /// reaches the marker read on the first search.
 async fn create_backend_with_auto_check(test_name: &str) -> Option<MongoBackend> {
+    create_backend_with_auto_check_as(test_name, None).await
+}
+
+/// [`create_backend_with_auto_check`] whose connections carry `app_name`, so
+/// a failpoint can be scoped to them.
+async fn create_backend_with_auto_check_as(
+    test_name: &str,
+    app_name: Option<String>,
+) -> Option<MongoBackend> {
     let connection_string = shared_mongo::connection_string().await?;
-    let backend = build_backend(MongoBackendConfig {
+    let backend = build_backend_with_config_auto_check(MongoBackendConfig {
         connection_string,
         database_name: build_test_database_name(test_name),
         data_dir: Some(repo_data_dir()),
         probe_timeout_ms: 10_000,
         composite_tuple_auto_check: true,
+        app_name,
         ..Default::default()
     })
     .await?;
@@ -1528,7 +1538,7 @@ const SKIP: &str = "Skipping composite_tuple (requires Docker or HFS_TEST_MONGOD
 /// Another instance of `backend`'s database: a new boot, with its own caches
 /// and its own record of background checks.
 async fn reboot(backend: &MongoBackend) -> MongoBackend {
-    let rebooted = build_backend(backend.config().clone())
+    let rebooted = build_backend_with_config_auto_check(backend.config().clone())
         .await
         .expect("second boot");
     rebooted.wait_for_search_index_build().await;
@@ -1756,10 +1766,13 @@ async fn mongodb_concurrent_searches_start_one_coverage_check() {
     );
 }
 
-/// A5: a tenant purge racing the background check leaves nothing in
-/// `search_layout` for the tenant, whichever ends first (#2310): the check
-/// re-reads `resources` after its writes. A tenant with no resource is never
-/// marked either; another tenant is marked as usual.
+/// A5: a tenant purge that wins the race with the background check leaves
+/// nothing in `search_layout` for the tenant (#2310): the check, held before
+/// its first read until the purge is done, writes the marker and then finds
+/// no resource when it re-reads `resources`. A purge after a check settled
+/// the tenant deletes its negative result. A tenant with no resource is never
+/// marked either, and is not scanned again within the retry wait; another
+/// tenant is marked as usual.
 #[tokio::test]
 async fn mongodb_a_tenant_purge_during_the_coverage_check_leaves_no_marker() {
     let Some(backend) = create_backend_with_auto_check("composite_tuple_auto_purge").await else {
@@ -1769,21 +1782,51 @@ async fn mongodb_a_tenant_purge_during_the_coverage_check_leaves_no_marker() {
     let purged = create_tenant("composite-tuple-auto-purged");
     let kept = create_tenant("composite-tuple-auto-kept");
     let empty = create_tenant("composite-tuple-auto-empty");
+    let late = create_tenant("composite-tuple-auto-late-purge");
     seed(&backend, &purged).await;
     seed(&backend, &kept).await;
+    seed(&backend, &late).await;
+    unstamp(&backend, "composite-tuple-auto-late-purge", Some("h-30")).await;
 
-    // The search claims the check before it returns; the purge then runs
-    // while the check may be anywhere between its first read and its re-read.
+    // The search claims the check before it returns; the held slot keeps it
+    // queued until the purge is done, so the purge wins.
+    let slot = backend.hold_composite_coverage_check_slot().await;
     found(&backend, &purged, "8302-2$gt160").await;
     backend
         .purge_tenant_data("composite-tuple-auto-purged")
         .await
         .unwrap();
+    drop(slot);
     backend.wait_for_composite_coverage_checks().await;
-    search_and_settle(&backend, &empty).await;
+
+    let db = raw_db(&backend).await;
+    let (_, operations) = profiled(&db, search_and_settle(&backend, &empty)).await;
+    assert!(
+        !coverage_check_reads(&operations, "composite-tuple-auto-empty").is_empty(),
+        "the first search of the empty tenant started no check"
+    );
+    // The check could not settle an empty tenant: it waits for its retry.
+    let (_, operations) = profiled(&db, search_and_settle(&backend, &empty)).await;
+    let again = coverage_check_reads(&operations, "composite-tuple-auto-empty");
+    assert!(again.is_empty(), "checked within the retry wait: {again:?}");
     search_and_settle(&backend, &kept).await;
 
-    for tenant in ["composite-tuple-auto-purged", "composite-tuple-auto-empty"] {
+    // A purge after the check wrote its negative result deletes it.
+    search_and_settle(&backend, &late).await;
+    assert_eq!(
+        negatives(&backend).await,
+        vec!["composite-tuple-auto-late-purge|composite_tuple_unstamped_v2".to_string()]
+    );
+    backend
+        .purge_tenant_data("composite-tuple-auto-late-purge")
+        .await
+        .unwrap();
+
+    for tenant in [
+        "composite-tuple-auto-purged",
+        "composite-tuple-auto-empty",
+        "composite-tuple-auto-late-purge",
+    ] {
         assert_eq!(
             layout_ids(&backend, doc! { "tenant_id": tenant }).await,
             Vec::<String>::new(),
@@ -1861,11 +1904,145 @@ async fn mongodb_an_old_generation_or_the_upgrade_block_keeps_the_check_off() {
     assert!(tuple_path_used(&unblocked, &tenant).await);
 }
 
+/// B1: an upgrade from a generation without `tuple_code` that boots while
+/// the background check runs (the builder writes the block before it deletes
+/// markers) leaves no marker: the check reads the block again after its
+/// writes and removes them. Once the operator deletes the block, a new
+/// instance marks the tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mongodb_a_block_written_during_the_coverage_check_removes_its_marker() {
+    let app_name = format!("composite-tuple-block-{}", uuid::Uuid::new_v4().simple());
+    let Some(backend) =
+        create_backend_with_auto_check_as("composite_tuple_auto_block_race", Some(app_name)).await
+    else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let tenant = create_tenant("composite-tuple-auto-block-race");
+    let (tall, _) = seed(&backend, &tenant).await;
+    let db = raw_db(&backend).await;
+
+    // The check queues behind the held slot; once released, its first scan
+    // of `search_index` (after its read of `search_layout`) is held while the
+    // block is written.
+    let slot = backend.hold_composite_coverage_check_slot().await;
+    assert_eq!(
+        found(&backend, &tenant, "8302-2$gt160").await,
+        sorted(tall.clone())
+    );
+    let Some(failpoint) = bulk_submit::FailPoint::enable(
+        backend.config().app_name_or_default(),
+        doc! {
+            "failCommands": ["aggregate"],
+            "namespace": format!("{}.search_index", db.name()),
+            "blockConnection": true,
+            // Long enough for the block to land on a loaded runner; the
+            // held command sleeps it out even after the failpoint is off.
+            "blockTimeMS": 10_000,
+        },
+        doc! { "times": 1 },
+    )
+    .await
+    else {
+        drop(slot);
+        backend.wait_for_composite_coverage_checks().await;
+        skip_or_fail_unavailable("held-command tests require enableTestCommands=1");
+        return;
+    };
+    drop(slot);
+    failpoint.wait_until_entered(1).await;
+    db.collection::<Document>(LAYOUT)
+        .insert_one(doc! {
+            "_id": AUTO_BLOCK_ID,
+            "layout": "composite_tuple_auto_blocked",
+        })
+        .await
+        .unwrap();
+    failpoint.off().await;
+    backend.wait_for_composite_coverage_checks().await;
+
+    assert_eq!(markers(&backend).await, Vec::<String>::new());
+    assert_eq!(negatives(&backend).await, Vec::<String>::new());
+    assert_eq!(
+        layout_ids(&backend, doc! {}).await,
+        vec![AUTO_BLOCK_ID.to_string()]
+    );
+    assert!(!tuple_path_used(&backend, &tenant).await);
+
+    // The operator deletes the block; a new instance marks the tenant.
+    db.collection::<Document>(LAYOUT)
+        .delete_one(doc! { "_id": AUTO_BLOCK_ID })
+        .await
+        .unwrap();
+    let unblocked = reboot(&backend).await;
+    assert_eq!(
+        search_and_settle(&unblocked, &tenant).await,
+        sorted(tall.clone())
+    );
+    assert_eq!(
+        markers(&unblocked).await,
+        vec!["composite-tuple-auto-block-race|composite_tuple_code_v2".to_string()]
+    );
+    assert!(tuple_path_used(&unblocked, &tenant).await);
+}
+
+/// B2: checks run one at a time on an instance, and a queued check reads
+/// `search_layout` again once it gets the slot: a tenant settled meanwhile
+/// (here a negative result written by hand, as another instance would) is
+/// not scanned; the other queued tenant is checked and marked.
+#[tokio::test]
+async fn mongodb_a_queued_coverage_check_reads_the_layout_again_and_waits_for_the_slot() {
+    let Some(backend) = create_backend_with_auto_check("composite_tuple_auto_queue").await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let (x, y) = (
+        "composite-tuple-auto-queue-x",
+        "composite-tuple-auto-queue-y",
+    );
+    seed(&backend, &create_tenant(x)).await;
+    seed(&backend, &create_tenant(y)).await;
+    let db = raw_db(&backend).await;
+
+    let slot = backend.hold_composite_coverage_check_slot().await;
+    found(&backend, &create_tenant(x), "8302-2$gt160").await;
+    found(&backend, &create_tenant(y), "8302-2$gt160").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        markers(&backend).await,
+        Vec::<String>::new(),
+        "a check ran without the slot"
+    );
+    db.collection::<Document>(LAYOUT)
+        .insert_one(doc! {
+            "_id": format!("{x}|{NEGATIVE_LAYOUT}"),
+            "tenant_id": x,
+            "layout": NEGATIVE_LAYOUT,
+        })
+        .await
+        .unwrap();
+
+    let ((), operations) = profiled(&db, async {
+        drop(slot);
+        backend.wait_for_composite_coverage_checks().await;
+    })
+    .await;
+    let scanned = coverage_check_reads(&operations, x);
+    assert!(scanned.is_empty(), "scanned a settled tenant: {scanned:?}");
+    assert!(!coverage_check_reads(&operations, y).is_empty());
+    assert_eq!(
+        markers(&backend).await,
+        vec![format!("{y}|{MARKER_LAYOUT}")]
+    );
+}
+
 /// #3438 measurement harness: the cost of the background coverage check on a
 /// large clean tenant, its worst case (no unstamped row stops the scan
 /// early). Seeds `HFS_TEST_COVERAGE_BENCH_ROWS` Observations (default
 /// 100,000), each with `code`, `valueQuantity` and one coded quantity
-/// component (three composite quantity rows per resource), then times one
+/// component (four composite quantity rows per resource: `code-value-quantity`,
+/// `combo-code-value-quantity` twice and `component-code-value-quantity`),
+/// then times one
 /// check from the search that starts it to the marker, and prints what the
 /// profiler recorded for its reads.
 ///
