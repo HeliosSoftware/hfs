@@ -72,6 +72,13 @@ pub struct ViewFilters {
     /// Read only resources stored under this FHIR version (#2254). `None`
     /// reads every version, as runners did before the filter existed.
     pub fhir_version: Option<helios_fhir::FhirVersion>,
+
+    /// The server's own base URL as the request addressed it, such as
+    /// `https://example.org/fhir` (with the tenant segment when the tenant is
+    /// in the URL). Not a filter: a runner that evaluates FHIRPath `resolve()`
+    /// in process reads an absolute reference `<base>/Type/id` as the relative
+    /// `Type/id`. `None` leaves every absolute reference unresolved (#3214).
+    pub local_base_url: Option<String>,
 }
 
 /// A single output row from a view run.

@@ -35,7 +35,7 @@ use crate::core::sof_runner::{
     ROW_BATCH_SIZE, RowStream, SofError, SofRunner, ViewFilters, ViewRow, row_batch_channel,
     row_stream, watch_row_producer,
 };
-use crate::sof::reference_resolver::{StorageReferenceResolver, collect_missing_references};
+use crate::sof::reference_resolver::{StorageReferenceResolver, collect_missing_references_under};
 use crate::tenant::TenantContext;
 
 /// Number of resources handed to the engine per [`PreparedViewDefinition::process_chunk`]
@@ -342,7 +342,8 @@ fn row_to_view_row(columns: &[String], values: &[Option<Value>]) -> ViewRow {
     Value::Object(obj)
 }
 
-/// Pre-resolves references found in `resources` against `resolver` (if any).
+/// Pre-resolves references found in `resources` against `resolver` (if any),
+/// including absolute references under `local_base_url`.
 ///
 /// Called from the async scan task once per batch, before sending to the
 /// blocking engine task. When `resolver` is `None` this is a no-op.
@@ -350,12 +351,13 @@ async fn resolve_batch_external(
     resolver: &Option<Arc<dyn StorageReferenceResolver>>,
     tenant: &TenantContext,
     fhir_version: FhirVersion,
+    local_base_url: Option<&str>,
     resources: &[Value],
 ) -> Result<Vec<Value>, SofError> {
     let Some(r) = resolver else {
         return Ok(Vec::new());
     };
-    let refs = collect_missing_references(resources);
+    let refs = collect_missing_references_under(resources, local_base_url);
     if refs.is_empty() {
         return Ok(Vec::new());
     }
@@ -395,7 +397,10 @@ impl SofRunner for InProcessSofRunner {
         let run_version = read_version.unwrap_or(self.fhir_version);
         let view = parse_view_definition_for_version(view_definition, run_version)
             .map_err(map_engine_error)?;
-        let prepared = PreparedViewDefinition::new(view).map_err(map_engine_error)?;
+        let mut prepared = PreparedViewDefinition::new(view).map_err(map_engine_error)?;
+        if let Some(base_url) = filters.local_base_url.as_deref() {
+            prepared = prepared.with_local_base_url(base_url);
+        }
         let resource_type = prepared.target_resource_type().to_string();
 
         debug!(
@@ -449,6 +454,7 @@ impl SofRunner for InProcessSofRunner {
         let limit = filters.limit;
         let version = run_version;
         let since = filters.since;
+        let local_base_url = filters.local_base_url.clone();
         let tenant_owned = tenant.clone();
         let resolver = if uses_resolve {
             self.resolver.clone()
@@ -511,16 +517,21 @@ impl SofRunner for InProcessSofRunner {
                 batch.push(resource);
 
                 if batch.len() >= batch_target {
-                    let external =
-                        match resolve_batch_external(&resolver, &tenant_owned, version, &batch)
-                            .await
-                        {
-                            Ok(external) => external,
-                            Err(e) => {
-                                let _ = res_tx.send(Err(e)).await;
-                                return;
-                            }
-                        };
+                    let external = match resolve_batch_external(
+                        &resolver,
+                        &tenant_owned,
+                        version,
+                        local_base_url.as_deref(),
+                        &batch,
+                    )
+                    .await
+                    {
+                        Ok(external) => external,
+                        Err(e) => {
+                            let _ = res_tx.send(Err(e)).await;
+                            return;
+                        }
+                    };
                     if res_tx
                         .send(Ok((std::mem::take(&mut batch), external)))
                         .await
@@ -533,9 +544,15 @@ impl SofRunner for InProcessSofRunner {
             }
 
             if !batch.is_empty() {
-                let item = resolve_batch_external(&resolver, &tenant_owned, version, &batch)
-                    .await
-                    .map(|external| (batch, external));
+                let item = resolve_batch_external(
+                    &resolver,
+                    &tenant_owned,
+                    version,
+                    local_base_url.as_deref(),
+                    &batch,
+                )
+                .await
+                .map(|external| (batch, external));
                 let _ = res_tx.send(item).await;
             }
         });
@@ -996,6 +1013,59 @@ mod tests {
             "without a resolver the Patient must not resolve: {:?}",
             rows[0]
         );
+    }
+
+    /// #3214: an absolute reference under the base URL the request carries is
+    /// read from storage and resolves; one to another server does not, even
+    /// though a stored Patient has the same `Type/id`.
+    #[tokio::test]
+    async fn an_absolute_reference_resolves_only_under_the_local_base() {
+        let observation_about = |id: &str, subject: &str| {
+            json!({
+                "resourceType": "Observation", "id": id, "status": "final",
+                "code": {"text": "test"},
+                "subject": {"reference": subject}
+            })
+        };
+        let scan = StaticScan::of(vec![
+            observation_about("own", "https://hfs.example/fhir/Patient/123"),
+            observation_about("other", "https://other.example/fhir/Patient/123"),
+        ]);
+        let runner = InProcessSofRunner::new(scan, FhirVersion::R4, "test")
+            .with_reference_resolver(Arc::new(StaticResolver {
+                pool: vec![patient()],
+            }));
+
+        let family_by_id = |filters: ViewFilters| {
+            let runner = &runner;
+            async move {
+                let mut stream = runner
+                    .run_view(&tenant(), resolve_view(), filters)
+                    .await
+                    .expect("run_view");
+                let mut rows = std::collections::BTreeMap::new();
+                while let Some(row) = stream.next().await {
+                    let row = row.expect("row");
+                    rows.insert(
+                        row["obs_id"].as_str().unwrap_or_default().to_string(),
+                        row["patient_family"].clone(),
+                    );
+                }
+                rows
+            }
+        };
+
+        let with_base = family_by_id(ViewFilters {
+            local_base_url: Some("https://hfs.example/fhir".to_string()),
+            ..ViewFilters::default()
+        })
+        .await;
+        assert_eq!(with_base["own"], "Smith", "{with_base:?}");
+        assert_eq!(with_base["other"], Value::Null, "{with_base:?}");
+
+        let without_base = family_by_id(ViewFilters::default()).await;
+        assert_eq!(without_base["own"], Value::Null, "{without_base:?}");
+        assert_eq!(without_base["other"], Value::Null, "{without_base:?}");
     }
 
     fn compartment_pool() -> Vec<Value> {
