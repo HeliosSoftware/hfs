@@ -212,11 +212,18 @@ fn parse_switch(value: &str) -> Option<bool> {
 
 /// Reads the on/off variable `name`. An unset or blank variable is `default`;
 /// a value [`parse_switch`] does not recognise is an error naming the variable
-/// and the value.
+/// and the value. A value that is not Unicode is an error too: read as unset,
+/// it would turn a setting the operator made into the default.
 fn switch_from_env(name: &str, default: bool) -> Result<bool, String> {
-    let Ok(value) = env::var(name) else {
+    let Some(value) = env::var_os(name) else {
         return Ok(default);
     };
+    let value = value.into_string().map_err(|value| {
+        format!(
+            "{name}={value:?} is not valid Unicode; \
+             use true, false, 1, 0, yes, no, on or off"
+        )
+    })?;
     if value.trim().is_empty() {
         return Ok(default);
     }
@@ -608,6 +615,49 @@ mod tests {
             assert!(errors[0].contains(unknown), "{errors:?}");
         }
 
+        clear_auth_env();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_from_env_non_unicode_switch_value_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        clear_auth_env();
+        unsafe { env::remove_var("HFS_UI_LOGIN_COOKIE_SECURE") };
+
+        // "true" followed by a Latin-1 no-break space, and a lone 0xFF.
+        for bytes in [
+            b"true\xa0".to_vec(),
+            b"\xff".to_vec(),
+            b"false\xff".to_vec(),
+        ] {
+            let value = std::ffi::OsString::from_vec(bytes);
+            unsafe { env::set_var("HFS_AUTH_ENABLED", &value) };
+            assert!(AuthConfig::from_env().enabled, "{value:?} must not disable");
+            let errors = AuthConfig::env_value_errors();
+            assert_eq!(errors.len(), 1, "{value:?}: {errors:?}");
+            assert!(errors[0].contains("HFS_AUTH_ENABLED"), "{errors:?}");
+            assert!(errors[0].contains("not valid Unicode"), "{errors:?}");
+        }
+        clear_auth_env();
+
+        unsafe {
+            env::set_var(
+                "HFS_UI_LOGIN_COOKIE_SECURE",
+                std::ffi::OsString::from_vec(b"false\xa0".to_vec()),
+            )
+        };
+        assert!(AuthConfig::from_env().web_cookie_secure);
+        let errors = AuthConfig::env_value_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("HFS_UI_LOGIN_COOKIE_SECURE"),
+            "{errors:?}"
+        );
+
+        unsafe { env::remove_var("HFS_UI_LOGIN_COOKIE_SECURE") };
         clear_auth_env();
     }
 
