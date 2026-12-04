@@ -89,3 +89,35 @@ After the tag is pushed, GitHub Actions:
 - Publishes pysof to PyPI.
 
 See `RELEASING.md` for complete release details.
+
+## Release runners (`release` label)
+
+Every self-hosted job that builds or publishes a release asks for the
+`release` label as well as its OS label (#2743): `release-build.yml`'s `build`
+job on a tag (`[self-hosted, Linux, release]`, and
+`[self-hosted, macOS, release]` for the macOS leg), and `ci.yml`'s
+`publish-pypi`, `release`, `docker-build` and `docker-manifests`.
+
+- **The label must exist before this lands.** Until at least one online Linux
+  agent and one macOS agent carry `release`, those jobs stay queued and the
+  tag never releases.
+- **Release agents must not run pull-request jobs.** GitHub gives a job to any
+  runner that has all the labels it asks for, so a
+  `[self-hosted, Linux, release]` agent also takes the pool's
+  `[self-hosted, Linux]` jobs, and a pull request can edit a workflow to ask
+  for `release`. The label alone does not keep them apart: put the release
+  agents in their own runner group whose access is limited to the release
+  workflows on `v*` tags, and do not add the label to an agent of the shared
+  pool.
+- They need what the pool agents have for these jobs: clang and lld, `uv` with
+  Python 3.10 to 3.14, `twine` in `/home/github/.local/bin`, `file`,
+  binutils, `zip`, and the `DOCKER_HOST` daemon for the image jobs.
+- A pull request that changes `release-build.yml` still runs its four legs, on
+  the shared pool (`pr_runner` in the matrix). Do not point `pr_runner` or any
+  `pull_request` job at `release`.
+- Cached tools are checked on every run: the LLVM 19 and zig archives are kept
+  in `RUNNER_TOOL_CACHE`, verified against the sha256 pinned in the workflow,
+  and unpacked into `RUNNER_TEMP`; `cargo-xwin` and `cargo-zigbuild` are
+  installed into `RUNNER_TEMP` each run. The Rust toolchain comes from
+  `dtolnay/rust-toolchain` (rustup checks each component's sha256 when it
+  downloads it), and the Docker steps use the `docker/*` actions.
