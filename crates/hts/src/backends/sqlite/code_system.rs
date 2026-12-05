@@ -250,7 +250,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let lookup_cache = self.lookup_response_cache().clone();
         let resolved_cache = self.cs_resolved_meta_cache().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -428,7 +428,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let resolved_cache = self.cs_resolved_meta_cache().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -645,7 +645,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let resolved_cache = self.cs_resolved_meta_cache().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -709,7 +709,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let url_owned = url.to_string();
 
-        let version = tokio::task::spawn_blocking(move || -> Result<Option<String>, HtsError> {
+        let version = super::request_blocking(move || -> Result<Option<String>, HtsError> {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -749,7 +749,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let url_owned = url.to_string();
 
-        let exists = tokio::task::spawn_blocking(move || -> Result<bool, HtsError> {
+        let exists = super::request_blocking(move || -> Result<bool, HtsError> {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -788,7 +788,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
 
         let pool = self.pool().clone();
         let url_owned = url.to_string();
-        let lang = tokio::task::spawn_blocking(move || -> Result<Option<String>, HtsError> {
+        let lang = super::request_blocking(move || -> Result<Option<String>, HtsError> {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -831,7 +831,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let url_owned = url.to_string();
         let version_owned = version.map(str::to_string);
-        tokio::task::spawn_blocking(move || -> Result<bool, HtsError> {
+        super::request_blocking(move || -> Result<bool, HtsError> {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -871,7 +871,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let system_url = system_url.to_string();
         let codes = codes.to_vec();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -944,7 +944,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let codes = codes.to_vec();
         let properties = properties.to_vec();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1068,7 +1068,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let codes = codes.to_vec();
         let backend = self.clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1180,7 +1180,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         }
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let mut conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1345,7 +1345,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
     ) -> Result<Option<SupplementInfo>, HtsError> {
         let pool = self.pool().clone();
         let supplement_url = supplement_url.to_string();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1404,7 +1404,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let supplement_urls = supplement_urls.to_vec();
         let codes = codes.to_vec();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1495,7 +1495,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let codes = codes.to_vec();
         let properties = properties.to_vec();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1582,7 +1582,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let system_url = system_url.to_string();
         let codes = codes.to_vec();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1625,7 +1625,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         let pool = self.pool().clone();
         let supplement_urls = supplement_urls.to_vec();
         let codes = codes.to_vec();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
