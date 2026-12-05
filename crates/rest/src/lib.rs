@@ -638,6 +638,14 @@ where
     if auth_state.is_some() {
         info!("Authentication is ENABLED");
     }
+    match config.effective_large_bundle_concurrency() {
+        0 => info!("Large-Bundle admission gate is off"),
+        permits => info!(
+            permits,
+            threshold_bytes = memory_trim::TRIM_AFTER_BYTES,
+            "Large-Bundle admission gate is on"
+        ),
+    }
 
     // Storage arrives pre-wrapped in an Arc so we can share it with the SofRunner.
     let storage_arc = storage;
