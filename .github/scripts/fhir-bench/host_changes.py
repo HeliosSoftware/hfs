@@ -1,6 +1,6 @@
 """Changes of the benchmark Docker host that make older runs not strictly comparable.
 
-Permanent on purpose (unlike legacy_points.py): add one entry whenever the shared Docker
+Permanent on purpose: add one entry whenever the shared Docker
 host or its resources change. history.py and report_html.py use it to say, under the
 tables and charts, that runs before `at` were measured on different hardware.
 """
