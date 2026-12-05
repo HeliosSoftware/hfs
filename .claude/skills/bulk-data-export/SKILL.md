@@ -26,7 +26,7 @@ All kick-offs require `Prefer: respond-async`. The default response is `202 Acce
 |---|---|---|
 | `HFS_BULK_EXPORT_ENABLED` | `true` | Master switch; false returns `501` for all export endpoints |
 | `HFS_BULK_EXPORT_OUTPUT_BACKEND` | `local-fs` | Output store: `local-fs` or `s3` |
-| `HFS_BULK_EXPORT_OUTPUT_DIR` | `${HFS_DATA_DIR}/exports` | Local filesystem output root |
+| `HFS_BULK_EXPORT_OUTPUT_DIR` | `${HFS_DATA_DIR}/exports` | Local filesystem output root. With the s3 output backend, holds `export-s3-scratch` (unuploaded parts; emptied at startup, removed on graceful shutdown, one per running instance) |
 | `HFS_BULK_EXPORT_S3_BUCKET` | none | S3 bucket, required when output backend is s3 |
 | `HFS_BULK_EXPORT_S3_ENDPOINT` | AWS | S3-compatible endpoint URL, such as MinIO |
 | `HFS_BULK_EXPORT_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing for S3-compatible providers; forced on when `HFS_BULK_EXPORT_S3_ENDPOINT` is set |

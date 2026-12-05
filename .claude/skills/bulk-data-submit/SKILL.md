@@ -58,7 +58,7 @@ status-only kick-off (no `manifestUrl`) they have nothing to attach to and are i
 |---|---|---|
 | `HFS_BULK_SUBMIT_ENABLED` | `true` | Master switch; false returns `501` |
 | `HFS_BULK_SUBMIT_OUTPUT_BACKEND` | `local-fs` | Status-artifact store: `local-fs` or `s3` |
-| `HFS_BULK_SUBMIT_OUTPUT_DIR` | `${HFS_DATA_DIR}/submit` | Local filesystem artifact root |
+| `HFS_BULK_SUBMIT_OUTPUT_DIR` | `${HFS_DATA_DIR}/submit` | Local filesystem artifact root. With the s3 output backend, holds `submit-s3-scratch` (unuploaded artifacts; emptied at startup, removed on graceful shutdown, one per running instance) |
 | `HFS_BULK_SUBMIT_S3_BUCKET` | none | S3 bucket, required when output backend is s3 |
 | `HFS_BULK_SUBMIT_S3_ENDPOINT` | AWS | S3-compatible endpoint URL, such as MinIO; blank is treated as unset |
 | `HFS_BULK_SUBMIT_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing for S3-compatible providers; forced on when `HFS_BULK_SUBMIT_S3_ENDPOINT` is set |

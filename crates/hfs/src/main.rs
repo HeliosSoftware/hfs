@@ -1683,6 +1683,10 @@ async fn serve(
         hook().await;
     }
 
+    // The S3 output stores' local scratch holds unuploaded export parts. The
+    // workers that write there have stopped or are about to be dropped.
+    pools.remove_scratch_dirs();
+
     // Flush only once the drain is over. axum awaits the shutdown future above
     // before it stops accepting or winds down a single connection, so a flush
     // inside it ran while requests were still in flight and lost every audit
@@ -2990,6 +2994,61 @@ fn build_embedded_job_store(config: &ServerConfig) -> anyhow::Result<Arc<dyn Bul
     Ok(Arc::new(job_backend))
 }
 
+/// Where an S3 output store buffers its in-flight parts: `name` under the
+/// directory the local-fs store of the same feature would write to, which is
+/// `output_dir` when set and `{data_dir}/{default_subdir}` otherwise.
+#[cfg(any(feature = "s3", test))]
+fn s3_scratch_dir(
+    output_dir: Option<&str>,
+    data_dir: Option<&std::path::Path>,
+    default_subdir: &str,
+    name: &str,
+) -> std::path::PathBuf {
+    let root = match output_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => data_dir
+            .unwrap_or(std::path::Path::new("./data"))
+            .join(default_subdir),
+    };
+    root.join(name)
+}
+
+/// Moves an S3 output store's scratch to `scratch`, a directory with the same
+/// path on every run, after deleting what an earlier run left there. A killed
+/// process cannot clean up after itself, and its unuploaded parts hold
+/// patient data. The store keeps its private temporary directory when
+/// `scratch` is `None` or cannot be prepared.
+///
+/// Either way the directory is handed to the worker pools, which remove it
+/// on a graceful shutdown.
+#[cfg(feature = "s3")]
+fn with_restart_safe_scratch(
+    store: helios_persistence::backends::s3::S3OutputStore,
+    scratch: Option<std::path::PathBuf>,
+) -> helios_persistence::backends::s3::S3OutputStore {
+    use helios_persistence::backends::s3::S3OutputStore;
+
+    let store = match scratch {
+        Some(dir) => match S3OutputStore::reset_scratch_dir(&dir) {
+            Ok(()) => {
+                info!(dir = %dir.display(), "S3 output scratch directory cleared");
+                store.with_scratch_dir(dir)
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    dir = %dir.display(),
+                    "could not prepare the S3 output scratch directory; using a temporary directory instead, which is not cleaned up after a crash"
+                );
+                store
+            }
+        },
+        None => store,
+    };
+    worker_shutdown::pools().own_scratch_dir(store.scratch_dir().to_path_buf());
+    store
+}
+
 /// Builds the bulk-export subsystem (output store + file auth + worker pool)
 /// from a caller-supplied job store and resource data provider. Returns `None`
 /// when bulk export is disabled.
@@ -3071,13 +3130,22 @@ where
                         force_path_style,
                     },
                 ));
-                Arc::new(S3OutputStore::new(
+                let store = S3OutputStore::new(
                     client,
                     bucket,
                     config.base_url.clone(),
                     AccessTokenMode::parse(&cfg.requires_access_token),
                     std::time::Duration::from_secs(cfg.file_url_ttl_secs),
-                ))
+                );
+                let scratch = (!cfg.disable_local_worker).then(|| {
+                    s3_scratch_dir(
+                        cfg.output_dir.as_deref(),
+                        config.data_dir.as_deref(),
+                        "exports",
+                        "export-s3-scratch",
+                    )
+                });
+                Arc::new(with_restart_safe_scratch(store, scratch))
             }
             #[cfg(not(feature = "s3"))]
             {
@@ -3533,13 +3601,22 @@ async fn build_bulk_submit(
                         force_path_style,
                     },
                 ));
-                Arc::new(S3OutputStore::new(
+                let store = S3OutputStore::new(
                     client,
                     bucket,
                     config.base_url.clone(),
                     AccessTokenMode::parse(&cfg.requires_access_token),
                     std::time::Duration::from_secs(cfg.file_url_ttl_secs),
-                ))
+                );
+                let scratch = (!cfg.disable_local_worker).then(|| {
+                    s3_scratch_dir(
+                        cfg.output_dir.as_deref(),
+                        config.data_dir.as_deref(),
+                        "submit",
+                        "submit-s3-scratch",
+                    )
+                });
+                Arc::new(with_restart_safe_scratch(store, scratch))
             }
             #[cfg(not(feature = "s3"))]
             {
@@ -5230,6 +5307,42 @@ mod tests {
     use super::*;
     use helios_audit::AuditConfig;
     use helios_rest::ServerConfig;
+
+    #[test]
+    fn s3_scratch_dir_sits_under_the_local_fs_output_root() {
+        use std::path::{Path, PathBuf};
+
+        assert_eq!(
+            s3_scratch_dir(
+                Some("/data/bulk-export"),
+                Some(Path::new("/app/data")),
+                "exports",
+                "export-s3-scratch"
+            ),
+            PathBuf::from("/data/bulk-export").join("export-s3-scratch")
+        );
+        assert_eq!(
+            s3_scratch_dir(
+                Some("  "),
+                Some(Path::new("/app/data")),
+                "submit",
+                "submit-s3-scratch"
+            ),
+            Path::new("/app/data")
+                .join("submit")
+                .join("submit-s3-scratch")
+        );
+        assert_eq!(
+            s3_scratch_dir(None, None, "exports", "export-s3-scratch"),
+            Path::new("./data")
+                .join("exports")
+                .join("export-s3-scratch")
+        );
+        assert_ne!(
+            s3_scratch_dir(Some("/shared"), None, "exports", "export-s3-scratch"),
+            s3_scratch_dir(Some("/shared"), None, "submit", "submit-s3-scratch")
+        );
+    }
 
     #[test]
     fn redact_urls_drops_credentials_and_keeps_hosts() {
