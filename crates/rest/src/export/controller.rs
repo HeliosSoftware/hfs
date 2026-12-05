@@ -287,6 +287,16 @@ pub enum SubmitError {
         /// The per-tenant limit that was reached.
         limit: usize,
     },
+    /// The task has no owning subject, and tasks without one already hold the
+    /// controller's maximum number of jobs queued or running across all
+    /// tenants (`HFS_EXPORT_MAX_JOBS_ANONYMOUS`).
+    #[error(
+        "requests without authentication already have {limit} export jobs queued or running across all tenants, the most HFS_EXPORT_MAX_JOBS_ANONYMOUS allows; retry once one of them has finished"
+    )]
+    AnonymousJobLimit {
+        /// The server-wide limit that was reached.
+        limit: usize,
+    },
 }
 
 /// Trait for managing async export jobs.
@@ -310,7 +320,9 @@ pub trait ExportJobController: Send + Sync + 'static {
     ///
     /// Refuses the job with [`SubmitError::TenantJobLimit`] when the task's
     /// tenant already has the controller's maximum number of jobs queued or
-    /// running.
+    /// running, and with [`SubmitError::AnonymousJobLimit`] when the task has
+    /// no owning subject and such tasks already hold the controller's maximum
+    /// across all tenants.
     fn submit(&self, task: ExportTask) -> Result<JobId, SubmitError>;
 
     /// Returns the current [`JobStatus`] for the given job, or `None` if
