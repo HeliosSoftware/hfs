@@ -47,8 +47,6 @@ All four artifacts and the summary are best effort (`continue-on-error`); a fail
 
 How many earlier runs: the workflow input `history_runs` (number, default 10, clamped to 1..20; anything that is not an integer falls back to 10). It sets `history.py --max-runs` and, plus one for the current run, `report_html.py --trend-max`. Besides that many runs of the branch the block also takes the latest `main` run. Runs with no benchmark artifact left (never uploaded, or expired) are skipped and do not use up a slot.
 
-Runs before 2026-10-27 have no `fhir-bench-report-data` artifact, so the HTML trend would be empty. As a TEMPORARY fallback `history.py` (flag `--legacy-trend`, on by default) derives one point per leg from that run's `comparison.md` with `legacy_points.py` and writes `<data-dir>/<run id>/legacy-point.json`; `report_html.py` reads it when `report-data.json` is absent. Nothing is invented: values come only from the tables, are whole numbers (`"rounded": true`), `n/a` cells and failed legs give no point, and the date is the run start passed by the caller, not a value from the file. The fallback stops on its own after `legacy_points.EXPIRES` (2026-12-15) with a `::warning::`.
-
 ### Change against the nearest earlier run
 
 Each block (a table titled with the row label; rows are legs, columns are runs) prints `value (+12%)` per cell. The change is computed against the **nearest earlier column of the same leg that has a value**, skipping columns without one. `1,234 (+12%)` means the reference is the previous column; `1,234 (+12% vs #103)` names the older run used (the same label as the column header). With no earlier value there is no change, only the value; no data stays `–`. Behaviour change: before, the change was computed against the adjacent column only and nothing was printed when that one was empty.
@@ -63,19 +61,6 @@ Old Elasticsearch values of deferred runs are shown, with `ᵈ` after the number
 ### Host changes
 
 `host_changes.py` lists changes of the shared Docker host (for example CPUs 4 to 8 at ~2026-10-28 14:45Z) after which older runs are not strictly comparable. When such a change falls inside the span of the runs shown (each run's `created_at`; the current run counts as now; runs without it use their date), one italic legend line with the text from `host_changes.legend()` is added under the intro line and under each block that has data on both sides. Nothing else is marked and the change rule does not change. To record a new host change, add an entry to `HOST_CHANGES` in `host_changes.py` (`at`, `approximate`, `note`); `report_html.py` uses the same list. Tests: `test_host_changes.py`.
-
-### Removal
-
-Safe once report-data artifacts cover the window, about `history_runs` runs after 2026-10-27. Delete:
-
-- `legacy_points.py`, `test_legacy_points.py` and `legacy_testdata/`;
-- the tests that go away with the code: the legacy test classes in `test_history.py` (`LegacyAliases` is Markdown-history and can stay, `LegacyFetch` goes) and the legacy tests in `test_report_html.py`, such as `test_load_history_reads_legacy_only_when_no_report_data`;
-- the fallback branch in `history.py::fetch_data` (everything after the `if ok or not legacy` return) and the `--legacy-trend` flag with its `legacy` argument;
-- the `legacy-point.json` read in `report_html.py::load_history`.
-
-The row aliases in `history.py` (`LABEL_ALIASES`) are for the Markdown history and can stay.
-
-Caveats of the legacy points: for runs 37986575337, 38501925223 and 38564965562 the HTML (Bulk import table) and the Markdown history may differ for the non-ES ingest and index values. The oldest points also predate #2248 and may carry `$reindex` skew. Runs in the current format are never read by `legacy_points.py`.
 
 ### Version trend (release runs)
 

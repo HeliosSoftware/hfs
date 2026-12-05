@@ -26,7 +26,7 @@
 //! at all (a constraining slice) also matches nothing.
 
 use super::errors::{self, ErrorKind};
-use super::walk::{SchemaSet, WalkCtx, add_schemas_to_set, is_partial_match, validate_node};
+use super::walk::{SchemaSet, WalkCtx, add_schemas_to_set, is_slice_match, validate_node};
 use crate::schema::{Slice, Slicing};
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -214,7 +214,7 @@ pub(super) fn validate_slices(
 pub(crate) fn slice_matches(slice: &Slice, item: &Value) -> bool {
     if let Some(match_) = &slice.match_ {
         return match match_.value.as_ref() {
-            Some(pattern) => is_partial_match(item, pattern),
+            Some(pattern) => is_slice_match(item, pattern),
             None => true,
         };
     }
@@ -222,10 +222,10 @@ pub(crate) fn slice_matches(slice: &Slice, item: &Value) -> bool {
     // schema's pattern (or fixed) keyword rather than an explicit match.
     if let Some(schema) = &slice.schema {
         if let Some(pattern) = &schema.pattern {
-            return is_partial_match(item, pattern);
+            return is_slice_match(item, pattern);
         }
         if let Some(fixed) = &schema.fixed {
-            return is_partial_match(item, fixed);
+            return is_slice_match(item, fixed);
         }
     }
     false
