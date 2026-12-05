@@ -95,6 +95,7 @@ fn io_err(message: String) -> StorageError {
 #[async_trait]
 impl ExportOutputStore for LocalFsOutputStore {
     async fn open_writer(&self, key: &ExportPartKey) -> StorageResult<ExportPartWriter> {
+        key.check_components()?;
         let dir = self.job_dir(&key.tenant_id, &key.job_id);
         tokio::fs::create_dir_all(&dir)
             .await
@@ -114,6 +115,7 @@ impl ExportOutputStore for LocalFsOutputStore {
         mut writer: ExportPartWriter,
     ) -> StorageResult<FinalizedPart> {
         use tokio::io::AsyncWriteExt;
+        key.check_components()?;
         writer
             .writer
             .flush()
@@ -151,6 +153,7 @@ impl ExportOutputStore for LocalFsOutputStore {
         key: &ExportPartKey,
         _ttl: Duration,
     ) -> StorageResult<DownloadUrl> {
+        key.check_components()?;
         // HFS-served URL — the download handler resolves {job_id}/{part}.
         let base = self.base_url.trim_end_matches('/');
         Ok(DownloadUrl {
@@ -166,6 +169,7 @@ impl ExportOutputStore for LocalFsOutputStore {
         &self,
         key: &ExportPartKey,
     ) -> StorageResult<std::pin::Pin<Box<dyn AsyncRead + Send>>> {
+        key.check_components()?;
         let path = self.part_path(key);
         let file = tokio::fs::File::open(&path)
             .await
@@ -270,6 +274,63 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn a_resource_type_that_is_not_one_component_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalFsOutputStore::new(tmp.path().join("exports"), "http://localhost:8080");
+        for bad in [
+            "a/b",
+            "..",
+            "../../escape",
+            "/abs",
+            "a\\b",
+            "C:evil",
+            "Patient.tmp",
+            "",
+            "</script><img src=x onerror=window.__xss=1>",
+        ] {
+            let key = ExportPartKey::output("t1", ExportJobId::new(), bad, 0, 1);
+            let refused = |result: StorageResult<()>| {
+                assert!(
+                    matches!(
+                        result,
+                        Err(StorageError::BulkExport(
+                            crate::error::BulkExportError::TypeNotExportable { .. }
+                        ))
+                    ),
+                    "{bad:?}"
+                );
+            };
+            refused(store.open_writer(&key).await.map(|_| ()));
+            refused(store.open_reader(&key).await.map(|_| ()));
+            refused(
+                store
+                    .download_url(&key, Duration::from_secs(60))
+                    .await
+                    .map(|_| ()),
+            );
+            let sink: Pin<Box<dyn AsyncWrite + Send>> = Box::pin(tokio::io::sink());
+            refused(
+                store
+                    .finalize_part(&key, ExportPartWriter::new(sink))
+                    .await
+                    .map(|_| ()),
+            );
+        }
+        assert!(!tmp.path().join("exports").exists());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_type_that_is_not_one_component_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalFsOutputStore::new(tmp.path().join("exports"), "http://localhost:8080");
+        let mut key = ExportPartKey::output("t1", ExportJobId::new(), "Patient", 0, 1);
+        key.file_type = "../output".to_string();
+        assert!(store.open_writer(&key).await.is_err());
+        assert!(!tmp.path().join("exports").exists());
+    }
 
     #[tokio::test]
     async fn delete_tenant_outputs_removes_only_that_tenant() {
