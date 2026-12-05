@@ -848,7 +848,7 @@ The server can be configured via command-line arguments or environment variables
 | Environment Variable | CLI Argument | Description | Default |
 |---------------------|--------------|-------------|---------|
 | `FHIRPATH_SERVER_PORT` | `--port` | Server port | `3000` |
-| `FHIRPATH_SERVER_HOST` | `--host` | Server host | `127.0.0.1` |
+| `FHIRPATH_SERVER_HOST` | `--host` | Server host. Any other address than loopback is logged as a warning at startup: see [Network placement](#network-placement) | `127.0.0.1` |
 | `FHIRPATH_LOG_LEVEL` | `--log-level` | Log level (error/warn/info/debug/trace) | `info` |
 | `FHIRPATH_ENABLE_CORS` | `--enable-cors` | Enable CORS | `true` |
 | `FHIRPATH_CORS_ORIGINS` | `--cors-origins` | Allowed origins (comma-separated) | `*` |
@@ -860,6 +860,17 @@ The server can be configured via command-line arguments or environment variables
 | `FHIRPATH_SERVER_ALLOWED_TERMINOLOGY_SERVERS` | `--allowed-terminology-servers` | Further terminology servers a request's `terminologyServer` parameter may name, comma-separated. The server does not authenticate callers, so a request naming any other server is refused (400) rather than letting callers point it at hosts it can reach | none |
 | `FHIRPATH_TERMINOLOGY_TIMEOUT` | — | Terminology request timeout in seconds (`0` disables) | `30` |
 | `FHIRPATH_TERMINOLOGY_MAX_CALLS` | — | Max remote terminology server calls per evaluation: each distinct lookup, plus each identical lookup re-sent after a transient failure; a rate-limited answer (429, or 503 with `Retry-After`) is held, after the client's own back-off, until the server's retry time (default 1 s, at most 60 s); cache hits do not count (`0` disables) | `1000` |
+
+#### Network placement
+
+`fhirpath-server` authenticates no caller. Any peer that can reach the listener
+can evaluate expressions and use the configured terminology server. Run it on a
+private network or behind a proxy that authenticates callers, unless it is meant
+to be open.
+
+- The default bind is `127.0.0.1`. The container image binds `0.0.0.0`.
+- On any address that is not loopback, `fhirpath-server` logs a warning at
+  startup.
 
 #### HTTP Compression
 

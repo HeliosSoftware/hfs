@@ -136,6 +136,15 @@ pub struct HtsConfig {
     /// convenience, not part of the FHIR contract.
     #[arg(long, env = "HTS_UI_ENABLED", default_value = "true")]
     pub ui_enabled: bool,
+
+    /// Shared bearer token for the routes that change content (#2878).
+    ///
+    /// When set, resource create, update and delete, `POST /import` and the
+    /// UI's `POST /ui/hts/import` need `Authorization: Bearer <token>` and
+    /// answer `401` without it. Reads and read operations stay open. Unset
+    /// or empty (the default) leaves every route open.
+    #[arg(long, env = "HTS_API_TOKEN", hide_env_values = true)]
+    pub api_token: Option<String>,
 }
 
 /// Prints `database_url` without credentials or connection options (#2149).
@@ -158,6 +167,7 @@ impl fmt::Debug for HtsConfig {
             bootstrap_batch_size,
             import_languages,
             ui_enabled,
+            api_token,
         } = self;
         f.debug_struct("HtsConfig")
             .field("port", port)
@@ -177,6 +187,7 @@ impl fmt::Debug for HtsConfig {
             .field("bootstrap_batch_size", bootstrap_batch_size)
             .field("import_languages", import_languages)
             .field("ui_enabled", ui_enabled)
+            .field("api_token", &api_token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -185,6 +196,11 @@ impl HtsConfig {
     /// Returns the socket address string for binding.
     pub fn socket_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    /// Whether `HTS_API_TOKEN` is set to a value that is not blank.
+    pub fn api_token_configured(&self) -> bool {
+        crate::api_token::ApiToken::from_config(self.api_token.as_deref()).is_some()
     }
 }
 
@@ -205,6 +221,7 @@ impl Default for HtsConfig {
             bootstrap_batch_size: 5000,
             import_languages: String::new(),
             ui_enabled: true,
+            api_token: None,
         }
     }
 }
@@ -904,6 +921,40 @@ mod tests {
         ] {
             assert!(!debug.contains("SECRET"), "secret in Debug output: {debug}");
             assert!(debug.contains("database_url"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn the_api_token_stays_out_of_help_and_debug() {
+        use clap::CommandFactory;
+        let arg = Cli::command()
+            .find_subcommand("run")
+            .expect("no `run` subcommand")
+            .get_arguments()
+            .find(|arg| arg.get_env().is_some_and(|env| env == "HTS_API_TOKEN"))
+            .expect("`run` does not read HTS_API_TOKEN")
+            .clone();
+        assert!(arg.is_hide_env_values_set());
+
+        let config = HtsConfig {
+            api_token: Some("TOKEN-SECRET".to_string()),
+            ..Default::default()
+        };
+        assert!(config.api_token_configured());
+        for debug in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!debug.contains("SECRET"), "token in Debug output: {debug}");
+            assert!(debug.contains("api_token"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn a_blank_api_token_is_not_configured() {
+        for api_token in [None, Some(String::new()), Some("  ".to_string())] {
+            let config = HtsConfig {
+                api_token,
+                ..Default::default()
+            };
+            assert!(!config.api_token_configured());
         }
     }
 
