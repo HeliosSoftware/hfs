@@ -981,6 +981,19 @@ where
                         resource,
                     );
                 }
+                if entry.method == BundleMethod::Delete
+                    && let Ok((resource_type, id)) =
+                        parse_bundle_request_url(&entry.method, &entry.url)
+                    && resource_type == "StructureDefinition"
+                {
+                    if id.is_empty() {
+                        state.validation().reset_stored_profiles(tenant.tenant_id());
+                    } else {
+                        state
+                            .validation()
+                            .remove_stored_profile(tenant.tenant_id(), &id);
+                    }
+                }
                 if entry.method == BundleMethod::Patch
                     && let Ok((resource_type, id)) = parse_request_url(&entry.url)
                     && resource_type == "StructureDefinition"
@@ -1961,6 +1974,11 @@ where
                     .await
                 {
                     Ok(ConditionalDeleteResult::Deleted(deleted)) => {
+                        if resource_type == "StructureDefinition" {
+                            state
+                                .validation()
+                                .remove_stored_profile(tenant.tenant_id(), deleted.id());
+                        }
                         // Announced like the unconditional DELETE below (#862),
                         // naming the resource the criteria resolved to, with the
                         // pre-delete content the result carries.
@@ -2032,6 +2050,11 @@ where
             };
             match deleted {
                 Ok(()) => {
+                    if resource_type == "StructureDefinition" {
+                        state
+                            .validation()
+                            .remove_stored_profile(tenant.tenant_id(), &id);
+                    }
                     super::write_event::report(
                         state,
                         tenant.context(),
