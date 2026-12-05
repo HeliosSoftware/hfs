@@ -1874,6 +1874,13 @@ async fn init_auth_with_audit(
     tenant_url_routing: bool,
     public_base_url: &str,
 ) -> anyhow::Result<(AuthConfig, Option<Arc<AuthMiddlewareState>>)> {
+    let value_errors = AuthConfig::env_value_errors();
+    if !value_errors.is_empty() {
+        anyhow::bail!(
+            "Invalid auth configuration:\n  - {}",
+            value_errors.join("\n  - ")
+        );
+    }
     let auth_config = AuthConfig::from_env();
 
     if !auth_config.enabled {
@@ -2456,6 +2463,85 @@ fn spawn_postgres_search_param_refresh(
                 Err(e) => tracing::warn!(
                     "SearchParameter registry refresh failed; serving the stale cache: {e}"
                 ),
+            }
+        }
+    });
+}
+
+/// Keeps the materialized views of stored ViewDefinitions on PostgreSQL
+/// (`HFS_SOF_MATERIALIZED_VIEWS`): installs the catalog and triggers, then
+/// reconciles on an interval and whenever a ViewDefinition is written. With
+/// the setting off, removes what an earlier run installed.
+///
+/// Everything here runs off the startup path: a failure leaves SQL Queries
+/// compiling their views live, which is what they did before the feature.
+#[cfg(feature = "postgres")]
+fn spawn_postgres_materialized_views(
+    backend: Arc<helios_persistence::backends::postgres::PostgresBackend>,
+    config: &ServerConfig,
+) {
+    let enabled = config.sof_materialized_views;
+    let interval = std::time::Duration::from_secs(config.sof_materialized_views_interval_secs);
+    // A query that waited still has to run inside the request timeout.
+    let wait = std::time::Duration::from_secs(
+        config
+            .sof_materialized_views_wait_secs
+            .min(config.request_timeout / 2),
+    );
+    if enabled && wait.as_secs() < config.sof_materialized_views_wait_secs {
+        tracing::warn!(
+            "HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS={} is limited to {} s, half of \
+             HFS_REQUEST_TIMEOUT",
+            config.sof_materialized_views_wait_secs,
+            wait.as_secs()
+        );
+    }
+    tokio::spawn(async move {
+        if !enabled {
+            match backend.disable_stored_views().await {
+                Ok(true) => info!("Materialized views are off; removed their triggers and tables"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    "Materialized views are off, but removing their triggers failed: {e}"
+                ),
+            }
+            return;
+        }
+        // Installing takes a brief lock on `resources`; retry while it is busy.
+        loop {
+            match backend.enable_stored_views().await {
+                Ok(()) => break,
+                Err(e) => {
+                    tracing::warn!("Materialized views not installed yet; retrying: {e}");
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+            }
+        }
+        info!("Materialized views enabled for stored ViewDefinitions");
+        backend.set_stored_views_wait(wait);
+        let listener = backend.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = listener.listen_stored_views().await {
+                    tracing::warn!(
+                        "Not notified of written ViewDefinitions; their materialized views \
+                         wait for the interval: {e}"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+        loop {
+            match backend.reconcile_stored_views().await {
+                Ok(report) if report.built + report.dropped + report.failed > 0 => {
+                    info!(?report, "Materialized views reconciled")
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("Materialized view reconcile failed: {e}"),
+            }
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                () = backend.stored_views_changed() => {}
             }
         }
     });
@@ -4098,6 +4184,7 @@ async fn start_postgres(
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
     spawn_postgres_search_param_refresh(backend.clone(), &config);
+    spawn_postgres_materialized_views(backend.clone(), &config);
 
     let serve_audit_state = audit_state.clone();
     // The PostgreSQL backend also hosts the per-user settings store, so it always
@@ -4199,6 +4286,7 @@ async fn start_postgres_elasticsearch(
     // Refresh reads from the primary; the ES backend shares its registry Arc.
     // Seeding waits for the composite below, so the writes also index into ES.
     spawn_postgres_search_param_refresh(pg.clone(), &config);
+    spawn_postgres_materialized_views(pg.clone(), &config);
 
     // Build Elasticsearch configuration from server config
     let es_nodes: Vec<String> = config
