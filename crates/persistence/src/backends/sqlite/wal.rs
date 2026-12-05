@@ -81,7 +81,7 @@ impl SqliteBackend {
             RUNNING_TRUNCATE_WAIT
         };
         let report = self
-            .run_blocking(move |conn| {
+            .run_blocking_to_completion(move |conn| {
                 checkpoint_wal_waiting(conn, wait).map_err(|e| {
                     StorageError::Backend(BackendError::Internal {
                         backend_name: "sqlite".to_string(),
