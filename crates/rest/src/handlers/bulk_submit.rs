@@ -278,7 +278,9 @@ fn not_owned(sub_id: &SubmissionId) -> RestError {
 const POLL_LIMITER_MAX_KEYS: usize = 100_000;
 
 /// Buckets for the status-poll surface. Private to this module, so a hammering
-/// poller cannot spend another surface's budget.
+/// poller cannot spend another surface's budget. A poll that ends in a billed
+/// miss gives its bucket back (see [`poll_miss`]), so the map holds the tokens
+/// that resolved for a client and its size follows real submissions.
 static POLL_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_KEYS);
 
 /// One bucket per client (principal, else peer address), charged for each poll
@@ -335,6 +337,12 @@ fn check_poll_miss_ceiling(
 
 /// The `404` of a poll that found no submission the client may see, charged to
 /// the client's miss budget.
+///
+/// Once the miss is charged, the per-token bucket the poll opened is dropped:
+/// the client's miss budget already limits it, and invented tokens must not
+/// take up the room that polls of real submissions need. The bucket stays when
+/// the miss could not be charged (no client identity, or a miss limiter with
+/// no room for this client), so such polls remain bounded per token.
 fn poll_miss(
     cfg: &BulkSubmitConfig,
     principal: Option<&Principal>,
@@ -343,14 +351,15 @@ fn poll_miss(
 ) -> RestError {
     if cfg.poll_rate_limit > 0
         && let Some(client) = poll_client_key(principal, peer)
+        && POLL_MISS_LIMITER
+            .check_window(
+                &client,
+                cfg.poll_rate_limit,
+                Duration::from_secs(cfg.poll_rate_window_secs),
+            )
+            .is_ok()
     {
-        // Already over the ceiling only when another miss raced this one past
-        // the check; the answer is a 404 either way.
-        let _ = POLL_MISS_LIMITER.check_window(
-            &client,
-            cfg.poll_rate_limit,
-            Duration::from_secs(cfg.poll_rate_window_secs),
-        );
+        POLL_LIMITER.forget(&poll_rate_limit_key(token, principal, peer));
     }
     RestError::NotFound {
         resource_type: "bulk-submit-status".to_string(),
@@ -2259,6 +2268,60 @@ mod tests {
             let _ = poll_miss(&cfg, None, None, &format!("anonymous-{i}"));
         }
         check_poll_miss_ceiling(&cfg, None, None).expect("no client identity, no shared bucket");
+    }
+
+    /// A poll that misses gives back the per-token bucket it opened, so
+    /// invented tokens leave nothing in the limiter that serves polls of real
+    /// submissions; a token that resolves keeps its bucket (#3082).
+    #[test]
+    fn a_missed_poll_leaves_no_per_token_bucket() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 2,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let peer: Option<IpAddr> = Some("198.51.100.82".parse().unwrap());
+        let invented = "3082-invented-token";
+        let key = poll_rate_limit_key(invented, None, peer);
+
+        check_poll_rate_limit(&cfg, invented, None, peer).expect("first poll");
+        assert!(POLL_LIMITER.contains(&key));
+        assert!(matches!(
+            poll_miss(&cfg, None, peer, invented),
+            RestError::NotFound { .. }
+        ));
+        assert!(!POLL_LIMITER.contains(&key));
+
+        let resolved = "3082-resolved-token";
+        let resolved_key = poll_rate_limit_key(resolved, None, peer);
+        for _ in 0..2 {
+            check_poll_rate_limit(&cfg, resolved, None, peer).expect("within the limit");
+        }
+        assert!(POLL_LIMITER.contains(&resolved_key));
+        assert!(matches!(
+            check_poll_rate_limit(&cfg, resolved, None, peer),
+            Err(RestError::TooManyRequests { .. })
+        ));
+    }
+
+    /// A miss that cannot be billed to a client keeps its per-token bucket, so
+    /// a caller with neither a principal nor a peer address stays limited per
+    /// token.
+    #[test]
+    fn an_unbilled_miss_keeps_its_per_token_bucket() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 1,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let invented = "3082-anonymous-token";
+        check_poll_rate_limit(&cfg, invented, None, None).expect("first poll");
+        let _ = poll_miss(&cfg, None, None, invented);
+        assert!(POLL_LIMITER.contains(&poll_rate_limit_key(invented, None, None)));
+        assert!(matches!(
+            check_poll_rate_limit(&cfg, invented, None, None),
+            Err(RestError::TooManyRequests { .. })
+        ));
     }
 
     #[test]
