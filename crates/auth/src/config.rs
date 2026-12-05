@@ -80,6 +80,12 @@ pub struct AuthConfig {
     /// The IdP's end-session (RP-initiated logout) endpoint. Discovered from
     /// `.well-known/openid-configuration` when unset.
     pub smart_end_session_endpoint: Option<String>,
+    /// Refuses a token that carries no tenant claim
+    /// (`HFS_AUTH_REQUIRE_TENANT_CLAIM`, default `false`), instead of letting
+    /// the request fall back to the default tenant. A token whose resource
+    /// and operation scopes are all `system/` scopes is exempt
+    /// ([`ScopeSet::is_system_only`](crate::ScopeSet::is_system_only)).
+    pub require_tenant_claim: bool,
 }
 
 /// Returns `url` without anything that can carry a credential: userinfo,
@@ -149,6 +155,7 @@ impl std::fmt::Debug for AuthConfig {
             web_scopes,
             web_cookie_secure,
             smart_end_session_endpoint,
+            require_tenant_claim,
         } = self;
         let url = |value: &Option<String>| value.as_deref().map(redact_url);
         f.debug_struct("AuthConfig")
@@ -191,6 +198,7 @@ impl std::fmt::Debug for AuthConfig {
                 "smart_end_session_endpoint",
                 &url(smart_end_session_endpoint),
             )
+            .field("require_tenant_claim", require_tenant_claim)
             .finish()
     }
 }
@@ -291,6 +299,9 @@ impl AuthConfig {
                 .unwrap_or_else(|| "openid profile email".to_string()),
             web_cookie_secure: switch_from_env("HFS_UI_LOGIN_COOKIE_SECURE", true).unwrap_or(true),
             smart_end_session_endpoint: env::var("HFS_SMART_END_SESSION_ENDPOINT").ok(),
+            require_tenant_claim: env::var("HFS_AUTH_REQUIRE_TENANT_CLAIM")
+                .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                .unwrap_or(false),
         }
     }
 
@@ -428,6 +439,7 @@ impl Default for AuthConfig {
             web_scopes: "openid profile email".to_string(),
             web_cookie_secure: true,
             smart_end_session_endpoint: None,
+            require_tenant_claim: false,
         }
     }
 }
@@ -489,6 +501,7 @@ mod tests {
         "HFS_AUTH_FHIR_USER_CLAIM",
         "HFS_AUTH_ALGORITHMS",
         "HFS_AUTH_JWKS_MIN_REFRESH_INTERVAL",
+        "HFS_AUTH_REQUIRE_TENANT_CLAIM",
         "HFS_SMART_TOKEN_ENDPOINT",
         "HFS_SMART_AUTHORIZE_ENDPOINT",
         "HFS_SMART_JWKS_URL",
@@ -521,6 +534,27 @@ mod tests {
             config.allowed_algorithms,
             vec!["RS256", "RS384", "ES256", "ES384"]
         );
+        assert!(!config.require_tenant_claim);
+    }
+
+    /// The tenant-claim requirement is off unless switched on.
+    #[test]
+    fn test_from_env_require_tenant_claim() {
+        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        clear_auth_env();
+        assert!(!AuthConfig::from_env().require_tenant_claim);
+        assert!(!AuthConfig::default().require_tenant_claim);
+
+        for on in ["true", "TRUE", "1"] {
+            unsafe { env::set_var("HFS_AUTH_REQUIRE_TENANT_CLAIM", on) };
+            assert!(AuthConfig::from_env().require_tenant_claim, "{on}");
+        }
+        for off in ["false", "0", ""] {
+            unsafe { env::set_var("HFS_AUTH_REQUIRE_TENANT_CLAIM", off) };
+            assert!(!AuthConfig::from_env().require_tenant_claim, "{off:?}");
+        }
+
+        clear_auth_env();
     }
 
     #[test]
