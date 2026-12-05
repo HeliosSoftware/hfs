@@ -398,7 +398,7 @@ An event is lost only when a policy or a failure says so, and each loss is count
 
 | Series | Labels | Meaning |
 |--------|--------|---------|
-| `audit_events_dropped_total` | `sink`, `reason` | Events never persisted. `reason`: `queue_full` (`drop` policy), `queue_closed`, `serialize_failed`, `write_failed` (non-transient error), `retries_exhausted` |
+| `audit_events_dropped_total` | `sink`, `reason` | Events never persisted. `reason`: `queue_full` (`drop` policy), `queue_closed`, `writer_panicked` (the sink panicked while writing a batch; the writer continues), `serialize_failed`, `write_failed` (non-transient error), `retries_exhausted` |
 | `audit_write_retries_total` | `sink` | Transient database write failures that were retried |
 | `audit_queue_depth` | `sink` | Events accepted and not yet written |
 

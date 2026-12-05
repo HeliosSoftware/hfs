@@ -32,6 +32,9 @@
 //!   PostgreSQL connection pools (ceiling, open, idle, waiting callers),
 //!   sampled at scrape time from sources the server registers (#1907). Only
 //!   a fixed `pool` label.
+//! - [`background`] — panic containment for periodic background loops: a
+//!   panicking iteration is logged and counted in
+//!   `hfs_background_task_panics_total{task}` and the loop continues (#3065).
 //! - [`shutdown`] — the SIGINT/SIGTERM future every server drains on.
 //! - [`redact`] — strips credentials from URLs before they reach logs or
 //!   responses (#2149).
@@ -64,6 +67,7 @@
 //! - OTLP *metrics* are expected to be produced by an OpenTelemetry Collector
 //!   scraping `/metrics`; the app itself only pushes OTLP *traces*.
 
+pub mod background;
 pub mod composite_metrics;
 pub mod dashboard;
 pub mod dashboard_counters;
