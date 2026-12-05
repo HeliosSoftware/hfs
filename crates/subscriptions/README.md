@@ -232,7 +232,9 @@ A Subscription's endpoint is written by whoever can write the resource, so rest-
 - A DNS name is checked when it is resolved: if it resolves only to such addresses (`localhost`, an internal record) the delivery is refused, and the connection is made to the address that was checked.
 - Redirects are never followed. A `3xx` answer is a permanent delivery error, so the Subscription's headers are not re-sent to a host the endpoint did not name. Register the final URL.
 
-`HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true` lifts the first two rules for local development and CI. Deliveries made through an HTTP proxy are resolved by the proxy and are outside these checks.
+`HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true` lifts the first two rules for local development and CI.
+
+When `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set, deliveries go through that proxy and the proxy resolves the endpoint's name. HFS then resolves the name itself before each delivery and refuses it when it resolves only to such addresses, but it cannot check what the proxy resolves: a name only the proxy can resolve, or one that answers differently the second time, is the proxy's to refuse, and startup logs a `warn` saying so. The proxy's own host may be on a private address.
 
 Some Subscription headers are never sent on a rest-hook or FHIR Messaging delivery, because they would change which backend answers or how the request is framed: `Host`, `Content-Length`, `Transfer-Encoding`, the hop-by-hop headers `Connection`, `Keep-Alive`, `TE`, `Trailer` and `Upgrade`, any `Proxy-*` header, and the forwarding and rewrite headers a proxy or framework in front of the receiver may trust: `Forwarded`, any `X-Forwarded-*` header, `X-Real-IP`, `X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method-Override`, `X-Method-Override` and `X-HTTP-Method`. Each one is skipped with a `warn` log and the delivery goes ahead without it. Credentials such as `Authorization` and API-key headers are sent as written.
 

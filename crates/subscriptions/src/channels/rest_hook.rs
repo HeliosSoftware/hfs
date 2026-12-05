@@ -82,6 +82,9 @@ impl RestHookChannel {
             if let Some(reason) = check_endpoint_host(endpoint) {
                 return Ok(DispatchResult::PermanentError(reason));
             }
+            if let Some(reason) = egress::check_endpoint_resolution(endpoint).await {
+                return Ok(DispatchResult::PermanentError(reason));
+            }
         }
 
         let mut request = self
