@@ -6427,10 +6427,7 @@ fn build_hierarchical_expansion(
         }
     }
 
-    Ok(crate::backends::hierarchy::nest_expansion(
-        flat,
-        &parent_to_children,
-    ))
+    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children)
 }
 
 /// Write computed expansion entries into the `value_set_expansions` cache.
@@ -10657,6 +10654,64 @@ mod tests {
             }
           ]
         }"#
+    }
+
+    /// A CodeSystem whose concepts form one `parent` chain `len` long, and a
+    /// ValueSet including all of it.
+    fn bundle_with_parent_chain(len: usize) -> String {
+        let concepts: Vec<serde_json::Value> = (0..len)
+            .map(|i| {
+                let mut concept = serde_json::json!({ "code": format!("n{i:05}") });
+                if i > 0 {
+                    concept["property"] = serde_json::json!([
+                        { "code": "parent", "valueCode": format!("n{:05}", i - 1) }
+                    ]);
+                }
+                concept
+            })
+            .collect();
+        serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [
+                { "resource": {
+                    "resourceType": "CodeSystem",
+                    "id": "cs-chain",
+                    "url": "http://example.org/cs-chain",
+                    "status": "active",
+                    "content": "complete",
+                    "property": [{ "code": "parent", "type": "code" }],
+                    "concept": concepts
+                } },
+                { "resource": {
+                    "resourceType": "ValueSet",
+                    "id": "vs-chain",
+                    "url": "http://example.org/vs-chain",
+                    "status": "active",
+                    "compose": { "include": [{ "system": "http://example.org/cs-chain" }] }
+                } }
+            ]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn expand_hierarchical_refuses_a_parent_chain_past_the_depth_bound() {
+        let b = backend();
+        b.import_bundle(&ctx(), bundle_with_parent_chain(400).as_bytes())
+            .await
+            .unwrap();
+        let request = |hierarchical| ExpandRequest {
+            url: Some("http://example.org/vs-chain".into()),
+            hierarchical,
+            ..Default::default()
+        };
+
+        let err = b.expand(&ctx(), request(Some(true))).await.unwrap_err();
+        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+
+        let flat = b.expand(&ctx(), request(None)).await.unwrap();
+        assert_eq!(flat.total, Some(400));
     }
 
     #[tokio::test]
