@@ -20,6 +20,7 @@ use axum::{
 use helios_audit::{AuditAction, AuditEventBuilder, AuditSink, ExclusionFilter};
 
 use crate::audit::AttributeToPrincipal;
+use crate::error::ForbiddenReason;
 use helios_auth::{
     AccessScope, AuthConfig, AuthError, AuthProvider, FhirOperation, Principal, SmartPermissions,
     SmartScopePolicy,
@@ -228,6 +229,12 @@ pub async fn auth_middleware(
 /// does not classify, except the root batch endpoint whose handler authorizes
 /// each entry itself.
 ///
+/// A request granted here can still be refused by its handler, on a scope
+/// check of its own (a conditional write without `search`, a payload outside
+/// the launch patient's compartment). When the response to a granted request
+/// is a `403`, a denial event (outcome `8`) is recorded after the grant, with
+/// the handler's reason, so the trail does not end on "Granted".
+///
 /// If no [`Principal`] is present in extensions (exempt path or auth disabled),
 /// the request passes through.
 pub async fn authz_middleware(
@@ -248,6 +255,7 @@ pub async fn authz_middleware(
     // URL-path tenant routing the tenant prefix has not been stripped yet (that
     // happens downstream, inside the FHIR router), so strip it here first.
     let routed = routed_path(&path, auth_state.tenant_url_routing);
+    let mut granted = None;
     match extract_operation(&routed, method.as_str()) {
         Some((resource_type, operation)) => {
             match SmartScopePolicy::check(&principal, &resource_type, operation) {
@@ -290,6 +298,7 @@ pub async fn authz_middleware(
                         .build();
                     auth_state.audit_sink.record(event).await;
                     request.extensions_mut().insert(scope);
+                    granted = Some((resource_type, operation));
                 }
                 Err(err) => {
                     warn!(
@@ -336,7 +345,58 @@ pub async fn authz_middleware(
         None => {}
     }
 
-    next.run(request).await
+    let response = next.run(request).await;
+    if let Some((resource_type, operation)) = granted
+        && response.status() == StatusCode::FORBIDDEN
+    {
+        let outcome_desc = handler_denial_desc(
+            operation,
+            &resource_type,
+            response
+                .extensions()
+                .get::<ForbiddenReason>()
+                .map(|reason| reason.0.as_str()),
+        );
+        warn!(
+            sub = %principal.subject(),
+            resource_type = %resource_type,
+            operation = %operation,
+            "Authorization denied by the handler after the scope grant"
+        );
+        let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
+            .action(AuditAction::Execute)
+            .outcome("8")
+            .outcome_desc(outcome_desc)
+            .principal(&principal)
+            .resource(&resource_type, "")
+            .build();
+        auth_state.audit_sink.record(event).await;
+    }
+    response
+}
+
+/// The most characters of a handler's refusal an audit event records. The
+/// text can quote values the request supplied.
+const HANDLER_DENIAL_REASON_MAX_CHARS: usize = 512;
+
+/// The outcome description of the denial recorded when a handler answers
+/// `403` to a request this layer granted: the operation and type the grant
+/// named, then the handler's reason when the response carries one.
+fn handler_denial_desc(
+    operation: FhirOperation,
+    resource_type: &str,
+    reason: Option<&str>,
+) -> String {
+    match reason {
+        Some(reason) => {
+            let reason: String = reason
+                .chars()
+                .take(HANDLER_DENIAL_REASON_MAX_CHARS)
+                .collect();
+            format!("Forbidden: {operation} on {resource_type}: {reason}")
+        }
+        None => format!("Forbidden: {operation} on {resource_type}"),
+    }
 }
 
 /// The refusal for an endpoint a `patient/` scope cannot reach.
@@ -715,20 +775,29 @@ fn extract_operation(path: &str, method: &str) -> Option<(String, FhirOperation)
     }
 
     // Read-shaped operations (e.g. `$everything`) are authorized as Read
-    // against the resource type in the first path segment, for any HTTP
-    // method — checked before the method-based fallthrough below so a POST
-    // is not misclassified as Create. Covers both `/{type}/$op` and
-    // `/{type}/{id}/$op`.
-    if segments
-        .last()
-        .is_some_and(|s| READ_SHAPED_OPERATIONS.contains(s))
-    {
+    // against the resource type in the first path segment, checked before
+    // the method-based fallthrough below so a POST is not misclassified as
+    // Create.
+    //
+    // As above, the match is on the route shape and the methods the
+    // operation routes serve, not on the segment text. A path that carries
+    // one of these names where a resource id or version id goes
+    // (`PUT /{type}/$everything`, `DELETE /{type}/{id}/_history/$meta`) is
+    // dispatched to the ordinary instance handlers and is classified by its
+    // method like any other id.
+    let operation_method = matches!(method, "GET" | "HEAD" | "POST");
+    let read_shaped = operation_method
+        && match segments.as_slice() {
+            [_, op] | [_, _, op] => READ_SHAPED_OPERATIONS.contains(op),
+            [_, _, "_history", _, "$meta"] => true,
+            _ => false,
+        };
+    if read_shaped {
         return Some((resource_type, FhirOperation::Read));
     }
-    if segments
-        .last()
-        .is_some_and(|s| UPDATE_SHAPED_OPERATIONS.contains(s))
-    {
+    let update_shaped = method == "POST"
+        && matches!(segments.as_slice(), [_, _, op] if UPDATE_SHAPED_OPERATIONS.contains(op));
+    if update_shaped {
         return Some((resource_type, FhirOperation::Update));
     }
 
@@ -1124,6 +1193,50 @@ mod tests {
                 Some(("Task".to_string(), FhirOperation::Update)),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn an_operation_name_in_an_id_position_is_classified_by_method() {
+        let op = |path: &str, method: &str| extract_operation(path, method).map(|(_, op)| op);
+        for name in [
+            "$everything",
+            "$export",
+            "$meta",
+            "$meta-add",
+            "$meta-delete",
+        ] {
+            let as_id = format!("/Observation/{name}");
+            assert_eq!(op(&as_id, "PUT"), Some(FhirOperation::Update), "{as_id}");
+            assert_eq!(op(&as_id, "PATCH"), Some(FhirOperation::Update), "{as_id}");
+            assert_eq!(op(&as_id, "DELETE"), Some(FhirOperation::Delete), "{as_id}");
+
+            let as_version = format!("/Observation/o1/_history/{name}");
+            assert_eq!(
+                op(&as_version, "DELETE"),
+                Some(FhirOperation::Delete),
+                "{as_version}"
+            );
+            assert_eq!(
+                op(&as_version, "GET"),
+                Some(FhirOperation::Read),
+                "{as_version}"
+            );
+        }
+        for name in ["$meta-add", "$meta-delete"] {
+            let as_id = format!("/Observation/{name}");
+            assert_eq!(op(&as_id, "GET"), Some(FhirOperation::Read), "{as_id}");
+            assert_eq!(op(&as_id, "POST"), Some(FhirOperation::Create), "{as_id}");
+            let instance = format!("/Observation/o1/{name}");
+            assert_eq!(
+                op(&instance, "DELETE"),
+                Some(FhirOperation::Delete),
+                "{instance}"
+            );
+        }
+        for path in ["/Observation/o1/$meta", "/Observation/o1/_history/2/$meta"] {
+            assert_eq!(op(path, "DELETE"), Some(FhirOperation::Delete), "{path}");
+            assert_eq!(op(path, "PUT"), Some(FhirOperation::Update), "{path}");
         }
     }
 

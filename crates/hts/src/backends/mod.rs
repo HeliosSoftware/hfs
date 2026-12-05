@@ -33,6 +33,63 @@ pub mod postgres;
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresTerminologyBackend;
 
+/// Largest key, in bytes, a backend response cache stores.
+///
+/// The keys are built from request parameters whose length the caller
+/// chooses, and the caches bound their entries by count only. With this cap a
+/// cache of `n` entries holds at most `n` times this many key bytes. Real
+/// keys (canonical URLs, codes, versions, a property list) are far shorter.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const BACKEND_CACHE_MAX_KEY_BYTES: usize = 4 * 1024;
+
+/// The heap bytes a cache key holds, for [`cache_key_fits`].
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) trait CacheKeyBytes {
+    fn key_bytes(&self) -> usize;
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+impl CacheKeyBytes for String {
+    fn key_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+impl CacheKeyBytes for &str {
+    fn key_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+impl<T: CacheKeyBytes> CacheKeyBytes for Option<T> {
+    fn key_bytes(&self) -> usize {
+        self.as_ref().map_or(0, CacheKeyBytes::key_bytes)
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+impl<A: CacheKeyBytes, B: CacheKeyBytes> CacheKeyBytes for (A, B) {
+    fn key_bytes(&self) -> usize {
+        self.0.key_bytes() + self.1.key_bytes()
+    }
+}
+
+#[cfg(test)]
+impl CacheKeyBytes for i32 {
+    fn key_bytes(&self) -> usize {
+        std::mem::size_of::<i32>()
+    }
+}
+
+/// Whether a backend response cache may store `key`: it is no larger than
+/// [`BACKEND_CACHE_MAX_KEY_BYTES`].
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn cache_key_fits<K: CacheKeyBytes>(key: &K) -> bool {
+    key.key_bytes() <= BACKEND_CACHE_MAX_KEY_BYTES
+}
+
 /// Precedence among `code_systems` rows sharing one canonical URL.
 ///
 /// This is the single definition of "which row wins when the caller did not pin

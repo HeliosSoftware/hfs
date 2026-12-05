@@ -2106,6 +2106,12 @@ pub fn mount_with_conformance_source_and_runtime(
             state.clone(),
             cross_site::refuse_cross_site_writes,
         ))
+        // Outermost, so the session gate's redirects and every refusal above
+        // are covered along with the pages and fragments: none of them is
+        // kept by the browser to be shown again once the session has ended.
+        // The embedded assets and the handlers that choose their own policy
+        // keep it.
+        .layer(middleware::from_fn(no_store_pages))
         .with_state(state)
         // Registered after the UI layers so neither arm of `/` picks them up:
         // the redirect needs none, and `POST /` (FHIR batch) must reach the
@@ -2476,6 +2482,26 @@ async fn revalidate_assets(request: axum::extract::Request, next: middleware::Ne
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-cache"),
     );
+    response
+}
+
+/// Adds `Cache-Control: no-store` to every UI response that does not set its
+/// own, so a page or htmx fragment is never written to the browser's HTTP
+/// cache or kept in its back/forward cache: a Back navigation asks the server
+/// again, which checks the session. Responses that already carry a
+/// `Cache-Control` (the embedded assets' `no-cache`, a download's
+/// `private, no-store`) are left as they are.
+async fn no_store_pages(request: axum::extract::Request, next: middleware::Next) -> Response {
+    let mut response = next.run(request).await;
+    if !response
+        .headers()
+        .contains_key(axum::http::header::CACHE_CONTROL)
+    {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
     response
 }
 
@@ -8980,29 +9006,33 @@ async fn history_diff(locale: RequestLocale, axum::Form(form): axum::Form<DiffFo
         });
     };
 
-    // Diffing two posted documents is CPU work sized by the caller; keep it
-    // off the runtime's worker threads.
-    let diff = tokio::task::spawn_blocking(move || history::diff(&from, &to, show_metadata)).await;
-    let Ok(diff) = diff else {
-        return render(HistoryDiffFragment {
+    // Diffing two posted documents and rendering the rows are both CPU work
+    // sized by the caller; keep them off the runtime's worker threads.
+    let (from_label, to_label) = (form.from_label, form.to_label);
+    let rendered = tokio::task::spawn_blocking(move || {
+        render(HistoryDiffFragment {
+            i18n,
+            diff: history::diff(&from, &to, show_metadata),
+            from_label,
+            to_label,
+            show_metadata,
+            deleted,
+            parse_error: false,
+        })
+    })
+    .await;
+    match rendered {
+        Ok(response) => response,
+        Err(_) => render(HistoryDiffFragment {
             i18n,
             diff: history::diff(&serde_json::Value::Null, &serde_json::Value::Null, true),
-            from_label: form.from_label,
-            to_label: form.to_label,
+            from_label: String::new(),
+            to_label: String::new(),
             show_metadata,
             deleted,
             parse_error: true,
-        });
-    };
-    render(HistoryDiffFragment {
-        i18n,
-        diff,
-        from_label: form.from_label,
-        to_label: form.to_label,
-        show_metadata,
-        deleted,
-        parse_error: false,
-    })
+        }),
+    }
 }
 
 /// How many times the pending dashboard re-requests itself before it stops and

@@ -108,7 +108,9 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
             matches,
         };
         if let Ok(mut w) = self.translate_response_cache.write() {
-            if w.len() < PG_TRANSLATE_RESPONSE_CACHE_MAX || w.contains_key(&cache_key) {
+            if crate::backends::cache_key_fits(&cache_key)
+                && (w.len() < PG_TRANSLATE_RESPONSE_CACHE_MAX || w.contains_key(&cache_key))
+            {
                 w.insert(cache_key, Arc::new(response.clone()));
             }
         }

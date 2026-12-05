@@ -1935,7 +1935,9 @@ fn format_csv(rows: &[serde_json::Value], include_header: bool) -> Result<Vec<u8
     Ok(out)
 }
 
-/// Applies the same formula guard as `helios_sof`'s CSV writer to string cells.
+/// Applies the same formula guard as `helios_sof`'s CSV writer to string cells,
+/// then quotes a cell that contains `,`, `"`, LF or CR. A bare CR is a line
+/// break to a spreadsheet, so an unquoted one would end the row.
 fn csv_cell(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Null => String::new(),
@@ -1943,7 +1945,7 @@ fn csv_cell(v: &serde_json::Value) -> String {
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::String(s) => {
             let s = helios_sof::neutralize_csv_formula(s);
-            if s.contains(',') || s.contains('"') || s.contains('\n') {
+            if s.contains([',', '"', '\n', '\r']) {
                 format!("\"{}\"", s.replace('"', "\"\""))
             } else {
                 s.into_owned()
@@ -2174,6 +2176,7 @@ mod tests {
                 internal_name: "vd_0".to_string(),
                 view: leaf_view.clone(),
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
 
@@ -2324,6 +2327,7 @@ mod tests {
                 internal_name: "vd_0".to_string(),
                 view: leaf_view,
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
 
@@ -2806,6 +2810,7 @@ mod tests {
                     "select": [{"column": [{"name": "id", "path": "id"}]}]
                 }),
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
         let job_id = controller
@@ -2878,6 +2883,7 @@ mod tests {
                     "select": [{"column": [{"name": "id", "path": "id"}]}]
                 }),
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
         let job_id = controller
@@ -2947,6 +2953,7 @@ mod tests {
                     "select": [{"column": [{"name": "id", "path": "id"}]}]
                 }),
             }],
+            dependencies: Vec::new(),
             subject_edges: vec![crate::handlers::sof::graph::Edge {
                 label: "obs".to_string(),
                 target_internal_name: "__sof_node_0".to_string(),
@@ -3023,6 +3030,7 @@ mod tests {
                 internal_name: "vd_0".to_string(),
                 view: leaf_view,
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
 
@@ -3404,6 +3412,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn csv_cell_quotes_a_cell_that_contains_a_carriage_return() {
+        use serde_json::json;
+        for (input, expected) in [
+            (json!("Smith\r=1+2"), "\"Smith\r=1+2\""),
+            (json!("a\r\nb"), "\"a\r\nb\""),
+            (json!("trailing\r"), "\"trailing\r\""),
+            (json!("\r=1+2"), "\"'\r=1+2\""),
+            (json!("say \"hi\"\rbye"), "\"say \"\"hi\"\"\rbye\""),
+        ] {
+            assert_eq!(csv_cell(&input), expected, "input {input}");
+        }
+    }
+
+    /// A data cell or a column name with a bare CR stays one quoted cell, and
+    /// the shard has the bytes `helios_sof::format_csv` writes for the same
+    /// rows.
+    #[test]
+    fn text_shard_encoder_quotes_carriage_returns_like_the_query_csv_writer() {
+        use serde_json::json;
+        let rows = vec![
+            json!({"id": "p1", "na\rme": "Smith\r=cmd|'/c calc'!A1"}),
+            json!({"id": "p2", "na\rme": "\r=1+2"}),
+            json!({"id": "p3", "na\rme": "a\r\nb"}),
+        ];
+        for header in [true, false] {
+            let mut enc = TextShardEncoder::new("csv", header);
+            for row in &rows {
+                enc.push(row).unwrap();
+            }
+            let (shard, count) = enc.take_shard().unwrap();
+            assert_eq!(count, rows.len());
+
+            let head = if header { "id,\"na\rme\"\n" } else { "" };
+            assert_eq!(
+                String::from_utf8(shard.clone()).unwrap(),
+                format!("{head}p1,\"Smith\r=cmd|'/c calc'!A1\"\np2,\"'\r=1+2\"\np3,\"a\r\nb\"\n"),
+                "header={header}"
+            );
+
+            let query =
+                helios_sof::format_csv(helios_sof::rows_to_processed_result(rows.clone()), header)
+                    .unwrap();
+            assert_eq!(shard, query, "header={header}");
+        }
+    }
+
     /// The encoder cuts a shard every `shard_rows` rows (never for 0) and once
     /// at the end; each shard's bytes equal `format_rows` over its rows.
     #[test]
@@ -3419,6 +3474,7 @@ mod tests {
             json!({"id": "e", "n": 5, "note": {"nested": [1, {"k": "v,w"}]}}),
             json!({"id": "f", "n": 6, "note": ["a", "b"]}),
             json!({"id": "@SUM(A1)", "n": -7, "note": "+3.5"}),
+            json!({"id": "g", "n": 8, "note": "Smith\r=1+2"}),
         ];
         for format in ["ndjson", "json", "csv"] {
             for header in [true, false] {
@@ -4168,6 +4224,7 @@ x,y
                         internal_name: "vd_0".to_string(),
                         view: named_view_json("leaf"),
                     }],
+                    dependencies: Vec::new(),
                     subject_edges: Vec::new(),
                 },
                 bindings: Vec::new(),
@@ -4269,6 +4326,7 @@ x,y
                         internal_name: "vd_0".to_string(),
                         view: named_view_json("leaf"),
                     }],
+                    dependencies: Vec::new(),
                     subject_edges: Vec::new(),
                 },
                 bindings: Vec::new(),
