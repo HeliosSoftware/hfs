@@ -1102,6 +1102,7 @@ lib-tables-target-not-a-table = Keine Tabelle
 lib-tables-target-not-a-table-detail = Es kann nur eine ViewDefinition, eine SQL View, ein ValueSet oder eine ConceptMap gelesen werden.
 lib-tables-target-unresolved = Nicht nachgeschlagen
 lib-tables-target-unresolved-detail = Nur die ersten { $max } verschiedenen Abhängigkeiten werden nachgeschlagen.
+lib-tables-target-withheld-detail = { $resource } ist keine gespeicherte ViewDefinition oder SQL View. Für die Prüfung auf dem Terminologieserver ist die Suchberechtigung für ValueSet und ConceptMap erforderlich, die diese Sitzung nicht hat.
 lib-tables-add-table-label = Tabelle
 lib-tables-add-table-placeholder = Tabelle hinzufügen…
 lib-tables-add-table-fallback-placeholder = ViewDefinition/{"{"}id{"}"} oder Library/{"{"}id{"}"}

@@ -636,6 +636,12 @@ pub(crate) enum TableTarget {
     /// Not looked up: the Library declares more distinct dependencies than
     /// one render resolves (`MAX_RESOLVED_DEPENDENCIES` in `lib.rs`).
     Unresolved,
+    /// Not looked up, or only in part, on the terminology server: storage has
+    /// no ViewDefinition or Library at the canonical, and the session may not
+    /// search both `ValueSet` and `ConceptMap`
+    /// ([`crate::terminology_access::TerminologyAccess`]). A kind the session
+    /// may not search was never asked for.
+    Withheld,
 }
 
 /// Classifies a terminology `artifact` of `kind` — the expanded ValueSet or
