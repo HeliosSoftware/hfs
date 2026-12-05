@@ -71,7 +71,7 @@ every variant helios-fhir is built with (#2051).
 | `/ui/version` | POST | Persists the sidebar FHIR-version choice, redirects back |
 | `/ui/tenant`, `/ui/tenant/options` | POST/GET | Tenant selector |
 | `/ui/login` | GET | Interactive login (#1449): starts Authorization Code + PKCE, redirects to the IdP. 404 unless `HFS_UI_LOGIN_CLIENT_ID` is set |
-| `/ui/callback` | GET | The IdP's redirect back: verifies `state`, exchanges the code, sets the `hfs_session` cookie |
+| `/ui/callback` | GET | The IdP's redirect back: verifies `state`, exchanges the code, sets the session cookie (`__Host-hfs_session`; `hfs_session` when `HFS_UI_LOGIN_COOKIE_SECURE=false`) |
 | `/ui/logout` | POST | Ends the session (and the IdP's, via end-session); the account menu's Sign out form posts here |
 | `/ui/assets/*` | GET | Embedded htmx, CSS, JS, fonts, logo |
 
