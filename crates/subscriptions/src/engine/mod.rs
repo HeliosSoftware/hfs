@@ -54,6 +54,8 @@ struct EngineCore {
     ws_manager: Arc<WebSocketManager>,
     ws_channel: Arc<WebSocketChannel>,
     ws_token_manager: Arc<WsBindingTokenManager>,
+    /// One permit per WebSocket connection that may be waiting to bind.
+    ws_unbound_slots: Arc<Semaphore>,
     email_channel: Option<Arc<EmailChannel>>,
     messaging_channel: Option<Arc<MessagingChannel>>,
     config: SubscriptionConfig,
@@ -127,9 +129,11 @@ impl SubscriptionEngine {
         let rest_hook_channel = Arc::new(
             RestHookChannel::new().with_private_endpoints_allowed(config.allow_private_endpoints),
         );
-        let ws_manager = Arc::new(WebSocketManager::new());
+        let ws_manager =
+            Arc::new(WebSocketManager::new().with_queue_capacity(config.ws_client_queue_capacity));
         let ws_channel = Arc::new(WebSocketChannel::new(Arc::clone(&ws_manager)));
         let ws_token_manager = Arc::new(WsBindingTokenManager::new(config.ws_token_lifetime_secs));
+        let ws_unbound_slots = Arc::new(Semaphore::new(config.ws_max_unbound_connections));
         let email_channel = match &config.smtp {
             Some(settings) => match EmailChannel::new(settings.clone()) {
                 Ok(ch) => Some(Arc::new(ch)),
@@ -166,6 +170,7 @@ impl SubscriptionEngine {
             ws_manager,
             ws_channel,
             ws_token_manager,
+            ws_unbound_slots,
             email_channel,
             messaging_channel,
             config,
@@ -235,6 +240,12 @@ impl SubscriptionEngine {
         &self.core.manager
     }
 
+    /// Returns the configuration the engine runs with, invalid limits already
+    /// replaced.
+    pub fn config(&self) -> &SubscriptionConfig {
+        &self.core.config
+    }
+
     /// Returns a reference to the WebSocket manager.
     pub fn ws_manager(&self) -> &Arc<WebSocketManager> {
         &self.core.ws_manager
@@ -249,6 +260,17 @@ impl SubscriptionEngine {
 
     pub fn ws_token_manager(&self) -> &Arc<WsBindingTokenManager> {
         &self.core.ws_token_manager
+    }
+
+    /// Reserves a slot for a WebSocket connection that has not bound yet, or
+    /// returns `None` when
+    /// [`SubscriptionConfig::ws_max_unbound_connections`] connections are
+    /// already waiting to bind. The slot is held until the returned permit is
+    /// dropped.
+    pub fn try_reserve_unbound_ws_connection(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.core.ws_unbound_slots)
+            .try_acquire_owned()
+            .ok()
     }
 
     /// Called after a resource write has been committed.

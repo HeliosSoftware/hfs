@@ -14,7 +14,7 @@ Use this when working in `helios-subscriptions`, the FHIR topic-based Subscripti
 - The messaging channel is separately gated by `HFS_SUBSCRIPTION_MESSAGING_ENABLED`.
 - Endpoint safety (`channels/egress.rs`, rest-hook and messaging): endpoints that are, or resolve to, private/loopback addresses are refused unless `HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true`, and redirects are never followed (a `3xx` is a permanent error). Tests that deliver to a loopback receiver set `SubscriptionConfig::allow_private_endpoints`.
 - Notification bundles follow the topic-based subscription spec; delivery failures retry with backoff (`engine/retry.rs`).
-- WebSocket subscriptions use binding tokens (`ws_token`) managed per connection (`ws_manager`). A connection must bind within 10 s; a bound client has a 256-notification queue and 30 s to accept each frame, and is dropped when it stops draining. A subscription takes at most 16 bound clients (`1008 too-many-clients` past it) and 16 outstanding binding tokens (`429`); a notification is serialized once and its bytes shared by every client queue (#2721).
+- WebSocket subscriptions use binding tokens (`ws_token`) managed per connection (`ws_manager`). A connection must bind within 10 s; a bound client has a 256-notification queue, 30 s to accept each frame and 2 min from queueing to take each notification, and is closed (`1008 client-too-slow`) when it stops draining or stays behind; all four limits are `HFS_SUBSCRIPTION_WS_*` variables. Every close frame is sent within 5 s or given up on. A subscription takes at most 16 bound clients (`1008 too-many-clients` past it) and 16 outstanding binding tokens (`429`); a notification is serialized once and its bytes shared by every client queue (#2721); one over 64 KiB is sent as a fragmented message, so a connection's write buffer stays that size (#3078).
 
 ## Channels (`crates/subscriptions/src/channels/`)
 
@@ -33,6 +33,11 @@ Use this when working in `helios-subscriptions`, the FHIR topic-based Subscripti
 | `HFS_SUBSCRIPTION_PERSIST_STATUS` | Write server-driven status transitions back into the stored `Subscription` (default `true`) |
 | `HFS_SUBSCRIPTION_STATUS_WRITE_TIMEOUT_MS` | Per-write timeout for that write-back (default `5000`) |
 | `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` | Events remembered per subscription for `$events` (default `100`, `0` disables; in memory only, empty after a restart) |
+| `HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS` | WebSocket connections that may be waiting to bind at once (default `256`); further upgrades get `503` with `Retry-After` |
+| `HFS_SUBSCRIPTION_WS_BIND_TIMEOUT_MS` | How long a WebSocket connection may take to bind (default `10000`) |
+| `HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS` | How long a bound WebSocket client may take to accept one frame (default `30000`) |
+| `HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS` | How long after it was queued a notification may still be undelivered to a bound WebSocket client (default `120000`) |
+| `HFS_SUBSCRIPTION_WS_CLIENT_QUEUE_CAPACITY` | Notifications a bound WebSocket client may have waiting (default `256`) |
 | `HFS_SUBSCRIPTION_REHYDRATE` | Replay stored topics/subscriptions into the engine at startup (default `true`) |
 | `HFS_SUBSCRIPTION_REHYDRATE_HANDSHAKE` | Re-run activation for stored `requested`/`error` subscriptions (default `true`) |
 | `HFS_SUBSCRIPTION_REHYDRATE_HANDSHAKE_CONCURRENCY` | Cap on concurrent startup handshakes (default `8`) |
