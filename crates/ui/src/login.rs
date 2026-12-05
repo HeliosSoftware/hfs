@@ -32,7 +32,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use chrono::Utc;
-use helios_auth::{AccessOutcome, PENDING_COOKIE, SESSION_COOKIE, SessionStore};
+use helios_auth::{AccessOutcome, AuthError, PENDING_COOKIE, SESSION_COOKIE, SessionStore};
 use serde::Deserialize;
 
 use crate::WebState;
@@ -382,7 +382,37 @@ pub(crate) async fn callback(
             append_cookie(&mut response, &cookie(PENDING_COOKIE, "", Some(0), secure));
             response
         }
-        Err(err) => login_failed(StatusCode::BAD_REQUEST, &err.to_string(), secure),
+        Err(err) => {
+            let locale = request
+                .extensions()
+                .get::<crate::i18n::RequestLocale>()
+                .copied()
+                .unwrap_or_default();
+            callback_failed(&err, locale, secure)
+        }
+    }
+}
+
+/// The answer to a callback whose login could not be completed. A failure the
+/// browser's own request caused (a stale or replayed pending login, a state
+/// mismatch, a code the identity provider refused) is answered `400` with its
+/// reason. An [`AuthError::InternalError`] is the server's side failing (the
+/// login-session store, or the token endpoint out of reach): its text goes to
+/// the server log only, and the browser gets `502` with a fixed sentence.
+fn callback_failed(err: &AuthError, locale: crate::i18n::RequestLocale, secure: bool) -> Response {
+    match err {
+        AuthError::InternalError(detail) => {
+            tracing::warn!(error = %detail, "web login could not be completed");
+            let mut response = (
+                StatusCode::BAD_GATEWAY,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                crate::i18n::I18n::new(locale).t("auth-login-unavailable"),
+            )
+                .into_response();
+            append_cookie(&mut response, &cookie(PENDING_COOKIE, "", Some(0), secure));
+            response
+        }
+        other => login_failed(StatusCode::BAD_REQUEST, &other.to_string(), secure),
     }
 }
 
@@ -488,6 +518,48 @@ mod tests {
         assert!(!dev.contains("Secure"));
         let cleared = cookie(SESSION_COOKIE, "", Some(0), true);
         assert!(cleared.ends_with("Max-Age=0"));
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_internal_failure_is_answered_502_without_its_text() {
+        let err = AuthError::InternalError(
+            "read pending login: S3 error (HTTP 500, code=InternalError): bucket hfs-sessions at 10.0.0.7:9000".to_string(),
+        );
+        let response = callback_failed(&err, crate::i18n::RequestLocale::default(), true);
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let cleared = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|c| c.to_str().unwrap().starts_with("hfs_login=;"));
+        assert!(cleared, "the pending cookie is cleared");
+        let body = body_text(response).await;
+        assert!(body.starts_with("Login failed"), "{body}");
+        for leaked in [
+            "S3",
+            "10.0.0.7",
+            "hfs-sessions",
+            "pending login",
+            "Internal auth error",
+        ] {
+            assert!(!body.contains(leaked), "{leaked} in {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_the_request_keeps_its_reason_and_400() {
+        let err = AuthError::ValidationError("state mismatch".to_string());
+        let response = callback_failed(&err, crate::i18n::RequestLocale::default(), true);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(response).await;
+        assert!(body.contains("state mismatch"), "{body}");
     }
 }
 
