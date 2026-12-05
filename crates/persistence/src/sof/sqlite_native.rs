@@ -43,6 +43,8 @@ pub(super) async fn run_sql_query(
         fhir_version,
         &tenant_id,
         &query,
+        // SQLite keeps no stored copies of views.
+        &Default::default(),
         |refs| load_group_documents(pool.clone(), tenant_id.clone(), stored_version, refs),
     )
     .await?;

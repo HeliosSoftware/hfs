@@ -3705,10 +3705,7 @@ async fn build_hierarchical_expansion(
         }
     }
 
-    Ok(crate::backends::hierarchy::nest_expansion(
-        flat,
-        &parent_to_children,
-    ))
+    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children)
 }
 
 /// Write computed expansion entries into the `value_set_expansions` cache.
