@@ -1962,6 +1962,31 @@ async fn init_auth_with_audit(
     Ok((auth_config, Some(auth_state)))
 }
 
+/// Sends every cross-site request the web UI refuses to the audit sink, unless
+/// an audit exclusion rule covers its path and method.
+#[cfg(feature = "ui")]
+fn audit_ui_cross_site_refusals(sink: Arc<dyn AuditSink>) {
+    let config = AuditConfig::from_env();
+    let source_observer = config.source_observer;
+    let exclusions = ExclusionFilter::new(config.exclusions);
+    helios_ui::set_cross_site_refusal_recorder(move |refusal: helios_ui::CrossSiteRefusal| {
+        let sink = Arc::clone(&sink);
+        let source_observer = source_observer.clone();
+        let excluded = exclusions.is_excluded(&refusal.path, &refusal.method);
+        async move {
+            if !excluded {
+                helios_rest::record_cross_origin_refusal(
+                    sink.as_ref(),
+                    &source_observer,
+                    &refusal.origin,
+                    refusal.user.as_ref(),
+                )
+                .await;
+            }
+        }
+    });
+}
+
 /// Builds the interactive-login session store when the web UI's IdP client is
 /// configured (`HFS_UI_LOGIN_CLIENT_ID`), resolving the authorize/token/
 /// end-session endpoints from explicit `HFS_SMART_*` settings or, failing
@@ -2223,6 +2248,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize audit subsystem
     let (audit_sink, audit_state) = init_audit(&config, backend_mode).await?;
+    #[cfg(feature = "ui")]
+    audit_ui_cross_site_refusals(Arc::clone(&audit_sink));
 
     // Initialize authentication (with audit bridge if audit is enabled)
     let (auth_config, auth_state) = init_auth_with_audit(

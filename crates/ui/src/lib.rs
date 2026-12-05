@@ -73,6 +73,7 @@ mod tenants;
 mod vd_complete;
 
 pub use bulk_import::set_bulk_submit_trusted_providers;
+pub use cross_site::{CrossSiteRefusal, set_cross_site_refusal_recorder};
 pub use login::{LoginRuntime, SignedIn, set_interactive_login};
 pub use tenants::{register_tenant_purge_export_jobs, register_tenant_purge_output};
 
@@ -2101,10 +2102,12 @@ pub fn mount_with_conformance_source_and_runtime(
         ))
         // Outside the session gate: a form posted by a page on another site
         // is refused before it can ride the browser's session or, with
-        // authentication off, act for anyone who can reach the UI.
+        // authentication off, act for anyone who can reach the UI. So is a
+        // read that another origin's page sends with the session cookie,
+        // unless it is a navigation.
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            cross_site::refuse_cross_site_writes,
+            cross_site::refuse_cross_site_requests,
         ))
         // Outermost, so the session gate's redirects and every refusal above
         // are covered along with the pages and fragments: none of them is

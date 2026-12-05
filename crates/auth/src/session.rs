@@ -1267,6 +1267,39 @@ pub fn is_foreign_write(
     !method.is_safe() && is_cross_origin(headers, public_base_url)
 }
 
+/// The longest `Origin` or `Sec-Fetch-Site` value [`RequestOrigin`] keeps.
+const REQUEST_ORIGIN_MAX_LEN: usize = 256;
+
+/// What a request said about where it came from: the two headers
+/// [`is_cross_origin`] decides on, kept for the log line and the audit event
+/// that record a refusal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestOrigin {
+    /// The `Origin` header, when the request sent a readable one.
+    pub origin: Option<String>,
+    /// The `Sec-Fetch-Site` header, when the request sent a readable one.
+    pub sec_fetch_site: Option<String>,
+}
+
+impl RequestOrigin {
+    /// Reads both headers. A value is trimmed and cut to 256 characters, so
+    /// a hostile request cannot bloat the audit trail.
+    pub fn from_headers(headers: &http::HeaderMap) -> Self {
+        let text = |name: &str| {
+            headers.get(name).and_then(|v| v.to_str().ok()).map(|v| {
+                v.trim()
+                    .chars()
+                    .take(REQUEST_ORIGIN_MAX_LEN)
+                    .collect::<String>()
+            })
+        };
+        Self {
+            origin: text("origin"),
+            sec_fetch_site: text("sec-fetch-site"),
+        }
+    }
+}
+
 /// A URL-safe random token of `bytes` random bytes.
 pub fn random_token(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
@@ -2478,5 +2511,24 @@ mod persistence_tests {
         assert!(expires_in > Duration::from_secs(298) && expires_in <= Duration::from_secs(300));
         assert!(restored.last_seen.elapsed() >= Duration::from_secs(59));
         assert_eq!(restored.refresh_token.as_deref(), Some("rt"));
+    }
+
+    #[test]
+    fn request_origin_keeps_the_two_headers_trimmed_and_bounded() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(
+            RequestOrigin::from_headers(&headers),
+            RequestOrigin::default()
+        );
+
+        headers.insert("origin", " https://evil.example ".parse().unwrap());
+        headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        let read = RequestOrigin::from_headers(&headers);
+        assert_eq!(read.origin.as_deref(), Some("https://evil.example"));
+        assert_eq!(read.sec_fetch_site.as_deref(), Some("cross-site"));
+
+        headers.insert("origin", "a".repeat(1000).parse().unwrap());
+        let long = RequestOrigin::from_headers(&headers);
+        assert_eq!(long.origin.map(|o| o.len()), Some(256));
     }
 }

@@ -80,7 +80,7 @@ pub(crate) fn installed() -> Option<Arc<LoginRuntime>> {
 
 /// Paths under `/ui` that must stay reachable without a session: the login
 /// flow itself and the static assets the login-adjacent pages need.
-fn is_open_path(path: &str) -> bool {
+pub(crate) fn is_open_path(path: &str) -> bool {
     matches!(path, "/ui/login" | "/ui/callback" | "/ui/logout") || path.starts_with("/ui/assets/")
 }
 
