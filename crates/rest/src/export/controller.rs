@@ -327,6 +327,15 @@ pub trait ExportJobController: Send + Sync + 'static {
         None
     }
 
+    /// The resource types the subjects of `job_id` in `tenant_id` read, if
+    /// the job recorded them. `None` for an unknown job, another tenant's
+    /// job, or a job completed before the types were recorded; with auth on,
+    /// only a wildcard reader may read the output of such a job.
+    fn read_types(&self, tenant_id: &str, job_id: &str) -> Option<Vec<String>> {
+        let _ = (tenant_id, job_id);
+        None
+    }
+
     /// Requests cancellation of the given job.
     ///
     /// Returns `true` if the job was found (and cancelled / already done),

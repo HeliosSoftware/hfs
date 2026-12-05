@@ -348,7 +348,8 @@ const PATIENT_SCOPE_ENDPOINT_REFUSED: &str = "This endpoint is not available und
 fn patient_only_unclassified_path_allowed(routed_path: &str) -> bool {
     let segments: Vec<&str> = routed_path.split('/').filter(|s| !s.is_empty()).collect();
     // A `Patient/$export` job is confined to the launch patient when it is
-    // started, and its handlers admit only the token that started it.
+    // started, and its handlers admit a patient-only token only as the
+    // job's owner under that same launch patient.
     segments.is_empty() || is_bulk_export_job_route(&segments)
 }
 

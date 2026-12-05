@@ -389,7 +389,7 @@ impl BulkExportStorage for PostgresBackend {
         let rows = client
             .query(
                 "SELECT status, level, group_id, owner_subject, transaction_time,
-                        completed_at, request_url
+                        completed_at, request_url, request_json
                  FROM bulk_export_jobs WHERE id = $1 AND tenant_id = $2",
                 &[&job_id.as_str(), &tenant_id],
             )
@@ -407,6 +407,7 @@ impl BulkExportStorage for PostgresBackend {
         let transaction_time: DateTime<Utc> = row.get(4);
         let completed_at: Option<DateTime<Utc>> = row.get(5);
         let request_url: String = row.get(6);
+        let request_json: String = row.get(7);
         let status: ExportStatus = status_str
             .parse()
             .map_err(|_| internal_error(format!("Invalid status: {}", status_str)))?;
@@ -423,6 +424,7 @@ impl BulkExportStorage for PostgresBackend {
             status,
             level,
             owner_subject,
+            confined_to_patient: ExportRequest::confined_patient_in(&request_json),
             transaction_time,
             completed_at,
             request_url,
@@ -444,7 +446,8 @@ impl BulkExportStorage for PostgresBackend {
         let tenant_id = tenant.tenant_id().as_str();
         let rows = client
             .query(
-                "SELECT f.file_type, f.resource_count, f.fencing_token, j.owner_subject
+                "SELECT f.file_type, f.resource_count, f.fencing_token, j.owner_subject,
+                        j.request_json
                  FROM bulk_export_files f
                  JOIN bulk_export_jobs j ON j.id = f.job_id
                  WHERE f.job_id = $1 AND j.tenant_id = $2
@@ -467,6 +470,7 @@ impl BulkExportStorage for PostgresBackend {
         let resource_count: Option<i32> = row.get(1);
         let fencing_token: i64 = row.get(2);
         let owner_subject: Option<String> = row.get(3);
+        let request_json: String = row.get(4);
         let key = ExportPartKey {
             tenant_id: tenant_id.to_string(),
             job_id: job_id.clone(),
@@ -481,6 +485,7 @@ impl BulkExportStorage for PostgresBackend {
             file_type,
             line_count: resource_count.unwrap_or(0) as u64,
             job_owner_subject: owner_subject,
+            job_confined_to_patient: ExportRequest::confined_patient_in(&request_json),
         })
     }
 
