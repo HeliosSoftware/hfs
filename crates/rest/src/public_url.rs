@@ -114,6 +114,48 @@ impl PublicUrl {
         url.to_string()
     }
 
+    /// This base on `scheme://authority`, keeping its path. `None` when the
+    /// result is not a valid public base.
+    pub(crate) fn with_origin(&self, scheme: &str, authority: &str) -> Option<Self> {
+        if !matches!(scheme, "http" | "https")
+            || authority.is_empty()
+            || authority.contains(['/', '?', '#', '@', '\\', ' '])
+        {
+            return None;
+        }
+        Self::parse(&format!("{scheme}://{authority}{}", self.url.path())).ok()
+    }
+
+    /// The base a client used for this request: `X-Forwarded-Proto`, `-Host`
+    /// and `-Port` when present, else the `Host` header and this base's scheme.
+    pub(crate) fn for_request(&self, headers: &axum::http::HeaderMap) -> Option<Self> {
+        let first = |name: &str| {
+            headers
+                .get(name)?
+                .to_str()
+                .ok()?
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        let scheme = first("x-forwarded-proto")
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| self.url.scheme().to_string());
+        let mut authority = first("x-forwarded-host")
+            .or_else(|| first("host"))?
+            .to_string();
+        if let Some(port) = first("x-forwarded-port") {
+            let has_port = authority
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| !p.ends_with(']'));
+            if !has_port && port.bytes().all(|b| b.is_ascii_digit()) {
+                authority = format!("{authority}:{port}");
+            }
+        }
+        self.with_origin(&scheme, &authority)
+    }
+
     /// Returns whether the advertised host resolves syntactically to loopback.
     pub(crate) fn is_loopback(&self) -> bool {
         self.url.host().is_some_and(|host| match host {
@@ -134,6 +176,66 @@ mod tests {
     use super::*;
     use helios_persistence::types::BundleEntry;
     use serde_json::json;
+
+    fn headers(pairs: &[(&str, &str)]) -> axum::http::HeaderMap {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn request_base_comes_from_the_host_and_keeps_the_path() {
+        let base = PublicUrl::parse("http://hfs.ns.svc.cluster.local:8080/fhir").unwrap();
+        let url = base
+            .for_request(&headers(&[("host", "localhost:8093")]))
+            .unwrap();
+        assert_eq!(url.as_str(), "http://localhost:8093/fhir");
+        assert_eq!(
+            url.with_segments(["Patient", "p1"]),
+            "http://localhost:8093/fhir/Patient/p1"
+        );
+    }
+
+    #[test]
+    fn request_base_prefers_forwarded_headers() {
+        let base = PublicUrl::parse("http://hfs:8080").unwrap();
+        let url = base
+            .for_request(&headers(&[
+                ("host", "hfs:8080"),
+                ("x-forwarded-proto", "HTTPS, http"),
+                ("x-forwarded-host", "fhir.example.org, proxy"),
+                ("x-forwarded-port", "8443"),
+            ]))
+            .unwrap();
+        assert_eq!(url.as_str(), "https://fhir.example.org:8443");
+        let url = base
+            .for_request(&headers(&[
+                ("x-forwarded-host", "fhir.example.org:9000"),
+                ("x-forwarded-port", "8443"),
+            ]))
+            .unwrap();
+        assert_eq!(url.as_str(), "http://fhir.example.org:9000");
+        let url = base
+            .for_request(&headers(&[("host", "[::1]:8093")]))
+            .unwrap();
+        assert_eq!(url.as_str(), "http://[::1]:8093");
+    }
+
+    #[test]
+    fn request_base_rejects_what_is_not_a_plain_host() {
+        let base = PublicUrl::parse("http://hfs:8080/fhir").unwrap();
+        for bad in [
+            &[("host", "evil.test/x")][..],
+            &[("host", "user@evil.test")],
+            &[("host", "a b")],
+            &[("host", "")],
+            &[("host", "ok.test"), ("x-forwarded-proto", "ftp")],
+            &[],
+        ] {
+            assert!(base.for_request(&headers(bad)).is_none(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn preserves_prefix_and_encodes_appended_segments() {

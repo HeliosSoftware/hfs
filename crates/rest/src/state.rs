@@ -531,15 +531,27 @@ impl<S: ResourceStorage> AppState<S> {
         &self.config.base_url
     }
 
+    /// The configured `HFS_BASE_URL`.
+    pub(crate) fn public_url(&self) -> &PublicUrl {
+        &self.public_url
+    }
+
+    /// The base for links in this request's response: the request's own
+    /// address when `HFS_PUBLIC_URL_FROM_REQUEST` is on, else `HFS_BASE_URL`.
+    fn base_for<'a>(&'a self, tenant: &'a crate::extractors::TenantExtractor) -> &'a PublicUrl {
+        tenant.request_base().unwrap_or(&self.public_url)
+    }
+
     /// Returns the public base for the way this request selected its tenant.
     pub(crate) fn public_base_url_for_request(
         &self,
         tenant: &crate::extractors::TenantExtractor,
     ) -> String {
+        let base = self.base_for(tenant);
         if tenant.is_url_based() {
-            self.public_url.with_segments([tenant.tenant_id()])
+            base.with_segments([tenant.tenant_id()])
         } else {
-            self.public_url.as_str().to_string()
+            base.as_str().to_string()
         }
     }
 
@@ -554,7 +566,7 @@ impl<S: ResourceStorage> AppState<S> {
             all_segments.push(tenant.tenant_id().to_string());
         }
         all_segments.extend(segments.into_iter().map(str::to_string));
-        self.public_url.with_segments(all_segments)
+        self.base_for(tenant).with_segments(all_segments)
     }
 
     /// The `Location` of a stored resource version, as a create (or an update
@@ -596,7 +608,7 @@ impl<S: ResourceStorage> AppState<S> {
             all_segments.push(tenant.tenant_id().to_string());
         }
         all_segments.extend(segments.into_iter().map(str::to_string));
-        self.public_url
+        self.base_for(tenant)
             .with_segments_and_query(all_segments, query.unwrap_or_default())
     }
 

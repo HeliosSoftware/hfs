@@ -88,6 +88,7 @@ variable records it in a debug build.
 | `HFS_SERVER_PORT` | 8080 | Server port |
 | `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
 | `HFS_BASE_URL` | http://localhost:8080 | Public HTTP(S) base for response links and `Location` headers |
+| `HFS_PUBLIC_URL_FROM_REQUEST` | false | Build response links and `Location` from the request's address (`X-Forwarded-Proto`/`-Host`/`-Port`, else `Host`), keeping the `HFS_BASE_URL` path |
 | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HFS_UI_ENABLED` | true | Serve the web UI at `/ui`; `false` for headless deployments (`/ui` then returns 404 + OperationOutcome) |
 | `DATABASE_URL` | fhir.db | Database connection string |
