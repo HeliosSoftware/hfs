@@ -117,6 +117,14 @@ pub struct SubscriptionConfig {
     /// reference only, never the resource body). The history is in memory, like
     /// the event counter, and is empty after a restart. `0` disables it.
     pub event_history_size: usize,
+
+    /// Maximum Subscriptions one tenant may have registered at once, whatever
+    /// their status. Each registration holds its parsed channel and filters
+    /// and up to [`Self::event_history_size`] remembered events in memory, and
+    /// every matching write evaluates each active one. A Subscription past the
+    /// limit is not registered; re-registering an existing one always fits.
+    /// `0` is replaced by the default.
+    pub max_subscriptions_per_tenant: usize,
 }
 
 /// FHIR Messaging channel configuration.
@@ -171,6 +179,7 @@ impl Default for SubscriptionConfig {
             status_write_timeout: Duration::from_secs(5),
             status_write_concurrency: 4,
             event_history_size: 100,
+            max_subscriptions_per_tenant: crate::manager::DEFAULT_MAX_SUBSCRIPTIONS_PER_TENANT,
         }
     }
 }
@@ -224,6 +233,14 @@ impl SubscriptionConfig {
                 "Subscription queue capacity exceeds global notification budget; clamping"
             );
             self.per_subscription_queue_capacity = self.max_pending_notifications;
+        }
+        if self.max_subscriptions_per_tenant == 0 {
+            tracing::warn!(
+                setting = "max_subscriptions_per_tenant",
+                effective = defaults.max_subscriptions_per_tenant,
+                "Invalid subscription limit; using default"
+            );
+            self.max_subscriptions_per_tenant = defaults.max_subscriptions_per_tenant;
         }
         let share = match self.max_pending_notifications_per_tenant {
             Some(share) if share == 0 || share > tokio::sync::Semaphore::MAX_PERMITS => {
@@ -352,6 +369,24 @@ mod tests {
             assert_eq!(config.dispatch_concurrency, default.dispatch_concurrency);
             assert_eq!(config.handshake_concurrency, default.handshake_concurrency);
         }
+    }
+
+    #[test]
+    fn a_zero_subscription_limit_uses_the_default() {
+        let default = SubscriptionConfig::default().max_subscriptions_per_tenant;
+        assert!(default > 0);
+        let zero = SubscriptionConfig {
+            max_subscriptions_per_tenant: 0,
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(zero.max_subscriptions_per_tenant, default);
+        let kept = SubscriptionConfig {
+            max_subscriptions_per_tenant: 3,
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(kept.max_subscriptions_per_tenant, 3);
     }
 
     #[test]

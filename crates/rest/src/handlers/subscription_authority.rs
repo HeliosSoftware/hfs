@@ -15,6 +15,10 @@
 //!
 //! Without a principal (authentication disabled) or without the engine
 //! (nothing is delivered) nothing is judged.
+//!
+//! The same boundary refuses a Subscription the engine has no room for: one
+//! that would take its tenant past the per-tenant registration limit. That
+//! needs no principal, so it applies with authentication disabled too.
 
 use helios_auth::Principal;
 use helios_fhir::FhirVersion;
@@ -58,10 +62,13 @@ where
     use crate::error::RestError;
     use helios_subscriptions::topics::InMemoryTopicRegistry;
 
-    let Some(principal) = principal else {
+    let Some(engine) = state.subscription_engine() else {
         return Ok(());
     };
-    let Some(engine) = state.subscription_engine() else {
+    if resource_type == "Subscription" {
+        admit_subscription_count(engine.manager(), tenant.tenant_id(), resource)?;
+    }
+    let Some(principal) = principal else {
         return Ok(());
     };
 
@@ -141,6 +148,26 @@ where
     S: helios_persistence::core::ResourceStorage,
 {
     Ok(())
+}
+
+/// Refuses a Subscription that would take the tenant past the engine's
+/// per-tenant registration limit, before it is stored. A document whose `id`
+/// is already registered replaces that registration and always fits.
+///
+/// The engine enforces the limit again when it registers the committed
+/// write; this is what lets the writer see the refusal.
+#[cfg(feature = "subscriptions")]
+fn admit_subscription_count(
+    manager: &helios_subscriptions::manager::SubscriptionManager,
+    tenant_id: &str,
+    resource: &Value,
+) -> RestResult<()> {
+    let subscription_id = resource.get("id").and_then(Value::as_str);
+    manager
+        .check_tenant_capacity(tenant_id, subscription_id)
+        .map_err(|error| crate::error::RestError::UnprocessableEntity {
+            message: format!("the Subscription cannot be registered: {error}"),
+        })
 }
 
 /// The resource types a topic names, each once: its triggers and its
@@ -273,6 +300,85 @@ mod tests {
         )
         .unwrap_err();
         assert!(refused.to_string().contains("Observation"), "{refused}");
+    }
+
+    #[cfg(feature = "R4")]
+    fn stored_subscription(id: Option<&str>) -> Value {
+        let mut resource = serde_json::json!({
+            "resourceType": "Subscription",
+            "status": "requested",
+            "reason": "limit",
+            "criteria": "http://example.org/topics/t",
+            "channel": {
+                "type": "rest-hook",
+                "endpoint": "https://example.com/webhook",
+                "payload": "application/fhir+json"
+            }
+        });
+        if let Some(id) = id {
+            resource["id"] = Value::String(id.to_string());
+        }
+        resource
+    }
+
+    #[cfg(feature = "R4")]
+    fn manager_at_limit(limit: usize) -> helios_subscriptions::manager::SubscriptionManager {
+        let registry =
+            std::sync::Arc::new(helios_subscriptions::topics::InMemoryTopicRegistry::new());
+        registry.add_topic("t1", topic());
+        registry.add_topic("t2", topic());
+        let manager = helios_subscriptions::manager::SubscriptionManager::new(
+            registry,
+            vec!["rest-hook".to_string()],
+        )
+        .with_max_subscriptions_per_tenant(limit);
+        for index in 0..limit {
+            let id = format!("sub-{index}");
+            manager
+                .register(
+                    "t1",
+                    &id,
+                    &stored_subscription(Some(&id)),
+                    FhirVersion::default(),
+                )
+                .expect("register below the limit");
+        }
+        manager
+    }
+
+    #[cfg(feature = "R4")]
+    #[test]
+    fn a_subscription_past_the_tenant_limit_is_refused_with_the_limit_named() {
+        let manager = manager_at_limit(2);
+
+        for new in [stored_subscription(None), stored_subscription(Some("new"))] {
+            let refused = admit_subscription_count(&manager, "t1", &new).unwrap_err();
+            assert!(
+                matches!(refused, crate::error::RestError::UnprocessableEntity { .. }),
+                "{refused}"
+            );
+            let message = refused.to_string();
+            assert!(message.contains("maximum of 2"), "{message}");
+            assert!(
+                message.contains("HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT"),
+                "{message}"
+            );
+        }
+    }
+
+    #[cfg(feature = "R4")]
+    #[test]
+    fn a_registered_subscription_and_another_tenant_are_admitted_at_the_limit() {
+        let manager = manager_at_limit(2);
+
+        admit_subscription_count(&manager, "t1", &stored_subscription(Some("sub-0")))
+            .expect("an update of a registered Subscription takes no new slot");
+        admit_subscription_count(&manager, "t2", &stored_subscription(None))
+            .expect("the limit is per tenant");
+
+        assert!(manager.deregister("t1", "sub-1"));
+        admit_subscription_count(&manager, "t1", &stored_subscription(None))
+            .expect("a deleted Subscription frees its slot");
     }
 
     #[test]

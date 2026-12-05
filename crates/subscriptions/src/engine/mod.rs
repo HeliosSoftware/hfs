@@ -121,7 +121,8 @@ impl SubscriptionEngine {
                 Arc::clone(&topic_registry),
                 config.supported_channel_types.clone(),
             )
-            .with_event_history_size(config.event_history_size),
+            .with_event_history_size(config.event_history_size)
+            .with_max_subscriptions_per_tenant(config.max_subscriptions_per_tenant),
         );
         let evaluator = EventEvaluator::new(Arc::clone(&topic_registry), Arc::clone(&manager));
         let rest_hook_channel = Arc::new(
@@ -1909,6 +1910,78 @@ mod tests {
             engine.manager().get_subscription("t1", "sub-1").is_none(),
             "the previous registration must not keep serving"
         );
+    }
+
+    /// A committed Subscription past the tenant's limit is not registered,
+    /// and a later write of it registers once a deleted one freed its slot.
+    #[tokio::test]
+    async fn a_subscription_past_the_tenant_limit_is_not_registered() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let config = SubscriptionConfig {
+            max_subscriptions_per_tenant: 1,
+            allow_private_endpoints: true,
+            ..Default::default()
+        };
+        let engine = SubscriptionEngine::new(config, "http://localhost:8080".to_string());
+        engine.topic_registry().add_topic("t1", encounter_topic());
+        engine.topic_registry().add_topic("t2", encounter_topic());
+        let endpoint = format!("{}/webhook", server.uri());
+        let event =
+            |tenant: &str, id: &str, version: &str, event_type: ResourceEventType| ResourceEvent {
+                tenant_id: TenantId::new(tenant),
+                fhir_version: FhirVersion::default(),
+                resource_type: "Subscription".to_string(),
+                resource_id: id.to_string(),
+                version_id: version.to_string(),
+                event_type,
+                resource: Some(crate::manager::tests::build_subscription_json(
+                    "http://example.org/topic/encounter-start",
+                    "rest-hook",
+                    Some(&endpoint),
+                )),
+                previous_resource: None,
+                timestamp: Utc::now(),
+            };
+
+        engine
+            .on_resource_event(event("t1", "sub-1", "1", ResourceEventType::Create))
+            .await;
+        engine
+            .on_resource_event(event("t1", "sub-2", "1", ResourceEventType::Create))
+            .await;
+        engine
+            .on_resource_event(event("t2", "sub-1", "1", ResourceEventType::Create))
+            .await;
+        assert!(engine.manager().get_subscription("t1", "sub-1").is_some());
+        assert!(
+            engine.manager().get_subscription("t1", "sub-2").is_none(),
+            "the tenant is at its limit"
+        );
+        assert!(
+            engine.manager().get_subscription("t2", "sub-1").is_some(),
+            "another tenant has its own limit"
+        );
+
+        engine
+            .on_resource_event(event("t1", "sub-1", "2", ResourceEventType::Update))
+            .await;
+        assert!(
+            engine.manager().get_subscription("t1", "sub-1").is_some(),
+            "an update of a registered subscription always fits"
+        );
+
+        engine
+            .on_resource_event(event("t1", "sub-1", "3", ResourceEventType::Delete))
+            .await;
+        engine
+            .on_resource_event(event("t1", "sub-2", "2", ResourceEventType::Update))
+            .await;
+        assert!(engine.manager().get_subscription("t1", "sub-2").is_some());
     }
 
     #[tokio::test]
