@@ -2158,7 +2158,7 @@ where
         let _shutdown_bridge = ShutdownBridge::spawn(self.shutdown.clone(), cancel.clone());
 
         if lease.attempt > self.max_attempts {
-            let attempts = lease.attempt - 1;
+            let attempts = self.max_attempts;
             tracing::warn!(
                 submission = %lease.submission_id,
                 manifest = %lease.manifest_id,
@@ -3208,10 +3208,14 @@ where
         }
     }
 
-    /// Writes a single manifest-level `error` OperationOutcome artifact.
     /// Fails the manifest before this run ingested anything: one error
     /// artifact carrying `artifact_text`, then the terminal `failed` state
     /// with `error_message`.
+    ///
+    /// The artifact is best effort. When the output store cannot take it, the
+    /// failure is logged and the manifest still goes terminal, with no
+    /// artifact: left `processing`, it would be claimed again once its lease
+    /// lapsed, and every claim would end the same way.
     async fn fail_before_ingest(
         &self,
         lease: &ManifestLease,
@@ -3233,19 +3237,31 @@ where
                 "bulk-submit: failed to sync ingested resources before failing the manifest"
             );
         }
-        let error_file = self
+        let files = match self
             .write_manifest_error(
                 lease,
                 manifest_url,
                 MANIFEST_FETCH_ERROR_PART_INDEX,
                 artifact_text,
             )
-            .await?;
+            .await
+        {
+            Ok(error_file) => vec![error_file],
+            Err(e) => {
+                tracing::warn!(
+                    submission = %lease.submission_id,
+                    manifest = %lease.manifest_id,
+                    error = %e,
+                    "bulk-submit: could not write the manifest's error artifact; failing the manifest without it"
+                );
+                Vec::new()
+            }
+        };
         let _ = self
             .publish_collected_artifacts(
                 lease,
                 keeper,
-                vec![error_file],
+                files,
                 ManifestPublicationStatus::Failed { error_message },
             )
             .await?;
@@ -9538,6 +9554,156 @@ mod tests {
                 .unwrap()
                 .contains("manifest abandoned after 2 attempts"),
             "{oo}"
+        );
+        assert!(
+            backend
+                .claim_next_manifest(&WorkerId::new("w"), StdDuration::from_secs(60))
+                .await
+                .unwrap()
+                .is_none(),
+            "a failed manifest is not claimed again"
+        );
+    }
+
+    /// The terminal message publication retained for the submission's manifest.
+    fn publication_error_message(
+        backend: &SqliteBackend,
+        tenant: &TenantContext,
+        sub: &SubmissionId,
+    ) -> Option<String> {
+        backend
+            .get_connection()
+            .unwrap()
+            .query_row(
+                "SELECT publication_error_message FROM bulk_manifests
+                 WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3",
+                params![
+                    tenant.tenant_id().as_str(),
+                    sub.submitter,
+                    sub.submission_id
+                ],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// A manifest past its attempt cap goes terminal on that claim even when
+    /// the output store cannot take its error artifact: it is failed with the
+    /// abandoned message and no artifact, and is not handed out again. The
+    /// message reports the cap, not the number of claims made (#3084).
+    #[tokio::test]
+    async fn test_a_manifest_past_its_attempt_cap_fails_when_its_error_artifact_cannot_be_written()
+    {
+        for fault in [OutputFault::Open, OutputFault::Write] {
+            let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+            backend.init_schema().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let output = Arc::new(FaultOutputStore::new(
+                Arc::new(LocalFsOutputStore::new(
+                    tmp.path().to_path_buf(),
+                    "http://x",
+                )),
+                fault,
+            ));
+            let tenant = tenant();
+            let sub_id = seed(&backend, &tenant).await;
+            let worker = DefaultSubmitWorker::new(
+                backend.clone(),
+                Arc::new(UnreachableFetcher),
+                output,
+                WorkerId::new("w"),
+            )
+            .with_max_attempts(2);
+
+            for expected in 1..=3 {
+                let lapsed = backend
+                    .claim_next_manifest(&WorkerId::new("w"), StdDuration::from_millis(1))
+                    .await
+                    .unwrap()
+                    .expect("a manifest whose lease lapsed is claimable");
+                assert_eq!(lapsed.attempt, expected);
+                tokio::time::sleep(StdDuration::from_millis(20)).await;
+            }
+
+            let over = backend
+                .claim_next_manifest(&WorkerId::new("w"), StdDuration::from_secs(60))
+                .await
+                .unwrap()
+                .expect("the lapsed manifest is claimable again");
+            assert_eq!(over.attempt, 4);
+            worker.run_job(over).await.unwrap();
+
+            let manifests = backend.list_manifests(&tenant, &sub_id).await.unwrap();
+            assert_eq!(manifests[0].status, ManifestStatus::Failed);
+            assert!(
+                backend
+                    .list_submit_files(&tenant, &sub_id)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "no artifact is published when the output store refused it"
+            );
+            assert_eq!(
+                publication_error_message(&backend, &tenant, &sub_id),
+                Some(abandoned_manifest_message(2))
+            );
+            assert!(
+                backend
+                    .claim_next_manifest(&WorkerId::new("w"), StdDuration::from_secs(60))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "a failed manifest is not claimed again"
+            );
+        }
+    }
+
+    /// A manifest that cannot be fetched is failed even when the output store
+    /// cannot take its error artifact, rather than left `processing` for the
+    /// next claim (#3084).
+    #[tokio::test]
+    async fn test_a_fetch_error_fails_the_manifest_when_its_error_artifact_cannot_be_written() {
+        let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+        backend.init_schema().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let output = Arc::new(FaultOutputStore::new(
+            Arc::new(LocalFsOutputStore::new(
+                tmp.path().to_path_buf(),
+                "http://x",
+            )),
+            OutputFault::Open,
+        ));
+        let tenant = tenant();
+        let sub_id = seed(&backend, &tenant).await;
+        let worker = DefaultSubmitWorker::new(
+            backend.clone(),
+            Arc::new(FailingManifestFetcher),
+            output,
+            WorkerId::new("w"),
+        );
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("w"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        worker.run_job(lease).await.unwrap();
+
+        let manifests = backend.list_manifests(&tenant, &sub_id).await.unwrap();
+        assert_eq!(manifests[0].status, ManifestStatus::Failed);
+        assert!(
+            backend
+                .list_submit_files(&tenant, &sub_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let message = publication_error_message(&backend, &tenant, &sub_id);
+        assert!(
+            message
+                .as_deref()
+                .unwrap_or("")
+                .contains("unreachable manifest"),
+            "{message:?}"
         );
         assert!(
             backend
