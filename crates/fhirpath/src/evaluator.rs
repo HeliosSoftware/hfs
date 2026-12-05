@@ -84,8 +84,9 @@ use parking_lot::Mutex;
 use regex::RegexBuilder;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// How the evaluator reports a leading identifier that is neither a known FHIR
 /// type (in any enabled version) nor an element of the context resource.
@@ -110,7 +111,6 @@ pub enum UnresolvedIdentifierPolicy {
 const MAX_WARNED_IDENTIFIERS: usize = 1024;
 
 fn warn_unresolved_identifier_once(name: &str, ctx_type: &str) {
-    use std::sync::OnceLock;
     static WARNED: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
     let mut warned = WARNED.get_or_init(Default::default).lock();
     if warned.len() < MAX_WARNED_IDENTIFIERS
@@ -234,16 +234,52 @@ pub struct EvaluationContext {
     /// When set (gated by FHIRPATH_DEBUG_TRACE env var), records every evaluate() step.
     pub debug_tracer: Option<Arc<Mutex<crate::debug_trace::DebugTracer>>>,
 
-    /// The `(resourceType, id)` of the record being evaluated when
-    /// [`Self::set_resolution_scope`] widened `resources` to a pool of several
-    /// records. `resolve()` matches a `#id` reference only against what this
-    /// record contains, never against another record's contained resources.
-    pub(crate) resolution_root: Option<(Option<String>, Option<String>)>,
-
     /// The record being evaluated, kept when [`Self::set_resolution_scope`]
     /// widened `resources` to a pool. `%resource`, `%context` and
-    /// `%rootResource` answer with it, so they never return the pool.
-    pub(crate) root_record: Option<Arc<EvaluationResult>>,
+    /// `%rootResource` answer with it, so they never return the pool, and
+    /// `resolve()` matches a `#id` reference only against what this record
+    /// contains, never against another record's contained resources.
+    pub(crate) root_record: Option<Arc<RootRecord>>,
+}
+
+/// The record a context was built on, set aside when
+/// [`EvaluationContext::set_resolution_scope`] replaced `resources` with a pool.
+///
+/// The record is converted to an [`EvaluationResult`] the first time something
+/// reads it, and at most once: an expression that never asks for the root, or
+/// calls `resolve()`, costs no conversion. Contexts cloned or inherited from
+/// one another share it.
+pub(crate) struct RootRecord {
+    /// The resources the context held before the pool replaced them. The first
+    /// is the record. `FhirResource` is not `Clone`, so the list is kept whole.
+    source: Arc<Vec<FhirResource>>,
+    value: OnceLock<EvaluationResult>,
+    identity: OnceLock<RecordIdentity>,
+}
+
+/// The `(resourceType, id)` of a top-level record.
+pub(crate) type RecordIdentity = (Option<String>, Option<String>);
+
+impl RootRecord {
+    /// The record as an evaluation result.
+    fn value(&self) -> &EvaluationResult {
+        self.value
+            .get_or_init(|| convert_resource_to_result(&self.source[0]))
+    }
+
+    /// The record's `(resourceType, id)`.
+    fn identity(&self) -> &RecordIdentity {
+        self.identity.get_or_init(|| {
+            let EvaluationResult::Object { map, .. } = self.value() else {
+                return (None, None);
+            };
+            let field = |name: &str| match map.get(name) {
+                Some(EvaluationResult::String(value, _, _)) => Some(value.clone()),
+                _ => None,
+            };
+            (field("resourceType"), field("id"))
+        })
+    }
 }
 
 impl Clone for EvaluationContext {
@@ -265,7 +301,6 @@ impl Clone for EvaluationContext {
             terminology_server_url: self.terminology_server_url.clone(),
             terminology_session: Arc::clone(&self.terminology_session), // Share cache and budget across clones
             debug_tracer: self.debug_tracer.clone(), // Share the same tracer across clones
-            resolution_root: self.resolution_root.clone(),
             root_record: self.root_record.clone(),
         }
     }
@@ -335,7 +370,6 @@ impl EvaluationContext {
             terminology_server_url: None,  // No terminology server by default
             terminology_session: Arc::default(),
             debug_tracer: None,
-            resolution_root: None,
             root_record: None,
         }
     }
@@ -374,7 +408,6 @@ impl EvaluationContext {
             terminology_server_url: None,  // No terminology server by default
             terminology_session: Arc::default(),
             debug_tracer: None,
-            resolution_root: None,
             root_record: None,
         }
     }
@@ -408,7 +441,6 @@ impl EvaluationContext {
             terminology_server_url: None,  // No terminology server by default
             terminology_session: Arc::default(),
             debug_tracer: None,
-            resolution_root: None,
             root_record: None,
         }
     }
@@ -544,25 +576,20 @@ impl EvaluationContext {
     /// (and per-iteration) contexts SOF creates, and it survives `Clone` into
     /// lambda/child contexts.
     pub fn set_resolution_scope(&mut self, resources: Arc<Vec<FhirResource>>) {
-        if self.root_record.is_none() {
-            self.root_record = self
-                .resources
-                .first()
-                .map(|record| Arc::new(convert_resource_to_result(record)));
+        let previous = std::mem::replace(&mut self.resources, resources);
+        if self.root_record.is_none() && !previous.is_empty() {
+            self.root_record = Some(Arc::new(RootRecord {
+                source: previous,
+                value: OnceLock::new(),
+                identity: OnceLock::new(),
+            }));
         }
-        if self.resolution_root.is_none() {
-            self.resolution_root = self.resources.first().map(|record| {
-                let EvaluationResult::Object { map, .. } = record.to_evaluation_result() else {
-                    return (None, None);
-                };
-                let field = |name: &str| match map.get(name) {
-                    Some(EvaluationResult::String(value, _, _)) => Some(value.clone()),
-                    _ => None,
-                };
-                (field("resourceType"), field("id"))
-            });
-        }
-        self.resources = resources;
+    }
+
+    /// The `(resourceType, id)` of the record under evaluation, when
+    /// [`Self::set_resolution_scope`] widened `resources` to a pool.
+    pub(crate) fn resolution_root(&self) -> Option<&RecordIdentity> {
+        self.root_record.as_deref().map(RootRecord::identity)
     }
 
     /// Takes `parent`'s record under evaluation (see [`Self::set_resolution_scope`])
@@ -570,7 +597,6 @@ impl EvaluationContext {
     /// `forEach` item, so `resolve()` there keeps to that record's contained
     /// resources.
     pub fn inherit_resolution_root(&mut self, parent: &EvaluationContext) {
-        self.resolution_root = parent.resolution_root.clone();
         self.root_record = parent.root_record.clone();
     }
 
@@ -578,21 +604,22 @@ impl EvaluationContext {
     /// when no `this` is set: the record under evaluation, or the first of
     /// `resources` when no resolution pool replaced them. Call only when one
     /// of the two exists.
-    fn leading_resource_value(&self) -> EvaluationResult {
+    fn leading_resource_value(&self) -> Cow<'_, EvaluationResult> {
         match &self.root_record {
-            Some(record) => record.as_ref().clone(),
-            None => convert_resource_to_result(&self.resources[0]),
+            Some(record) => Cow::Borrowed(record.value()),
+            None => Cow::Owned(convert_resource_to_result(&self.resources[0])),
         }
     }
 
     /// The value of `%resource`, `%context` and `%rootResource`: the record
     /// under evaluation. Without a widened resolution pool that is what
-    /// `resources` holds.
-    fn root_resource_value(&self) -> EvaluationResult {
+    /// `resources` holds. Borrowed from the kept record where there is one,
+    /// so a caller that only reads it copies nothing.
+    fn root_resource_value(&self) -> Cow<'_, EvaluationResult> {
         if let Some(record) = &self.root_record {
-            return record.as_ref().clone();
+            return Cow::Borrowed(record.value());
         }
-        match self.resources.as_slice() {
+        Cow::Owned(match self.resources.as_slice() {
             [] => EvaluationResult::Empty,
             [only] => convert_resource_to_result(only),
             several => EvaluationResult::Collection {
@@ -600,7 +627,7 @@ impl EvaluationContext {
                 has_undefined_order: false,
                 type_info: None,
             },
-        }
+        })
     }
 
     /// Sets a variable in the context to a string value
@@ -723,7 +750,6 @@ impl EvaluationContext {
             terminology_server_url: self.terminology_server_url.clone(), // Inherit terminology server from parent
             terminology_session: Arc::clone(&self.terminology_session), // Share cache and budget with child
             debug_tracer: self.debug_tracer.clone(),                    // Share tracer with child
-            resolution_root: self.resolution_root.clone(),
             root_record: self.root_record.clone(),
         }
     }
@@ -749,7 +775,6 @@ impl EvaluationContext {
             terminology_server_url: None,
             terminology_session: Arc::clone(&self.terminology_session),
             debug_tracer: None,
-            resolution_root: None,
             root_record: None,
         }
     }
@@ -1070,12 +1095,12 @@ pub fn evaluate(
                 }
             } else if !context.resources.is_empty() {
                 let global_context_item = context.leading_resource_value();
-                if let EvaluationResult::Object { map: obj_map, .. } = &global_context_item
+                if let EvaluationResult::Object { map: obj_map, .. } = global_context_item.as_ref()
                     && let Some(EvaluationResult::String(ctx_type, _, _)) =
                         obj_map.get("resourceType")
                     && leading_type_matches(initial_name, ctx_type)
                 {
-                    return Ok(global_context_item);
+                    return Ok(global_context_item.into_owned());
                 }
             }
             // If no match, or context is not an Object with resourceType,
@@ -1098,7 +1123,7 @@ pub fn evaluate(
                 if current_item.is_none() && !context.resources.is_empty() {
                     let resource = context.root_resource_value();
                     let (result, _updated_context) =
-                        evaluate_with_context(expr, context.clone(), Some(&resource))?;
+                        evaluate_with_context(expr, context.clone(), Some(resource.as_ref()))?;
                     return Ok(result);
                 } else {
                     let (result, _updated_context) =
@@ -1700,7 +1725,7 @@ fn evaluate_with_context(
         let global_context_item = if let Some(this_item) = context.this.as_deref() {
             this_item.clone()
         } else if !context.resources.is_empty() {
-            context.leading_resource_value()
+            context.leading_resource_value().into_owned()
         } else if let Some(current) = current_item {
             // Also check current_item if no resources in context
             current.clone()
@@ -1864,7 +1889,7 @@ fn evaluate_term(
                     this_context.clone()
                 } else {
                     // Return the default context if None
-                    context.root_resource_value()
+                    context.root_resource_value().into_owned()
                 }); // Close Ok() here
             }
 
@@ -1875,7 +1900,7 @@ fn evaluate_term(
                     {
                         // In this engine all three resolve to the root
                         // resource being evaluated.
-                        return Ok(context.root_resource_value());
+                        return Ok(context.root_resource_value().into_owned());
                     } else if var_name == "ucum" {
                         // Return %ucum system variable - the UCUM system URI
                         return Ok(EvaluationResult::string(
@@ -1918,14 +1943,12 @@ fn evaluate_term(
             // `current_item` and `context.this` are both the common case on the
             // indexing path, and both used to be deep-copied here only for
             // `evaluate_invocation` to take a reference to the copy.
-            let base_context: std::borrow::Cow<'_, EvaluationResult> = match current_item {
-                Some(item) => std::borrow::Cow::Borrowed(item),
+            let base_context: Cow<'_, EvaluationResult> = match current_item {
+                Some(item) => Cow::Borrowed(item),
                 None => match context.this.as_deref() {
-                    Some(this_item) => std::borrow::Cow::Borrowed(this_item),
-                    None => std::borrow::Cow::Owned({
-                        // Fallback to resources if context.this is also None
-                        context.root_resource_value()
-                    }),
+                    Some(this_item) => Cow::Borrowed(this_item),
+                    // Fallback to resources if context.this is also None
+                    None => context.root_resource_value(),
                 },
             };
 
@@ -1995,7 +2018,7 @@ fn evaluate_term(
             // Special handling for %context / %resource / %rootResource — all
             // resolve to the root resource being evaluated.
             if name == "context" || name == "resource" || name == "rootResource" {
-                Ok(context.root_resource_value())
+                Ok(context.root_resource_value().into_owned())
             } else if name == "ucum" {
                 // Return %ucum system variable - the UCUM system URI
                 Ok(EvaluationResult::string(
@@ -2075,7 +2098,7 @@ fn evaluate_term_with_context(
                 item.clone()
             } else if !context.resources.is_empty() {
                 // Use resources from current context
-                context.root_resource_value()
+                context.root_resource_value().into_owned()
             } else {
                 // No resources available
                 EvaluationResult::Empty
@@ -10084,5 +10107,72 @@ mod complex_equality_tests {
             &EvaluationResult::date("2020-01-01".to_string()),
             &context()
         ));
+    }
+}
+
+#[cfg(test)]
+mod root_record_tests {
+    use super::*;
+
+    fn patient(id: &str) -> FhirResource {
+        let patient: helios_fhir::r4::Patient = serde_json::from_value(serde_json::json!({
+            "resourceType": "Patient", "id": id
+        }))
+        .unwrap();
+        FhirResource::R4(Box::new(helios_fhir::r4::Resource::Patient(Box::new(
+            patient,
+        ))))
+    }
+
+    fn converted(context: &EvaluationContext) -> bool {
+        let record = context.root_record.as_ref().expect("a kept record");
+        record.value.get().is_some()
+    }
+
+    fn eval(expression: &str, context: &EvaluationContext) -> EvaluationResult {
+        crate::evaluate_expression(expression, context).expect("evaluates")
+    }
+
+    /// Widening the pool converts nothing, and an expression answered from
+    /// `this` (a SQL-on-FHIR `forEach` item) never converts the record.
+    #[test]
+    fn the_record_is_not_converted_until_it_is_read() {
+        let mut parent = EvaluationContext::new(vec![patient("b")]);
+        let pool = Arc::new(vec![patient("a"), patient("b")]);
+        parent.set_resolution_scope(Arc::clone(&pool));
+        assert!(!converted(&parent));
+
+        let mut child = EvaluationContext::new(vec![]);
+        child.set_this(EvaluationResult::string("item".to_string()));
+        child.set_resolution_scope(pool);
+        child.inherit_resolution_root(&parent);
+        assert!(matches!(
+            eval("length()", &child),
+            EvaluationResult::Integer(4, ..)
+        ));
+        assert!(!converted(&parent));
+
+        // The first read converts it, for the child and the parent alike.
+        assert!(matches!(
+            eval("%resource.id", &child),
+            EvaluationResult::String(id, ..) if id == "b"
+        ));
+        assert!(converted(&parent));
+    }
+
+    /// `resolve()` reads the record's identity from the same conversion.
+    #[test]
+    fn the_identity_comes_from_the_kept_record() {
+        let mut context = EvaluationContext::new(vec![patient("b")]);
+        context.set_resolution_scope(Arc::new(vec![patient("a"), patient("b")]));
+        assert_eq!(
+            context.resolution_root(),
+            Some(&(Some("Patient".to_string()), Some("b".to_string())))
+        );
+        assert!(converted(&context));
+        assert_eq!(
+            EvaluationContext::new(vec![patient("a")]).resolution_root(),
+            None
+        );
     }
 }
