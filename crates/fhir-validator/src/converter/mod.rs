@@ -104,6 +104,8 @@ pub(crate) struct Ed {
     pub short: Option<String>,
     #[serde(default)]
     pub constraint: Vec<EdConstraint>,
+    #[serde(rename = "sliceIsConstraining")]
+    pub slice_is_constraining: Option<bool>,
     /// Everything else — scanned for `fixed[x]` / `pattern[x]`.
     #[serde(flatten)]
     pub rest: serde_json::Map<String, Value>,
@@ -249,9 +251,37 @@ impl EdType {
     }
 }
 
+/// Conversion switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConvertOptions {
+    /// Emit `resolve()` discriminators as `resolve-ref` matchers. The engine
+    /// looks the target up in `contained`, Bundle entries and
+    /// `ValidationOptions::resolution_resources`, so turn this on only where
+    /// the caller supplies the resources a reference can point to.
+    ///
+    /// Off by default: a slice with a `resolve()` discriminator then gets no
+    /// matcher and no `min`, with a warning, instead of failing every
+    /// instance whose target the engine cannot see.
+    pub resolve_matchers: bool,
+    /// Emit required-binding `value`/`pattern` discriminators as `binding`
+    /// matchers. The engine expands the ValueSet through
+    /// `ValidationOptions::slice_terminology` or `slice_binding_version`, so
+    /// turn this on only where the caller sets one of them.
+    ///
+    /// Off by default: such a slice then gets no matcher and no `min`, with a
+    /// warning, instead of failing every instance because nothing can expand
+    /// its ValueSet.
+    pub binding_matchers: bool,
+}
+
 /// Convert a StructureDefinition (raw JSON, snapshot or differential) to a
-/// FHIR Schema.
+/// FHIR Schema, with default [`ConvertOptions`].
 pub fn convert(sd: &Value) -> Result<Conversion, ConvertError> {
+    convert_with(sd, &ConvertOptions::default())
+}
+
+/// [`convert`] with explicit [`ConvertOptions`].
+pub fn convert_with(sd: &Value, options: &ConvertOptions) -> Result<Conversion, ConvertError> {
     if sd.get("resourceType").and_then(Value::as_str) != Some("StructureDefinition") {
         return Err(ConvertError::NotAStructureDefinition);
     }
@@ -330,9 +360,15 @@ pub fn convert(sd: &Value) -> Result<Conversion, ConvertError> {
         tree::apply(&mut root, &segments, ed, &mut warnings);
     }
 
-    let mut schema = tree::finalize(root, &mut warnings)
-        .map(|schema| *schema)
-        .unwrap_or_default();
+    let mut schema = tree::finalize(
+        root,
+        &mut tree::FinalizeCx {
+            warnings: &mut warnings,
+            options: *options,
+        },
+    )
+    .map(|schema| *schema)
+    .unwrap_or_default();
 
     // Extension applicability contexts (#363): element expressions only.
     let contexts: Vec<String> = sd
