@@ -74,7 +74,11 @@ fn is_v6_private_or_link(addr: &Ipv6Addr) -> bool {
 /// the endpoint check above, and the credential check that picks which
 /// receivers get the server's bearer token, would judge one host while
 /// another answered. The rest would reframe the request (`Content-Length`,
-/// `Transfer-Encoding`) or are hop-by-hop. Credentials (`Authorization`,
+/// `Transfer-Encoding`) or are hop-by-hop. The forwarding and rewrite
+/// headers (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Original-URL`,
+/// `X-Rewrite-URL` and the method overrides) are refused for the same reason
+/// as `Host`: a proxy or framework in front of the receiver reads the host,
+/// client address, path or method from them. Credentials (`Authorization`,
 /// API keys) stay allowed: carrying them is what the element is for.
 pub(crate) fn is_refused_delivery_header(name: &str) -> bool {
     let name = name.trim();
@@ -87,14 +91,27 @@ pub(crate) fn is_refused_delivery_header(name: &str) -> bool {
         "te",
         "trailer",
         "upgrade",
+        "forwarded",
+        "x-real-ip",
+        "x-original-url",
+        "x-rewrite-url",
+        "x-http-method-override",
+        "x-method-override",
+        "x-http-method",
     ]
     .iter()
     .any(|refused| name.eq_ignore_ascii_case(refused))
-        // By bytes: a `str` slice panics when byte 6 is inside a character.
-        || name
-            .as_bytes()
-            .get(..6)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"proxy-"))
+        || ["proxy-", "x-forwarded-"]
+            .iter()
+            .any(|prefix| starts_with_ignore_ascii_case(name, prefix))
+}
+
+/// Compares bytes: a `str` slice panics when the prefix length falls inside
+/// a character.
+fn starts_with_ignore_ascii_case(name: &str, prefix: &str) -> bool {
+    name.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// Inspect the receiver URL and return a rejection reason if it does not
@@ -250,6 +267,19 @@ mod tests {
             "Trailer",
             "Upgrade",
             "Proxy-Authorization",
+            "Forwarded",
+            "X-Forwarded-For",
+            "X-Forwarded-Host",
+            "x-forwarded-proto",
+            "X-Forwarded-Port",
+            "X-Forwarded-Prefix",
+            "X-FORWARDED-SERVER",
+            "X-Real-IP",
+            "X-Original-URL",
+            "X-Rewrite-URL",
+            " x-http-method-override ",
+            "X-Method-Override",
+            "X-HTTP-Method",
         ] {
             assert!(is_refused_delivery_header(name), "{name}");
         }
@@ -260,9 +290,16 @@ mod tests {
             "Accept",
             "Hostname",
             "Proxy",
+            "X-Forwarded",
+            "X-Forwardedfor",
+            "Forwarded-For",
+            "X-Real-IP-Hint",
+            "X-Request-Id",
             // Byte 6 is inside the `é`: this must not panic.
             "abcde\u{e9}",
             "proxy\u{e9}-x",
+            // Byte 12 is inside the `é`.
+            "x-forwarded\u{e9}",
         ] {
             assert!(!is_refused_delivery_header(name), "{name}");
         }

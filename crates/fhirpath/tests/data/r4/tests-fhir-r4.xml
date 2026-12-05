@@ -1640,4 +1640,102 @@
 		<test name="testSameSubjectSection8" testing="sameSubject" inputfile="bundle-document-sections.json" description="other given as empty: empty"><expression>Bundle.section('http://loinc.org', '42348-3').sameSubject({}).empty()</expression><output type="boolean">true</output></test>
 		<test name="testSameSubjectSection9" testing="sameSubject" inputfile="bundle-document-sections.json" description="the input must be a single section: empty"><expression>(Bundle.section('http://loinc.org', '11450-4') | Bundle.section('http://loinc.org', '42348-3')).sameSubject().empty()</expression><output type="boolean">true</output></test>
 	</group>
+	<group name="testTypeNames" description="type names in is, as and ofType (operators and functions): a qualified name names its model; an unqualified name is a FHIR type if there is one, else a System type; type names are case sensitive. A FHIR primitive is of a FHIR type (FHIR.string), not a System type (System.String), and a System value (a literal) is not of a FHIR type">
+		<test name="testTypeNames1" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first().is(FHIR.string)</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames2" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first().is(string)</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames3" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first() is string</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames4" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first() is FHIR.string</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames5" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first().is(System.String)</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames6" testing="types" inputfile="patient-example.json" description="String is System.String: there's no FHIR type String"><expression>Patient.name.given.first().is(String)</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames7" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first() is String</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames8" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first() is System.String</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames9" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.ofType(FHIR.string).count()</expression><output type="integer">5</output></test>
+		<test name="testTypeNames10" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.ofType(string).count()</expression><output type="integer">5</output></test>
+		<test name="testTypeNames11" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.ofType(System.String).count()</expression><output type="integer">0</output></test>
+		<test name="testTypeNames12" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.ofType(String).count()</expression><output type="integer">0</output></test>
+		<test name="testTypeNames13" testing="types" inputfile="patient-example.json"><expression>(Patient.name.given.first() as string)</expression><output type="string">Peter</output></test>
+		<test name="testTypeNames14" testing="types" inputfile="patient-example.json"><expression>(Patient.name.given.first() as FHIR.string)</expression><output type="string">Peter</output></test>
+		<test name="testTypeNames15" testing="types" inputfile="patient-example.json" description="as is ofType: String is System.String"><expression>(Patient.name.given.first() as String).empty()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames16" testing="types" inputfile="patient-example.json"><expression>(Patient.name.given.first() as System.String).empty()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames17" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first().as(string)</expression><output type="string">Peter</output></test>
+		<test name="testTypeNames18" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first().as(FHIR.string)</expression><output type="string">Peter</output></test>
+		<test name="testTypeNames19" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first().as(String).empty()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames20" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first().as(System.String).empty()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames21" testing="types" inputfile="patient-example.json"><expression>Patient.active is boolean</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames22" testing="types" inputfile="patient-example.json"><expression>Patient.active.is(FHIR.boolean)</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames23" testing="types" inputfile="patient-example.json"><expression>Patient.active is Boolean</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames24" testing="types" inputfile="patient-example.json"><expression>Patient.active.is(System.Boolean)</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames25" testing="types" inputfile="patient-example.json"><expression>Patient.active.ofType(Boolean).empty()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames26" testing="types" inputfile="patient-example.json"><expression>Patient.active.ofType(boolean).exists()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames27" testing="types" inputfile="patient-example.json"><expression>Patient.birthDate is date</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames28" testing="types" inputfile="patient-example.json"><expression>Patient.birthDate is Date</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames29" testing="types" inputfile="patient-example.json"><expression>Patient.birthDate.is(System.Date)</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames30" testing="types" inputfile="patient-example.json"><expression>Patient.birthDate.ofType(date).exists()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames31" testing="types" inputfile="patient-example.json"><expression>Patient.birthDate.ofType(Date).empty()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames32" testing="types" inputfile="patient-example.json"><expression>Patient.gender is code</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames33" testing="types" inputfile="patient-example.json"><expression>Patient.gender.is(FHIR.code)</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames34" testing="types" inputfile="patient-example.json"><expression>Patient.gender is String</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames35" testing="types" inputfile="patient-example.json" description="type names are case sensitive"><expression>Patient.name.given.first().is(FHIR.String)</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames36" testing="types" inputfile="patient-example.json" description="type names are case sensitive"><expression>Patient.name.given.first() is FHIR.STRING</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames37" testing="types" inputfile="patient-example.json" description="type names are case sensitive: there's no FHIR type String"><expression invalid="execution">Patient.name.given.ofType(FHIR.String)</expression></test>
+		<test name="testTypeNames38" testing="types" inputfile="patient-example.json" description="type names are case sensitive: there's no FHIR type String"><expression invalid="execution">Patient.name.given.first().as(FHIR.String)</expression></test>
+		<test name="testTypeNames39" testing="types" inputfile="patient-example.json" description="type names are case sensitive"><expression invalid="execution">(Patient.name.given.first() as FHIR.STRING)</expression></test>
+		<test name="testTypeNames40" testing="types" inputfile="patient-example.json" description="type names are case sensitive: there's no System type string"><expression invalid="execution">Patient.name.given.ofType(System.string)</expression></test>
+		<test name="testTypeNames41" testing="types" inputfile="patient-example.json"><expression>'abc' is String</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames42" testing="types" inputfile="patient-example.json"><expression>'abc' is System.String</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames43" testing="types" inputfile="patient-example.json"><expression>'abc'.is(String)</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames44" testing="types" inputfile="patient-example.json"><expression>'abc'.is(System.String)</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames45" testing="types" inputfile="patient-example.json" description="a System value isn't of a FHIR type"><expression>'abc' is string</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames46" testing="types" inputfile="patient-example.json" description="a System value isn't of a FHIR type"><expression>'abc'.is(FHIR.string)</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames47" testing="types" inputfile="patient-example.json"><expression>'abc'.ofType(String).count()</expression><output type="integer">1</output></test>
+		<test name="testTypeNames48" testing="types" inputfile="patient-example.json"><expression>'abc'.ofType(string).empty()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames49" testing="types" inputfile="patient-example.json"><expression>('abc' as String) = 'abc'</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames50" testing="types" inputfile="patient-example.json"><expression>('abc' as string).empty()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames51" testing="types" inputfile="patient-example.json"><expression>1 is Integer</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames52" testing="types" inputfile="patient-example.json"><expression>1 is integer</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames53" testing="types" inputfile="patient-example.json"><expression>1.0 is Decimal</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames54" testing="types" inputfile="patient-example.json"><expression>1.0 is decimal</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames55" testing="types" inputfile="patient-example.json"><expression>true is Boolean</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames56" testing="types" inputfile="patient-example.json"><expression>true is boolean</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames57" testing="types" inputfile="patient-example.json"><expression>@2015-02-04 is Date</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames58" testing="types" inputfile="patient-example.json"><expression>@2015-02-04 is date</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames59" testing="types" inputfile="patient-example.json"><expression>@2015-02-04T14:34:28Z is DateTime</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames60" testing="types" inputfile="patient-example.json"><expression>@2015-02-04T14:34:28Z is dateTime</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames61" testing="types" inputfile="patient-example.json"><expression>@T14:34:28 is Time</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames62" testing="types" inputfile="patient-example.json"><expression>@T14:34:28 is time</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames63" testing="types" inputfile="patient-example.json" description="Quantity is FHIR.Quantity, and a quantity literal is a System.Quantity"><expression>(4 'mg') is Quantity</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames64" testing="types" inputfile="patient-example.json"><expression>(4 'mg') is System.Quantity</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames65" testing="types" inputfile="patient-example.json"><expression>(4 'mg').is(Quantity)</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames66" testing="types" inputfile="patient-example.json"><expression>(4 'mg').is(System.Quantity)</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames67" testing="types" inputfile="patient-example.json"><expression>(4 'mg').ofType(System.Quantity).count()</expression><output type="integer">1</output></test>
+		<test name="testTypeNames68" testing="types" inputfile="patient-example.json"><expression>(4 'mg').ofType(Quantity).empty()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames69" testing="types" inputfile="observation-example.json"><expression>Observation.value is Quantity</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames70" testing="types" inputfile="observation-example.json"><expression>Observation.value is FHIR.Quantity</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames71" testing="types" inputfile="observation-example.json"><expression>Observation.value is System.Quantity</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames72" testing="types" inputfile="observation-example.json"><expression>Observation.value.ofType(Quantity).exists()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames73" testing="types" inputfile="observation-example.json"><expression>(Observation.value as Quantity).unit</expression><output type="string">lbs</output></test>
+		<test name="testTypeNames74" testing="types" inputfile="observation-example.json"><expression>(Observation.value as System.Quantity).empty()</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames75" testing="types" inputfile="patient-example.json"><expression>Patient is Patient</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames76" testing="types" inputfile="patient-example.json"><expression>Patient is FHIR.Patient</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames77" testing="types" inputfile="patient-example.json"><expression>Patient.is(DomainResource)</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames78" testing="types" inputfile="patient-example.json"><expression>Patient is Resource</expression><output type="boolean">true</output></test>
+		<test name="testTypeNames79" testing="types" inputfile="patient-example.json" description="type names are case sensitive"><expression>Patient is patient</expression><output type="boolean">false</output></test>
+		<test name="testTypeNames80" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first().type().namespace</expression><output type="string">FHIR</output></test>
+		<test name="testTypeNames81" testing="types" inputfile="patient-example.json"><expression>Patient.name.given.first().type().name</expression><output type="string">string</output></test>
+		<test name="testTypeNames82" testing="types" inputfile="patient-example.json"><expression>'abc'.type().namespace</expression><output type="string">System</output></test>
+		<test name="testTypeNames83" testing="types" inputfile="patient-example.json"><expression>'abc'.type().name</expression><output type="string">String</output></test>
+		<test name="testTypeNames84" testing="types" inputfile="patient-example.json"><expression>(Patient.name.given.first() | 'x').ofType(String).count()</expression><output type="integer">1</output></test>
+		<test name="testTypeNames85" testing="types" inputfile="patient-example.json"><expression>(Patient.name.given.first() | 'x').ofType(string).count()</expression><output type="integer">1</output></test>
+	</group>
+	<group name="testFunctionArgumentContext" description="function arguments are evaluated against the context the function is called in ($this), not against the function's input (the focus)">
+		<test name="testFunctionArgumentContext1" testing="function arguments" inputfile="patient-example.json" description="the argument starts from the Patient (the context), not the names (the focus)"><expression>Patient.name.exclude(Patient.name[0]).given</expression><output type="string">Jim</output><output type="string">Peter</output><output type="string">James</output></test>
+		<test name="testFunctionArgumentContext2" testing="function arguments" inputfile="patient-example.json" description="in where(), the arguments are evaluated against the name being tested ($this), not the family"><expression>Patient.name.where(family.exists() and family.startsWith(family.substring(0,1))).count()</expression><output type="integer">2</output></test>
+		<test name="testFunctionArgumentContext3" testing="function arguments" inputfile="patient-example.json"><expression>Patient.name.where(given.first().startsWith(given.last().substring(0,1))).count()</expression><output type="integer">1</output></test>
+		<test name="testFunctionArgumentContext4" testing="function arguments" inputfile="patient-example.json" description="name.count() is the number of the Patient's names (3), not of the given names' names"><expression>Patient.name.given.take(name.count())</expression><output type="string">Peter</output><output type="string">James</output><output type="string">Jim</output></test>
+		<test name="testFunctionArgumentContext5" testing="function arguments" inputfile="patient-example.json" description="in select(), the argument is evaluated against the name ($this)"><expression>Patient.name.select(given.exclude(given.first()))</expression><output type="string">James</output><output type="string">James</output></test>
+		<test name="testFunctionArgumentContext6" testing="function arguments" inputfile="patient-example.json"><expression>Patient.name.first().family.startsWith(Patient.name.first().family.substring(0,3))</expression><output type="boolean">true</output></test>
+		<test name="testFunctionArgumentContext7" testing="function arguments" inputfile="patient-example.json" description="from the specification: the same as name.select(use | given)"><expression>Patient.name.select(use.union(given))</expression><output type="code">official</output><output type="string">Peter</output><output type="string">James</output><output type="code">usual</output><output type="string">Jim</output><output type="code">maiden</output><output type="string">Peter</output><output type="string">James</output></test>
+		<test name="testFunctionArgumentContext8" testing="function arguments" inputfile="patient-example.json" description="length() is evaluated against the Patient ($this), not the family, and it can't be used on a Patient"><expression invalid="semantic">Patient.name.first().family.substring(length() - 2)</expression></test>
+		<test name="testFunctionArgumentContext9" testing="function arguments" inputfile="patient-example.json" description="length() is evaluated against the Patient ($this), not the given name, and it can't be used on a Patient"><expression invalid="semantic">Patient.name.given.first().substring(0, length() - 1)</expression></test>
+	</group>
 </tests>
