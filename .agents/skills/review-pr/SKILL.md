@@ -1,12 +1,12 @@
 ---
 name: review-pr
-description: Review an HFS pull request end to end and give a merge verdict. Use when the user says "review PR 1234", "help me review <PR link>", "should we merge this PR", or passes a PR number or URL to review. Checks the PR out in new git worktrees, tests the behavior with and without the change, assesses security fixes for wider implications, measures performance when an impact is likely, files follow-up issues that are not already recorded, and ends with a clear merge / do-not-merge verdict.
+description: Review an HFS pull request end to end and give a merge verdict. Use when the user says "review PR 1234", "help me review <PR link>", "should we merge this PR", or passes a PR number or URL to review. Checks the PR out in new git worktrees, tests the behavior with and without the change, assesses security fixes for wider implications, measures performance when an impact is likely, files follow-up issues that are not already recorded, posts the review on the PR with those issues listed, and ends with a clear merge / do-not-merge verdict.
 ---
 
 # Review a pull request
 
 Input: a PR number or URL, plus anything the user adds ("focus on the Mongo
-path", "post the review", "don't file issues").
+path", "don't post the review", "don't file issues").
 
 The deliverable is a **verdict backed by evidence you produced yourself**: the
 behavior observed without the change, the behavior observed with it, and what
@@ -18,10 +18,11 @@ and its green CI are claims to check, not evidence.
 - Work only in new worktrees (step 2). Never switch branches, pull, or build in
   the main checkout: other sessions use it.
 - Do not push to the PR branch, approve, request changes, merge, or close
-  anything unless the user asked for that. Posting a review comment on the PR
-  also needs the user's ask ("and post the review").
-- Filing follow-up issues *is* part of this skill (step 6), unless the user
-  said not to.
+  anything unless the user asked for that.
+- Filing follow-up issues (step 6) and posting the review on the PR as a
+  comment that lists them (step 7) *are* part of this skill, unless the user
+  said not to. The posted review is always a `COMMENT`, never an approval or
+  a change request.
 - Never claim a result you did not observe. If a test could not be run, say
   which one and why.
 
@@ -241,13 +242,38 @@ Then, in this order:
    deleting a secret).
 8. **What was not tested**, and why.
 
-If the user asked to post the review, post it as a `COMMENT` review written
-for the PR author (no session references), never as an approval or a
-change request unless the user asked for that:
+### Post the review on the PR
+
+Post the report on the PR, unless the user said not to. Write it to a file
+outside the worktrees and post it as a `COMMENT` review, never as an approval
+or a change request unless the user asked for that:
 
 ```bash
-gh api -X POST repos/$R/pulls/$N/reviews -f event=COMMENT -F body=@review.md
+gh api -X POST repos/$R/pulls/$N/reviews -f event=COMMENT -F body=@review.md \
+  --jq .html_url
 ```
+
+The posted text is for the PR author and for whoever reads the PR later:
+
+- Same order as the report: verdict first, then the sections above. No
+  session references, no local paths (worktrees, scratch files, script
+  locations); paste the commands that matter instead.
+- **Always include the "Follow-up issues" section**, as a list with one line
+  per issue: `#1234` and what it covers, in two groups, "Filed from this
+  review" and "Already recorded". Write the bare `#number` so GitHub links the
+  PR and the issue to each other. When there are none, say "No follow-up
+  issues."
+- The rule from step 4 holds: describe a weakness and where it lives, without
+  working exploit payloads. Leave out anything you stopped to ask the user
+  about.
+
+Post once, after step 6, so that every issue number exists. On a re-review,
+post a new review that says what changed since the last one; do not edit the
+old one. If follow-up issues are filed after the review was posted, add them
+in a PR comment (`gh api -X POST repos/$R/issues/$N/comments -f body=...`).
+
+Give the URL of the posted review in the report to the user. If posting
+failed, say so and say where the review text is.
 
 ## 8. Clean up
 
