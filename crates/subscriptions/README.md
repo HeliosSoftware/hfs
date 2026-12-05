@@ -158,6 +158,10 @@ Comparators supported: `eq` (default), `in`. Native `filterBy.comparator` values
 | `HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT` | half the global budget | Queued + active notifications for all of one tenant's subscriptions, so one tenant's slow receivers cannot shed the others'; kept between the per-subscription capacity and the global budget |
 | `HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY` | `64` | Simultaneous channel attempts, shared by notifications and activation handshakes |
 | `HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY` | `8` | Running activation flows, shared by live writes and startup rehydration |
+| `HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS` | `256` | WebSocket connections that may be waiting to send their bind message at once; an upgrade past the limit is refused with `503` and `Retry-After` |
+| `HFS_SUBSCRIPTION_WS_BIND_TIMEOUT_MS` | `10000` | How long a WebSocket connection may take to send its bind message (`1008 bind-timeout` past it) |
+| `HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS` | `30000` | How long a bound WebSocket client may take to accept one frame, whatever its size (`1008 client-too-slow` past it); raise it for large `full-resource` notifications over slow links |
+| `HFS_SUBSCRIPTION_WS_CLIENT_QUEUE_CAPACITY` | `256` | Notifications a bound WebSocket client may have waiting; a client whose queue overflows is closed (`1008 client-too-slow`) |
 | `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` | `100` | Events remembered per subscription for `$events` (number, timestamp, focus reference only; in memory, lost on restart); `0` disables the history |
 | `max_retries` *(config field)* | `10` | Delivery attempts per notification; `0` disables retries |
 | `retry_initial_delay` *(config field)* | `1s` | Base delay for delivery backoff |
@@ -416,11 +420,15 @@ After a successful bind message, the server sends a handshake notification bundl
 
 The WebSocket protocol is **unidirectional** (server → client) after binding. Additional bind messages on the same connection are rejected; close frames trigger graceful cleanup.
 
-**Deadlines and queueing:** a connection that sends no bind message within 10 seconds is closed (`1008 bind-timeout`). Each bound client has a queue of 256 notifications; a client that stops reading its socket is given 30 seconds to accept a frame and is dropped once its queue is full, so a stalled client retains no further notifications in the server. It reconnects with a new binding token and replays missed events through `$events`.
+**Deadlines and queueing:** a connection that sends no bind message within 10 seconds is closed (`1008 bind-timeout`). Each bound client has a queue of 256 notifications; a client that stops reading its socket is given 30 seconds to accept a frame and is dropped once its queue is full, so a stalled client retains no further notifications in the server. Both cases close the connection with `1008 client-too-slow` and discard the notifications still queued. The server waits at most 5 seconds for a close frame to be accepted; a client that still is not reading sees the connection drop without one. The two deadlines and the queue size are configurable (`HFS_SUBSCRIPTION_WS_*`, see [Configuration](#configuration)).
+
+**Catching up after a drop:** the client reconnects with a new binding token and reads the events it missed from `$events`. That is not a full replay: `$events` returns id-only references whatever the subscription's `content`, and only the latest `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` events (100 by default, fewer than the 256 notifications a full queue discards), kept in memory. A client that missed more than that, or that was away across a server restart, reads the resources it follows again.
+
+**Credential lifetime:** with authentication enabled, a bound stream lives no longer than the bearer token sent on the WebSocket upgrade request. When that token expires the server closes the connection with `1008 credential-expired` and delivers nothing further to it; the client requests a new binding token, binds again with a current bearer token and catches up through `$events`. With authentication disabled a stream has no such deadline.
 
 **Incoming message size:** the server reads only the bind message, so a client message or frame larger than 4 KiB is refused and the connection is closed with `1009 message-too-big`. Notifications the server sends are not limited by this.
 
-**Limits per subscription:** at most 16 clients are bound at a time; a further bind is closed with `1008 too-many-clients` until one disconnects. At most 16 binding tokens are outstanding (issued, unused, unexpired); a further `$get-ws-binding-token` answers `429` with `Retry-After` set to the token lifetime. Each notification is serialized once and every bound client's queue shares those bytes, so the memory a notification holds does not grow with the number of clients.
+**Limits per subscription:** one caller (the issuer and subject of its access token) has at most 16 clients bound to a subscription at a time, and a subscription at most 256 in all; a further bind is closed with `1008 too-many-clients` until one disconnects. A client counts against the caller its binding token was issued to. One caller has at most 16 binding tokens outstanding (issued, unused, unexpired) for a subscription, and a subscription at most 256 in all; a further `$get-ws-binding-token` answers `429` with `Retry-After` set to the token lifetime. With authentication disabled all callers are one caller and share its 16 clients and 16 tokens, so any peer that can reach the server can use them up. Each notification is serialized once and every bound client's queue shares those bytes, so the memory a notification holds does not grow with the number of clients.
 
 **Multiple clients:** Multiple clients can bind to the same subscription simultaneously. All connected clients receive every notification.
 
@@ -554,5 +562,5 @@ A Kafka-backed architecture addresses most of the single-instance and performanc
 - Batch and transaction bundle entries do not emit subscription events — only direct CRUD handlers (create, update, delete, patch) do
 - [`eventTrigger`](https://hl7.org/fhir/subscriptiontopic.html) is not supported — only `resourceTrigger` (create, update, delete) is implemented
 - The engine is in-memory only and single-instance — subscriptions and topics are not shared across cluster nodes or reloaded from storage on restart (see [Clustering](#clustering) above)
-- WebSocket notifications are best-effort — if no clients are connected when an event fires the notification is silently dropped; there is no replay or queueing for late-connecting clients, and a connected client that stops reading is dropped once 256 notifications are queued for it
+- WebSocket notifications are best-effort — if no clients are connected when an event fires the notification is silently dropped; there is no replay or queueing for late-connecting clients, and a connected client that stops reading is dropped once its queue (256 notifications by default) is full
 - Email and FHIR messaging channels are not yet implemented (planned for subsequent phases)
