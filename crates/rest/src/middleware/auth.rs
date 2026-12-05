@@ -715,20 +715,29 @@ fn extract_operation(path: &str, method: &str) -> Option<(String, FhirOperation)
     }
 
     // Read-shaped operations (e.g. `$everything`) are authorized as Read
-    // against the resource type in the first path segment, for any HTTP
-    // method — checked before the method-based fallthrough below so a POST
-    // is not misclassified as Create. Covers both `/{type}/$op` and
-    // `/{type}/{id}/$op`.
-    if segments
-        .last()
-        .is_some_and(|s| READ_SHAPED_OPERATIONS.contains(s))
-    {
+    // against the resource type in the first path segment, checked before
+    // the method-based fallthrough below so a POST is not misclassified as
+    // Create.
+    //
+    // As above, the match is on the route shape and the methods the
+    // operation routes serve, not on the segment text. A path that carries
+    // one of these names where a resource id or version id goes
+    // (`PUT /{type}/$everything`, `DELETE /{type}/{id}/_history/$meta`) is
+    // dispatched to the ordinary instance handlers and is classified by its
+    // method like any other id.
+    let operation_method = matches!(method, "GET" | "HEAD" | "POST");
+    let read_shaped = operation_method
+        && match segments.as_slice() {
+            [_, op] | [_, _, op] => READ_SHAPED_OPERATIONS.contains(op),
+            [_, _, "_history", _, "$meta"] => true,
+            _ => false,
+        };
+    if read_shaped {
         return Some((resource_type, FhirOperation::Read));
     }
-    if segments
-        .last()
-        .is_some_and(|s| UPDATE_SHAPED_OPERATIONS.contains(s))
-    {
+    let update_shaped = method == "POST"
+        && matches!(segments.as_slice(), [_, _, op] if UPDATE_SHAPED_OPERATIONS.contains(op));
+    if update_shaped {
         return Some((resource_type, FhirOperation::Update));
     }
 
@@ -1124,6 +1133,50 @@ mod tests {
                 Some(("Task".to_string(), FhirOperation::Update)),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn an_operation_name_in_an_id_position_is_classified_by_method() {
+        let op = |path: &str, method: &str| extract_operation(path, method).map(|(_, op)| op);
+        for name in [
+            "$everything",
+            "$export",
+            "$meta",
+            "$meta-add",
+            "$meta-delete",
+        ] {
+            let as_id = format!("/Observation/{name}");
+            assert_eq!(op(&as_id, "PUT"), Some(FhirOperation::Update), "{as_id}");
+            assert_eq!(op(&as_id, "PATCH"), Some(FhirOperation::Update), "{as_id}");
+            assert_eq!(op(&as_id, "DELETE"), Some(FhirOperation::Delete), "{as_id}");
+
+            let as_version = format!("/Observation/o1/_history/{name}");
+            assert_eq!(
+                op(&as_version, "DELETE"),
+                Some(FhirOperation::Delete),
+                "{as_version}"
+            );
+            assert_eq!(
+                op(&as_version, "GET"),
+                Some(FhirOperation::Read),
+                "{as_version}"
+            );
+        }
+        for name in ["$meta-add", "$meta-delete"] {
+            let as_id = format!("/Observation/{name}");
+            assert_eq!(op(&as_id, "GET"), Some(FhirOperation::Read), "{as_id}");
+            assert_eq!(op(&as_id, "POST"), Some(FhirOperation::Create), "{as_id}");
+            let instance = format!("/Observation/o1/{name}");
+            assert_eq!(
+                op(&instance, "DELETE"),
+                Some(FhirOperation::Delete),
+                "{instance}"
+            );
+        }
+        for path in ["/Observation/o1/$meta", "/Observation/o1/_history/2/$meta"] {
+            assert_eq!(op(path, "DELETE"), Some(FhirOperation::Delete), "{path}");
+            assert_eq!(op(path, "PUT"), Some(FhirOperation::Update), "{path}");
         }
     }
 

@@ -1068,6 +1068,28 @@ mod tests {
         core_registry(FhirVersion::R4)
     }
 
+    #[test]
+    fn vital_signs_slice_add_seeds_repeating_coding() {
+        let registry = registry();
+        let mut document = json!({ "resourceType": "Observation" });
+        add_slice_element(
+            registry.as_ref(),
+            "http://hl7.org/fhir/StructureDefinition/vitalsigns",
+            &mut document,
+            &[],
+            "category",
+            "VSCat",
+        )
+        .expect("added VSCat slice");
+        assert_eq!(
+            document["category"][0]["coding"],
+            json!([{
+                "code": "vital-signs",
+                "system": "http://terminology.hl7.org/CodeSystem/observation-category"
+            }])
+        );
+    }
+
     /// #606: an extension item whose url names a known profile is governed by
     /// that profile — the value[x] choice narrows to what it allows.
     #[test]

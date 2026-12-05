@@ -852,7 +852,8 @@ fn merge_extension_schema(entry: &FhirSchema, resolved: Option<&FhirSchema>) -> 
 
 /// Lodash-style `_.isMatch`: partial deep match. Every key present in
 /// `pattern` must exist in `data` and match recursively; extra data keys are
-/// permitted. Arrays match index-wise as a prefix; scalars by equality.
+/// permitted. Each pattern array item must match at least one data array item,
+/// in any order (FHIR pattern[x]); scalars by equality.
 pub(crate) fn is_partial_match(data: &Value, pattern: &Value) -> bool {
     match pattern {
         Value::Object(pattern_map) => {
@@ -867,13 +868,28 @@ pub(crate) fn is_partial_match(data: &Value, pattern: &Value) -> bool {
             let Some(data_items) = data.as_array() else {
                 return false;
             };
-            pattern_items.len() <= data_items.len()
-                && pattern_items
-                    .iter()
-                    .zip(data_items.iter())
-                    .all(|(pv, dv)| is_partial_match(dv, pv))
+            pattern_items
+                .iter()
+                .all(|pv| data_items.iter().any(|dv| is_partial_match(dv, pv)))
         }
         scalar => data == scalar,
+    }
+}
+
+/// Slice membership for a `value`/`pattern` discriminator. The discriminator
+/// path is FHIRPath, so it reaches every item of a repeating element: where
+/// the data holds an array and the converter could not infer that shape from
+/// a sparse differential, one matching item is enough.
+pub(crate) fn is_slice_match(data: &Value, pattern: &Value) -> bool {
+    match (data, pattern) {
+        (Value::Array(items), p) if !p.is_array() => items.iter().any(|d| is_slice_match(d, p)),
+        (Value::Array(items), Value::Array(p)) => p
+            .iter()
+            .all(|pv| items.iter().any(|d| is_slice_match(d, pv))),
+        (Value::Object(d), Value::Object(p)) => p
+            .iter()
+            .all(|(k, pv)| d.get(k).is_some_and(|dv| is_slice_match(dv, pv))),
+        _ => is_partial_match(data, pattern),
     }
 }
 
@@ -944,7 +960,30 @@ mod tests {
             &json!({"a": {"b": 1}})
         ));
         assert!(is_partial_match(&json!([1, 2, 3]), &json!([1, 2])));
-        assert!(!is_partial_match(&json!([2, 1]), &json!([1])));
+        assert!(is_partial_match(&json!([2, 1]), &json!([1])));
         assert!(is_partial_match(&json!(5), &json!(5)));
+    }
+
+    #[test]
+    fn slice_match_reaches_into_repeating_elements() {
+        let pattern = json!({"coding": {"system": "s", "code": "vital-signs"}});
+        let item = json!({"coding": [
+            {"system": "x", "code": "local"},
+            {"system": "s", "code": "vital-signs"}
+        ]});
+        assert!(is_slice_match(&item, &pattern));
+        // Sibling discriminators must hold on the same coding.
+        let split = json!({"coding": [
+            {"system": "s", "code": "local"},
+            {"system": "x", "code": "vital-signs"}
+        ]});
+        assert!(!is_slice_match(&split, &pattern));
+        // A known array can hold an element whose shape was not known.
+        assert!(is_slice_match(
+            &json!({"coding": [{"extension": [{"url": "u"}]}]}),
+            &json!({"coding": [{"extension": {"url": "u"}}]}),
+        ));
+        // The general pattern keyword keeps strict shapes.
+        assert!(!is_partial_match(&item, &pattern));
     }
 }
