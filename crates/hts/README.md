@@ -1038,4 +1038,4 @@ National Institutes of Health, Department of Health and Human Services.
 
 ---
 
-> **Note:** UCUM and HL7 v2 tables are already included in the HL7 THO NPM package. If you've already run `hts import <tgz>`, no separate import is needed for those two.
+> **Note:** UCUM and HL7 v2 tables are already included in the HL7 THO NPM package. If you've already run `hts import <tgz>`, no separate import is needed for those two. Rows from `--format hl7-v2-tables` are ranked unknown, not owner: an unattributed import can replace them, and on a server that also loads THO, THO's copies answer unversioned reads. The bundled seed loads the v2 tables from THO only. See [ig-publisher-compatibility.md §2a](docs/ig-publisher-compatibility.md).
