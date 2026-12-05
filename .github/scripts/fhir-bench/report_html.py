@@ -666,24 +666,19 @@ def run_key(t):
 
 
 def load_history(trend_dir):
-    """[(run id, dump)] of the earlier runs found as <trend_dir>/<run id>/report-data.json.
-
-    TEMPORARY: a run without report-data.json may carry legacy-point.json (same shape, points derived from its
-    comparison.md by history.py). Delete the second file name below when the legacy fallback is removed."""
+    """[(run id, dump)] of the earlier runs found as <trend_dir>/<run id>/report-data.json."""
     out = []
     if not trend_dir or not os.path.isdir(trend_dir):
         return out
     for name in sorted(os.listdir(trend_dir)):
-        for fname in ("report-data.json", "legacy-point.json"):
-            p = os.path.join(trend_dir, name, fname)
-            try:
-                with open(p, encoding="utf-8") as fh:
-                    doc = json.load(fh)
-                if isinstance(doc, dict) and isinstance(doc.get("legs"), dict):
-                    out.append((name, doc))
-                    break
-            except (OSError, ValueError):
-                continue
+        p = os.path.join(trend_dir, name, "report-data.json")
+        try:
+            with open(p, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if isinstance(doc, dict) and isinstance(doc.get("legs"), dict):
+                out.append((name, doc))
+        except (OSError, ValueError):
+            continue
     return out
 
 
