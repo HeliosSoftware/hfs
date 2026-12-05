@@ -632,8 +632,10 @@ const UPDATE_SHAPED_OPERATIONS: &[&str] = &["$meta-add", "$meta-delete"];
 
 /// Extract the FHIR resource type and operation from a request path and method.
 ///
-/// Returns `None` for system-level operations (batch, history) where
-/// per-resource-type authorization doesn't apply.
+/// Returns `None` for system-level operations (batch, `$`-operations) where
+/// per-resource-type authorization doesn't apply. Type and system history are
+/// a `Search` (system history on the all-resource type `*`); instance history
+/// and vread are a `Read`.
 fn extract_operation(path: &str, method: &str) -> Option<(String, FhirOperation)> {
     // Split path segments, filtering empty
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -656,12 +658,13 @@ fn extract_operation(path: &str, method: &str) -> Option<(String, FhirOperation)
         return None;
     }
 
-    // System history spans every resource type, so it is a Read on the
-    // all-resource type `*`: only a wildcard-type scope (`user/*.r`,
-    // `system/*.r`) grants it, and a `patient/` wildcard is refused by
+    // System history spans every resource type, so it is a Search on the
+    // all-resource type `*` (SMART App Launch 2.2 puts system and type history
+    // under `s`, #2980): only a wildcard-type scope (`user/*.s`, `system/*.s`)
+    // grants it, and a `patient/` wildcard is refused by
     // `patient_compartment_path_check` because the handler cannot confine it.
     if first == "_history" && segments.len() == 1 {
-        return Some(("*".to_string(), FhirOperation::Read));
+        return Some(("*".to_string(), FhirOperation::Search));
     }
 
     // Other system-level paths. The ones that read or change data authorize
@@ -759,11 +762,11 @@ fn extract_operation(path: &str, method: &str) -> Option<(String, FhirOperation)
             if segments.len() == 1 {
                 // GET /Patient → search
                 FhirOperation::Search
-            } else if segments.len() >= 2 && segments.get(1).is_some_and(|s| s.starts_with('_')) {
-                // GET /Patient/_history → read (history)
-                FhirOperation::Read
+            } else if segments.len() == 2 && segments[1] == "_history" {
+                // GET /Patient/_history → type history, a search (#2980)
+                FhirOperation::Search
             } else {
-                // GET /Patient/123 → read
+                // GET /Patient/123, /Patient/123/_history[/vid] → read
                 FhirOperation::Read
             }
         }
@@ -1031,12 +1034,12 @@ mod tests {
     fn test_extract_operation_system_history() {
         assert_eq!(
             extract_operation("/_history", "GET"),
-            Some(("*".to_string(), FhirOperation::Read)),
-            "system history spans every type, so only an all-resource read grant may reach it"
+            Some(("*".to_string(), FhirOperation::Search)),
+            "system history spans every type, so only an all-resource search grant may reach it"
         );
         assert_eq!(
             extract_operation_for_routing("/acme/_history", "GET", true),
-            Some(("*".to_string(), FhirOperation::Read))
+            Some(("*".to_string(), FhirOperation::Search))
         );
     }
 
@@ -1347,20 +1350,24 @@ mod tests {
     fn test_url_routing_system_paths() {
         // `metadata` and `_history` are reserved first segments (never stripped as
         // tenants), so they fall through to raw classification: `metadata` is
-        // unclassified, system history is a Read on every resource type.
+        // unclassified, system history is a Search on every resource type.
         assert!(extract_operation_for_routing("/metadata", "GET", true).is_none());
         assert_eq!(
             extract_operation_for_routing("/_history", "GET", true),
-            Some(("*".to_string(), FhirOperation::Read))
+            Some(("*".to_string(), FhirOperation::Search))
         );
     }
 
     #[test]
     fn test_url_routing_tenant_system_history() {
-        // GET /{tenant}/_history strips to /_history → a Read on every resource type.
+        // GET /{tenant}/_history strips to /_history → a Search on every resource type.
         assert_eq!(
             extract_operation_for_routing("/acme/_history", "GET", true),
-            Some(("*".to_string(), FhirOperation::Read))
+            Some(("*".to_string(), FhirOperation::Search))
+        );
+        assert_eq!(
+            extract_operation_for_routing("/acme/Patient/_history", "GET", true),
+            Some(("Patient".to_string(), FhirOperation::Search))
         );
     }
 
@@ -1397,11 +1404,26 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_operation_type_history_is_read() {
-        // GET /Patient/_history — 2 segments, second starts with '_' → Read (history).
-        let (rt, op) = extract_operation("/Patient/_history", "GET").unwrap();
-        assert_eq!(rt, "Patient");
-        assert_eq!(op, FhirOperation::Read);
+    fn test_extract_operation_type_history_is_search() {
+        // SMART App Launch 2.2: type history is under `s`, instance history and
+        // vread under `r` (#2980).
+        for method in ["GET", "HEAD"] {
+            assert_eq!(
+                extract_operation("/Patient/_history", method),
+                Some(("Patient".to_string(), FhirOperation::Search)),
+                "{method}"
+            );
+            assert_eq!(
+                extract_operation("/Patient/p1/_history", method),
+                Some(("Patient".to_string(), FhirOperation::Read)),
+                "{method}"
+            );
+            assert_eq!(
+                extract_operation("/Patient/p1/_history/2", method),
+                Some(("Patient".to_string(), FhirOperation::Read)),
+                "{method}"
+            );
+        }
     }
 
     #[test]

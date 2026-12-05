@@ -75,7 +75,7 @@ until you do, and HFS enforces SMART scopes from the access token.
 |-------|---------|
 | `system/*.cruds` | Full read and write access to every resource type. |
 | `system/Patient.rs` | Read and search on Patient only; used for a read-only token. |
-| `system/Observation.r` | Read on Observation only. |
+| `system/Observation.r` | Read on Observation only: read, vread and one resource's history, but no search and no `Observation/_history`. |
 | `user/*.cruds` | Grants the signed-in user access to resources. |
 | `system/bulk-submit` | Lets the Import page submit `$bulk-submit` as the signed-in user. |
 
@@ -86,6 +86,12 @@ whose `scopes_supported` lists them.
 
 `system/*.cruds` was also requested in the verified setup. `user/*.cruds`
 alone was not tested as sufficient.
+
+HFS follows SMART App Launch 2.2 for history: `r` grants read, vread and
+instance history (`GET [type]/[id]/_history`), while type history
+(`GET [type]/_history`) needs `s` on the type and system history
+(`GET /_history`) needs `s` on every type, such as `system/*.rs`. A client
+that syncs through type or system history needs `.rs`, not `.r`.
 
 The cross-tenant admin API (`/admin/tenants`, `/console/metrics/tenants`,
 `/console/metrics/traffic`) takes only `system/*` scopes, with the bit the

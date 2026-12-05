@@ -91,7 +91,12 @@ A `system/` or `user/` scope grants the operation on every resource of the type 
 | `PUT /Patient/123` | update | `u` |
 | `PATCH /Patient/123` | update | `u` |
 | `DELETE /Patient/123` | delete | `d` |
-| `GET /Patient/_history` | history | `r` |
+| `GET /Patient/123/_history/2` | vread | `r` |
+| `GET /Patient/123/_history` | history (instance) | `r` |
+| `GET /Patient/_history` | history (type) | `s` |
+| `GET /_history` | history (system) | `s` on every type (`*.s`) |
+
+History follows SMART App Launch 2.2 (#2980): `r` covers read, vread and instance history; `s` covers type and system search and type and system history. A token holding only `r` on a type can therefore read and vread its resources and walk one resource's history, but cannot list the type through `GET [type]/_history`, just as it cannot through `GET [type]`. System history spans every type, so it needs a wildcard-type scope carrying `s` (`system/*.s`, `user/*.rs`, …). A batch or transaction `GET` entry is judged as the direct request is. HFS parses SMART v2 scopes only; a v1 scope such as `patient/Patient.read` grants nothing. Until #2980 type and system history were authorized with `r`: a history-sync client that holds only `.r` (or `*.r`) needs its grant widened to `.rs` (or `*.rs`).
 
 ### Asynchronous job routes
 
