@@ -1552,7 +1552,7 @@ async fn start_mongodb(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -2897,7 +2897,7 @@ async fn start_sqlite(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, Some(backend.clone())));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -3132,8 +3132,9 @@ fn wire_reindex(
 /// Builds the deferred bulk-submit hook using the existing submit-worker
 /// concurrency as the per-process automatic reindex limit, plus where to clear
 /// the persisted "this manifest still owes a rebuild" marker when a generation
-/// finishes (#1125). Without a ledger (`None`) nothing is recorded and a
-/// restart cannot resume, as before.
+/// finishes (#1125). Without a ledger (`None`) the marker is never cleared:
+/// that is for tests only, and every startup path goes through
+/// [`automatic_reindex_hook_with_ledger`], which requires one (#3271).
 ///
 /// Split into this function and [`automatic_reindex_hook_with_ledger`] so a
 /// test can read the concrete `ReindexOnFinish`'s `batch_bytes()` (#1499)
@@ -3172,6 +3173,12 @@ fn build_automatic_reindex_hook(
 /// `Arc<dyn DeferredReindexHook>`, the shape every wiring site outside tests
 /// needs. See that function's doc comment for what it configures and why the
 /// two are split (#1499).
+///
+/// `ledger` is the deployment's bulk-submit job store, and is not optional:
+/// a startup path that records the "rebuild owed" marker but hands the hook
+/// nothing to clear it with re-runs every completed rebuild on every restart
+/// (#3271). A store that keeps no marker (S3) is still passed; clearing is a
+/// no-op there.
 #[cfg(any(
     feature = "sqlite",
     feature = "postgres",
@@ -3181,9 +3188,9 @@ fn build_automatic_reindex_hook(
 fn automatic_reindex_hook_with_ledger(
     op: Arc<ReindexOperation>,
     config: &ServerConfig,
-    ledger: Option<Arc<dyn helios_persistence::search::DeferredReindexLedger>>,
+    ledger: Arc<dyn helios_persistence::search::DeferredReindexLedger>,
 ) -> Arc<dyn helios_persistence::core::DeferredReindexHook> {
-    Arc::new(build_automatic_reindex_hook(op, config, ledger))
+    Arc::new(build_automatic_reindex_hook(op, config, Some(ledger)))
 }
 
 /// Ops bundle for a backend that indexes itself — the standalone deployments
@@ -4054,7 +4061,7 @@ async fn start_sqlite_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, Some(sqlite.clone())));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, sqlite.clone()));
     // Bulk ingestion runs on the SQLite primary's engine, but wrapped so that
     // finished manifests sync their resources into Elasticsearch — the raw
     // primary skips local indexing when search is offloaded, and without the
@@ -4203,7 +4210,7 @@ async fn start_postgres(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -4428,7 +4435,7 @@ async fn start_postgres_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, pg.clone()));
     // Wrapped like sqlite-es: finished manifests sync their ingested
     // resources into Elasticsearch, which the raw primary never does (#882),
     // unless fast-load's post-manifest reindex covers it (#903); rollbacks are
@@ -4674,7 +4681,7 @@ async fn start_mongodb_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, mongo.clone()));
     // Bulk submit runs against the MongoDB primary, which hosts its own job
     // state, but wrapped like sqlite-es and pg-es so finished manifests sync
     // their resources into Elasticsearch (#882). The comment this replaces said
@@ -5154,7 +5161,7 @@ async fn start_s3_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, s3.clone()));
     let bulk_submit = if s3.supports_bulk_submit_worker() {
         let submit_jobs = composite_submit_jobs(
             s3.clone(),

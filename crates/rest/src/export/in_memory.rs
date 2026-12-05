@@ -2073,6 +2073,7 @@ mod tests {
                 internal_name: "vd_0".to_string(),
                 view: leaf_view.clone(),
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
 
@@ -2223,6 +2224,7 @@ mod tests {
                 internal_name: "vd_0".to_string(),
                 view: leaf_view,
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
 
@@ -2705,6 +2707,7 @@ mod tests {
                     "select": [{"column": [{"name": "id", "path": "id"}]}]
                 }),
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
         let job_id = controller
@@ -2777,6 +2780,7 @@ mod tests {
                     "select": [{"column": [{"name": "id", "path": "id"}]}]
                 }),
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
         let job_id = controller
@@ -2846,6 +2850,7 @@ mod tests {
                     "select": [{"column": [{"name": "id", "path": "id"}]}]
                 }),
             }],
+            dependencies: Vec::new(),
             subject_edges: vec![crate::handlers::sof::graph::Edge {
                 label: "obs".to_string(),
                 target_internal_name: "__sof_node_0".to_string(),
@@ -2922,6 +2927,7 @@ mod tests {
                 internal_name: "vd_0".to_string(),
                 view: leaf_view,
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
 
@@ -4115,6 +4121,7 @@ x,y
                         internal_name: "vd_0".to_string(),
                         view: named_view_json("leaf"),
                     }],
+                    dependencies: Vec::new(),
                     subject_edges: Vec::new(),
                 },
                 bindings: Vec::new(),
@@ -4216,6 +4223,7 @@ x,y
                         internal_name: "vd_0".to_string(),
                         view: named_view_json("leaf"),
                     }],
+                    dependencies: Vec::new(),
                     subject_edges: Vec::new(),
                 },
                 bindings: Vec::new(),
