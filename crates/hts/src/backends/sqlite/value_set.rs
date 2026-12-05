@@ -6632,7 +6632,12 @@ fn lookup_value_set_version(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -6723,7 +6728,12 @@ fn cs_version_for_msg(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(system_url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            system_url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -6755,7 +6765,12 @@ fn cs_content_for_url(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(system_url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            system_url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -9667,6 +9682,51 @@ fn load_plain_corpus_and_cache(
 
 #[cfg(test)]
 mod tests {
+    /// The URL-keyed caches behind `$validate-code` remember URLs that name
+    /// nothing, so they must refuse an oversized URL and hold a bounded number
+    /// of entries (#2936).
+    #[test]
+    fn url_keyed_message_caches_are_bounded() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let conn = backend.pool().get().unwrap();
+        let lens = |b: &SqliteTerminologyBackend| {
+            [
+                b.vs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_content_cache().read().unwrap().len(),
+                b.cs_abstract_prop_cache.read().unwrap().len(),
+                b.cs_inactive_prop_cache.read().unwrap().len(),
+            ]
+        };
+        let ask = |url: &str| {
+            lookup_value_set_version(&backend, &conn, url);
+            cs_version_for_msg(&backend, &conn, url);
+            cs_content_for_url(&backend, &conn, url);
+            super::super::code_system::cached_abstract_property_codes(&backend, &conn, url);
+            super::super::code_system::cached_inactive_property_codes(&backend, &conn, url);
+        };
+
+        let oversized = format!(
+            "http://example.org/{}",
+            "x".repeat(crate::backends::BACKEND_CACHE_MAX_KEY_BYTES)
+        );
+        ask(&oversized);
+        assert_eq!(lens(&backend), [0; 5], "an oversized URL is not stored");
+
+        ask("http://example.org/unknown");
+        assert_eq!(lens(&backend), [1; 5], "an ordinary URL is stored");
+
+        let max = super::super::code_system::CS_URL_CACHE_MAX;
+        for i in 0..max + 16 {
+            ask(&format!("http://example.org/unknown-{i}"));
+        }
+        assert_eq!(
+            lens(&backend),
+            [max; 5],
+            "the entry count stays at the bound"
+        );
+    }
+
     use super::*;
     use crate::backends::sqlite::SqliteTerminologyBackend;
     use crate::import::BundleImportBackend;

@@ -227,6 +227,7 @@ where
             principal.as_ref(),
             "$sql-run",
             super::authz::AuditedSubject::from(&subject),
+            &[],
             super::authz::view_resource_type(&subject.resource),
         )
         .await?;

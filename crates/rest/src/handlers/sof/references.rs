@@ -20,11 +20,11 @@ use crate::error::RestError;
 use crate::state::AppState;
 
 /// A definition read from storage, and the version that was read.
-pub(super) struct StoredArtifact {
+pub(crate) struct StoredArtifact {
     /// The resource's content.
-    pub(super) content: Value,
+    pub(crate) content: Value,
     /// The `versionId` of the version read, when the backend reports one.
-    pub(super) version_id: Option<String>,
+    pub(crate) version_id: Option<String>,
 }
 
 /// [`resolve_stored_artifact`] for a caller that needs only the content.
