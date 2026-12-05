@@ -27,6 +27,9 @@
 //! | `HFS_NL_SEARCH_DAILY_LIMIT` | 200 | NL search requests per key per UTC day (slow-drip backstop) |
 //! | `HFS_NL_SEARCH_MAX_CHARS` | 500 | Maximum accepted input length (characters) |
 //! | `HFS_RATE_LIMIT_IPV6_PREFIX` | 64 | Prefix length an unauthenticated IPv6 client is rate limited by (`$nl-search`, bulk-submit status polls); IPv4 clients are limited per address |
+//! | `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` | 48 | Shorter prefix length an unauthenticated IPv6 client is also rate limited by, together with every other client in it, at `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` times the limit; not applied unless it is shorter than `HFS_RATE_LIMIT_IPV6_PREFIX` |
+//! | `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` | 16 | Multiple of the per-client limits (per window and per day) that all clients in one `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` network have together (`0` disables the wider limit) |
+//! | `HFS_TRUSTED_PROXIES` | (unset) | Comma-separated CIDR blocks or addresses of the reverse proxies in front of the server. Only a connection from one of them has its `X-Forwarded-For` read, and the per-address rate limits (`$nl-search`, bulk-submit status polls) then count the right-most address in it that is not itself a trusted proxy. Unset, the header is never read, so behind a proxy every anonymous client shares the proxy's bucket |
 //! | `HFS_DEFAULT_FHIR_VERSION` | R4 (a build without R4 uses its only enabled version, and refuses to start without this setting if it enables more than one) | Default FHIR version (R4, R4B, R5, R6) |
 //! | `HFS_TENANT_ROUTING_MODE` | header_only | Tenant routing mode (header_only, url_path, both) |
 //! | `HFS_TENANT_STRICT_VALIDATION` | false | Error if URL and header tenant disagree |
@@ -70,6 +73,8 @@ use helios_fhir::FhirVersion;
 use helios_observability::redact::redact_url;
 use helios_persistence::BackendKind;
 use helios_persistence::core::database_url::redact_database_url;
+
+use crate::extractors::TrustedProxies;
 
 /// Reads the `HFS_*` settings that are not command-line arguments (the
 /// tenancy, bulk-export, bulk-submit and validation settings), from the
@@ -1008,8 +1013,9 @@ pub struct BulkSubmitConfig {
     /// Larger result sets are split across pages chained by the manifest's
     /// `link[]` `next` relation. `0` disables pagination (single manifest).
     pub manifest_page_size: u32,
-    /// Status polls allowed per client, per submission, per rate window.
-    /// `0` disables poll rate limiting.
+    /// Status polls allowed per client, per submission, per rate window, and
+    /// poll, cancel and file requests answering `404` for their token allowed
+    /// per client per rate window. `0` disables poll rate limiting.
     pub poll_rate_limit: u32,
     /// Sliding window for [`Self::poll_rate_limit`], in seconds.
     pub poll_rate_window_secs: u64,
@@ -2008,6 +2014,36 @@ pub struct ServerConfig {
         value_parser = clap::value_parser!(u8).range(0..=128)
     )]
     pub rate_limit_ipv6_prefix: u8,
+
+    /// Shorter prefix length, 0 to 128, by which the same limits bill an
+    /// unauthenticated IPv6 client a second time, together with every other
+    /// client in that network, at `rate_limit_ipv6_wide_factor` times the
+    /// limit. A client that holds a /56 or a /48 is then slowed down when it
+    /// moves between the /64s in it, without one busy /64 locking out the
+    /// rest. Not applied unless it is shorter than `rate_limit_ipv6_prefix`.
+    #[arg(
+        long,
+        env = "HFS_RATE_LIMIT_IPV6_WIDE_PREFIX",
+        default_value = "48",
+        value_parser = clap::value_parser!(u8).range(0..=128)
+    )]
+    pub rate_limit_ipv6_wide_prefix: u8,
+
+    /// Multiple of the per-client limits, per window and per day, that all
+    /// clients in one `rate_limit_ipv6_wide_prefix` network have together.
+    /// `0` disables the wider limit.
+    #[arg(long, env = "HFS_RATE_LIMIT_IPV6_WIDE_FACTOR", default_value = "16")]
+    pub rate_limit_ipv6_wide_factor: u32,
+
+    /// Reverse proxies in front of the server, as comma-separated CIDR
+    /// blocks or single addresses (`10.0.0.0/8,192.0.2.7,fd00::/8`). Only a
+    /// connection from one of them has its `X-Forwarded-For` read, and the
+    /// per-address rate limits then count the right-most address in it that
+    /// is not itself a trusted proxy. Empty, the default, never reads the
+    /// header: behind a proxy every anonymous client then shares the
+    /// proxy's bucket. Used for rate limiting only, never for authorization.
+    #[arg(long, env = "HFS_TRUSTED_PROXIES", default_value = "")]
+    pub trusted_proxies: TrustedProxies,
     /// Seed the spec conformance resources (SearchParameters and
     /// CompartmentDefinitions) into primary storage for every provisioned tenant
     /// — at startup and on tenant provisioning. Disable to leave storage
@@ -2292,6 +2328,9 @@ impl fmt::Debug for ServerConfig {
             nl_search_daily_limit,
             nl_search_max_chars,
             rate_limit_ipv6_prefix,
+            rate_limit_ipv6_wide_prefix,
+            rate_limit_ipv6_wide_factor,
+            trusted_proxies,
             seed_conformance,
             export_sink,
             export_dir,
@@ -2417,6 +2456,9 @@ impl fmt::Debug for ServerConfig {
             .field("nl_search_daily_limit", nl_search_daily_limit)
             .field("nl_search_max_chars", nl_search_max_chars)
             .field("rate_limit_ipv6_prefix", rate_limit_ipv6_prefix)
+            .field("rate_limit_ipv6_wide_prefix", rate_limit_ipv6_wide_prefix)
+            .field("rate_limit_ipv6_wide_factor", rate_limit_ipv6_wide_factor)
+            .field("trusted_proxies", trusted_proxies)
             .field("seed_conformance", seed_conformance)
             .field("export_sink", export_sink)
             .field("export_dir", export_dir)
@@ -2636,6 +2678,9 @@ impl Default for ServerConfig {
             nl_search_daily_limit: 200,
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
+            rate_limit_ipv6_wide_prefix: 48,
+            rate_limit_ipv6_wide_factor: 16,
+            trusted_proxies: TrustedProxies::default(),
             seed_conformance: true,
             large_bundle_concurrency: None,
             export_sink: "fs".to_string(),
@@ -3005,6 +3050,9 @@ impl ServerConfig {
             nl_search_daily_limit: 200,
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
+            rate_limit_ipv6_wide_prefix: 48,
+            rate_limit_ipv6_wide_factor: 16,
+            trusted_proxies: TrustedProxies::default(),
             seed_conformance: true,
             large_bundle_concurrency: None,
             export_sink: "fs".to_string(),

@@ -37,6 +37,51 @@ pub(crate) struct RateLimited {
     pub(crate) retry_after_secs: u64,
 }
 
+/// What a request is charged to: one key at the caller's limits and, when that
+/// key shares a wider allowance with others, the key of that allowance.
+pub(crate) trait RateKey {
+    /// Each key, with the multiple of the caller's limits it is held to.
+    fn charges(&self) -> [Option<(&str, u32)>; 2];
+}
+
+impl RateKey for str {
+    fn charges(&self) -> [Option<(&str, u32)>; 2] {
+        [Some((self, 1)), None]
+    }
+}
+
+impl RateKey for String {
+    fn charges(&self) -> [Option<(&str, u32)>; 2] {
+        self.as_str().charges()
+    }
+}
+
+/// An owned [`RateKey`]: `key` at the caller's limits, and optionally a wider
+/// key with the multiple of those limits everyone sharing it has together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RateKeys {
+    pub(crate) key: String,
+    pub(crate) wide: Option<(String, u32)>,
+}
+
+impl RateKeys {
+    /// A key that shares no wider allowance.
+    pub(crate) fn single(key: String) -> Self {
+        Self { key, wide: None }
+    }
+}
+
+impl RateKey for RateKeys {
+    fn charges(&self) -> [Option<(&str, u32)>; 2] {
+        [
+            Some((self.key.as_str(), 1)),
+            self.wide
+                .as_ref()
+                .map(|(key, factor)| (key.as_str(), *factor)),
+        ]
+    }
+}
+
 /// Per-key state: the request instants inside the current window, plus the
 /// running count for the current UTC day. The count is kept only under a
 /// daily ceiling; a window-only bucket has nothing to remember once its
@@ -45,6 +90,59 @@ struct RateState {
     window: VecDeque<Instant>,
     day: u64,
     day_count: u32,
+}
+
+impl RateState {
+    fn new(today: u64) -> Self {
+        Self {
+            window: VecDeque::new(),
+            day: today,
+            day_count: 0,
+        }
+    }
+
+    /// Forgets what is outside the current window and the current day.
+    fn roll(&mut self, now: Instant, window: Duration, today: u64) {
+        if self.day != today {
+            self.day = today;
+            self.day_count = 0;
+        }
+        while self
+            .window
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > window)
+        {
+            self.window.pop_front();
+        }
+    }
+
+    /// The rejection of one more request at `now`, if a ceiling is hit.
+    fn refusal(
+        &self,
+        now: Instant,
+        limit: u32,
+        window: Duration,
+        daily_limit: Option<u32>,
+    ) -> Option<RateLimited> {
+        if daily_limit.is_some_and(|daily_limit| self.day_count >= daily_limit) {
+            return Some(RateLimited {
+                kind: LimitKind::Daily,
+                retry_after_secs: secs_until_utc_midnight(),
+            });
+        }
+        if self.window.len() >= limit as usize {
+            // The oldest request in the window is the first to age out, so that
+            // is when a slot frees up.
+            let oldest = self.window.front().copied().unwrap_or(now);
+            let elapsed = now.duration_since(oldest);
+            let remaining = window.saturating_sub(elapsed);
+            return Some(RateLimited {
+                kind: LimitKind::Window,
+                retry_after_secs: ceil_secs(remaining),
+            });
+        }
+        None
+    }
 }
 
 /// How often a full map (see [`RateLimiter::with_max_keys`]) is scanned for
@@ -89,6 +187,16 @@ impl Buckets {
                     .last_prune
                     .is_none_or(|at| now.duration_since(at) > window))
     }
+
+    /// Whether the buckets `charges` would add fit under `max_keys`.
+    fn has_room(&self, charges: &[Option<(&str, u32)>], max_keys: usize) -> bool {
+        let added = charges
+            .iter()
+            .flatten()
+            .filter(|(key, _)| !self.map.contains_key(*key))
+            .count();
+        added == 0 || self.map.len() + added <= max_keys
+    }
 }
 
 /// A sliding-window rate limiter with an optional per-day ceiling.
@@ -101,6 +209,10 @@ impl Buckets {
 /// A key is what the caller passes: a surface whose key carries caller-chosen
 /// text (a path segment, a header) bounds it first, by hashing or by format,
 /// since every distinct key is a bucket until it is pruned.
+///
+/// A key that shares a wider allowance (see [`RateKeys`]) is refused when
+/// either is spent, and charged to both or to neither: a client past its own
+/// limit does not use up the allowance it shares.
 pub(crate) struct RateLimiter {
     buckets: OnceLock<Mutex<Buckets>>,
     max_keys: Option<usize>,
@@ -145,29 +257,33 @@ impl RateLimiter {
     /// to deserve it.
     pub(crate) fn peek_window(
         &self,
-        key: &str,
+        key: &(impl RateKey + ?Sized),
         limit: u32,
         window: Duration,
     ) -> Result<(), RateLimited> {
         let buckets = self.lock();
         let now = Instant::now();
-        let Some(state) = buckets.map.get(key) else {
-            return Ok(());
-        };
-        let live: Vec<Instant> = state
-            .window
-            .iter()
-            .copied()
-            .filter(|t| now.duration_since(*t) <= window)
-            .collect();
-        if live.len() >= limit as usize {
-            let oldest = live.first().copied().unwrap_or(now);
-            return Err(RateLimited {
-                kind: LimitKind::Window,
-                retry_after_secs: ceil_secs(window.saturating_sub(now.duration_since(oldest))),
-            });
+        let mut refused = None;
+        for (key, factor) in key.charges().into_iter().flatten() {
+            let Some(state) = buckets.map.get(key) else {
+                continue;
+            };
+            let live: Vec<Instant> = state
+                .window
+                .iter()
+                .copied()
+                .filter(|t| now.duration_since(*t) <= window)
+                .collect();
+            if live.len() >= limit.saturating_mul(factor) as usize {
+                let oldest = live.first().copied().unwrap_or(now);
+                let refusal = RateLimited {
+                    kind: LimitKind::Window,
+                    retry_after_secs: ceil_secs(window.saturating_sub(now.duration_since(oldest))),
+                };
+                refused = longer(refused, Some(refusal));
+            }
         }
-        Ok(())
+        refused.map_or(Ok(()), Err)
     }
 
     /// Records a request against `key`, rejecting it when either ceiling is hit.
@@ -176,7 +292,7 @@ impl RateLimiter {
     /// never pushes its own recovery further out.
     pub(crate) fn check(
         &self,
-        key: &str,
+        key: &(impl RateKey + ?Sized),
         limit: u32,
         window: Duration,
         daily_limit: u32,
@@ -186,11 +302,12 @@ impl RateLimiter {
 
     fn admit(
         &self,
-        key: &str,
+        key: &(impl RateKey + ?Sized),
         limit: u32,
         window: Duration,
         daily_limit: Option<u32>,
     ) -> Result<(), RateLimited> {
+        let charges = key.charges();
         let mut buckets = self.lock();
         let now = Instant::now();
         let today = current_day();
@@ -199,8 +316,7 @@ impl RateLimiter {
             buckets.prune(now, window, today);
         }
         if let Some(max_keys) = self.max_keys
-            && buckets.map.len() >= max_keys
-            && !buckets.map.contains_key(key)
+            && !buckets.has_room(&charges, max_keys)
         {
             if buckets
                 .last_prune
@@ -208,7 +324,7 @@ impl RateLimiter {
             {
                 buckets.prune(now, window, today);
             }
-            if buckets.map.len() >= max_keys {
+            if !buckets.has_room(&charges, max_keys) {
                 return Err(RateLimited {
                     kind: LimitKind::Window,
                     retry_after_secs: ceil_secs(window),
@@ -216,48 +332,32 @@ impl RateLimiter {
             }
         }
 
-        let state = buckets
-            .map
-            .entry(key.to_string())
-            .or_insert_with(|| RateState {
-                window: VecDeque::new(),
-                day: today,
-                day_count: 0,
-            });
-
-        if state.day != today {
-            state.day = today;
-            state.day_count = 0;
+        let mut refused = None;
+        for (key, factor) in charges.into_iter().flatten() {
+            let limit = limit.saturating_mul(factor);
+            let daily_limit = daily_limit.map(|daily| daily.saturating_mul(factor));
+            let refusal = match buckets.map.get_mut(key) {
+                Some(state) => {
+                    state.roll(now, window, today);
+                    state.refusal(now, limit, window, daily_limit)
+                }
+                None => RateState::new(today).refusal(now, limit, window, daily_limit),
+            };
+            refused = longer(refused, refusal);
         }
-        while state
-            .window
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > window)
-        {
-            state.window.pop_front();
+        if let Some(refused) = refused {
+            return Err(refused);
         }
 
-        if daily_limit.is_some_and(|daily_limit| state.day_count >= daily_limit) {
-            return Err(RateLimited {
-                kind: LimitKind::Daily,
-                retry_after_secs: secs_until_utc_midnight(),
-            });
-        }
-        if state.window.len() >= limit as usize {
-            // The oldest request in the window is the first to age out, so that
-            // is when a slot frees up.
-            let oldest = state.window.front().copied().unwrap_or(now);
-            let elapsed = now.duration_since(oldest);
-            let remaining = window.saturating_sub(elapsed);
-            return Err(RateLimited {
-                kind: LimitKind::Window,
-                retry_after_secs: ceil_secs(remaining),
-            });
-        }
-
-        state.window.push_back(now);
-        if daily_limit.is_some() {
-            state.day_count += 1;
+        for (key, _) in charges.into_iter().flatten() {
+            let state = buckets
+                .map
+                .entry(key.to_string())
+                .or_insert_with(|| RateState::new(today));
+            state.window.push_back(now);
+            if daily_limit.is_some() {
+                state.day_count += 1;
+            }
         }
         Ok(())
     }
@@ -265,11 +365,45 @@ impl RateLimiter {
     /// [`RateLimiter::check`] without a per-day ceiling.
     pub(crate) fn check_window(
         &self,
-        key: &str,
+        key: &(impl RateKey + ?Sized),
         limit: u32,
         window: Duration,
     ) -> Result<(), RateLimited> {
         self.admit(key, limit, window, None)
+    }
+
+    /// Drops the bucket held under `key`, if any, with everything recorded in
+    /// it. For a request that was admitted and then turned out not to belong
+    /// on this surface, so that it neither keeps a slot in a capped map nor
+    /// counts against the key.
+    ///
+    /// A wider key shares its bucket with other clients, so it only gives back
+    /// one request, and its bucket goes when nothing is left in it.
+    pub(crate) fn forget(&self, key: &(impl RateKey + ?Sized)) {
+        let Some(buckets) = self.buckets.get() else {
+            return;
+        };
+        let mut buckets = buckets.lock().expect("rate limiter lock");
+        let [own, wide] = key.charges();
+        if let Some((key, _)) = own {
+            buckets.map.remove(key);
+        }
+        if let Some((key, _)) = wide
+            && let Some(state) = buckets.map.get_mut(key)
+        {
+            state.window.pop_back();
+            state.day_count = state.day_count.saturating_sub(1);
+            if state.window.is_empty() && state.day_count == 0 {
+                buckets.map.remove(key);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.buckets
+            .get()
+            .is_some_and(|b| b.lock().expect("rate limiter lock").map.contains_key(key))
     }
 
     #[cfg(test)]
@@ -292,6 +426,14 @@ impl RateLimiter {
             .get()
             .map_or(PRUNE_AT, |b| b.lock().expect("rate limiter lock").prune_at)
     }
+}
+
+/// The rejection with the longer back-off.
+fn longer(a: Option<RateLimited>, b: Option<RateLimited>) -> Option<RateLimited> {
+    [a, b]
+        .into_iter()
+        .flatten()
+        .max_by_key(|limited| limited.retry_after_secs)
 }
 
 /// Days since the Unix epoch, i.e. the current UTC day.
@@ -541,6 +683,89 @@ mod tests {
             .expect("a held key keeps its budget");
     }
 
+    /// `forget` drops the bucket and what it recorded; a key that was never
+    /// seen, or a limiter that was never used, is left alone.
+    #[test]
+    fn forget_drops_the_bucket_and_its_count() {
+        let unused = RateLimiter::new();
+        unused.forget("k");
+        assert_eq!(unused.len(), 0);
+
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        limiter.check_window("k", 1, window).expect("first");
+        limiter.check_window("other", 1, window).expect("other");
+        assert!(limiter.check_window("k", 1, window).is_err());
+        limiter.forget("k");
+        limiter.forget("never-seen");
+        assert!(!limiter.contains("k"));
+        assert!(limiter.contains("other"));
+        assert_eq!(limiter.len(), 1);
+        limiter
+            .check_window("k", 1, window)
+            .expect("a forgotten key starts over");
+    }
+
+    /// Keys that are forgotten after being admitted never fill a capped
+    /// limiter, however many of them there are (#3082).
+    #[test]
+    fn forgotten_keys_do_not_fill_a_capped_limiter() {
+        let limiter = RateLimiter::with_max_keys(3);
+        let window = Duration::from_secs(60);
+        limiter.check_window("held", 2, window).expect("held key");
+        for i in 0..50 {
+            let key = format!("invented-{i}");
+            limiter
+                .check_window(&key, 2, window)
+                .expect("room for a key that will be forgotten");
+            limiter.forget(&key);
+        }
+        assert_eq!(limiter.len(), 1);
+        limiter
+            .check_window("new", 2, window)
+            .expect("a new key still has room");
+        limiter
+            .check_window("held", 2, window)
+            .expect("the held key keeps its bucket");
+    }
+
+    /// Forgetting a key that shares a wider allowance drops its own bucket and
+    /// gives one request back to the wider one, whose bucket stays while other
+    /// clients have requests in it.
+    #[test]
+    fn forget_gives_one_request_back_to_the_wider_key() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        for key in ["a", "a", "b"] {
+            limiter
+                .check_window(&shared(key, "net", 2), 2, window)
+                .expect("within both limits");
+        }
+        limiter.forget(&shared("b", "net", 2));
+        assert!(!limiter.contains("b"));
+        assert!(limiter.contains("net"));
+
+        limiter.forget(&shared("a", "net", 2));
+        assert!(!limiter.contains("a"));
+        assert!(limiter.contains("net"), "one of a's two requests is left");
+        for key in ["c", "d", "e"] {
+            limiter
+                .check_window(&shared(key, "net", 2), 2, window)
+                .expect("three of the shared four are free");
+        }
+        assert!(
+            limiter
+                .check_window(&shared("f", "net", 2), 2, window)
+                .is_err(),
+            "the request that was not given back still counts"
+        );
+
+        for _ in 0..4 {
+            limiter.forget(&shared("f", "net", 2));
+        }
+        assert!(!limiter.contains("net"), "an empty wider bucket is dropped");
+    }
+
     /// `peek_window` answers as `check_window` would, without recording a
     /// request or creating a bucket.
     #[test]
@@ -560,6 +785,127 @@ mod tests {
             .peek_window("k", 2, window)
             .expect_err("the budget is spent");
         assert_eq!(err.kind, LimitKind::Window);
+    }
+
+    fn shared(key: &str, wide: &str, factor: u32) -> RateKeys {
+        RateKeys {
+            key: key.to_string(),
+            wide: Some((wide.to_string(), factor)),
+        }
+    }
+
+    /// Distinct keys under one wider key are refused once the wider allowance
+    /// is spent, and another wider key is unaffected.
+    #[test]
+    fn rotating_keys_spend_the_allowance_they_share() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        for i in 0..6 {
+            limiter
+                .check_window(&shared(&format!("k{i}"), "net", 3), 2, window)
+                .expect("within three times two");
+        }
+        let err = limiter
+            .check_window(&shared("k6", "net", 3), 2, window)
+            .expect_err("the shared allowance is spent");
+        assert_eq!(err.kind, LimitKind::Window);
+        assert!((1..=60).contains(&err.retry_after_secs));
+        assert!(
+            limiter
+                .peek_window(&shared("k6", "net", 3), 2, window)
+                .is_err()
+        );
+        limiter
+            .check_window(&shared("k6", "other", 3), 2, window)
+            .expect("another network has its own allowance");
+    }
+
+    /// A request refused at the key's own limit is not charged to the wider
+    /// key, so one busy client cannot use up its neighbours' allowance.
+    #[test]
+    fn a_key_over_its_own_limit_spends_nothing_of_the_shared_allowance() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        for _ in 0..2 {
+            limiter
+                .check_window(&shared("busy", "net", 2), 2, window)
+                .expect("within its own limit");
+        }
+        for _ in 0..20 {
+            assert!(
+                limiter
+                    .check_window(&shared("busy", "net", 2), 2, window)
+                    .is_err()
+            );
+        }
+        for _ in 0..2 {
+            limiter
+                .check_window(&shared("neighbour", "net", 2), 2, window)
+                .expect("the neighbour keeps its budget");
+        }
+    }
+
+    /// A request refused at the shared allowance is charged to neither key and
+    /// adds no bucket.
+    #[test]
+    fn a_spent_shared_allowance_adds_no_bucket() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        limiter
+            .check_window(&shared("a", "net", 1), 1, window)
+            .expect("the whole allowance");
+        assert_eq!(limiter.len(), 2);
+        for i in 0..5 {
+            assert!(
+                limiter
+                    .check_window(&shared(&format!("k{i}"), "net", 1), 1, window)
+                    .is_err()
+            );
+        }
+        assert_eq!(limiter.len(), 2);
+        limiter
+            .check_window("k0", 1, window)
+            .expect("the refused key was not charged");
+    }
+
+    /// The daily ceiling of the wider key is the same multiple of the daily
+    /// limit.
+    #[test]
+    fn the_shared_allowance_has_a_daily_ceiling_too() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        for i in 0..4 {
+            limiter
+                .check(&shared(&format!("k{i}"), "net", 4), 100, window, 1)
+                .expect("within four times one");
+        }
+        let err = limiter
+            .check(&shared("k4", "net", 4), 100, window, 1)
+            .expect_err("the shared day is spent");
+        assert_eq!(err.kind, LimitKind::Daily);
+    }
+
+    /// A key cap counts the wider key as a bucket, and both are refused when
+    /// only one of them would fit.
+    #[test]
+    fn a_full_limiter_has_no_room_for_half_a_pair() {
+        let limiter = RateLimiter::with_max_keys(3);
+        let window = Duration::from_secs(60);
+        limiter
+            .check_window(&shared("a", "net", 9), 2, window)
+            .expect("room for both");
+        assert!(
+            limiter
+                .check_window(&shared("b", "other", 9), 2, window)
+                .is_err()
+        );
+        assert_eq!(limiter.len(), 2);
+        limiter
+            .check_window(&shared("b", "net", 9), 2, window)
+            .expect("only one new bucket");
+        limiter
+            .check_window(&shared("a", "net", 9), 2, window)
+            .expect("held keys keep their budget");
     }
 
     #[test]
