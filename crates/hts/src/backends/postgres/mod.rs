@@ -25,7 +25,9 @@ use crate::traits::{TerminologyCaches, TerminologyMetadata};
 use crate::types::{
     ExpansionContains, LookupResponse, ResourceSearchQuery, SubsumesResponse, TranslateResponse,
 };
-use helios_persistence::backends::postgres::tls::{self, PostgresSslMode, PostgresTlsSettings};
+use helios_persistence::backends::postgres::tls::{
+    self, PostgresChannelBinding, PostgresSslMode, PostgresSslNegotiation, PostgresTlsSettings,
+};
 use helios_persistence::core::database_url::redact_database_url;
 use helios_persistence::tenant::TenantContext;
 
@@ -326,7 +328,7 @@ impl PostgresTerminologyBackend {
             let mut client = MaintenanceConnection::unbounded(pool.get().await.map_err(|e| {
                 HtsError::StorageError(format!(
                     "Failed to acquire PG connection: {}",
-                    error_chain(&e)
+                    tls_settings.explain_connection_error(error_chain(&e))
                 ))
             })?)
             .await?;
@@ -631,10 +633,11 @@ mod statement_timeout_tests {
 }
 
 /// Builds the pool, with the TLS connector the URL's `sslmode`, `sslrootcert`,
-/// `sslcert` and `sslkey` ask for (#2746). Those parameters are read here and
-/// taken off the URL, since the driver knows neither the verify modes nor the
-/// certificate parameters. Returns the pool, the `host:port` it connects to
-/// (for the startup log) and the TLS settings.
+/// `sslcert` and `sslkey` ask for (#2746), its `channel_binding` and its other
+/// TLS parameters (see [`tls`]). They are read here and taken off the URL,
+/// since the driver knows neither the verify modes nor the certificate
+/// parameters. Returns the pool, the `host:port` it connects to (for the
+/// startup log) and the TLS settings.
 fn build_pool(database_url: &str) -> Result<(Pool, String, PostgresTlsSettings), HtsError> {
     let config_error = |message: String| {
         HtsError::StorageError(format!("Invalid PostgreSQL configuration: {message}"))
@@ -651,11 +654,29 @@ fn build_pool(database_url: &str) -> Result<(Pool, String, PostgresTlsSettings),
         tokio_postgres::config::SslMode::Require => PostgresSslMode::Require,
         _ => PostgresSslMode::Prefer,
     });
+    let channel_binding = params
+        .channel_binding
+        .unwrap_or(match pg_config.get_channel_binding() {
+            tokio_postgres::config::ChannelBinding::Disable => PostgresChannelBinding::Disable,
+            tokio_postgres::config::ChannelBinding::Require => PostgresChannelBinding::Require,
+            _ => PostgresChannelBinding::Prefer,
+        });
+    let negotiation = params
+        .negotiation
+        .unwrap_or(match pg_config.get_ssl_negotiation() {
+            tokio_postgres::config::SslNegotiation::Direct => PostgresSslNegotiation::Direct,
+            _ => PostgresSslNegotiation::Postgres,
+        });
     let tls_settings = PostgresTlsSettings {
         mode,
         root_cert: params.root_cert,
         cert: params.cert,
         key: params.key,
+        channel_binding,
+        crl: params.crl,
+        negotiation,
+        min_protocol_version: params.min_protocol_version,
+        max_protocol_version: params.max_protocol_version,
     };
     let host = match pg_config.get_hosts().first() {
         Some(tokio_postgres::config::Host::Tcp(host)) => host.clone(),
@@ -683,12 +704,108 @@ fn build_pool(database_url: &str) -> Result<(Pool, String, PostgresTlsSettings),
     // cold-warming throughput while staying well under PG's
     // `max_connections=100`.
     cfg.pool = Some(deadpool_postgres::PoolConfig::new(32));
-    let pool = cfg
-        .create_pool(Some(Runtime::Tokio1), connector)
+    let pool = tls_settings
+        .pool_builder(&cfg, connector)
+        .map_err(|e| {
+            HtsError::StorageError(format!("Failed to create PG pool: {}", error_chain(&e)))
+        })?
+        .runtime(Runtime::Tokio1)
+        .build()
         .map_err(|e| {
             HtsError::StorageError(format!("Failed to create PG pool: {}", error_chain(&e)))
         })?;
     Ok((pool, target, tls_settings))
+}
+
+#[cfg(test)]
+mod url_tls_tests {
+    use super::*;
+
+    fn settings(url: &str) -> Result<PostgresTlsSettings, String> {
+        build_pool(url)
+            .map(|(_, _, settings)| settings)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn channel_binding_is_read_from_the_url_and_defaults_to_prefer() {
+        let default = settings("postgres://u:p@db/hts?sslmode=require").unwrap();
+        assert_eq!(default.channel_binding, PostgresChannelBinding::Prefer);
+
+        let require =
+            settings("postgres://u:p@db/hts?sslmode=require&channel_binding=require").unwrap();
+        assert_eq!(require.mode, PostgresSslMode::Require);
+        assert_eq!(require.channel_binding, PostgresChannelBinding::Require);
+
+        let disable = settings("postgresql://u:p@db/hts?channel_binding=disable").unwrap();
+        assert_eq!(disable.channel_binding, PostgresChannelBinding::Disable);
+
+        let dsn =
+            settings("host=db user=u dbname=hts sslmode=require channel_binding=require").unwrap();
+        assert_eq!(dsn.channel_binding, PostgresChannelBinding::Require);
+    }
+
+    #[test]
+    fn an_unknown_channel_binding_is_refused() {
+        let err = settings("postgres://u:p@db/hts?channel_binding=required").unwrap_err();
+        assert!(
+            err.contains("HTS_DATABASE_URL: channel_binding \"required\""),
+            "{err}"
+        );
+        assert!(err.contains("disable, prefer, require"), "{err}");
+    }
+
+    #[test]
+    fn channel_binding_require_is_refused_with_sslmode_disable() {
+        let err =
+            settings("postgres://u:p@db/hts?sslmode=disable&channel_binding=require").unwrap_err();
+        assert!(err.contains("channel_binding=require needs TLS"), "{err}");
+        assert!(err.contains("sslmode=disable"), "{err}");
+    }
+
+    #[test]
+    fn ssl_negotiation_is_read_from_both_forms_and_needs_tls() {
+        let default = settings("postgres://u:p@db/hts?sslmode=require").unwrap();
+        assert_eq!(default.negotiation, PostgresSslNegotiation::Postgres);
+        for url in [
+            "postgres://u:p@db/hts?sslmode=require&sslnegotiation=direct",
+            "host=db user=u dbname=hts sslmode=require sslnegotiation=direct",
+        ] {
+            let direct = settings(url).unwrap();
+            assert_eq!(direct.negotiation, PostgresSslNegotiation::Direct, "{url}");
+        }
+        let err = settings("postgres://u:p@db/hts?sslnegotiation=direct").unwrap_err();
+        assert!(err.contains("sslnegotiation=direct needs"), "{err}");
+    }
+
+    #[test]
+    fn protocol_versions_are_read_from_the_url() {
+        let bounded = settings(
+            "postgres://u:p@db/hts?sslmode=require&ssl_min_protocol_version=TLSv1.3\
+             &ssl_max_protocol_version=TLSv1.3",
+        )
+        .unwrap();
+        let tls13 = Some(tls::PostgresTlsVersion::Tls13);
+        assert_eq!(bounded.min_protocol_version, tls13);
+        assert_eq!(bounded.max_protocol_version, tls13);
+    }
+
+    #[test]
+    fn unsupported_and_unusable_ssl_parameters_are_refused() {
+        let err = settings("postgres://u:p@db/hts?sslpassword=s3cret").unwrap_err();
+        assert!(
+            err.contains("HTS_DATABASE_URL: sslpassword is not supported"),
+            "{err}"
+        );
+        assert!(!err.contains("s3cret"), "{err}");
+        let err = settings("postgres://u:p@db/hts?sslcompression=1").unwrap_err();
+        assert!(
+            err.contains("HTS_DATABASE_URL: TLS parameter \"sslcompression\""),
+            "{err}"
+        );
+        let err = settings("postgres://u:p@db/hts?sslmode=require&sslcrl=/crl.pem").unwrap_err();
+        assert!(err.contains("sslcrl is set, but sslmode=require"), "{err}");
+    }
 }
 
 // ── TerminologyMetadata ────────────────────────────────────────────────────────
