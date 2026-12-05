@@ -156,6 +156,7 @@ where
 
     // A parameter with no value is ignored, as in a type-level search (#1380).
     let pairs = crate::extractors::drop_empty_parameters(pairs);
+    crate::extractors::check_search_request_size(&pairs)?;
     crate::handlers::search::validate_membership_params(&pairs, fhir_version)?;
     let mut search_params = SearchParams::from_pairs(pairs);
 
@@ -310,6 +311,7 @@ where
     let compartment_ref = format!("{}/{}", compartment_type, compartment_id);
     // A parameter with no value is ignored, as in a type-level search (#1380).
     let pairs = crate::extractors::drop_empty_parameters(pairs);
+    crate::extractors::check_search_request_size(&pairs)?;
     crate::handlers::search::validate_membership_params(&pairs, fhir_version)?;
     // `_type` picks which member types are searched; it is not a filter any
     // backend evaluates. Left in the per-type queries, SQLite refuses it as a
