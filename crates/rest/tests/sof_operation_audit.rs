@@ -307,3 +307,194 @@ async fn a_library_run_names_the_types_its_views_read() {
     let refused = only_event(&sink, "sql-run", "user/Patient.rs", LIBRARY_URL);
     assert_eq!(refused["outcome"], "8", "{refused}");
 }
+
+/// Stores `view` as `ViewDefinition/observations`.
+async fn store_observation_view(server: &TestServer, mut view: Value) {
+    view["id"] = json!("observations");
+    let stored = server
+        .put("/ViewDefinition/observations")
+        .add_header(AUTHORIZATION, bearer("system/*.cruds"))
+        .json(&view)
+        .await;
+    assert!(stored.status_code().is_success(), "{}", stored.text());
+}
+
+/// `$sql-run` with its subject named by `subject`, one `Parameters` entry.
+async fn sql_run_stored(server: &TestServer, scopes: &str, subject: Value) -> StatusCode {
+    server
+        .post("/$sql-run")
+        .add_header(AUTHORIZATION, bearer(scopes))
+        .json(&json!({
+            "resourceType": "Parameters",
+            "parameter": [{"name": "_format", "valueCode": "json"}, subject]
+        }))
+        .await
+        .status_code()
+}
+
+/// The one value of `event`'s detail `name`.
+fn only_detail(event: &Value, name: &str) -> String {
+    let mut values = details(event, name);
+    assert_eq!(values.len(), 1, "one {name} detail: {event}");
+    values.remove(0)
+}
+
+/// An inline subject may carry the canonical of a stored view while reading
+/// something else. Its event says it was inline and identifies what ran by
+/// digest, so it cannot pass for the stored view (#3091).
+#[tokio::test]
+async fn an_inline_subject_that_borrows_a_stored_canonical_is_marked_inline() {
+    let (server, sink, _exports) = server();
+    store_observation_view(&server, observation_view()).await;
+    sink.clear();
+
+    let mut borrowed = observation_view();
+    borrowed["resource"] = json!("Patient");
+    assert_eq!(
+        sql_run(&server, "user/Patient.rs", borrowed).await,
+        StatusCode::OK
+    );
+    let inline = only_event(&sink, "sql-run", "user/Patient.rs", VIEW_URL);
+    assert_eq!(details(&inline, "resource-type"), ["Patient"]);
+    assert_eq!(only_detail(&inline, "subject-source"), "inline");
+    assert!(details(&inline, "subject-version").is_empty(), "{inline}");
+    let borrowed_digest = only_detail(&inline, "subject-digest");
+    assert!(borrowed_digest.starts_with("sha256:"), "{borrowed_digest}");
+    assert_eq!(borrowed_digest.len(), "sha256:".len() + 64);
+
+    sink.clear();
+    assert_eq!(
+        sql_run(&server, "user/Observation.rs", observation_view()).await,
+        StatusCode::OK
+    );
+    let other = only_event(&sink, "sql-run", "user/Observation.rs", VIEW_URL);
+    assert_eq!(only_detail(&other, "subject-source"), "inline");
+    assert_ne!(only_detail(&other, "subject-digest"), borrowed_digest);
+
+    sink.clear();
+    assert_eq!(
+        sql_run_stored(
+            &server,
+            "user/Observation.rs",
+            json!({"name": "subjectCanonical", "valueCanonical": VIEW_URL})
+        )
+        .await,
+        StatusCode::OK
+    );
+    let stored = only_event(&sink, "sql-run", "user/Observation.rs", VIEW_URL);
+    assert_eq!(details(&stored, "resource-type"), ["Observation"]);
+    assert_eq!(only_detail(&stored, "subject-source"), "canonical");
+    assert!(details(&stored, "subject-digest").is_empty(), "{stored}");
+}
+
+/// A stored subject's event names the version that was read, whichever way
+/// the caller named it, and a refusal carries the same detail.
+#[tokio::test]
+async fn a_stored_subject_is_recorded_with_the_version_read() {
+    const HISTORY: &str = "ViewDefinition/observations/_history/";
+    let (server, sink, _exports) = server();
+    store_observation_view(&server, observation_view()).await;
+    sink.clear();
+
+    assert_eq!(
+        sql_run_stored(
+            &server,
+            "user/Observation.rs",
+            json!({"name": "subjectCanonical", "valueCanonical": VIEW_URL})
+        )
+        .await,
+        StatusCode::OK
+    );
+    let by_canonical = only_event(&sink, "sql-run", "user/Observation.rs", VIEW_URL);
+    assert_eq!(only_detail(&by_canonical, "subject-source"), "canonical");
+    let first = only_detail(&by_canonical, "subject-version");
+    assert!(first.len() > HISTORY.len(), "{first}");
+    assert!(first.starts_with(HISTORY), "{first}");
+
+    let mut revised = observation_view();
+    revised["name"] = json!("observations");
+    store_observation_view(&server, revised).await;
+    sink.clear();
+
+    let by_reference = json!({
+        "name": "subjectReference",
+        "valueReference": {"reference": "ViewDefinition/observations"}
+    });
+    assert_eq!(
+        sql_run_stored(&server, "user/Observation.rs", by_reference.clone()).await,
+        StatusCode::OK
+    );
+    let granted = only_event(&sink, "sql-run", "user/Observation.rs", VIEW_URL);
+    assert_eq!(only_detail(&granted, "subject-source"), "reference");
+    let second = only_detail(&granted, "subject-version");
+    assert!(second.starts_with(HISTORY), "{second}");
+    assert_ne!(second, first, "the revised view is another version");
+
+    sink.clear();
+    assert_eq!(
+        sql_run_stored(&server, "user/Appointment.rs", by_reference).await,
+        StatusCode::FORBIDDEN
+    );
+    let refused = only_event(&sink, "sql-run", "user/Appointment.rs", VIEW_URL);
+    assert_eq!(refused["outcome"], "8", "{refused}");
+    assert_eq!(only_detail(&refused, "subject-source"), "reference");
+    assert_eq!(only_detail(&refused, "subject-version"), second);
+}
+
+/// `$sql-export` records the same provenance: a bare ViewDefinition body is
+/// an inline subject, and a Library named by canonical is a stored one.
+#[tokio::test]
+async fn sql_export_records_where_its_subject_came_from() {
+    let (server, sink, _exports) = server();
+    store_observation_view(&server, observation_view()).await;
+    let library = server
+        .put("/Library/observation-ids")
+        .add_header(AUTHORIZATION, bearer("system/*.cruds"))
+        .json(&json!({
+            "resourceType": "Library",
+            "id": "observation-ids",
+            "url": LIBRARY_URL,
+            "status": "active",
+            "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+            "content": [{
+                "contentType": "application/sql",
+                "data": B64.encode("SELECT a.id FROM a")
+            }],
+            "relatedArtifact": [{"type": "depends-on", "label": "a", "resource": VIEW_URL}]
+        }))
+        .await;
+    assert!(library.status_code().is_success(), "{}", library.text());
+    sink.clear();
+
+    assert_ne!(
+        sql_export(&server, "user/Observation.rs").await,
+        StatusCode::FORBIDDEN
+    );
+    let inline = only_event(&sink, "sql-export", "user/Observation.rs", VIEW_URL);
+    assert_eq!(only_detail(&inline, "subject-source"), "inline");
+    assert!(only_detail(&inline, "subject-digest").starts_with("sha256:"));
+
+    sink.clear();
+    let status = server
+        .post("/$sql-export")
+        .add_header(AUTHORIZATION, bearer("user/Observation.rs"))
+        .add_header(PREFER, HeaderValue::from_static("respond-async"))
+        .json(&json!({
+            "resourceType": "Parameters",
+            "parameter": [{
+                "name": "subject",
+                "part": [{"name": "subjectCanonical", "valueCanonical": LIBRARY_URL}]
+            }]
+        }))
+        .await
+        .status_code();
+    assert_ne!(status, StatusCode::FORBIDDEN);
+    let stored = only_event(&sink, "sql-export", "user/Observation.rs", LIBRARY_URL);
+    assert_eq!(details(&stored, "resource-type"), ["Observation"]);
+    assert_eq!(only_detail(&stored, "subject-source"), "canonical");
+    assert!(
+        only_detail(&stored, "subject-version").starts_with("Library/observation-ids/_history/"),
+        "{stored}"
+    );
+    assert!(details(&stored, "subject-digest").is_empty(), "{stored}");
+}

@@ -358,6 +358,7 @@ where
     // A parameter with no value (`family=`) is ignored, per FHIR; from here on
     // it is as if the client had not sent it (#1380).
     let pairs = crate::extractors::drop_empty_parameters(pairs);
+    crate::extractors::check_search_request_size(&pairs)?;
 
     const UNSUPPORTED_PARAMS: [&str; 1] = ["_query"];
     if let Some((key, _)) = pairs
@@ -1112,6 +1113,7 @@ where
 {
     // A parameter with no value is ignored, as in a type-level search (#1380).
     let pairs = crate::extractors::drop_empty_parameters(pairs);
+    crate::extractors::check_search_request_size(&pairs)?;
     // `_in` is resolved against one searched type; the multi-type path has no
     // resolver, and strict validation is skipped here, so it must not reach a
     // backend unresolved.
