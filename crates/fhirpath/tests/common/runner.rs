@@ -280,11 +280,10 @@ fn compare_results(
     Ok(())
 }
 
-// Function to parse expected output value with version-specific date handling
+// Function to parse expected output value
 pub fn parse_output_value(
     output_type: &str,
     output_value: &str,
-    fhir_version: &str,
 ) -> Result<EvaluationResult, String> {
     match output_type {
         "boolean" => match output_value {
@@ -302,12 +301,9 @@ pub fn parse_output_value(
             None,
         )),
         "date" => {
-            // Handle R5's @ prefix for dates
-            let date_str = if fhir_version == "R5" && output_value.starts_with('@') {
-                &output_value[1..]
-            } else {
-                output_value
-            };
+            // The R5 corpus, and the R4 tests added upstream with #3448, write
+            // dates as literals with a leading @
+            let date_str = output_value.strip_prefix('@').unwrap_or(output_value);
             Ok(EvaluationResult::Date(date_str.to_string(), None, None))
         }
         "dateTime" => Ok(EvaluationResult::DateTime(
