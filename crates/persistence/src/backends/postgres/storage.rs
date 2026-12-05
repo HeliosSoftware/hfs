@@ -1495,6 +1495,13 @@ impl ResourceStorage for PostgresBackend {
         Some(std::sync::Arc::new(self.clone()))
     }
 
+    fn subscription_authority_store(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::core::subscription_authority::SubscriptionAuthorityStore>>
+    {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+
     fn sof_runner(&self) -> Option<std::sync::Arc<dyn crate::core::sof_runner::SofRunner>> {
         use crate::sof::postgres::PgInDbRunner;
         let fhir_version = self.config().fhir_version;
@@ -2383,6 +2390,8 @@ impl ResourceStorage for PostgresBackend {
         }
         // SQL query terminology relations are tenant-keyed rows (#2185).
         super::sof_terminology::purge_tenant_in_txn(&tx, id).await?;
+        // The recorded authority of the tenant's Subscription writers (#3021).
+        super::subscription_authority::purge_tenant_in_txn(&tx, id).await?;
         let settings = PostgresBackend::purge_tenant_settings_in_txn(&tx, id).await?;
         tx.commit().await.or_query_error("purge commit")?;
         client.mark_settled();

@@ -159,6 +159,8 @@ Comparators supported: `eq` (default), `in`. Native `filterBy.comparator` values
 | `HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY` | `64` | Simultaneous channel attempts, shared by notifications and activation handshakes |
 | `HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY` | `8` | Running activation flows, shared by live writes and startup rehydration |
 | `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` | `100` | Events remembered per subscription for `$events` (number, timestamp, focus reference only; in memory, lost on restart); `0` disables the history |
+| `HFS_SUBSCRIPTION_MAX_AUTHORITY_AGE_SECS` | *(unset: off)* | Seconds a Subscription keeps delivering after the last authenticated write recorded its writer's authority; past that its next handshake or notification turns it `off`. Unset, empty or `0` is off. See [Writer authority](#writer-authority) |
+| `HFS_SUBSCRIPTION_UNRECORDED_AUTHORITY` | `keep` | With a maximum age set: `keep` delivers for a Subscription with no recorded authority, `stop` turns it `off` at its next handshake or notification |
 | `max_retries` *(config field)* | `10` | Delivery attempts per notification; `0` disables retries |
 | `retry_initial_delay` *(config field)* | `1s` | Base delay for delivery backoff |
 | `retry_max_delay` *(config field)* | `60s` | Maximum delivery backoff delay |
@@ -189,6 +191,16 @@ HFS persists server-driven status transitions by default (`HFS_SUBSCRIPTION_PERS
 | `HFS_SUBSCRIPTION_REHYDRATE_BATCH_SIZE` | `500` | Resources fetched per storage round-trip |
 | `HFS_SUBSCRIPTION_REHYDRATE_HANDSHAKE` | `true` | Re-run the activation handshake for stored `requested` subscriptions |
 | `HFS_SUBSCRIPTION_REHYDRATE_HANDSHAKE_CONCURRENCY` | `8` | Max handshakes in flight at once, across all tenants |
+
+### Writer authority
+
+A `Subscription` or topic write is judged by the writer's Search grant on every resource type the topic names (#2821), once, when the write happens. Each time an authenticated caller creates or updates a `Subscription` (direct `POST`/`PUT`/`PATCH`, conditional writes, and batch or transaction entries), HFS also records who wrote it, outside the resource, in a `subscription_authority` table (SQLite schema v51, PostgreSQL v58), a MongoDB collection, or S3 objects under the tenant's `bulk/subscription-authority/` prefix (#3021). The record holds the token's subject, issuer, client (`client_id`, else `azp`), the scopes that grant Search, the token's expiry, and when it was recorded. A client cannot change it through the resource body. It is removed when the Subscription is deleted or purged, and with the tenant on a tenant purge. Composite deployments keep it in the primary store. Nothing is recorded while authentication is disabled, nor for Subscriptions that reach storage by another path, such as `$bulk-submit`.
+
+By default nothing reads the record, and delivery is unchanged. Set `HFS_SUBSCRIPTION_MAX_AUTHORITY_AGE_SECS` to stop Subscriptions whose writer has not rewritten them for that long: before each handshake and each notification, on every channel, the engine reads the record, and when it is older than the maximum it turns the Subscription `off` (written back to the stored resource like any server-driven status change) and sends nothing. `off` is terminal, also across a restart, so the Subscription delivers again only after a writer with a current token rewrites it, which records their authority afresh. Each handshake and notification then costs one read of the record; a record that cannot be read is logged and the notification is sent.
+
+Subscriptions with no record (stored before the record existed, written without authentication, or written by `$bulk-submit`) keep delivering unless `HFS_SUBSCRIPTION_UNRECORDED_AUTHORITY=stop`, which turns them `off` the same way. Each Subscription turned off logs `Turning off subscription` at `warn` with its tenant and id, which is how to list the ones a setting stopped.
+
+The token's expiry is recorded but not enforced; a maximum age equal to the access-token lifetime your identity provider issues stops a Subscription about when its writer's token expires. Widening a topic does not re-judge the Subscriptions already registered on it.
 
 ### Email channel (SMTP)
 

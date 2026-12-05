@@ -374,6 +374,12 @@ impl ResourceStorage for IndexingSubmitJobs {
         self.inner.sof_terminology_store()
     }
 
+    fn subscription_authority_store(
+        &self,
+    ) -> Option<Arc<dyn crate::core::subscription_authority::SubscriptionAuthorityStore>> {
+        self.inner.subscription_authority_store()
+    }
+
     async fn count_by_types(
         &self,
         tenant: &TenantContext,
