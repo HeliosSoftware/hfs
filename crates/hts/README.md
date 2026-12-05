@@ -128,6 +128,8 @@ docker run -p 8090:8090 \
   ghcr.io/heliossoftware/hts:latest
 ```
 
+A bootstrap file is imported once and skipped while it is unchanged. A resource in it is left out when a resource created through the REST API holds its canonical URL and version (or, for a ConceptMap, its id). The file is then still recorded, together with the resources it left out, and later startups only check whether those REST resources still exist: the file is imported again at the first startup after one of them is deleted. While resources are left out, each startup logs a warning naming the files, and `/metrics` reports `hts_bootstrap_refused_files` and `hts_bootstrap_refused_resources` (both `0` when nothing is left out; absent when `HTS_BOOTSTRAP_DIR` is empty).
+
 See [Environment Variables](#environment-variables) for all available configuration options.
 
 ### Building From Source

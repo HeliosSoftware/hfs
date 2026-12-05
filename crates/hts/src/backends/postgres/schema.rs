@@ -259,6 +259,19 @@ CREATE TABLE IF NOT EXISTS bootstrap_imports (
 ALTER TABLE bootstrap_imports ADD COLUMN IF NOT EXISTS mtime_unix BIGINT;
 ALTER TABLE bootstrap_imports ADD COLUMN IF NOT EXISTS languages TEXT NOT NULL DEFAULT '';
 
+-- Resources a bootstrap file's last import left out because a REST resource
+-- held their canonical or id. The file is skipped while every one of them is
+-- still held, and imported again once one is free. `version` is '' when the
+-- source states none.
+CREATE TABLE IF NOT EXISTS bootstrap_refusals (
+    path          TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    source_id     TEXT NOT NULL,
+    url           TEXT NOT NULL,
+    version       TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (path, resource_type, source_id, url, version)
+);
+
 -- ── Provenance backfill ────────────────────────────────────────────────────────
 -- `authority_rank` records whether the package that shipped a row actually owns
 -- the canonical URL it claims. It cannot be derived after the fact — nothing

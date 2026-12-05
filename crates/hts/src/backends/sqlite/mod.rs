@@ -806,6 +806,47 @@ impl SqliteTerminologyBackend {
     pub fn pool(&self) -> &Pool<SqliteConnectionManager> {
         &self.pool
     }
+
+    /// Whether every resource in `refused` is still held by a REST resource,
+    /// so that importing its file again would leave the same resources out.
+    pub fn import_refusals_stand(
+        &self,
+        refused: &[crate::import::RefusedResource],
+    ) -> Result<bool, HtsError> {
+        let conn = self
+            .pool
+            .get()
+            .map_err(|error| HtsError::StorageError(error.to_string()))?;
+        let has_resources: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'                  AND name = 'resources')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| HtsError::StorageError(error.to_string()))?;
+        if !has_resources {
+            return Ok(refused.is_empty());
+        }
+        for resource in refused {
+            let Some(kind) = crate::backends::resource_identity::ResourceKind::from_resource_type(
+                &resource.resource_type,
+            ) else {
+                return Ok(false);
+            };
+            match resource_identity::check_import_owner(
+                &conn,
+                kind,
+                &resource.id,
+                &resource.url,
+                resource.version.as_deref(),
+            ) {
+                Err(HtsError::Conflict(_)) => {}
+                Ok(()) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
 }
 
 // ── TerminologyMetadata ────────────────────────────────────────────────────────
