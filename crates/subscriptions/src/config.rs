@@ -71,6 +71,14 @@ pub struct SubscriptionConfig {
     /// Lifetime of WebSocket binding tokens in seconds.
     pub ws_token_lifetime_secs: i64,
 
+    /// Bytes of serialized notifications the WebSocket clients of every
+    /// tenant and subscription may hold between them, queued or being sent.
+    /// A notification that does not fit is not queued, and the clients with
+    /// the longest backlog are dropped. Keep it at least the largest
+    /// notification the server can produce (`HFS_MAX_BODY_SIZE` with
+    /// `full-resource` content).
+    pub ws_max_queued_bytes: usize,
+
     /// When `true`, rest-hook delivery to private/loopback/link-local IPs is
     /// permitted. Default `false`: the endpoint is chosen by whoever writes
     /// the Subscription. Set `HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true`
@@ -164,6 +172,7 @@ impl Default for SubscriptionConfig {
             off_threshold: 10,
             supported_channel_types: vec!["rest-hook".to_string()],
             ws_token_lifetime_secs: 30,
+            ws_max_queued_bytes: crate::channels::ws_manager::DEFAULT_MAX_QUEUED_BYTES,
             allow_private_endpoints: false,
             smtp: None,
             messaging: None,
@@ -205,6 +214,11 @@ impl SubscriptionConfig {
                 "handshake_concurrency",
                 &mut self.handshake_concurrency,
                 defaults.handshake_concurrency,
+            ),
+            (
+                "ws_max_queued_bytes",
+                &mut self.ws_max_queued_bytes,
+                defaults.ws_max_queued_bytes,
             ),
         ] {
             if *capacity == 0 || *capacity > tokio::sync::Semaphore::MAX_PERMITS {
@@ -352,6 +366,25 @@ mod tests {
             assert_eq!(config.dispatch_concurrency, default.dispatch_concurrency);
             assert_eq!(config.handshake_concurrency, default.handshake_concurrency);
         }
+    }
+
+    #[test]
+    fn a_zero_websocket_byte_budget_uses_the_default() {
+        let config = SubscriptionConfig {
+            ws_max_queued_bytes: 0,
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(
+            config.ws_max_queued_bytes,
+            crate::channels::ws_manager::DEFAULT_MAX_QUEUED_BYTES
+        );
+        let config = SubscriptionConfig {
+            ws_max_queued_bytes: 4096,
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(config.ws_max_queued_bytes, 4096);
     }
 
     #[test]
