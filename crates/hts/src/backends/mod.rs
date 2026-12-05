@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-mod closure;
+pub(crate) mod closure;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod hierarchy;
