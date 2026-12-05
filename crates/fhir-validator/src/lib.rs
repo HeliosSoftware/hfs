@@ -43,7 +43,8 @@
 //!
 //! ## Current limitations (hardening backlog)
 //!
-//! - Slice matchers: only `pattern` matching is evaluated. `type`,
+//! - Slice matchers: only `pattern` matching is evaluated (both FHIR `value`
+//!   and `pattern` discriminators compile to this matcher). `type`,
 //!   `profile`, `binding`, and `resolve-ref` matchers are parsed but inert
 //!   (such slices match nothing and never enforce a minimum; the converter
 //!   emits a warning when it cannot build a pattern match).

@@ -226,7 +226,7 @@ where
             tenant.context(),
             principal.as_ref(),
             "$sql-run",
-            &subject.resource,
+            super::authz::AuditedSubject::from(&subject),
             super::authz::view_resource_type(&subject.resource),
         )
         .await?;
@@ -303,7 +303,7 @@ where
                 body_value.unwrap_or(Value::Null),
                 library_query,
                 &headers,
-                subject.resource,
+                subject,
                 filters,
                 principal.as_ref(),
             )
