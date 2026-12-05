@@ -30,8 +30,10 @@ use helios_auth::{AccessScope, FhirOperation, Principal, SmartScopePolicy};
 use helios_persistence::core::sof_runner::ResolveGrant;
 use helios_persistence::tenant::TenantContext;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::graph::{GraphPlan, PlanNode};
+use super::subject::{ResolvedSubject, SubjectSource};
 use crate::audit::AttributeToPrincipal;
 use crate::error::RestError;
 use crate::state::AppState;
@@ -107,9 +109,48 @@ pub(super) fn resolve_grant(principal: Option<&Principal>) -> Option<ResolveGran
     }))
 }
 
+/// The subject an audit event names, and where its definition came from.
+#[derive(Clone, Copy)]
+pub(super) struct AuditedSubject<'a> {
+    /// The definition that ran.
+    pub(super) resource: &'a Value,
+    /// How the caller supplied it.
+    pub(super) source: SubjectSource,
+    /// The stored version that was read, when there is one.
+    pub(super) version_id: Option<&'a str>,
+}
+
+impl<'a> AuditedSubject<'a> {
+    /// A subject the request itself carried.
+    pub(super) fn inline(resource: &'a Value) -> Self {
+        Self {
+            resource,
+            source: SubjectSource::Inline,
+            version_id: None,
+        }
+    }
+}
+
+impl<'a> From<&'a ResolvedSubject> for AuditedSubject<'a> {
+    fn from(subject: &'a ResolvedSubject) -> Self {
+        Self {
+            resource: &subject.resource,
+            source: subject.source,
+            version_id: subject.version_id.as_deref(),
+        }
+    }
+}
+
 /// [`check_read_scopes`] for `subject`, with the decision recorded as an
 /// `AuditEvent` when an audit sink is configured: outcome `0` naming every
 /// resource type the operation reads, or `8` for a refusal.
+///
+/// The `subject` detail is the name the definition gives itself, which for an
+/// inline subject is whatever the request claims. So the event also carries
+/// `subject-source` (`inline`, `canonical` or `reference`), and identifies
+/// the definition that ran: `subject-version`, the
+/// `{type}/{id}/_history/{versionId}` read from storage, or `subject-digest`,
+/// the SHA-256 of an inline subject.
 ///
 /// Neither middleware records these operations. The authorization middleware
 /// leaves them to their handler, and the audit middleware leaves every `POST`
@@ -120,7 +161,7 @@ pub(super) async fn authorize_reads<'a, S>(
     tenant: &TenantContext,
     principal: Option<&Principal>,
     operation: &str,
-    subject: &Value,
+    subject: AuditedSubject<'_>,
     resource_types: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), RestError>
 where
@@ -155,8 +196,18 @@ where
     for resource_type in &types {
         event = event.detail("resource-type", resource_type.as_ref());
     }
-    if let Some(label) = subject_label(subject) {
+    if let Some(label) = subject_label(subject.resource) {
         event = event.detail("subject", audit_label(&label));
+    }
+    event = event.detail("subject-source", subject.source.as_str());
+    let identity = match subject.source {
+        SubjectSource::Inline => Some(("subject-digest", subject_digest(subject.resource))),
+        SubjectSource::Canonical | SubjectSource::Reference => {
+            subject_version(subject).map(|version| ("subject-version", version))
+        }
+    };
+    if let Some((name, value)) = identity {
+        event = event.detail(name, value);
     }
     if let Some(principal) = principal {
         event = event.principal(principal);
@@ -187,6 +238,24 @@ fn subject_label(subject: &Value) -> Option<String> {
     let resource_type = subject.get("resourceType")?.as_str()?;
     let id = subject.get("id")?.as_str()?;
     Some(format!("{resource_type}/{id}"))
+}
+
+/// The stored version a subject was read from, as
+/// `{resourceType}/{id}/_history/{versionId}`; `None` when the backend
+/// reported no version or the resource lacks a type or an id.
+fn subject_version(subject: AuditedSubject<'_>) -> Option<String> {
+    let version_id = subject.version_id?;
+    let resource_type = subject.resource.get("resourceType")?.as_str()?;
+    let id = subject.resource.get("id")?.as_str()?;
+    Some(format!("{resource_type}/{id}/_history/{version_id}"))
+}
+
+/// `sha256:` and the lowercase hex SHA-256 of `subject` as the server
+/// serializes it: compact JSON, with no whitespace between tokens.
+fn subject_digest(subject: &Value) -> String {
+    let digest = Sha256::digest(subject.to_string());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{hex}")
 }
 
 /// Requires an unrestricted Search grant on every resource type `operation`
@@ -423,6 +492,58 @@ mod tests {
             subject_label(&json!({"resourceType": "ViewDefinition"})),
             None
         );
+    }
+
+    #[test]
+    fn a_stored_subject_is_identified_by_the_version_read() {
+        let view = json!({"resourceType": "ViewDefinition", "id": "v", "url": "http://x/v"});
+        let stored = |version_id| AuditedSubject {
+            resource: &view,
+            source: SubjectSource::Canonical,
+            version_id,
+        };
+        assert_eq!(
+            subject_version(stored(Some("3"))).as_deref(),
+            Some("ViewDefinition/v/_history/3")
+        );
+        assert_eq!(subject_version(stored(None)), None);
+        assert_eq!(subject_version(AuditedSubject::inline(&view)), None);
+    }
+
+    #[test]
+    fn a_resolved_subject_keeps_its_source_and_version() {
+        let resolved = ResolvedSubject {
+            kind: crate::handlers::sof::subject::SubjectKind::ViewDefinition,
+            resource: json!({"resourceType": "ViewDefinition", "id": "v"}),
+            source: SubjectSource::Reference,
+            version_id: Some("2".to_string()),
+        };
+        let audited = AuditedSubject::from(&resolved);
+        assert_eq!(audited.source, SubjectSource::Reference);
+        assert_eq!(
+            subject_version(audited).as_deref(),
+            Some("ViewDefinition/v/_history/2")
+        );
+    }
+
+    #[test]
+    fn an_inline_subject_is_identified_by_its_digest() {
+        assert_eq!(
+            subject_digest(&json!({})),
+            "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        );
+        let observations = json!({"resourceType": "ViewDefinition", "url": "http://x/v", "resource": "Observation"});
+        let patients =
+            json!({"resourceType": "ViewDefinition", "url": "http://x/v", "resource": "Patient"});
+        let digest = subject_digest(&observations);
+        assert_eq!(digest.len(), "sha256:".len() + 64);
+        assert!(
+            digest["sha256:".len()..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        );
+        assert_eq!(digest, subject_digest(&observations));
+        assert_ne!(digest, subject_digest(&patients));
     }
 
     #[test]
