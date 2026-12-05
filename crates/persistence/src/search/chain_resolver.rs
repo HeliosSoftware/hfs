@@ -42,6 +42,11 @@ pub enum TerminologyExpansion {
     /// The expansion failed and the caller's policy is to go on without the
     /// filter: the whole chained / `_has` parameter is dropped from the search.
     Dropped,
+    /// The expansion failed and the caller's policy is to refuse the search
+    /// rather than run it without the filter (`Prefer: handling=strict`,
+    /// #3466): the resolver fails with a search error naming the parameter,
+    /// and this message — why the expansion failed — is part of it.
+    Failed(String),
 }
 
 /// Expands a terminology-backed modifier (`:in`, token `:above` / `:below`) on
@@ -57,6 +62,10 @@ pub enum TerminologyExpansion {
 pub trait TerminologyExpander: Send + Sync {
     /// Expands `value` — the parameter's raw value as the client wrote it,
     /// commas included — for `modifier`, which is `:in`, `:above` or `:below`.
+    ///
+    /// A failed expansion is [`TerminologyExpansion::Dropped`] when the
+    /// caller goes on without the filter, or [`TerminologyExpansion::Failed`]
+    /// when it wants the search refused.
     async fn expand(&self, modifier: &SearchModifier, value: &str) -> TerminologyExpansion;
 }
 
@@ -561,7 +570,8 @@ where
 ///
 /// `None` when the terminal parameter was dropped by the terminology expander
 /// ([`TerminologyExpansion::Dropped`]): the chain then no longer constrains the
-/// search.
+/// search. An error when the expander answered
+/// [`TerminologyExpansion::Failed`].
 async fn resolve_forward_chain<S>(
     storage: &S,
     tenant: &TenantContext,
@@ -684,7 +694,7 @@ where
             &raw,
             &mut terminal,
         )
-        .await;
+        .await?;
         if !expanded {
             return Ok(None);
         }
@@ -965,7 +975,8 @@ where
 ///
 /// `None` when the terminal parameter was dropped by the terminology expander
 /// ([`TerminologyExpansion::Dropped`]), at this level or a nested one: the
-/// whole `_has` then no longer constrains the search.
+/// whole `_has` then no longer constrains the search. An error when the
+/// expander answered [`TerminologyExpansion::Failed`] at any level.
 async fn resolve_reverse_chain_level<S>(
     storage: &S,
     tenant: &TenantContext,
@@ -1059,7 +1070,7 @@ where
                 raw_value,
                 &mut terminal,
             )
-            .await;
+            .await?;
             if !expanded {
                 return Ok(None);
             }
@@ -1310,7 +1321,9 @@ struct TerminalSearch {
 /// Expands the terminology-backed modifier of `terminal` through `expander`,
 /// turning it into the plain token search a direct `code:in` becomes: the
 /// expansion is parsed like any terminal value. `raw` is the value as the
-/// client wrote it. Returns false when the expander dropped the parameter.
+/// client wrote it. Returns false when the expander dropped the parameter,
+/// and an error naming the parameter when the expansion failed and the caller
+/// wants the search refused ([`TerminologyExpansion::Failed`]).
 async fn expand_terminal<S>(
     storage: &S,
     tenant: &TenantContext,
@@ -1319,12 +1332,12 @@ async fn expand_terminal<S>(
     param_name: &str,
     raw: &str,
     terminal: &mut TerminalSearch,
-) -> bool
+) -> StorageResult<bool>
 where
     S: SearchProvider + ?Sized,
 {
     let Some(modifier) = terminal.modifier.clone() else {
-        return true;
+        return Ok(true);
     };
     match expander.expand(&modifier, raw).await {
         TerminologyExpansion::Tokens(tokens) => {
@@ -1343,10 +1356,13 @@ where
                 modifier: None,
                 values,
             };
-            true
+            Ok(true)
         }
-        TerminologyExpansion::Unchanged => true,
-        TerminologyExpansion::Dropped => false,
+        TerminologyExpansion::Unchanged => Ok(true),
+        TerminologyExpansion::Dropped => Ok(false),
+        TerminologyExpansion::Failed(reason) => Err(query_error(format!(
+            "terminology expansion failed for '{resource_type}.{param_name}:{modifier}={raw}': {reason}"
+        ))),
     }
 }
 
@@ -3382,8 +3398,62 @@ mod tests {
         assert!(run_with(&b, &t, &q, &expander).await.unwrap().is_empty());
         assert_eq!(expander.calls(), vec![]);
 
+        // #3466: Dropped on a `_has` terminal: the `_has` no longer constrains.
+        let expander = FakeExpander::new(TerminologyExpansion::Dropped);
+        let q = has("Patient", "Procedure", "subject", "status:below", "s|c");
+        let all_patients = run_with(&b, &t, &q, &expander).await.unwrap();
+        let unfiltered = run_with(&b, &t, &SearchQuery::new("Patient"), &expander)
+            .await
+            .unwrap();
+        assert_eq!(all_patients, unfiltered);
+        assert!(all_patients.contains(&"pf".to_string()));
+
+        // #3466: Failed (the caller refuses the search) is an error naming the
+        // parameter and the reason, on a forward chain …
+        let expander = FakeExpander::new(TerminologyExpansion::Failed("too-costly".into()));
+        let q = forward_modified(
+            "Procedure",
+            &[("subject", "Patient", "gender")],
+            SearchModifier::In,
+            &["http://vs"],
+        );
+        match run_with(&b, &t, &q, &expander).await {
+            Err(StorageError::Search(SearchError::QueryParseError { message })) => {
+                assert!(message.contains("gender:in=http://vs"), "{message}");
+                assert!(message.contains("too-costly"), "{message}");
+            }
+            other => panic!("expected a QueryParseError, got {other:?}"),
+        }
+
+        // … on a `_has` terminal …
+        let q = has("Patient", "Procedure", "subject", "status:below", "s|c");
+        match run_with(&b, &t, &q, &expander).await {
+            Err(StorageError::Search(SearchError::QueryParseError { message })) => {
+                assert!(message.contains("status:below=s|c"), "{message}");
+                assert!(message.contains("too-costly"), "{message}");
+            }
+            other => panic!("expected a QueryParseError, got {other:?}"),
+        }
+
+        // … and not at all when the terminal needs no expansion.
+        let q = forward_modified(
+            "Procedure",
+            &[("subject", "Patient", "general-practitioner")],
+            SearchModifier::Below,
+            &["Practitioner/x"],
+        );
+        assert!(run_with(&b, &t, &q, &expander).await.unwrap().is_empty());
+        assert_eq!(
+            expander.calls(),
+            [
+                ("in".to_string(), "http://vs".to_string()),
+                ("below".to_string(), "s|c".to_string())
+            ]
+        );
+
         // `:not-in` cannot be expanded: unanswerable with a server too, but
         // only once it is known to be valid for the terminal's type.
+        let expander = FakeExpander::new(TerminologyExpansion::Dropped);
         for (q, valid) in [
             (
                 has(

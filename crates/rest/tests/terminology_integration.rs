@@ -19,8 +19,11 @@
 //!    way, and never reaches the terminology server. The terminal parameter of
 //!    a chained or `_has` search is typed by the chain resolver, which calls
 //!    back into the REST layer's expansion once the modifier has passed.
-//! 5. When the terminology server cannot be reached, the parameter is dropped
-//!    and the search continues without it (fail-open).
+//! 5. When the terminology server cannot be reached, under lenient handling
+//!    the parameter is dropped, the search continues without it, and the
+//!    Bundle reports the dropped parameter in a `search.mode = outcome` entry.
+//!    Under `Prefer: handling=strict` the search fails instead (#3466; the
+//!    status codes per failure are covered in `search_in_expansion_failure.rs`).
 //!
 //! # How the mock server works
 //!
@@ -217,8 +220,9 @@ async fn test_not_in_modifier_returns_not_implemented() {
     assert_eq!(response.status_code(), StatusCode::NOT_IMPLEMENTED);
 }
 
-/// When the HTS is unreachable, `:in` parameters are dropped (fail-open) and
-/// the search continues without the filter.
+/// When the HTS is unreachable, under lenient handling `:in` parameters are
+/// dropped and the search continues without the filter, reporting the dropped
+/// parameter in an outcome entry (#3466).
 #[tokio::test]
 async fn test_in_modifier_fails_open_on_hts_unavailable() {
     // Use a port that has nothing listening on it.
@@ -237,6 +241,42 @@ async fn test_in_modifier_fails_open_on_hts_unavailable() {
 
     let body: Value = response.json();
     assert_eq!(body["resourceType"], "Bundle");
+    assert_dropped_outcome(&body, "code:in=http://example.org/vs");
+}
+
+/// Entries of a searchset Bundle whose `search.mode` is `mode`.
+fn entries_with_mode<'a>(body: &'a Value, mode: &str) -> Vec<&'a Value> {
+    body["entry"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|e| e["search"]["mode"] == mode)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Asserts the Bundle carries exactly one `search.mode = outcome` entry that
+/// is an `incomplete` warning, and that its text names `dropped`. Other
+/// outcome entries (e.g. an ignored unknown parameter) are left alone.
+fn assert_dropped_outcome(body: &Value, dropped: &str) {
+    let issues: Vec<&Value> = entries_with_mode(body, "outcome")
+        .into_iter()
+        .map(|e| &e["resource"]["issue"][0])
+        .filter(|issue| issue["code"] == "incomplete")
+        .collect();
+    assert_eq!(
+        issues.len(),
+        1,
+        "one dropped-parameter outcome expected: {body}"
+    );
+    assert_eq!(issues[0]["severity"], "warning", "{body}");
+    let text = issues[0]["details"]["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains(dropped),
+        "outcome should name {dropped}: {body}"
+    );
 }
 
 /// With a terminology server configured, a terminology-backed modifier on the
@@ -724,9 +764,9 @@ async fn test_chained_terminology_modifier_is_checked_against_the_terminal_type(
     }
 }
 
-/// When the terminology server is unreachable, a chained `:in` fails open as a
-/// direct one does: the chained parameter is dropped and the search goes on
-/// without it.
+/// When the terminology server is unreachable, under lenient handling a
+/// chained `:in` fails open as a direct one does: the chained parameter is
+/// dropped, the search goes on without it, and an outcome entry reports it.
 #[tokio::test]
 async fn test_chained_in_modifier_fails_open_on_hts_unavailable() {
     let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -799,9 +839,10 @@ async fn test_chained_in_modifier_fails_open_on_hts_unavailable() {
         assert_eq!(response.status_code(), StatusCode::OK, "{key}");
         let body: Value = response.json();
         assert_eq!(
-            body["entry"].as_array().map_or(0, Vec::len),
+            entries_with_mode(&body, "match").len(),
             expected,
             "{key}: {body}"
         );
+        assert_dropped_outcome(&body, ":in=http://example.org/vs");
     }
 }

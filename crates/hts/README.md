@@ -870,11 +870,14 @@ HFS propagates the URL to its embedded FHIRPath engine as `FHIRPATH_TERMINOLOGY_
 | Feature | Delegation |
 |---------|-----------|
 | FHIR search `:in` modifier | `POST /ValueSet/$expand` - expands the ValueSet, then filters results |
-| FHIR search `:not-in` modifier | `POST /ValueSet/$expand` - expands the ValueSet, then excludes matches |
+| FHIR search `:below` / `:above` on a `system\|code` value | `POST /ValueSet/$expand` - expands the code hierarchy, then filters results |
+| FHIR search `:not-in` modifier | Not implemented: answered `501 Not Implemented` |
 | FHIRPath `memberOf()` | `POST /ValueSet/$validate-code` |
 | FHIRPath `subsumes()` | `POST /CodeSystem/$subsumes` |
 
 Without `HFS_TERMINOLOGY_SERVER`, these features fail with a clear error naming the variable to set — the search modifiers return `501 Not Implemented`, and the FHIRPath functions raise an evaluation error. They deliberately do not fall back to a public terminology server or to a silent `false`, because both would send codes to a server the operator never chose, or quietly produce wrong answers.
+
+When HTS is set but a search expansion fails — the ValueSet is unknown, the expansion is over `HTS_MAX_EXPANSION_SIZE` (HTS answers `422` with issue code `too-costly`), or HTS cannot be reached — HFS answers according to the request's `Prefer: handling` (#3466). With `Prefer: handling=strict` the search fails with an OperationOutcome: `400` for an unknown ValueSet or another `4xx` from HTS, `422` for an expansion that is too costly, `503` when HTS is unreachable or answers `5xx`. Without it the parameter is dropped and the searchset Bundle reports it in a `search.mode = outcome` warning entry (left out of a `_summary=count` answer, so count with `handling=strict` when an over-count matters). An expansion with no codes is not a failure: the parameter then matches nothing. See [helios-rest](../rest/README.md) for the full search behavior.
 
 ## Terminology Support
 
