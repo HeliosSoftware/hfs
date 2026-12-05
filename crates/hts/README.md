@@ -202,6 +202,22 @@ cargo build --release -p helios-hts --features R4,R4B,R5,R6,sqlite
 ./target/release/hts
 ```
 
+## Network placement
+
+HTS authenticates no caller. Any peer that can reach the listener can read all
+of its content and change it: CodeSystem, ValueSet and ConceptMap writes,
+transaction Bundles, `POST /import`, `$closure` and the `/ui/hts/import` page.
+An HFS that uses the server (`HFS_TERMINOLOGY_SERVER`) trusts its answers for
+validation, `:in` searches and FHIRPath `memberOf()` / `subsumes()`, so changing
+them changes results for every tenant of that HFS.
+
+- The default bind is `127.0.0.1`. The container image binds `0.0.0.0`, so
+  publish its port only to a private network, or put it behind a proxy that
+  authenticates callers.
+- On any address that is not loopback, HTS logs a warning at startup.
+- `HTS_CORS_ORIGINS` limits which web pages may read answers in a browser. It is
+  not access control.
+
 ## Usage
 
 ### `hts import`
@@ -376,7 +392,7 @@ Options:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HTS_SERVER_PORT` | 8090 | Server port |
-| `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind |
+| `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind. Any other address than loopback is logged as a warning at startup: see [Network placement](#network-placement) |
 | `HTS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HTS_DATABASE_URL` | ./data/hts.db | SQLite database file path |
 | `HTS_STORAGE_BACKEND` | sqlite | Storage backend (`sqlite` or `postgres`) |
