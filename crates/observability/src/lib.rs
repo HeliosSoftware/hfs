@@ -33,6 +33,8 @@
 //!   sampled at scrape time from sources the server registers (#1907). Only
 //!   a fixed `pool` label.
 //! - [`shutdown`] — the SIGINT/SIGTERM future every server drains on.
+//! - [`egress`] — which addresses a request to a caller-chosen destination must
+//!   not reach.
 //! - [`redact`] — strips credentials from URLs before they reach logs or
 //!   responses (#2149).
 //!
@@ -69,6 +71,7 @@ pub mod dashboard;
 pub mod dashboard_counters;
 pub mod dashboard_metrics;
 pub mod deferred_index_metrics;
+pub mod egress;
 pub mod metrics;
 pub mod middleware;
 pub mod mode;
