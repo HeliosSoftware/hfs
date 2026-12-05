@@ -218,6 +218,8 @@ chart-approximate-history-note = Näherungswert: aus den jüngsten Schreibvorgä
 chart-legend-history-loading = Verlauf wird geladen
 chart-counts-unsupported = Ressourcenzählungen sind für dieses Speicher-Backend nicht verfügbar.
 chart-counts-unsupported-note = Dieses Speicher-Backend kann gespeicherte Ressourcen nicht zählen, daher werden weder Summen noch ein Diagramm angezeigt. Das bedeutet nicht, dass der Mandant leer ist.
+chart-withheld = Ressourcenzahlen werden ohne verifizierte Anmeldung nicht angezeigt.
+chart-withheld-note = Es werden weder Summen noch ein Diagramm angezeigt: Diese Anfrage enthält keine verifizierte Anmeldung, daher kann der Server nicht feststellen, für welchen Mandanten er Zahlen zeigen darf. Das bedeutet nicht, dass der Mandant leer ist.
 # #1078: wann die Zahlen auf der Seite gelesen wurden. $time ist eine UTC-Uhrzeit,
 # mit vorangestelltem Datum, wenn sie nicht von heute ist (z. B. "14:02:31 UTC").
 chart-as-of = Stand: { $time }.
