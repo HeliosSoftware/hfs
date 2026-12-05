@@ -1502,6 +1502,7 @@ impl ResourceStorage for SqliteBackend {
         // retry on a shared-cache lock conflict (see
         // `TENANT_ADMIN_LOCK_RETRY_BUDGET`) replays the whole purge.
         let id = id.to_owned();
+        let has_wal = self.wal_path().is_some();
         retry_bookkeeping_on_busy_async(
             self,
             "purge_tenant_data",
@@ -1510,6 +1511,8 @@ impl ResourceStorage for SqliteBackend {
                 let id = id.clone();
                 move |conn: &rusqlite::Connection| {
                     let id = id.as_str();
+                    let _secure_delete = super::wal::SecureDeleteGuard::enable(conn)
+                        .or_query_error("purge secure delete")?;
                     // IMMEDIATE, not the DEFERRED default: this transaction reads (the count
                     // below) before it writes. Under WAL a deferred transaction takes a read
                     // snapshot on that first read and then fails the read-to-write upgrade
@@ -1586,6 +1589,9 @@ impl ResourceStorage for SqliteBackend {
                     purge_tenant_bulk_state(&tx, id)?;
                     let settings = SqliteBackend::purge_tenant_settings_in_txn(&tx, id)?;
                     tx.commit().or_query_error("purge commit")?;
+                    if has_wal {
+                        super::wal::checkpoint_after_purge(conn, id);
+                    }
                     if settings > 0 {
                         tracing::info!(
                             tenant = %id,
