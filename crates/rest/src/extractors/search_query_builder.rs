@@ -16,7 +16,80 @@ use helios_persistence::types::{
 };
 
 use super::SearchParams;
+use super::search_params::is_result_parameter;
 use crate::error::RestError;
+
+/// Most parameters accepted in one search request. Every `name=value` pair
+/// counts: a repeated parameter once per occurrence, and result parameters
+/// such as `_include` and `_sort` too.
+pub const MAX_SEARCH_PARAMETERS: usize = 128;
+
+/// Most values accepted in one search request: the comma-separated
+/// OR-alternatives of every filtering parameter, added up across the request.
+pub const MAX_SEARCH_VALUES: usize = 512;
+
+/// Refuses a search request that carries more than [`MAX_SEARCH_PARAMETERS`]
+/// parameters or more than [`MAX_SEARCH_VALUES`] values.
+///
+/// `pairs` are the parameters as the client sent them. The search handlers
+/// call this before anything else walks them, and before a terminology
+/// modifier (`:in`, `:below`, `:above`) is expanded, so a list of codes the
+/// terminology server produced is not counted. Each backend builds one
+/// condition per parameter and one term per value; past a few hundred of
+/// either, the statement is one the database refuses to prepare.
+///
+/// The error names the first parameter past the limit.
+pub fn check_search_request_size(pairs: &[(String, String)]) -> Result<(), RestError> {
+    if let Some((name, _)) = pairs.get(MAX_SEARCH_PARAMETERS) {
+        return Err(RestError::InvalidParameter {
+            param: name.clone(),
+            message: format!(
+                "the search has more than the maximum of {MAX_SEARCH_PARAMETERS} parameters"
+            ),
+        });
+    }
+
+    let mut values = 0usize;
+    for (name, value) in pairs {
+        if is_result_parameter(name) {
+            continue;
+        }
+        values += if name.ends_with(":missing") {
+            1
+        } else {
+            or_value_count(value)
+        };
+        if values > MAX_SEARCH_VALUES {
+            return Err(RestError::InvalidParameter {
+                param: name.clone(),
+                message: format!(
+                    "the search has more than the maximum of {MAX_SEARCH_VALUES} values across \
+                     its parameters"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The number of OR-alternatives [`split_unescaped_commas`] yields for
+/// `value`, counted without building them.
+fn or_value_count(value: &str) -> usize {
+    let mut count = 1;
+    let mut bytes = value.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' => {
+                if matches!(bytes.peek(), Some(b',' | b'\\')) {
+                    bytes.next();
+                }
+            }
+            b',' => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
 
 /// Builds a SearchQuery from REST parameters.
 ///
@@ -476,12 +549,17 @@ pub fn unsortable_sort_warnings(
 /// [`build_search_query_for_version`] from ordered key/value pairs, which
 /// preserve repeated parameters (FHIR AND semantics) and multiple
 /// `_include`/`_revinclude`/`_has` directives.
+///
+/// The pairs are a client's own (a Bundle entry's search, a conditional
+/// reference, a `_typeFilter`), so they are held to
+/// [`check_search_request_size`] first.
 pub fn build_search_query_from_pairs(
     resource_type: &str,
     pairs: &[(String, String)],
     registry: &SearchParameterRegistry,
     fhir_version: FhirVersion,
 ) -> Result<SearchQuery, RestError> {
+    check_search_request_size(pairs)?;
     let search_params = SearchParams::from_pairs(pairs.to_vec());
     build_search_query_for_version(resource_type, &search_params, registry, fhir_version)
 }
@@ -1963,6 +2041,138 @@ mod tests {
             Some("prac-1")
         );
         assert!(inner.is_terminal());
+    }
+
+    fn repeated(name: &str, value: &str, count: usize) -> Vec<(String, String)> {
+        vec![(name.to_string(), value.to_string()); count]
+    }
+
+    fn or_list(count: usize) -> String {
+        vec!["v"; count].join(",")
+    }
+
+    fn limit_error(pairs: &[(String, String)]) -> (String, String) {
+        match check_search_request_size(pairs) {
+            Err(RestError::InvalidParameter { param, message }) => (param, message),
+            other => panic!("expected InvalidParameter, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parameters_are_accepted_up_to_the_maximum() {
+        let at_limit = repeated("family", "Smith", MAX_SEARCH_PARAMETERS);
+        assert!(check_search_request_size(&at_limit).is_ok());
+
+        let mut over = at_limit;
+        over.push(("gender".to_string(), "female".to_string()));
+        let (param, message) = limit_error(&over);
+        assert_eq!(param, "gender");
+        assert!(
+            message.contains(&format!("maximum of {MAX_SEARCH_PARAMETERS} parameters")),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_result_parameters_count_as_parameters() {
+        let over = repeated(
+            "_include",
+            "Patient:organization",
+            MAX_SEARCH_PARAMETERS + 1,
+        );
+        let (param, _) = limit_error(&over);
+        assert_eq!(param, "_include");
+    }
+
+    #[test]
+    fn test_values_are_accepted_up_to_the_maximum() {
+        let at_limit = vec![("family".to_string(), or_list(MAX_SEARCH_VALUES))];
+        assert!(check_search_request_size(&at_limit).is_ok());
+
+        let over = vec![("family".to_string(), or_list(MAX_SEARCH_VALUES + 1))];
+        let (param, message) = limit_error(&over);
+        assert_eq!(param, "family");
+        assert!(
+            message.contains(&format!("maximum of {MAX_SEARCH_VALUES} values")),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_values_are_counted_across_parameters() {
+        let half = MAX_SEARCH_VALUES / 2;
+        let at_limit = vec![
+            ("family".to_string(), or_list(half)),
+            ("_filter".to_string(), or_list(MAX_SEARCH_VALUES - half)),
+        ];
+        assert!(check_search_request_size(&at_limit).is_ok());
+
+        let mut over = at_limit;
+        over.push(("gender".to_string(), "female".to_string()));
+        let (param, _) = limit_error(&over);
+        assert_eq!(param, "gender");
+
+        let filters = repeated("_filter", &or_list(half), 3);
+        let (param, _) = limit_error(&filters);
+        assert_eq!(param, "_filter");
+    }
+
+    #[test]
+    fn test_only_filtering_values_are_counted() {
+        let escaped = vec!["a\\,b"; MAX_SEARCH_VALUES].join(",");
+        for (name, value) in [
+            ("family", escaped),
+            ("_elements", or_list(MAX_SEARCH_VALUES + 1)),
+            ("_sort", or_list(MAX_SEARCH_VALUES + 1)),
+            ("family:missing", or_list(MAX_SEARCH_VALUES + 1)),
+        ] {
+            let pairs = vec![(name.to_string(), value)];
+            assert!(check_search_request_size(&pairs).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_or_value_count_matches_the_split() {
+        for value in [
+            "",
+            "a",
+            "a,b",
+            ",",
+            "a,,b",
+            "a\\,b",
+            "a\\\\,b",
+            "a\\|b,c",
+            "a\\",
+            "\\,\\,,",
+            "ñ,é\\,ü",
+        ] {
+            assert_eq!(
+                or_value_count(value),
+                split_unescaped_commas(value).len(),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pairs_past_a_limit_do_not_build_a_query() {
+        let build = |pairs: &[(String, String)]| {
+            build_search_query_from_pairs(
+                "Patient",
+                pairs,
+                &test_registry(),
+                FhirVersion::default(),
+            )
+        };
+        assert!(build(&repeated("name", "Smith", MAX_SEARCH_PARAMETERS)).is_ok());
+        assert!(matches!(
+            build(&repeated("name", "Smith", MAX_SEARCH_PARAMETERS + 1)),
+            Err(RestError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            build(&[("name".to_string(), or_list(MAX_SEARCH_VALUES + 1))]),
+            Err(RestError::InvalidParameter { .. })
+        ));
     }
 
     #[test]
