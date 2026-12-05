@@ -1228,6 +1228,10 @@ async fn execute_plan_native(
                 let declared = TableSchema::try_from_view_definition(view).map_err(|e| {
                     SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {e}"))
                 })?;
+                // Of the view as declared: a stored copy holds every column.
+                let definition_key = Some(
+                    helios_persistence::core::sof_runner::view_definition_key(view),
+                );
                 // Compile only the columns some SQL in the plan can name.
                 let projected = referenced
                     .as_ref()
@@ -1245,6 +1249,7 @@ async fn execute_plan_native(
                     display,
                     labels: labels_of(internal_name),
                     source: NativeRelationSource::View(view),
+                    definition_key,
                 });
             }
             PlanNode::SqlView {
@@ -1257,6 +1262,7 @@ async fn execute_plan_native(
                 display: name.clone(),
                 labels: labels_of(internal_name),
                 source: NativeRelationSource::Sql(sql.clone()),
+                definition_key: None,
             }),
             PlanNode::Terminology {
                 internal_name,
@@ -1279,6 +1285,7 @@ async fn execute_plan_native(
                             .collect(),
                         rows: relation.rows.clone(),
                     },
+                    definition_key: None,
                 });
             }
         }
