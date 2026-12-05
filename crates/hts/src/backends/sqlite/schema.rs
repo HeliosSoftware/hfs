@@ -602,6 +602,37 @@ pub fn migrate_authority_rank(conn: &rusqlite::Connection) -> rusqlite::Result<(
     Ok(())
 }
 
+/// Report the rows that still have no `authority_rank`.
+///
+/// Clearing the `.tgz` ledger entries in [`migrate_authority_rank`] only
+/// re-imports packages the bootstrap directory still holds. Content imported
+/// with `hts import`, through `POST /import`, or from a package since removed
+/// from the bootstrap directory has no ledger row and stays unranked until it
+/// is imported again.
+pub fn unranked_content(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<crate::backends::UnrankedContent> {
+    use crate::backends::{UNRANKED_COUNTS_SQL, UNRANKED_SAMPLE_SQL, UnrankedContent};
+
+    let (code_systems, value_sets, concept_maps): (i64, i64, i64) =
+        conn.query_row(UNRANKED_COUNTS_SQL, [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    let mut unranked = UnrankedContent {
+        code_systems,
+        value_sets,
+        concept_maps,
+        sample_urls: Vec::new(),
+    };
+    if !unranked.is_empty() {
+        let mut stmt = conn.prepare(UNRANKED_SAMPLE_SQL)?;
+        unranked.sample_urls = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+    }
+    Ok(unranked)
+}
+
 /// One-time backfill: rank the CodeSystem rows the native importers wrote as
 /// [`AUTHORITY_OWNER`](crate::import::bundle_parser::AUTHORITY_OWNER).
 ///
@@ -1107,6 +1138,94 @@ mod tests {
 
         assert_eq!(ledger_paths(&conn).len(), 1);
         assert!(has_authority_rank(&conn, "code_systems"));
+    }
+
+    #[test]
+    fn unranked_content_is_empty_on_a_fresh_schema() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+
+        let unranked = unranked_content(&conn).unwrap();
+
+        assert_eq!(unranked, crate::backends::UnrankedContent::default());
+        assert!(unranked.is_empty());
+        assert!(!unranked.warn_if_any());
+    }
+
+    /// After the upgrade, a row no bootstrap package re-imports keeps a NULL
+    /// rank. It must be reported, and a ranked row must not be.
+    #[test]
+    fn unranked_content_reports_rows_left_null_by_the_upgrade() {
+        let conn = legacy_db();
+        conn.execute_batch(
+            "INSERT INTO code_systems (id, url, version, created_at, updated_at)
+             VALUES ('cs2', 'http://example.org/cs', '2.0.0', 'x', 'x');
+             INSERT INTO value_sets (id, url, version, created_at, updated_at)
+             VALUES ('vs1', 'http://example.org/vs', '1.0.0', 'x', 'x'),
+                    ('vs2', 'http://example.org/ranked-vs', '1.0.0', 'x', 'x');
+             INSERT INTO concept_maps (id, url, created_at)
+             VALUES ('cm1', 'http://example.org/cm', 'x');",
+        )
+        .unwrap();
+        migrate_authority_rank(&conn).unwrap();
+        conn.execute(
+            "UPDATE value_sets SET authority_rank = 1 WHERE id = 'vs2'",
+            [],
+        )
+        .unwrap();
+
+        let unranked = unranked_content(&conn).unwrap();
+
+        assert_eq!(unranked.code_systems, 2);
+        assert_eq!(unranked.value_sets, 1);
+        assert_eq!(unranked.concept_maps, 1);
+        assert_eq!(unranked.total(), 4);
+        assert_eq!(
+            unranked.sample_urls,
+            vec![
+                "http://example.org/cm".to_string(),
+                "http://example.org/cs".to_string(),
+                "http://example.org/vs".to_string(),
+            ],
+            "URLs are distinct and sorted, and a ranked row is left out"
+        );
+        assert!(unranked.warn_if_any());
+    }
+
+    #[test]
+    fn unranked_content_is_empty_once_every_row_is_ranked() {
+        let conn = legacy_db();
+        migrate_authority_rank(&conn).unwrap();
+        assert_eq!(unranked_content(&conn).unwrap().code_systems, 1);
+
+        conn.execute("UPDATE code_systems SET authority_rank = 0", [])
+            .unwrap();
+
+        assert!(unranked_content(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unranked_content_caps_the_sampled_urls() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+        let rows = crate::backends::UnrankedContent::SAMPLE_LIMIT + 5;
+        for i in 0..rows {
+            conn.execute(
+                "INSERT INTO code_systems (id, url, status, content, created_at, updated_at)
+                 VALUES (?1, ?2, 'active', 'complete', 'x', 'x')",
+                rusqlite::params![format!("cs{i}"), format!("http://example.org/cs/{i:03}")],
+            )
+            .unwrap();
+        }
+
+        let unranked = unranked_content(&conn).unwrap();
+
+        assert_eq!(unranked.code_systems, rows as i64);
+        assert_eq!(
+            unranked.sample_urls.len(),
+            crate::backends::UnrankedContent::SAMPLE_LIMIT
+        );
+        assert_eq!(unranked.sample_urls[0], "http://example.org/cs/000");
     }
 
     fn rank_of(conn: &rusqlite::Connection, id: &str) -> Option<i32> {
