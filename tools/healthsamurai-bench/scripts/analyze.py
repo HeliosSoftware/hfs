@@ -1,14 +1,9 @@
-import re, statistics as st, sys
-import os
+import json, os, re, statistics as st
 HERE = os.path.dirname(os.path.abspath(__file__))
 RES = os.environ.get("BENCH_RESULTS", os.path.join(HERE, "..", "results"))
 D = os.environ.get("RESULTS_PG", os.path.join(RES, "postgres-vs-wso2"))
 DES = os.environ.get("RESULTS_ES_SHARED", os.path.join(RES, "es-shared-budget"))
 DES_WIDE = os.environ.get("RESULTS_ES_OWN", os.path.join(RES, "es-own-budget"))
-
-def ms(v):
-    m = re.match(r"([\d.]+)(µs|ms|s|m|h)?", v)
-    return None
 
 def dur(s):
     # k6 durations like 5m13s, 683.35ms, 4.94ms, 380.93µs, 1.79s, 13.7s
@@ -31,7 +26,6 @@ def parse(path):
     m = re.search(r"checks_failed\.+: ([\d.]+)%", t); r["chkfail"] = float(m.group(1))
     m = re.search(r"iteration_duration\.+: avg=(\S+)\s+min=(\S+)\s+med=(\S+)\s+max=(\S+)\s+p\(90\)=(\S+)\s+p\(95\)=(\S+)", t)
     r["it_avg"], _, r["it_med"], _, r["it_p90"], r["it_p95"] = [dur(x) for x in m.groups()]
-    m = re.search(r"running \((?:(\d+)h)?(\d+)m([\d.]+)s\)", t)
     return r
 
 def wall(path):
@@ -40,10 +34,8 @@ def wall(path):
     h, m, s = ms_[-1]
     return int(h or 0) * 3600 + int(m) * 60 + float(s)
 
-import json, statistics as st
 rows = []
 def add(server, d, name):
-    global D
     for suite in ("prewarm","crud","import","search"):
         for rd in (1,2,3):
             p = os.path.join(d, f"R{rd}-{name}-{suite}.log")
