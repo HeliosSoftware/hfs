@@ -56,6 +56,15 @@ When `HTS_BOOTSTRAP_DIR` points at a directory, HTS synchronizes recognized file
 | import bundle | POST | `/import` |
 | CRUD | GET/POST/PUT/DELETE | `/CodeSystem/:id`, `/ValueSet/:id`, `/ConceptMap/:id` |
 
+REST writes cannot replace package content (#2898). `PUT` on a row whose
+`authority_rank` is `AUTHORITY_OWNER` (imported from a package whose
+`canonical` covers its URL, or a native importer's CodeSystem) answers `409`
+with an OperationOutcome; `POST` of the same `url|version` is a 409 too. The
+check is `refuse_package_content` in `operations/crud.rs`, reading the rank
+through `CrudTransaction::authority_rank` on each backend. `DELETE` stays
+allowed, and reimporting the package restores the content. REST-created,
+unattributed and unranked rows stay writable.
+
 ## Quick Examples
 
 ```bash
