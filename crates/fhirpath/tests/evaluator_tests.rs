@@ -1569,10 +1569,28 @@ fn test_function_conversion_to_date() {
         eval("'2023'.toDate()", &context).unwrap(), // Add unwrap
         EvaluationResult::date("2023".to_string())
     ); // Partial date string
+    // A string with a time part is a dateTime, not a date, and a string must name
+    // a real calendar date (#3448).
+    for s in [
+        "'2023-10-27T10:30:00Z'",
+        "'2015-02-04T14:34'",
+        "'2015-02-30'",
+        "'2015-13'",
+    ] {
+        assert_eq!(
+            eval(&format!("{s}.toDate()"), &context).unwrap(),
+            EvaluationResult::Empty,
+            "{s}.toDate()"
+        );
+    }
     assert_eq!(
-        eval("'2023-10-27T10:30:00Z'.toDate()", &context).unwrap(), // Add unwrap
-        EvaluationResult::date("2023-10-27".to_string())
-    ); // DateTime string to Date
+        eval("'2016-02-29'.toDate()", &context).unwrap(),
+        EvaluationResult::date("2016-02-29".to_string())
+    );
+    assert_eq!(
+        eval("@2024-01-15T23:30:00-05:00.toDate()", &context).unwrap(),
+        EvaluationResult::date("2024-01-15".to_string())
+    );
     assert_eq!(
         eval("'invalid-date'.toDate()", &context).unwrap(), // Add unwrap
         EvaluationResult::Empty
@@ -1617,8 +1635,22 @@ fn test_function_conversion_converts_to_date() {
         eval("'2023'.convertsToDate()", &context).unwrap(), // Add unwrap
         EvaluationResult::boolean(true)
     );
+    // A string with a time part is a dateTime, not a date, and a string must name
+    // a real calendar date (#3448).
+    for s in [
+        "'2023-10-27T10:30:00Z'",
+        "'2015-02-04T14:34'",
+        "'2015-02-30'",
+        "'2015-13'",
+    ] {
+        assert_eq!(
+            eval(&format!("{s}.convertsToDate()"), &context).unwrap(),
+            EvaluationResult::boolean(false),
+            "{s}.convertsToDate()"
+        );
+    }
     assert_eq!(
-        eval("'2023-10-27T10:30:00Z'.convertsToDate()", &context).unwrap(), // Add unwrap
+        eval("'2016-02-29'.convertsToDate()", &context).unwrap(),
         EvaluationResult::boolean(true)
     );
     assert_eq!(

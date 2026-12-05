@@ -45,7 +45,8 @@ use crate::core::sof_runner::{
 use super::compiler::SqlDialect;
 use super::decode::ColumnDecode;
 use super::emit::strip_trailing_order_by;
-use super::runtime::{RuntimeParam, prepare_sql_run};
+use super::runtime::{RuntimeParam, SqlRunPlan, prepare_sql_run};
+use super::stored_view::{RID, StoredColumn};
 
 /// Stored tables the compiled view SQL reads. A label or a CTE of the same
 /// name, defined beside the view in one `WITH` list, would be read in the
@@ -64,11 +65,39 @@ pub(super) enum NativeParam {
     Json(String),
 }
 
+/// A stored copy of a ViewDefinition's rows that a query may read in place of
+/// compiling the view (PostgreSQL; see `stored_view`).
+#[derive(Debug, Clone)]
+pub(super) struct StoredViewRef {
+    /// The table, schema-qualified and quoted.
+    pub table: String,
+    /// The view's column names; column `i` is stored as `c{i}`.
+    pub columns: Vec<String>,
+}
+
+/// Stored copies available to one query, by
+/// [`view_definition_key`](crate::core::sof_runner::view_definition_key).
+pub(super) type StoredViews = std::collections::HashMap<String, StoredViewRef>;
+
+/// A view with the same resource type and one column, the resource id: what
+/// the request's `patient`, `group` and `_since` select, compiled exactly as
+/// they are for the view itself.
+fn id_view(resource_type: &str) -> Value {
+    serde_json::json!({
+        "resourceType": "ViewDefinition",
+        "resource": resource_type,
+        "select": [{"column": [{"name": "id", "path": "getResourceKey()"}]}]
+    })
+}
+
 /// The statement and its bound slots.
 #[derive(Debug)]
 pub(super) struct ComposedQuery {
     pub sql: String,
     pub params: Vec<NativeParam>,
+    /// Whether the statement reads a stored copy of a view.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub used_stored: bool,
 }
 
 fn native_dialect(dialect: SqlDialect) -> NativeDialect {
@@ -108,6 +137,21 @@ fn view_error(display: &str, error: SofError) -> SqlQueryError {
 /// quoted identifier or a comment is copied unchanged: a JSON path such as
 /// `'$.name'` or `'$[0]'` is data, not a slot.
 pub(super) fn shift_slots(sql: &str, dialect: SqlDialect, offset: usize) -> String {
+    let marker = match dialect {
+        SqlDialect::Sqlite => '?',
+        SqlDialect::Postgres => '$',
+    };
+    map_slots(sql, dialect, |n| format!("{marker}{}", n + offset))
+}
+
+/// Replaces every bound-slot reference of compiled view SQL with what
+/// `replacement` returns for its number. Literals, quoted identifiers and
+/// comments are copied unchanged, as in [`shift_slots`].
+pub(super) fn map_slots(
+    sql: &str,
+    dialect: SqlDialect,
+    mut replacement: impl FnMut(usize) -> String,
+) -> String {
     let marker = match dialect {
         SqlDialect::Sqlite => '?',
         SqlDialect::Postgres => '$',
@@ -169,8 +213,7 @@ pub(super) fn shift_slots(sql: &str, dialect: SqlDialect, offset: usize) -> Stri
                     n = n * 10 + chars[j].to_digit(10).expect("ascii digit") as usize;
                     j += 1;
                 }
-                out.push(marker);
-                out.push_str(&(n + offset).to_string());
+                out.push_str(&replacement(n));
                 i = j;
             }
             other => {
@@ -183,7 +226,7 @@ pub(super) fn shift_slots(sql: &str, dialect: SqlDialect, offset: usize) -> Stri
 }
 
 /// The SQL type a declared column has inside a query, or `None` for text.
-fn sql_type(dialect: SqlDialect, fhir_type: &ColumnFhirType) -> Option<&'static str> {
+pub(super) fn sql_type(dialect: SqlDialect, fhir_type: &ColumnFhirType) -> Option<&'static str> {
     match (dialect, fhir_type) {
         (SqlDialect::Postgres, ColumnFhirType::Boolean) => Some("boolean"),
         (SqlDialect::Postgres, ColumnFhirType::Integer | ColumnFhirType::Integer64) => {
@@ -201,7 +244,7 @@ fn sql_type(dialect: SqlDialect, fhir_type: &ColumnFhirType) -> Option<&'static 
 
 /// Turns raw column `raw` of a compiled view (see the module documentation)
 /// into the value a query sees for a column declared as `fhir_type`.
-fn typed_column(
+pub(super) fn typed_column(
     dialect: SqlDialect,
     raw: &str,
     fhir_type: &ColumnFhirType,
@@ -283,9 +326,107 @@ struct Composer<'a> {
     /// Lookup keys of every label defined so far, and of all labels of the
     /// query (what its SQL may name).
     labels: HashSet<String>,
+    stored: &'a StoredViews,
+    /// Whether any relation reads a stored copy.
+    used_stored: bool,
 }
 
 impl Composer<'_> {
+    /// Defines `relation` over the stored copy of its view, when there is one
+    /// that has every column the query reads. Returns whether it did.
+    ///
+    /// The rows are the ones the live path computes: the table holds the
+    /// view's typed columns for every live resource, and the request's
+    /// filters select resource ids with the SQL the live path filters by.
+    async fn add_stored_view<F, Fut>(
+        &mut self,
+        relation: &NativeRelation,
+        view: &Value,
+        load_groups: &F,
+    ) -> Result<bool, SqlQueryError>
+    where
+        F: Fn(Vec<String>) -> Fut,
+        Fut: Future<Output = Result<Vec<Value>, SofError>>,
+    {
+        let Some(stored) = relation
+            .definition_key
+            .as_ref()
+            .and_then(|key| self.stored.get(key))
+        else {
+            return Ok(false);
+        };
+        let display = relation.display.as_str();
+        // The columns in the order the live path yields them (`SELECT *`
+        // shows it), first declaration of a repeated name only.
+        let compiled = SqlRunPlan::compile(view, self.dialect, self.fhir_version)
+            .and_then(|plan| plan.finish(self.tenant_id, &ViewFilters::default()))
+            .map_err(|e| view_error(display, e))?;
+        let mut seen = HashSet::new();
+        let mut projection = Vec::new();
+        for name in &compiled.query.columns {
+            if !seen.insert(name.as_str()) {
+                continue;
+            }
+            let Some(position) = stored.columns.iter().position(|c| c == name) else {
+                return Ok(false);
+            };
+            projection.push(format!(
+                "{} AS {}",
+                StoredColumn::storage_name(position),
+                quoted(name)?
+            ));
+        }
+        if projection.is_empty() {
+            return Ok(false);
+        }
+        let node = quoted(&relation.name)?;
+        let filters = &self.filters;
+        let filtered = !filters.patient.is_empty()
+            || !filters.group.is_empty()
+            || filters.since.is_some()
+            || filters.fhir_version.is_some();
+        let restriction = if filtered {
+            let resource_type = view.get("resource").and_then(Value::as_str).unwrap_or("");
+            let prepared = prepare_sql_run(
+                &id_view(resource_type),
+                self.dialect,
+                self.fhir_version,
+                self.tenant_id,
+                self.filters.clone(),
+                load_groups,
+            )
+            .await
+            .map_err(|e| view_error(display, e))?;
+            let Some(prepared) = prepared else {
+                let schema = TableSchema::try_from_view_definition(view).map_err(|e| {
+                    SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {e}"))
+                })?;
+                self.ctes.push(format!(
+                    "{node} AS ({})",
+                    empty_view(self.dialect, &schema)?
+                ));
+                return Ok(true);
+            };
+            let ids = shift_slots(
+                strip_trailing_order_by(&prepared.query.sql),
+                self.dialect,
+                self.params.len(),
+            );
+            self.params
+                .extend(prepared.params.into_iter().map(NativeParam::Runtime));
+            format!(" WHERE {RID} IN (\n{ids}\n)")
+        } else {
+            String::new()
+        };
+        self.ctes.push(format!(
+            "{node} AS (SELECT {} FROM {}{restriction})",
+            projection.join(", "),
+            stored.table
+        ));
+        self.used_stored = true;
+        Ok(true)
+    }
+
     async fn add_view<F, Fut>(
         &mut self,
         index: usize,
@@ -297,6 +438,9 @@ impl Composer<'_> {
         F: Fn(Vec<String>) -> Fut,
         Fut: Future<Output = Result<Vec<Value>, SofError>>,
     {
+        if self.add_stored_view(relation, view, load_groups).await? {
+            return Ok(());
+        }
         let display = relation.display.as_str();
         let schema = TableSchema::try_from_view_definition(view).map_err(|e| {
             SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {e}"))
@@ -463,12 +607,14 @@ fn in_sql_view(display: &str, error: SqlQueryError) -> SqlQueryError {
 
 /// Builds the one statement that runs `query` in a `dialect` database for
 /// `tenant_id`. `load_groups` fetches the Group documents a `group` filter
-/// names.
+/// names. A ViewDefinition with an entry in `stored` is read from that table
+/// instead of being compiled.
 pub(super) async fn compose<F, Fut>(
     dialect: SqlDialect,
     fhir_version: FhirVersion,
     tenant_id: &str,
     query: &NativeSqlQuery,
+    stored: &StoredViews,
     load_groups: F,
 ) -> Result<ComposedQuery, SqlQueryError>
 where
@@ -503,6 +649,8 @@ where
         ctes: Vec::new(),
         params: Vec::new(),
         labels,
+        stored,
+        used_stored: false,
     };
     for (index, relation) in query.relations.iter().enumerate() {
         match &relation.source {
@@ -545,6 +693,7 @@ where
             .push(NativeParam::User(query.bindings[*index].value.clone()));
     }
 
+    let used_stored = composer.used_stored;
     let mut ctes = composer.ctes;
     ctes.extend(subject.ctes);
     let sql = if ctes.is_empty() {
@@ -560,6 +709,7 @@ where
     Ok(ComposedQuery {
         sql,
         params: composer.params,
+        used_stored,
     })
 }
 
