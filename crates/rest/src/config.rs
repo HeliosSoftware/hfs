@@ -1568,7 +1568,10 @@ pub struct ServerConfig {
     ///
     /// It bounds the time to the response head. A `$sql-run` (ViewDefinition
     /// subject) that streams its result is also ended when the client takes
-    /// nothing of the body for this long.
+    /// nothing of the body for this long. A client that reads steadily but
+    /// slowly is ended as well: the limit is on how long the server waits to
+    /// hand over the next part of the body (on loopback at the default, a
+    /// reader at 30 kB/s was ended and one at 60 kB/s was not).
     #[arg(long, env = "HFS_REQUEST_TIMEOUT", default_value = "30")]
     pub request_timeout: u64,
 

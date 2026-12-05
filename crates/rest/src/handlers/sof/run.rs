@@ -1366,6 +1366,11 @@ struct RowStreamBody;
 /// ends with an error: the chunked transfer is aborted instead of looking
 /// complete. Waiting for the runner's next rows is not counted, and a
 /// response without the [`RowStreamBody`] mark is returned unchanged.
+///
+/// This is not only an idle limit. The HTTP side takes the next chunk when
+/// the socket accepts more, which can be long after the client's last read,
+/// so a client that reads steadily but slowly is ended too (on loopback with
+/// a 30 s limit, a reader at 30 kB/s was ended and one at 60 kB/s was not).
 fn end_stalled_stream(response: Response, idle: std::time::Duration) -> Response {
     use std::sync::atomic::{AtomicBool, Ordering};
 
