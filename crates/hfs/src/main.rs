@@ -1823,6 +1823,7 @@ fn mount_ui(
         moving_secs: u32::try_from(config.dashboard_refresh_secs).unwrap_or(u32::MAX),
         settled_secs: u32::try_from(config.dashboard_idle_refresh_secs).unwrap_or(u32::MAX),
     });
+    helios_ui::set_request_timeout(std::time::Duration::from_secs(config.request_timeout));
     helios_ui::mount_with_body_limit_and_tenant_routing(
         app,
         env!("CARGO_PKG_VERSION"),
@@ -3582,6 +3583,11 @@ async fn build_bulk_submit(
     } else {
         tracing::info!(
             "$bulk-submit fetches from any public origin a submitter names; list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS to confine it"
+        );
+    }
+    if trusted_providers.names_are_resolved_by_a_proxy() {
+        tracing::warn!(
+            "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: $bulk-submit requests go through that proxy, which resolves the host names. A name that resolves here only to loopback, private or link-local addresses is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS or have the proxy refuse internal destinations"
         );
     }
     // Which tenants may have HFS present its outbound identity at which
