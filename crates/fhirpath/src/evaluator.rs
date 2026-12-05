@@ -823,6 +823,31 @@ impl EvaluationContext {
     }
 }
 
+/// True when `value` is within the range of a FHIRPath `Integer`, which is a
+/// 32-bit signed value (-2,147,483,648 to 2,147,483,647).
+pub(crate) fn fits_integer(value: i64) -> bool {
+    i32::try_from(value).is_ok()
+}
+
+/// The result of an `Integer` operation on `operands`, holding it to the
+/// 32-bit range of the type: empty when Integer operands give a value outside
+/// that range, as for division by zero.
+///
+/// `EvaluationResult::Integer` holds an `i64` and also carries `Long` values
+/// (`toLong()`, a literal past the Integer range), so an operand that is
+/// already outside the Integer range is a Long, and the operation keeps the
+/// 64-bit range: `ArithmeticOverflow` when `result` is `None`.
+fn integer_result(
+    result: Option<i64>,
+    operands: &[i64],
+) -> Result<EvaluationResult, EvaluationError> {
+    let result = result.ok_or(EvaluationError::ArithmeticOverflow)?;
+    if !fits_integer(result) && operands.iter().all(|operand| fits_integer(*operand)) {
+        return Ok(EvaluationResult::Empty);
+    }
+    Ok(EvaluationResult::integer(result))
+}
+
 /// `l + r`, or `ArithmeticOverflow` when the sum is outside the decimal range.
 fn dec_add(l: Decimal, r: Decimal) -> Result<Decimal, EvaluationError> {
     l.checked_add(r).ok_or(EvaluationError::ArithmeticOverflow)
@@ -902,13 +927,14 @@ fn apply_decimal_multiplicative(
     match op {
         "div" => {
             // Decimal div Decimal -> Integer (truncate)
-            left.checked_div(right)
+            // A quotient outside the Integer range is empty.
+            Ok(left
+                .checked_div(right)
                 .ok_or(EvaluationError::ArithmeticOverflow)?
                 .trunc() // Truncate the result
-                .to_i64() // Convert to i64
-                .map(EvaluationResult::integer)
-                // Return error if conversion fails (e.g., overflow)
-                .ok_or(EvaluationError::ArithmeticOverflow)
+                .to_i32()
+                .map(|quotient| EvaluationResult::integer(i64::from(quotient)))
+                .unwrap_or(EvaluationResult::Empty))
         }
         "mod" => {
             // Decimal mod Decimal -> Decimal
@@ -4008,14 +4034,15 @@ fn call_function(
                 // Collections handled by initial check
                 EvaluationResult::Collection { .. } => unreachable!(),
                 // Check convertibility for single items
-                EvaluationResult::Integer(_, _, _) => EvaluationResult::boolean(true),
+                // An Integer is a 32-bit value; a larger one is a Long.
+                EvaluationResult::Integer(i, _, _) => EvaluationResult::boolean(fits_integer(*i)),
                 EvaluationResult::String(s, _, _) => {
-                    // Check if the string parses to an i64
-                    EvaluationResult::boolean(s.parse::<i64>().is_ok())
+                    // Check if the string parses to a 32-bit Integer
+                    EvaluationResult::boolean(s.parse::<i32>().is_ok())
                 }
                 EvaluationResult::Boolean(_, _, _) => EvaluationResult::boolean(true),
                 EvaluationResult::Decimal(d, _, _) => {
-                    EvaluationResult::boolean(d.fract() == Decimal::ZERO)
+                    EvaluationResult::boolean(d.fract() == Decimal::ZERO && d.to_i32().is_some())
                 }
                 // Other types are not convertible to Integer
                 _ => EvaluationResult::boolean(false),
@@ -7541,7 +7568,7 @@ fn apply_polarity(op: char, value: &EvaluationResult) -> Result<EvaluationResult
             Ok(match value {
                 // Wrap result in Ok
                 EvaluationResult::Decimal(d, _, _) => EvaluationResult::decimal(-*d),
-                EvaluationResult::Integer(i, _, _) => EvaluationResult::integer(-*i),
+                EvaluationResult::Integer(i, _, _) => integer_result(i.checked_neg(), &[*i])?,
                 EvaluationResult::Quantity(val, unit, _, _) => {
                     EvaluationResult::quantity(-*val, unit.clone())
                 } // Negate Quantity value
@@ -7616,10 +7643,7 @@ fn apply_multiplicative(
                 ) => EvaluationResult::quantity(dec_mul(*d, *val)?, unit.clone()),
                 // Regular numeric multiplication
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Integer(r, _, _)) => {
-                    // Check for potential overflow before multiplying
-                    l.checked_mul(*r)
-                        .map(EvaluationResult::integer)
-                        .ok_or(EvaluationError::ArithmeticOverflow)? // Return Err on overflow
+                    integer_result(l.checked_mul(*r), &[*l, *r])?
                 }
                 (EvaluationResult::Decimal(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
                     EvaluationResult::decimal(dec_mul(*l, *r)?)
@@ -7850,14 +7874,8 @@ fn apply_integer_multiplicative(
         return Ok(EvaluationResult::Empty);
     }
     match op {
-        "div" => left
-            .checked_div(right)
-            .map(EvaluationResult::integer)
-            .ok_or(EvaluationError::ArithmeticOverflow),
-        "mod" => left
-            .checked_rem(right)
-            .map(EvaluationResult::integer)
-            .ok_or(EvaluationError::ArithmeticOverflow),
+        "div" => integer_result(left.checked_div(right), &[left, right]),
+        "mod" => integer_result(left.checked_rem(right), &[left, right]),
         _ => Err(EvaluationError::InvalidOperation(format!(
             "Unknown integer multiplicative operator: {}",
             op
@@ -7895,10 +7913,7 @@ fn apply_additive(
             Ok(match (left, right) {
                 // Wrap result in Ok
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Integer(r, _, _)) => {
-                    // Check for potential overflow before adding
-                    l.checked_add(*r)
-                        .map(EvaluationResult::integer)
-                        .ok_or(EvaluationError::ArithmeticOverflow)? // Return Err on overflow
+                    integer_result(l.checked_add(*r), &[*l, *r])?
                 }
                 // If either operand is Decimal, promote and result is Decimal
                 (EvaluationResult::Decimal(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
@@ -8174,10 +8189,7 @@ fn apply_additive(
             Ok(match (left, right) {
                 // Wrap result in Ok
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Integer(r, _, _)) => {
-                    // Check for potential overflow before subtracting
-                    l.checked_sub(*r)
-                        .map(EvaluationResult::integer)
-                        .ok_or(EvaluationError::ArithmeticOverflow)? // Return Err on overflow
+                    integer_result(l.checked_sub(*r), &[*l, *r])?
                 }
                 // If either operand is Decimal, promote and result is Decimal
                 (EvaluationResult::Decimal(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
