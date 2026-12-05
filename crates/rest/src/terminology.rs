@@ -90,8 +90,9 @@ impl TerminologyServiceClient {
     ///
     /// Trailing slashes in `base_url` are trimmed automatically.
     /// A 10-second timeout is applied to all requests, with a short connect
-    /// timeout so an unreachable server fails fast — the `:in` fail-open
-    /// semantics depend on it.
+    /// timeout so an unreachable server fails fast: a failed search expansion
+    /// then promptly answers `503` under `Prefer: handling=strict`, or drops
+    /// the parameter with an outcome entry under lenient handling (#3466).
     ///
     /// The client bypasses any proxy environment: the terminology server is a
     /// configured internal endpoint, and routing it through an egress proxy
