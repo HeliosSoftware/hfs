@@ -8550,6 +8550,27 @@ fn apply_type_operation(
         _ => value,
     };
 
+    // The name is looked up before either path below, which both compare names
+    // without regard to case or model. `as` and `ofType` refuse a name that no
+    // model has. So does `is`, except for a type's name in another case
+    // (`Patient is patient`), which is false: the value is not of that type.
+    let resolved = crate::resource_type::resolve_type_name(type_spec, context);
+    if let crate::resource_type::ResolvedTypeName::Unknown {
+        name,
+        differs_in_case_only,
+    } = &resolved
+    {
+        return match op {
+            "is" if *differs_in_case_only => Ok(if actual_value == &EvaluationResult::Empty {
+                EvaluationResult::Empty
+            } else {
+                EvaluationResult::boolean(false)
+            }),
+            _ => Err(crate::resource_type::unknown_type_error(name)),
+        };
+    }
+    let other_model = crate::resource_type::is_of_other_model(actual_value, &resolved);
+
     // Determine if the type_spec refers to a non-System FHIR type
     let (is_fhir_type_for_poly, type_name_for_poly, namespace_for_poly_opt) = match type_spec {
         TypeSpecifier::QualifiedIdentifier(namespace, Some(type_name)) => {
@@ -8588,7 +8609,7 @@ fn apply_type_operation(
         }
     };
 
-    if (op == "is" || op == "as") && is_fhir_type_for_poly {
+    if (op == "is" || op == "as") && is_fhir_type_for_poly && !other_model {
         // First validate that the type is known - extract namespace and type will validate
         let validation_result =
             crate::resource_type::extract_namespace_and_type_with_context(type_spec, context);
