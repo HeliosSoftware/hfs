@@ -41,9 +41,16 @@ pub(crate) type ConceptKey = (String, String, Option<String>);
 ///
 /// A hierarchy deeper than [`MAX_HIERARCHY_DEPTH`] is refused with
 /// [`HtsError::TooCostly`].
+///
+/// A concept is repeated under each of its parents, so the tree can hold far
+/// more nodes than `flat` has concepts: a ladder of two concepts per level
+/// doubles with every level. `max_nodes` bounds the nodes built; one more is
+/// refused with [`HtsError::TooCostly`] before anything further is cloned.
+/// `None` builds the whole tree.
 pub(crate) fn nest_expansion(
     flat: Vec<ExpansionContains>,
     parent_to_children: &HashMap<ConceptKey, Vec<ConceptKey>>,
+    max_nodes: Option<u32>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     let has_parent: HashSet<&ConceptKey> = parent_to_children.values().flatten().collect();
 
@@ -65,9 +72,13 @@ pub(crate) fn nest_expansion(
     let mut placed: HashSet<ConceptKey> = HashSet::new();
     let mut roots: Vec<ExpansionContains> = Vec::new();
     let mut path = HashSet::new();
+    let mut budget = NodeBudget {
+        built: 0,
+        limit: max_nodes,
+    };
 
     for key in ordered.iter().filter(|k| !has_parent.contains(k)) {
-        let tree = build_subtree(key, &items_map, parent_to_children, &mut path)?;
+        let tree = build_subtree(key, &items_map, parent_to_children, &mut path, &mut budget)?;
         collect_keys(&tree, &mut placed);
         roots.push(tree);
     }
@@ -83,6 +94,7 @@ pub(crate) fn nest_expansion(
             &items_map,
             parent_to_children,
             &mut path,
+            &mut budget,
         )?);
     }
 
@@ -93,6 +105,28 @@ pub(crate) fn nest_expansion(
             .then_with(|| a.version.cmp(&b.version))
     });
     Ok(roots)
+}
+
+/// The nodes [`nest_expansion`] has built so far, against its limit.
+struct NodeBudget {
+    built: u64,
+    limit: Option<u32>,
+}
+
+impl NodeBudget {
+    fn take_one(&mut self) -> Result<(), HtsError> {
+        self.built += 1;
+        match self.limit {
+            Some(limit) if self.built > u64::from(limit) => Err(HtsError::TooCostly(format!(
+                "The hierarchical expansion has more than {limit} entries, which exceeds the \
+                 server limit of {limit} (HTS_MAX_EXPANSION_SIZE; the X-TOO-COSTLY-THRESHOLD \
+                 header can move it for one request, up to HTS_MAX_EXPANSION_SIZE_CEILING). \
+                 A concept is listed under each of its parents; request the expansion \
+                 without hierarchical=true to list each concept once"
+            ))),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Build the node for `key` with all its nested children.
@@ -109,7 +143,9 @@ fn build_subtree(
     items_map: &HashMap<ConceptKey, ExpansionContains>,
     parent_to_children: &HashMap<ConceptKey, Vec<ConceptKey>>,
     path: &mut HashSet<ConceptKey>,
+    budget: &mut NodeBudget,
 ) -> Result<ExpansionContains, HtsError> {
+    budget.take_one()?;
     let mut item = items_map[key].clone();
     if let Some(children) = parent_to_children.get(key) {
         if path.len() >= MAX_HIERARCHY_DEPTH && children.iter().any(|c| !path.contains(c)) {
@@ -127,6 +163,7 @@ fn build_subtree(
                     items_map,
                     parent_to_children,
                     path,
+                    budget,
                 )?);
             }
         }
@@ -279,7 +316,7 @@ mod tests {
         flat: Vec<ExpansionContains>,
         parent_to_children: &HashMap<ConceptKey, Vec<ConceptKey>>,
     ) -> Vec<ExpansionContains> {
-        nest_expansion(flat, parent_to_children).expect("within the depth bound")
+        nest_expansion(flat, parent_to_children, None).expect("within the depth bound")
     }
 
     fn chain(len: usize) -> (Vec<ExpansionContains>, HashMap<ConceptKey, Vec<ConceptKey>>) {
@@ -314,7 +351,7 @@ mod tests {
     fn a_chain_past_the_depth_bound_is_refused_not_recursed() {
         for len in [MAX_HIERARCHY_DEPTH + 2, 50_000] {
             let (nodes, map) = chain(len);
-            let err = nest_expansion(nodes, &map).expect_err("too deep");
+            let err = nest_expansion(nodes, &map, None).expect_err("too deep");
             assert!(matches!(err, HtsError::TooCostly(_)), "{len}: {err}");
         }
     }
@@ -327,6 +364,55 @@ mod tests {
         let tree = nest(nodes, &map);
         assert_eq!(tree.len(), 1);
         assert_eq!(depth(&tree[0]), MAX_HIERARCHY_DEPTH);
+    }
+
+    /// `levels` levels of two concepts, each a child of both concepts of the
+    /// level above: 2 × `levels` concepts, 2^(`levels`+1) − 2 tree nodes.
+    fn ladder(levels: usize) -> (Vec<ExpansionContains>, HashMap<ConceptKey, Vec<ConceptKey>>) {
+        let code = |level: usize, side: char| format!("L{level:02}_{side}");
+        let mut nodes = Vec::new();
+        let mut map: HashMap<ConceptKey, Vec<ConceptKey>> = HashMap::new();
+        for level in 0..levels {
+            for side in ['a', 'b'] {
+                nodes.push(node(&code(level, side)));
+                if level > 0 {
+                    for parent in ['a', 'b'] {
+                        map.entry(key(&code(level - 1, parent)))
+                            .or_default()
+                            .push(key(&code(level, side)));
+                    }
+                }
+            }
+        }
+        (nodes, map)
+    }
+
+    fn count(nodes: &[ExpansionContains]) -> usize {
+        nodes.iter().map(|n| 1 + count(&n.contains)).sum()
+    }
+
+    #[test]
+    fn a_poly_hierarchy_within_the_node_limit_repeats_a_concept_under_each_parent() {
+        let (nodes, map) = ladder(4);
+        let tree = nest_expansion(nodes, &map, Some(30)).expect("30 nodes");
+        assert_eq!(count(&tree), 30);
+    }
+
+    #[test]
+    fn a_poly_hierarchy_past_the_node_limit_is_refused() {
+        let (nodes, map) = ladder(4);
+        let err = nest_expansion(nodes, &map, Some(29)).expect_err("30 nodes, limit 29");
+        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+    }
+
+    #[test]
+    fn an_exponential_poly_hierarchy_is_refused_after_building_only_the_limit() {
+        // 80 concepts whose tree would hold 2^41 − 2 nodes.
+        let (nodes, map) = ladder(40);
+        let started = std::time::Instant::now();
+        let err = nest_expansion(nodes, &map, Some(3500)).expect_err("far past the limit");
+        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     fn edges(pairs: &[(&str, &str)]) -> HashMap<ConceptKey, Vec<ConceptKey>> {

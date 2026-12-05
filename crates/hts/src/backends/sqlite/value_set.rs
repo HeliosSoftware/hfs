@@ -1260,7 +1260,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             }
 
             if want_tree {
-                let tree = build_hierarchical_expansion(&conn, filtered)?;
+                let tree =
+                    build_hierarchical_expansion(&conn, filtered, req.max_expansion_size)?;
                 return Ok(ExpandResponse {
                     total: Some(total),
                     offset: None,
@@ -6359,6 +6360,7 @@ fn find_cs_for_implicit_vs(
 fn build_hierarchical_expansion(
     conn: &Connection,
     flat: Vec<ExpansionContains>,
+    max_nodes: Option<u32>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     if flat.is_empty() {
         return Ok(flat);
@@ -6427,7 +6429,7 @@ fn build_hierarchical_expansion(
         }
     }
 
-    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children)
+    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children, max_nodes)
 }
 
 /// Write computed expansion entries into the `value_set_expansions` cache.
