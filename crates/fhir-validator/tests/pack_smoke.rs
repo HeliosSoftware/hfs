@@ -268,6 +268,40 @@ fn structural_validation_latency_smoke() {
 }
 
 #[test]
+fn r4_vital_signs_category_counts_matching_codes() {
+    let validator = Validator::new(core_registry(FhirVersion::R4));
+    let options = ValidationOptions::default();
+    let slice_errors = |code: &str| {
+        let resource = json!({
+            "resourceType": "Observation",
+            "meta": { "profile": ["http://hl7.org/fhir/StructureDefinition/vitalsigns"] },
+            "status": "final",
+            "category": [{ "coding": [{
+                "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                "code": code
+            }] }],
+            "code": { "coding": [{ "system": "http://loinc.org", "code": "8867-4" }] },
+            "subject": { "reference": "Patient/example" },
+            "effectiveDateTime": "2026-01-01",
+            "valueQuantity": { "value": 70, "unit": "beats/min" }
+        });
+        validator
+            .validate_sync(&resource, &options)
+            .errors
+            .into_iter()
+            .filter(|error| error.kind == ErrorKind::SliceCardinality)
+            .collect::<Vec<_>>()
+    };
+    assert!(slice_errors("vital-signs").is_empty());
+    let errors = slice_errors("exam");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(
+        errors[0].message,
+        "Slice defines the following min cardinality: '1', actual cardinality: '0'"
+    );
+}
+
+#[test]
 fn r4_pack_loads_and_resolves_core_schemas() {
     let registry = core_registry(FhirVersion::R4);
     for name in [
