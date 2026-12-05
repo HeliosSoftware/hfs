@@ -3640,6 +3640,10 @@ async fn build_bulk_submit(
         .with_encrypted_file_fetch_timeout(std::time::Duration::from_secs(
             cfg.encrypted_file_fetch_timeout_secs,
         ))
+        .with_min_stream_rate(
+            cfg.min_stream_bytes_per_sec,
+            std::time::Duration::from_secs(cfg.min_stream_window_secs),
+        )
         .with_trusted_providers(trusted_providers),
     );
 
