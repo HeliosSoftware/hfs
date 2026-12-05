@@ -214,6 +214,7 @@ pub(crate) mod test_support {
 }
 
 // Re-export commonly used types
+pub use audit::record_cross_origin_refusal;
 pub use config::{MultitenancyConfig, ServerConfig, StorageBackendMode, TenantRoutingMode};
 pub use error::{RestError, RestResult};
 pub use middleware::auth::AuthMiddlewareState;

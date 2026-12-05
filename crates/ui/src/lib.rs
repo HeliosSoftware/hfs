@@ -73,6 +73,7 @@ mod tenants;
 mod vd_complete;
 
 pub use bulk_import::set_bulk_submit_trusted_providers;
+pub use cross_site::{CrossSiteRefusal, set_cross_site_refusal_recorder};
 pub use login::{LoginRuntime, SignedIn, set_interactive_login};
 pub use tenants::{register_tenant_purge_export_jobs, register_tenant_purge_output};
 
