@@ -118,5 +118,6 @@ sent to the model (never patient data), cost, and abuse prevention.
 | `HFS_NL_SEARCH_RATE_LIMIT` | `10` | Requests per window, per caller |
 | `HFS_NL_SEARCH_RATE_WINDOW_SECS` | `60` | Rate-limit window (seconds) |
 | `HFS_NL_SEARCH_DAILY_LIMIT` | `200` | Requests per caller per UTC day |
+| `HFS_NL_SEARCH_GLOBAL_DAILY_LIMIT` | `10000` | LLM calls per UTC day for the whole server, across all callers. `0` disables the ceiling |
 | `HFS_NL_SEARCH_MAX_CHARS` | `500` | Maximum input length (characters) |
 | `HFS_RATE_LIMIT_IPV6_PREFIX` | `64` | Prefix length (0–128) an unauthenticated IPv6 client is rate limited by, for natural-language search and bulk-submit status polls; IPv4 clients are limited per address |
