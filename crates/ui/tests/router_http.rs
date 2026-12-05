@@ -3341,6 +3341,36 @@ async fn a_diff_within_its_budgets_carries_no_truncation_notice() {
     assert!(!html.contains("diff__truncated"));
 }
 
+/// A thousand changes under one long key: every row's path names the key, so
+/// the fragment is only bounded if a row cuts what it prints.
+#[tokio::test]
+async fn a_diff_under_a_long_key_does_not_repeat_the_key_in_every_row() {
+    let key = "k".repeat(100_000);
+    let document = |value: u8| {
+        let fields: Vec<String> = (0..1_000)
+            .map(|n| format!("%22a{n}%22%3A{value}"))
+            .collect();
+        format!("%7B%22{key}%22%3A%7B{}%7D%7D", fields.join("%2C"))
+    };
+    let html = diff(&format!(
+        "from={}&to={}&show_metadata=true",
+        document(0),
+        document(1)
+    ))
+    .await;
+
+    assert_eq!(
+        html.matches(r#"class="diff-change diff-change--"#).count(),
+        1_000
+    );
+    assert!(html.contains("/a999</code>"));
+    assert!(
+        html.len() < 2 * 1024 * 1024,
+        "the fragment stays bounded, got {} bytes",
+        html.len()
+    );
+}
+
 /* Resources workspace (#282): the nav submenu + the page that ties the type
  * filter, search, and edit modal together. */
 

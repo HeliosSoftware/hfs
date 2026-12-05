@@ -38,6 +38,12 @@ pub const MAX_DIFF_LINES: usize = 4_000;
 /// that differ in every element yield one operation per element.
 pub const MAX_FIELD_CHANGES: usize = 1_000;
 
+/// Most characters of a path or of a value that one row of the semantic layer
+/// prints. The row budget alone does not bound the output: every change under
+/// one long object key repeats that key in its path, so a thousand rows could
+/// each carry most of the posted document.
+pub const MAX_CHANGE_FIELD_CHARS: usize = 200;
+
 /// One field-level change from the semantic layer.
 pub struct FieldChange {
     /// `add` | `remove` | `replace` | `move` | `copy`
@@ -149,6 +155,28 @@ fn semantic_changes(old: &Value, new: &Value, show_metadata: bool) -> (Vec<Field
     (changes, truncated)
 }
 
+/// At most `max` characters of `text`: its start, then an ellipsis when any
+/// were cut.
+fn clip_end(text: &str, max: usize) -> String {
+    if text.char_indices().nth(max).is_none() {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// At most `max` characters of `text`: an ellipsis when any were cut, then its
+/// end. A JSON pointer is cut from the front because its last segments are
+/// what tell one change from the next.
+fn clip_start(text: &str, max: usize) -> String {
+    if text.char_indices().rev().nth(max).is_none() {
+        return text.to_string();
+    }
+    let tail: Vec<char> = text.chars().rev().take(max.saturating_sub(1)).collect();
+    std::iter::once('…').chain(tail.into_iter().rev()).collect()
+}
+
 /// Turns one RFC 6902 operation into a display row. For a `replace`, the old
 /// value is recovered by resolving the pointer against the previous document —
 /// the patch format itself does not carry it.
@@ -169,45 +197,46 @@ fn render_operation(operation: json_patch::PatchOperation, previous: &Value) -> 
     };
     let plain = |value: &Value| -> String {
         match value {
-            Value::String(text) => text.clone(),
+            Value::String(text) => clip_end(text, MAX_CHANGE_FIELD_CHARS),
             other => one_line(other),
         }
     };
+    let path = |pointer: &str| clip_start(pointer, MAX_CHANGE_FIELD_CHARS);
 
     match operation {
         Add(op) => FieldChange {
             op: "add",
-            path: op.path.to_string(),
+            path: path(op.path.as_str()),
             value: plain(&op.value),
             was: None,
         },
         Remove(op) => FieldChange {
             op: "remove",
-            path: op.path.to_string(),
+            path: path(op.path.as_str()),
             value: String::new(),
             was: previous.pointer(op.path.as_str()).map(plain),
         },
         Replace(op) => FieldChange {
             op: "replace",
-            path: op.path.to_string(),
+            path: path(op.path.as_str()),
             value: plain(&op.value),
             was: previous.pointer(op.path.as_str()).map(plain),
         },
         Move(op) => FieldChange {
             op: "move",
-            path: op.path.to_string(),
-            value: format!("from {}", op.from),
+            path: path(op.path.as_str()),
+            value: format!("from {}", path(op.from.as_str())),
             was: None,
         },
         Copy(op) => FieldChange {
             op: "copy",
-            path: op.path.to_string(),
-            value: format!("from {}", op.from),
+            path: path(op.path.as_str()),
+            value: format!("from {}", path(op.from.as_str())),
             was: None,
         },
         Test(op) => FieldChange {
             op: "test",
-            path: op.path.to_string(),
+            path: path(op.path.as_str()),
             value: plain(&op.value),
             was: None,
         },
@@ -329,6 +358,50 @@ mod tests {
             .map(|line| line.segments.iter().map(|s| s.text.as_str()).collect())
             .unwrap_or_default();
         assert_eq!(last_added.trim(), "1000499");
+    }
+
+    /// Every change under one long key repeats that key in its path: the row
+    /// budget alone would let a thousand rows each carry the whole key.
+    #[test]
+    fn a_change_row_cuts_a_long_path_and_a_long_string() {
+        let key = "k".repeat(10_000);
+        let children = |value: usize| -> Value {
+            let fields: serde_json::Map<String, Value> =
+                (0..50).map(|n| (format!("a{n}"), json!(value))).collect();
+            json!({ key.clone(): fields, "text": "é".repeat(value * 5_000) })
+        };
+        let result = diff(&children(1), &children(2), true);
+
+        assert_eq!(result.changes.len(), 51);
+        for change in &result.changes {
+            assert!(change.path.chars().count() <= MAX_CHANGE_FIELD_CHARS);
+            assert!(change.value.chars().count() <= MAX_CHANGE_FIELD_CHARS);
+            let was = change.was.as_deref().unwrap_or_default();
+            assert!(was.chars().count() <= MAX_CHANGE_FIELD_CHARS);
+        }
+        // The cut keeps the end of a path, which is what tells rows apart.
+        let last = result
+            .changes
+            .iter()
+            .find(|change| change.path.ends_with("/a49"))
+            .expect("the last child's row");
+        assert!(last.path.starts_with('…'));
+        assert_eq!(last.path.chars().count(), MAX_CHANGE_FIELD_CHARS);
+        // A long string keeps its start.
+        let text = result
+            .changes
+            .iter()
+            .find(|change| change.path == "/text")
+            .expect("the string's row");
+        assert!(text.value.starts_with('é') && text.value.ends_with('…'));
+        assert_eq!(text.value.chars().count(), MAX_CHANGE_FIELD_CHARS);
+    }
+
+    #[test]
+    fn a_path_and_a_string_at_the_limit_are_not_cut() {
+        let text = "x".repeat(MAX_CHANGE_FIELD_CHARS);
+        assert_eq!(clip_end(&text, MAX_CHANGE_FIELD_CHARS), text);
+        assert_eq!(clip_start(&text, MAX_CHANGE_FIELD_CHARS), text);
     }
 
     /// The exact scenario the decision doc characterizes: v4 renames a family,
