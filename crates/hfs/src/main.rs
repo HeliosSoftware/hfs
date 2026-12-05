@@ -3595,9 +3595,12 @@ async fn build_bulk_submit(
                 "HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY are set but HFS_BULK_SUBMIT_PROVIDER_TENANTS maps no Data Provider to a tenant: every $bulk-submit kick-off that names an oauthMetadataUrl is refused with 403 until it does (origin=tenant1|tenant2, comma-separated)"
             );
         }
-        if !AuthConfig::from_env().enabled {
+        let auth_enabled = AuthConfig::from_env().enabled;
+        cfg.check_outbound_oauth_auth(auth_enabled)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if !auth_enabled {
             tracing::warn!(
-                "authentication is disabled and $bulk-submit outbound OAuth is configured: any caller can kick off a submission for a tenant mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's providers with its client identity"
+                "HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH is set: authentication is disabled and $bulk-submit outbound OAuth is configured, so any caller can kick off a submission for a tenant mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's providers with its client identity (local development and CI only)"
             );
         }
     } else if !provider_tenants.is_empty() {

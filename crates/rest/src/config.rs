@@ -993,6 +993,13 @@ pub struct BulkSubmitConfig {
     /// and so is the token request; empty maps no provider. See
     /// [`crate::bulk_submit_oauth::ProviderTenants`].
     pub provider_tenants: Vec<String>,
+    /// Lets the outbound client identity (`client_id` and `private_key`) be
+    /// used while authentication is disabled, where the tenant of a request
+    /// is whatever the caller sends and `provider_tenants` confines nothing.
+    /// Off by default, and the server then refuses to start in that
+    /// configuration; for local development and CI. Set with
+    /// `HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH`.
+    pub allow_outbound_oauth_without_auth: bool,
     /// `Retry-After` (seconds) advertised on an in-progress status poll once
     /// ingestion is under way.
     pub retry_after_secs: u64,
@@ -1062,6 +1069,7 @@ impl fmt::Debug for BulkSubmitConfig {
             trusted_providers,
             allow_private_networks,
             provider_tenants,
+            allow_outbound_oauth_without_auth,
             retry_after_secs,
             pre_ingest_retry_after_secs,
             manifest_page_size,
@@ -1117,6 +1125,10 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("trusted_providers", trusted_providers)
             .field("allow_private_networks", allow_private_networks)
             .field("provider_tenants", provider_tenants)
+            .field(
+                "allow_outbound_oauth_without_auth",
+                allow_outbound_oauth_without_auth,
+            )
             .field("retry_after_secs", retry_after_secs)
             .field("pre_ingest_retry_after_secs", pre_ingest_retry_after_secs)
             .field("manifest_page_size", manifest_page_size)
@@ -1172,6 +1184,7 @@ impl Default for BulkSubmitConfig {
             trusted_providers: Vec::new(),
             allow_private_networks: false,
             provider_tenants: Vec::new(),
+            allow_outbound_oauth_without_auth: false,
             retry_after_secs: 120,
             pre_ingest_retry_after_secs: 10,
             manifest_page_size: 1000,
@@ -1208,6 +1221,32 @@ impl BulkSubmitConfig {
     /// provider files with: both `client_id` and `private_key` are set.
     pub fn outbound_oauth_configured(&self) -> bool {
         self.client_id.is_some() && self.private_key.is_some()
+    }
+
+    /// Whether the outbound client identity may be used given whether
+    /// authentication is enabled.
+    ///
+    /// With authentication disabled the tenant of a request is whatever the
+    /// caller sends, so any caller could have HFS fetch from a mapped
+    /// tenant's Data Providers with its identity. That configuration is an
+    /// error naming the opt-in unless `allow_outbound_oauth_without_auth` is
+    /// set. Without an outbound identity there is nothing to refuse.
+    pub fn check_outbound_oauth_auth(&self, auth_enabled: bool) -> Result<(), String> {
+        if !self.outbound_oauth_configured()
+            || auth_enabled
+            || self.allow_outbound_oauth_without_auth
+        {
+            return Ok(());
+        }
+        Err(
+            "HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY are set while \
+             authentication is disabled (HFS_AUTH_ENABLED): any caller could name a tenant \
+             mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's \
+             Data Providers with its client identity. Enable authentication, unset the \
+             outbound identity, or set HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH=true \
+             (local development and CI only)"
+                .to_string(),
+        )
     }
 
     /// The `Retry-After` to advertise while a submission is pre-ingest.
@@ -1379,6 +1418,10 @@ impl BulkSubmitConfig {
                         .collect()
                 })
                 .unwrap_or(d.provider_tenants),
+            allow_outbound_oauth_without_auth: env.flag(
+                "HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH",
+                d.allow_outbound_oauth_without_auth,
+            ),
             retry_after_secs: env.u64("HFS_BULK_SUBMIT_RETRY_AFTER", d.retry_after_secs),
             pre_ingest_retry_after_secs: env.u64(
                 "HFS_BULK_SUBMIT_PRE_INGEST_RETRY_AFTER",
@@ -4484,6 +4527,51 @@ mod tests {
             ..BulkSubmitConfig::default()
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_outbound_oauth_without_auth_needs_the_opt_in() {
+        let outbound = BulkSubmitConfig {
+            client_id: Some("hfs-client".to_string()),
+            private_key: Some("pem".to_string()),
+            provider_tenants: vec!["https://p.example=t1".to_string()],
+            ..BulkSubmitConfig::default()
+        };
+        let err = outbound.check_outbound_oauth_auth(false).unwrap_err();
+        assert!(
+            err.contains("HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH"),
+            "{err}"
+        );
+        assert!(err.contains("authentication is disabled"), "{err}");
+        assert!(outbound.check_outbound_oauth_auth(true).is_ok());
+
+        let opted_in = BulkSubmitConfig {
+            allow_outbound_oauth_without_auth: true,
+            ..outbound
+        };
+        assert!(opted_in.check_outbound_oauth_auth(false).is_ok());
+        assert!(opted_in.check_outbound_oauth_auth(true).is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_without_an_outbound_identity_starts_without_auth() {
+        assert!(
+            BulkSubmitConfig::default()
+                .check_outbound_oauth_auth(false)
+                .is_ok()
+        );
+        for cfg in [
+            BulkSubmitConfig {
+                client_id: Some("hfs-client".to_string()),
+                ..BulkSubmitConfig::default()
+            },
+            BulkSubmitConfig {
+                private_key: Some("pem".to_string()),
+                ..BulkSubmitConfig::default()
+            },
+        ] {
+            assert!(cfg.check_outbound_oauth_auth(false).is_ok());
+        }
     }
 
     #[test]
