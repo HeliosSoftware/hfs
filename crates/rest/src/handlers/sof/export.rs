@@ -347,6 +347,7 @@ where
             principal,
             "$sql-export",
             super::authz::AuditedSubject::inline(body),
+            &[],
             super::authz::view_resource_type(body),
         )
         .await?;
@@ -445,6 +446,7 @@ where
                     principal,
                     "$sql-export",
                     super::authz::AuditedSubject::from(&subject),
+                    &[],
                     super::authz::view_resource_type(&subject.resource),
                 )
                 .await?;
@@ -550,6 +552,7 @@ where
         principal,
         "$sql-export",
         super::authz::AuditedSubject::from(subject),
+        &plan.dependencies,
         super::authz::plan_resource_types(&plan),
     )
     .await?;
