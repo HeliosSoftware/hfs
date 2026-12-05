@@ -620,7 +620,9 @@ link-local (cloud instance metadata included), shared (`100.64.0.0/10`) or
 unspecified address. A URL whose host is such an address is refused before any
 request, a kick-off naming one is `400`, and a host name is resolved through a
 resolver that drops those addresses, so a name that points inward, or rebinds
-to an inward address, has nothing to connect to. Set
+to an inward address, has nothing to connect to. The submitter reads the same
+error for such a name as for one that does not resolve; which name resolved
+inward is in the server log. Set
 `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS=true` for local development and for
 test fixtures or a Data Provider served from `127.0.0.1`; for a provider
 inside your own network, list its origin instead.
