@@ -63,10 +63,20 @@ pub trait TerminologyExpander: Send + Sync {
     /// Expands `value` — the parameter's raw value as the client wrote it,
     /// commas included — for `modifier`, which is `:in`, `:above` or `:below`.
     ///
+    /// `param` names the parameter as the client wrote it, less the modifier:
+    /// the whole chain (`subject.gender`, `subject:Patient.gender`) or `_has`
+    /// key (`_has:Observation:subject:code`, every level of a nested one), for
+    /// the caller's errors, logs and outcome entries.
+    ///
     /// A failed expansion is [`TerminologyExpansion::Dropped`] when the
     /// caller goes on without the filter, or [`TerminologyExpansion::Failed`]
     /// when it wants the search refused.
-    async fn expand(&self, modifier: &SearchModifier, value: &str) -> TerminologyExpansion;
+    async fn expand(
+        &self,
+        param: &str,
+        modifier: &SearchModifier,
+        value: &str,
+    ) -> TerminologyExpansion;
 }
 
 /// Judges each search a chained or `_has` search runs on a resource type
@@ -691,6 +701,7 @@ where
             expander,
             &terminal_types[0],
             terminal_param,
+            &forward_chain_display(param),
             &raw,
             &mut terminal,
         )
@@ -1067,6 +1078,7 @@ where
                 expander,
                 &reverse_chain.source_type,
                 search_param,
+                &format!("{level}{search_param}"),
                 raw_value,
                 &mut terminal,
             )
@@ -1321,15 +1333,19 @@ struct TerminalSearch {
 /// Expands the terminology-backed modifier of `terminal` through `expander`,
 /// turning it into the plain token search a direct `code:in` becomes: the
 /// expansion is parsed like any terminal value. `raw` is the value as the
-/// client wrote it. Returns false when the expander dropped the parameter,
+/// client wrote it; `display` the parameter as the client wrote it, less the
+/// modifier — the whole chain or `_has` key — which the expander is given and
+/// the error names. Returns false when the expander dropped the parameter,
 /// and an error naming the parameter when the expansion failed and the caller
 /// wants the search refused ([`TerminologyExpansion::Failed`]).
+#[allow(clippy::too_many_arguments)]
 async fn expand_terminal<S>(
     storage: &S,
     tenant: &TenantContext,
     expander: &dyn TerminologyExpander,
     resource_type: &str,
     param_name: &str,
+    display: &str,
     raw: &str,
     terminal: &mut TerminalSearch,
 ) -> StorageResult<bool>
@@ -1339,7 +1355,7 @@ where
     let Some(modifier) = terminal.modifier.clone() else {
         return Ok(true);
     };
-    match expander.expand(&modifier, raw).await {
+    match expander.expand(display, &modifier, raw).await {
         TerminologyExpansion::Tokens(tokens) => {
             let reg = storage.search_param_registry(tenant);
             let registry = reg.read();
@@ -1361,7 +1377,7 @@ where
         TerminologyExpansion::Unchanged => Ok(true),
         TerminologyExpansion::Dropped => Ok(false),
         TerminologyExpansion::Failed(reason) => Err(query_error(format!(
-            "terminology expansion failed for '{resource_type}.{param_name}:{modifier}={raw}': {reason}"
+            "terminology expansion failed for '{display}:{modifier}={raw}': {reason}"
         ))),
     }
 }
@@ -3273,6 +3289,7 @@ mod tests {
     struct FakeExpander {
         answer: TerminologyExpansion,
         calls: std::sync::Mutex<Vec<(String, String)>>,
+        params: std::sync::Mutex<Vec<String>>,
     }
 
     impl FakeExpander {
@@ -3280,21 +3297,34 @@ mod tests {
             Self {
                 answer,
                 calls: std::sync::Mutex::new(Vec::new()),
+                params: std::sync::Mutex::new(Vec::new()),
             }
         }
 
+        /// `(modifier, value)` of every call.
         fn calls(&self) -> Vec<(String, String)> {
             self.calls.lock().unwrap().clone()
+        }
+
+        /// The parameter name every call was given, as the client wrote it.
+        fn params(&self) -> Vec<String> {
+            self.params.lock().unwrap().clone()
         }
     }
 
     #[async_trait::async_trait]
     impl TerminologyExpander for FakeExpander {
-        async fn expand(&self, modifier: &SearchModifier, value: &str) -> TerminologyExpansion {
+        async fn expand(
+            &self,
+            param: &str,
+            modifier: &SearchModifier,
+            value: &str,
+        ) -> TerminologyExpansion {
             self.calls
                 .lock()
                 .unwrap()
                 .push((modifier.to_string(), value.to_string()));
+            self.params.lock().unwrap().push(param.to_string());
             self.answer.clone()
         }
     }
@@ -3374,7 +3404,7 @@ mod tests {
             ["p80", "p90", "pf"]
         );
 
-        // Dropped (the caller fails open): the chain no longer constrains.
+        // Dropped (lenient handling): the chain no longer constrains.
         let expander = FakeExpander::new(TerminologyExpansion::Dropped);
         let q = forward_modified(
             "Procedure",
@@ -3419,7 +3449,10 @@ mod tests {
         );
         match run_with(&b, &t, &q, &expander).await {
             Err(StorageError::Search(SearchError::QueryParseError { message })) => {
-                assert!(message.contains("gender:in=http://vs"), "{message}");
+                assert!(
+                    message.contains("'subject:Patient.gender:in=http://vs'"),
+                    "{message}"
+                );
                 assert!(message.contains("too-costly"), "{message}");
             }
             other => panic!("expected a QueryParseError, got {other:?}"),
@@ -3429,7 +3462,10 @@ mod tests {
         let q = has("Patient", "Procedure", "subject", "status:below", "s|c");
         match run_with(&b, &t, &q, &expander).await {
             Err(StorageError::Search(SearchError::QueryParseError { message })) => {
-                assert!(message.contains("status:below=s|c"), "{message}");
+                assert!(
+                    message.contains("'_has:Procedure:subject:status:below=s|c'"),
+                    "{message}"
+                );
                 assert!(message.contains("too-costly"), "{message}");
             }
             other => panic!("expected a QueryParseError, got {other:?}"),
@@ -3449,6 +3485,10 @@ mod tests {
                 ("in".to_string(), "http://vs".to_string()),
                 ("below".to_string(), "s|c".to_string())
             ]
+        );
+        assert_eq!(
+            expander.params(),
+            ["subject:Patient.gender", "_has:Procedure:subject:status"]
         );
 
         // `:not-in` cannot be expanded: unanswerable with a server too, but
@@ -3490,6 +3530,66 @@ mod tests {
             }
         }
         assert_eq!(expander.calls(), vec![]);
+    }
+
+    /// #3466: a failed expansion on the terminal of a nested `_has`, or of a
+    /// chain ending in `_has`, refuses the search naming the whole key when
+    /// the caller wants it refused, and lifts the whole parameter when it goes
+    /// on without the filter.
+    #[tokio::test]
+    async fn failed_and_dropped_expansion_on_nested_and_chain_to_has() {
+        let b = backend();
+        let t = tenant();
+        seed_chain_to_has(&b, &t).await;
+
+        // Patient?_has:Encounter:subject:_has:Observation:encounter:code:in=http://vs
+        let mut nested = SearchQuery::new("Patient");
+        nested.reverse_chains.push(ReverseChainedParameter::nested(
+            "Encounter",
+            "subject",
+            has_terminal("Observation", "encounter", "code:in", "http://vs"),
+        ));
+        // Encounter?patient._has:Observation:subject:code:in=http://vs
+        let chained = chain_to_has(
+            "Encounter",
+            &[("patient", None)],
+            has_terminal("Observation", "subject", "code:in", "http://vs"),
+        );
+        let cases = [
+            (
+                &nested,
+                "_has:Encounter:subject:_has:Observation:encounter:code",
+                SearchQuery::new("Patient"),
+            ),
+            (
+                &chained,
+                "patient._has:Observation:subject:code",
+                SearchQuery::new("Encounter"),
+            ),
+        ];
+        for (query, key, unconstrained) in cases {
+            // Failed: an error naming the whole key and the reason.
+            let expander = FakeExpander::new(TerminologyExpansion::Failed("HTTP 404".into()));
+            match run_with(&b, &t, query, &expander).await {
+                Err(StorageError::Search(SearchError::QueryParseError { message })) => {
+                    assert!(
+                        message.contains(&format!("'{key}:in=http://vs'")),
+                        "{message}"
+                    );
+                    assert!(message.contains("HTTP 404"), "{message}");
+                }
+                other => panic!("expected a QueryParseError for {key}, got {other:?}"),
+            }
+            assert_eq!(expander.params(), [key]);
+
+            // Dropped: the parameter no longer constrains the search.
+            let expander = FakeExpander::new(TerminologyExpansion::Dropped);
+            let ids = run_with(&b, &t, query, &expander).await.unwrap();
+            let all = run_with(&b, &t, &unconstrained, &expander).await.unwrap();
+            assert!(!all.is_empty());
+            assert_eq!(ids, all, "{key}");
+            assert_eq!(expander.params(), [key]);
+        }
     }
 
     /// #1339: an error on the terminal parameter of a nested `_has` names the

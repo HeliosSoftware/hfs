@@ -662,9 +662,14 @@ where
         // not define (`400`), and only then has a valid one expanded — through
         // the same code as a direct parameter's — or, without a terminology
         // server, rejects it as the guard above does a direct one (`501`).
+        // Once the terminology server was found unreachable for a direct
+        // parameter, the chain terminals are dropped without asking it again.
+        let unreachable = terminology_dropped
+            .iter()
+            .any(|d| d.reason == TERMINOLOGY_UNREACHABLE);
         let expander = state
             .terminology_server_url()
-            .map(|ts_url| ChainTerminologyExpander::new(ts_url, strict));
+            .map(|ts_url| ChainTerminologyExpander::new(ts_url, strict, unreachable));
         let hop_guard = chains.guard(fhir_version);
         let options = helios_persistence::search::ChainResolveOptions {
             terminology: expander.as_ref().map(|e| e as &dyn TerminologyExpander),
@@ -1387,24 +1392,34 @@ struct DroppedTerminologyParam {
 /// search exactly as [`expand_terminology_params`] does a direct parameter's —
 /// same requests, same empty-expansion sentinel, same failure policy.
 ///
+/// Errors, logs and outcome entries name the parameter as the client wrote it
+/// (`subject.gender:in`, `_has:Observation:subject:code:in`), as the resolver
+/// passes it in.
+///
 /// When an expansion fails, under `Prefer: handling=strict` it answers
 /// [`TerminologyExpansion::Failed`] and keeps the [`RestError`] the failure
 /// maps to, which the caller returns in place of the resolver's generic error
 /// ([`Self::take_failure`]). Under lenient handling it answers
-/// [`TerminologyExpansion::Dropped`] and records the dropped terminal for the
-/// outcome entry ([`Self::take_dropped`]).
+/// [`TerminologyExpansion::Dropped`] and records the dropped parameter for the
+/// outcome entry ([`Self::take_dropped`]); once the terminology server has
+/// been found unreachable in this request, later terminals are dropped without
+/// asking it again.
 struct ChainTerminologyExpander<'a> {
     ts_url: &'a str,
     strict: bool,
+    unreachable: std::sync::atomic::AtomicBool,
     failure: std::sync::Mutex<Option<RestError>>,
     dropped: std::sync::Mutex<Vec<DroppedTerminologyParam>>,
 }
 
 impl<'a> ChainTerminologyExpander<'a> {
-    fn new(ts_url: &'a str, strict: bool) -> Self {
+    /// `unreachable`: the terminology server was already found unreachable in
+    /// this request (only meaningful under lenient handling).
+    fn new(ts_url: &'a str, strict: bool, unreachable: bool) -> Self {
         Self {
             ts_url,
             strict,
+            unreachable: std::sync::atomic::AtomicBool::new(unreachable),
             failure: std::sync::Mutex::new(None),
             dropped: std::sync::Mutex::new(Vec::new()),
         }
@@ -1426,27 +1441,49 @@ impl<'a> ChainTerminologyExpander<'a> {
 
 #[async_trait::async_trait]
 impl TerminologyExpander for ChainTerminologyExpander<'_> {
-    async fn expand(&self, modifier: &SearchModifier, value: &str) -> TerminologyExpansion {
-        // The direct form of the terminal parameter; its name does not matter.
+    async fn expand(
+        &self,
+        param: &str,
+        modifier: &SearchModifier,
+        value: &str,
+    ) -> TerminologyExpansion {
+        // The resolver never asks for `:not-in` (it rejects it itself).
+        if *modifier == SearchModifier::NotIn {
+            return TerminologyExpansion::Unchanged;
+        }
+        // The direct form of the terminal parameter, for the expansion itself:
+        // its name does not matter, but a chained key would be passed through
+        // untouched. Failures are reported under `display`, the client's key.
         let key = format!("terminal:{modifier}");
+        let display = format!("{param}:{modifier}");
         let pairs = vec![(key.clone(), value.to_string())];
-        match expand_terminology_params(pairs, self.ts_url, self.strict).await {
+        let mut unreachable = self.unreachable.load(std::sync::atomic::Ordering::Relaxed);
+        let expanded = expand_terminology_params_with(
+            pairs,
+            self.ts_url,
+            self.strict,
+            Some(&display),
+            &mut unreachable,
+        )
+        .await;
+        if unreachable {
+            self.unreachable
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        match expanded {
             Ok((pairs, dropped)) => match pairs.into_iter().next() {
                 Some((k, _)) if k == key => TerminologyExpansion::Unchanged,
                 Some((_, tokens)) => TerminologyExpansion::Tokens(tokens),
                 None => {
-                    // The resolver does not tell us the chain's key; name the
-                    // terminal by its modifier and value.
-                    let mut recorded = self.dropped.lock().unwrap_or_else(|p| p.into_inner());
-                    recorded.extend(dropped.into_iter().map(|d| DroppedTerminologyParam {
-                        param: format!("chained or _has parameter ending in :{modifier}={value}"),
-                        reason: d.reason,
-                    }));
+                    // Not expanded and not kept: it was dropped, and recorded.
+                    debug_assert!(!dropped.is_empty());
+                    self.dropped
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .extend(dropped);
                     TerminologyExpansion::Dropped
                 }
             },
-            // `:not-in`, which the resolver rejects itself.
-            Err(RestError::NotImplemented { .. }) => TerminologyExpansion::Unchanged,
             // Only under strict handling: the expansion failed.
             Err(e) => {
                 let reason = e.to_string();
@@ -1460,22 +1497,52 @@ impl TerminologyExpander for ChainTerminologyExpander<'_> {
     }
 }
 
+/// The lenient reason recorded for a parameter whose expansion could not reach
+/// the terminology server, or that was dropped without asking it because an
+/// earlier expansion in the same request could not.
+const TERMINOLOGY_UNREACHABLE: &str = "terminology server unreachable";
+
+/// Whether a terminology server's error response says the expansion is too
+/// large: an OperationOutcome with an issue whose code is `too-costly` (HTS:
+/// expansion over `HTS_MAX_EXPANSION_SIZE`).
+///
+/// The body may be cut short by the terminology client, so when it does not
+/// parse as JSON the exact fragment `"code":"too-costly"` (whitespace allowed
+/// around the colon) is looked for instead. A bare mention of `too-costly` —
+/// say, in a ValueSet URL echoed by a `404` — does not count.
+fn is_too_costly(body: &str) -> bool {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+        return json["issue"].as_array().is_some_and(|issues| {
+            issues
+                .iter()
+                .any(|issue| issue["code"].as_str() == Some("too-costly"))
+        });
+    }
+    body.match_indices("\"code\"").any(|(i, m)| {
+        body[i + m.len()..]
+            .trim_start()
+            .strip_prefix(':')
+            .is_some_and(|rest| rest.trim_start().starts_with("\"too-costly\""))
+    })
+}
+
 /// Maps a failed terminology expansion of `key=value` to the error a strict
 /// search answers with (#3466):
 ///
-/// - the terminology server answered `404` (unknown ValueSet / code system) or
-///   another `4xx` → `400`, the parameter is invalid;
-/// - it answered `422`, or its OperationOutcome says `too-costly` (HTS:
-///   expansion over `HTS_MAX_EXPANSION_SIZE`) → `422`;
-/// - it could not be reached, answered `5xx`, or answered something that is
-///   not an expansion → `503`, the terminology server is unavailable.
+/// | terminology server                              | search answers |
+/// |-------------------------------------------------|----------------|
+/// | OperationOutcome with issue code `too-costly`   | `422`          |
+/// | `422` (too costly, circular ValueSet, …)        | `422`          |
+/// | `401`, `403`, `429` (refused HFS, not the client)| `503`         |
+/// | `404` (unknown ValueSet / code system), other `4xx` | `400`      |
+/// | `501` (operation not supported)                 | `501`          |
+/// | other `5xx`, unreachable, unusable response     | `503`          |
 ///
-/// The terminology server's response body is not echoed to the client.
+/// The terminology server's response body and transport error text are not
+/// echoed to the client; the caller logs them.
 fn expansion_failure_error(key: &str, value: &str, err: &TerminologyError) -> RestError {
     match err {
-        TerminologyError::ServerError { status, body }
-            if *status == 422 || body.contains("too-costly") =>
-        {
+        TerminologyError::ServerError { status, body } if is_too_costly(body) => {
             RestError::UnprocessableEntity {
                 message: format!(
                     "the terminology expansion for search parameter '{key}={value}' is too \
@@ -1484,6 +1551,21 @@ fn expansion_failure_error(key: &str, value: &str, err: &TerminologyError) -> Re
                 ),
             }
         }
+        TerminologyError::ServerError { status: 422, .. } => RestError::UnprocessableEntity {
+            message: format!(
+                "the terminology server could not process the expansion of '{key}={value}' \
+                 (HTTP 422)"
+            ),
+        },
+        TerminologyError::ServerError {
+            status: status @ (401 | 403 | 429),
+            ..
+        } => RestError::ServiceUnavailable {
+            message: format!(
+                "the terminology server refused this server's request to expand search \
+                 parameter '{key}={value}' (HTTP {status})"
+            ),
+        },
         TerminologyError::ServerError { status: 404, .. } => RestError::InvalidParameter {
             param: key.to_string(),
             message: format!(
@@ -1500,22 +1582,28 @@ fn expansion_failure_error(key: &str, value: &str, err: &TerminologyError) -> Re
                 ),
             }
         }
+        TerminologyError::ServerError { status: 501, .. } => RestError::NotImplemented {
+            feature: format!(
+                "the terminology server does not support the expansion of search parameter \
+                 '{key}={value}' (HTTP 501)"
+            ),
+        },
         TerminologyError::ServerError { status, .. } => RestError::ServiceUnavailable {
             message: format!(
                 "the terminology server failed to expand search parameter '{key}={value}' \
                  (HTTP {status})"
             ),
         },
-        TerminologyError::Network(msg) => RestError::ServiceUnavailable {
+        TerminologyError::Network(_) => RestError::ServiceUnavailable {
             message: format!(
                 "the terminology server could not be reached to expand search parameter \
-                 '{key}={value}': {msg}"
+                 '{key}={value}'"
             ),
         },
-        TerminologyError::Parse(msg) => RestError::ServiceUnavailable {
+        TerminologyError::Parse(_) => RestError::ServiceUnavailable {
             message: format!(
                 "the terminology server answered the expansion of search parameter \
-                 '{key}={value}' with an unusable response: {msg}"
+                 '{key}={value}' with an unusable response"
             ),
         },
     }
@@ -1525,13 +1613,13 @@ fn expansion_failure_error(key: &str, value: &str, err: &TerminologyError) -> Re
 /// entry. The terminology server's response body is not included.
 fn expansion_failure_reason(err: &TerminologyError) -> String {
     match err {
-        TerminologyError::ServerError { status, body } if body.contains("too-costly") => {
+        TerminologyError::ServerError { status, body } if is_too_costly(body) => {
             format!("expansion too large: too-costly, terminology server HTTP {status}")
         }
         TerminologyError::ServerError { status, .. } => {
             format!("terminology server returned HTTP {status}")
         }
-        TerminologyError::Network(_) => "terminology server unreachable".to_string(),
+        TerminologyError::Network(_) => TERMINOLOGY_UNREACHABLE.to_string(),
         TerminologyError::Parse(_) => "unusable terminology server response".to_string(),
     }
 }
@@ -1611,22 +1699,62 @@ fn handle_expansion_failure(
 /// - under `Prefer: handling=strict` (`strict`), the search fails with the
 ///   error [`expansion_failure_error`] maps the failure to — `400` for an
 ///   unknown ValueSet, `422` for a too-costly expansion, `503` when the
-///   terminology server is unreachable or fails;
+///   terminology server is unreachable, fails or refuses this server, `501`
+///   when it does not support the operation;
 /// - under lenient handling, the parameter is dropped, the search continues
 ///   without that filter, and the dropped parameter is returned alongside the
-///   rewritten pairs so the caller can report it in an outcome entry.
+///   rewritten pairs so the caller can report it in an outcome entry. Once
+///   the terminology server proves unreachable, the remaining terminology-backed
+///   parameters are dropped the same way without asking it again.
 async fn expand_terminology_params(
     pairs: Vec<(String, String)>,
     ts_url: &str,
     strict: bool,
+) -> Result<(Vec<(String, String)>, Vec<DroppedTerminologyParam>), RestError> {
+    let mut unreachable = false;
+    expand_terminology_params_with(pairs, ts_url, strict, None, &mut unreachable).await
+}
+
+/// [`expand_terminology_params`], with two knobs for
+/// [`ChainTerminologyExpander`]:
+///
+/// - `display`, when set, is the name a failure is reported under — in the
+///   error, the log and the dropped entry — in place of the pair's own key
+///   (the chain expander passes a single synthetic `terminal:in` pair, and the
+///   client's key here);
+/// - `unreachable` says whether the terminology server was already found
+///   unreachable in this request, and is set when it is found so here. While
+///   it is set, under lenient handling, terminology-backed parameters are
+///   dropped without a request. (Under strict handling the first failure
+///   already ended the request.)
+async fn expand_terminology_params_with(
+    pairs: Vec<(String, String)>,
+    ts_url: &str,
+    strict: bool,
+    display: Option<&str>,
+    unreachable: &mut bool,
 ) -> Result<(Vec<(String, String)>, Vec<DroppedTerminologyParam>), RestError> {
     let client = TerminologyServiceClient::new(ts_url.to_string());
     let mut result: Vec<(String, String)> = Vec::with_capacity(pairs.len());
     let mut dropped: Vec<DroppedTerminologyParam> = Vec::new();
 
     for (key, value) in pairs {
+        let needs_terminology = key.ends_with(":in")
+            || ((key.ends_with(":below") || key.ends_with(":above")) && value.contains('|'));
         if is_chained_key(&key) {
             result.push((key, value));
+        } else if *unreachable && !strict && needs_terminology {
+            let name = display.unwrap_or(&key);
+            warn!(
+                param = %name,
+                value = %value,
+                "Terminology server unreachable earlier in this request; dropping the \
+                 parameter without asking it (lenient handling)"
+            );
+            dropped.push(DroppedTerminologyParam {
+                param: format!("{name}={value}"),
+                reason: TERMINOLOGY_UNREACHABLE.to_string(),
+            });
         } else if let Some(param_name) = key.strip_suffix(":in") {
             // Expand the ValueSet and join codes with commas for OR token search.
             match client.expand_value_set(&value).await {
@@ -1655,7 +1783,16 @@ async fn expand_terminology_params(
                     );
                     result.push((param_name.to_string(), HTS_EMPTY_EXPANSION.to_string()));
                 }
-                Err(e) => handle_expansion_failure(&key, &value, &e, strict, &mut dropped)?,
+                Err(e) => {
+                    *unreachable |= matches!(e, TerminologyError::Network(_));
+                    handle_expansion_failure(
+                        display.unwrap_or(&key),
+                        &value,
+                        &e,
+                        strict,
+                        &mut dropped,
+                    )?
+                }
             }
         } else if let Some(param_name) = key.strip_suffix(":not-in") {
             // :not-in requires negated value-set filtering which the current
@@ -1690,7 +1827,14 @@ async fn expand_terminology_params(
                 )
                 .await
                 {
-                    handle_expansion_failure(&key, &value, &e, strict, &mut dropped)?;
+                    *unreachable |= matches!(e, TerminologyError::Network(_));
+                    handle_expansion_failure(
+                        display.unwrap_or(&key),
+                        &value,
+                        &e,
+                        strict,
+                        &mut dropped,
+                    )?;
                 }
             } else {
                 result.push((key, value));
@@ -2110,35 +2254,84 @@ mod tests {
             body: body.to_string(),
         };
         let map = |e: TerminologyError| expansion_failure_error("code:in", "http://vs", &e);
+        let too_costly = r#"{"resourceType":"OperationOutcome","issue":[{"code":"too-costly"}]}"#;
+        let processing = r#"{"resourceType":"OperationOutcome","issue":[{"code":"processing"}]}"#;
 
+        // Unknown ValueSet and other client errors: the parameter is invalid.
+        for status in [400, 404, 410] {
+            assert!(
+                matches!(
+                    map(server(status, "{}")),
+                    RestError::InvalidParameter { ref param, .. } if param == "code:in"
+                ),
+                "{status}"
+            );
+        }
+        // A 404 whose body mentions a URL containing "too-costly" but whose
+        // issue code is not-found is still an unknown ValueSet.
+        let not_found = r#"{"resourceType":"OperationOutcome","issue":[{"code":"not-found",
+            "diagnostics":"ValueSet http://example.org/too-costly not found"}]}"#;
         assert!(matches!(
-            map(server(404, "{}")),
-            RestError::InvalidParameter { ref param, .. } if param == "code:in"
-        ));
-        assert!(matches!(
-            map(server(400, "{}")),
+            map(server(404, not_found)),
             RestError::InvalidParameter { .. }
         ));
+        assert!(!is_too_costly(not_found));
+
+        // Too costly: by issue code on any status, …
+        for status in [400, 422] {
+            let RestError::UnprocessableEntity { message } = map(server(status, too_costly)) else {
+                panic!("{status}: expected a 422")
+            };
+            assert!(message.contains("too large"), "{message}");
+        }
+        // … also when the body was cut short before it parses.
+        let truncated =
+            r#"{"resourceType":"OperationOutcome","issue":[{"code": "too-costly","diagn"#;
+        assert!(is_too_costly(truncated));
         assert!(matches!(
-            map(server(422, "{}")),
+            map(server(400, truncated)),
             RestError::UnprocessableEntity { .. }
         ));
-        // A too-costly OperationOutcome on another status is still too costly.
+        // Any other 422 (a circular ValueSet, …) is a 422 that does not claim
+        // the expansion is too large.
+        for body in ["{}", processing] {
+            let RestError::UnprocessableEntity { message } = map(server(422, body)) else {
+                panic!("expected a 422")
+            };
+            assert!(!message.contains("too large"), "{message}");
+            assert!(message.contains("could not process"), "{message}");
+        }
+        assert_eq!(
+            expansion_failure_reason(&server(422, processing)),
+            "terminology server returned HTTP 422"
+        );
+        assert!(expansion_failure_reason(&server(422, too_costly)).contains("too-costly"));
+
+        // The terminology server refusing this server is not the client's fault.
+        for status in [401, 403, 429] {
+            assert!(
+                matches!(
+                    map(server(status, "{}")),
+                    RestError::ServiceUnavailable { .. }
+                ),
+                "{status}"
+            );
+        }
+        // Not supported by the terminology server.
         assert!(matches!(
-            map(server(
-                400,
-                r#"{"resourceType":"OperationOutcome","issue":[{"code":"too-costly"}]}"#
-            )),
-            RestError::UnprocessableEntity { .. }
+            map(server(501, "{}")),
+            RestError::NotImplemented { .. }
         ));
-        assert!(matches!(
-            map(server(500, "{}")),
-            RestError::ServiceUnavailable { .. }
-        ));
-        assert!(matches!(
-            map(server(502, "{}")),
-            RestError::ServiceUnavailable { .. }
-        ));
+        // Other server errors, unreachable, unusable answer.
+        for status in [500, 502, 503] {
+            assert!(
+                matches!(
+                    map(server(status, "{}")),
+                    RestError::ServiceUnavailable { .. }
+                ),
+                "{status}"
+            );
+        }
         assert!(matches!(
             map(TerminologyError::Network("refused".into())),
             RestError::ServiceUnavailable { .. }
@@ -2147,11 +2340,134 @@ mod tests {
             map(TerminologyError::Parse("no expansion".into())),
             RestError::ServiceUnavailable { .. }
         ));
-        // The terminology server's body is never echoed to the client.
+
+        // Neither the terminology server's body nor the transport error text
+        // is echoed to the client.
         let RestError::ServiceUnavailable { message } = map(server(500, "secret-body")) else {
             unreachable!()
         };
         assert!(!message.contains("secret-body"), "{message}");
+        for e in [
+            TerminologyError::Network("connect 10.0.0.7:8081 refused".into()),
+            TerminologyError::Parse("secret-parse-detail".into()),
+        ] {
+            let RestError::ServiceUnavailable { message } = map(e) else {
+                unreachable!()
+            };
+            assert!(!message.contains("10.0.0.7"), "{message}");
+            assert!(!message.contains("secret-parse-detail"), "{message}");
+        }
+    }
+
+    /// #3466: under lenient handling, once the terminology server proves
+    /// unreachable the remaining terminology-backed parameters are dropped
+    /// without asking it again, and every one is reported.
+    #[tokio::test]
+    async fn test_expand_terminology_params_lenient_unreachable_drops_the_rest() {
+        let params = vec![
+            ("code:in".to_string(), "http://example.org/vs1".to_string()),
+            ("status".to_string(), "final".to_string()),
+            (
+                "category:in".to_string(),
+                "http://example.org/vs2".to_string(),
+            ),
+            (
+                "code:below".to_string(),
+                "http://snomed.info/sct|73211009".to_string(),
+            ),
+        ];
+
+        let (result, dropped) = expand_terminology_params(params, "http://127.0.0.1:19999", false)
+            .await
+            .unwrap();
+
+        assert_eq!(result, [("status".to_string(), "final".to_string())]);
+        let names: Vec<&str> = dropped.iter().map(|d| d.param.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "code:in=http://example.org/vs1",
+                "category:in=http://example.org/vs2",
+                "code:below=http://snomed.info/sct|73211009",
+            ]
+        );
+        assert!(dropped.iter().all(|d| d.reason == TERMINOLOGY_UNREACHABLE));
+
+        // Already known unreachable: nothing is asked, everything is dropped.
+        let mut unreachable = true;
+        let (result, dropped) = expand_terminology_params_with(
+            vec![("code:in".to_string(), "http://vs".to_string())],
+            "http://127.0.0.1:19999",
+            false,
+            Some("subject.code:in"),
+            &mut unreachable,
+        )
+        .await
+        .unwrap();
+        assert!(result.is_empty());
+        assert_eq!(dropped[0].param, "subject.code:in=http://vs");
+    }
+
+    /// #3466: the chain expander reports a failure under the client's key —
+    /// `subject.gender:in`, `_has:Observation:subject:code:in` — never the
+    /// synthetic `terminal:` key it expands under.
+    #[tokio::test]
+    async fn test_chain_expander_names_the_client_key() {
+        // Strict: the error names the client's key.
+        let expander = ChainTerminologyExpander::new("http://127.0.0.1:19999", true, false);
+        let answer = expander
+            .expand("subject.gender", &SearchModifier::In, "http://vs")
+            .await;
+        let TerminologyExpansion::Failed(reason) = answer else {
+            panic!("expected Failed, got {answer:?}")
+        };
+        assert!(reason.contains("'subject.gender:in=http://vs'"), "{reason}");
+        assert!(!reason.contains("terminal:"), "{reason}");
+        let failure = expander.take_failure().expect("the strict error");
+        let RestError::ServiceUnavailable { message } = failure else {
+            panic!("expected a 503, got {failure:?}")
+        };
+        assert!(
+            message.contains("'subject.gender:in=http://vs'"),
+            "{message}"
+        );
+
+        // Lenient: the dropped entry names it too, and a second terminal is
+        // dropped without asking the unreachable server again.
+        let expander = ChainTerminologyExpander::new("http://127.0.0.1:19999", false, false);
+        for param in ["_has:Observation:subject:code", "subject.gender"] {
+            assert_eq!(
+                expander
+                    .expand(param, &SearchModifier::In, "http://vs")
+                    .await,
+                TerminologyExpansion::Dropped
+            );
+        }
+        let dropped = expander.take_dropped();
+        let names: Vec<&str> = dropped.iter().map(|d| d.param.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "_has:Observation:subject:code:in=http://vs",
+                "subject.gender:in=http://vs"
+            ]
+        );
+        assert!(dropped.iter().all(|d| d.reason == TERMINOLOGY_UNREACHABLE));
+        assert!(expander.take_failure().is_none());
+    }
+
+    /// A strict `400` from the chain expander names the client's key as the
+    /// invalid parameter (checked on the mapping the expander uses).
+    #[test]
+    fn test_invalid_parameter_from_chain_key() {
+        let e = TerminologyError::ServerError {
+            status: 404,
+            body: "{}".into(),
+        };
+        assert!(matches!(
+            expansion_failure_error("subject.gender:in", "http://vs", &e),
+            RestError::InvalidParameter { ref param, .. } if param == "subject.gender:in"
+        ));
     }
 
     /// The lenient outcome entry names each dropped parameter and its reason,

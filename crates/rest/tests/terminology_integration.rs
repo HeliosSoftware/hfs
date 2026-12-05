@@ -765,7 +765,7 @@ async fn test_chained_terminology_modifier_is_checked_against_the_terminal_type(
 }
 
 /// When the terminology server is unreachable, under lenient handling a
-/// chained `:in` fails open as a direct one does: the chained parameter is
+/// chained `:in` is handled as a direct one is: the chained parameter is
 /// dropped, the search goes on without it, and an outcome entry reports it.
 #[tokio::test]
 async fn test_chained_in_modifier_fails_open_on_hts_unavailable() {

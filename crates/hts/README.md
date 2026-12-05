@@ -2,7 +2,7 @@
 
 A FHIR Terminology Server built in Rust, implementing the [HL7 FHIR Terminology Service](http://hl7.org/fhir/terminology-service.html) specification. HTS runs as a standalone binary and can be wired into any of the other Helios Software binaries via a single environment variable:
 
-- [HFS](../hfs/README.md) - `HFS_TERMINOLOGY_SERVER` enables `:in`/`:not-in` search modifiers and FHIRPath `memberOf()`/`subsumes()` ([details](../hfs/README.md#configuration))
+- [HFS](../hfs/README.md) - `HFS_TERMINOLOGY_SERVER` enables the `:in` and token `:below`/`:above` search modifiers (`:not-in` is not implemented) and FHIRPath `memberOf()`/`subsumes()` ([details](../hfs/README.md#configuration))
 - [FHIRPath CLI and Server](../fhirpath/README.md) - `FHIRPATH_TERMINOLOGY_SERVER` powers terminology-aware FHIRPath evaluation ([details](../fhirpath/README.md#terminology-service-integration))
 - [SOF CLI and Server](../sof/README.md) - `SOF_TERMINOLOGY_SERVER` enables FHIRPath terminology functions inside ViewDefinitions ([details](../sof/README.md#configuration))
 
@@ -877,7 +877,7 @@ HFS propagates the URL to its embedded FHIRPath engine as `FHIRPATH_TERMINOLOGY_
 
 Without `HFS_TERMINOLOGY_SERVER`, these features fail with a clear error naming the variable to set — the search modifiers return `501 Not Implemented`, and the FHIRPath functions raise an evaluation error. They deliberately do not fall back to a public terminology server or to a silent `false`, because both would send codes to a server the operator never chose, or quietly produce wrong answers.
 
-When HTS is set but a search expansion fails — the ValueSet is unknown, the expansion is over `HTS_MAX_EXPANSION_SIZE` (HTS answers `422` with issue code `too-costly`), or HTS cannot be reached — HFS answers according to the request's `Prefer: handling` (#3466). With `Prefer: handling=strict` the search fails with an OperationOutcome: `400` for an unknown ValueSet or another `4xx` from HTS, `422` for an expansion that is too costly, `503` when HTS is unreachable or answers `5xx`. Without it the parameter is dropped and the searchset Bundle reports it in a `search.mode = outcome` warning entry (left out of a `_summary=count` answer, so count with `handling=strict` when an over-count matters). An expansion with no codes is not a failure: the parameter then matches nothing. See [helios-rest](../rest/README.md) for the full search behavior.
+When HTS is set but a search expansion fails, HFS answers according to the request's `Prefer: handling` (#3466); a search entry in a batch or transaction Bundle follows the Bundle request's. With `Prefer: handling=strict` the search fails with an OperationOutcome: `400` when HTS answers `404` (unknown ValueSet) or another `4xx`, `422` when it answers `422` (an expansion above `HTS_MAX_EXPANSION_SIZE`, default 3500, with issue code `too-costly`, or for example a circular ValueSet reference), `501` when it answers `501`, and `503` (with `Retry-After`) when HTS cannot be reached, answers `401`, `403`, `429` or another `5xx`, or answers something that is not an expansion. Under lenient handling (the default) the parameter is dropped and the first searchset page reports it in a `search.mode = outcome` warning entry; a `_summary=count` answer has no entries to carry it, so count with `handling=strict` when an over-count matters. An expansion with no codes is not a failure: the parameter then matches nothing. See [helios-rest](../rest/README.md) for the full search behavior, including chained and `_has` parameters.
 
 ## Terminology Support
 
