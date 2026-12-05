@@ -47,6 +47,13 @@ pub fn extract_parameter_array(body: &Value) -> Result<Vec<Value>, HtsError> {
 /// `valueCodeableConcept` or `part`.
 pub const MAX_SCALAR_PARAM_BYTES: usize = 8 * 1024;
 
+/// Longest VCL implicit value set URL a `url` parameter may carry, in bytes.
+///
+/// The expression inside is bounded by [`crate::vcl::MAX_EXPRESSION_LEN`]
+/// once it is percent-decoded; percent-encoding makes the URL at most three
+/// times as long, plus the base URL and `?v1=`.
+pub const MAX_VCL_URL_BYTES: usize = 3 * crate::vcl::MAX_EXPRESSION_LEN + 64;
+
 /// Refuse a parameter list in which any scalar is longer than
 /// [`MAX_SCALAR_PARAM_BYTES`].
 ///
@@ -59,6 +66,24 @@ pub const MAX_SCALAR_PARAM_BYTES: usize = 8 * 1024;
 ///
 /// Returns [`HtsError::InvalidRequest`] naming the first offending parameter.
 pub fn ensure_scalar_params_within_limit(params: &[Value]) -> Result<(), HtsError> {
+    check_scalar_params(params, false)
+}
+
+/// [`ensure_scalar_params_within_limit`] for the operations that accept a VCL
+/// implicit value set URL (`ValueSet/$expand`, `ValueSet/$validate-code`,
+/// `ValueSet/$batch-validate-code`): the value of a `url` parameter that is a
+/// VCL URL may be up to [`MAX_VCL_URL_BYTES`] long, so that an expression of
+/// [`crate::vcl::MAX_EXPRESSION_LEN`] bytes still reaches the VCL parser.
+/// Every other scalar keeps the [`MAX_SCALAR_PARAM_BYTES`] limit.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::InvalidRequest`] naming the first offending parameter.
+pub fn ensure_value_set_scalar_params_within_limit(params: &[Value]) -> Result<(), HtsError> {
+    check_scalar_params(params, true)
+}
+
+fn check_scalar_params(params: &[Value], allow_vcl_url: bool) -> Result<(), HtsError> {
     for (index, param) in params.iter().enumerate() {
         let name = param.get("name").and_then(|v| v.as_str());
         if name.is_some_and(|n| n.len() > MAX_SCALAR_PARAM_BYTES) {
@@ -66,20 +91,44 @@ pub fn ensure_scalar_params_within_limit(params: &[Value]) -> Result<(), HtsErro
                 "The name of parameter {index} is longer than {MAX_SCALAR_PARAM_BYTES} bytes"
             )));
         }
-        if has_oversized_scalar(param) {
+        let exceeded = match name {
+            Some("url") if allow_vcl_url => vcl_url_param_exceeded_limit(param),
+            _ => None,
+        }
+        .unwrap_or_else(|| has_oversized_scalar(param).then_some(MAX_SCALAR_PARAM_BYTES));
+        if let Some(limit) = exceeded {
             return Err(HtsError::InvalidRequest(match name {
-                Some(name) => format!(
-                    "Parameter '{name}' carries a value longer than \
-                     {MAX_SCALAR_PARAM_BYTES} bytes"
-                ),
-                None => format!(
-                    "Parameter {index} carries a value longer than \
-                     {MAX_SCALAR_PARAM_BYTES} bytes"
-                ),
+                Some(name) => {
+                    format!("Parameter '{name}' carries a value longer than {limit} bytes")
+                }
+                None => format!("Parameter {index} carries a value longer than {limit} bytes"),
             }));
         }
     }
     Ok(())
+}
+
+/// For a `url` parameter whose value is a VCL implicit value set URL: the
+/// limit it exceeds, if any. The URL itself may be [`MAX_VCL_URL_BYTES`]
+/// long; everything else in the parameter keeps [`MAX_SCALAR_PARAM_BYTES`].
+/// `None` when the parameter carries no VCL URL, so the ordinary limit
+/// applies to all of it.
+fn vcl_url_param_exceeded_limit(param: &Value) -> Option<Option<usize>> {
+    let map = param.as_object()?;
+    let (url_key, url) = map.iter().find_map(|(key, value)| {
+        let url = value.as_str()?;
+        (key.starts_with("value") && crate::vcl::is_vcl_url(url)).then_some((key, url))
+    })?;
+    let rest_is_oversized = map.iter().any(|(key, child)| {
+        key != url_key && (key.len() > MAX_SCALAR_PARAM_BYTES || has_oversized_scalar(child))
+    });
+    Some(if rest_is_oversized {
+        Some(MAX_SCALAR_PARAM_BYTES)
+    } else if url.len() > MAX_VCL_URL_BYTES {
+        Some(MAX_VCL_URL_BYTES)
+    } else {
+        None
+    })
 }
 
 fn has_oversized_scalar(value: &Value) -> bool {
@@ -667,6 +716,55 @@ mod tests {
             "resource": {"resourceType": "Coding", "system": "http://example.org", "code": too_long()}
         })];
         assert!(rejection(&params).contains("'coding'"));
+    }
+
+    fn vcl_url(len: usize) -> String {
+        let prefix = format!("{}?v1=", crate::vcl::VCL_URL_PREFIX);
+        format!("{prefix}{}", "a".repeat(len - prefix.len()))
+    }
+
+    #[test]
+    fn value_set_limit_lets_a_vcl_url_up_to_its_own_limit_through() {
+        let at_limit = vec![json!({"name": "url", "valueUri": vcl_url(MAX_VCL_URL_BYTES)})];
+        assert!(ensure_value_set_scalar_params_within_limit(&at_limit).is_ok());
+        // The other operations keep the ordinary limit for the same value.
+        assert!(rejection(&at_limit).contains("'url'"));
+
+        let over = vec![json!({"name": "url", "valueUri": vcl_url(MAX_VCL_URL_BYTES + 1)})];
+        let message = match ensure_value_set_scalar_params_within_limit(&over) {
+            Err(HtsError::InvalidRequest(message)) => message,
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        };
+        assert!(
+            message.contains(&MAX_VCL_URL_BYTES.to_string()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn value_set_limit_exempts_only_the_vcl_url_itself() {
+        let refused = |params: Vec<Value>| {
+            assert!(
+                ensure_value_set_scalar_params_within_limit(&params).is_err(),
+                "{}",
+                params[0]["name"]
+            );
+        };
+        // A `url` that is not a VCL URL.
+        refused(vec![json!({"name": "url", "valueUri": too_long()})]);
+        // A VCL URL in a parameter that is not `url`.
+        refused(vec![json!({"name": "system", "valueUri": vcl_url(9000)})]);
+        // Another long string beside the VCL URL.
+        refused(vec![json!({
+            "name": "url",
+            "valueUri": vcl_url(9000),
+            "extension": [{"url": "http://example.org", "valueString": too_long()}]
+        })]);
+        // Other parameters of the same request.
+        refused(vec![
+            json!({"name": "url", "valueUri": vcl_url(9000)}),
+            json!({"name": "filter", "valueString": too_long()}),
+        ]);
     }
 
     #[test]

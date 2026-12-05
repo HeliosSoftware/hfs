@@ -7,7 +7,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{TestApp, bundles};
-use helios_hts::operations::params::MAX_SCALAR_PARAM_BYTES;
+use helios_hts::operations::params::{MAX_SCALAR_PARAM_BYTES, MAX_VCL_URL_BYTES};
 use serde_json::{Value, json};
 
 fn too_long() -> String {
@@ -319,4 +319,117 @@ async fn batch_validate_refuses_a_top_level_scalar_and_reports_an_item_scalar() 
     let item = &body["parameter"][0]["resource"];
     assert_eq!(item["resourceType"], "OperationOutcome", "{body}");
     assert_eq!(item["issue"][0]["code"], "invalid", "{body}");
+}
+
+/// A VCL implicit value set URL whose expression is `terms` copies of
+/// `(anatomy)arm`, percent-encoded.
+fn vcl_url(terms: usize) -> String {
+    let expression = vec![format!("({})arm", bundles::ANATOMY_CS_URL); terms].join(",");
+    let encoded: String = expression
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("http://fhir.org/VCL?v1={encoded}")
+}
+
+#[tokio::test]
+async fn a_vcl_url_longer_than_the_scalar_limit_is_still_evaluated() {
+    let app = seeded_app().await;
+    // About 58 KiB of expression: under the VCL parser's 64 KiB limit, far
+    // over the scalar limit once percent-encoded.
+    let url = vcl_url(2000);
+    assert!(url.len() > 10 * MAX_SCALAR_PARAM_BYTES && url.len() <= MAX_VCL_URL_BYTES);
+
+    let (status, body) = app
+        .post_fhir(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": url}])),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["expansion"]["contains"][0]["code"], "arm", "{body}");
+
+    let (status, body) = app
+        .post_fhir(
+            "/ValueSet/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": url},
+                {"name": "system", "valueUri": bundles::ANATOMY_CS_URL},
+                {"name": "code", "valueCode": "arm"}
+            ])),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let result = body["parameter"]
+        .as_array()
+        .and_then(|p| p.iter().find(|p| p["name"] == "result"));
+    assert_eq!(
+        result.map(|p| &p["valueBoolean"]),
+        Some(&json!(true)),
+        "{body}"
+    );
+
+    let (status, body) = app
+        .post_fhir(
+            "/ValueSet/$batch-validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": url},
+                {"name": "validation", "resource": {
+                    "resourceType": "Parameters",
+                    "parameter": [
+                        {"name": "system", "valueUri": bundles::ANATOMY_CS_URL},
+                        {"name": "code", "valueCode": "arm"}
+                    ]
+                }}
+            ])),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["parameter"][0]["resource"]["resourceType"], "Parameters",
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn the_vcl_url_exemption_is_bounded_and_covers_nothing_else() {
+    let app = seeded_app().await;
+    let prefix = "http://fhir.org/VCL?v1=";
+
+    // Longer than any percent-encoded expression the VCL parser would accept.
+    let too_long_vcl = format!("{prefix}{}", "a".repeat(MAX_VCL_URL_BYTES));
+    let (status, body) = app
+        .post_fhir(
+            "/ValueSet/$expand",
+            parameters(json!([{"name": "url", "valueUri": too_long_vcl}])),
+        )
+        .await;
+    assert_refused(status, &body, "url", "POST /ValueSet/$expand (VCL url)");
+
+    // Another parameter of a VCL request keeps the scalar limit.
+    let (status, body) = app
+        .post_fhir(
+            "/ValueSet/$expand",
+            parameters(json!([
+                {"name": "url", "valueUri": vcl_url(300)},
+                {"name": "filter", "valueString": too_long()}
+            ])),
+        )
+        .await;
+    assert_refused(status, &body, "filter", "POST /ValueSet/$expand (filter)");
+
+    // The operations that do not take a VCL URL keep the scalar limit for it.
+    let (status, body) = app
+        .post_fhir(
+            "/CodeSystem/$validate-code",
+            parameters(json!([
+                {"name": "url", "valueUri": vcl_url(300)},
+                {"name": "code", "valueCode": "arm"}
+            ])),
+        )
+        .await;
+    assert_refused(status, &body, "url", "POST /CodeSystem/$validate-code");
 }

@@ -4149,7 +4149,7 @@ async fn process_vs_validate_code_selected<B: TerminologyBackend>(
     params: Vec<Value>,
     instance: Option<&Value>,
 ) -> Result<Value, HtsError> {
-    super::params::ensure_scalar_params_within_limit(&params)?;
+    super::params::ensure_value_set_scalar_params_within_limit(&params)?;
     // ── Handler-level response cache (VS path) ───────────────────────────────
     // The VS validate-code handler is dominated by pre-call helpers that hit
     // the DB even when no work is needed:
