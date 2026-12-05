@@ -40,6 +40,7 @@ pub async fn closure_handler<B: TerminologyBackend>(
     Json(body): Json<Value>,
 ) -> Result<Response, HtsError> {
     let params = extract_parameter_array(&body)?;
+    super::params::ensure_scalar_params_within_limit(&params)?;
 
     // `name` is required.
     let name = params

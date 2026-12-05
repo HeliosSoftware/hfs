@@ -5,7 +5,6 @@ use std::collections::HashMap;
 // Trait for version-specific resource loading
 pub trait TestResourceLoader {
     fn load_resource(&self, filename: &str) -> Result<EvaluationContext, String>;
-    fn get_fhir_version(&self) -> &str;
 }
 
 // Common context setup utilities
