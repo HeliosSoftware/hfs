@@ -921,6 +921,24 @@ pub struct BulkSubmitConfig {
     /// ciphertext. Unencrypted NDJSON streams and has no ceiling. Set with
     /// `HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES`.
     pub max_encrypted_file_bytes: u64,
+    /// Floor, in wire bytes per second, on the average rate of a streamed
+    /// (unencrypted) input file. The idle read timeout cannot end a body
+    /// that keeps producing a little; a file whose origin averages below
+    /// this over a window fails and is not fetched again. `0` sets no
+    /// floor. Set with `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC`.
+    pub min_stream_bytes_per_sec: u64,
+    /// Seconds spent waiting on the origin over which
+    /// [`Self::min_stream_bytes_per_sec`] is averaged. Set with
+    /// `HFS_BULK_SUBMIT_MIN_STREAM_WINDOW`.
+    pub min_stream_window_secs: u64,
+    /// Memory, in bytes, that the JWE-encrypted input files being downloaded,
+    /// decrypted or read may hold together across every worker of the
+    /// process. A file is charged four times its size, waits while the
+    /// charge is not free, and releases it when it has been read. `0`, the
+    /// default, is four times `max_encrypted_file_bytes`: room for one file
+    /// at the ceiling. Set with
+    /// `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES`.
+    pub encrypted_memory_budget_bytes: u64,
     /// Leave an existing resource untouched when a submitted resource is
     /// identical to it (ignoring `meta.versionId`/`meta.lastUpdated`), so
     /// replaying a manifest writes no new versions (#1127). Off by default.
@@ -1044,6 +1062,9 @@ impl fmt::Debug for BulkSubmitConfig {
             encrypted_file_fetch_timeout_secs,
             max_manifest_bytes,
             max_encrypted_file_bytes,
+            min_stream_bytes_per_sec,
+            min_stream_window_secs,
+            encrypted_memory_budget_bytes,
             skip_unchanged,
             index_queue,
             index_concurrency,
@@ -1096,6 +1117,12 @@ impl fmt::Debug for BulkSubmitConfig {
             )
             .field("max_manifest_bytes", max_manifest_bytes)
             .field("max_encrypted_file_bytes", max_encrypted_file_bytes)
+            .field("min_stream_bytes_per_sec", min_stream_bytes_per_sec)
+            .field("min_stream_window_secs", min_stream_window_secs)
+            .field(
+                "encrypted_memory_budget_bytes",
+                encrypted_memory_budget_bytes,
+            )
             .field("skip_unchanged", skip_unchanged)
             .field("index_queue", index_queue)
             .field("index_concurrency", index_concurrency)
@@ -1154,6 +1181,9 @@ impl Default for BulkSubmitConfig {
             encrypted_file_fetch_timeout_secs: 600,
             max_manifest_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_MANIFEST_BYTES,
             max_encrypted_file_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_ENCRYPTED_FILE_BYTES,
+            min_stream_bytes_per_sec: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_BYTES_PER_SEC,
+            min_stream_window_secs: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_WINDOW.as_secs(),
+            encrypted_memory_budget_bytes: 0,
             skip_unchanged: false,
             index_queue: 16,
             index_concurrency: 4,
@@ -1208,6 +1238,17 @@ impl BulkSubmitConfig {
     /// provider files with: both `client_id` and `private_key` are set.
     pub fn outbound_oauth_configured(&self) -> bool {
         self.client_id.is_some() && self.private_key.is_some()
+    }
+
+    /// The encrypted-file memory budget in force: the configured one, or
+    /// four times `max_encrypted_file_bytes` when it is `0`.
+    pub fn effective_encrypted_memory_budget_bytes(&self) -> u64 {
+        match self.encrypted_memory_budget_bytes {
+            0 => crate::bulk_submit_fetcher::default_encrypted_memory_budget(
+                self.max_encrypted_file_bytes,
+            ),
+            set => set,
+        }
     }
 
     /// The `Retry-After` to advertise while a submission is pre-ingest.
@@ -1326,6 +1367,18 @@ impl BulkSubmitConfig {
             max_encrypted_file_bytes: env.u64(
                 "HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES",
                 d.max_encrypted_file_bytes,
+            ),
+            min_stream_bytes_per_sec: env.u64(
+                "HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC",
+                d.min_stream_bytes_per_sec,
+            ),
+            min_stream_window_secs: env.u64(
+                "HFS_BULK_SUBMIT_MIN_STREAM_WINDOW",
+                d.min_stream_window_secs,
+            ),
+            encrypted_memory_budget_bytes: env.u64(
+                "HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES",
+                d.encrypted_memory_budget_bytes,
             ),
             skip_unchanged: env.flag("HFS_BULK_SUBMIT_SKIP_UNCHANGED", d.skip_unchanged),
             index_queue: env.u32("HFS_BULK_SUBMIT_INDEX_QUEUE", d.index_queue),
@@ -1466,6 +1519,25 @@ impl BulkSubmitConfig {
         }
         if self.max_encrypted_file_bytes == 0 {
             errors.push("HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES must be > 0".to_string());
+        }
+        if self.min_stream_window_secs == 0 {
+            errors.push(
+                "HFS_BULK_SUBMIT_MIN_STREAM_WINDOW must be > 0 \
+                 (set HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC=0 to turn the floor off)"
+                    .to_string(),
+            );
+        }
+        let smallest_budget = crate::bulk_submit_fetcher::default_encrypted_memory_budget(
+            self.max_encrypted_file_bytes,
+        );
+        if self.encrypted_memory_budget_bytes != 0
+            && self.encrypted_memory_budget_bytes < smallest_budget
+        {
+            errors.push(format!(
+                "HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES must be 0 or at least {smallest_budget}, \
+                 four times HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES: lower that ceiling to \
+                 lower the budget"
+            ));
         }
         if self.index_queue == 0 {
             errors.push("HFS_BULK_SUBMIT_INDEX_QUEUE must be >= 1".to_string());
@@ -4370,6 +4442,43 @@ mod tests {
     }
 
     #[test]
+    fn test_bulk_submit_encrypted_memory_budget_defaults_to_four_ceilings() {
+        let cfg = BulkSubmitConfig {
+            max_encrypted_file_bytes: 1000,
+            ..BulkSubmitConfig::default()
+        };
+        assert_eq!(cfg.effective_encrypted_memory_budget_bytes(), 4000);
+        let cfg = BulkSubmitConfig {
+            max_encrypted_file_bytes: 1000,
+            encrypted_memory_budget_bytes: 9000,
+            ..BulkSubmitConfig::default()
+        };
+        assert_eq!(cfg.effective_encrypted_memory_budget_bytes(), 9000);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_encrypted_memory_budget_below_one_file_is_invalid() {
+        let cfg = BulkSubmitConfig {
+            max_encrypted_file_bytes: 1000,
+            encrypted_memory_budget_bytes: 3999,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES")),
+            "{errs:?}"
+        );
+        let cfg = BulkSubmitConfig {
+            max_encrypted_file_bytes: 1000,
+            encrypted_memory_budget_bytes: 4000,
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
     fn test_bulk_submit_config_invalid_output_backend() {
         let cfg = BulkSubmitConfig {
             output_backend: "gcs".to_string(),
@@ -4625,6 +4734,32 @@ mod tests {
         ] {
             assert!(errs.iter().any(|e| e.contains(knob)), "{knob}: {errs:?}");
         }
+    }
+
+    #[test]
+    fn test_bulk_submit_config_min_stream_rate() {
+        let cfg = BulkSubmitConfig::default();
+        assert_eq!(
+            (cfg.min_stream_bytes_per_sec, cfg.min_stream_window_secs),
+            (1024, 120)
+        );
+
+        let off = BulkSubmitConfig {
+            min_stream_bytes_per_sec: 0,
+            ..BulkSubmitConfig::default()
+        };
+        assert!(off.validate().is_ok());
+
+        let no_window = BulkSubmitConfig {
+            min_stream_window_secs: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = no_window.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_MIN_STREAM_WINDOW")),
+            "{errs:?}"
+        );
     }
 
     #[test]
