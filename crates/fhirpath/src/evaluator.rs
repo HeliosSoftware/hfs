@@ -239,6 +239,11 @@ pub struct EvaluationContext {
     /// records. `resolve()` matches a `#id` reference only against what this
     /// record contains, never against another record's contained resources.
     pub(crate) resolution_root: Option<(Option<String>, Option<String>)>,
+
+    /// The record being evaluated, kept when [`Self::set_resolution_scope`]
+    /// widened `resources` to a pool. `%resource`, `%context` and
+    /// `%rootResource` answer with it, so they never return the pool.
+    pub(crate) root_record: Option<Arc<EvaluationResult>>,
 }
 
 impl Clone for EvaluationContext {
@@ -261,6 +266,7 @@ impl Clone for EvaluationContext {
             terminology_session: Arc::clone(&self.terminology_session), // Share cache and budget across clones
             debug_tracer: self.debug_tracer.clone(), // Share the same tracer across clones
             resolution_root: self.resolution_root.clone(),
+            root_record: self.root_record.clone(),
         }
     }
 }
@@ -330,6 +336,7 @@ impl EvaluationContext {
             terminology_session: Arc::default(),
             debug_tracer: None,
             resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -368,6 +375,7 @@ impl EvaluationContext {
             terminology_session: Arc::default(),
             debug_tracer: None,
             resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -401,6 +409,7 @@ impl EvaluationContext {
             terminology_session: Arc::default(),
             debug_tracer: None,
             resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -523,10 +532,10 @@ impl EvaluationContext {
     ///
     /// This swaps the (`Arc`-shared) set of resources that `resolve()` searches —
     /// see [`crate::resolve_function`] — **without** changing `this`, the FHIR
-    /// version, or `%context` / `%resource` / `%rootResource` semantics. Those all
-    /// derive from `this` (with `resources[0]` used only as a fallback when `this`
-    /// is `None`), so callers that have already set `this` to the resource under
-    /// evaluation can widen the resolution pool freely.
+    /// version, or `%context` / `%resource` / `%rootResource`. The record the
+    /// context was built on is kept aside the first time the pool is widened,
+    /// and those three variables answer with it, so only `resolve()` reads the
+    /// pool.
     ///
     /// SQL-on-FHIR uses this to expose the *entire input bundle* so that
     /// `Reference.resolve()` can reach sibling resources elsewhere in the bundle,
@@ -535,6 +544,12 @@ impl EvaluationContext {
     /// (and per-iteration) contexts SOF creates, and it survives `Clone` into
     /// lambda/child contexts.
     pub fn set_resolution_scope(&mut self, resources: Arc<Vec<FhirResource>>) {
+        if self.root_record.is_none() {
+            self.root_record = self
+                .resources
+                .first()
+                .map(|record| Arc::new(convert_resource_to_result(record)));
+        }
         if self.resolution_root.is_none() {
             self.resolution_root = self.resources.first().map(|record| {
                 let EvaluationResult::Object { map, .. } = record.to_evaluation_result() else {
@@ -556,6 +571,36 @@ impl EvaluationContext {
     /// resources.
     pub fn inherit_resolution_root(&mut self, parent: &EvaluationContext) {
         self.resolution_root = parent.resolution_root.clone();
+        self.root_record = parent.root_record.clone();
+    }
+
+    /// The record a leading type name (`Patient.name`) is matched against
+    /// when no `this` is set: the record under evaluation, or the first of
+    /// `resources` when no resolution pool replaced them. Call only when one
+    /// of the two exists.
+    fn leading_resource_value(&self) -> EvaluationResult {
+        match &self.root_record {
+            Some(record) => record.as_ref().clone(),
+            None => convert_resource_to_result(&self.resources[0]),
+        }
+    }
+
+    /// The value of `%resource`, `%context` and `%rootResource`: the record
+    /// under evaluation. Without a widened resolution pool that is what
+    /// `resources` holds.
+    fn root_resource_value(&self) -> EvaluationResult {
+        if let Some(record) = &self.root_record {
+            return record.as_ref().clone();
+        }
+        match self.resources.as_slice() {
+            [] => EvaluationResult::Empty,
+            [only] => convert_resource_to_result(only),
+            several => EvaluationResult::Collection {
+                items: several.iter().map(convert_resource_to_result).collect(),
+                has_undefined_order: false,
+                type_info: None,
+            },
+        }
     }
 
     /// Sets a variable in the context to a string value
@@ -679,6 +724,7 @@ impl EvaluationContext {
             terminology_session: Arc::clone(&self.terminology_session), // Share cache and budget with child
             debug_tracer: self.debug_tracer.clone(),                    // Share tracer with child
             resolution_root: self.resolution_root.clone(),
+            root_record: self.root_record.clone(),
         }
     }
 
@@ -704,6 +750,7 @@ impl EvaluationContext {
             terminology_session: Arc::clone(&self.terminology_session),
             debug_tracer: None,
             resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -823,6 +870,31 @@ impl EvaluationContext {
     }
 }
 
+/// True when `value` is within the range of a FHIRPath `Integer`, which is a
+/// 32-bit signed value (-2,147,483,648 to 2,147,483,647).
+pub(crate) fn fits_integer(value: i64) -> bool {
+    i32::try_from(value).is_ok()
+}
+
+/// The result of an `Integer` operation on `operands`, holding it to the
+/// 32-bit range of the type: empty when Integer operands give a value outside
+/// that range, as for division by zero.
+///
+/// `EvaluationResult::Integer` holds an `i64` and also carries `Long` values
+/// (`toLong()`, a literal past the Integer range), so an operand that is
+/// already outside the Integer range is a Long, and the operation keeps the
+/// 64-bit range: `ArithmeticOverflow` when `result` is `None`.
+fn integer_result(
+    result: Option<i64>,
+    operands: &[i64],
+) -> Result<EvaluationResult, EvaluationError> {
+    let result = result.ok_or(EvaluationError::ArithmeticOverflow)?;
+    if !fits_integer(result) && operands.iter().all(|operand| fits_integer(*operand)) {
+        return Ok(EvaluationResult::Empty);
+    }
+    Ok(EvaluationResult::integer(result))
+}
+
 /// `l + r`, or `ArithmeticOverflow` when the sum is outside the decimal range.
 fn dec_add(l: Decimal, r: Decimal) -> Result<Decimal, EvaluationError> {
     l.checked_add(r).ok_or(EvaluationError::ArithmeticOverflow)
@@ -902,13 +974,14 @@ fn apply_decimal_multiplicative(
     match op {
         "div" => {
             // Decimal div Decimal -> Integer (truncate)
-            left.checked_div(right)
+            // A quotient outside the Integer range is empty.
+            Ok(left
+                .checked_div(right)
                 .ok_or(EvaluationError::ArithmeticOverflow)?
                 .trunc() // Truncate the result
-                .to_i64() // Convert to i64
-                .map(EvaluationResult::integer)
-                // Return error if conversion fails (e.g., overflow)
-                .ok_or(EvaluationError::ArithmeticOverflow)
+                .to_i32()
+                .map(|quotient| EvaluationResult::integer(i64::from(quotient)))
+                .unwrap_or(EvaluationResult::Empty))
         }
         "mod" => {
             // Decimal mod Decimal -> Decimal
@@ -996,7 +1069,7 @@ pub fn evaluate(
                     return Ok(this_item.clone());
                 }
             } else if !context.resources.is_empty() {
-                let global_context_item = convert_resource_to_result(&context.resources[0]);
+                let global_context_item = context.leading_resource_value();
                 if let EvaluationResult::Object { map: obj_map, .. } = &global_context_item
                     && let Some(EvaluationResult::String(ctx_type, _, _)) =
                         obj_map.get("resourceType")
@@ -1023,19 +1096,7 @@ pub fn evaluate(
                 // Use evaluate_with_context to properly thread context through the expression
                 // If no current_item and we have resources, pass the resource as current_item
                 if current_item.is_none() && !context.resources.is_empty() {
-                    let resource = if context.resources.len() == 1 {
-                        convert_resource_to_result(&context.resources[0])
-                    } else {
-                        EvaluationResult::Collection {
-                            items: context
-                                .resources
-                                .iter()
-                                .map(convert_resource_to_result)
-                                .collect(),
-                            has_undefined_order: false,
-                            type_info: None,
-                        }
-                    };
+                    let resource = context.root_resource_value();
                     let (result, _updated_context) =
                         evaluate_with_context(expr, context.clone(), Some(&resource))?;
                     return Ok(result);
@@ -1639,7 +1700,7 @@ fn evaluate_with_context(
         let global_context_item = if let Some(this_item) = context.this.as_deref() {
             this_item.clone()
         } else if !context.resources.is_empty() {
-            convert_resource_to_result(&context.resources[0])
+            context.leading_resource_value()
         } else if let Some(current) = current_item {
             // Also check current_item if no resources in context
             current.clone()
@@ -1803,21 +1864,7 @@ fn evaluate_term(
                     this_context.clone()
                 } else {
                     // Return the default context if None
-                    if context.resources.is_empty() {
-                        EvaluationResult::Empty
-                    } else if context.resources.len() == 1 {
-                        convert_resource_to_result(&context.resources[0])
-                    } else {
-                        EvaluationResult::Collection {
-                            items: context
-                                .resources
-                                .iter()
-                                .map(convert_resource_to_result)
-                                .collect(),
-                            has_undefined_order: false, // Resources in context are typically ordered
-                            type_info: None,
-                        }
-                    }
+                    context.root_resource_value()
                 }); // Close Ok() here
             }
 
@@ -1826,25 +1873,9 @@ fn evaluate_term(
                 if let Some(var_name) = name.strip_prefix('%') {
                     if var_name == "context" || var_name == "resource" || var_name == "rootResource"
                     {
-                        // Return %context / %resource / %rootResource value. In this
-                        // engine all three resolve to the resource(s) in scope: the
-                        // root resource being evaluated.
-                        // Correctly wrap the entire conditional result in Ok()
-                        return Ok(if context.resources.is_empty() {
-                            EvaluationResult::Empty
-                        } else if context.resources.len() == 1 {
-                            convert_resource_to_result(&context.resources[0])
-                        } else {
-                            EvaluationResult::Collection {
-                                items: context
-                                    .resources
-                                    .iter()
-                                    .map(convert_resource_to_result)
-                                    .collect(),
-                                has_undefined_order: false, // Resources in context are typically ordered
-                                type_info: None,
-                            }
-                        });
+                        // In this engine all three resolve to the root
+                        // resource being evaluated.
+                        return Ok(context.root_resource_value());
                     } else if var_name == "ucum" {
                         // Return %ucum system variable - the UCUM system URI
                         return Ok(EvaluationResult::string(
@@ -1893,21 +1924,7 @@ fn evaluate_term(
                     Some(this_item) => std::borrow::Cow::Borrowed(this_item),
                     None => std::borrow::Cow::Owned({
                         // Fallback to resources if context.this is also None
-                        if context.resources.is_empty() {
-                            EvaluationResult::Empty
-                        } else if context.resources.len() == 1 {
-                            convert_resource_to_result(&context.resources[0])
-                        } else {
-                            EvaluationResult::Collection {
-                                items: context
-                                    .resources
-                                    .iter()
-                                    .map(convert_resource_to_result)
-                                    .collect(),
-                                has_undefined_order: false, // Resources in context are typically ordered
-                                type_info: None,
-                            }
-                        }
+                        context.root_resource_value()
                     }),
                 },
             };
@@ -1976,23 +1993,9 @@ fn evaluate_term(
         Term::ExternalConstant(name) => {
             // Look up external constant in the context
             // Special handling for %context / %resource / %rootResource — all
-            // resolve to the resource(s) currently in scope.
+            // resolve to the root resource being evaluated.
             if name == "context" || name == "resource" || name == "rootResource" {
-                Ok(if context.resources.is_empty() {
-                    EvaluationResult::Empty
-                } else if context.resources.len() == 1 {
-                    convert_resource_to_result(&context.resources[0])
-                } else {
-                    EvaluationResult::Collection {
-                        items: context
-                            .resources
-                            .iter()
-                            .map(convert_resource_to_result)
-                            .collect(),
-                        has_undefined_order: false, // Resources in context are typically ordered
-                        type_info: None,
-                    }
-                }) // Correctly placed Ok() wrapping
+                Ok(context.root_resource_value())
             } else if name == "ucum" {
                 // Return %ucum system variable - the UCUM system URI
                 Ok(EvaluationResult::string(
@@ -2072,19 +2075,7 @@ fn evaluate_term_with_context(
                 item.clone()
             } else if !context.resources.is_empty() {
                 // Use resources from current context
-                if context.resources.len() == 1 {
-                    convert_resource_to_result(&context.resources[0])
-                } else {
-                    EvaluationResult::Collection {
-                        items: context
-                            .resources
-                            .iter()
-                            .map(convert_resource_to_result)
-                            .collect(),
-                        has_undefined_order: false,
-                        type_info: None,
-                    }
-                }
+                context.root_resource_value()
             } else {
                 // No resources available
                 EvaluationResult::Empty
@@ -4070,14 +4061,15 @@ fn call_function_unchecked(
                 // Collections handled by initial check
                 EvaluationResult::Collection { .. } => unreachable!(),
                 // Check convertibility for single items
-                EvaluationResult::Integer(_, _, _) => EvaluationResult::boolean(true),
+                // An Integer is a 32-bit value; a larger one is a Long.
+                EvaluationResult::Integer(i, _, _) => EvaluationResult::boolean(fits_integer(*i)),
                 EvaluationResult::String(s, _, _) => {
-                    // Check if the string parses to an i64
-                    EvaluationResult::boolean(s.parse::<i64>().is_ok())
+                    // Check if the string parses to a 32-bit Integer
+                    EvaluationResult::boolean(s.parse::<i32>().is_ok())
                 }
                 EvaluationResult::Boolean(_, _, _) => EvaluationResult::boolean(true),
                 EvaluationResult::Decimal(d, _, _) => {
-                    EvaluationResult::boolean(d.fract() == Decimal::ZERO)
+                    EvaluationResult::boolean(d.fract() == Decimal::ZERO && d.to_i32().is_some())
                 }
                 // Other types are not convertible to Integer
                 _ => EvaluationResult::boolean(false),
@@ -4271,18 +4263,7 @@ fn call_function_unchecked(
                     }
                 }
                 EvaluationResult::String(s, _, _) => {
-                    if s.contains('T') {
-                        if let Some(date_part) = s.split('T').next() {
-                            if date_part.len() == 4 || date_part.len() == 7 || date_part.len() == 10
-                            {
-                                EvaluationResult::date(date_part.to_string())
-                            } else {
-                                EvaluationResult::Empty
-                            }
-                        } else {
-                            EvaluationResult::Empty
-                        }
-                    } else if s.len() == 4 || s.len() == 7 || s.len() == 10 {
+                    if crate::datetime_impl::is_date_string(s) {
                         EvaluationResult::date(s.clone())
                     } else {
                         EvaluationResult::Empty
@@ -4315,11 +4296,7 @@ fn call_function_unchecked(
                 EvaluationResult::Date(_, _, _) => EvaluationResult::boolean(true),
                 EvaluationResult::DateTime(_, _, _) => EvaluationResult::boolean(true), // Can extract date part
                 EvaluationResult::String(s, _, _) => {
-                    // Basic check: Does it look like YYYY, YYYY-MM, YYYY-MM-DD, or start like a DateTime?
-                    let is_date_like = s.len() == 4 || s.len() == 7 || s.len() == 10;
-                    let is_datetime_like = s.contains('T')
-                        && (s.starts_with(|c: char| c.is_ascii_digit()) && s.len() >= 5); // Basic check
-                    EvaluationResult::boolean(is_date_like || is_datetime_like)
+                    EvaluationResult::boolean(crate::datetime_impl::is_date_string(s))
                 }
                 _ => EvaluationResult::boolean(false),
             })
@@ -7660,7 +7637,7 @@ fn apply_polarity(op: char, value: &EvaluationResult) -> Result<EvaluationResult
             Ok(match value {
                 // Wrap result in Ok
                 EvaluationResult::Decimal(d, _, _) => EvaluationResult::decimal(-*d),
-                EvaluationResult::Integer(i, _, _) => EvaluationResult::integer(-*i),
+                EvaluationResult::Integer(i, _, _) => integer_result(i.checked_neg(), &[*i])?,
                 EvaluationResult::Quantity(val, unit, _, _) => {
                     EvaluationResult::quantity(-*val, unit.clone())
                 } // Negate Quantity value
@@ -7735,10 +7712,7 @@ fn apply_multiplicative(
                 ) => EvaluationResult::quantity(dec_mul(*d, *val)?, unit.clone()),
                 // Regular numeric multiplication
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Integer(r, _, _)) => {
-                    // Check for potential overflow before multiplying
-                    l.checked_mul(*r)
-                        .map(EvaluationResult::integer)
-                        .ok_or(EvaluationError::ArithmeticOverflow)? // Return Err on overflow
+                    integer_result(l.checked_mul(*r), &[*l, *r])?
                 }
                 (EvaluationResult::Decimal(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
                     EvaluationResult::decimal(dec_mul(*l, *r)?)
@@ -7969,14 +7943,8 @@ fn apply_integer_multiplicative(
         return Ok(EvaluationResult::Empty);
     }
     match op {
-        "div" => left
-            .checked_div(right)
-            .map(EvaluationResult::integer)
-            .ok_or(EvaluationError::ArithmeticOverflow),
-        "mod" => left
-            .checked_rem(right)
-            .map(EvaluationResult::integer)
-            .ok_or(EvaluationError::ArithmeticOverflow),
+        "div" => integer_result(left.checked_div(right), &[left, right]),
+        "mod" => integer_result(left.checked_rem(right), &[left, right]),
         _ => Err(EvaluationError::InvalidOperation(format!(
             "Unknown integer multiplicative operator: {}",
             op
@@ -8025,10 +7993,7 @@ fn apply_additive_unchecked(
             Ok(match (left, right) {
                 // Wrap result in Ok
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Integer(r, _, _)) => {
-                    // Check for potential overflow before adding
-                    l.checked_add(*r)
-                        .map(EvaluationResult::integer)
-                        .ok_or(EvaluationError::ArithmeticOverflow)? // Return Err on overflow
+                    integer_result(l.checked_add(*r), &[*l, *r])?
                 }
                 // If either operand is Decimal, promote and result is Decimal
                 (EvaluationResult::Decimal(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
@@ -8304,10 +8269,7 @@ fn apply_additive_unchecked(
             Ok(match (left, right) {
                 // Wrap result in Ok
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Integer(r, _, _)) => {
-                    // Check for potential overflow before subtracting
-                    l.checked_sub(*r)
-                        .map(EvaluationResult::integer)
-                        .ok_or(EvaluationError::ArithmeticOverflow)? // Return Err on overflow
+                    integer_result(l.checked_sub(*r), &[*l, *r])?
                 }
                 // If either operand is Decimal, promote and result is Decimal
                 (EvaluationResult::Decimal(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
@@ -9406,37 +9368,7 @@ pub(crate) fn compare_equality(
                     }
 
                     // Standard Object vs Object comparison (e.g. for complex types)
-                    if map_l.len() != map_r.len() {
-                        EvaluationResult::boolean(false)
-                    } else {
-                        let mut all_fields_definitively_equal = true;
-                        for (key_l, value_l) in map_l {
-                            match map_r.get(key_l) {
-                                Some(value_r) => {
-                                    match compare_equality(value_l, "=", value_r, context) {
-                                        Ok(EvaluationResult::Boolean(true, _, _)) => { /* field is equal, continue */
-                                        }
-                                        Ok(EvaluationResult::Boolean(false, _, _))
-                                        | Ok(EvaluationResult::Empty) => {
-                                            all_fields_definitively_equal = false;
-                                            break;
-                                        }
-                                        Err(e) => return Err(e),
-                                        _ => {
-                                            return Err(EvaluationError::TypeError(
-                                                "Unexpected non-boolean/non-empty result from field equality check".to_string()
-                                            ));
-                                        }
-                                    }
-                                }
-                                None => {
-                                    all_fields_definitively_equal = false;
-                                    break;
-                                }
-                            }
-                        }
-                        EvaluationResult::boolean(all_fields_definitively_equal)
-                    }
+                    EvaluationResult::boolean(complex_values_match(map_l, map_r, "=", context)?)
                 }
                 // Comparison between an Object (potentially FHIR primitive wrapper) and a direct Primitive
                 (
@@ -9646,6 +9578,12 @@ pub(crate) fn compare_equality(
                     let q_r = fhir_quantity_from_object(map_r, type_r.as_ref()).unwrap();
                     compare_equality(&q_l, "~", &q_r, context)?
                 }
+                // Complex values are equivalent when their children are, recursively,
+                // so string children compare ignoring case and whitespace (#3448).
+                (
+                    EvaluationResult::Object { map: map_l, .. },
+                    EvaluationResult::Object { map: map_r, .. },
+                ) => EvaluationResult::boolean(complex_values_match(map_l, map_r, "~", context)?),
                 // Primitive equivalence falls back to strict equality ('=') for other types
                 // Use original left/right for recursive call to ensure consistent behavior.
                 // Equivalence is never empty for non-empty operands, so an empty '='
@@ -9683,6 +9621,162 @@ pub(crate) fn compare_equality(
             op
         ))), // Return error
     }
+}
+
+/// Whether two items are equal under the `=` operator. An empty result (for
+/// example dates of different precision) counts as not equal, as do errors.
+pub(crate) fn items_are_equal(
+    left: &EvaluationResult,
+    right: &EvaluationResult,
+    context: &EvaluationContext,
+) -> bool {
+    matches!(
+        compare_equality(left, "=", right, context),
+        Ok(EvaluationResult::Boolean(true, _, _))
+    )
+}
+
+/// Equality (`op` is `=`) or equivalence (`op` is `~`) of two complex values:
+/// both have the same children, and each child matches the other's
+/// recursively. An absent child and an empty one are the same.
+fn complex_values_match(
+    map_l: &HashMap<String, EvaluationResult>,
+    map_r: &HashMap<String, EvaluationResult>,
+    op: &str,
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    fn has_child(map: &HashMap<String, EvaluationResult>, key: &str) -> bool {
+        map.get(key).is_some_and(|value| value.count() > 0)
+    }
+    if map_l
+        .keys()
+        .chain(map_r.keys())
+        .any(|key| has_child(map_l, key) != has_child(map_r, key))
+    {
+        return Ok(false);
+    }
+    for (key, value_l) in map_l {
+        if let Some(value_r) = map_r.get(key)
+            && !child_values_match(value_l, value_r, op, context)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Compares the values of one child of two complex values. A repeating child
+/// must have the same number of repeats; for `=` they pair up in order, for `~`
+/// in any order.
+fn child_values_match(
+    left: &EvaluationResult,
+    right: &EvaluationResult,
+    op: &str,
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    fn items(value: &EvaluationResult) -> &[EvaluationResult] {
+        match value {
+            EvaluationResult::Collection { items, .. } => items,
+            EvaluationResult::Empty => &[],
+            single => std::slice::from_ref(single),
+        }
+    }
+    child_item_lists_match(items(left), items(right), op, context)
+}
+
+/// Compares the repeats of one child of two complex values (see
+/// [`child_values_match`]).
+fn child_item_lists_match(
+    l_items: &[EvaluationResult],
+    r_items: &[EvaluationResult],
+    op: &str,
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    if l_items.len() != r_items.len() {
+        return Ok(false);
+    }
+    if op == "~" {
+        let mut matched = vec![false; r_items.len()];
+        for l_item in l_items {
+            let mut found = false;
+            for (j, r_item) in r_items.iter().enumerate() {
+                if !matched[j] && child_item_matches(l_item, r_item, op, context)? {
+                    matched[j] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    for (l_item, r_item) in l_items.iter().zip(r_items) {
+        if !child_item_matches(l_item, r_item, op, context)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Compares one item of a child of two complex values. The id and extensions
+/// of a primitive (`_family` in JSON) are part of it, so two primitives with
+/// the same value but different extensions do not match (#3448).
+fn child_item_matches(
+    left: &EvaluationResult,
+    right: &EvaluationResult,
+    op: &str,
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    // A primitive with extensions but no value has no system value to compare,
+    // so its id and extensions are all of it.
+    match (
+        left.is_valueless_primitive_element(),
+        right.is_valueless_primitive_element(),
+    ) {
+        (true, true) => {
+            if let (
+                EvaluationResult::Object { map: map_l, .. },
+                EvaluationResult::Object { map: map_r, .. },
+            ) = (left, right)
+            {
+                return complex_values_match(map_l, map_r, op, context);
+            }
+            return Ok(false);
+        }
+        (true, false) | (false, true) => return Ok(false),
+        (false, false) => {}
+    }
+    if !matches!(
+        compare_equality(left, op, right, context)?,
+        EvaluationResult::Boolean(true, _, _)
+    ) {
+        return Ok(false);
+    }
+    primitive_elements_match(left, right, op, context)
+}
+
+/// Whether two primitives carry the same id and the same extensions.
+fn primitive_elements_match(
+    left: &EvaluationResult,
+    right: &EvaluationResult,
+    op: &str,
+    context: &EvaluationContext,
+) -> Result<bool, EvaluationError> {
+    let (meta_l, meta_r) = (left.primitive_element(), right.primitive_element());
+    let id_l = meta_l.and_then(|meta| meta.id.as_deref());
+    let id_r = meta_r.and_then(|meta| meta.id.as_deref());
+    if id_l != id_r {
+        return Ok(false);
+    }
+    let ext_l = meta_l
+        .map(|meta| meta.extension.as_slice())
+        .unwrap_or_default();
+    let ext_r = meta_r
+        .map(|meta| meta.extension.as_slice())
+        .unwrap_or_default();
+    child_item_lists_match(ext_l, ext_r, op, context)
 }
 
 /// Checks membership of a value in a collection
@@ -9865,4 +9959,245 @@ fn fhir_quantity_from_object(
         _ => "1".to_string(),
     };
     Some(EvaluationResult::Quantity(value, unit, None, None))
+}
+
+#[cfg(test)]
+mod complex_equality_tests {
+    use super::*;
+
+    fn context() -> EvaluationContext {
+        EvaluationContext::new_empty_with_default_version()
+    }
+
+    fn fhir_string(value: &str) -> EvaluationResult {
+        EvaluationResult::fhir_string(value.to_string(), "string")
+    }
+
+    fn extension(url: &str, value: EvaluationResult) -> EvaluationResult {
+        let mut map = HashMap::new();
+        map.insert(
+            "url".to_string(),
+            EvaluationResult::fhir_string(url.to_string(), "uri"),
+        );
+        map.insert("valueString".to_string(), value);
+        EvaluationResult::typed_object(map, "FHIR", "Extension")
+    }
+
+    fn with_extension(value: EvaluationResult, ext: EvaluationResult) -> EvaluationResult {
+        value.with_primitive_element(PrimitiveElement {
+            extension: vec![ext],
+            ..Default::default()
+        })
+    }
+
+    fn human_name(family: EvaluationResult, given: Vec<EvaluationResult>) -> EvaluationResult {
+        let mut map = HashMap::new();
+        map.insert("family".to_string(), family);
+        map.insert("given".to_string(), EvaluationResult::collection(given));
+        EvaluationResult::typed_object(map, "FHIR", "HumanName")
+    }
+
+    fn smith_john() -> EvaluationResult {
+        human_name(fhir_string("Smith"), vec![fhir_string("John")])
+    }
+
+    fn check(left: &EvaluationResult, op: &str, right: &EvaluationResult) -> EvaluationResult {
+        compare_equality(left, op, right, &context()).unwrap()
+    }
+
+    #[test]
+    fn same_children_are_equal() {
+        assert_eq!(
+            check(&smith_john(), "=", &smith_john()),
+            EvaluationResult::boolean(true)
+        );
+        assert_eq!(
+            check(&smith_john(), "~", &smith_john()),
+            EvaluationResult::boolean(true)
+        );
+    }
+
+    #[test]
+    fn extension_on_a_primitive_child_is_part_of_the_child() {
+        let ext = extension("http://example.org/ext", fhir_string("x"));
+        let with_family_ext = human_name(
+            with_extension(fhir_string("Smith"), ext.clone()),
+            vec![fhir_string("John")],
+        );
+        let with_given_ext = human_name(
+            fhir_string("Smith"),
+            vec![with_extension(fhir_string("John"), ext)],
+        );
+        for other in [&with_family_ext, &with_given_ext] {
+            assert_eq!(
+                check(&smith_john(), "=", other),
+                EvaluationResult::boolean(false)
+            );
+            assert_eq!(
+                check(other, "=", &smith_john()),
+                EvaluationResult::boolean(false)
+            );
+            assert_eq!(
+                check(&smith_john(), "!=", other),
+                EvaluationResult::boolean(true)
+            );
+            assert_eq!(
+                check(&smith_john(), "~", other),
+                EvaluationResult::boolean(false)
+            );
+            assert_eq!(check(other, "=", other), EvaluationResult::boolean(true));
+        }
+
+        let other_ext = extension("http://example.org/ext", fhir_string("y"));
+        let with_other_family_ext = human_name(
+            with_extension(fhir_string("Smith"), other_ext),
+            vec![fhir_string("John")],
+        );
+        assert_eq!(
+            check(&with_family_ext, "=", &with_other_family_ext),
+            EvaluationResult::boolean(false)
+        );
+    }
+
+    #[test]
+    fn primitive_child_id_is_part_of_the_child() {
+        let with_id = human_name(
+            fhir_string("Smith").with_primitive_element(PrimitiveElement {
+                id: Some("f1".to_string()),
+                ..Default::default()
+            }),
+            vec![fhir_string("John")],
+        );
+        assert_eq!(
+            check(&smith_john(), "=", &with_id),
+            EvaluationResult::boolean(false)
+        );
+        assert_eq!(
+            check(&with_id, "=", &with_id),
+            EvaluationResult::boolean(true)
+        );
+    }
+
+    #[test]
+    fn primitive_extensions_do_not_affect_primitive_equality() {
+        let ext = extension("http://example.org/ext", fhir_string("x"));
+        let smith = with_extension(fhir_string("Smith"), ext);
+        assert_eq!(
+            check(&smith, "=", &fhir_string("Smith")),
+            EvaluationResult::boolean(true)
+        );
+    }
+
+    #[test]
+    fn equivalence_ignores_case_and_whitespace_in_string_children() {
+        let upper = human_name(fhir_string("SMITH"), vec![fhir_string("  john ")]);
+        assert_eq!(
+            check(&smith_john(), "=", &upper),
+            EvaluationResult::boolean(false)
+        );
+        assert_eq!(
+            check(&smith_john(), "~", &upper),
+            EvaluationResult::boolean(true)
+        );
+        assert_eq!(
+            check(&smith_john(), "!~", &upper),
+            EvaluationResult::boolean(false)
+        );
+    }
+
+    #[test]
+    fn equivalence_is_recursive_and_needs_the_same_children() {
+        let mut period_l = HashMap::new();
+        period_l.insert(
+            "start".to_string(),
+            EvaluationResult::date("2020-01-01".to_string()),
+        );
+        let mut period_r = period_l.clone();
+        period_r.insert(
+            "end".to_string(),
+            EvaluationResult::date("2021-01-01".to_string()),
+        );
+        let mut name_l = HashMap::new();
+        name_l.insert("family".to_string(), fhir_string("smith"));
+        name_l.insert(
+            "period".to_string(),
+            EvaluationResult::typed_object(period_l, "FHIR", "Period"),
+        );
+        let mut name_r = name_l.clone();
+        name_r.insert(
+            "period".to_string(),
+            EvaluationResult::typed_object(period_r, "FHIR", "Period"),
+        );
+        let name_l = EvaluationResult::typed_object(name_l, "FHIR", "HumanName");
+        let name_r = EvaluationResult::typed_object(name_r, "FHIR", "HumanName");
+        assert_eq!(
+            check(&name_l, "~", &name_r),
+            EvaluationResult::boolean(false)
+        );
+        assert_eq!(
+            check(&name_r, "~", &name_l),
+            EvaluationResult::boolean(false)
+        );
+
+        let family_only = human_name(fhir_string("Smith"), vec![]);
+        let mut map = HashMap::new();
+        map.insert("family".to_string(), fhir_string("smith"));
+        let family_only_lower = EvaluationResult::typed_object(map, "FHIR", "HumanName");
+        assert_eq!(
+            check(&family_only, "~", &family_only_lower),
+            EvaluationResult::boolean(true)
+        );
+        assert_eq!(
+            check(&family_only, "~", &smith_john()),
+            EvaluationResult::boolean(false)
+        );
+    }
+
+    #[test]
+    fn repeats_pair_up_in_order_for_equality_and_in_any_order_for_equivalence() {
+        let john_paul = human_name(
+            fhir_string("Smith"),
+            vec![fhir_string("John"), fhir_string("Paul")],
+        );
+        let paul_john = human_name(
+            fhir_string("Smith"),
+            vec![fhir_string("Paul"), fhir_string("John")],
+        );
+        assert_eq!(
+            check(&john_paul, "=", &paul_john),
+            EvaluationResult::boolean(false)
+        );
+        assert_eq!(
+            check(&john_paul, "~", &paul_john),
+            EvaluationResult::boolean(true)
+        );
+        assert_eq!(
+            check(&john_paul, "=", &smith_john()),
+            EvaluationResult::boolean(false)
+        );
+        assert_eq!(
+            check(&john_paul, "~", &smith_john()),
+            EvaluationResult::boolean(false)
+        );
+    }
+
+    #[test]
+    fn items_are_equal_uses_complex_equality() {
+        let ext = extension("http://example.org/ext", fhir_string("x"));
+        let with_family_ext = human_name(
+            with_extension(fhir_string("Smith"), ext),
+            vec![fhir_string("John")],
+        );
+        assert!(items_are_equal(&smith_john(), &smith_john(), &context()));
+        assert!(!items_are_equal(
+            &smith_john(),
+            &with_family_ext,
+            &context()
+        ));
+        assert!(!items_are_equal(
+            &EvaluationResult::date("2020".to_string()),
+            &EvaluationResult::date("2020-01-01".to_string()),
+            &context()
+        ));
+    }
 }
