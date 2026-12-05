@@ -3598,6 +3598,18 @@ async fn build_bulk_submit(
             "HFS_BULK_SUBMIT_PROVIDER_TENANTS has no effect: outbound OAuth is not configured (HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY)"
         );
     }
+    // Which submitter Identifiers each client may use (#2701).
+    let submitters = helios_rest::bulk_submit_submitters::SubmitterClients::parse(&cfg.submitters)
+        .map_err(|e| anyhow::anyhow!("HFS_BULK_SUBMIT_SUBMITTERS is invalid: {e}"))?;
+    match (AuthConfig::from_env().enabled, submitters.is_empty()) {
+        (true, true) => tracing::warn!(
+            "$bulk-submit submitter Identifiers are not bound to clients: any client holding system/bulk-submit can name another Data Provider's submitter and claim its submissionId first; map each client (token sub) to its submitters in HFS_BULK_SUBMIT_SUBMITTERS (client=system|value, comma-separated)"
+        ),
+        (false, false) => tracing::warn!(
+            "HFS_BULK_SUBMIT_SUBMITTERS has no effect: authentication is disabled, so there is no client to bind a submitter to"
+        ),
+        _ => {}
+    }
     #[cfg(feature = "ui")]
     helios_ui::set_bulk_submit_trusted_providers(&cfg.trusted_providers);
     let token_provider: Option<Arc<dyn helios_persistence::core::FileTokenProvider>> = match (
