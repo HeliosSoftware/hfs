@@ -176,12 +176,15 @@ jobs:
             SERVICE_ENV="Environment=\"HFS_SERVER_HOST=0.0.0.0\"\nEnvironment=\"HFS_BASE_URL=${HFS_PUBLIC_URL}\"\nEnvironment=\"HFS_TERMINOLOGY_SERVER=${TERMINOLOGY_SERVER_URL}\"\nEnvironment=\"HFS_SUBSCRIPTIONS_ENABLED=true\"\nEnvironment=\"HFS_NL_SEARCH_MODEL=claude-opus-4-8\"\nEnvironmentFile=-/etc/hfs/hfs.env"
 
             # Secrets live in a root-only EnvironmentFile, fed over stdin so the key
-            # never appears in a command line, the unit file, or the repo. With the
-            # secret unset the file is left alone, so a hand-managed key on the server
-            # survives deploys; the leading "-" above makes a missing file non-fatal.
+            # never appears in a command line, the unit file, or the repo. Only the
+            # HFS_NL_SEARCH_API_KEY line is replaced: other lines, such as HFS_AUTH_*
+            # set by the operator, are kept. The new file is renamed over the old one,
+            # so a failed write leaves the old file in place. With the secret unset the
+            # file is left alone, so a hand-managed key on the server survives deploys;
+            # the leading "-" above makes a missing file non-fatal.
             if [ -n "$HFS_NL_SEARCH_API_KEY" ]; then
               printf 'HFS_NL_SEARCH_API_KEY=%s\n' "$HFS_NL_SEARCH_API_KEY" | \
-                $SSH_CMD "sudo sh -c 'umask 077; mkdir -p /etc/hfs; cat > /etc/hfs/hfs.env'"
+                $SSH_CMD "sudo sh -c 'set -e; umask 077; mkdir -p /etc/hfs; cd /etc/hfs; touch hfs.env; { cat; sed /^HFS_NL_SEARCH_API_KEY=/d hfs.env; } > hfs.env.new; mv hfs.env.new hfs.env'"
             fi
           elif [ "$SERVER_NAME" = "hts" ]; then
             SERVICE_DESCRIPTION="Helios Terminology Server"
