@@ -137,6 +137,26 @@ fn build_vs_precedence_order_by(alias: &str) -> String {
 static VS_ORDER_BY_VALUE_SETS: LazyLock<String> =
     LazyLock::new(|| build_vs_precedence_order_by("value_sets"));
 
+/// Keep only the `$translate` rows that come from the ConceptMaps of the
+/// strongest authority rank among them (#3225).
+///
+/// Applied when the request names no `url`: when an owner-ranked map matches,
+/// the rows of weaker maps are dropped, so an unattributed import cannot add
+/// targets beside the owner's mapping. When every matching map has the same
+/// rank, all rows are kept. A map stored before `concept_maps.authority_rank`
+/// existed (NULL) reads as
+/// [`AUTHORITY_UNKNOWN`](crate::import::bundle_parser::AUTHORITY_UNKNOWN), as
+/// in [`claims_id`](crate::import::bundle_parser::claims_id).
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn retain_strongest_rank<T>(rows: &mut Vec<T>, rank_of: impl Fn(&T) -> Option<i32>) {
+    use crate::import::bundle_parser::AUTHORITY_UNKNOWN;
+
+    let rank = |row: &T| rank_of(row).unwrap_or(AUTHORITY_UNKNOWN);
+    if let Some(best) = rows.iter().map(rank).min() {
+        rows.retain(|row| rank(row) == best);
+    }
+}
+
 /// True when `ver` is the sentinel `current` (case-insensitive).
 ///
 /// IG Publisher, VSAC stubs, and CQL-generated Library `dataRequirement` entries
@@ -151,6 +171,24 @@ pub(super) fn code_system_version_is_current(ver: &str) -> bool {
 #[cfg(test)]
 mod precedence_tests {
     use super::*;
+
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[test]
+    fn retain_strongest_rank_keeps_the_strongest_rank_present() {
+        let ranked = |rows: &[(&'static str, Option<i32>)]| {
+            let mut rows = rows.to_vec();
+            retain_strongest_rank(&mut rows, |(_, rank)| *rank);
+            rows.into_iter().map(|(code, _)| code).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ranked(&[("x", Some(0)), ("evil", Some(1)), ("y", Some(0))]),
+            ["x", "y"]
+        );
+        assert_eq!(ranked(&[("a", Some(1)), ("b", Some(1))]), ["a", "b"]);
+        assert_eq!(ranked(&[("legacy", None), ("x", Some(0))]), ["x"]);
+        assert_eq!(ranked(&[("legacy", None), ("b", Some(1))]), ["legacy", "b"]);
+        assert!(ranked(&[]).is_empty());
+    }
 
     // Locks the exact ORDER BY text. The precedence order is the single arbiter
     // of which same-canonical-URL row wins (content > has-concepts > authority >

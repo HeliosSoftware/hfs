@@ -833,6 +833,8 @@ curl -X POST http://localhost:8090/ConceptMap/\$translate \
   }'
 ```
 
+With `url`, only that ConceptMap answers. Without `url`, HTS searches every stored ConceptMap, then keeps only the matches from the maps with the strongest authority rank among those that matched (see [ig-publisher-compatibility.md §2a](docs/ig-publisher-compatibility.md)). If a map from the package that owns its canonical URL matches, maps of unknown provenance (`POST /import`, CRUD writes, CLI bundles, native importers' ConceptMaps) do not add targets to the answer. If only maps of unknown provenance match, they all answer. A map stored before ConceptMaps had a rank counts as unknown.
+
 ### Create a CodeSystem
 
 ```bash
