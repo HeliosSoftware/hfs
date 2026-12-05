@@ -24579,8 +24579,13 @@ async fn mongodb_no_total_offsets_select_bounded_work_only_for_sparse_matches() 
             .iter()
             .any(|row| row.get_str("value_token_code").ok() == Some("rare"))
     );
-    const ROWS: usize = 12_000;
-    const RARE_STRIDE: usize = 32;
+    // The no-total decision samples the first 256 candidate IDs of an unordered
+    // `$group` stream and picks bounded work when at most 16 of them match. One
+    // match in 64 puts 4 in an average sample; at one in 32 the average was 8
+    // and a sample past 16 was only unlikely, so the test failed now and then.
+    // `RARE_STRIDE` must divide 256, the deletion boundary below.
+    const ROWS: usize = 24_000;
+    const RARE_STRIDE: usize = 64;
     for start in (1..ROWS).step_by(500) {
         let mut resource_rows = Vec::new();
         let mut index_rows = Vec::new();
