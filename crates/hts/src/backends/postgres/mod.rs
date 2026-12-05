@@ -15,6 +15,8 @@ use deadpool_postgres::{Config, GenericClient, Pool, Runtime};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::info;
 
 use crate::error::HtsError;
@@ -290,6 +292,8 @@ pub struct PostgresTerminologyBackend {
     /// How many [`MaintenanceGuard`]s are alive. While any is, imports and
     /// closure rebuilds run without the statement timeout.
     maintenance: Arc<AtomicUsize>,
+    /// Bounds how many pooled connections uncached ValueSet expansions hold.
+    pub(super) expansion_slots: ExpansionSlots,
     /// Process-local inline-compose expansion cache. Hot path for repeated
     /// POST $expand requests with identical compose bodies — k6 EX02/04/05/06
     /// pool entries hit the same compose hundreds of times during a 30s run.
@@ -364,6 +368,7 @@ impl PostgresTerminologyBackend {
         Ok(Self {
             pool,
             maintenance: Arc::new(AtomicUsize::new(0)),
+            expansion_slots: ExpansionSlots::new(EXPANSION_SLOTS, EXPANSION_SLOT_WAIT),
             inline_compose_cache: Arc::new(RwLock::new(HashMap::new())),
             lookup_response_cache: Arc::new(RwLock::new(HashMap::new())),
             cs_resolved_meta_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -375,6 +380,14 @@ impl PostgresTerminologyBackend {
     /// Borrow the underlying `deadpool-postgres` connection pool.
     pub fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    /// Replaces the slots uncached ValueSet expansions run in: `slots` of
+    /// them at once, each waiting up to `wait` for one before it is refused
+    /// with [`HtsError::Busy`]. The default is a quarter of the pool and 5 s.
+    pub fn with_expansion_slots(mut self, slots: usize, wait: Duration) -> Self {
+        self.expansion_slots = ExpansionSlots::new(slots, wait);
+        self
     }
 
     /// Build (or rebuild) `concept_closure` for every system that has
@@ -536,6 +549,8 @@ impl TerminologyCaches for PostgresTerminologyBackend {
         let Self {
             // Not a cache: the connection pool itself.
             pool: _,
+            // Not a cache: the slots uncached expansions run in.
+            expansion_slots: _,
             // Not a cache: the count of live maintenance guards.
             maintenance: _,
             inline_compose_cache,
@@ -630,6 +645,93 @@ mod statement_timeout_tests {
     }
 }
 
+/// How many connections the pool holds.
+const POOL_SIZE: usize = 32;
+
+/// How many uncached ValueSet expansions may hold a pooled connection at once.
+///
+/// An expansion that is not served from a cache can scan a whole code system
+/// for as long as the statement timeout allows, and a statement can outlive
+/// the request that started it by up to that timeout again. A quarter of the
+/// pool keeps at least half of it free for every other request even then.
+pub(crate) const EXPANSION_SLOTS: usize = POOL_SIZE / 4;
+
+const _: () = assert!(EXPANSION_SLOTS >= 1 && EXPANSION_SLOTS * 2 <= POOL_SIZE);
+
+/// How long an expansion waits for a slot before it is refused. It holds no
+/// connection while it waits.
+const EXPANSION_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// The slots uncached ValueSet expansions run in; see [`EXPANSION_SLOTS`].
+#[derive(Clone)]
+pub(super) struct ExpansionSlots {
+    semaphore: Arc<Semaphore>,
+    wait: Duration,
+}
+
+impl ExpansionSlots {
+    fn new(slots: usize, wait: Duration) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(slots)),
+            wait,
+        }
+    }
+
+    /// A slot if one is free right now.
+    pub(super) fn try_acquire(&self) -> Option<SemaphorePermit<'_>> {
+        self.semaphore.try_acquire().ok()
+    }
+
+    /// Waits for a slot, and refuses with [`HtsError::Busy`] when none frees
+    /// up in time. Call it without a pooled connection in hand, so that
+    /// waiting requests do not occupy the pool.
+    pub(super) async fn acquire(&self) -> Result<SemaphorePermit<'_>, HtsError> {
+        match tokio::time::timeout(self.wait, self.semaphore.acquire()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(HtsError::Busy(
+                "Too many ValueSet expansions are being computed; retry shortly".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod expansion_slot_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expansion_is_refused_when_no_slot_frees_up_in_time() {
+        let slots = ExpansionSlots::new(2, Duration::from_secs(5));
+        let first = slots.acquire().await.expect("first slot");
+        let _second = slots.acquire().await.expect("second slot");
+        assert!(slots.try_acquire().is_none());
+
+        let started = tokio::time::Instant::now();
+        let refused = slots.acquire().await;
+        assert!(matches!(refused, Err(HtsError::Busy(_))));
+        assert!(started.elapsed() >= Duration::from_secs(5));
+
+        drop(first);
+        assert!(slots.try_acquire().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_expansion_takes_the_slot_another_one_releases() {
+        let slots = ExpansionSlots::new(1, Duration::from_secs(5));
+        let held = slots.acquire().await.expect("the only slot");
+
+        let waiter = {
+            let slots = slots.clone();
+            tokio::spawn(async move { slots.acquire().await.map(drop) })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(held);
+
+        assert!(waiter.await.expect("waiter task").is_ok());
+        assert!(slots.try_acquire().is_some());
+    }
+}
+
 /// Builds the pool, with the TLS connector the URL's `sslmode`, `sslrootcert`,
 /// `sslcert` and `sslkey` ask for (#2746). Those parameters are read here and
 /// taken off the URL, since the driver knows neither the verify modes nor the
@@ -676,13 +778,11 @@ fn build_pool(database_url: &str) -> Result<(Pool, String, PostgresTlsSettings),
     cfg.url = Some(url);
     cfg.ssl_mode = Some(mode.driver_mode());
     cfg.options = with_statement_timeout(pg_config.get_options());
-    // 32 connections: warm requests bypass the pool entirely (see the
-    // closure-page / inline-compose warm-hit fast paths in value_set.rs), so
-    // the pool only gates *cold* expansions. 16 was too few to warm a
-    // ~6.5k-entry benchmark pool within a 30s vu50 stage; 32 doubles the
-    // cold-warming throughput while staying well under PG's
-    // `max_connections=100`.
-    cfg.pool = Some(deadpool_postgres::PoolConfig::new(32));
+    // 32 connections, well under PG's `max_connections=100`. Warm requests
+    // bypass the pool entirely (see the closure-page / inline-compose
+    // warm-hit fast paths in value_set.rs); cold expansions share
+    // `EXPANSION_SLOTS` of them.
+    cfg.pool = Some(deadpool_postgres::PoolConfig::new(POOL_SIZE));
     let pool = cfg
         .create_pool(Some(Runtime::Tokio1), connector)
         .map_err(|e| {
