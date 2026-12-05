@@ -121,7 +121,13 @@ impl SubscriptionEngine {
                 Arc::clone(&topic_registry),
                 config.supported_channel_types.clone(),
             )
-            .with_event_history_size(config.event_history_size),
+            .with_event_history_size(config.event_history_size)
+            .with_email_from_override_allowed(
+                config
+                    .smtp
+                    .as_ref()
+                    .is_some_and(|smtp| smtp.allow_from_override),
+            ),
         );
         let evaluator = EventEvaluator::new(Arc::clone(&topic_registry), Arc::clone(&manager));
         let rest_hook_channel = Arc::new(

@@ -157,6 +157,7 @@ async fn process_lookup_selected<B: TerminologyBackend>(
     mut params: Vec<Value>,
     instance: Option<&ResourceIdentity>,
 ) -> Result<Value, HtsError> {
+    super::params::ensure_scalar_params_within_limit(&params)?;
     // `system=X|V` is looked up as `system=X` + `version=V` (#2122). Done
     // before the cache key so both spellings share one entry.
     if instance.is_none() {

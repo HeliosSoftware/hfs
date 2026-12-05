@@ -287,6 +287,8 @@ history-metadata-hidden = { $count ->
    *[other] { $count } metadata changes hidden
 }
 history-textual = Show full text diff
+history-changes-truncated = Only the first { $count } field changes are shown; these versions differ in more.
+history-textual-truncated = Only the first { $count } lines are shown; these versions are too different for a complete line-by-line view.
 history-only-metadata = Only metadata changed between these versions.
 history-identical = These two versions are identical.
 history-deleted = { $version } is a deletion — there is nothing to diff against.

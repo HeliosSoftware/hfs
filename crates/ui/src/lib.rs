@@ -9006,29 +9006,33 @@ async fn history_diff(locale: RequestLocale, axum::Form(form): axum::Form<DiffFo
         });
     };
 
-    // Diffing two posted documents is CPU work sized by the caller; keep it
-    // off the runtime's worker threads.
-    let diff = tokio::task::spawn_blocking(move || history::diff(&from, &to, show_metadata)).await;
-    let Ok(diff) = diff else {
-        return render(HistoryDiffFragment {
+    // Diffing two posted documents and rendering the rows are both CPU work
+    // sized by the caller; keep them off the runtime's worker threads.
+    let (from_label, to_label) = (form.from_label, form.to_label);
+    let rendered = tokio::task::spawn_blocking(move || {
+        render(HistoryDiffFragment {
+            i18n,
+            diff: history::diff(&from, &to, show_metadata),
+            from_label,
+            to_label,
+            show_metadata,
+            deleted,
+            parse_error: false,
+        })
+    })
+    .await;
+    match rendered {
+        Ok(response) => response,
+        Err(_) => render(HistoryDiffFragment {
             i18n,
             diff: history::diff(&serde_json::Value::Null, &serde_json::Value::Null, true),
-            from_label: form.from_label,
-            to_label: form.to_label,
+            from_label: String::new(),
+            to_label: String::new(),
             show_metadata,
             deleted,
             parse_error: true,
-        });
-    };
-    render(HistoryDiffFragment {
-        i18n,
-        diff,
-        from_label: form.from_label,
-        to_label: form.to_label,
-        show_metadata,
-        deleted,
-        parse_error: false,
-    })
+        }),
+    }
 }
 
 /// How many times the pending dashboard re-requests itself before it stops and
