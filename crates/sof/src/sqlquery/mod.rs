@@ -31,7 +31,9 @@ pub use library::{
     DependsOnView, LibraryParameter, SqlQueryLibrary, parse_sqlquery_library,
     parse_sqlquery_library_for,
 };
-pub use native::{NativeDialect, NativeSql, RESERVED_RELATION_PREFIX, prepare_native_sql};
+pub use native::{
+    NativeDialect, NativeSql, RESERVED_RELATION_PREFIX, prepare_native_sql, sqlite_function_allowed,
+};
 pub use output::format_fhir_parameters;
 pub use params::{SqlQueryRunParams, extract_sqlquery_params_from_json};
 pub use projection::{project_view_definition, referenced_identifiers};
