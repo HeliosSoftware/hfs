@@ -1823,6 +1823,11 @@ fn mount_ui(
         moving_secs: u32::try_from(config.dashboard_refresh_secs).unwrap_or(u32::MAX),
         settled_secs: u32::try_from(config.dashboard_idle_refresh_secs).unwrap_or(u32::MAX),
     });
+    // A tenant purge from the web UI also removes the tenant's SQL-on-FHIR
+    // export jobs and their output, held by the controller the app built.
+    helios_ui::register_tenant_purge_hook(Arc::new(|tenant: &str| {
+        helios_rest::export::purge_tenant_export_jobs(tenant).map_err(|e| e.to_string())
+    }));
     helios_ui::mount_with_body_limit_and_tenant_routing(
         app,
         env!("CARGO_PKG_VERSION"),

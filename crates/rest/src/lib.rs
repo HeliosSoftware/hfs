@@ -858,6 +858,7 @@ where
                 )
             }
         };
+        crate::export::register_tenant_purge_controller(&controller);
         state = state.with_export_controller(controller);
     }
 
