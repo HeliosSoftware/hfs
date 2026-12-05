@@ -32,6 +32,10 @@
 //!   PostgreSQL connection pools (ceiling, open, idle, waiting callers),
 //!   sampled at scrape time from sources the server registers (#1907). Only
 //!   a fixed `pool` label.
+//! - [`exposure`] — startup warning for a server that authenticates no caller
+//!   and is bound to an address other hosts can reach.
+//! - [`api_token`] — optional shared bearer token a standalone server can
+//!   require of every caller (#3144).
 //! - [`shutdown`] — the SIGINT/SIGTERM future every server drains on.
 //! - [`redact`] — strips credentials from URLs before they reach logs or
 //!   responses (#2149).
@@ -64,11 +68,13 @@
 //! - OTLP *metrics* are expected to be produced by an OpenTelemetry Collector
 //!   scraping `/metrics`; the app itself only pushes OTLP *traces*.
 
+pub mod api_token;
 pub mod composite_metrics;
 pub mod dashboard;
 pub mod dashboard_counters;
 pub mod dashboard_metrics;
 pub mod deferred_index_metrics;
+pub mod exposure;
 pub mod metrics;
 pub mod middleware;
 pub mod mode;
