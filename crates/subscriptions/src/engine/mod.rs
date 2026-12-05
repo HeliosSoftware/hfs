@@ -269,7 +269,8 @@ impl SubscriptionEngine {
         if !self.scheduler.start(&self.core) {
             return;
         }
-        if let Some(receipt) = self.scheduler.enqueue(|| event, true) {
+        let tenant = event.tenant_id.clone();
+        if let Some(receipt) = self.scheduler.enqueue(tenant.as_str(), || event, true) {
             let _ = receipt.await;
         }
     }
@@ -400,6 +401,7 @@ impl SubscriptionEngine {
         }
         if self.scheduler.start(&self.core) {
             self.scheduler.enqueue(
+                write.tenant.as_str(),
                 || ResourceEvent {
                     tenant_id: write.tenant.clone(),
                     fhir_version: write.fhir_version,

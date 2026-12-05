@@ -153,6 +153,7 @@ Comparators supported: `eq` (default), `in`. Native `filterBy.comparator` values
 |----------|---------|-------------|
 | `HFS_SUBSCRIPTIONS_ENABLED` | `false` | Enable the subscription engine |
 | `HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY` | `1024` | Resource events waiting for evaluation |
+| `HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY_PER_TENANT` | half the event queue | Resource events of one tenant waiting for evaluation, so one tenant's write volume cannot shed the others' events; kept between 1 and the event queue capacity. Set it to the event queue capacity on a single-tenant server to give that tenant the whole queue |
 | `HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS` | `1024` | Global queued + active notifications, including retry sleeps |
 | `HFS_SUBSCRIPTION_PER_SUBSCRIPTION_QUEUE_CAPACITY` | `32` | Queued + active notifications for one `(tenant, subscription_id)` |
 | `HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT` | half the global budget | Queued + active notifications for all of one tenant's subscriptions, so one tenant's slow receivers cannot shed the others'; kept between the per-subscription capacity and the global budget |
@@ -469,12 +470,13 @@ Retained payload-bearing work is bounded by **ingress capacity + one evaluating 
 Admission uses **drop-new** at ingress, global notification, and per-subscription capacity. The synchronous observer never blocks a committed write. A new notification may also be shed temporarily while cancelled workers retire and occupy the bounded worker slots. Fixed warning reasons identify each policy:
 
 - `Subscription resource event shed: ingress queue full (drop-new)`
+- `Subscription resource event shed: tenant share of the ingress queue full (drop-new)`
 - `Subscription resource event shed: ingress closed`
 - `Subscription notification shed: global queue full (drop-new)`
 - `Subscription notification shed: subscription queue full (drop-new)`
 - `Subscription notification shed: worker retirement limit (drop-new)`
 
-`dispatch_snapshot()` exposes effective limits, coherent occupancy and cumulative counters (`dropped_ingress_full`, `dropped_ingress_closed`, `dropped_global_full`, `dropped_subscription_full`, `dropped_worker_full`). `resident_notifications` is the authoritative retained-notification gauge. These process-local diagnostics are not exported as new Prometheus series.
+`dispatch_snapshot()` exposes effective limits, coherent occupancy and cumulative counters (`dropped_ingress_full`, `dropped_ingress_tenant_full`, `dropped_ingress_closed`, `dropped_global_full`, `dropped_subscription_full`, `dropped_worker_full`). `resident_notifications` is the authoritative retained-notification gauge. These process-local diagnostics are not exported as new Prometheus series.
 
 Ingress shedding happens before evaluation and consumes no event number. Once a subscription matches, its number advances even if notification admission fails; receivers can therefore observe gaps. Admitted events are sent FIFO within the current subscription generation, and a retry cannot be overtaken by the next event. Shedding does not increment receiver failure streaks or delivery-failure statistics. Circuit-breaker failures remain counted once per exhausted/permanently failed notification, not per HTTP attempt. `error` blocks new matches while already-admitted notifications drain; terminal `off` cancels their remainder.
 

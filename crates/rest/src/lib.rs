@@ -1421,6 +1421,16 @@ fn subscription_dispatch_config(
             fallback.max(1),
         ));
     }
+    // Unset keeps the engine's default, half the event queue.
+    const TENANT_INGRESS_SHARE: &str = "HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY_PER_TENANT";
+    if let Some(raw) = lookup(TENANT_INGRESS_SHARE) {
+        let fallback = config.event_queue_capacity / 2;
+        config.event_queue_capacity_per_tenant = Some(subscription_dispatch_limit(
+            TENANT_INGRESS_SHARE,
+            Some(&raw),
+            fallback.max(1),
+        ));
+    }
     // Unlike the limits above, 0 is valid here: it disables the `$events` history.
     if let Some(raw) = lookup("HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE") {
         match raw.trim().parse::<usize>() {
@@ -1732,6 +1742,10 @@ mod subscription_dispatch_config_tests {
         let actual = engine.dispatch_snapshot();
         assert_eq!(actual.event_queue_capacity, defaults.event_queue_capacity);
         assert_eq!(
+            actual.event_queue_capacity_per_tenant,
+            defaults.event_queue_capacity / 2
+        );
+        assert_eq!(
             actual.max_pending_notifications,
             defaults.max_pending_notifications
         );
@@ -1772,6 +1786,7 @@ mod subscription_dispatch_config_tests {
                 Some(
                     match name {
                         "HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY" => " 7 ",
+                        "HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY_PER_TENANT" => "5",
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS" => "3",
                         "HFS_SUBSCRIPTION_PER_SUBSCRIPTION_QUEUE_CAPACITY" => "9",
                         "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY" => "2",
@@ -1790,6 +1805,7 @@ mod subscription_dispatch_config_tests {
         );
         let actual = engine.dispatch_snapshot();
         assert_eq!(actual.event_queue_capacity, 7);
+        assert_eq!(actual.event_queue_capacity_per_tenant, 5);
         assert_eq!(actual.max_pending_notifications, 3);
         assert_eq!(actual.per_subscription_queue_capacity, 3);
         assert_eq!(
