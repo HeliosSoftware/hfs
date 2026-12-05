@@ -24,7 +24,7 @@ use helios_persistence::tenant::TenantContext;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::graph::{GraphPlan, PlanNode};
+use super::graph::{DependencyOrigin, GraphPlan, PlanNode};
 use super::subject::{ResolvedSubject, SubjectSource};
 use crate::audit::AttributeToPrincipal;
 use crate::error::RestError;
@@ -124,6 +124,14 @@ impl<'a> From<&'a ResolvedSubject> for AuditedSubject<'a> {
 /// `{type}/{id}/_history/{versionId}` read from storage, or `subject-digest`,
 /// the SHA-256 of an inline subject.
 ///
+/// A Library subject runs the ViewDefinitions and Libraries it depends on,
+/// and a dependency storage does not have may come from the request's inline
+/// `context`. So each of `dependencies` is identified the same way:
+/// `dependency-version` for a stored one, `dependency-digest` for one taken
+/// from `context`. An event with no `dependency-digest` ran stored
+/// dependencies only. At most [`MAX_AUDIT_DEPENDENCIES`] are listed, those
+/// from `context` first, and `dependencies-omitted` counts the rest.
+///
 /// Neither middleware records these operations. The authorization middleware
 /// leaves them to their handler, and the audit middleware leaves every `POST`
 /// without a resource type to the batch handler. So this event is their only
@@ -134,6 +142,7 @@ pub(super) async fn authorize_reads<'a, S>(
     principal: Option<&Principal>,
     operation: &str,
     subject: AuditedSubject<'_>,
+    dependencies: &[DependencyOrigin],
     resource_types: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), RestError>
 where
@@ -173,13 +182,21 @@ where
     }
     event = event.detail("subject-source", subject.source.as_str());
     let identity = match subject.source {
-        SubjectSource::Inline => Some(("subject-digest", subject_digest(subject.resource))),
+        SubjectSource::Inline => Some(("subject-digest", definition_digest(subject.resource))),
         SubjectSource::Canonical | SubjectSource::Reference => {
-            subject_version(subject).map(|version| ("subject-version", version))
+            stored_version(subject.resource, subject.version_id)
+                .map(|version| ("subject-version", version))
         }
     };
     if let Some((name, value)) = identity {
         event = event.detail(name, value);
+    }
+    let (listed, omitted) = dependency_details(dependencies);
+    for (name, value) in listed {
+        event = event.detail(name, audit_label(value));
+    }
+    if omitted > 0 {
+        event = event.detail("dependencies-omitted", omitted.to_string());
     }
     if let Some(principal) = principal {
         event = event.principal(principal);
@@ -212,20 +229,46 @@ fn subject_label(subject: &Value) -> Option<String> {
     Some(format!("{resource_type}/{id}"))
 }
 
-/// The stored version a subject was read from, as
+/// The most dependencies an audit event identifies. A plan holds at most
+/// `sof_sqlquery_max_vds` of them (16 by default), which an operator may
+/// raise; the event stays bounded whatever that is set to.
+const MAX_AUDIT_DEPENDENCIES: usize = 64;
+
+/// The detail an audit event records for each of `dependencies`, and how
+/// many were left out past [`MAX_AUDIT_DEPENDENCIES`]. Those taken from the
+/// request's `context` come first, so the cap never hides one. A stored
+/// dependency with no known version has no detail.
+fn dependency_details(dependencies: &[DependencyOrigin]) -> (Vec<(&'static str, &str)>, usize) {
+    let digests = dependencies.iter().filter_map(|origin| match origin {
+        DependencyOrigin::Context { digest } => Some(("dependency-digest", digest.as_str())),
+        DependencyOrigin::Stored { .. } => None,
+    });
+    let versions = dependencies.iter().filter_map(|origin| match origin {
+        DependencyOrigin::Stored { version } => {
+            version.as_deref().map(|v| ("dependency-version", v))
+        }
+        DependencyOrigin::Context { .. } => None,
+    });
+    let mut details: Vec<_> = digests.chain(versions).collect();
+    let omitted = details.len().saturating_sub(MAX_AUDIT_DEPENDENCIES);
+    details.truncate(MAX_AUDIT_DEPENDENCIES);
+    (details, omitted)
+}
+
+/// The stored version `resource` was read as, in the form
 /// `{resourceType}/{id}/_history/{versionId}`; `None` when the backend
 /// reported no version or the resource lacks a type or an id.
-fn subject_version(subject: AuditedSubject<'_>) -> Option<String> {
-    let version_id = subject.version_id?;
-    let resource_type = subject.resource.get("resourceType")?.as_str()?;
-    let id = subject.resource.get("id")?.as_str()?;
+pub(super) fn stored_version(resource: &Value, version_id: Option<&str>) -> Option<String> {
+    let version_id = version_id?;
+    let resource_type = resource.get("resourceType")?.as_str()?;
+    let id = resource.get("id")?.as_str()?;
     Some(format!("{resource_type}/{id}/_history/{version_id}"))
 }
 
-/// `sha256:` and the lowercase hex SHA-256 of `subject` as the server
+/// `sha256:` and the lowercase hex SHA-256 of `definition` as the server
 /// serializes it: compact JSON, with no whitespace between tokens.
-fn subject_digest(subject: &Value) -> String {
-    let digest = Sha256::digest(subject.to_string());
+pub(super) fn definition_digest(definition: &Value) -> String {
+    let digest = Sha256::digest(definition.to_string());
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("sha256:{hex}")
 }
@@ -328,6 +371,7 @@ mod tests {
     fn plan(nodes: Vec<PlanNode>) -> GraphPlan {
         GraphPlan {
             nodes,
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         }
     }
@@ -423,17 +467,44 @@ mod tests {
     #[test]
     fn a_stored_subject_is_identified_by_the_version_read() {
         let view = json!({"resourceType": "ViewDefinition", "id": "v", "url": "http://x/v"});
-        let stored = |version_id| AuditedSubject {
-            resource: &view,
-            source: SubjectSource::Canonical,
-            version_id,
-        };
         assert_eq!(
-            subject_version(stored(Some("3"))).as_deref(),
+            stored_version(&view, Some("3")).as_deref(),
             Some("ViewDefinition/v/_history/3")
         );
-        assert_eq!(subject_version(stored(None)), None);
-        assert_eq!(subject_version(AuditedSubject::inline(&view)), None);
+        assert_eq!(stored_version(&view, None), None);
+        assert_eq!(
+            stored_version(&json!({"resourceType": "ViewDefinition"}), Some("3")),
+            None
+        );
+    }
+
+    #[test]
+    fn dependencies_from_context_are_listed_first_and_the_list_is_capped() {
+        let stored = |n: usize| DependencyOrigin::Stored {
+            version: Some(format!("ViewDefinition/v{n}/_history/1")),
+        };
+        let unversioned = DependencyOrigin::Stored { version: None };
+        let context = DependencyOrigin::Context {
+            digest: "sha256:ab".to_string(),
+        };
+        assert_eq!(dependency_details(&[]), (Vec::new(), 0));
+        assert_eq!(
+            dependency_details(&[stored(0), unversioned, context.clone()]),
+            (
+                vec![
+                    ("dependency-digest", "sha256:ab"),
+                    ("dependency-version", "ViewDefinition/v0/_history/1"),
+                ],
+                0
+            )
+        );
+
+        let mut many: Vec<_> = (0..MAX_AUDIT_DEPENDENCIES + 2).map(stored).collect();
+        many.push(context);
+        let (listed, omitted) = dependency_details(&many);
+        assert_eq!(listed.len(), MAX_AUDIT_DEPENDENCIES);
+        assert_eq!(omitted, 3);
+        assert_eq!(listed[0], ("dependency-digest", "sha256:ab"));
     }
 
     #[test]
@@ -447,7 +518,7 @@ mod tests {
         let audited = AuditedSubject::from(&resolved);
         assert_eq!(audited.source, SubjectSource::Reference);
         assert_eq!(
-            subject_version(audited).as_deref(),
+            stored_version(audited.resource, audited.version_id).as_deref(),
             Some("ViewDefinition/v/_history/2")
         );
     }
@@ -455,21 +526,21 @@ mod tests {
     #[test]
     fn an_inline_subject_is_identified_by_its_digest() {
         assert_eq!(
-            subject_digest(&json!({})),
+            definition_digest(&json!({})),
             "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
         );
         let observations = json!({"resourceType": "ViewDefinition", "url": "http://x/v", "resource": "Observation"});
         let patients =
             json!({"resourceType": "ViewDefinition", "url": "http://x/v", "resource": "Patient"});
-        let digest = subject_digest(&observations);
+        let digest = definition_digest(&observations);
         assert_eq!(digest.len(), "sha256:".len() + 64);
         assert!(
             digest["sha256:".len()..]
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit())
         );
-        assert_eq!(digest, subject_digest(&observations));
-        assert_ne!(digest, subject_digest(&patients));
+        assert_eq!(digest, definition_digest(&observations));
+        assert_ne!(digest, definition_digest(&patients));
     }
 
     #[test]
