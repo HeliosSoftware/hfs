@@ -424,8 +424,9 @@ where
     let tenant = &tenant;
     let correlation = &correlation;
     let progress_ref = &progress;
-    // The Bundle request's `Prefer: handling`, which a history entry honours
-    // like a direct history read does (#2380).
+    // The Bundle request's `Prefer: handling`, which a GET entry honours like
+    // the direct request does: a history read (#2380), a search and a
+    // compartment search (#3466).
     let strict = prefer.is_strict();
 
     // Entries are independent per the FHIR spec ("the server may process the
@@ -1353,7 +1354,8 @@ fn transaction_entry_write(
 /// rather than an id. `emit_entry_audit` reads it after everything else.
 ///
 /// `strict` is whether the Bundle request sent `Prefer: handling=strict`, which
-/// a history entry honours like a direct history read does (#2380).
+/// a GET entry honours like the direct request does: a history read (#2380), a
+/// search and a compartment search (#3466).
 #[allow(clippy::too_many_arguments)]
 async fn process_batch_entry<S>(
     state: &AppState<S>,
@@ -3368,6 +3370,12 @@ impl GetEntryTarget {
 /// history read go through [`execute_vread`] and [`execute_history_bundle`], the
 /// code the direct handlers call (#2380).
 ///
+/// `strict` is the Bundle request's `Prefer: handling=strict`, honoured as the
+/// direct handler honours it: by a history read (#2380), by a search, where an
+/// unknown parameter, an unsupported `_sort` or a failed terminology expansion
+/// becomes this entry's error (#3466), and by a compartment search, where an
+/// unknown parameter does. A read and a vread take no parameters to judge.
+///
 /// `if_none_match` is the entry's `ifNoneMatch`, honoured on an instance read
 /// only (#869): `GET [type]/[id]` answers `If-None-Match` and the other three
 /// targets do not, so neither does their entry. The transaction arm runs an
@@ -3403,7 +3411,12 @@ where
                 chains,
                 &resource_type,
                 pairs,
-                false,
+                // The Bundle request's `Prefer: handling`, honoured as a direct
+                // search honours it: under strict an unknown parameter, an
+                // unsupported `_sort` or a failed terminology expansion of a
+                // `:in` / `:below` / `:above` parameter fails this entry
+                // (#3466) instead of answering a wider searchset.
+                strict,
                 None,
             )
             .await
@@ -3433,7 +3446,9 @@ where
                 &compartment_id,
                 &target_type,
                 pairs,
-                false,
+                // `Prefer: handling`, as for the search entry above: under
+                // strict an unknown parameter fails this entry (#3466).
+                strict,
             )
             .await
             {
