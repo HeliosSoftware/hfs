@@ -1916,7 +1916,9 @@ impl MongoBackend {
 
     /// Whether the generation-9 tuple index `idx_search_composite_tuple_qty_v2`
     /// is ready to hint (#3438): the background `tuple_code` coverage check
-    /// waits for it, and the `$reindex` marker check runs unhinted until then.
+    /// waits for it, the `$reindex` marker check runs unhinted until then,
+    /// and the tuple search hints it from then on
+    /// ([`super::search_index_builder::TupleIndexFlags::tuple_hint`]).
     pub(super) fn composite_tuple_index_ready(&self) -> bool {
         self.composite_tuple_index_flags.hint_ready()
     }

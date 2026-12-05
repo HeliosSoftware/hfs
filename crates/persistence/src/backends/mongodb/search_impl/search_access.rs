@@ -5,8 +5,10 @@
 
 use super::super::schema::{RESOURCES_IDENTITY_INDEX, RESOURCES_LIVENESS_INDEX};
 use super::super::search_deadline::{self, SearchCommand};
+use super::super::search_index_builder::TupleIndexFlags;
 use super::super::search_index_catalog::{
-    SEARCH_COMPOSITE_INDEX, SEARCH_DATE_END_INDEX, SEARCH_DATE_RANGE_INDEX,
+    COMPOSITE_TUPLE_INDEX, SEARCH_COMPOSITE_INDEX, SEARCH_DATE_END_INDEX, SEARCH_DATE_RANGE_INDEX,
+    SUPERSEDED_COMPOSITE_TUPLE_INDEX,
 };
 use super::internal_error;
 use crate::error::{QueryErrorExt, StorageResult};
@@ -40,9 +42,10 @@ fn wraps_or(filter: &Document) -> bool {
 pub(super) struct PredicateAccess {
     pub(super) discovery: IndexAccess,
     membership: MembershipAccess,
-    /// Name of the date index hinted for discovery. `None` leaves the choice
-    /// to MongoDB, which plans each arm of a root `$or` separately.
-    date_hint: Option<&'static str>,
+    /// Name of the index hinted for discovery: a date index, or a tuple index
+    /// for a composite tuple predicate. `None` leaves the choice to MongoDB,
+    /// which plans each arm of a root `$or` separately.
+    discovery_index: Option<&'static str>,
 }
 
 impl Default for PredicateAccess {
@@ -50,7 +53,7 @@ impl Default for PredicateAccess {
         Self {
             discovery: IndexAccess::Automatic,
             membership: MembershipAccess::CandidateIds,
-            date_hint: None,
+            discovery_index: None,
         }
     }
 }
@@ -118,23 +121,31 @@ impl PredicateAccess {
         Self {
             discovery,
             membership: token_membership_access(filter, parameter),
-            date_hint,
+            discovery_index: date_hint,
         }
     }
 
-    /// A composite token+quantity predicate over `tuple_code`: MongoDB picks
-    /// `idx_search_composite_tuple_qty_v2` itself, the only index holding the code
-    /// and the value together, for discovery and for candidate-ID membership.
-    pub(super) fn composite_tuple() -> Self {
+    /// A composite token+quantity predicate over `tuple_code`. Every read
+    /// the predicate drives (pages, totals, probes, ordered windows) hints
+    /// `tuple_index`, the tuple index the flags say is built
+    /// ([`TupleIndexFlags::tuple_hint`]): left to itself, the planner can
+    /// pick `idx_search_composite`, which walks every row of the type (CI run
+    /// 47335388397, #3438). `None` (no tuple index known built) leaves the
+    /// choice to MongoDB. Membership against known candidates stays unhinted.
+    ///
+    /// Discovery stays [`IndexAccess::Automatic`], so the predicate never
+    /// becomes the hinted driver of an index intersection over a date
+    /// predicate, and its hint is never applied to another predicate's read.
+    pub(super) fn composite_tuple(tuple_index: Option<&'static str>) -> Self {
         Self {
             discovery: IndexAccess::Automatic,
             membership: MembershipAccess::Automatic,
-            date_hint: None,
+            discovery_index: tuple_index,
         }
     }
 
     pub(super) fn discovery_hint(self) -> Option<Hint> {
-        self.date_hint.map(|name| Hint::Name(name.to_owned()))
+        self.discovery_index.map(|name| Hint::Name(name.to_owned()))
     }
 }
 
@@ -241,6 +252,53 @@ pub(super) fn date_hint_rejected(hint: &Option<Hint>, error: &mongodb::error::Er
         && hint_rejected(error)
 }
 
+tokio::task_local! {
+    /// The tuple-index flags of the backend running the current search, so a
+    /// rejected tuple hint, noticed deep in a read helper, clears them.
+    static TUPLE_INDEX_FLAGS: TupleIndexFlags;
+}
+
+/// Runs `work` (one search, count or reference-value read) with `flags` as the
+/// flags a rejected tuple hint clears ([`tuple_hint_rejected`]).
+pub(super) async fn with_tuple_index_flags<T>(
+    flags: TupleIndexFlags,
+    work: impl Future<Output = T>,
+) -> T {
+    TUPLE_INDEX_FLAGS.scope(flags, work).await
+}
+
+/// Whether the server rejected `hint` because it names a tuple index that
+/// is gone or hidden since the last inspection (#3438). When it does, the
+/// index's readiness flag is cleared for the backend running the search, so
+/// later tuple searches stop hinting it until an inspection publishes it
+/// again; the caller runs the read once more unhinted.
+pub(super) fn tuple_hint_rejected(hint: &Option<Hint>, error: &mongodb::error::Error) -> bool {
+    let Some(Hint::Name(name)) = hint else {
+        return false;
+    };
+    if (name != COMPOSITE_TUPLE_INDEX && name != SUPERSEDED_COMPOSITE_TUPLE_INDEX)
+        || !hint_rejected(error)
+    {
+        return false;
+    }
+    let cleared = TUPLE_INDEX_FLAGS
+        .try_with(|flags| flags.clear_rejected(name))
+        .unwrap_or(false);
+    tracing::warn!(
+        index = %name,
+        cleared,
+        "the server rejected the tuple search's hint: the index is missing or hidden; \
+         marked it not ready and running the read unhinted"
+    );
+    true
+}
+
+/// A rejected discovery hint (a date index or a tuple index) whose read runs
+/// once more unhinted.
+pub(super) fn discovery_hint_rejected(hint: &Option<Hint>, error: &mongodb::error::Error) -> bool {
+    date_hint_rejected(hint, error) || tuple_hint_rejected(hint, error)
+}
+
 /// The liveness index, hinted by every read that asks which candidate ids
 /// are live (#2601).
 pub(super) fn liveness_hint() -> Option<Hint> {
@@ -249,12 +307,13 @@ pub(super) fn liveness_hint() -> Option<Hint> {
 
 /// The hint to run again with when the server rejects `hint` because its
 /// index is missing, or `None` when the rejection must propagate: no hint
-/// for a date index, the required identity index for the liveness index.
+/// for a date or tuple index, the required identity index for the liveness
+/// index.
 fn fallback_for_rejected(
     hint: &Option<Hint>,
     error: &mongodb::error::Error,
 ) -> Option<Option<Hint>> {
-    if date_hint_rejected(hint, error) {
+    if discovery_hint_rejected(hint, error) {
         return Some(None);
     }
     (*hint == liveness_hint() && hint_rejected(error))
@@ -264,7 +323,9 @@ fn fallback_for_rejected(
 /// Runs `operation` with `hint`. When the hint names a date index and
 /// the server rejects it because the index is gone, which happens on a node
 /// still hinting a superseded value index that a newer node has dropped
-/// (rolling upgrade), runs the operation once more without it. A rejected
+/// (rolling upgrade), runs the operation once more without it; so does a
+/// rejected tuple-index hint, which also clears that index's readiness flag
+/// ([`tuple_hint_rejected`]). A rejected
 /// liveness hint (an index dropped by hand, or a store that has not booted
 /// this build) runs once more on the identity index, which reads the same
 /// ids with a fetch. The identity index is required, so a rejection of that
@@ -684,6 +745,69 @@ mod tests {
             fallback_for_rejected(&liveness_hint(), &command_error(2, "invalid query")),
             None
         );
+    }
+
+    /// #3438: the composite tuple predicate hints the tuple index it was
+    /// given for discovery only, and none when no tuple index is known built.
+    #[test]
+    fn the_composite_tuple_access_hints_its_tuple_index_for_discovery_only() {
+        for index in [COMPOSITE_TUPLE_INDEX, SUPERSEDED_COMPOSITE_TUPLE_INDEX] {
+            let access = PredicateAccess::composite_tuple(Some(index));
+            assert_eq!(access.discovery, IndexAccess::Automatic);
+            assert_eq!(access.discovery_hint(), Some(Hint::Name(index.to_owned())));
+            for source in [
+                CandidateSource::Unfiltered,
+                CandidateSource::IndexedPredicate,
+            ] {
+                assert_eq!(source.membership_hint(access, 1), None, "{index}");
+            }
+        }
+        assert_eq!(
+            PredicateAccess::composite_tuple(None).discovery_hint(),
+            None
+        );
+    }
+
+    /// #3438: a rejected tuple hint runs again unhinted and clears the flag of
+    /// the index it named for the backend whose search it is; outside a
+    /// search scope it still runs again unhinted.
+    #[test]
+    fn a_rejected_tuple_hint_runs_unhinted_and_clears_its_flag() {
+        use super::super::super::search_index_builder::TupleIndexReadiness;
+        let command_error = |code, message| {
+            let command: mongodb::error::CommandError =
+                mongodb::bson::from_document(doc! {"code": code, "errmsg": message}).unwrap();
+            mongodb::error::Error::from(mongodb::error::ErrorKind::Command(command))
+        };
+        let missing = command_error(2, "hint provided does not correspond to an existing index");
+        let v2 = Some(Hint::Name(COMPOSITE_TUPLE_INDEX.to_owned()));
+        let v1 = Some(Hint::Name(SUPERSEDED_COMPOSITE_TUPLE_INDEX.to_owned()));
+        let flags = TupleIndexFlags::default();
+        flags.publish(TupleIndexReadiness {
+            hint_ready: true,
+            superseded_ready: true,
+            usable: true,
+        });
+        assert_eq!(fallback_for_rejected(&v2, &missing), Some(None));
+        assert!(flags.hint_ready(), "no search scope: nothing to clear");
+        assert_eq!(
+            fallback_for_rejected(&v2, &command_error(2, "invalid query")),
+            None
+        );
+        TUPLE_INDEX_FLAGS.sync_scope(flags.clone(), || {
+            assert_eq!(
+                fallback_for_rejected(&v2, &command_error(50, "time limit")),
+                None
+            );
+            assert!(flags.hint_ready());
+            assert_eq!(fallback_for_rejected(&v2, &missing), Some(None));
+        });
+        assert!(!flags.hint_ready() && flags.superseded_ready() && flags.usable());
+        TUPLE_INDEX_FLAGS.sync_scope(flags.clone(), || {
+            assert!(discovery_hint_rejected(&v1, &missing));
+        });
+        assert!(!flags.superseded_ready() && flags.usable());
+        assert_eq!(flags.tuple_hint(), None);
     }
 
     #[test]

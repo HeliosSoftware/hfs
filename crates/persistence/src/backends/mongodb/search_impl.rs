@@ -2124,12 +2124,56 @@ impl MongoBackend {
         search_deadline::run(timeout, self.search_inner(tenant, query, shape)).await
     }
 
+    /// [`Self::search_inner_unscoped`] with this backend's tuple-index flags
+    /// as the ones a rejected tuple hint clears (#3438).
+    async fn search_inner(
+        &self,
+        tenant: &TenantContext,
+        query: &SearchQuery,
+        shape: RowShape,
+    ) -> StorageResult<SearchResult> {
+        search_access::with_tuple_index_flags(
+            self.composite_tuple_index_flags().clone(),
+            self.search_inner_unscoped(tenant, query, shape),
+        )
+        .await
+    }
+
+    /// [`Self::search_count_inner_unscoped`] under the tuple-index flags, as
+    /// [`Self::search_inner`].
+    async fn search_count_inner(
+        &self,
+        tenant: &TenantContext,
+        query: &SearchQuery,
+    ) -> StorageResult<u64> {
+        search_access::with_tuple_index_flags(
+            self.composite_tuple_index_flags().clone(),
+            self.search_count_inner_unscoped(tenant, query),
+        )
+        .await
+    }
+
+    /// [`Self::reference_values_inner_unscoped`] under the tuple-index flags,
+    /// as [`Self::search_inner`].
+    async fn reference_values_inner(
+        &self,
+        tenant: &TenantContext,
+        query: &SearchQuery,
+        reference_param: &str,
+    ) -> StorageResult<Vec<String>> {
+        search_access::with_tuple_index_flags(
+            self.composite_tuple_index_flags().clone(),
+            self.reference_values_inner_unscoped(tenant, query, reference_param),
+        )
+        .await
+    }
+
     /// Every reference value of `reference_param` held by the resources that
     /// match `query`, deduplicated (#2294). Matching ids are drained id-only;
     /// their values come from the reference rows of the search index, except
     /// for resources whose rows are still deferred (#1975), which are read
     /// from their bodies exactly as the resolver would.
-    async fn reference_values_inner(
+    async fn reference_values_inner_unscoped(
         &self,
         tenant: &TenantContext,
         query: &SearchQuery,
@@ -2272,7 +2316,7 @@ impl MongoBackend {
         Ok(values.into_iter().collect())
     }
 
-    async fn search_inner(
+    async fn search_inner_unscoped(
         &self,
         tenant: &TenantContext,
         query: &SearchQuery,
@@ -2704,7 +2748,7 @@ impl MongoBackend {
         })
     }
 
-    async fn search_count_inner(
+    async fn search_count_inner_unscoped(
         &self,
         tenant: &TenantContext,
         query: &SearchQuery,

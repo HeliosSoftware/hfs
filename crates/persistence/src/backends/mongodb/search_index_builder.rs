@@ -94,8 +94,9 @@ use super::search_index_catalog::{
     COMPOSITE_TUPLE_INDEX, DATE_RANGE_GENERATION, IndexBuild, QUANTITY_RANGE_GENERATION,
     SEARCH_DATE_END_INDEX, SEARCH_INDEX_COLLECTION, SEARCH_INDEX_CONTAINED_COLLECTION,
     SEARCH_INDEX_GENERATION, SEARCH_QUANTITY_HIGH_INDEX, SEARCH_QUANTITY_RANGE_INDEX,
-    SearchIndexSpec, create_indexes_command, current_specs, superseded_composite_tuple_spec,
-    superseded_contained_spec, superseded_date_v2_spec, superseded_v1_specs,
+    SUPERSEDED_COMPOSITE_TUPLE_INDEX, SearchIndexSpec, create_indexes_command, current_specs,
+    superseded_composite_tuple_spec, superseded_contained_spec, superseded_date_v2_spec,
+    superseded_v1_specs,
 };
 use crate::types::{absolute_reference_target, strip_reference_version};
 
@@ -233,8 +234,10 @@ impl Inspection {
     /// (#3438). While it builds, the tuple search still has the old one, which
     /// is dropped only after the build. A database with neither keeps pair
     /// validation: the tuple path is gated on
-    /// [`Self::composite_tuple_search_usable`]. The planner never hints either
-    /// index; the coverage check waits for
+    /// [`Self::composite_tuple_search_usable`]. The tuple search hints
+    /// generation 9's index once [`Self::composite_tuple_index_ready`], and
+    /// generation 6's while only that one is built
+    /// ([`TupleIndexFlags::tuple_hint`]); the coverage check waits for
     /// [`Self::composite_tuple_index_ready`].
     fn existing_indexes_ready(&self) -> bool {
         let additive = |name: &str| {
@@ -275,6 +278,7 @@ impl Inspection {
     fn tuple_index_readiness(&self) -> TupleIndexReadiness {
         TupleIndexReadiness {
             hint_ready: self.composite_tuple_index_ready(),
+            superseded_ready: self.superseded_tuple_index_ready,
             usable: self.composite_tuple_search_usable(),
         }
     }
@@ -284,8 +288,12 @@ impl Inspection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct TupleIndexReadiness {
     /// [`COMPOSITE_TUPLE_INDEX`] is present with its exact spec, visible and
-    /// built: the coverage check may hint it.
+    /// built: the coverage check and the tuple search may hint it.
     pub(super) hint_ready: bool,
+    /// Generation 6's [`SUPERSEDED_COMPOSITE_TUPLE_INDEX`] is present with its
+    /// catalog spec, visible and built: the tuple search may hint it while
+    /// [`Self::hint_ready`] is not set.
+    pub(super) superseded_ready: bool,
     /// That index, or generation 6's superseded one, is present and built:
     /// the planner may take the tuple path.
     pub(super) usable: bool,
@@ -293,18 +301,60 @@ pub(super) struct TupleIndexReadiness {
 
 /// The tuple-index readiness the backend shares with its builder (#3438):
 /// set by every builder inspection, by the background coverage check's own
-/// inspection, and cleared by a coverage check whose hint the server
-/// rejected. Clones share the flags.
+/// inspection, and cleared by a coverage check or a tuple search whose hint
+/// the server rejected. Clones share the flags.
 #[derive(Debug, Clone, Default)]
 pub(super) struct TupleIndexFlags {
     hint_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    superseded_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     usable: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TupleIndexFlags {
     pub(super) fn publish(&self, readiness: TupleIndexReadiness) {
         self.set_hint_ready(readiness.hint_ready);
+        self.set_superseded_ready(readiness.superseded_ready);
         self.set_usable(readiness.usable);
+    }
+
+    /// The index the tuple search hints (#3438): [`COMPOSITE_TUPLE_INDEX`]
+    /// when it is ready, else generation 6's
+    /// [`SUPERSEDED_COMPOSITE_TUPLE_INDEX`] when that one is known built (an
+    /// upgrade whose generation-9 build is still running), else none, and the
+    /// planner chooses.
+    pub(super) fn tuple_hint(&self) -> Option<&'static str> {
+        if self.hint_ready() {
+            Some(COMPOSITE_TUPLE_INDEX)
+        } else if self.superseded_ready() {
+            Some(SUPERSEDED_COMPOSITE_TUPLE_INDEX)
+        } else {
+            None
+        }
+    }
+
+    /// Clears the flag behind `index` after the server rejected a hint of it
+    /// (the index was dropped or hidden since the last inspection), so later
+    /// searches stop hinting it until an inspection publishes it again.
+    /// Returns whether `index` is one of the tuple indexes.
+    pub(super) fn clear_rejected(&self, index: &str) -> bool {
+        if index == COMPOSITE_TUPLE_INDEX {
+            self.set_hint_ready(false);
+        } else if index == SUPERSEDED_COMPOSITE_TUPLE_INDEX {
+            self.set_superseded_ready(false);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn superseded_ready(&self) -> bool {
+        self.superseded_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn set_superseded_ready(&self, ready: bool) {
+        self.superseded_ready
+            .store(ready, std::sync::atomic::Ordering::Release);
     }
 
     pub(super) fn hint_ready(&self) -> bool {
@@ -1534,6 +1584,7 @@ mod builder_tests {
             readiness(&without_new),
             TupleIndexReadiness {
                 hint_ready: false,
+                superseded_ready: false,
                 usable: false
             }
         );
@@ -1543,6 +1594,7 @@ mod builder_tests {
             readiness(&with_old),
             TupleIndexReadiness {
                 hint_ready: false,
+                superseded_ready: true,
                 usable: true
             }
         );
@@ -1568,6 +1620,7 @@ mod builder_tests {
             readiness(&both),
             TupleIndexReadiness {
                 hint_ready: true,
+                superseded_ready: true,
                 usable: true
             }
         );
@@ -1582,11 +1635,43 @@ mod builder_tests {
         assert!(!flags.hint_ready() && !flags.usable());
         flags.publish(TupleIndexReadiness {
             hint_ready: true,
+            superseded_ready: false,
             usable: true,
         });
         assert!(clone.hint_ready() && clone.usable());
         clone.set_hint_ready(false);
         assert!(!flags.hint_ready() && flags.usable());
+    }
+
+    /// #3438: the tuple search hints generation 9's index when it is ready,
+    /// generation 6's while only that one is built, and nothing otherwise; a
+    /// rejected hint clears only the flag of the index it named.
+    #[test]
+    fn the_tuple_hint_follows_the_flags_and_a_rejection_clears_one() {
+        let flags = TupleIndexFlags::default();
+        assert_eq!(flags.tuple_hint(), None);
+        flags.publish(TupleIndexReadiness {
+            hint_ready: false,
+            superseded_ready: true,
+            usable: true,
+        });
+        assert_eq!(flags.tuple_hint(), Some(SUPERSEDED_COMPOSITE_TUPLE_INDEX));
+        flags.publish(TupleIndexReadiness {
+            hint_ready: true,
+            superseded_ready: true,
+            usable: true,
+        });
+        assert_eq!(flags.tuple_hint(), Some(COMPOSITE_TUPLE_INDEX));
+
+        assert!(!flags.clear_rejected("idx_search_composite"));
+        assert_eq!(flags.tuple_hint(), Some(COMPOSITE_TUPLE_INDEX));
+        assert!(flags.clear_rejected(COMPOSITE_TUPLE_INDEX));
+        assert_eq!(flags.tuple_hint(), Some(SUPERSEDED_COMPOSITE_TUPLE_INDEX));
+        assert!(flags.clear_rejected(SUPERSEDED_COMPOSITE_TUPLE_INDEX));
+        assert_eq!(flags.tuple_hint(), None);
+        // The tuple path itself stays on: it runs unhinted until the next
+        // inspection.
+        assert!(flags.usable());
     }
 
     /// #3438: generation 6's tuple index is superseded by name, and the

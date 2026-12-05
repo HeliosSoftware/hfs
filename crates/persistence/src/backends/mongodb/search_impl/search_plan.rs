@@ -11,7 +11,8 @@ use super::super::search_index_catalog::{SEARCH_DATE_END_INDEX, SEARCH_DATE_RANG
 use super::collect_documents;
 use super::search_access::{
     CandidateSource, CompositeMembership, IndexAccess, PredicateAccess, aggregate_membership,
-    date_hint_rejected, liveness_hint, matching_index_ids, membership_pipeline, with_hint_fallback,
+    discovery_hint_rejected, liveness_hint, matching_index_ids, membership_pipeline,
+    with_hint_fallback,
 };
 
 use super::{
@@ -798,12 +799,33 @@ impl MongoBackend {
         filter: Document,
         indexes_ready: bool,
     ) -> IndexPredicate {
-        let mut predicate = IndexPredicate::new_with_date_end(
+        let predicate = IndexPredicate::new_with_date_end(
             filter,
             parameter,
             indexes_ready,
             self.date_end_index_ready(),
         );
+        self.with_probe_key(
+            db,
+            tenant_id,
+            resource_type,
+            parameter,
+            predicate,
+            indexes_ready,
+        )
+    }
+
+    /// `predicate` with the probe-cache key of its filter and hint, as
+    /// [`Self::planning_predicate`] keys it.
+    fn with_probe_key(
+        &self,
+        db: &mongodb::Database,
+        tenant_id: &str,
+        resource_type: &str,
+        parameter: &SearchParameter,
+        mut predicate: IndexPredicate,
+        indexes_ready: bool,
+    ) -> IndexPredicate {
         let registry = self.tenant_registry(tenant_id);
         let definition = registry.read().get_param(resource_type, &parameter.name);
         let definition = definition
@@ -920,7 +942,9 @@ impl MongoBackend {
     /// on a code, as a plain predicate over the quantity rows' `tuple_code`
     /// (`idx_search_composite_tuple_qty_v2`): the row proves the code and the
     /// value of one group together, so the predicate is exact and needs no
-    /// pair validation. `None` keeps the pair-validation path: another shape
+    /// pair validation. Its reads hint the tuple index the flags say is built
+    /// ([`PredicateAccess::composite_tuple`]); a rejected hint runs the read
+    /// again unhinted and clears that flag. `None` keeps the pair-validation path: another shape
     /// (several values, a `ne` prefix, `|code`), indexes still building, no
     /// tuple index usable (neither `idx_search_composite_tuple_qty_v2` nor
     /// generation 6's `idx_search_composite_tuple_qty` present and built), or a
@@ -974,10 +998,20 @@ impl MongoBackend {
         let mut filter = point_quantity_filter(quantity.filter);
         filter.insert(super::super::composite_search::TUPLE_CODE_FIELD, code);
         tuple_index_guard(&mut filter);
-        let mut predicate =
-            self.planning_predicate(db, tenant_id, resource_type, parameter, filter, true);
-        predicate.access = PredicateAccess::composite_tuple();
-        Ok(Some(predicate))
+        // The hint is read once, here: every read this predicate drives
+        // carries the same one, and the probe key below records it.
+        let mut predicate = IndexPredicate::from(filter);
+        predicate.access =
+            PredicateAccess::composite_tuple(self.composite_tuple_index_flags().tuple_hint());
+        predicate.ordered_page_ready = true;
+        Ok(Some(self.with_probe_key(
+            db,
+            tenant_id,
+            resource_type,
+            parameter,
+            predicate,
+            true,
+        )))
     }
 
     /// A composite as one predicate. Its filter discovers candidates through one
@@ -1842,7 +1876,7 @@ where
             let result = command.await;
             budget.check_timeout(result.as_ref().is_err_and(optional_probe_timed_out))?;
             match result {
-                Err(error) if date_hint_rejected(&hint, &error) => {
+                Err(error) if discovery_hint_rejected(&hint, &error) => {
                     tracing::warn!(error = %error, ?hint, "Hinted index is missing; running unhinted");
                     hint = None;
                 }

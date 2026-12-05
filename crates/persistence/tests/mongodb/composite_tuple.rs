@@ -1018,8 +1018,10 @@ async fn winning_indexes(db: &mongodb::Database, command: &Document) -> Vec<Stri
 
 /// #3438: every prefix the tuple path takes (`ne` keeps pair validation)
 /// implies the partial filter of `idx_search_composite_tuple_qty_v2` once the
-/// planner adds the `composite_group` guard, so its read uses that index,
-/// with and without a unit, and answers like pair validation.
+/// planner adds the `composite_group` guard, and every tuple read hints that
+/// index, so its read uses it, with and without a unit, and answers like pair
+/// validation. Unhinted, the planner sometimes chose `idx_search_composite`,
+/// which walks every row of the type (CI run 47335388397).
 #[tokio::test]
 async fn mongodb_every_tuple_prefix_reads_the_generation_9_index() {
     let Some(backend) = create_backend_with_full_registry("composite_tuple_prefixes").await else {
@@ -1054,6 +1056,11 @@ async fn mongodb_every_tuple_prefix_reads_the_generation_9_index() {
                 assert!(
                     mentions_composite_group_guard(&Bson::Document(command_of(read).clone())),
                     "{value}: no composite_group guard: {read}"
+                );
+                assert_eq!(
+                    command_of(read).get_str("hint"),
+                    Ok(COMPOSITE_TUPLE_INDEX),
+                    "{value}: the tuple read is not hinted: {read}"
                 );
                 assert_eq!(
                     winning_indexes(&db, command_of(read)).await,
@@ -2541,6 +2548,63 @@ async fn mongodb_no_usable_tuple_index_keeps_pair_validation() {
 
     backend.set_composite_tuple_search_index_usable_for_tests(true);
     assert!(tuple_path_used(&backend, &tenant).await);
+}
+
+/// #3438: `idx_search_composite_tuple_qty_v2` hidden after boot, with its
+/// flag still set: the server rejects the tuple read's hint, the read runs
+/// again unhinted and the search still answers like pair validation; the
+/// flag is cleared, so the next search does not hint at all, and the tuple
+/// path itself stays on.
+#[tokio::test]
+async fn mongodb_a_rejected_tuple_search_hint_runs_unhinted_and_clears_the_flag() {
+    let Some(backend) = create_backend_with_full_registry("composite_tuple_hint_rejected").await
+    else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let backend = Arc::new(backend);
+    let tenant = create_tenant("composite-tuple-hint-rejected");
+    let (tall, _) = seed(&backend, &tenant).await;
+    reindex(&backend, &tenant, ReindexRequest::default()).await;
+    assert!(tuple_path_used(&backend, &tenant).await);
+    assert_eq!(
+        backend.composite_tuple_index_flags_for_tests(),
+        (true, true)
+    );
+    let db = raw_db(&backend).await;
+    hide_index(&db, COMPOSITE_TUPLE_INDEX, true).await;
+
+    let (ids, operations) = profiled(&db, found(&backend, &tenant, "8302-2$gt160")).await;
+    assert_eq!(ids, sorted(tall.clone()));
+    assert_eq!(
+        backend.composite_tuple_index_flags_for_tests(),
+        (false, true),
+        "the rejected hint did not clear the flag"
+    );
+    let tuple_reads: Vec<&Document> = operations
+        .iter()
+        .filter(|operation| mentions_tuple_code(&Bson::Document(command_of(operation).clone())))
+        .collect();
+    assert!(
+        tuple_reads
+            .iter()
+            .any(|read| !command_of(read).contains_key("hint")),
+        "no unhinted retry: {tuple_reads:?}"
+    );
+
+    // Later searches no longer hint, and still take the tuple path.
+    let (ids, operations) = profiled(&db, found(&backend, &tenant, "8302-2$gt160")).await;
+    assert_eq!(ids, sorted(tall));
+    let tuple_reads: Vec<&Document> = operations
+        .iter()
+        .filter(|operation| mentions_tuple_code(&Bson::Document(command_of(operation).clone())))
+        .collect();
+    assert!(!tuple_reads.is_empty(), "the tuple path was left");
+    for read in tuple_reads {
+        assert!(!command_of(read).contains_key("hint"), "{read}");
+    }
+    assert!(tuple_path_used(&backend, &tenant).await);
+    hide_index(&db, COMPOSITE_TUPLE_INDEX, false).await;
 }
 
 /// #3438 E1: a check that runs out of its time budget records a negative
