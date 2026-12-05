@@ -119,7 +119,7 @@
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body size (bytes; measured after decompression for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds) |
 //! | `HFS_ENABLE_CORS` | true | Enable CORS |
-//! | `HFS_CORS_ORIGINS` | * | Allowed CORS origins |
+//! | `HFS_CORS_ORIGINS` | * | Allowed CORS origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
 //! | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
 //!
 //! ## HTTP Compression
@@ -1144,6 +1144,18 @@ where
         admin_console
     };
     let router = router.merge(admin_console);
+
+    // With authentication off, a state-changing request a browser marks as
+    // coming from another origin is refused unless `HFS_CORS_ORIGINS` lists
+    // that origin. Inside the CORS layer so the refusal carries CORS headers.
+    let router = if auth_state.is_none() {
+        router.layer(axum::middleware::from_fn_with_state(
+            middleware::cross_origin::CrossOriginState::from_config(&config),
+            middleware::cross_origin::refuse_foreign_writes,
+        ))
+    } else {
+        router
+    };
 
     // Build middleware stack
     let service_builder = ServiceBuilder::new()
