@@ -115,6 +115,7 @@
 //! |----------|---------|-------------|
 //! | `HFS_SERVER_PORT` | 8080 | Server port |
 //! | `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
+//! | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 //! | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body size (bytes; measured after decompression for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds) |

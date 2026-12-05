@@ -2,6 +2,7 @@
 //!
 //! This module contains Axum middleware components:
 //!
+//! - [`allowed_hosts`] - Refuses requests addressed to a host the server does not answer to
 //! - [`tenant`] - Tenant identification and extraction
 //! - [`tenant_prefix`] - URL prefix stripping for tenant-in-URL routing
 //! - [`content_type`] - Content negotiation
@@ -10,6 +11,7 @@
 //! - [`prefer`] - Prefer header handling
 //! - [`resource_type`] - Refuses paths whose type segment is not a resource type
 
+pub mod allowed_hosts;
 pub mod auth;
 pub mod conditional;
 pub mod content_type;
