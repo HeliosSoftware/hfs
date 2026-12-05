@@ -27,6 +27,7 @@
 //! | `HFS_NL_SEARCH_DAILY_LIMIT` | 200 | NL search requests per key per UTC day (slow-drip backstop) |
 //! | `HFS_NL_SEARCH_MAX_CHARS` | 500 | Maximum accepted input length (characters) |
 //! | `HFS_RATE_LIMIT_IPV6_PREFIX` | 64 | Prefix length an unauthenticated IPv6 client is rate limited by (`$nl-search`, bulk-submit status polls); IPv4 clients are limited per address |
+//! | `HFS_TRUSTED_PROXIES` | (unset) | Comma-separated CIDR blocks or addresses of the reverse proxies in front of the server. Only a connection from one of them has its `X-Forwarded-For` read, and the per-address rate limits (`$nl-search`, bulk-submit status polls) then count the right-most address in it that is not itself a trusted proxy. Unset, the header is never read, so behind a proxy every anonymous client shares the proxy's bucket |
 //! | `HFS_DEFAULT_FHIR_VERSION` | R4 (a build without R4 uses its only enabled version, and refuses to start without this setting if it enables more than one) | Default FHIR version (R4, R4B, R5, R6) |
 //! | `HFS_TENANT_ROUTING_MODE` | header_only | Tenant routing mode (header_only, url_path, both) |
 //! | `HFS_TENANT_STRICT_VALIDATION` | false | Error if URL and header tenant disagree |
@@ -70,6 +71,8 @@ use helios_fhir::FhirVersion;
 use helios_observability::redact::redact_url;
 use helios_persistence::BackendKind;
 use helios_persistence::core::database_url::redact_database_url;
+
+use crate::extractors::TrustedProxies;
 
 /// Reads the `HFS_*` settings that are not command-line arguments (the
 /// tenancy, bulk-export, bulk-submit and validation settings), from the
@@ -2008,6 +2011,16 @@ pub struct ServerConfig {
         value_parser = clap::value_parser!(u8).range(0..=128)
     )]
     pub rate_limit_ipv6_prefix: u8,
+
+    /// Reverse proxies in front of the server, as comma-separated CIDR
+    /// blocks or single addresses (`10.0.0.0/8,192.0.2.7,fd00::/8`). Only a
+    /// connection from one of them has its `X-Forwarded-For` read, and the
+    /// per-address rate limits then count the right-most address in it that
+    /// is not itself a trusted proxy. Empty, the default, never reads the
+    /// header: behind a proxy every anonymous client then shares the
+    /// proxy's bucket. Used for rate limiting only, never for authorization.
+    #[arg(long, env = "HFS_TRUSTED_PROXIES", default_value = "")]
+    pub trusted_proxies: TrustedProxies,
     /// Seed the spec conformance resources (SearchParameters and
     /// CompartmentDefinitions) into primary storage for every provisioned tenant
     /// — at startup and on tenant provisioning. Disable to leave storage
@@ -2292,6 +2305,7 @@ impl fmt::Debug for ServerConfig {
             nl_search_daily_limit,
             nl_search_max_chars,
             rate_limit_ipv6_prefix,
+            trusted_proxies,
             seed_conformance,
             export_sink,
             export_dir,
@@ -2417,6 +2431,7 @@ impl fmt::Debug for ServerConfig {
             .field("nl_search_daily_limit", nl_search_daily_limit)
             .field("nl_search_max_chars", nl_search_max_chars)
             .field("rate_limit_ipv6_prefix", rate_limit_ipv6_prefix)
+            .field("trusted_proxies", trusted_proxies)
             .field("seed_conformance", seed_conformance)
             .field("export_sink", export_sink)
             .field("export_dir", export_dir)
@@ -2636,6 +2651,7 @@ impl Default for ServerConfig {
             nl_search_daily_limit: 200,
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
+            trusted_proxies: TrustedProxies::default(),
             seed_conformance: true,
             large_bundle_concurrency: None,
             export_sink: "fs".to_string(),
@@ -3005,6 +3021,7 @@ impl ServerConfig {
             nl_search_daily_limit: 200,
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
+            trusted_proxies: TrustedProxies::default(),
             seed_conformance: true,
             large_bundle_concurrency: None,
             export_sink: "fs".to_string(),
