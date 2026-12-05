@@ -341,8 +341,8 @@ fn intersect(mut sets: Vec<HashSet<String>>) -> HashSet<String> {
 }
 
 /// The resolver's internal page size. A balance between round trips and
-/// per-page memory; correctness never depends on it — [`search_all_pages`]
-/// drains every page.
+/// per-page memory; correctness never depends on it — [`HopPages`] and
+/// [`search_all_ids`] drain every page.
 const RESOLVER_PAGE: u32 = 1000;
 
 /// Most ids one hop may collect ([`search_all_ids`]). Every hop is drained
@@ -351,10 +351,6 @@ const RESOLVER_PAGE: u32 = 1000;
 /// on a large tenant, holds every match of every hop at once. The same
 /// ceiling MongoDB puts on its result id sets.
 const MAX_HOP_IDS: usize = 300_000;
-
-/// Most resources one hop may collect ([`search_all_pages`]), which keeps
-/// whole resource bodies rather than ids.
-const MAX_HOP_RESOURCES: usize = 100_000;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -378,7 +374,7 @@ pub(crate) fn hop_too_large(count: usize, max: usize) -> StorageError {
 
 /// The id ceiling of one hop, for a provider's
 /// [`SearchProvider::search_reference_values`]: that read answers a `_has`
-/// hop in one pass, without [`search_all_ids`] or [`search_all_pages`], so it
+/// hop in one pass, without [`search_all_ids`] or [`HopPages`], so it
 /// holds the ceiling itself. Read it on the calling task, before any
 /// `spawn_blocking`: a test lowers it with a task-local.
 pub(crate) fn max_hop_ids() -> usize {
@@ -408,44 +404,114 @@ fn check_hop_ids(count: usize) -> StorageResult<()> {
 /// correctness never depends on the size — the chunks' matches are unioned.
 const CHAIN_VALUE_CHUNK: usize = 250;
 
-/// Every match of `query`, across every page. The resolver's intermediate
-/// searches feed id rewrites, so letting a backend apply its default page
-/// size silently truncated every hop of every chain at 100 matches — both
-/// `patient.gender=female` and `=male` answered total=100 on a 21k-row
-/// Synthea set (#645).
-async fn search_all_pages<S>(
-    storage: &S,
-    tenant: &TenantContext,
-    mut query: SearchQuery,
-) -> StorageResult<Vec<crate::types::StoredResource>>
-where
-    S: SearchProvider + ?Sized,
-{
-    let mut items = Vec::new();
-    let mut offset: u32 = 0;
-    let mut seen_cursors = HashSet::new();
-    // These are fresh internal queries. Leave their default sort in place so
-    // each backend's cursor encodes the same order it used for the first page.
-    query.offset = None;
-    query.cursor = None;
-    loop {
-        let mut page = query.clone().with_count(RESOLVER_PAGE);
+/// Most searches the reference hops of one chained parameter may issue, over
+/// all of its hops and their candidate parent types. A hop is searched
+/// [`CHAIN_VALUE_CHUNK`] references at a time, once per candidate parent
+/// type, so [`MAX_HOP_IDS`] alone lets a single hop run 1,200 searches per
+/// type; this bounds the walk at the searches 100,000 references take through
+/// one parent type.
+const MAX_CHAIN_FAN_OUT: usize = 400;
+
+#[cfg(test)]
+tokio::task_local! {
+    static FAN_OUT_OVERRIDE: usize;
+}
+
+/// [`MAX_CHAIN_FAN_OUT`], or a lower ceiling a test installed for the
+/// duration of one future.
+fn max_chain_fan_out() -> usize {
+    #[cfg(test)]
+    if let Ok(lowered) = FAN_OUT_OVERRIDE.try_with(|c| *c) {
+        return lowered;
+    }
+    MAX_CHAIN_FAN_OUT
+}
+
+/// The searches the reference hops of one chained parameter may still issue.
+struct FanOut {
+    left: usize,
+}
+
+impl FanOut {
+    /// The whole budget of one chained parameter ([`MAX_CHAIN_FAN_OUT`]).
+    fn new() -> Self {
+        Self {
+            left: max_chain_fan_out(),
+        }
+    }
+
+    /// Takes the searches a hop of `values` references or ids needs across
+    /// `types` candidate types, one per chunk and type. A hop that needs more
+    /// than are left is refused (`422`) before any of its searches runs; the
+    /// error carries the hop's width and the widest hop the budget still
+    /// allowed.
+    fn spend(&mut self, values: usize, types: usize) -> StorageResult<()> {
+        let searches = values.div_ceil(CHAIN_VALUE_CHUNK).saturating_mul(types);
+        if searches > self.left {
+            let max = (self.left / types.max(1)).saturating_mul(CHAIN_VALUE_CHUNK);
+            return Err(hop_too_large(values, max));
+        }
+        self.left -= searches;
+        Ok(())
+    }
+}
+
+/// Every match of one internal search, a page at a time: the caller reads
+/// what it needs from a page and drops it before asking for the next, so the
+/// search holds one page of resource bodies however many resources match.
+///
+/// The resolver's intermediate searches feed id rewrites, so letting a backend
+/// apply its default page size silently truncated every hop of every chain at
+/// 100 matches — both `patient.gender=female` and `=male` answered total=100
+/// on a 21k-row Synthea set (#645).
+struct HopPages {
+    query: SearchQuery,
+    offset: u32,
+    seen_cursors: HashSet<String>,
+    done: bool,
+}
+
+impl HopPages {
+    fn new(mut query: SearchQuery) -> Self {
+        // These are fresh internal queries. Leave their default sort in place
+        // so each backend's cursor encodes the same order it used for the
+        // first page.
+        query.offset = None;
+        query.cursor = None;
+        Self {
+            query,
+            offset: 0,
+            seen_cursors: HashSet::new(),
+            done: false,
+        }
+    }
+
+    /// The next page of matches, or `None` after the last one.
+    async fn next_page<S>(
+        &mut self,
+        storage: &S,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<Vec<crate::types::StoredResource>>>
+    where
+        S: SearchProvider + ?Sized,
+    {
+        if self.done {
+            return Ok(None);
+        }
+        let mut page = self.query.clone().with_count(RESOLVER_PAGE);
         // Cursor pages never carry an offset. The offset below is used only if
         // a provider reports more rows without supplying a cursor.
-        if page.cursor.is_none() && offset > 0 {
-            page.offset = Some(offset);
+        if page.cursor.is_none() && self.offset > 0 {
+            page.offset = Some(self.offset);
         }
         let result = storage.search(tenant, &page).await?;
         let got = result.resources.items.len();
         let has_next = result.has_next();
         let next_cursor = result.next_cursor().cloned();
-        items.extend(result.resources.items);
-        let max = hop_cap(MAX_HOP_RESOURCES);
-        if items.len() > max {
-            return Err(hop_too_large(items.len(), max));
-        }
+        let items = result.resources.items;
         if !has_next {
-            return Ok(items);
+            self.done = true;
+            return Ok(Some(items));
         }
         if got == 0 {
             return Err(StorageError::Backend(
@@ -457,7 +523,7 @@ where
                 },
             ));
         }
-        offset = offset.checked_add(got as u32).ok_or_else(|| {
+        self.offset = self.offset.checked_add(got as u32).ok_or_else(|| {
             StorageError::Backend(crate::error::BackendError::Internal {
                 backend_name: "chain_resolver".to_string(),
                 message: "chain search result offset overflowed".to_string(),
@@ -465,7 +531,7 @@ where
             })
         })?;
         if let Some(cursor) = next_cursor {
-            if !seen_cursors.insert(cursor.clone()) {
+            if !self.seen_cursors.insert(cursor.clone()) {
                 return Err(StorageError::Backend(
                     crate::error::BackendError::Internal {
                         backend_name: "chain_resolver".to_string(),
@@ -474,11 +540,12 @@ where
                     },
                 ));
             }
-            query.cursor = Some(cursor);
-            query.offset = None;
+            self.query.cursor = Some(cursor);
+            self.query.offset = None;
         } else {
-            query.cursor = None;
+            self.query.cursor = None;
         }
+        Ok(Some(items))
     }
 }
 
@@ -731,6 +798,7 @@ where
         &parent_types_per_hop,
         current_refs,
         options,
+        FanOut::new(),
     )
     .await
     .map(Some)
@@ -789,6 +857,7 @@ where
             .collect(),
     )?;
     let mut current_refs: Vec<String> = Vec::new();
+    let mut fan_out = FanOut::new();
     for (target, ids) in terminal_types.iter().zip(referenced) {
         let Some((_, scope)) = admitted.iter().find(|(t, _)| t == target) else {
             continue;
@@ -796,7 +865,7 @@ where
         // The `_has` yields the ids its sources *refer to*. Only those of
         // resources that exist are reached by the chain, as a terminal
         // search's matches are and a top-level `_has`'s final search is.
-        let live = existing_ids(storage, tenant, scope, ids).await?;
+        let live = existing_ids(storage, tenant, scope, ids, &mut fan_out).await?;
         current_refs.extend(live.into_iter().map(|id| format!("{target}/{id}")));
     }
     if current_refs.is_empty() {
@@ -810,6 +879,7 @@ where
         &parent_types_per_hop,
         current_refs,
         options,
+        fan_out,
     )
     .await
     .map(Some)
@@ -817,12 +887,14 @@ where
 
 /// The distinct ids among `ids` of resources that exist in the tenant and
 /// match `scope` (a query on their type that the hop guard may have narrowed),
-/// read without resource bodies, `CHAIN_VALUE_CHUNK` ids per search.
+/// read without resource bodies, `CHAIN_VALUE_CHUNK` ids per search. The
+/// searches are taken from `fan_out`.
 async fn existing_ids<S>(
     storage: &S,
     tenant: &TenantContext,
     scope: &SearchQuery,
     ids: Vec<String>,
+    fan_out: &mut FanOut,
 ) -> StorageResult<Vec<String>>
 where
     S: SearchProvider + ?Sized,
@@ -832,6 +904,7 @@ where
         .into_iter()
         .filter(|id| seen.insert(id.clone()))
         .collect();
+    fan_out.spend(ids.len(), 1)?;
     let mut live = Vec::new();
     for chunk in ids.chunks(CHAIN_VALUE_CHUNK) {
         let query = scope.clone().with_parameter(SearchParameter {
@@ -886,6 +959,10 @@ fn hop_target_types(
 /// references its last hop reached: for each reference hop, finds the parents
 /// pointing at the refs, across every candidate parent type. Returns the ids
 /// of the chain's base type.
+///
+/// Every hop takes its searches from `fan_out`, so the walk as a whole issues
+/// no more than the chained parameter's budget and a hop too wide for what is
+/// left is refused before it is searched.
 async fn walk_back_out<S>(
     storage: &S,
     tenant: &TenantContext,
@@ -893,6 +970,7 @@ async fn walk_back_out<S>(
     parent_types_per_hop: &[Vec<String>],
     mut current_refs: Vec<String>,
     options: ChainResolveOptions<'_>,
+    mut fan_out: FanOut,
 ) -> StorageResult<Vec<String>>
 where
     S: SearchProvider + ?Sized,
@@ -916,6 +994,7 @@ where
                 .map(|t| (t.clone(), SearchQuery::new(t)))
                 .collect(),
         )?;
+        fan_out.spend(current_refs.len(), parents.len())?;
         for (parent_type, scope) in &parents {
             for chunk in current_refs.chunks(CHAIN_VALUE_CHUNK) {
                 let values: Vec<SearchValue> = chunk.iter().map(SearchValue::eq).collect();
@@ -1109,23 +1188,35 @@ where
         return Ok(Some(ids));
     }
 
-    let items = search_all_pages(storage, tenant, source_query).await?;
-
     // `_has` extracts `Reference` values only, which do not depend on the
     // FHIR version; the version decides only which dates are `instant`s.
     let extractor = SearchParameterExtractor::new(
         storage.search_param_registry(tenant),
         FhirVersion::default_enabled(),
     );
-    for resource in items {
-        let refs = extract_references(
-            &extractor,
-            storage,
-            tenant,
-            &resource,
-            &reverse_chain.reference_param,
-        );
-        refs.iter().for_each(|reference| keep(reference));
+    // The hop keeps the distinct references of its sources, as the index read
+    // above does, and each page of sources only while it is read: the ceiling
+    // is on those references, however many resources carry them.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut pages = HopPages::new(source_query);
+    while let Some(page) = pages.next_page(storage, tenant).await? {
+        for resource in &page {
+            let refs = extract_references(
+                &extractor,
+                storage,
+                tenant,
+                resource,
+                &reverse_chain.reference_param,
+            );
+            for reference in refs {
+                if seen.contains(&reference) {
+                    continue;
+                }
+                keep(&reference);
+                seen.insert(reference);
+                check_hop_ids(seen.len())?;
+            }
+        }
     }
     Ok(Some(ids))
 }
@@ -1552,6 +1643,23 @@ mod tests {
                 has_previous: false,
             },
         )
+    }
+
+    /// Every match of `query`, across every page, bodies and all.
+    async fn search_all_pages<S>(
+        storage: &S,
+        tenant: &TenantContext,
+        query: SearchQuery,
+    ) -> StorageResult<Vec<StoredResource>>
+    where
+        S: SearchProvider + ?Sized,
+    {
+        let mut pages = HopPages::new(query);
+        let mut items = Vec::new();
+        while let Some(page) = pages.next_page(storage, tenant).await? {
+            items.extend(page);
+        }
+        Ok(items)
     }
 
     async fn drain_scripted(storage: &ScriptedPages, ids_only: bool) -> StorageResult<Vec<String>> {
@@ -3565,37 +3673,331 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fan_out_budget_counts_one_search_per_chunk_and_type() {
+        let mut fan_out = FanOut { left: 10 };
+        fan_out.spend(0, 3).unwrap();
+        assert_eq!(fan_out.left, 10);
+        fan_out.spend(1, 1).unwrap();
+        assert_eq!(fan_out.left, 9);
+        fan_out.spend(CHAIN_VALUE_CHUNK, 2).unwrap();
+        assert_eq!(fan_out.left, 7);
+        fan_out.spend(CHAIN_VALUE_CHUNK + 1, 3).unwrap();
+        assert_eq!(fan_out.left, 1);
+
+        let refused = fan_out.spend(CHAIN_VALUE_CHUNK + 1, 1);
+        assert!(
+            matches!(
+                refused,
+                Err(StorageError::Search(SearchError::TooManyResults { count, max }))
+                    if count == CHAIN_VALUE_CHUNK + 1 && max == CHAIN_VALUE_CHUNK
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(fan_out.left, 1, "a refused hop takes nothing");
+        let refused = fan_out.spend(1, 2);
+        assert!(
+            matches!(
+                refused,
+                Err(StorageError::Search(SearchError::TooManyResults {
+                    count: 1,
+                    max: 0
+                }))
+            ),
+            "{refused:?}"
+        );
+        fan_out.spend(CHAIN_VALUE_CHUNK, 1).unwrap();
+        assert_eq!(fan_out.left, 0);
+    }
+
+    #[test]
+    fn fan_out_default_budget_is_below_what_the_id_ceiling_allows() {
+        assert!(MAX_CHAIN_FAN_OUT < MAX_HOP_IDS.div_ceil(CHAIN_VALUE_CHUNK));
+        let mut fan_out = FanOut::new();
+        assert_eq!(fan_out.left, MAX_CHAIN_FAN_OUT);
+        fan_out
+            .spend(MAX_CHAIN_FAN_OUT * CHAIN_VALUE_CHUNK, 1)
+            .unwrap();
+        assert_eq!(fan_out.left, 0);
+        assert!(FanOut::new().spend(MAX_HOP_IDS, 1).is_err());
+    }
+
+    /// A hop wider than the searches left is refused, with the hop's width and
+    /// the widest hop that would have fitted, and resolves once it fits.
+    #[tokio::test]
+    async fn a_hop_needing_more_searches_than_the_fan_out_ceiling_is_refused() {
+        let b = backend();
+        let t = tenant();
+        // 600 references: three chunks of 250.
+        const PATIENTS: usize = 600;
+        for i in 0..PATIENTS {
+            b.create(
+                &t,
+                "Patient",
+                json!({ "resourceType": "Patient", "id": format!("p{i}"), "gender": "female" }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+            b.create(
+                &t,
+                "Observation",
+                json!({ "resourceType": "Observation", "id": format!("o{i}"), "status": "final",
+                        "subject": { "reference": format!("Patient/p{i}") } }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        }
+        let query = forward(
+            "Observation",
+            &[("subject", "Patient", "gender")],
+            &["female"],
+        );
+
+        let refused = FAN_OUT_OVERRIDE
+            .scope(2, resolve_chains(&b, &t, &query))
+            .await;
+        assert_eq!(
+            too_many(&refused),
+            Some((PATIENTS, 2 * CHAIN_VALUE_CHUNK)),
+            "{refused:?}"
+        );
+
+        let resolved = FAN_OUT_OVERRIDE
+            .scope(3, resolve_chains(&b, &t, &query))
+            .await
+            .unwrap();
+        let ids: usize = resolved
+            .parameters
+            .iter()
+            .filter(|p| p.name == "_id")
+            .map(|p| p.values.len())
+            .sum();
+        assert_eq!(ids, PATIENTS);
+    }
+
+    /// The ceiling is the chained parameter's, not one hop's: each hop of this
+    /// two-hop chain needs two searches, and three do not cover both.
+    #[tokio::test]
+    async fn the_fan_out_ceiling_is_shared_by_the_hops_of_a_chain() {
+        let b = backend();
+        let t = tenant();
+        const N: usize = 300;
+        for i in 0..N {
+            b.create(
+                &t,
+                "Patient",
+                json!({ "resourceType": "Patient", "id": format!("p{i}"), "gender": "female" }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+            b.create(
+                &t,
+                "Encounter",
+                json!({ "resourceType": "Encounter", "id": format!("e{i}"), "status": "finished",
+                        "subject": { "reference": format!("Patient/p{i}") } }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+            b.create(
+                &t,
+                "Observation",
+                json!({ "resourceType": "Observation", "id": format!("o{i}"), "status": "final",
+                        "encounter": { "reference": format!("Encounter/e{i}") } }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        }
+        let query = forward(
+            "Observation",
+            &[
+                ("encounter", "Encounter", "subject"),
+                ("subject", "Patient", "gender"),
+            ],
+            &["female"],
+        );
+
+        let refused = FAN_OUT_OVERRIDE
+            .scope(3, resolve_chains(&b, &t, &query))
+            .await;
+        assert_eq!(
+            too_many(&refused),
+            Some((N, CHAIN_VALUE_CHUNK)),
+            "{refused:?}"
+        );
+
+        let resolved = FAN_OUT_OVERRIDE
+            .scope(4, resolve_chains(&b, &t, &query))
+            .await
+            .unwrap();
+        let ids: usize = resolved
+            .parameters
+            .iter()
+            .filter(|p| p.name == "_id")
+            .map(|p| p.values.len())
+            .sum();
+        assert_eq!(ids, N);
+    }
+
     #[tokio::test]
     async fn a_hop_past_its_ceiling_is_refused_not_truncated() {
-        for ids_only in [true, false] {
-            let storage = ScriptedPages::new(vec![
-                scripted_page(&["a", "b"], Some("c1"), true),
-                scripted_page(&["c", "d"], None, false),
-            ]);
-            let result = HOP_CAP_OVERRIDE
-                .scope(3, drain_scripted(&storage, ids_only))
-                .await;
-            assert!(
-                matches!(
-                    result,
-                    Err(StorageError::Search(SearchError::TooManyResults {
-                        count: 4,
-                        max: 3
-                    }))
-                ),
-                "ids_only={ids_only}: {result:?}"
-            );
+        let storage = ScriptedPages::new(vec![
+            scripted_page(&["a", "b"], Some("c1"), true),
+            scripted_page(&["c", "d"], None, false),
+        ]);
+        let result = HOP_CAP_OVERRIDE
+            .scope(3, drain_scripted(&storage, true))
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(StorageError::Search(SearchError::TooManyResults {
+                    count: 4,
+                    max: 3
+                }))
+            ),
+            "{result:?}"
+        );
 
-            let storage = ScriptedPages::new(vec![
-                scripted_page(&["a", "b"], Some("c1"), true),
-                scripted_page(&["c"], None, false),
-            ]);
-            let drained = HOP_CAP_OVERRIDE
-                .scope(3, drain_scripted(&storage, ids_only))
-                .await
-                .unwrap();
-            assert_eq!(drained, ["a", "b", "c"], "ids_only={ids_only}");
+        let storage = ScriptedPages::new(vec![
+            scripted_page(&["a", "b"], Some("c1"), true),
+            scripted_page(&["c"], None, false),
+        ]);
+        let drained = HOP_CAP_OVERRIDE
+            .scope(3, drain_scripted(&storage, true))
+            .await
+            .unwrap();
+        assert_eq!(drained, ["a", "b", "c"]);
+    }
+
+    /// The pages of an internal search are handed over one at a time, and the
+    /// search ends with the page that reports no successor.
+    #[tokio::test]
+    async fn hop_pages_are_handed_over_one_at_a_time() {
+        let storage = ScriptedPages::new(vec![
+            scripted_page(&["a", "b"], Some("c1"), true),
+            scripted_page(&["c"], None, false),
+        ]);
+        let t = tenant();
+        let mut pages = HopPages::new(SearchQuery::new("Patient"));
+        let ids = |page: Option<Vec<StoredResource>>| -> Option<Vec<String>> {
+            page.map(|items| items.iter().map(|r| r.id().to_string()).collect())
+        };
+
+        let first = pages.next_page(&storage, &t).await.unwrap();
+        assert_eq!(ids(first), Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(storage.calls.lock().unwrap().len(), 1);
+
+        let second = pages.next_page(&storage, &t).await.unwrap();
+        assert_eq!(ids(second), Some(vec!["c".to_string()]));
+        assert_eq!(
+            *storage.calls.lock().unwrap(),
+            [(None, None), (Some("c1".to_string()), None)]
+        );
+
+        assert!(pages.next_page(&storage, &t).await.unwrap().is_none());
+        assert_eq!(storage.calls.lock().unwrap().len(), 2);
+    }
+
+    async fn seed_observations_of(
+        b: &SqliteBackend,
+        t: &TenantContext,
+        observations: usize,
+        patients: usize,
+    ) {
+        for i in 0..observations {
+            b.create(
+                t,
+                "Observation",
+                json!({ "resourceType": "Observation", "id": format!("o{i}"), "status": "final",
+                        "subject": { "reference": format!("Patient/p{}", i % patients) } }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
         }
+    }
+
+    /// A `_has` hop drained page by page is bounded by the distinct
+    /// references its sources yield, not by how many sources match: far more
+    /// sources than the ceiling, spread over several internal pages, resolve
+    /// when they refer to no more resources than the ceiling allows.
+    #[tokio::test]
+    async fn a_paged_has_hop_is_bounded_by_its_references_not_its_sources() {
+        let b = backend();
+        let t = tenant();
+        const OBSERVATIONS: usize = 2 * RESOLVER_PAGE as usize + 50;
+        seed_observations_of(&b, &t, OBSERVATIONS, 3).await;
+        let query = has("Patient", "Observation", "subject", "status", "final");
+
+        let paged = NoReferenceHook::new(&b);
+        let resolved = HOP_CAP_OVERRIDE
+            .scope(3, resolve_chains(&paged, &t, &query))
+            .await
+            .unwrap();
+        assert_positive_id_rewrite(&resolved, &["p0", "p1", "p2"]);
+        assert_eq!(
+            paged.searches_of("Observation"),
+            3,
+            "the sources are read in pages of {RESOLVER_PAGE}"
+        );
+
+        let refused = HOP_CAP_OVERRIDE
+            .scope(2, resolve_chains(&NoReferenceHook::new(&b), &t, &query))
+            .await;
+        assert_eq!(too_many(&refused), Some((3, 2)), "{refused:?}");
+    }
+
+    /// The paged `_has` hop is refused at the same point, with the same
+    /// count, as the one read from the reference index.
+    #[tokio::test]
+    async fn a_paged_has_hop_is_refused_where_the_indexed_one_is() {
+        let b = backend();
+        let t = tenant();
+        seed_observations_of(&b, &t, 10, 5).await;
+        let query = has("Patient", "Observation", "subject", "status", "final");
+
+        for cap in [4, 5] {
+            let indexed = HOP_CAP_OVERRIDE
+                .scope(cap, resolve_chains(&b, &t, &query))
+                .await;
+            let paged = HOP_CAP_OVERRIDE
+                .scope(cap, resolve_chains(&NoReferenceHook::new(&b), &t, &query))
+                .await;
+            if cap == 4 {
+                assert_eq!(too_many(&indexed), Some((5, 4)), "{indexed:?}");
+                assert_eq!(too_many(&paged), Some((5, 4)), "{paged:?}");
+            } else {
+                let expected = ["p0", "p1", "p2", "p3", "p4"];
+                assert_positive_id_rewrite(&indexed.unwrap(), &expected);
+                assert_positive_id_rewrite(&paged.unwrap(), &expected);
+            }
+        }
+    }
+
+    /// A reference several sources share is yielded once.
+    #[tokio::test]
+    async fn a_paged_has_hop_yields_each_reference_once() {
+        let b = backend();
+        let t = tenant();
+        seed_observations_of(&b, &t, 6, 2).await;
+        let query = has("Patient", "Observation", "subject", "status", "final");
+
+        let resolved = resolve_chains(&NoReferenceHook::new(&b), &t, &query)
+            .await
+            .unwrap();
+        let mut ids: Vec<&str> = resolved
+            .parameters
+            .iter()
+            .filter(|p| p.name == "_id")
+            .flat_map(|p| p.values.iter().map(|v| v.value.as_str()))
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["p0", "p1"]);
     }
 
     fn too_many(result: &StorageResult<SearchQuery>) -> Option<(usize, usize)> {
@@ -3608,8 +4010,8 @@ mod tests {
     }
 
     /// A `_has` hop the provider answers from its reference index
-    /// (`search_reference_values`) never reaches `search_all_pages`, and has
-    /// the hop's ceiling all the same.
+    /// (`search_reference_values`) never pages through the source resources,
+    /// and has the hop's ceiling all the same.
     #[tokio::test]
     async fn a_has_hop_read_from_the_reference_index_has_the_ceiling() {
         let b = backend();
