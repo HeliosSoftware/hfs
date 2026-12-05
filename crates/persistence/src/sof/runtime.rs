@@ -14,7 +14,7 @@ use crate::core::sof_runner::{SofError, ViewFilters};
 
 use super::compile_view::build_plan;
 use super::compiler::{CompileTarget, CompiledQuery, OutputLimitStrategy, SqlDialect, dialect_for};
-use super::emit::emit_plan;
+use super::emit::{emit_plan, emit_plan_unfenced};
 use super::ir::{CompartmentFilter, LitValue, PlanNode, ResourceFilter};
 
 /// Neutral values in SQL slot order. Backend adapters retain their native
@@ -42,6 +42,9 @@ pub(super) struct SqlRunPlan {
     dialect: SqlDialect,
     fhir_version: FhirVersion,
     limit_strategy: OutputLimitStrategy,
+    /// Whether [`finish`](Self::finish) emits PostgreSQL's detoast fence
+    /// (see [`emit_plan_unfenced`]).
+    detoast_fence: bool,
 }
 
 impl SqlRunPlan {
@@ -71,7 +74,16 @@ impl SqlRunPlan {
             dialect,
             fhir_version,
             limit_strategy,
+            detoast_fence: true,
         })
+    }
+
+    /// Emits the view without PostgreSQL's detoast fence (see
+    /// [`emit_plan_unfenced`]): for a view that reads only the resource
+    /// row's own columns.
+    fn without_detoast_fence(mut self) -> Self {
+        self.detoast_fence = false;
+        self
     }
 
     /// Finish a view whose group references have already been folded into
@@ -152,7 +164,12 @@ impl SqlRunPlan {
             filter.id_range = Some((after, through));
         }
         attach_resource_filter(&mut self.plan, &filter);
-        let emitted = emit_plan(&self.plan, dialect_for(self.dialect).as_ref())?;
+        let dialect = dialect_for(self.dialect);
+        let emitted = if self.detoast_fence {
+            emit_plan(&self.plan, dialect.as_ref())?
+        } else {
+            emit_plan_unfenced(&self.plan, dialect.as_ref())?
+        };
         let mut query = CompiledQuery {
             sql: emitted.sql,
             columns: emitted.columns,
@@ -182,8 +199,61 @@ pub(super) async fn prepare_sql_run<F, Fut>(
     dialect: SqlDialect,
     fhir_version: FhirVersion,
     tenant_id: &str,
+    filters: ViewFilters,
+    load_groups: F,
+) -> Result<Option<PreparedSqlRun>, SofError>
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<Value>, SofError>>,
+{
+    prepare_run(
+        view,
+        dialect,
+        fhir_version,
+        tenant_id,
+        filters,
+        load_groups,
+        true,
+    )
+    .await
+}
+
+/// [`prepare_sql_run`] for a view that reads only the resource row's own
+/// columns, such as the resource ids a stored view is restricted to: the same
+/// binding, group resolution and predicates, emitted without PostgreSQL's
+/// detoast fence (see [`emit_plan_unfenced`], #3409).
+pub(super) async fn prepare_unfenced_sql_run<F, Fut>(
+    view: &Value,
+    dialect: SqlDialect,
+    fhir_version: FhirVersion,
+    tenant_id: &str,
+    filters: ViewFilters,
+    load_groups: F,
+) -> Result<Option<PreparedSqlRun>, SofError>
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<Value>, SofError>>,
+{
+    prepare_run(
+        view,
+        dialect,
+        fhir_version,
+        tenant_id,
+        filters,
+        load_groups,
+        false,
+    )
+    .await
+}
+
+async fn prepare_run<F, Fut>(
+    view: &Value,
+    dialect: SqlDialect,
+    fhir_version: FhirVersion,
+    tenant_id: &str,
     mut filters: ViewFilters,
     load_groups: F,
+    detoast_fence: bool,
 ) -> Result<Option<PreparedSqlRun>, SofError>
 where
     F: FnOnce(Vec<String>) -> Fut,
@@ -192,7 +262,10 @@ where
     // A run restricted to one stored version (#2254) reads the view in that
     // version too: its field types and compartment definitions apply.
     let fhir_version = filters.fhir_version.unwrap_or(fhir_version);
-    let plan = SqlRunPlan::compile(view, dialect, fhir_version)?;
+    let mut plan = SqlRunPlan::compile(view, dialect, fhir_version)?;
+    if !detoast_fence {
+        plan = plan.without_detoast_fence();
+    }
     if !filters.group.is_empty() {
         let documents = load_groups(filters.group.clone()).await?;
         if !resolve_group_filter(&mut filters, &documents) {

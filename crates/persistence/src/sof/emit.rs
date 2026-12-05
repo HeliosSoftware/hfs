@@ -53,6 +53,8 @@ const PG_SCAN_ALIAS: &str = "res";
 /// unpacked once per resource whatever the number of columns or unnested
 /// rows (#2574). Row predicates and the ordering stay on the table alias, so
 /// index scans, keyset pages and sort-before-detoast plans are unchanged.
+///
+/// `emit_plan_unfenced` leaves the fence out (see [`DetoastFence`]).
 struct ResourceScan {
     /// Alias carrying the table's own columns (tenant, type, id, timestamps).
     alias: &'static str,
@@ -60,9 +62,24 @@ struct ResourceScan {
     from: String,
 }
 
+/// Whether a PostgreSQL flat / `forEach` select reads `r` through the
+/// detoast fence of [`ResourceScan`]. Without it, every dialect scans the
+/// table as `r` directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetoastFence {
+    /// The fence, for any view: what [`emit_plan`] emits.
+    On,
+    /// No fence: what `emit_plan_unfenced` emits.
+    #[cfg_attr(
+        not(any(feature = "sqlite", feature = "postgres", test)),
+        allow(dead_code)
+    )]
+    Off,
+}
+
 impl ResourceScan {
-    fn new(table: &str, dialect: &dyn Dialect) -> Self {
-        if dialect.name() == "postgres" {
+    fn new(table: &str, dialect: &dyn Dialect, fence: DetoastFence) -> Self {
+        if dialect.name() == "postgres" && fence == DetoastFence::On {
             let alias = PG_SCAN_ALIAS;
             Self {
                 alias,
@@ -179,12 +196,43 @@ pub struct EmittedSql {
 /// and [`SofError::Uncompilable`] for IR shapes outside the implemented subset
 /// at this stage.
 pub fn emit_plan(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, SofError> {
+    emit_plan_with(plan, dialect, DetoastFence::On)
+}
+
+/// [`emit_plan`] without the detoast fence of [`ResourceScan`]: every flat /
+/// `forEach` select scans `resources` as `r` directly, with the same
+/// predicates, columns and order.
+///
+/// Meant for a view that reads only the table's own columns (a view of
+/// `getResourceKey()` reads `r.id`), such as the resource-id selection that
+/// restricts a stored view to a request's filters. Such a view detoasts
+/// nothing, and on PostgreSQL the fence's one-row lateral subquery would hide
+/// from the planner both how many rows the scan yields and that `id` is
+/// unique per tenant and type (#3409). A view that does read `r.data` still
+/// gets the same rows, each operator detoasting the document again.
+///
+/// # Errors
+///
+/// As [`emit_plan`].
+#[cfg(any(feature = "sqlite", feature = "postgres", test))]
+pub(super) fn emit_plan_unfenced(
+    plan: &PlanNode,
+    dialect: &dyn Dialect,
+) -> Result<EmittedSql, SofError> {
+    emit_plan_with(plan, dialect, DetoastFence::Off)
+}
+
+fn emit_plan_with(
+    plan: &PlanNode,
+    dialect: &dyn Dialect,
+    fence: DetoastFence,
+) -> Result<EmittedSql, SofError> {
     match plan {
-        PlanNode::Union(branches) => emit_union(branches, dialect),
+        PlanNode::Union(branches) => emit_union(branches, dialect, fence),
         PlanNode::Project { parent, .. } if contains_recurse(parent) => {
             emit_recurse_select(plan, dialect)
         }
-        _ => emit_select(plan, dialect),
+        _ => emit_select(plan, dialect, fence),
     }
 }
 
@@ -206,7 +254,11 @@ fn contains_recurse(node: &PlanNode) -> bool {
 // ============================================================================
 
 /// Emit a `SELECT … FROM … WHERE … ORDER BY` for a non-Union plan.
-fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, SofError> {
+fn emit_select(
+    plan: &PlanNode,
+    dialect: &dyn Dialect,
+    fence: DetoastFence,
+) -> Result<EmittedSql, SofError> {
     // Tear the tree apart from the top down: must be Project at the root.
     let (project_cols, body) = match plan {
         PlanNode::Project { parent, columns } => (columns.as_slice(), parent.as_ref()),
@@ -248,7 +300,7 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
 
     // Build FROM clause: the resource scan + any LATERAL joins, in order of
     // appearance from the bottom of the tree upward (Scan first, then unnests).
-    let resource = ResourceScan::new(scan.table, dialect);
+    let resource = ResourceScan::new(scan.table, dialect, fence);
     let r = resource.alias;
     let mut from_clause = resource.from;
     for join in &frame.joins {
@@ -1105,7 +1157,11 @@ fn column_refers_to_resource(expr: &SqlExpr) -> bool {
 /// [`Dialect::column_json_repr`]). The runners cannot tell which branch a row
 /// came from, so this keeps a string `"2.1"` a string and a number `2.1` a
 /// number, rather than guessing from the text (#1947).
-fn emit_union(branches: &[PlanNode], dialect: &dyn Dialect) -> Result<EmittedSql, SofError> {
+fn emit_union(
+    branches: &[PlanNode],
+    dialect: &dyn Dialect,
+    fence: DetoastFence,
+) -> Result<EmittedSql, SofError> {
     if branches.is_empty() {
         return Err(SofError::InvalidViewDefinition(
             "unionAll branches list is empty".to_string(),
@@ -1114,7 +1170,7 @@ fn emit_union(branches: &[PlanNode], dialect: &dyn Dialect) -> Result<EmittedSql
 
     let mut emitted_branches: Vec<EmittedSql> = Vec::with_capacity(branches.len());
     for branch in branches {
-        let emitted = emit_plan(branch, dialect)?;
+        let emitted = emit_plan_with(branch, dialect, fence)?;
         if let Some(first) = emitted_branches.first()
             && first.columns != emitted.columns
         {

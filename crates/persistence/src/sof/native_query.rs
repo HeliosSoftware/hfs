@@ -45,7 +45,7 @@ use crate::core::sof_runner::{
 use super::compiler::SqlDialect;
 use super::decode::ColumnDecode;
 use super::emit::strip_trailing_order_by;
-use super::runtime::{RuntimeParam, SqlRunPlan, prepare_sql_run};
+use super::runtime::{RuntimeParam, SqlRunPlan, prepare_sql_run, prepare_unfenced_sql_run};
 use super::stored_view::{RID, StoredColumn};
 
 /// Stored tables the compiled view SQL reads. A label or a CTE of the same
@@ -80,8 +80,10 @@ pub(super) struct StoredViewRef {
 pub(super) type StoredViews = std::collections::HashMap<String, StoredViewRef>;
 
 /// A view with the same resource type and one column, the resource id: what
-/// the request's `patient`, `group` and `_since` select, compiled exactly as
-/// they are for the view itself.
+/// the request's `patient`, `group`, `_since` and FHIR version select,
+/// compiled exactly as they are for the view itself. It reads only the
+/// table's `id`, so it is emitted without the detoast fence
+/// ([`prepare_unfenced_sql_run`]).
 fn id_view(resource_type: &str) -> Value {
     serde_json::json!({
         "resourceType": "ViewDefinition",
@@ -387,7 +389,10 @@ impl Composer<'_> {
             || filters.fhir_version.is_some();
         let restriction = if filtered {
             let resource_type = view.get("resource").and_then(Value::as_str).unwrap_or("");
-            let prepared = prepare_sql_run(
+            // Unfenced, the planner sees how many ids the restriction keeps
+            // and that they are unique; behind the fence it estimates one row
+            // and can pick plans that never finish (#3409).
+            let prepared = prepare_unfenced_sql_run(
                 &id_view(resource_type),
                 self.dialect,
                 self.fhir_version,
@@ -732,6 +737,95 @@ mod tests {
         // The other dialect's marker is not a slot.
         assert_eq!(shift_slots("a ?1 $1", SqlDialect::Sqlite, 1), "a ?2 $1");
         assert_eq!(shift_slots("a ?1 $1", SqlDialect::Postgres, 1), "a ?1 $2");
+    }
+
+    /// A query over one stored view, `obs`, under `filters`.
+    async fn compose_over_stored_view(filters: ViewFilters) -> (ComposedQuery, String) {
+        let view = serde_json::json!({
+            "resourceType": "ViewDefinition", "resource": "Observation", "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "status", "path": "status", "type": "code"}
+            ]}]
+        });
+        let key = crate::core::sof_runner::view_definition_key(&view);
+        let table = "\"hfs_sof_views\".\"obs_table\"".to_string();
+        let stored: StoredViews = [(
+            key.clone(),
+            StoredViewRef {
+                table: table.clone(),
+                columns: vec!["id".to_string(), "status".to_string()],
+            },
+        )]
+        .into();
+        let query = NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "obs".to_string(),
+                labels: vec!["obs".to_string()],
+                source: NativeRelationSource::View(view),
+                definition_key: Some(key),
+            }],
+            sql: "SELECT * FROM obs".to_string(),
+            bindings: Vec::new(),
+            filters,
+            max_rows: 10,
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let composed = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "tenant",
+            &query,
+            &stored,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .expect("compose");
+        (composed, table)
+    }
+
+    #[tokio::test]
+    async fn a_version_restricted_stored_view_selects_its_ids_without_the_detoast_fence() {
+        let (plain, table) = compose_over_stored_view(ViewFilters::default()).await;
+        let (restricted, _) = compose_over_stored_view(ViewFilters {
+            fhir_version: Some(FhirVersion::default_enabled()),
+            ..Default::default()
+        })
+        .await;
+        assert!(plain.used_stored);
+        assert!(restricted.used_stored, "{}", restricted.sql);
+
+        // The relation's projection is the unrestricted one; only the
+        // restriction follows it.
+        let projection =
+            format!("\"__sof_node_0\" AS (SELECT c0 AS \"id\", c1 AS \"status\" FROM {table}");
+        assert!(
+            plain.sql.contains(&format!("{projection})")),
+            "{}",
+            plain.sql
+        );
+        let head = format!("{projection} WHERE {RID} IN (\n");
+        let start = restricted
+            .sql
+            .find(&head)
+            .unwrap_or_else(|| panic!("no restriction in {}", restricted.sql))
+            + head.len();
+        let end = restricted.sql[start..]
+            .find("\n))")
+            .expect("end of the restriction")
+            + start;
+        let ids = &restricted.sql[start..end];
+
+        // The ids come straight from the table, with the version predicate,
+        // and without the lateral detoast subquery.
+        assert!(!ids.contains("LATERAL"), "{ids}");
+        assert!(!ids.contains("OFFSET 0"), "{ids}");
+        assert!(ids.contains("FROM resources r\n"), "{ids}");
+        assert!(ids.contains("r.fhir_version = $"), "{ids}");
+        assert!(ids.contains("r.is_deleted = false"), "{ids}");
+        assert_eq!(restricted.params.len(), 3, "tenant, type, version");
+        assert!(plain.params.is_empty());
     }
 
     #[test]
