@@ -24,7 +24,7 @@ use crate::extractors::{
 };
 use crate::handlers::search::{
     append_ignored_params_outcome, append_omitted_types_outcome, append_truncation_outcomes,
-    finish_includes,
+    finish_includes, narrow_includes,
 };
 use crate::middleware::prefer::PreferHeader;
 use crate::patient_compartment::PatientCompartment;
@@ -211,7 +211,8 @@ where
         .min(state.max_page_size());
     query.count = Some(count as u32);
 
-    let query = resolve_out_of_band(state, tenant, chains, query, fhir_version).await?;
+    let mut query = resolve_out_of_band(state, tenant, chains, query, fhir_version).await?;
+    let omitted_include_types = narrow_includes(state, tenant, chains, &mut query.includes);
 
     // Execute the search
     let mut result = state
@@ -269,7 +270,7 @@ where
         append_ignored_params_outcome(&mut bundle_json, &ignored_params);
     }
     append_truncation_outcomes(&mut bundle_json, &includes.truncation);
-    append_omitted_types_outcome(&mut bundle_json, &includes.omitted_types);
+    append_omitted_types_outcome(&mut bundle_json, &omitted_include_types);
 
     Ok(bundle_json)
 }
