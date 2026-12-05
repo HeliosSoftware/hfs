@@ -293,6 +293,7 @@ impl MailpitHandle {
             from_address: from.to_string(),
             default_subject: None,
             timeout_secs: 10,
+            allowed_recipient_domains: vec!["integration.test".to_string()],
         }
     }
 
@@ -577,6 +578,7 @@ async fn email_subscription_with_non_mailto_endpoint_is_rejected_at_registration
                 from_address: "hfs@integration.test".into(),
                 default_subject: None,
                 timeout_secs: 5,
+                allowed_recipient_domains: vec!["integration.test".to_string()],
             }),
             ..Default::default()
         },
@@ -590,6 +592,95 @@ async fn email_subscription_with_non_mailto_endpoint_is_rejected_at_registration
         .manager()
         .register(TENANT_ID, "sub-email-bad", &sub, current_fhir_version())
         .expect_err("non-mailto endpoint should be rejected");
+    assert!(matches!(err, SubscriptionError::InvalidEndpoint { .. }));
+}
+
+fn offline_email_engine(allowed_recipient_domains: &[&str]) -> SubscriptionEngine {
+    SubscriptionEngine::new(
+        SubscriptionConfig {
+            max_retries: 1,
+            supported_channel_types: vec!["email".to_string()],
+            smtp: Some(SmtpSettings {
+                host: "localhost".into(),
+                port: 25,
+                username: None,
+                password: None,
+                encryption: SmtpEncryption::None,
+                from_address: "hfs@integration.test".into(),
+                default_subject: None,
+                timeout_secs: 5,
+                allowed_recipient_domains: allowed_recipient_domains
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect(),
+            }),
+            ..Default::default()
+        },
+        "http://localhost:8080".to_string(),
+    )
+}
+
+#[tokio::test]
+async fn email_subscription_to_a_domain_outside_the_allowlist_is_never_registered() {
+    let engine = offline_email_engine(&["integration.test"]);
+    engine.on_resource_event(topic_create_event()).await;
+
+    let sub = email_subscription_resource(
+        "sub-email-out",
+        "mailto:anyone@elsewhere.example",
+        "id-only",
+        &[],
+    );
+    let err = engine
+        .manager()
+        .register(TENANT_ID, "sub-email-out", &sub, current_fhir_version())
+        .expect_err("recipient outside the allowed domains should be rejected");
+    assert!(matches!(err, SubscriptionError::InvalidEndpoint { .. }));
+
+    engine
+        .on_resource_event(subscription_create_event("sub-email-out", sub))
+        .await;
+    assert!(
+        engine
+            .manager()
+            .get_subscription(TENANT_ID, "sub-email-out")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn email_subscription_with_a_cc_outside_the_allowlist_is_rejected_at_registration() {
+    let engine = offline_email_engine(&["integration.test"]);
+    engine.on_resource_event(topic_create_event()).await;
+
+    let sub = email_subscription_resource(
+        "sub-email-cc",
+        "mailto:nurse@integration.test",
+        "id-only",
+        &[("Cc", "third-party@elsewhere.example")],
+    );
+    let err = engine
+        .manager()
+        .register(TENANT_ID, "sub-email-cc", &sub, current_fhir_version())
+        .expect_err("Cc outside the allowed domains should be rejected");
+    assert!(matches!(err, SubscriptionError::InvalidEndpoint { .. }));
+}
+
+#[tokio::test]
+async fn email_subscription_is_rejected_when_no_recipient_domain_is_configured() {
+    let engine = offline_email_engine(&[]);
+    engine.on_resource_event(topic_create_event()).await;
+
+    let sub = email_subscription_resource(
+        "sub-email-none",
+        "mailto:nurse@integration.test",
+        "id-only",
+        &[],
+    );
+    let err = engine
+        .manager()
+        .register(TENANT_ID, "sub-email-none", &sub, current_fhir_version())
+        .expect_err("no recipient domain is configured");
     assert!(matches!(err, SubscriptionError::InvalidEndpoint { .. }));
 }
 
