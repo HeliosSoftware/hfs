@@ -1261,6 +1261,10 @@ pub struct DefaultSubmitWorker<Js: ?Sized, Fetcher: ?Sized, Os: ?Sized> {
     /// Claims one manifest may use (`HFS_BULK_SUBMIT_MAX_ATTEMPTS`). A claim
     /// past it fails the manifest instead of running it.
     max_attempts: u32,
+    /// Wall-clock time one run may spend on input files that could not be
+    /// opened (`HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`). Once it is spent the
+    /// remaining files are not fetched.
+    failed_fetch_budget: Duration,
     /// Longest NDJSON line buffered before parsing
     /// (`HFS_BULK_SUBMIT_MAX_LINE_BYTES`). `None` keeps the engine's default.
     max_line_bytes: Option<u64>,
@@ -1344,7 +1348,73 @@ struct OwnedFileRunContext {
     progress: ByteProgress,
     error_records: tokio::sync::Mutex<Vec<SubmitFileRecord>>,
     file_failures: std::sync::Mutex<Vec<(String, String)>>,
+    fetch_budget: FailedFetchBudget,
     lease_control: LeaseControl,
+}
+
+/// The wall-clock time one run of a manifest has spent on input files that
+/// could not be opened, against the budget for it
+/// (`HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`).
+///
+/// Only failed opens are charged, so a manifest whose files arrive is never
+/// stopped by it however long they take. Opens that overlap each charge their
+/// own time, so the run ends no later than a sequential one would.
+struct FailedFetchBudget {
+    budget: Duration,
+    spent_millis: AtomicU64,
+    skipped: AtomicU64,
+}
+
+impl FailedFetchBudget {
+    fn new(budget: Duration) -> Self {
+        Self {
+            budget,
+            spent_millis: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+        }
+    }
+
+    /// Charges the time one failed open took.
+    fn charge(&self, elapsed: Duration) {
+        let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        // `fetch_update` is deprecated from Rust 1.98 in favour of
+        // `try_update`, which is unstable on the 1.90 MSRV.
+        #[allow(deprecated)]
+        let _ = self
+            .spent_millis
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |spent| {
+                Some(spent.saturating_add(millis))
+            });
+    }
+
+    /// Why the next file is not fetched, once the budget is spent. Each
+    /// refusal is counted for [`Self::skipped_note`].
+    fn refusal(&self) -> Option<String> {
+        let spent = Duration::from_millis(self.spent_millis.load(Ordering::Relaxed));
+        if spent < self.budget {
+            return None;
+        }
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+        Some(format!(
+            "not fetched: input files of this manifest that could not be opened took {} s, \
+             which uses the {} s budget (HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET)",
+            spent.as_secs(),
+            self.budget.as_secs()
+        ))
+    }
+
+    /// The sentence the manifest's terminal message carries when files were
+    /// left unfetched.
+    fn skipped_note(&self) -> Option<String> {
+        match self.skipped.load(Ordering::Relaxed) {
+            0 => None,
+            skipped => Some(format!(
+                "{skipped} file(s) were not fetched: failed fetches used the {} s budget \
+                 (HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET)",
+                self.budget.as_secs()
+            )),
+        }
+    }
 }
 
 /// The small, per-file value moved into an independent task.
@@ -1864,6 +1934,9 @@ fn log_wind_down(lease: &ManifestLease, cancelled: bool) {
 /// Default for [`DefaultSubmitWorker::with_manifest_fetch_timeout`].
 pub const DEFAULT_MANIFEST_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Default for [`DefaultSubmitWorker::with_failed_fetch_budget`].
+pub const DEFAULT_FAILED_FETCH_BUDGET: Duration = Duration::from_secs(1800);
+
 /// Default for [`DefaultSubmitWorker::with_max_attempts`].
 pub const DEFAULT_MAX_MANIFEST_ATTEMPTS: u32 = 3;
 
@@ -1922,6 +1995,7 @@ where
             batch_size: None,
             manifest_fetch_timeout: DEFAULT_MANIFEST_FETCH_TIMEOUT,
             max_attempts: DEFAULT_MAX_MANIFEST_ATTEMPTS,
+            failed_fetch_budget: DEFAULT_FAILED_FETCH_BUDGET,
             max_line_bytes: None,
             batch_writers: None,
             skip_unchanged: false,
@@ -1958,6 +2032,19 @@ where
     /// with a fetch error and the worker moves on.
     pub fn with_manifest_fetch_timeout(mut self, timeout: Duration) -> Self {
         self.manifest_fetch_timeout = timeout.max(Duration::from_secs(1));
+        self
+    }
+
+    /// Sets how long one run of a manifest may spend on input files that
+    /// could not be opened (`HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`).
+    ///
+    /// The time each failed open took is added up across the manifest's
+    /// `output` and `deleted` files. Once the sum reaches the budget the
+    /// files not yet started are not fetched: each is recorded as a failed
+    /// file whose error names the setting. The manifest was already going to
+    /// end `failed`. Files that open are never charged, whatever their size.
+    pub fn with_failed_fetch_budget(mut self, budget: Duration) -> Self {
+        self.failed_fetch_budget = budget;
         self
     }
 
@@ -2436,6 +2523,7 @@ where
             progress: progress.clone(),
             error_records: tokio::sync::Mutex::new(Vec::new()),
             file_failures: std::sync::Mutex::new(Vec::new()),
+            fetch_budget: FailedFetchBudget::new(self.failed_fetch_budget),
             lease_control,
         });
         // The share of `failed_at` that is *file*-level: a file that never
@@ -2536,6 +2624,21 @@ where
                 self.wind_down(&lease, keeper).await;
                 return Ok(());
             }
+            if let Some(reason) = file_run.fetch_budget.refusal() {
+                let url = redact_url(&file.url);
+                let deleted_error = self
+                    .write_manifest_error(
+                        &lease,
+                        &manifest_url,
+                        manifest.output.len() as u32 + input_index as u32 + 2,
+                        &format!("skipped deleted file {url}: {reason}"),
+                    )
+                    .await?;
+                records.push(deleted_error);
+                push_failure(&file_run.file_failures, url, reason);
+                continue;
+            }
+            let fetch_started = tokio::time::Instant::now();
             match self
                 .fetcher
                 .open_file_stream(
@@ -2575,6 +2678,7 @@ where
                     }
                 }
                 Err(e) => {
+                    file_run.fetch_budget.charge(fetch_started.elapsed());
                     let cause = error_chain(&e);
                     let url = redact_url(&file.url);
                     tracing::warn!(
@@ -2721,6 +2825,10 @@ where
         );
         let terminal = match manifest_failure_message(&file_failures, input_file_count(&manifest)) {
             Some(error_message) => {
+                let error_message = match file_run.fetch_budget.skipped_note() {
+                    Some(note) => format!("{error_message}. {note}"),
+                    None => error_message,
+                };
                 tracing::warn!(
                     submission = %lease.submission_id,
                     manifest = %lease.manifest_id,
@@ -3655,6 +3763,33 @@ where
         }
         return Ok(());
     }
+    if let Some(reason) = run.fetch_budget.refusal() {
+        let url = redact_url(&context.file.url);
+        tracing::debug!(
+            submission = %run.lease.submission_id,
+            manifest = %run.lease.manifest_id,
+            url = %url,
+            %reason,
+            "bulk-submit does not fetch an input file; the manifest will fail"
+        );
+        let file_error = write_file_error(
+            output,
+            &run.lease,
+            &run.manifest_url,
+            context.error_part_index,
+            &format!("skipped file {url}: {reason}"),
+        )
+        .await?;
+        push_failure(&run.file_failures, url, reason);
+        run.error_records.lock().await.push(file_error);
+        run.failed.fetch_add(1, Ordering::Relaxed);
+        run.file_level_failed.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = jobs.add_manifest_progress(&run.lease, 0, 1, 0).await {
+            return fenced_write_outcome(&run.lease_control, e);
+        }
+        return Ok(());
+    }
+    let fetch_started = tokio::time::Instant::now();
     let (inner, file_bytes_total) = match fetcher
         .open_file_stream(
             run.lease.tenant.tenant_id(),
@@ -3668,6 +3803,7 @@ where
     {
         Ok(stream) => stream,
         Err(e) => {
+            run.fetch_budget.charge(fetch_started.elapsed());
             let cause = error_chain(&e);
             let url = redact_url(&context.file.url);
             tracing::warn!(
@@ -4986,6 +5122,186 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_failed_fetch_budget_refuses_files_once_failed_opens_have_used_it() {
+        let budget = FailedFetchBudget::new(StdDuration::from_secs(30));
+        assert_eq!(budget.refusal(), None);
+        assert_eq!(budget.skipped_note(), None);
+
+        budget.charge(StdDuration::from_secs(29));
+        assert_eq!(budget.refusal(), None);
+
+        budget.charge(StdDuration::from_secs(1));
+        let reason = budget.refusal().expect("the budget is spent");
+        assert!(
+            reason.contains("HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET"),
+            "{reason}"
+        );
+        assert!(budget.refusal().is_some());
+        let note = budget.skipped_note().expect("two files were refused");
+        assert!(note.starts_with("2 file(s) were not fetched"), "{note}");
+
+        budget.charge(StdDuration::MAX);
+        assert!(budget.refusal().is_some());
+    }
+
+    /// #3066: a manifest listing many input files that each take a while to
+    /// fail holds the worker for the failed-fetch budget, not for the number
+    /// of files times the time each one takes.
+    #[tokio::test]
+    async fn slow_failing_files_hold_a_worker_for_the_budget_not_per_file() {
+        const OUTPUT_FILES: usize = 40;
+        const DELETED_FILES: usize = 2;
+        const OPEN_TAKES: StdDuration = StdDuration::from_millis(400);
+
+        struct SlowFailingFiles {
+            opened: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl SubmitInputFetcher for SlowFailingFiles {
+            async fn fetch_manifest(
+                &self,
+                _tenant: &crate::tenant::TenantId,
+                _url: &str,
+                _headers: &[(String, String)],
+                _oauth: &[String],
+                _encryption_key: Option<&Value>,
+            ) -> StorageResult<RemoteManifest> {
+                let files = |kind: &str, count: usize, resource_type: Option<&str>| {
+                    (0..count)
+                        .map(|i| RemoteFile {
+                            resource_type: resource_type.map(str::to_string),
+                            url: format!("http://provider/{kind}-{i}.ndjson"),
+                            count: None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                Ok(RemoteManifest {
+                    requires_access_token: false,
+                    output: files("output", OUTPUT_FILES, Some("Patient")),
+                    deleted: files("deleted", DELETED_FILES, None),
+                })
+            }
+
+            async fn open_file_stream(
+                &self,
+                _tenant: &crate::tenant::TenantId,
+                url: &str,
+                _headers: &[(String, String)],
+                _requires_access_token: bool,
+                _oauth: &[String],
+                _encryption_key: Option<&Value>,
+            ) -> StorageResult<(Box<dyn tokio::io::AsyncBufRead + Send + Unpin>, Option<u64>)>
+            {
+                self.opened.lock().unwrap().push(url.to_string());
+                tokio::time::sleep(OPEN_TAKES).await;
+                Err(StorageError::BulkSubmit(BulkSubmitError::InputStream {
+                    message: "file fetch exceeded its budget".to_string(),
+                    source: None,
+                }))
+            }
+
+            async fn file_size(
+                &self,
+                _tenant: &crate::tenant::TenantId,
+                _url: &str,
+                _headers: &[(String, String)],
+                _requires_access_token: bool,
+                _oauth: &[String],
+            ) -> StorageResult<Option<u64>> {
+                Ok(None)
+            }
+        }
+
+        let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+        backend.init_schema().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let tenant = tenant();
+        let sub = SubmissionId::generate("failed-fetch-budget");
+        backend
+            .create_submission(&tenant, &sub, None)
+            .await
+            .unwrap();
+        backend
+            .add_manifest(&tenant, &sub, Some("http://provider/slow.json"), None)
+            .await
+            .unwrap();
+        let lease = backend
+            .claim_next_manifest(
+                &WorkerId::new("failed-fetch-budget"),
+                StdDuration::from_secs(60),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let fetcher = Arc::new(SlowFailingFiles {
+            opened: std::sync::Mutex::new(Vec::new()),
+        });
+        let worker = DefaultSubmitWorker::new(
+            backend.clone(),
+            fetcher.clone(),
+            Arc::new(LocalFsOutputStore::new(
+                tmp.path().to_path_buf(),
+                "http://localhost",
+            )),
+            WorkerId::new("failed-fetch-budget"),
+        )
+        .with_failed_fetch_budget(StdDuration::from_secs(1));
+
+        let started = std::time::Instant::now();
+        worker.run_job(lease).await.unwrap();
+        let elapsed = started.elapsed();
+
+        let opened = fetcher.opened.lock().unwrap().clone();
+        assert_eq!(
+            opened,
+            [
+                "http://provider/output-0.ndjson",
+                "http://provider/output-1.ndjson",
+                "http://provider/output-2.ndjson",
+            ],
+            "three 400 ms failures use the 1 s budget; no later file is fetched"
+        );
+        assert!(
+            elapsed < OPEN_TAKES * (OUTPUT_FILES as u32) / 2,
+            "the run took {elapsed:?}"
+        );
+
+        let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+        assert_eq!(manifests[0].status, ManifestStatus::Failed);
+        let message: Option<String> = backend
+            .get_connection()
+            .unwrap()
+            .query_row(
+                "SELECT publication_error_message FROM bulk_manifests
+                 WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3",
+                params![
+                    tenant.tenant_id().as_str(),
+                    sub.submitter,
+                    sub.submission_id
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let message = message.unwrap_or_default();
+        assert!(
+            message.contains(&format!(
+                "{} of {} input file(s)",
+                OUTPUT_FILES + DELETED_FILES,
+                OUTPUT_FILES + DELETED_FILES
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "{} file(s) were not fetched",
+                OUTPUT_FILES + DELETED_FILES - 3
+            )) && message.contains("HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET"),
+            "{message}"
+        );
+    }
+
     /// An empty manifest — one listing no output files — stores no entry
     /// results, so its terminal generation carries no receipts at all.
     #[tokio::test]
@@ -5946,6 +6262,7 @@ mod tests {
             progress: ByteProgress::default(),
             error_records: tokio::sync::Mutex::new(Vec::new()),
             file_failures: std::sync::Mutex::new(Vec::new()),
+            fetch_budget: FailedFetchBudget::new(DEFAULT_FAILED_FETCH_BUDGET),
             lease_control: control.clone(),
         });
         SchedulerInput { files, run }
