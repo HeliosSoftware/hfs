@@ -366,10 +366,15 @@ impl HttpSubmitInputFetcher {
         !self.trusted_providers.is_empty()
     }
 
-    /// Refuses a URL outside the trusted providers, or a literal private
-    /// address, before any request is sent.
-    fn check_source(&self, url: &str) -> StorageResult<()> {
-        match self.trusted_providers.refusal(url) {
+    /// Refuses a URL outside the trusted providers, a literal private
+    /// address or, with a proxy set, a name that resolves only to private
+    /// addresses, before any request is sent.
+    async fn check_source(&self, url: &str) -> StorageResult<()> {
+        let refusal = match self.trusted_providers.refusal(url) {
+            Some(reason) => Some(reason),
+            None => self.trusted_providers.resolved_refusal(url).await,
+        };
+        match refusal {
             None => Ok(()),
             Some(reason) => Err(Self::err(format!("{} {reason}", redact_url(url)))),
         }
@@ -1285,7 +1290,7 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         // The manifest itself may be protected; attempt with a token when one is
         // configured, falling back to anonymous when not.
         let with_token = self.token_provider.is_some() && !oauth_metadata_urls.is_empty();
-        self.check_source(url)?;
+        self.check_source(url).await?;
         let shown = redact_url(url);
         let rb = self
             .build_get(
@@ -1365,7 +1370,7 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         oauth_metadata_urls: &[String],
         encryption_key: Option<&Value>,
     ) -> StorageResult<(Box<dyn AsyncBufRead + Send + Unpin>, Option<u64>)> {
-        self.check_source(url)?;
+        self.check_source(url).await?;
         // Resolve the key before the fetch so a misconfigured submission fails
         // without pulling the file body.
         let keys = self.resolve_keys(encryption_key)?;
@@ -1461,7 +1466,9 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         requires_access_token: bool,
         oauth_metadata_urls: &[String],
     ) -> StorageResult<Option<u64>> {
-        if !self.trusted_providers.permits_url(url) {
+        if !self.trusted_providers.permits_url(url)
+            || self.trusted_providers.resolved_refusal(url).await.is_some()
+        {
             // The GET that follows refuses the URL with the reason; the probe
             // is best-effort and says nothing.
             return Ok(None);

@@ -3,10 +3,9 @@
 //! Implements set operations including `union()`, `intersect()`, and `exclude()` for collections.
 
 use crate::distinct_functions::normalize_collection_result;
-use crate::evaluator::EvaluationContext;
+use crate::evaluator::{EvaluationContext, items_are_equal};
 use helios_fhirpath_support::EvaluationError;
 use helios_fhirpath_support::EvaluationResult;
-use std::collections::HashSet;
 
 /// Implements the FHIRPath `intersect` function
 ///
@@ -55,9 +54,7 @@ pub fn intersect_function(
         single_item => vec![single_item.clone()],
     };
 
-    let mut intersection_items = Vec::new();
-    // Use HashSet for efficient duplicate checking in the result
-    let mut added_items_set = HashSet::new();
+    let mut intersection_items: Vec<EvaluationResult> = Vec::new();
 
     for left_item in &left_items {
         // Check if the left_item exists in the right_items (using equality '=')
@@ -65,12 +62,13 @@ pub fn intersect_function(
             .iter()
             .any(|right_item| equal_helper(left_item, right_item, context));
 
-        if exists_in_right {
-            // Attempt to insert the item into the HashSet.
-            // If insert returns true, it means the item was not already present.
-            if added_items_set.insert(left_item.clone()) {
-                intersection_items.push(left_item.clone());
-            }
+        // The result has no duplicates, also by '='.
+        if exists_in_right
+            && !intersection_items
+                .iter()
+                .any(|added| equal_helper(added, left_item, context))
+        {
+            intersection_items.push(left_item.clone());
         }
     }
 
@@ -202,19 +200,10 @@ pub fn union_function(
         single_item => vec![single_item.clone()],
     };
 
-    let mut union_items = Vec::new();
-    // Use HashSet to track items already added to ensure uniqueness
-    let mut added_items_set = HashSet::new();
+    let mut union_items: Vec<EvaluationResult> = Vec::new();
 
-    // Add items from the left collection if they haven't been added
-    for item in left_items {
-        if added_items_set.insert(item.clone()) {
-            union_items.push(item);
-        }
-    }
-
-    // Add items from the right collection if they haven't been added
-    for item in right_items {
+    // Add items from both collections, skipping any equal ('=') to one already added
+    for item in left_items.into_iter().chain(right_items) {
         if !union_items
             .iter()
             .any(|existing| equal_helper(existing, &item, context))
@@ -280,101 +269,15 @@ pub fn combine_function(
     Ok(normalize_collection_result(combined_items, !preserve_order))
 }
 
-/// Helper function to check equality between two EvaluationResult values
-///
-/// This is a simplified version of the compare_equality function from evaluator.rs
-/// that only handles the equality operation (=) and returns a boolean result.
+/// Whether two items are the same under the `=` operator, which is how
+/// `union()`, `intersect()` and `exclude()` compare items, complex values
+/// included (#3448).
 fn equal_helper(
     left: &EvaluationResult,
     right: &EvaluationResult,
-    _context: &EvaluationContext,
+    context: &EvaluationContext,
 ) -> bool {
-    // Handler for collection equality
-    if let (
-        EvaluationResult::Collection { items: l_items, .. },
-        EvaluationResult::Collection { items: r_items, .. },
-    ) = (left, right)
-    {
-        if l_items.len() != r_items.len() {
-            return false;
-        }
-        return l_items
-            .iter()
-            .zip(r_items.iter())
-            .all(|(li, ri)| equal_helper(li, ri, _context));
-    }
-
-    // Handler for singleton collection equality
-    if let (EvaluationResult::Collection { items, .. }, _) = (left, right) {
-        if items.len() == 1 && !right.is_collection() {
-            return equal_helper(&items[0], right, _context);
-        }
-    }
-
-    if let (_, EvaluationResult::Collection { items, .. }) = (left, right) {
-        if items.len() == 1 && !left.is_collection() {
-            return equal_helper(left, &items[0], _context);
-        }
-    }
-
-    // If one is a collection (but not a singleton), they're not equal
-    if left.is_collection() || right.is_collection() {
-        return false;
-    }
-
-    // Empty values
-    if *left == EvaluationResult::Empty || *right == EvaluationResult::Empty {
-        return false;
-    }
-
-    // Direct primitive value comparisons
-    match (left, right) {
-        (EvaluationResult::Boolean(l, _, _), EvaluationResult::Boolean(r, _, _)) => l == r,
-        (EvaluationResult::String(l, _, _), EvaluationResult::String(r, _, _)) => l == r,
-        (EvaluationResult::Integer(l, _, _), EvaluationResult::Integer(r, _, _)) => l == r,
-        (EvaluationResult::Decimal(l, _, _), EvaluationResult::Decimal(r, _, _)) => l == r,
-        (EvaluationResult::Decimal(l, _, _), EvaluationResult::Integer(r, _, _)) => {
-            *l == rust_decimal::Decimal::from(*r)
-        }
-        (EvaluationResult::Integer(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
-            rust_decimal::Decimal::from(*l) == *r
-        }
-        (EvaluationResult::Date(l, _, _), EvaluationResult::Date(r, _, _)) => l == r,
-        (EvaluationResult::DateTime(l, _, _), EvaluationResult::DateTime(r, _, _)) => l == r,
-        (EvaluationResult::Time(l, _, _), EvaluationResult::Time(r, _, _)) => l == r,
-        (
-            EvaluationResult::Quantity(l_val, l_unit, _, _),
-            EvaluationResult::Quantity(r_val, r_unit, _, _),
-        ) => l_val == r_val && units_are_equivalent(l_unit, r_unit),
-        // Fallback: not equal for different types
-        _ => false,
-    }
-}
-
-/// Helper function to check if two unit strings are equivalent
-/// This handles common UCUM unit equivalences like "lbs" vs "[lb_av]"
-fn units_are_equivalent(unit1: &str, unit2: &str) -> bool {
-    // Direct string equality
-    if unit1 == unit2 {
-        return true;
-    }
-
-    // Handle common UCUM equivalences
-    let normalized_unit1 = normalize_ucum_unit(unit1);
-    let normalized_unit2 = normalize_ucum_unit(unit2);
-
-    normalized_unit1 == normalized_unit2
-}
-
-/// Normalize UCUM unit strings to handle common equivalences
-fn normalize_ucum_unit(unit: &str) -> &str {
-    match unit {
-        "lbs" | "[lb_av]" => "[lb_av]", // Normalize pounds to UCUM code
-        "kg" | "[kg]" => "kg",          // Normalize kilograms
-        "g" | "[g]" => "g",             // Normalize grams
-        "mg" | "[mg]" => "mg",          // Normalize milligrams
-        _ => unit,                      // Return as-is for other units
-    }
+    items_are_equal(left, right, context)
 }
 
 #[cfg(test)]
@@ -1069,5 +972,86 @@ mod tests {
             &singleton,
             &context
         ));
+    }
+
+    fn human_name(family: &str, given: &[&str], family_ext: bool) -> EvaluationResult {
+        let mut family = EvaluationResult::fhir_string(family.to_string(), "string");
+        if family_ext {
+            let mut ext = std::collections::HashMap::new();
+            ext.insert(
+                "url".to_string(),
+                EvaluationResult::fhir_string("http://example.org/ext".to_string(), "uri"),
+            );
+            ext.insert(
+                "valueString".to_string(),
+                EvaluationResult::fhir_string("x".to_string(), "string"),
+            );
+            family = family.with_primitive_element(helios_fhirpath_support::PrimitiveElement {
+                extension: vec![EvaluationResult::typed_object(ext, "FHIR", "Extension")],
+                ..Default::default()
+            });
+        }
+        let mut map = std::collections::HashMap::new();
+        map.insert("family".to_string(), family);
+        if !given.is_empty() {
+            map.insert(
+                "given".to_string(),
+                EvaluationResult::collection(
+                    given
+                        .iter()
+                        .map(|g| EvaluationResult::fhir_string(g.to_string(), "string"))
+                        .collect(),
+                ),
+            );
+        }
+        EvaluationResult::typed_object(map, "FHIR", "HumanName")
+    }
+
+    #[test]
+    fn test_intersect_and_exclude_compare_complex_values() {
+        let context = EvaluationContext::new_empty_with_default_version();
+        let smith = human_name("Smith", &[], false);
+        let smith_john = human_name("Smith", &["John"], false);
+        let names = EvaluationResult::collection(vec![smith.clone(), smith_john.clone()]);
+
+        let other_smith_john = human_name("Smith", &["John"], false);
+        let result = intersect_function(&names, &other_smith_john, &context).unwrap();
+        assert_eq!(result.count(), 1);
+        assert!(equal_helper(&result, &smith_john, &context));
+
+        let result = intersect_function(&names, &smith, &context).unwrap();
+        assert_eq!(result.count(), 1);
+        assert!(equal_helper(&result, &smith, &context));
+
+        let result = exclude_function(&names, &smith, &context).unwrap();
+        assert_eq!(result.count(), 1);
+        assert!(equal_helper(&result, &smith_john, &context));
+
+        let result = exclude_function(&names, &other_smith_john, &context).unwrap();
+        assert_eq!(result.count(), 1);
+        assert!(equal_helper(&result, &smith, &context));
+    }
+
+    #[test]
+    fn test_set_operations_see_primitive_extensions() {
+        let context = EvaluationContext::new_empty_with_default_version();
+        let plain = human_name("Smith", &["John"], false);
+        let extended = human_name("Smith", &["John"], true);
+        assert!(!equal_helper(&plain, &extended, &context));
+
+        let result = intersect_function(&plain, &extended, &context).unwrap();
+        assert_eq!(result, EvaluationResult::Empty);
+
+        let result = exclude_function(&plain, &extended, &context).unwrap();
+        assert_eq!(result.count(), 1);
+
+        let result = union_function(&plain, &extended, &context).unwrap();
+        assert_eq!(result.count(), 2);
+
+        let both = EvaluationResult::collection(vec![plain.clone(), plain.clone()]);
+        let result = union_function(&both, &EvaluationResult::Empty, &context).unwrap();
+        assert_eq!(result.count(), 1);
+        let result = intersect_function(&both, &plain, &context).unwrap();
+        assert_eq!(result.count(), 1);
     }
 }
