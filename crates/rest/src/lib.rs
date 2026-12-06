@@ -156,6 +156,7 @@ pub mod bulk_submit_oauth;
 pub mod chain_access;
 pub mod config;
 mod dashboard;
+pub mod env_value;
 pub mod error;
 pub mod export;
 pub mod extractors;
@@ -890,9 +891,7 @@ where
     // Inject subscription engine if enabled
     #[cfg(feature = "subscriptions")]
     let state = {
-        let subscriptions_enabled = std::env::var("HFS_SUBSCRIPTIONS_ENABLED")
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
-            .unwrap_or(false);
+        let subscriptions_enabled = subscription_bool_from_env("HFS_SUBSCRIPTIONS_ENABLED", false);
         if subscriptions_enabled {
             let smtp = build_smtp_settings_from_env();
             let (messaging, resolve_default_message_source) =
@@ -900,9 +899,27 @@ where
                     .map(|(settings, is_explicit)| (Some(settings), !is_explicit))
                     .unwrap_or((None, false));
             let mut supported = vec!["rest-hook".to_string(), "websocket".to_string()];
-            if smtp.is_some() {
+            if let Some(settings) = &smtp {
                 supported.push("email".to_string());
                 info!("Email subscription channel ENABLED");
+                let domains = &settings.allowed_recipient_domains;
+                if domains.is_empty() {
+                    warn!(
+                        "HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS names no domain, so every email Subscription is refused; list the domains the email channel may send to"
+                    );
+                } else if domains
+                    .iter()
+                    .any(|d| d == helios_subscriptions::config::ANY_RECIPIENT_DOMAIN)
+                {
+                    warn!(
+                        "HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS contains *: whoever may write a Subscription can have this server's SMTP relay mail any address"
+                    );
+                } else {
+                    info!(
+                        domains = ?domains,
+                        "Email subscription recipients are limited to these domains"
+                    );
+                }
             }
             // A credential for messaging receivers alone, so they need not be
             // handed the one the server's own self-calls use.
@@ -1361,13 +1378,12 @@ fn build_rehydration_config_from_env() -> helios_subscriptions::RehydrationConfi
     }
 }
 
-/// Parses a boolean env var, treating `false`/`0` (case-insensitive) as false
-/// and any other set value as true. Mirrors `HFS_SUBSCRIPTIONS_ENABLED`.
+/// Reads an on/off env var as [`env_value::parse_switch`] does. Unset, blank
+/// or unrecognised is `default`; [`env_value::subscription_env_value_errors`]
+/// reports the unrecognised values.
 #[cfg(feature = "subscriptions")]
 fn subscription_bool_from_env(name: &str, default: bool) -> bool {
-    std::env::var(name)
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
-        .unwrap_or(default)
+    env_value::switch(name, std::env::var(name).ok().as_deref(), default).unwrap_or(default)
 }
 
 /// Parse an explicit value so validation tests need no process-env mutation.
@@ -1446,10 +1462,16 @@ fn subscription_dispatch_config(
 
 #[cfg(feature = "subscriptions")]
 fn subscription_u32_from_env(name: &str, default: u32) -> u32 {
-    std::env::var(name)
+    subscription_number_from_env(name, env_value::EXPECTED_U32).unwrap_or(default)
+}
+
+/// A numeric env var, or `None` when it is unset, blank or not a `T`;
+/// [`env_value::subscription_env_value_errors`] reports the last case.
+#[cfg(feature = "subscriptions")]
+fn subscription_number_from_env<T: std::str::FromStr>(name: &str, expected: &str) -> Option<T> {
+    env_value::parsed(name, std::env::var(name).ok().as_deref(), expected)
         .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(default)
+        .flatten()
 }
 
 #[cfg(feature = "subscriptions")]
@@ -1457,9 +1479,7 @@ fn subscription_duration_ms_from_env(
     name: &str,
     default: std::time::Duration,
 ) -> std::time::Duration {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
+    subscription_number_from_env(name, env_value::EXPECTED_U64)
         .map(std::time::Duration::from_millis)
         .unwrap_or(default)
 }
@@ -1477,9 +1497,7 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
         return None;
     }
 
-    let port = std::env::var("HFS_SUBSCRIPTION_SMTP_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
+    let port = subscription_number_from_env("HFS_SUBSCRIPTION_SMTP_PORT", env_value::EXPECTED_PORT)
         .unwrap_or(25);
     let encryption = std::env::var("HFS_SUBSCRIPTION_SMTP_ENCRYPTION")
         .ok()
@@ -1500,16 +1518,25 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
     let password = std::env::var("HFS_SUBSCRIPTION_SMTP_PASSWORD")
         .ok()
         .filter(|s| !s.is_empty());
-    let allow_from_override = std::env::var("HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
-        .unwrap_or(false);
+    let allow_from_override =
+        subscription_bool_from_env("HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE", false);
     let default_subject = std::env::var("HFS_SUBSCRIPTION_SMTP_DEFAULT_SUBJECT")
         .ok()
         .filter(|s| !s.is_empty());
-    let timeout_secs = std::env::var("HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
+    let timeout_secs = subscription_number_from_env(
+        "HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS",
+        env_value::EXPECTED_U64,
+    )
+    .unwrap_or(30);
+    let allowed_recipient_domains =
+        std::env::var("HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS")
+            .map(|v| {
+                v.split(',')
+                    .map(|domain| domain.trim().to_ascii_lowercase())
+                    .filter(|domain| !domain.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
     Some(SmtpSettings {
         host,
@@ -1521,17 +1548,15 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
         allow_from_override,
         default_subject,
         timeout_secs,
+        allowed_recipient_domains,
     })
 }
 
 /// `HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS`: whether rest-hook and messaging
-/// deliveries may reach loopback and private addresses. Off unless set to
-/// `true` or `1`.
+/// deliveries may reach loopback and private addresses. Off unless switched on.
 #[cfg(feature = "subscriptions")]
 fn subscription_private_endpoints_allowed() -> bool {
-    std::env::var("HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
-        .unwrap_or(false)
+    subscription_bool_from_env("HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS", false)
 }
 
 #[cfg(feature = "subscriptions")]
@@ -1540,10 +1565,7 @@ fn build_messaging_settings_from_env(
 ) -> Option<(helios_subscriptions::config::MessagingSettings, bool)> {
     use helios_subscriptions::config::MessagingSettings;
 
-    let enabled = std::env::var("HFS_SUBSCRIPTION_MESSAGING_ENABLED")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
-        .unwrap_or(false);
-    if !enabled {
+    if !subscription_bool_from_env("HFS_SUBSCRIPTION_MESSAGING_ENABLED", false) {
         return None;
     }
 

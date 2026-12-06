@@ -299,7 +299,7 @@ The server is configured via environment variables:
 | `HFS_LOG_LEVEL` | info | Log level |
 | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body (bytes; applies to the decompressed body for compressed requests). 128 MiB covers the largest per-patient Synthea Bundle (#1662); lower it on small hosts. Large bundles take minutes to process, so raise `HFS_REQUEST_TIMEOUT` too |
 | `HFS_LARGE_BUNDLE_CONCURRENCY` | `2` on SQLite, off elsewhere | Most Bundle requests with bodies of 8 MiB or more parsed and executed at once; further ones queue (#2020). A SQLite setting: unset, the gate is on (2) only when the primary backend is SQLite, where it stops write-lock timeouts under concurrent large imports; other backends handle that concurrency well, so it stays off there unless set. `0` disables it. The permit is taken after the body is buffered, so it bounds parse-and-execute memory, not the buffered bodies themselves, and time spent queued counts toward `HFS_REQUEST_TIMEOUT` — queued Bundles can time out without running if that is set tightly. |
-| `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds). It bounds the handler, not a streamed body: a `$sql-run` (ViewDefinition subject) that streams parquet, arrow, json, csv or fhir is no longer bounded after the first 100 rows |
+| `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds). It bounds the handler, not a streamed body: a `$sql-run` (ViewDefinition subject) that streams parquet, arrow, json, csv or fhir is no longer bounded after the first 100 rows. A streamed `$sql-run` body (ndjson included) is instead ended, as an aborted chunked transfer, when the client takes nothing of it for this long, so a reader that stalls does not keep a pooled storage connection. A client that reads steadily but slowly is ended as well, because the limit is on how long the server waits to hand over the next part of the body: measured on loopback at the default, a reader at 30 kB/s was ended and one at 60 kB/s was not. Raise this value for slow consumers |
 | `HFS_DASHBOARD_RECONCILE_SECS` | 30 | Seconds between dashboard count reconcile passes (whole seconds, > 0; `0` or non-numeric fails startup) |
 | `HFS_DASHBOARD_REFRESH_SECS` | 5 | Seconds between refreshes of a Home dashboard whose figures are moving (whole seconds, > 0, <= `HFS_DASHBOARD_IDLE_REFRESH_SECS`) |
 | `HFS_DASHBOARD_IDLE_REFRESH_SECS` | 10 | Seconds between watch ticks of a Home dashboard whose figures are settled (whole seconds, > 0, >= `HFS_DASHBOARD_REFRESH_SECS`) |
@@ -507,6 +507,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC` | `1024` | Floor, in bytes per second as received on the wire, on the average rate of a streamed (unencrypted) input file. The read timeout only bounds idle time and the resume limit only counts failures, so neither ends a body that keeps arriving a little at a time; a file whose origin averages below this floor over a window (next row) fails with an error naming this setting and is not fetched again, and the worker moves on. Only time spent waiting on the origin counts, so a slow database does not fail a fast origin. `0` sets no floor. |
 | `HFS_BULK_SUBMIT_MIN_STREAM_WINDOW` | `120` | Seconds spent waiting on the origin over which `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC` is averaged. Each window is judged on its own, so a fast start buys no credit for a later crawl. Must be `> 0`. |
 | `HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT` | `600` | Wall-clock budget, in seconds, for fetching one remote Bulk Export manifest. The read timeout above only bounds idle time, so a body that keeps producing bytes never trips it; past this budget the manifest fails with a fetch error and the worker moves on to the next claim. The claim itself prefers tenants holding no live lease, so one tenant cannot take every worker while another tenant waits. |
+| `HFS_BULK_SUBMIT_SIZING_TIMEOUT` | `60` | Wall-clock budget, in seconds, for sizing a manifest's output files (one `HEAD` each) before the ingest. Sizing only feeds the progress percentage, and a slow answer to a `HEAD` is not an error, so nothing else bounds the phase. Past this budget the worker stops sizing, logs a warning naming this setting, and ingests; the manifest does not fail, and its byte total is learned file by file, so the percentage may be missing or move backwards until every file has been opened. Must be `> 0`. |
 | `HFS_BULK_SUBMIT_MAX_ATTEMPTS` | `3` | Claims one manifest may use. A run that crashes the worker, hangs, or loses its lease leaves the manifest to be claimed again; the claim past this cap fails it, with an error artifact saying it was abandoned after N attempts, instead of running it again. A graceful-shutdown release gives its claim back, so rolling restarts do not count. Must be at least 1. |
 | `HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES` | `67108864` (64 MiB) | Ceiling, in decoded bytes, on a Bulk Export manifest the worker fetches; the manifest is read whole, and a body that passes the ceiling fails the manifest as soon as it does. |
 | `HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES` | `1073741824` (1 GiB) | Ceiling, in decoded bytes, on a JWE-encrypted input file, which is buffered whole (the authentication tag trails the ciphertext). Unencrypted NDJSON streams and has no ceiling. Memory per file is about 3.6 times its size; the budget below bounds the total. |
@@ -529,7 +530,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_OUTBOUND_SCOPE` | `system/*.rs` | Read scope requested for file-retrieval tokens (never `system/bulk-submit`). |
 | `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` | *(none)* | Comma-separated origins (`scheme://host[:port]`) trusted as Data Providers. Unset, `$bulk-submit` fetches from any public origin the submitter names (see `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`), a file-retrieval token is sent only to the origin of the token endpoint that issued it, and the HTTP status, transport error or body detail (a manifest parse error, a failed decryption, a body above its ceiling) of a failed fetch stays in the server log rather than in the submitter's error artifact. A body that is not a JSON object with an `output` array is not a manifest and fails the manifest instead of completing it empty. Set, the `manifestUrl`, the `oauthMetadataUrl`, the token endpoint it names, every manifest output URL and every redirect must be at listed origins (the token endpoint's own origin always qualifies as a token destination); a kick-off naming another origin is refused with `400`, and fetch failures then carry their detail. An entry with a path, query or fragment fails startup. The web UI's Import page presents the server's bulk-submit client assertion only to token endpoints at listed origins; unset, its backend-services authentication is refused. |
 | `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS` | `false` | With no `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` listed, lets `$bulk-submit` reach loopback, private, link-local and shared addresses. Off, a kick-off naming such an address literally is `400`, and a fetch whose host resolves only to such addresses fails. For local development and CI fixtures; list an internal provider's origin in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` instead. No effect when that list is set. |
-| `HFS_BULK_SUBMIT_PROVIDER_TENANTS` | *(none)* | Comma-separated `origin=tenant1|tenant2` entries: the Data Providers each tenant may have HFS fetch from with its outbound client identity. The origin (`scheme://host[:port]`) is the `oauthMetadataUrl`'s or the token endpoint's; list a provider whose token endpoint is on another origin under both. With `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set, a kick-off naming an `oauthMetadataUrl` at a provider not mapped to its tenant is refused with `403`, and so is the worker's token request; unset maps no provider, so every such kick-off is refused (**breaking change**, see below). Tokens are cached per tenant. An entry that is not `origin=tenant`, or whose origin has a path, query or fragment, fails startup. No effect without outbound OAuth. |
+| `HFS_BULK_SUBMIT_PROVIDER_TENANTS` | *(none)* | Comma-separated `location=tenant1|tenant2` entries: the Data Provider locations each tenant may have HFS fetch from with its outbound client identity. A location is an origin (`scheme://host[:port]`), or an origin and a path prefix (`https://ehr.example/org-a`, matched by whole path segments) when several providers share one origin. The `oauthMetadataUrl`, the token endpoint it names, the `manifestUrl` and every manifest output URL must each be at a location mapped to the submission's tenant, so a provider whose authorization server and data are at different locations is listed under each, and a mapping to an authorization server that several providers share grants nothing at their data locations. With `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set, a kick-off naming an `oauthMetadataUrl` is refused with `403` when that URL or the `manifestUrl` is not at a location mapped to its tenant, and the worker refuses the token request the same way for each URL it fetches; unset maps no provider, so every such kick-off is refused (**breaking change**, see below). Tokens are cached per tenant. An entry that is not `location=tenant`, or whose location has a query, a fragment or a percent-encoded slash, fails startup. No effect without outbound OAuth. |
 | `HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH` | `false` | Lets the outbound client identity be used while authentication is disabled (`HFS_AUTH_ENABLED`). Off, a server with `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set and authentication disabled refuses to start (**breaking change**, see below): the tenant of a request is then whatever the caller sends, so `HFS_BULK_SUBMIT_PROVIDER_TENANTS` confines nothing. On, the server starts and logs a warning. For local development and CI only. No effect with authentication enabled or without outbound OAuth. |
 | `HFS_BULK_SUBMIT_DECRYPTION_KEY` | *(none)* | P-256/P-384 private key(s) for `ECDH-ES*` JWE key management — PEM (PKCS#8/SEC1) or a JWK / JWK Set. |
 
@@ -577,7 +578,7 @@ HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://ehr.example.org=clinic-a|clinic-b,http
 A kick-off whose `oauthMetadataUrl` is at a provider not mapped to the
 request's tenant is refused with `403`; the OperationOutcome names the origin
 and the entry to add. The worker checks again when it asks for a token, for the
-metadata's origin and for the token endpoint that the metadata names, so a
+metadata URL and for the token endpoint that the metadata names, so a
 submission queued before the mapping changed is refused too, with a
 manifest-level error. A token is cached per tenant, never shared between
 tenants.
@@ -598,6 +599,42 @@ HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH=true
 
 With the opt-in set the server starts and logs a warning.
 
+The mapping covers where the data is fetched from as well as where the token is
+obtained. An authorization server often issues tokens for more than one
+provider, and the token it issues to HFS is good at all of them, so a tenant
+mapped to the authorization server alone could otherwise name another tenant's
+provider as its `manifestUrl`. The token is therefore attached only to a
+request at a location mapped to the submission's tenant: the kick-off refuses a
+`manifestUrl` elsewhere with `403` when it names an `oauthMetadataUrl`, and the
+worker refuses the manifest and each output URL the same way. List the
+authorization server and the data location of each provider:
+
+```bash
+# One authorization server, two providers on their own origins.
+HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://auth.example=clinic-a|clinic-b,https://a.data.example=clinic-a,https://b.data.example=clinic-b"
+```
+
+Providers that share one origin (a vendor-hosted EHR, the realms of one
+identity provider) are told apart by a path prefix. A prefix matches whole path
+segments (`/org-a` covers `/org-a/bulk/x.ndjson`, not `/org-a-2/...`), after
+`.` and `..` segments are resolved, and never a path with a percent-encoded
+slash or backslash:
+
+```bash
+HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://ehr.example/oauth=clinic-a|clinic-b,https://ehr.example/org-a=clinic-a,https://ehr.example/org-b=clinic-b"
+```
+
+An entry without a path maps the whole origin: every path on it, and so every
+provider hosted there, to the listed tenants.
+
+**Breaking change (data on another origin than the authorization server).**
+A deployment whose provider serves its manifest or files from an origin that
+was listed in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` but not in
+`HFS_BULK_SUBMIT_PROVIDER_TENANTS` must now add that origin to the mapping
+with the tenants that pull from it. Until then a kick-off whose `manifestUrl`
+is there is refused with `403`, and a file there fails with a manifest-level
+error.
+
 **Breaking change (outbound OAuth without a mapping).** Before this mapping
 existed, a server with `HFS_BULK_SUBMIT_CLIENT_ID` and
 `HFS_BULK_SUBMIT_PRIVATE_KEY` set used its identity at any provider for any
@@ -617,7 +654,8 @@ HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://ehr.example.org=default"
 The `oauthMetadataUrl`, the `manifestUrl` and the file URLs all come from the
 submitter, so the token never leaves for a host the submitter chose: it is
 attached only to a request whose origin is the token endpoint's own, or one
-listed in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS`. Any other request fails with a
+listed in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS`, and which is at a location
+mapped to the tenant (above). Any other request fails with a
 manifest-level error that names the origin to list. A provider whose files live
 on a different host from its authorization server (presigned object storage, a
 separate FHIR server) therefore needs its origins listed.

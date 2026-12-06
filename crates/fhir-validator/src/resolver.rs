@@ -63,6 +63,17 @@ impl SchemaRegistry {
         self.map.is_empty()
     }
 
+    /// Remove the schema `reference` resolves to, under every key it is
+    /// registered with (its aliases included). Returns `false` when
+    /// `reference` resolves to nothing.
+    pub fn remove(&mut self, reference: &str) -> bool {
+        let Some(schema) = self.map.get(reference).cloned() else {
+            return false;
+        };
+        self.map.retain(|_, held| !Arc::ptr_eq(held, &schema));
+        true
+    }
+
     /// Insert a schema under an explicit key, plus its `url`/`name` aliases.
     ///
     /// The explicit key wins on collision (later inserts overwrite earlier
@@ -276,5 +287,64 @@ mod extension_catalogue_tests {
                 .is_empty(),
             "element-scoped contexts populated"
         );
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    fn schema(name: &str) -> FhirSchema {
+        FhirSchema {
+            name: Some(name.to_string()),
+            url: Some(format!("http://example.org/{name}")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn remove_drops_every_alias_of_the_schema() {
+        let mut reg = SchemaRegistry::new();
+        assert!(reg.insert(schema("Gold")));
+        assert!(reg.insert(schema("Silver")));
+
+        assert!(reg.remove("http://example.org/Gold"));
+
+        assert!(reg.resolve("http://example.org/Gold").is_none());
+        assert!(reg.resolve("Gold").is_none());
+        assert!(reg.resolve("http://example.org/Silver").is_some());
+        assert!(reg.resolve("Silver").is_some());
+    }
+
+    #[test]
+    fn remove_leaves_a_key_another_schema_took_over() {
+        let mut reg = SchemaRegistry::new();
+        assert!(reg.insert(schema("Gold")));
+        reg.insert_named(
+            "Gold",
+            FhirSchema {
+                url: Some("http://example.org/Other".to_string()),
+                ..Default::default()
+            },
+        );
+
+        assert!(reg.remove("http://example.org/Gold"));
+
+        assert!(reg.resolve("http://example.org/Gold").is_none());
+        assert_eq!(
+            reg.resolve("Gold").and_then(|s| s.url.clone()).as_deref(),
+            Some("http://example.org/Other")
+        );
+    }
+
+    #[test]
+    fn remove_of_an_unknown_reference_changes_nothing() {
+        let mut reg = SchemaRegistry::new();
+        assert!(reg.insert(schema("Gold")));
+        let before = reg.len();
+
+        assert!(!reg.remove("http://example.org/Nope"));
+
+        assert_eq!(reg.len(), before);
     }
 }

@@ -402,6 +402,28 @@ Request bodies sent with `Content-Encoding: gzip` (also `deflate`, `br`,
 `zstd`) are decompressed transparently; unsupported encodings are rejected
 with `415`. Responses are compressed when the client sends `Accept-Encoding`.
 
+### Upgrading a database that predates import ownership
+
+HTS records, for each stored CodeSystem, ValueSet and ConceptMap, whether the
+package that supplied it owns its canonical URL. An import that carries no such
+claim is refused when it would replace content an owner supplied. A database
+created before this was recorded has no rank on its existing rows. On the first
+start after the upgrade HTS imports every `.tgz` package in
+`HTS_BOOTSTRAP_DIR` again, which ranks what those packages hold.
+
+Content that reached the database another way is not ranked by that step:
+
+- a package or bundle imported with `hts import` or `POST /import`;
+- a package that was bootstrapped and has since been removed from
+  `HTS_BOOTSTRAP_DIR`.
+
+Until it is ranked, an unattributed import of the same canonical URL can
+replace it. On every start, after the bootstrap sync, HTS logs a warning while
+such rows remain. The warning gives the number of unranked CodeSystem, ValueSet
+and ConceptMap rows and up to 20 of their canonical URLs. To clear it, import
+the package or bundle that supplied the content again, for example
+`hts import ./package.tgz`.
+
 ## Storage Backends
 
 ### SQLite (Default)
@@ -460,7 +482,7 @@ hts run --storage-backend postgres \
   --database-url "postgresql://user:pass@db.example.com/hts?sslmode=verify-full&sslrootcert=/etc/hts/db-ca.pem"
 ```
 
-Terminology statements run with a 30 s `statement_timeout`, the same as the HTTP request timeout, so a statement is stopped once its request has timed out. An `options=-c statement_timeout=...` parameter in the URL takes precedence; other `options` are kept. The timeout is for requests: startup migration, the bootstrap import and `hts import` run without it. A `regex` filter value longer than 1,024 bytes is refused with 400.
+Terminology statements run with a 30 s `statement_timeout`, the same as the HTTP request timeout, so a statement is stopped once its request has timed out. An `options=-c statement_timeout=...` parameter in the URL takes precedence; other `options` are kept. The timeout is for requests: startup migration, the bootstrap import and `hts import` run without it. A `regex` filter value longer than 1,024 bytes is refused with 400. `regex` filters are matched by the server with the Rust `regex` crate on both backends, in time linear in the pattern and the data; a pattern that uses backreferences or lookaround is refused with 400.
 
 ## API Endpoints
 

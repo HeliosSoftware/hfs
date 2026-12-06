@@ -77,6 +77,7 @@ async fn run_server(config: HtsConfig) -> anyhow::Result<()> {
     let backend = SqliteTerminologyBackend::new_without_fts_prebuild(&config.database_url)?;
 
     bootstrap_sync_sqlite(&backend, &config).await?;
+    warn_about_unranked_content(backend.unranked_content());
 
     // Rebuild closures invalidated by bootstrap re-import and materialize the
     // FTS index on the final data, matching the post-import steps the CLI
@@ -142,6 +143,7 @@ async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
     // import or its closure rebuild: run them without the statement timeout.
     let maintenance = backend.begin_maintenance();
     bootstrap_sync_postgres(&backend, &config).await?;
+    warn_about_unranked_content(backend.unranked_content().await);
 
     // Rebuild any concept closures invalidated by bootstrap re-import, matching
     // the post-import step the CLI `hts import` path performs. Without this a
@@ -193,6 +195,21 @@ async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
 }
 
 // ── Bootstrap ─────────────────────────────────────────────────────────────────
+
+/// Warn about stored content that no import has ranked. Runs after the
+/// bootstrap sync, which ranks whatever the bootstrap directory re-imports. A
+/// failed check is logged and does not stop the server.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn warn_about_unranked_content(
+    unranked: Result<helios_hts::backends::UnrankedContent, helios_hts::error::HtsError>,
+) {
+    match unranked {
+        Ok(unranked) => {
+            unranked.warn_if_any();
+        }
+        Err(e) => tracing::warn!(error = %e, "could not check for unranked terminology content"),
+    }
+}
 
 /// If `bootstrap_dir` is non-empty and points at an existing directory,
 /// synchronize its contents into the connected database: every recognized file

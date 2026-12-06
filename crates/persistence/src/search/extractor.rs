@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use helios_fhir::FhirVersion;
 use helios_fhir::search::ABSTRACT_BASE_TYPES;
@@ -359,6 +360,12 @@ fn truncate_for_log(error: &impl std::fmt::Display) -> String {
     }
 }
 
+/// How long the extraction of one resource may run before the parameters not
+/// yet evaluated are given up. Indexing a resource takes milliseconds; a
+/// resource that reaches this is held by a parameter whose expression is
+/// slow, and every further parameter would hold the write longer.
+pub const DEFAULT_EXTRACTION_TIME_BUDGET: Duration = Duration::from_secs(10);
+
 /// Parses `expr` into a shareable AST, keeping the exact error text
 /// `helios_fhirpath::parse_expression` produces so a cached failure reads
 /// identically to a fresh one.
@@ -382,6 +389,9 @@ pub struct SearchParameterExtractor {
     /// The FHIR version of the resources indexed, whose element types decide
     /// which values are `instant`s (#2962).
     fhir_version: FhirVersion,
+    /// How long one resource's extraction may run before its remaining
+    /// parameters are skipped.
+    time_budget: Duration,
 }
 
 impl SearchParameterExtractor {
@@ -396,6 +406,37 @@ impl SearchParameterExtractor {
         Self {
             registry,
             fhir_version,
+            time_budget: DEFAULT_EXTRACTION_TIME_BUDGET,
+        }
+    }
+
+    /// Replaces [`DEFAULT_EXTRACTION_TIME_BUDGET`] for this extractor.
+    ///
+    /// The budget is checked before each parameter: once a resource's
+    /// extraction has run for this long, every parameter not yet evaluated is
+    /// recorded as an [`ExtractionFailure`] and left out of the values. A
+    /// parameter already being evaluated is not interrupted.
+    pub fn with_time_budget(mut self, time_budget: Duration) -> Self {
+        self.time_budget = time_budget;
+        self
+    }
+
+    /// Records `param` as not extracted because the resource's time budget
+    /// ran out before it was reached.
+    fn record_over_budget(
+        &self,
+        param: &SearchParameterDefinition,
+        extraction: Option<&mut ExtractionWithMissing>,
+    ) {
+        if let Some(extraction) = extraction {
+            extraction.failures.push(ExtractionFailure {
+                code: param.code.clone(),
+                error: format!(
+                    "not extracted: indexing this resource ran past its {} ms limit before \
+                     this parameter was evaluated",
+                    self.time_budget.as_millis()
+                ),
+            });
         }
     }
 
@@ -544,6 +585,8 @@ impl SearchParameterExtractor {
         let mut composite_bases: HashMap<String, Vec<BaseContext>> = HashMap::new();
 
         let mut results = Vec::new();
+        let started = Instant::now();
+        let mut over_budget = 0usize;
 
         // Get active parameters for this resource type
         let params = {
@@ -552,6 +595,11 @@ impl SearchParameterExtractor {
         };
 
         for param in &params {
+            if started.elapsed() >= self.time_budget {
+                self.record_over_budget(param, extraction.as_deref_mut());
+                over_budget += 1;
+                continue;
+            }
             match self.extract_for_param_in(resource, &context, &mut composite_bases, param) {
                 Ok(values) => {
                     self.record_absence(
@@ -595,6 +643,11 @@ impl SearchParameterExtractor {
                 if !seen.insert(param.code.clone()) {
                     continue;
                 }
+                if started.elapsed() >= self.time_budget {
+                    self.record_over_budget(param, extraction.as_deref_mut());
+                    over_budget += 1;
+                    continue;
+                }
                 match self.extract_for_param_in(resource, &context, &mut composite_bases, param) {
                     Ok(values) => {
                         self.record_absence(
@@ -620,6 +673,16 @@ impl SearchParameterExtractor {
                     }
                 }
             }
+        }
+
+        if over_budget > 0 {
+            tracing::warn!(
+                resource_type,
+                skipped_parameters = over_budget,
+                limit_ms = self.time_budget.as_millis() as u64,
+                "Search value extraction ran past its time limit; the remaining parameters \
+                 of this resource are not indexed"
+            );
         }
 
         Ok(results)
@@ -2676,6 +2739,66 @@ mod tests {
                 .iter()
                 .any(|value| value.param_name == "family"),
             "the other parameters are still extracted"
+        );
+    }
+
+    /// Once a resource's extraction has used its time budget, the parameters
+    /// not yet evaluated are recorded as failures (not as missing), nothing
+    /// is extracted for them, and the call still succeeds.
+    #[test]
+    fn parameters_past_the_time_budget_are_failures_not_values() {
+        let extractor = create_test_extractor().with_time_budget(Duration::ZERO);
+        let resource = json!({
+            "resourceType": "Patient", "id": "p", "name": [{"family": "Late"}]
+        });
+
+        let extraction = extractor
+            .extract_with_missing(&resource, "Patient")
+            .unwrap();
+        assert!(extraction.values.is_empty());
+        assert!(extraction.missing.is_empty());
+        assert!(extraction.present.is_empty());
+        let family = extraction
+            .failures
+            .iter()
+            .find(|failure| failure.code == "family")
+            .unwrap_or_else(|| panic!("no failure recorded: {:?}", extraction.failures));
+        assert!(family.error.contains("limit"), "{}", family.error);
+        assert!(
+            extraction
+                .failures
+                .iter()
+                .any(|failure| failure.code == "_id"),
+            "parameters of the abstract bases are skipped as well: {:?}",
+            extraction.failures
+        );
+
+        assert!(extractor.extract(&resource, "Patient").unwrap().is_empty());
+    }
+
+    /// The default budget leaves an ordinary resource's extraction whole.
+    #[test]
+    fn the_default_time_budget_does_not_touch_an_ordinary_resource() {
+        let extractor = create_test_extractor();
+        let resource = json!({
+            "resourceType": "Patient", "id": "p", "name": [{"family": "Kept"}]
+        });
+        let extraction = extractor
+            .extract_with_missing(&resource, "Patient")
+            .unwrap();
+        assert!(
+            !extraction
+                .failures
+                .iter()
+                .any(|failure| failure.error.contains("limit")),
+            "{:?}",
+            extraction.failures
+        );
+        assert!(
+            extraction
+                .values
+                .iter()
+                .any(|value| value.param_name == "family")
         );
     }
 
