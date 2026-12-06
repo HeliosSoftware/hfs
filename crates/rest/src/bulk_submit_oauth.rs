@@ -178,6 +178,35 @@ impl TrustedProviders {
         blocked.then_some(crate::bulk_submit_egress::REFUSED_DESTINATION)
     }
 
+    /// Whether the address rules apply and the process environment names a
+    /// proxy. The client then hands a DNS name to the proxy unresolved, so a
+    /// name is checked by [`Self::resolved_refusal`] instead, and what the
+    /// proxy resolves it to is the proxy's to refuse.
+    pub fn names_are_resolved_by_a_proxy(&self) -> bool {
+        self.guards_addresses() && !crate::bulk_submit_egress::ProxyHosts::from_env().is_empty()
+    }
+
+    /// Why a request to `url` may not be handed to a proxy, or `None` when
+    /// it may: with the address rules in force and a proxy set, the host is a
+    /// DNS name that resolves only to loopback, private or link-local
+    /// addresses. Without a proxy the client's own resolver refuses such a
+    /// name when it connects, and this is `None`.
+    pub(crate) async fn resolved_refusal(&self, url: &str) -> Option<&'static str> {
+        self.resolved_refusal_when(self.names_are_resolved_by_a_proxy(), url)
+            .await
+    }
+
+    async fn resolved_refusal_when(&self, proxied: bool, url: &str) -> Option<&'static str> {
+        if !proxied || !self.guards_addresses() {
+            return None;
+        }
+        let url = reqwest::Url::parse(url).ok()?;
+        let name = crate::bulk_submit_egress::dns_name(&url)?;
+        crate::bulk_submit_egress::name_resolves_inward(name)
+            .await
+            .then_some(crate::bulk_submit_egress::REFUSED_DESTINATION)
+    }
+
     /// Whether `$bulk-submit` may send a request to `url` (see [`Self::refusal`]).
     pub fn permits_url(&self, url: &str) -> bool {
         self.refusal(url).is_none()
@@ -185,12 +214,17 @@ impl TrustedProviders {
 
     /// A client builder for `$bulk-submit` requests, with the redirect policy
     /// below and, while the address rules apply, a resolver that drops
-    /// loopback, private and link-local addresses. Both the file fetcher and
-    /// the OAuth client start from it.
+    /// loopback, private and link-local addresses for every host but that of
+    /// a proxy named in the environment. Both the file fetcher and the OAuth
+    /// client start from it.
     pub(crate) fn client_builder(&self) -> reqwest::ClientBuilder {
         let builder = reqwest::Client::builder().redirect(self.redirect_policy());
         if self.guards_addresses() {
-            builder.dns_resolver(Arc::new(crate::bulk_submit_egress::PublicOnlyResolver))
+            builder.dns_resolver(Arc::new(
+                crate::bulk_submit_egress::PublicOnlyResolver::new(
+                    crate::bulk_submit_egress::ProxyHosts::from_env(),
+                ),
+            ))
         } else {
             builder
         }
@@ -200,9 +234,16 @@ impl TrustedProviders {
     /// hop is followed only to a URL [`Self::permits_url`] accepts, so neither
     /// the manifest and file GETs nor the metadata GET and the token POST
     /// (whose body is the signed client assertion) leave the listed origins,
-    /// or reach a literal private address, by way of a redirect. With no list
-    /// and private networks allowed, reqwest's default policy applies.
+    /// or reach a literal private address, by way of a redirect. With a proxy
+    /// set and the address rules in force, a hop to a host not yet visited
+    /// whose name resolves only to private addresses is not followed either.
+    /// With no list and private networks allowed, reqwest's default policy
+    /// applies.
     pub(crate) fn redirect_policy(&self) -> reqwest::redirect::Policy {
+        self.redirect_policy_when(self.names_are_resolved_by_a_proxy())
+    }
+
+    fn redirect_policy_when(&self, proxied: bool) -> reqwest::redirect::Policy {
         if self.is_empty() && !self.guards_addresses() {
             return reqwest::redirect::Policy::default();
         }
@@ -212,6 +253,10 @@ impl TrustedProviders {
                 return attempt.error("too many redirects");
             }
             match trusted.refusal(attempt.url().as_str()) {
+                None if proxied && hop_resolves_inward(&attempt) => attempt.error(format!(
+                    "redirected to a URL that {}",
+                    crate::bulk_submit_egress::REFUSED_DESTINATION
+                )),
                 None => attempt.follow(),
                 Some(_) if !trusted.is_empty() => attempt.error(
                     "redirected to an origin not listed in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS",
@@ -219,6 +264,16 @@ impl TrustedProviders {
                 Some(reason) => attempt.error(format!("redirected to a URL that {reason}")),
             }
         })
+    }
+
+    /// [`Self::require`], and with a proxy set a name that resolves only to
+    /// private addresses as well (see [`Self::resolved_refusal`]).
+    async fn require_resolved(&self, origin: &str) -> Result<(), FileTokenError> {
+        self.require(origin)?;
+        match self.resolved_refusal(origin).await {
+            None => Ok(()),
+            Some(reason) => Err(FileTokenError::Unavailable(format!("{origin} {reason}"))),
+        }
     }
 
     /// Refuses an origin outside a configured list, or, without one, a
@@ -232,6 +287,20 @@ impl TrustedProviders {
             Some(reason) => Err(FileTokenError::Unavailable(format!("{origin} {reason}"))),
         }
     }
+}
+
+/// Whether a redirect leads to a host no earlier hop of the request visited
+/// and whose name resolves only to private addresses. The policy cannot
+/// await, so the lookup blocks the calling thread, for a bounded time.
+fn hop_resolves_inward(attempt: &reqwest::redirect::Attempt<'_>) -> bool {
+    let Some(name) = crate::bulk_submit_egress::dns_name(attempt.url()) else {
+        return false;
+    };
+    let visited = attempt
+        .previous()
+        .iter()
+        .any(|earlier| earlier.host_str() == Some(name));
+    !visited && crate::bulk_submit_egress::name_resolves_inward_blocking(name)
 }
 
 /// The Data Providers each tenant may have HFS fetch from with its outbound
@@ -647,7 +716,9 @@ impl FileTokenProvider for JwtClientCredentialsTokenProvider {
                 redact_url(metadata_url)
             ))
         })?;
-        self.trusted_providers.require(&metadata_origin)?;
+        self.trusted_providers
+            .require_resolved(&metadata_origin)
+            .await?;
         self.provider_tenants.require(&metadata_origin, tenant)?;
 
         let token_endpoint = self.discover_token_endpoint(tenant, metadata_url).await?;
@@ -657,7 +728,9 @@ impl FileTokenProvider for JwtClientCredentialsTokenProvider {
                 redact_url(&token_endpoint)
             ))
         })?;
-        self.trusted_providers.require(&token_origin)?;
+        self.trusted_providers
+            .require_resolved(&token_origin)
+            .await?;
         // The client assertion is presented at the token endpoint, which the
         // metadata names: its origin must be mapped to the tenant as well.
         self.provider_tenants.require(&token_origin, tenant)?;
@@ -863,6 +936,87 @@ gMMPIjEueYREkCGj6cILnLaP5hAey+Q7JjRgVO6Xqf0u2uCO6yn8UTU=\n\
                 Some(NOT_LISTED)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn through_a_proxy_a_name_that_resolves_inward_is_refused_before_the_request() {
+        let guarded = TrustedProviders::default();
+        let inward = "http://localhost:9/manifest.json";
+        assert_eq!(
+            guarded.resolved_refusal_when(true, inward).await,
+            Some(crate::bulk_submit_egress::REFUSED_DESTINATION)
+        );
+        // Without a proxy the client's resolver is what refuses the name.
+        assert_eq!(guarded.resolved_refusal_when(false, inward).await, None);
+        // A name this host cannot resolve is left to the proxy, and a literal
+        // address is judged by `refusal`.
+        for url in [
+            "http://provider.invalid/manifest.json",
+            "http://127.0.0.1:9/manifest.json",
+            "not a url",
+        ] {
+            assert_eq!(
+                guarded.resolved_refusal_when(true, url).await,
+                None,
+                "{url}"
+            );
+        }
+
+        // The address rules are off: nothing is resolved.
+        for unguarded in [
+            TrustedProviders::default().allowing_private_networks(true),
+            TrustedProviders::parse(["http://localhost:9"]).unwrap(),
+        ] {
+            assert_eq!(unguarded.resolved_refusal_when(true, inward).await, None);
+        }
+    }
+
+    /// The redirecting server is on loopback only because the test server
+    /// is: the policy judges the hop, not the first request.
+    #[tokio::test]
+    async fn through_a_proxy_a_redirect_to_a_name_that_resolves_inward_is_not_followed() {
+        let target = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&target)
+            .await;
+        let origin = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(302).insert_header(
+                "Location",
+                format!("http://localhost:{}/secret.ndjson", target.address().port()),
+            ))
+            .mount(&origin)
+            .await;
+        let client = |proxied: bool| {
+            reqwest::Client::builder()
+                .redirect(TrustedProviders::default().redirect_policy_when(proxied))
+                .no_proxy()
+                .build()
+                .unwrap()
+        };
+
+        let error = client(true)
+            .get(format!("{}/file.ndjson", origin.uri()))
+            .send()
+            .await
+            .expect_err("the hop is refused");
+        assert!(error.is_redirect(), "{error:?}");
+        assert!(
+            format!("{error:?}").contains("is not a permitted destination"),
+            "{error:?}"
+        );
+        assert!(target.received_requests().await.unwrap().is_empty());
+
+        // Without a proxy the policy leaves the name to the client's
+        // resolver, which this plain client does not have.
+        let response = client(false)
+            .get(format!("{}/file.ndjson", origin.uri()))
+            .send()
+            .await
+            .expect("the hop is followed");
+        assert!(response.status().is_success());
+        assert_eq!(target.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

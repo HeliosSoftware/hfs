@@ -165,6 +165,16 @@ jobs:
             cargo install --locked cargo-xwin --version "$want"
           fi
           cargo xwin --version
+          # cargo-xwin 0.23.1 replaces its `clang-cl` link only when the link's
+          # target still exists (`Path::exists` follows the link). A link whose
+          # clang has since been removed is kept, and creating the new one then
+          # fails with "Failed to setup clang-cl symlink ... File exists" on
+          # every run on that agent. cargo-xwin recreates the link on each run.
+          link="${XWIN_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cargo-xwin}/clang-cl"
+          if [ -L "$link" ] && [ ! -e "$link" ]; then
+            echo "Removing dangling $link -> $(readlink "$link")"
+            rm -f "$link"
+          fi
 
       - name: Build release binaries and pysof wheels (Windows)
         if: matrix.os == 'Windows'
