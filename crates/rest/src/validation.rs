@@ -87,6 +87,10 @@ type ProfileKey = (String, FhirVersion);
 /// registered) and the reference each StructureDefinition id is known by.
 type ReadProfiles = (Option<Arc<RwLock<SchemaRegistry>>>, HashMap<String, String>);
 
+/// A StructureDefinition change this process handled: when, and what the
+/// resource became (`None` = deleted).
+type RecentChange = (Instant, Option<(FhirVersion, Value)>);
+
 /// StructureDefinitions asked for per page when a tenant's stored profiles
 /// are loaded.
 const STORED_PROFILE_PAGE: u32 = 50;
@@ -97,6 +101,14 @@ const STORED_PROFILE_LOAD_ATTEMPTS: usize = 3;
 
 /// How long a failed load is left alone before a validation retries it.
 const STORED_PROFILE_RETRY: Duration = Duration::from_secs(30);
+
+/// How long after a StructureDefinition write or delete the storage read of
+/// a load is not trusted to show it. The source reads through the backend's
+/// search, which on a backend with a separate search index trails the write
+/// by the index's refresh interval. Within this time a load takes the
+/// definitions this process wrote or deleted from its own record instead,
+/// and is repeated once the time has passed.
+const STORED_PROFILE_SETTLE: Duration = Duration::from_secs(30);
 
 /// One page of a tenant's stored StructureDefinitions.
 pub struct StoredProfilePage {
@@ -183,16 +195,60 @@ struct ProfileSync {
     references: HashMap<ProfileKey, HashMap<String, String>>,
     /// Registries whose last load failed, and when to try again.
     retry_after: HashMap<ProfileKey, Instant>,
+    /// Per tenant, the StructureDefinition writes and deletes this process
+    /// handled within the settle time, by resource id. A load prefers these
+    /// to what storage returns for the same id.
+    recent: HashMap<String, HashMap<String, RecentChange>>,
+    /// Per tenant, when its stored StructureDefinitions last changed through
+    /// this process.
+    changed_at: HashMap<String, Instant>,
+    /// Loaded registries whose load ran within the settle time of a change,
+    /// and when to load them again.
+    recheck_at: HashMap<ProfileKey, Instant>,
 }
 
 impl ProfileSync {
     /// Whether the registry for `key` should be loaded from storage now.
     fn load_is_due(&self, key: &ProfileKey) -> bool {
-        !self.loaded.contains(key)
-            && self
-                .retry_after
-                .get(key)
-                .is_none_or(|at| Instant::now() >= *at)
+        let now = Instant::now();
+        let wanted =
+            !self.loaded.contains(key) || self.recheck_at.get(key).is_some_and(|at| now >= *at);
+        wanted && self.retry_after.get(key).is_none_or(|at| now >= *at)
+    }
+
+    /// Notes that `tenant`'s StructureDefinition `id` became `change` just
+    /// now (`None` = deleted; no `id` = a change that names none), and
+    /// forgets changes older than `settle`.
+    fn note_change(
+        &mut self,
+        tenant: &str,
+        id: Option<&str>,
+        change: Option<(FhirVersion, Value)>,
+        settle: Duration,
+    ) {
+        let now = Instant::now();
+        self.changed_at.insert(tenant.to_string(), now);
+        let recent = self.recent.entry(tenant.to_string()).or_default();
+        recent.retain(|_, (at, _)| now.duration_since(*at) < settle);
+        if let Some(id) = id {
+            recent.insert(id.to_string(), (now, change));
+        }
+    }
+
+    /// The tenant's changes younger than `settle`, by resource id.
+    fn recent_changes(
+        &self,
+        tenant: &str,
+        settle: Duration,
+    ) -> HashMap<String, Option<(FhirVersion, Value)>> {
+        let now = Instant::now();
+        self.recent
+            .get(tenant)
+            .into_iter()
+            .flatten()
+            .filter(|(_, (at, _))| now.duration_since(*at) < settle)
+            .map(|(id, (_, change))| (id.clone(), change.clone()))
+            .collect()
     }
 }
 
@@ -245,6 +301,8 @@ pub struct ValidationService {
     profile_sync: RwLock<ProfileSync>,
     /// Serializes loads, so concurrent first validations read storage once.
     profile_load: tokio::sync::Mutex<()>,
+    /// See [`STORED_PROFILE_SETTLE`].
+    profile_settle: Duration,
 }
 
 impl Default for ValidationService {
@@ -263,6 +321,7 @@ impl Default for ValidationService {
             profile_source: OnceLock::new(),
             profile_sync: RwLock::default(),
             profile_load: tokio::sync::Mutex::new(()),
+            profile_settle: STORED_PROFILE_SETTLE,
         }
     }
 }
@@ -323,6 +382,7 @@ impl ValidationService {
             profile_source: OnceLock::new(),
             profile_sync: RwLock::default(),
             profile_load: tokio::sync::Mutex::new(()),
+            profile_settle: STORED_PROFILE_SETTLE,
         }
     }
 
@@ -522,6 +582,7 @@ impl ValidationService {
             .write()
             .expect("stored profile state lock");
         sync.generation += 1;
+        sync.note_change(tenant, Some(id), None, self.profile_settle);
         sync.loaded.retain(|(held, _)| held.as_str() != tenant);
         let mut retired = Vec::new();
         for ((held, version), known) in sync.references.iter_mut() {
@@ -559,6 +620,10 @@ impl ValidationService {
             .write()
             .expect("stored profile state lock");
         sync.generation += 1;
+        sync.recent.remove(tenant);
+        sync.note_change(tenant, None, None, self.profile_settle);
+        sync.recheck_at
+            .retain(|(held, _), _| held.as_str() != tenant);
         sync.loaded.retain(|(held, _)| held.as_str() != tenant);
         sync.references
             .retain(|(held, _), _| held.as_str() != tenant);
@@ -584,7 +649,9 @@ impl ValidationService {
             .write()
             .expect("stored profile state lock");
         sync.generation += 1;
-        let Some(id) = sd.get("id").and_then(Value::as_str) else {
+        let id = sd.get("id").and_then(Value::as_str);
+        sync.note_change(tenant, id, Some((version, sd.clone())), self.profile_settle);
+        let Some(id) = id else {
             return;
         };
         let reference = profile_reference(sd);
@@ -628,15 +695,18 @@ impl ValidationService {
         }
         let _loading = self.profile_load.lock().await;
         for _ in 0..STORED_PROFILE_LOAD_ATTEMPTS {
-            let generation = {
+            let (generation, recent) = {
                 let sync = self.profile_sync.read().expect("stored profile state lock");
                 if !sync.load_is_due(&key) {
                     return;
                 }
-                sync.generation
+                (
+                    sync.generation,
+                    sync.recent_changes(tenant, self.profile_settle),
+                )
             };
             let (registry, references) = match Self::read_stored_profiles(
-                &**source, tenant, version,
+                &**source, tenant, version, &recent,
             )
             .await
             {
@@ -676,6 +746,22 @@ impl ValidationService {
             }
             sync.references.insert(key.clone(), references);
             sync.retry_after.remove(&key);
+            // A load this soon after a change may have read storage before
+            // the change was visible there: it stands for now and is
+            // repeated once the settle time has passed.
+            match sync
+                .changed_at
+                .get(tenant)
+                .map(|changed| *changed + self.profile_settle)
+                .filter(|settled| Instant::now() < *settled)
+            {
+                Some(settled) => {
+                    sync.recheck_at.insert(key.clone(), settled);
+                }
+                None => {
+                    sync.recheck_at.remove(&key);
+                }
+            }
             sync.loaded.insert(key);
             return;
         }
@@ -688,27 +774,47 @@ impl ValidationService {
     /// Reads every StructureDefinition `source` holds for the tenant into a
     /// fresh registry (`None` when none registered), with the reference each
     /// resource id is known by.
+    ///
+    /// `recent` holds the changes this process handled within the settle
+    /// time, by resource id. They replace what `source` returns for the same
+    /// id, which may predate them: a deleted id is left out, a written one is
+    /// registered as it was written.
     async fn read_stored_profiles(
         source: &dyn StoredProfileSource,
         tenant: &str,
         version: FhirVersion,
+        recent: &HashMap<String, Option<(FhirVersion, Value)>>,
     ) -> Result<ReadProfiles, String> {
         let scratch = TenantProfileMap::new();
         let mut references = HashMap::new();
+        let mut register = |sd: &Value| {
+            Self::register_stored_profile(&scratch, tenant, version, sd);
+            if let (Some(id), Some(reference)) =
+                (sd.get("id").and_then(Value::as_str), profile_reference(sd))
+            {
+                references.insert(id.to_string(), reference);
+            }
+        };
         let mut cursor: Option<String> = None;
         loop {
             let page = source.page(tenant, version, cursor.clone()).await?;
             for sd in &page.definitions {
-                Self::register_stored_profile(&scratch, tenant, version, sd);
-                if let (Some(id), Some(reference)) =
-                    (sd.get("id").and_then(Value::as_str), profile_reference(sd))
-                {
-                    references.insert(id.to_string(), reference);
+                let changed_here = sd
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| recent.contains_key(id));
+                if !changed_here {
+                    register(sd);
                 }
             }
             match page.next {
                 Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
                 _ => break,
+            }
+        }
+        for (written_as, sd) in recent.values().flatten() {
+            if *written_as == version {
+                register(sd);
             }
         }
         let registry = scratch
@@ -718,13 +824,33 @@ impl ValidationService {
     }
 
     /// Converts `sd` and registers its schema in `registries` for the tenant.
+    ///
+    /// A conversion that panics is contained and treated as a failed one.
+    /// The definition is already stored, and a load converts it again on
+    /// every start: left to unwind, one such definition would end every
+    /// request that validates for its tenant.
     fn register_stored_profile(
         registries: &TenantProfileMap,
         tenant: &str,
         version: FhirVersion,
         sd: &Value,
     ) {
-        match helios_fhir_validator::converter::convert(sd) {
+        let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            helios_fhir_validator::converter::convert(sd)
+        }));
+        let converted = match converted {
+            Ok(converted) => converted,
+            Err(_) => {
+                let id = sd.get("id").and_then(Value::as_str).unwrap_or_default();
+                warn!(
+                    tenant = %tenant,
+                    id = %id,
+                    "stored StructureDefinition could not be converted (the conversion panicked); not registered"
+                );
+                return;
+            }
+        };
+        match converted {
             Ok(conversion) => {
                 for w in &conversion.warnings {
                     warn!(tenant = %tenant, "profile conversion warning: {w}");
@@ -1229,5 +1355,70 @@ mod stored_profile_tests {
         let claiming = json!({"resourceType": "Patient", "meta": {"profile": [PROFILE]}});
         let issues = issues_for(&service, &claiming).await;
         assert!(has_errors(&issues), "{issues:?}");
+    }
+
+    /// Serves whatever `definitions` holds, on one page.
+    #[derive(Default)]
+    struct MutableSource {
+        definitions: std::sync::Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl StoredProfileSource for MutableSource {
+        async fn page(
+            &self,
+            _tenant: &str,
+            _version: FhirVersion,
+            _cursor: Option<String>,
+        ) -> Result<StoredProfilePage, String> {
+            Ok(StoredProfilePage {
+                definitions: self.definitions.lock().unwrap().clone(),
+                next: None,
+            })
+        }
+    }
+
+    fn birthdate_required() -> Value {
+        json!({
+            "resourceType": "StructureDefinition",
+            "id": "birthdate-required",
+            "url": PROFILE,
+            "name": "BirthdateRequired",
+            "status": "active",
+            "kind": "resource",
+            "abstract": false,
+            "type": "Patient",
+            "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Patient",
+            "derivation": "constraint",
+            "differential": {"element": [
+                {"id": "Patient", "path": "Patient"},
+                {"id": "Patient.birthDate", "path": "Patient.birthDate", "min": 1}
+            ]}
+        })
+    }
+
+    /// A load that ran within the settle time of a change is repeated once
+    /// that time has passed, so a storage read that trailed the change (here
+    /// a purge that names no id) does not stand.
+    #[tokio::test]
+    async fn a_load_soon_after_a_change_is_repeated_when_storage_has_settled() {
+        let source = Arc::new(MutableSource::default());
+        *source.definitions.lock().unwrap() = vec![birthdate_required()];
+        let service = ValidationService {
+            profile_settle: Duration::from_millis(200),
+            ..Default::default()
+        };
+        service.attach_profile_source(source.clone());
+        let claiming = json!({"resourceType": "Patient", "meta": {"profile": [PROFILE]}});
+        assert!(has_errors(&issues_for(&service, &claiming).await));
+
+        // Purged, but the source still returns the definition for a while.
+        service.reset_stored_profiles(TENANT);
+        assert!(has_errors(&issues_for(&service, &claiming).await));
+
+        source.definitions.lock().unwrap().clear();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(!has_errors(&issues_for(&service, &claiming).await));
     }
 }

@@ -226,6 +226,60 @@ async fn deleting_a_profile_restores_the_one_it_shadowed() {
         .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+/// A profile whose slice discriminator paths overlap, which the converter
+/// panics on (#3403).
+fn unconvertible_profile() -> Value {
+    json!({
+        "resourceType":"StructureDefinition",
+        "id":"odd-slices",
+        "url":"http://example.org/StructureDefinition/odd-slices",
+        "name":"OddSlices",
+        "status":"active",
+        "kind":"resource",
+        "abstract":false,
+        "type":"Patient",
+        "baseDefinition":"http://hl7.org/fhir/StructureDefinition/Patient",
+        "derivation":"constraint",
+        "differential":{"element":[
+            {"id":"Patient","path":"Patient"},
+            {"id":"Patient.identifier","path":"Patient.identifier",
+             "slicing":{"discriminator":[
+                 {"type":"value","path":"system"},
+                 {"type":"value","path":"system.value"}],"rules":"open"}},
+            {"id":"Patient.identifier:S","path":"Patient.identifier","sliceName":"S","min":1},
+            {"id":"Patient.identifier:S.system","path":"Patient.identifier.system",
+             "fixedUri":"http://example.org/ids"},
+            {"id":"Patient.identifier:S.system.value",
+             "path":"Patient.identifier.system.value","fixedString":"x"}
+        ]}
+    })
+}
+
+#[tokio::test]
+async fn a_stored_definition_the_converter_panics_on_leaves_validation_working() {
+    let backend = backend();
+    let first = server_over(Arc::clone(&backend));
+    first
+        .put("/StructureDefinition/odd-slices")
+        .json(&unconvertible_profile())
+        .await
+        .assert_status(StatusCode::CREATED);
+    put_profile(&first, "gold", GOLD, "Gold")
+        .await
+        .assert_status(StatusCode::CREATED);
+
+    let restarted = server_over(backend);
+
+    restarted
+        .post("/Patient")
+        .json(&json!({"resourceType":"Patient","active":true}))
+        .await
+        .assert_status(StatusCode::CREATED);
+    create_patient_claiming(&restarted, GOLD)
+        .await
+        .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 // ---------------------------------------------------------------------
 // The service against a scripted source
 // ---------------------------------------------------------------------
@@ -433,4 +487,73 @@ async fn a_write_that_lands_during_the_load_is_not_lost() {
         2,
         "the load that read across the write is repeated"
     );
+}
+
+// A source that trails the writes the service was told about, as a search
+// index does until it refreshes.
+
+#[tokio::test]
+async fn a_profile_written_before_storage_shows_it_survives_the_load() {
+    let source = Arc::new(ScriptedSource::serving(vec![vec![]]));
+    let service = ValidationService::new();
+    service.attach_profile_source(source.clone());
+    service.upsert_stored_profile(
+        TENANT,
+        FhirVersion::default(),
+        &profile("gold", GOLD, "Gold"),
+    );
+
+    assert!(applies(&service, GOLD).await);
+    assert_eq!(source.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_removed_profile_does_not_come_back_from_a_read_that_still_has_it() {
+    let source = Arc::new(ScriptedSource::serving(vec![vec![
+        profile("gold", GOLD, "Gold"),
+        profile("silver", SILVER, "Silver"),
+    ]]));
+    let service = ValidationService::new();
+    service.attach_profile_source(source.clone());
+    assert!(applies(&service, GOLD).await);
+
+    service.remove_stored_profile(TENANT, "gold");
+
+    assert!(!applies(&service, GOLD).await);
+    assert!(applies(&service, SILVER).await);
+    assert_eq!(source.calls(), 2);
+}
+
+#[tokio::test]
+async fn an_update_is_kept_over_the_older_version_a_read_still_returns() {
+    let source = Arc::new(ScriptedSource::serving(vec![vec![profile(
+        "gold", GOLD, "Gold",
+    )]]));
+    let service = ValidationService::new();
+    service.attach_profile_source(source.clone());
+    assert!(applies(&service, GOLD).await);
+
+    service.upsert_stored_profile(
+        TENANT,
+        FhirVersion::default(),
+        &profile("gold", SILVER, "Silver"),
+    );
+
+    assert!(applies(&service, SILVER).await);
+    assert!(!applies(&service, GOLD).await);
+    assert_eq!(source.calls(), 2, "the changed url schedules one reload");
+}
+
+#[tokio::test]
+async fn a_definition_the_converter_panics_on_does_not_stop_the_load() {
+    let source = Arc::new(ScriptedSource::serving(vec![
+        vec![unconvertible_profile()],
+        vec![profile("gold", GOLD, "Gold")],
+    ]));
+    let service = ValidationService::new();
+    service.attach_profile_source(source.clone());
+
+    assert!(applies(&service, GOLD).await);
+    assert!(applies(&service, GOLD).await);
+    assert_eq!(source.calls(), 2, "loaded once");
 }
