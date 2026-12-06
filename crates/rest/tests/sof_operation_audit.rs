@@ -498,3 +498,128 @@ async fn sql_export_records_where_its_subject_came_from() {
     );
     assert!(details(&stored, "subject-digest").is_empty(), "{stored}");
 }
+
+/// A stored Library's event identifies the definitions it ran besides the
+/// subject: the version of a stored dependency, and the digest of one only
+/// the request's `context` supplied. Without `context`, no digest (#3497).
+#[tokio::test]
+async fn a_library_run_identifies_its_dependencies_and_marks_one_from_context() {
+    const PATIENT_VIEW_URL: &str = "http://example.org/ViewDefinition/patients";
+    let (server, sink, _exports) = server();
+    store_observation_view(&server, observation_view()).await;
+    let library = |id: &str, url: &str, sql: &str, artifacts: Value| {
+        json!({
+            "resourceType": "Library",
+            "id": id,
+            "url": url,
+            "status": "active",
+            "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+            "content": [{"contentType": "application/sql", "data": B64.encode(sql)}],
+            "relatedArtifact": artifacts
+        })
+    };
+    const BOTH_URL: &str = "http://example.org/Library/both";
+    for body in [
+        library(
+            "observation-ids",
+            LIBRARY_URL,
+            "SELECT a.id FROM a",
+            json!([{"type": "depends-on", "label": "a", "resource": VIEW_URL}]),
+        ),
+        library(
+            "both",
+            BOTH_URL,
+            "SELECT a.id FROM a JOIN p ON a.id = p.id",
+            json!([
+                {"type": "depends-on", "label": "a", "resource": VIEW_URL},
+                {"type": "depends-on", "label": "p", "resource": PATIENT_VIEW_URL}
+            ]),
+        ),
+    ] {
+        let stored = server
+            .put(&format!("/Library/{}", body["id"].as_str().unwrap()))
+            .add_header(AUTHORIZATION, bearer("system/*.cruds"))
+            .json(&body)
+            .await;
+        assert!(stored.status_code().is_success(), "{}", stored.text());
+    }
+    let run = |scopes: &'static str, url: &'static str, context: Option<Value>| {
+        let mut parameters = vec![
+            json!({"name": "_format", "valueCode": "json"}),
+            json!({"name": "subjectCanonical", "valueCanonical": url}),
+        ];
+        parameters.extend(context.map(|view| json!({"name": "context", "resource": view})));
+        let request = server
+            .post("/$sql-run")
+            .add_header(AUTHORIZATION, bearer(scopes))
+            .json(&json!({"resourceType": "Parameters", "parameter": parameters}));
+        async move { request.await.status_code() }
+    };
+    let mut patient_view = observation_view();
+    patient_view["url"] = json!(PATIENT_VIEW_URL);
+    patient_view["resource"] = json!("Patient");
+
+    sink.clear();
+    assert_eq!(
+        run("user/Observation.rs", LIBRARY_URL, None).await,
+        StatusCode::OK
+    );
+    let stored = only_event(&sink, "sql-run", "user/Observation.rs", LIBRARY_URL);
+    let view_version = only_detail(&stored, "dependency-version");
+    assert!(
+        view_version.starts_with("ViewDefinition/observations/_history/"),
+        "{view_version}"
+    );
+    assert!(details(&stored, "dependency-digest").is_empty(), "{stored}");
+
+    // A `context` entry for a canonical the server has is not used, so it is
+    // not recorded either.
+    sink.clear();
+    let mut shadow = patient_view.clone();
+    shadow["url"] = json!(VIEW_URL);
+    assert_eq!(
+        run("user/Observation.rs", LIBRARY_URL, Some(shadow)).await,
+        StatusCode::OK
+    );
+    let shadowed = only_event(&sink, "sql-run", "user/Observation.rs", LIBRARY_URL);
+    assert_eq!(details(&shadowed, "resource-type"), ["Observation"]);
+    assert_eq!(only_detail(&shadowed, "dependency-version"), view_version);
+    assert!(
+        details(&shadowed, "dependency-digest").is_empty(),
+        "{shadowed}"
+    );
+
+    sink.clear();
+    assert_eq!(
+        run("user/*.rs", BOTH_URL, Some(patient_view.clone())).await,
+        StatusCode::OK
+    );
+    let mixed = only_event(&sink, "sql-run", "user/*.rs", BOTH_URL);
+    assert_eq!(only_detail(&mixed, "subject-source"), "canonical");
+    assert_eq!(details(&mixed, "resource-type"), ["Observation", "Patient"]);
+    assert_eq!(only_detail(&mixed, "dependency-version"), view_version);
+    let digest = only_detail(&mixed, "dependency-digest");
+    assert!(digest.starts_with("sha256:"), "{digest}");
+    assert_eq!(digest.len(), "sha256:".len() + 64);
+
+    // A refusal carries the same details, and another `context` entry
+    // another digest.
+    sink.clear();
+    assert_eq!(
+        run("user/Observation.rs", BOTH_URL, Some(patient_view.clone())).await,
+        StatusCode::FORBIDDEN
+    );
+    let refused = only_event(&sink, "sql-run", "user/Observation.rs", BOTH_URL);
+    assert_eq!(refused["outcome"], "8", "{refused}");
+    assert_eq!(only_detail(&refused, "dependency-version"), view_version);
+    assert_eq!(only_detail(&refused, "dependency-digest"), digest);
+
+    sink.clear();
+    patient_view["name"] = json!("patients");
+    assert_eq!(
+        run("user/*.rs", BOTH_URL, Some(patient_view)).await,
+        StatusCode::OK
+    );
+    let revised = only_event(&sink, "sql-run", "user/*.rs", BOTH_URL);
+    assert_ne!(only_detail(&revised, "dependency-digest"), digest);
+}
