@@ -151,7 +151,7 @@ Comparators supported: `eq` (default), `in`. Native `filterBy.comparator` values
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_SUBSCRIPTIONS_ENABLED` | `false` | Enable the subscription engine |
+| `HFS_SUBSCRIPTIONS_ENABLED` | `false` | Enable the subscription engine. On/off settings in this table accept `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off` in any case; surrounding whitespace is ignored and a blank value keeps the default. `hfs` refuses to start on any other value, and on a handshake, rehydration, status-write or SMTP number that does not parse |
 | `HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY` | `1024` | Resource events waiting for evaluation |
 | `HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS` | `1024` | Global queued + active notifications, including retry sleeps |
 | `HFS_SUBSCRIPTION_PER_SUBSCRIPTION_QUEUE_CAPACITY` | `32` | Queued + active notifications for one `(tenant, subscription_id)` |
@@ -202,7 +202,7 @@ The email channel is enabled only when `HFS_SUBSCRIPTION_SMTP_HOST` and `HFS_SUB
 | `HFS_SUBSCRIPTION_SMTP_PASSWORD` | (none) | SMTP auth password. |
 | `HFS_SUBSCRIPTION_SMTP_ENCRYPTION` | `starttls` | `none` \| `starttls` \| `tls`. |
 | `HFS_SUBSCRIPTION_SMTP_FROM` | (unset → email disabled) | `From:` mailbox (RFC 5322) of every notification, and the SMTP envelope sender. |
-| `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE` | `false` | `true` or `1` lets a Subscription's `From` header replace the visible `From:`. Off, a Subscription carrying a `From` header is not registered. |
+| `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE` | `false` | On (`true`, `1`, `yes` or `on`; `hfs` refuses to start on a value that is not an on/off value) lets a Subscription's `From` header replace the visible `From:`. Off, a Subscription carrying a `From` header is not registered. |
 | `HFS_SUBSCRIPTION_SMTP_DEFAULT_SUBJECT` | built-in template | Default `Subject:` template. Supports `{notification-type}`, `{topic-url}`, `{event-number}`. |
 | `HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS` | `30` | Per-send timeout. |
 
@@ -395,6 +395,8 @@ After creating a WebSocket subscription, clients connect using a short-lived bin
 GET /Subscription/{id}/$get-ws-binding-token
 ```
 
+With authentication enabled the caller needs, besides the read grant on `Subscription`, an unrestricted Search grant (not one resting on a `patient/` scope) on every resource type the subscription's topic names; otherwise the answer is `403`.
+
 Returns a `Parameters` resource:
 
 ```json
@@ -448,6 +450,8 @@ GET /Subscription/{id}/$events?eventsSinceNumber=1&eventsUntilNumber=3
 ```
 
 Returns a Bundle (`history` on R4/R4B, `subscription-notification` on R5/R6) whose first entry is the status with `type` `query-event` — a `Parameters` resource on R4, a `SubscriptionStatus` with `notificationEvent` on R4B/R5/R6 — using an absolute subscription reference like `$status`, followed by one id-only entry per event in the requested range. Without `eventsSinceNumber` the range starts at the oldest retained event; without `eventsUntilNumber` it ends at the current event count. An invalid range (non-numeric, below 1, since greater than until, or entirely older than the retained history) returns `400` with an `OperationOutcome`. An `eventsSinceNumber` beyond the event count — a client polling for the next event — returns the status with no events. The history is bounded by `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` and kept in memory only, like the event counter.
+
+With authentication enabled, `$events` on a subscription the engine holds needs the same grants as `$get-ws-binding-token`: read on `Subscription` and an unrestricted Search grant on every resource type the topic names, or the answer is `403`. `$status` needs the read grant on `Subscription` only.
 
 ## Features
 
