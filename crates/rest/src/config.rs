@@ -901,6 +901,12 @@ pub struct BulkSubmitConfig {
     /// error and the worker moves on. Set with
     /// `HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT`.
     pub manifest_fetch_timeout_secs: u64,
+    /// Wall-clock budget, in seconds, for sizing a manifest's output files
+    /// before the ingest. Sizing only feeds the progress percentage; past
+    /// this budget the worker stops probing, treats the byte total as
+    /// unknown, and ingests, learning each file's size as it opens it. Set
+    /// with `HFS_BULK_SUBMIT_SIZING_TIMEOUT`.
+    pub sizing_timeout_secs: u64,
     /// Claims one manifest may use. A run that crashes the worker, hangs, or
     /// loses its lease leaves the manifest to be claimed again; the claim past
     /// this cap fails it instead. A graceful-shutdown release does not count.
@@ -985,14 +991,22 @@ pub struct BulkSubmitConfig {
     /// `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`.
     pub allow_private_networks: bool,
     /// The Data Providers each tenant may have HFS fetch from with its
-    /// outbound client identity, as `origin=tenant1|tenant2` entries
-    /// (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`, comma-separated). The origin is
-    /// the `oauthMetadataUrl`'s or the token endpoint's. With outbound OAuth
+    /// outbound client identity, as `location=tenant1|tenant2` entries
+    /// (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`, comma-separated). A location is
+    /// an origin, optionally followed by a path prefix. With outbound OAuth
     /// configured (`client_id` and `private_key`), a kick-off that names an
-    /// `oauthMetadataUrl` at a provider not mapped to its tenant is refused,
-    /// and so is the token request; empty maps no provider. See
-    /// [`crate::bulk_submit_oauth::ProviderTenants`].
+    /// `oauthMetadataUrl` is refused unless that URL and the `manifestUrl`
+    /// are at locations mapped to its tenant, and the worker obtains or
+    /// attaches a token only for URLs at such locations; empty maps no
+    /// provider. See [`crate::bulk_submit_oauth::ProviderTenants`].
     pub provider_tenants: Vec<String>,
+    /// Lets the outbound client identity (`client_id` and `private_key`) be
+    /// used while authentication is disabled, where the tenant of a request
+    /// is whatever the caller sends and `provider_tenants` confines nothing.
+    /// Off by default, and the server then refuses to start in that
+    /// configuration; for local development and CI. Set with
+    /// `HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH`.
+    pub allow_outbound_oauth_without_auth: bool,
     /// `Retry-After` (seconds) advertised on an in-progress status poll once
     /// ingestion is under way.
     pub retry_after_secs: u64,
@@ -1040,6 +1054,7 @@ impl fmt::Debug for BulkSubmitConfig {
             max_line_bytes,
             fetch_read_timeout_secs,
             manifest_fetch_timeout_secs,
+            sizing_timeout_secs,
             max_attempts,
             encrypted_file_fetch_timeout_secs,
             max_manifest_bytes,
@@ -1062,6 +1077,7 @@ impl fmt::Debug for BulkSubmitConfig {
             trusted_providers,
             allow_private_networks,
             provider_tenants,
+            allow_outbound_oauth_without_auth,
             retry_after_secs,
             pre_ingest_retry_after_secs,
             manifest_page_size,
@@ -1089,6 +1105,7 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("max_line_bytes", max_line_bytes)
             .field("fetch_read_timeout_secs", fetch_read_timeout_secs)
             .field("manifest_fetch_timeout_secs", manifest_fetch_timeout_secs)
+            .field("sizing_timeout_secs", sizing_timeout_secs)
             .field("max_attempts", max_attempts)
             .field(
                 "encrypted_file_fetch_timeout_secs",
@@ -1117,6 +1134,10 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("trusted_providers", trusted_providers)
             .field("allow_private_networks", allow_private_networks)
             .field("provider_tenants", provider_tenants)
+            .field(
+                "allow_outbound_oauth_without_auth",
+                allow_outbound_oauth_without_auth,
+            )
             .field("retry_after_secs", retry_after_secs)
             .field("pre_ingest_retry_after_secs", pre_ingest_retry_after_secs)
             .field("manifest_page_size", manifest_page_size)
@@ -1149,6 +1170,7 @@ impl Default for BulkSubmitConfig {
             max_line_bytes: helios_persistence::core::bulk_submit::DEFAULT_MAX_LINE_BYTES,
             fetch_read_timeout_secs: 60,
             manifest_fetch_timeout_secs: 600,
+            sizing_timeout_secs: 60,
             max_attempts:
                 helios_persistence::core::bulk_submit_worker::DEFAULT_MAX_MANIFEST_ATTEMPTS,
             encrypted_file_fetch_timeout_secs: 600,
@@ -1172,6 +1194,7 @@ impl Default for BulkSubmitConfig {
             trusted_providers: Vec::new(),
             allow_private_networks: false,
             provider_tenants: Vec::new(),
+            allow_outbound_oauth_without_auth: false,
             retry_after_secs: 120,
             pre_ingest_retry_after_secs: 10,
             manifest_page_size: 1000,
@@ -1208,6 +1231,32 @@ impl BulkSubmitConfig {
     /// provider files with: both `client_id` and `private_key` are set.
     pub fn outbound_oauth_configured(&self) -> bool {
         self.client_id.is_some() && self.private_key.is_some()
+    }
+
+    /// Whether the outbound client identity may be used given whether
+    /// authentication is enabled.
+    ///
+    /// With authentication disabled the tenant of a request is whatever the
+    /// caller sends, so any caller could have HFS fetch from a mapped
+    /// tenant's Data Providers with its identity. That configuration is an
+    /// error naming the opt-in unless `allow_outbound_oauth_without_auth` is
+    /// set. Without an outbound identity there is nothing to refuse.
+    pub fn check_outbound_oauth_auth(&self, auth_enabled: bool) -> Result<(), String> {
+        if !self.outbound_oauth_configured()
+            || auth_enabled
+            || self.allow_outbound_oauth_without_auth
+        {
+            return Ok(());
+        }
+        Err(
+            "HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY are set while \
+             authentication is disabled (HFS_AUTH_ENABLED): any caller could name a tenant \
+             mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's \
+             Data Providers with its client identity. Enable authentication, unset the \
+             outbound identity, or set HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH=true \
+             (local development and CI only)"
+                .to_string(),
+        )
     }
 
     /// The `Retry-After` to advertise while a submission is pre-ingest.
@@ -1317,6 +1366,7 @@ impl BulkSubmitConfig {
                 "HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT",
                 d.manifest_fetch_timeout_secs,
             ),
+            sizing_timeout_secs: env.u64("HFS_BULK_SUBMIT_SIZING_TIMEOUT", d.sizing_timeout_secs),
             max_attempts: env.u32("HFS_BULK_SUBMIT_MAX_ATTEMPTS", d.max_attempts),
             encrypted_file_fetch_timeout_secs: env.u64(
                 "HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT",
@@ -1379,6 +1429,10 @@ impl BulkSubmitConfig {
                         .collect()
                 })
                 .unwrap_or(d.provider_tenants),
+            allow_outbound_oauth_without_auth: env.flag(
+                "HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH",
+                d.allow_outbound_oauth_without_auth,
+            ),
             retry_after_secs: env.u64("HFS_BULK_SUBMIT_RETRY_AFTER", d.retry_after_secs),
             pre_ingest_retry_after_secs: env.u64(
                 "HFS_BULK_SUBMIT_PRE_INGEST_RETRY_AFTER",
@@ -1454,6 +1508,9 @@ impl BulkSubmitConfig {
         }
         if self.manifest_fetch_timeout_secs == 0 {
             errors.push("HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT must be > 0".to_string());
+        }
+        if self.sizing_timeout_secs == 0 {
+            errors.push("HFS_BULK_SUBMIT_SIZING_TIMEOUT must be > 0".to_string());
         }
         if self.max_attempts == 0 {
             errors.push("HFS_BULK_SUBMIT_MAX_ATTEMPTS must be >= 1".to_string());
@@ -2073,6 +2130,19 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_EXPORT_MAX_JOBS_PER_TENANT", default_value = "8")]
     pub export_max_jobs_per_tenant: usize,
 
+    /// Most export jobs one tenant runs at once; its further jobs stay queued
+    /// without taking an `HFS_EXPORT_MAX_CONCURRENCY` slot. Unset, it is one
+    /// less than `HFS_EXPORT_MAX_CONCURRENCY` (at least 1), so one tenant
+    /// cannot hold every slot.
+    #[arg(long, env = "HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT")]
+    pub export_max_running_jobs_per_tenant: Option<usize>,
+
+    /// Time limit, seconds, of the ViewDefinition subjects of one export job,
+    /// counted from when the job starts running. A job past it fails with a
+    /// `504` `timeout`. `0` disables the limit.
+    #[arg(long, env = "HFS_EXPORT_VIEW_TIMEOUT_SECS", default_value = "3600")]
+    pub export_view_timeout_secs: u64,
+
     /// Target rows per output shard for `$sql-export`.
     /// Large result sets are split into multiple files of this size.
     /// A ViewDefinition subject's rows are written as each shard fills, so it
@@ -2303,6 +2373,8 @@ impl fmt::Debug for ServerConfig {
             export_presign_ttl_secs,
             export_max_concurrency,
             export_max_jobs_per_tenant,
+            export_max_running_jobs_per_tenant,
+            export_view_timeout_secs,
             export_shard_rows,
             export_controller,
             export_output_ttl_secs,
@@ -2431,6 +2503,11 @@ impl fmt::Debug for ServerConfig {
             .field("export_presign_ttl_secs", export_presign_ttl_secs)
             .field("export_max_concurrency", export_max_concurrency)
             .field("export_max_jobs_per_tenant", export_max_jobs_per_tenant)
+            .field(
+                "export_max_running_jobs_per_tenant",
+                export_max_running_jobs_per_tenant,
+            )
+            .field("export_view_timeout_secs", export_view_timeout_secs)
             .field("export_shard_rows", export_shard_rows)
             .field("export_controller", export_controller)
             .field("export_output_ttl_secs", export_output_ttl_secs)
@@ -2648,6 +2725,8 @@ impl Default for ServerConfig {
             export_presign_ttl_secs: 86_400,
             export_max_concurrency: 4,
             export_max_jobs_per_tenant: 8,
+            export_max_running_jobs_per_tenant: None,
+            export_view_timeout_secs: 3600,
             export_shard_rows: 500_000,
             export_controller: "memory".to_string(),
             export_output_ttl_secs: 86_400,
@@ -2670,6 +2749,22 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// The most export jobs one tenant runs at once:
+    /// `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT`, or one less than
+    /// `HFS_EXPORT_MAX_CONCURRENCY` when it is unset. Never below 1.
+    pub fn effective_export_max_running_jobs_per_tenant(&self) -> usize {
+        self.export_max_running_jobs_per_tenant
+            .unwrap_or_else(|| self.export_max_concurrency.saturating_sub(1))
+            .max(1)
+    }
+
+    /// The time limit of an export job's ViewDefinition subjects
+    /// (`HFS_EXPORT_VIEW_TIMEOUT_SECS`), or `None` when it is `0`.
+    pub fn export_view_timeout(&self) -> Option<std::time::Duration> {
+        (self.export_view_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.export_view_timeout_secs))
+    }
+
     /// Creates a new ServerConfig from environment variables.
     ///
     /// This is a convenience method that parses environment variables without
@@ -2799,6 +2894,10 @@ impl ServerConfig {
 
         if self.export_max_jobs_per_tenant == 0 {
             errors.push("HFS_EXPORT_MAX_JOBS_PER_TENANT cannot be 0".to_string());
+        }
+
+        if self.export_max_running_jobs_per_tenant == Some(0) {
+            errors.push("HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT cannot be 0".to_string());
         }
 
         if self.elasticsearch_nested_objects_limit == 0 {
@@ -3017,6 +3116,8 @@ impl ServerConfig {
             export_presign_ttl_secs: 86_400,
             export_max_concurrency: 4,
             export_max_jobs_per_tenant: 8,
+            export_max_running_jobs_per_tenant: None,
+            export_view_timeout_secs: 3600,
             export_shard_rows: 500_000,
             export_controller: "memory".to_string(),
             export_output_ttl_secs: 86_400,
@@ -3196,6 +3297,47 @@ mod tests {
             errors.iter().any(|e| e.contains("max terms count")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_export_max_running_jobs_per_tenant() {
+        let config = ServerConfig {
+            export_max_running_jobs_per_tenant: Some(0),
+            ..Default::default()
+        };
+        let errors = config
+            .validate()
+            .expect_err("a zero per-tenant running export job limit must fail startup validation");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn export_running_jobs_per_tenant_defaults_to_one_below_the_concurrency() {
+        let config = ServerConfig::default();
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 3);
+        assert_eq!(
+            config.export_view_timeout(),
+            Some(std::time::Duration::from_secs(3600))
+        );
+
+        let config = ServerConfig {
+            export_max_concurrency: 1,
+            export_view_timeout_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 1);
+        assert_eq!(config.export_view_timeout(), None);
+
+        let config = ServerConfig {
+            export_max_running_jobs_per_tenant: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 4);
     }
 
     #[test]
@@ -4464,7 +4606,7 @@ mod tests {
         for (entry, reason) in [
             ("https://p.example", "is not origin=tenant1|tenant2"),
             ("https://p.example=", "names no tenant"),
-            ("https://p.example/fhir=t1", "names more than an origin"),
+            ("https://p.example/fhir?a=t1", "has a query or fragment"),
         ] {
             let cfg = BulkSubmitConfig {
                 provider_tenants: vec![entry.to_string()],
@@ -4481,10 +4623,56 @@ mod tests {
             provider_tenants: vec![
                 "https://p.example=t1|t2".to_string(),
                 "https://auth.p.example:8443=t1".to_string(),
+                "https://p.example/org-a=t3".to_string(),
             ],
             ..BulkSubmitConfig::default()
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_outbound_oauth_without_auth_needs_the_opt_in() {
+        let outbound = BulkSubmitConfig {
+            client_id: Some("hfs-client".to_string()),
+            private_key: Some("pem".to_string()),
+            provider_tenants: vec!["https://p.example=t1".to_string()],
+            ..BulkSubmitConfig::default()
+        };
+        let err = outbound.check_outbound_oauth_auth(false).unwrap_err();
+        assert!(
+            err.contains("HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH"),
+            "{err}"
+        );
+        assert!(err.contains("authentication is disabled"), "{err}");
+        assert!(outbound.check_outbound_oauth_auth(true).is_ok());
+
+        let opted_in = BulkSubmitConfig {
+            allow_outbound_oauth_without_auth: true,
+            ..outbound
+        };
+        assert!(opted_in.check_outbound_oauth_auth(false).is_ok());
+        assert!(opted_in.check_outbound_oauth_auth(true).is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_without_an_outbound_identity_starts_without_auth() {
+        assert!(
+            BulkSubmitConfig::default()
+                .check_outbound_oauth_auth(false)
+                .is_ok()
+        );
+        for cfg in [
+            BulkSubmitConfig {
+                client_id: Some("hfs-client".to_string()),
+                ..BulkSubmitConfig::default()
+            },
+            BulkSubmitConfig {
+                private_key: Some("pem".to_string()),
+                ..BulkSubmitConfig::default()
+            },
+        ] {
+            assert!(cfg.check_outbound_oauth_auth(false).is_ok());
+        }
     }
 
     #[test]
@@ -4597,6 +4785,7 @@ mod tests {
         let cfg = BulkSubmitConfig::default();
         assert_eq!(cfg.batch_size, 1000);
         assert_eq!(cfg.fetch_read_timeout_secs, 60);
+        assert_eq!(cfg.sizing_timeout_secs, 60);
         assert!(!cfg.skip_unchanged);
         assert_eq!(
             (cfg.index_queue, cfg.index_concurrency, cfg.index_coalesce),
@@ -4610,6 +4799,7 @@ mod tests {
     fn test_bulk_submit_config_zero_ingest_tuning_knobs_rejected() {
         let cfg = BulkSubmitConfig {
             fetch_read_timeout_secs: 0,
+            sizing_timeout_secs: 0,
             index_queue: 0,
             index_concurrency: 0,
             index_coalesce: 0,
@@ -4619,6 +4809,7 @@ mod tests {
         let errs = cfg.validate().unwrap_err();
         for knob in [
             "FETCH_READ_TIMEOUT",
+            "SIZING_TIMEOUT",
             "INDEX_QUEUE",
             "INDEX_CONCURRENCY",
             "INDEX_COALESCE",

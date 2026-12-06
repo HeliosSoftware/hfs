@@ -16,7 +16,7 @@ and decides between them.
 
 1. **Review.** Load `/review-pr` and run it in full on the PR, including its
    follow-up issues and its report. Pass along anything the user added
-   ("focus on Mongo", "post the review").
+   ("focus on Mongo", "don't post the review").
 
 2. **Decide on the verdict line**, exactly as `/review-pr` wrote it:
 

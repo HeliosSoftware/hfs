@@ -218,6 +218,8 @@ chart-approximate-history-note = Aproximado: contado a partir de las escrituras 
 chart-legend-history-loading = cargando historial
 chart-counts-unsupported = Los recuentos de recursos no están disponibles para este backend de almacenamiento.
 chart-counts-unsupported-note = Este backend de almacenamiento no puede contar los recursos almacenados, por lo que no se muestran totales ni gráfico. Esto no significa que el tenant esté vacío.
+chart-withheld = Las cifras de recursos no se muestran sin un inicio de sesión verificado.
+chart-withheld-note = No se muestran totales ni gráfico: esta petición no lleva un inicio de sesión verificado, así que el servidor no puede saber de qué tenant puede mostrar las cifras. Esto no significa que el tenant esté vacío.
 # #1078: cuándo se leyeron las cifras de la página. $time es una hora UTC,
 # precedida de la fecha cuando no es de hoy (p. ej. "14:02:31 UTC").
 chart-as-of = Última lectura: { $time }.
@@ -275,6 +277,8 @@ history-metadata-hidden = { $count ->
    *[other] { $count } cambios de metadatos ocultos
 }
 history-textual = Ver diff de texto completo
+history-changes-truncated = Solo se muestran los primeros { $count } cambios de campo; estas versiones difieren en más.
+history-textual-truncated = Solo se muestran las primeras { $count } líneas; estas versiones son demasiado distintas para una vista completa línea por línea.
 history-only-metadata = Entre estas versiones solo cambiaron los metadatos.
 history-identical = Estas dos versiones son idénticas.
 history-deleted = { $version } es una eliminación — no hay contra qué comparar.

@@ -1647,7 +1647,22 @@ jobs:
             // Comments are stripped first: the corpus carries commented-out tests
             // (testMatchesUnicodeCharacters), and demanding a result for a test that is
             // not live would make this gate permanently and unfixably red.
-            const xml = fs.readFileSync(xmlPath, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+            //
+            // <hacker> is stripped too (#3480). Upstream wraps the tests written to
+            // break engines (ReDoS, exponential growth, deep nesting) in <hacker>, not
+            // in <tests> directly, "so that a runner that reads tests/group/test doesn't
+            // run it by mistake", and the validator is such a runner: it never produces
+            // a result for them. The count is printed so the exclusion stays visible.
+            let hackerTests = 0;
+            const xml = fs.readFileSync(xmlPath, 'utf8')
+              .replace(/<!--[\s\S]*?-->/g, '')
+              .replace(/<hacker\b[^>]*>[\s\S]*?<\/hacker>/g, block => {
+                hackerTests += (block.match(/<test\s+name="/g) || []).length;
+                return '';
+              });
+            if (hackerTests) {
+              core.info(`Manifest: ${hackerTests} test(s) inside <hacker> are not part of this gate; the validator does not run that group.`);
+            }
             const expected = [];
             const re = /<group\s+name="([^"]+)"|<test\s+name="([^"]+)"([^>]*)>/g;
             let m, group = null;
