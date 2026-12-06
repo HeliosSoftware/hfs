@@ -192,6 +192,52 @@ fn fetch_all(
     Ok(rows.into_iter().map(|c| (c.code.clone(), c)).collect())
 }
 
+/// The strict descendants of `?2` in system `?1`, with their displays.
+///
+/// The CTE seeds with the immediate children of the root and walks down.
+/// `CROSS JOIN` fixes the join order: the recursion row stays on the outside
+/// and each step is one lookup by parent code, and each walked code is then
+/// one lookup in `concepts`. Left to the planner, the recursive step reads
+/// every hierarchy row of the system for each row walked, which makes the
+/// walk quadratic in its result.
+const DESCENDANTS_SQL: &str = "
+    WITH RECURSIVE desc_cte(code) AS (
+        SELECT child_code
+        FROM   concept_hierarchy
+        WHERE  system_id = ?1 AND parent_code = ?2
+        UNION
+        SELECT h.child_code
+        FROM   desc_cte d
+        CROSS JOIN concept_hierarchy h
+        WHERE  h.system_id = ?1 AND h.parent_code = d.code
+    )
+    SELECT c.code, c.display
+    FROM   desc_cte d
+    CROSS JOIN concepts c
+    WHERE  c.system_id = ?1 AND c.code = d.code
+";
+
+/// The strict ancestors of `?2` in system `?1`, with their displays.
+///
+/// The mirror of [`DESCENDANTS_SQL`]: `CROSS JOIN` keeps the recursion row on
+/// the outside and `INDEXED BY` makes each step a lookup by child code.
+const ANCESTORS_SQL: &str = "
+    WITH RECURSIVE anc_cte(code) AS (
+        SELECT parent_code
+        FROM   concept_hierarchy INDEXED BY idx_hierarchy_child
+        WHERE  system_id = ?1 AND child_code = ?2
+        UNION
+        SELECT h.parent_code
+        FROM   anc_cte a
+        CROSS JOIN concept_hierarchy h INDEXED BY idx_hierarchy_child
+        WHERE  h.system_id = ?1 AND h.child_code = a.code
+    )
+    SELECT c.code, c.display
+    FROM   anc_cte a
+    CROSS JOIN concepts c
+    WHERE  c.system_id = ?1 AND c.code = a.code
+";
+
 /// Fetch descendants of `root_code` using a recursive CTE.
 ///
 /// When `include_self` is `true` (`<< operator`), the root concept is also
@@ -202,26 +248,7 @@ fn fetch_descendants(
     root_code: &str,
     include_self: bool,
 ) -> Result<HashMap<String, ResolvedConcept>, HtsError> {
-    // The CTE seeds with the immediate children of root_code (< operator).
-    // For << (include_self), we additionally union in the root itself.
-    let sql = "
-        WITH RECURSIVE desc_cte(code) AS (
-            SELECT child_code
-            FROM   concept_hierarchy
-            WHERE  system_id = ?1 AND parent_code = ?2
-            UNION
-            SELECT h.child_code
-            FROM   concept_hierarchy h
-            INNER JOIN desc_cte d ON h.parent_code = d.code
-            WHERE  h.system_id = ?1
-        )
-        SELECT c.code, c.display
-        FROM   concepts c
-        INNER JOIN desc_cte d ON c.code = d.code
-        WHERE  c.system_id = ?1
-    ";
-
-    let mut map = collect_query(conn, sql, system_id, root_code)?;
+    let mut map = collect_query(conn, DESCENDANTS_SQL, system_id, root_code)?;
 
     if include_self {
         // Also add the root concept itself.
@@ -255,24 +282,7 @@ fn fetch_ancestors(
     start_code: &str,
     include_self: bool,
 ) -> Result<HashMap<String, ResolvedConcept>, HtsError> {
-    let sql = "
-        WITH RECURSIVE anc_cte(code) AS (
-            SELECT parent_code
-            FROM   concept_hierarchy
-            WHERE  system_id = ?1 AND child_code = ?2
-            UNION
-            SELECT h.parent_code
-            FROM   concept_hierarchy h
-            INNER JOIN anc_cte a ON h.child_code = a.code
-            WHERE  h.system_id = ?1
-        )
-        SELECT c.code, c.display
-        FROM   concepts c
-        INNER JOIN anc_cte a ON c.code = a.code
-        WHERE  c.system_id = ?1
-    ";
-
-    let mut map = collect_query(conn, sql, system_id, start_code)?;
+    let mut map = collect_query(conn, ANCESTORS_SQL, system_id, start_code)?;
 
     if include_self {
         let self_row: Option<Option<String>> = conn
@@ -574,6 +584,131 @@ mod tests {
         // (infectious OR chronic) AND leaf of chronic = diabetes
         let codes = eval(&backend, &sys_id, "(<< 101 OR << 104) AND << 105");
         assert_eq!(codes, vec!["105"]);
+    }
+
+    // ── Query plans ───────────────────────────────────────────────────────────
+
+    fn query_plan(backend: &SqliteTerminologyBackend, sql: &str) -> Vec<String> {
+        let conn = backend.pool().get().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(rusqlite::params!["test-system-id", "000"], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    /// Every table access of the walk must be a lookup that binds the code
+    /// column; a step that binds only `system_id` reads the whole system for
+    /// each row walked.
+    fn assert_walk_is_keyed(plan: &[String], hierarchy_key: &str) {
+        let searches: Vec<&String> = plan.iter().filter(|l| l.starts_with("SEARCH")).collect();
+        assert_eq!(searches.len(), 3, "plan: {plan:#?}");
+        let hierarchy = format!("(system_id=? AND {hierarchy_key}=?)");
+        assert!(searches[0].contains(hierarchy.as_str()), "plan: {plan:#?}");
+        assert!(searches[1].contains(hierarchy.as_str()), "plan: {plan:#?}");
+        assert!(
+            searches[2].contains("(system_id=? AND code=?)"),
+            "plan: {plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|l| l.contains("AUTOMATIC")),
+            "plan: {plan:#?}"
+        );
+    }
+
+    #[test]
+    fn descendant_walk_looks_up_each_step_by_parent_code() {
+        let (backend, _) = setup_db();
+        assert_walk_is_keyed(&query_plan(&backend, DESCENDANTS_SQL), "parent_code");
+    }
+
+    #[test]
+    fn ancestor_walk_looks_up_each_step_by_child_code() {
+        let (backend, _) = setup_db();
+        assert_walk_is_keyed(&query_plan(&backend, ANCESTORS_SQL), "child_code");
+    }
+
+    /// 40,000 children under one root. A walk that reads the hierarchy once
+    /// per child needs minutes for this; keyed lookups need well under a
+    /// second, so the bound is loose enough for a slow machine.
+    #[test]
+    fn descendants_of_a_wide_root_are_fetched_in_linear_time() {
+        const CHILDREN: usize = 40_000;
+        let (backend, sys_id) = setup_db();
+        {
+            let mut conn = backend.pool().get().unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut concept = tx
+                    .prepare("INSERT INTO concepts (system_id, code, display) VALUES (?1, ?2, ?2)")
+                    .unwrap();
+                let mut edge = tx
+                    .prepare(
+                        "INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                         VALUES (?1, '105', ?2)",
+                    )
+                    .unwrap();
+                for i in 0..CHILDREN {
+                    let code = format!("w{i}");
+                    concept.execute(rusqlite::params![sys_id, code]).unwrap();
+                    edge.execute(rusqlite::params![sys_id, code]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        let started = std::time::Instant::now();
+        let down = eval(&backend, &sys_id, "<< 105");
+        let up = eval(&backend, &sys_id, ">> w7");
+        let elapsed = started.elapsed();
+
+        assert_eq!(down.len(), CHILDREN + 1);
+        assert_eq!(up, vec!["000", "100", "104", "105", "w7"]);
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_hierarchy_cycle_does_not_loop() {
+        let (backend, sys_id) = setup_db();
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                 VALUES (?1, '105', '100')",
+                rusqlite::params![sys_id],
+            )
+            .unwrap();
+        assert_eq!(
+            eval(&backend, &sys_id, "< 104"),
+            vec!["100", "101", "102", "103", "104", "105"]
+        );
+        assert_eq!(
+            eval(&backend, &sys_id, "> 104"),
+            vec!["000", "100", "104", "105"]
+        );
+    }
+
+    #[test]
+    fn a_hierarchy_edge_to_an_unknown_code_is_not_returned() {
+        let (backend, sys_id) = setup_db();
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                 VALUES (?1, '105', 'ghost')",
+                rusqlite::params![sys_id],
+            )
+            .unwrap();
+        assert_eq!(eval(&backend, &sys_id, "<< 105"), vec!["105"]);
     }
 
     // ── Display values ────────────────────────────────────────────────────────
