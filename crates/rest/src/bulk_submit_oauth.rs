@@ -20,6 +20,12 @@
 //! submission whose tenant the operator mapped to that provider in
 //! `HFS_BULK_SUBMIT_PROVIDER_TENANTS` ([`ProviderTenants`]); with no mapping,
 //! no submission obtains a token.
+//!
+//! **Redirects:** the client follows none by itself. A redirect answered by
+//! the token endpoint is an error, so the signed client assertion is posted
+//! only to the endpoint it was minted for. A redirect of the metadata GET is
+//! followed hop by hop, and only to a URL that passes the same origin checks
+//! as the `oauthMetadataUrl` itself, the tenant mapping included.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -225,10 +231,11 @@ impl TrustedProviders {
     }
 
     /// The redirect policy of a client that sends `$bulk-submit` requests: a
-    /// hop is followed only to a URL [`Self::permits_url`] accepts, so neither
-    /// the manifest and file GETs nor the metadata GET and the token POST
-    /// (whose body is the signed client assertion) leave the listed origins,
-    /// or reach a literal private address, by way of a redirect. With a proxy
+    /// hop is followed only to a URL [`Self::permits_url`] accepts, so the
+    /// manifest and file GETs neither leave the listed origins nor reach a
+    /// literal private address by way of a redirect. (The OAuth client
+    /// follows no redirect by itself; it applies the same rules to each hop
+    /// of the metadata GET.) With a proxy
     /// set and the address rules in force, a hop to a host not yet visited
     /// whose name resolves only to private addresses is not followed either.
     /// With no list and private networks allowed, reqwest's default policy
@@ -411,6 +418,22 @@ fn send_failure(what: &str, shown: &str, error: &reqwest::Error) -> String {
     }
 }
 
+/// Where a response redirects the request to: its `Location`, resolved
+/// against the URL that was requested, when the status is one a client
+/// follows (301, 302, 303, 307 or 308). `None` for any other response and
+/// for a redirect without a usable `Location`.
+fn redirect_target(resp: &reqwest::Response) -> Option<reqwest::Url> {
+    if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?;
+    resp.url().join(location).ok()
+}
+
 /// Acquires read-scoped bearer tokens via SMART Backend Services `client_credentials`.
 pub struct JwtClientCredentialsTokenProvider {
     client: reqwest::Client,
@@ -508,6 +531,7 @@ impl JwtClientCredentialsTokenProvider {
         // `Client::new()` panics the same way when the TLS backend cannot start.
         let client = trusted_providers
             .client_builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(timeouts.connect)
             .read_timeout(timeouts.read)
             .timeout(timeouts.total)
@@ -525,19 +549,68 @@ impl JwtClientCredentialsTokenProvider {
         }))
     }
 
-    /// Resolves the token endpoint from a SMART/OAuth metadata URL.
+    /// Refuses a redirect of the metadata GET to a URL `$bulk-submit` may
+    /// not fetch from, or whose origin is not mapped to `tenant`. With a
+    /// proxy set and the address rules in force, a hop whose name resolves
+    /// only to private addresses is refused as well, as
+    /// [`TrustedProviders::redirect_policy`] does for the clients that
+    /// follow redirects themselves.
+    async fn require_metadata_hop(
+        &self,
+        next: &reqwest::Url,
+        tenant: &TenantId,
+        shown: &str,
+    ) -> Result<(), FileTokenError> {
+        if let Some(reason) = self.trusted_providers.refusal(next.as_str()) {
+            return Err(FileTokenError::Unavailable(format!(
+                "metadata GET {shown} was redirected to a URL that {reason}"
+            )));
+        }
+        if let Some(reason) = self.trusted_providers.resolved_refusal(next.as_str()).await {
+            return Err(FileTokenError::Unavailable(format!(
+                "metadata GET {shown} was redirected to a URL that {reason}"
+            )));
+        }
+        let origin = origin_of(next.as_str()).ok_or_else(|| {
+            FileTokenError::Unavailable(format!(
+                "metadata GET {shown} was redirected to a URL with no origin"
+            ))
+        })?;
+        self.provider_tenants.require(&origin, tenant)
+    }
+
+    /// Resolves the token endpoint from a SMART/OAuth metadata URL, for a
+    /// submission of `tenant`. At most [`MAX_REDIRECTS`] redirects are
+    /// followed, each only to a URL [`Self::require_metadata_hop`] accepts.
     async fn discover_token_endpoint(
         &self,
+        tenant: &TenantId,
         oauth_metadata_url: &str,
     ) -> Result<String, FileTokenError> {
         let shown = redact_url(oauth_metadata_url);
         let unavailable = |reason: String| FileTokenError::Unavailable(reason);
-        let resp = self
-            .client
-            .get(oauth_metadata_url)
-            .send()
-            .await
-            .map_err(|e| unavailable(send_failure("metadata GET", &shown, &e)))?;
+        let mut url = reqwest::Url::parse(oauth_metadata_url)
+            .map_err(|_| unavailable(format!("oauthMetadataUrl {shown} is not an absolute URL")))?;
+        let mut hops = 0;
+        let resp = loop {
+            let resp = self
+                .client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(|e| unavailable(send_failure("metadata GET", &shown, &e)))?;
+            let Some(next) = redirect_target(&resp) else {
+                break resp;
+            };
+            if hops >= MAX_REDIRECTS {
+                return Err(unavailable(format!(
+                    "metadata GET {shown} was redirected more than {MAX_REDIRECTS} times"
+                )));
+            }
+            hops += 1;
+            self.require_metadata_hop(&next, tenant, &shown).await?;
+            url = next;
+        };
         if !resp.status().is_success() {
             return Err(unavailable(format!(
                 "metadata GET {shown} returned HTTP {}",
@@ -597,6 +670,12 @@ impl JwtClientCredentialsTokenProvider {
             .send()
             .await
             .map_err(|e| unavailable(send_failure("token POST", &shown, &e)))?;
+        if resp.status().is_redirection() {
+            return Err(unavailable(format!(
+                "token POST {shown} answered with a redirect (HTTP {}), which is not followed",
+                resp.status()
+            )));
+        }
         if !resp.status().is_success() {
             return Err(unavailable(format!(
                 "token POST {shown} returned HTTP {}",
@@ -652,7 +731,7 @@ impl FileTokenProvider for JwtClientCredentialsTokenProvider {
             .await?;
         self.provider_tenants.require(&metadata_origin, tenant)?;
 
-        let token_endpoint = self.discover_token_endpoint(metadata_url).await?;
+        let token_endpoint = self.discover_token_endpoint(tenant, metadata_url).await?;
         let token_origin = origin_of(&token_endpoint).ok_or_else(|| {
             FileTokenError::Unavailable(format!(
                 "token_endpoint {} has no origin",
