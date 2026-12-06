@@ -125,6 +125,13 @@ impl SubscriptionEngine {
                 config.supported_channel_types.clone(),
             )
             .with_event_history_size(config.event_history_size)
+            .with_email_recipient_domains(
+                config
+                    .smtp
+                    .as_ref()
+                    .map(|smtp| smtp.allowed_recipient_domains.clone())
+                    .unwrap_or_default(),
+            )
             .with_email_from_override_allowed(
                 config
                     .smtp
