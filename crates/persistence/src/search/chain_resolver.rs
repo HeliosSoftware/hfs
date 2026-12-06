@@ -408,13 +408,14 @@ fn check_hop_ids(count: usize) -> StorageResult<()> {
 /// correctness never depends on the size — the chunks' matches are unioned.
 const CHAIN_VALUE_CHUNK: usize = 250;
 
-/// Most searches the reference hops of one chained parameter may issue, over
-/// all of its hops and their candidate parent types. A hop is searched
+/// Most chunk searches the reference hops of one chained parameter may issue,
+/// over all of its hops and their candidate parent types. A hop is searched
 /// [`CHAIN_VALUE_CHUNK`] references at a time, once per candidate parent
-/// type, so [`MAX_HOP_IDS`] alone lets a single hop run 1,200 searches per
-/// type; this bounds the walk at the searches 100,000 references take through
-/// one parent type.
-const MAX_CHAIN_FAN_OUT: usize = 400;
+/// type, so [`MAX_HOP_IDS`] alone lets every hop run 1,200 of them per type.
+/// This is what one hop at that ceiling takes through one parent type: such
+/// a hop is bounded by its ids as before, and the budget refuses the walks
+/// that several hops or several candidate types would multiply past it.
+const MAX_CHAIN_FAN_OUT: usize = MAX_HOP_IDS.div_ceil(CHAIN_VALUE_CHUNK);
 
 #[cfg(test)]
 tokio::task_local! {
@@ -907,6 +908,14 @@ where
 
 /// The candidate types each hop of a forward chain starts from, and the
 /// candidate types its last hop reaches.
+///
+/// A hop starts only from the types that define its reference parameter: the
+/// others cannot refer to anything through it, and behind an untyped hop over
+/// an any-type reference (`Provenance?target.patient.…`) they are nearly
+/// every resource type, each of which would be searched once per chunk
+/// (#3554). When none defines it the unfiltered set is kept, so an
+/// unregistered custom parameter still gets a permissive try, as the terminal
+/// parameter does.
 fn hop_target_types(
     registry: &SearchParameterRegistry,
     base_type: &str,
@@ -915,6 +924,14 @@ fn hop_target_types(
     let mut parents: Vec<Vec<String>> = Vec::with_capacity(hops.len());
     let mut current: Vec<String> = vec![base_type.to_string()];
     for hop in hops {
+        let defined: Vec<String> = current
+            .iter()
+            .filter(|t| registry.get_param(t, &hop.reference_param).is_some())
+            .cloned()
+            .collect();
+        if !defined.is_empty() {
+            current = defined;
+        }
         parents.push(current.clone());
         current = match &hop.target_type {
             Some(t) => vec![t.clone()],
@@ -3667,15 +3684,135 @@ mod tests {
     }
 
     #[test]
-    fn fan_out_default_budget_is_below_what_the_id_ceiling_allows() {
-        assert!(MAX_CHAIN_FAN_OUT < MAX_HOP_IDS.div_ceil(CHAIN_VALUE_CHUNK));
+    fn fan_out_default_budget_is_one_hop_at_the_id_ceiling_through_one_type() {
         let mut fan_out = FanOut::new();
         assert_eq!(fan_out.left, MAX_CHAIN_FAN_OUT);
-        fan_out
-            .spend(MAX_CHAIN_FAN_OUT * CHAIN_VALUE_CHUNK, 1)
-            .unwrap();
+        fan_out.spend(MAX_HOP_IDS, 1).unwrap();
         assert_eq!(fan_out.left, 0);
-        assert!(FanOut::new().spend(MAX_HOP_IDS, 1).is_err());
+        // A second hop, or a second candidate type, of that width does not fit.
+        assert!(fan_out.spend(1, 1).is_err());
+        assert!(FanOut::new().spend(MAX_HOP_IDS, 2).is_err());
+        assert!(FanOut::new().spend(MAX_HOP_IDS / 2, 2).is_ok());
+    }
+
+    /// #3554: an untyped hop over an any-type reference starts the next hop
+    /// only from the types that define its reference parameter, so the chain
+    /// costs one search per chunk of each of those, not of every resource
+    /// type, and fits a budget that all of them together would not.
+    #[tokio::test]
+    async fn a_hop_is_searched_only_on_types_that_define_its_reference() {
+        let b = backend();
+        let t = tenant();
+        let (parents, _) = {
+            let reg = b.search_param_registry(&t);
+            let registry = reg.read();
+            let hops = [
+                ChainedParameter {
+                    reference_param: "target".to_string(),
+                    target_type: None,
+                    target_param: String::new(),
+                    has: None,
+                },
+                ChainedParameter {
+                    reference_param: "patient".to_string(),
+                    target_type: None,
+                    target_param: "gender".to_string(),
+                    has: None,
+                },
+            ];
+            let types = hop_target_types(&registry, "Provenance", &hops);
+            for parent in &types.0[1] {
+                assert!(registry.get_param(parent, "patient").is_some(), "{parent}");
+            }
+            // A parameter no candidate defines keeps every candidate.
+            let unknown = [ChainedParameter {
+                reference_param: "no-such-param".to_string(),
+                target_type: None,
+                target_param: "gender".to_string(),
+                has: None,
+            }];
+            assert_eq!(
+                hop_target_types(&registry, "Provenance", &unknown).0,
+                [["Provenance".to_string()]]
+            );
+            types
+        };
+        assert_eq!(parents[0], ["Provenance"]);
+        let with_patient = parents[1].len();
+        assert!(parents[1].iter().any(|p| p == "Observation"));
+        assert!(!parents[1].iter().any(|p| p == "Patient" || p == "Binary"));
+
+        // 600 references (three chunks) behind the any-type hop.
+        const PATIENTS: usize = 600;
+        for i in 0..PATIENTS {
+            b.create(
+                &t,
+                "Patient",
+                json!({ "resourceType": "Patient", "id": format!("p{i}"), "gender": "female" }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        }
+        for (resource_type, body) in [
+            (
+                "Observation",
+                json!({ "resourceType": "Observation", "id": "o1", "status": "final",
+                        "subject": { "reference": "Patient/p599" } }),
+            ),
+            (
+                "Provenance",
+                json!({ "resourceType": "Provenance", "id": "v1",
+                        "target": [{ "reference": "Observation/o1" }] }),
+            ),
+            (
+                "Provenance",
+                json!({ "resourceType": "Provenance", "id": "v2",
+                        "target": [{ "reference": "Patient/p0" }] }),
+            ),
+        ] {
+            b.create(&t, resource_type, body, FhirVersion::default())
+                .await
+                .unwrap();
+        }
+        let query = SearchQuery::new("Provenance").with_parameter(SearchParameter {
+            name: "target".to_string(),
+            param_type: SearchParamType::Reference,
+            modifier: None,
+            values: vec![SearchValue::eq("female")],
+            chain: vec![
+                ChainedParameter {
+                    reference_param: "target".to_string(),
+                    target_type: None,
+                    target_param: "patient".to_string(),
+                    has: None,
+                },
+                ChainedParameter {
+                    reference_param: "patient".to_string(),
+                    target_type: None,
+                    target_param: "gender".to_string(),
+                    has: None,
+                },
+            ],
+            components: vec![],
+        });
+
+        // Resolves under the default budget.
+        let resolved = resolve_chains(&b, &t, &query).await.unwrap();
+        assert_positive_id_rewrite(&resolved, &["v1"]);
+
+        // Exactly one search per chunk and defining type, plus the one of
+        // the hop back to Provenance.
+        let needed = 3 * with_patient + 1;
+        let refused = FAN_OUT_OVERRIDE
+            .scope(needed - 1, resolve_chains(&b, &t, &query))
+            .await;
+        assert!(too_many(&refused).is_some(), "{refused:?}");
+        let resolved = FAN_OUT_OVERRIDE
+            .scope(needed, resolve_chains(&b, &t, &query))
+            .await
+            .unwrap();
+        assert_positive_id_rewrite(&resolved, &["v1"]);
     }
 
     /// A hop wider than the searches left is refused, with the hop's width and
