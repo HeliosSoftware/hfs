@@ -35,7 +35,7 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
     ) -> Result<TranslateResponse, HtsError> {
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -52,7 +52,7 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
     ) -> Result<ClosureResponse, HtsError> {
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -87,7 +87,7 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
         }
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let mut conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -443,6 +443,7 @@ fn closure_sync(conn: &Connection, req: &ClosureRequest) -> Result<ClosureRespon
         let wanted: HashSet<&str> = codes.iter().copied().collect();
         let mut ancestors = Vec::with_capacity(codes.len());
         for code in &codes {
+            super::request_scope::check()?;
             let above = input_ancestors(conn, &system_id, code, &wanted)?;
             budget.charge(code, &above)?;
             ancestors.push(above);
