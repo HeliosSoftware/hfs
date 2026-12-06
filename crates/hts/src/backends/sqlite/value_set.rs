@@ -171,7 +171,9 @@ fn resolve_system_id_with_version_cached(
         .optional()
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
-    if let (Some(db_file), Some(rec)) = (db_file, row.as_ref()) {
+    if let (Some(db_file), Some(rec)) = (db_file, row.as_ref())
+        && !super::request_scope::cancelled()
+    {
         if let Ok(mut w) = cs_id_cache().write() {
             w.entry(db_file.to_owned())
                 .or_default()
@@ -6450,6 +6452,10 @@ fn populate_cache(
 ) -> Result<(), HtsError> {
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent callers
     // cannot both see an empty cache and then duplicate-write the expansion.
+    //
+    // `codes` computed for a request that has been dropped are not stored:
+    // the fill is shielded once it runs, so it must not start.
+    super::request_scope::check()?;
     let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
@@ -7966,10 +7972,15 @@ fn storage_err(e: rusqlite::Error) -> HtsError {
 /// Run `body` inside `BEGIN IMMEDIATE`, committing on `Ok` and rolling back
 /// on `Err`. The write lock is taken upfront so concurrent callers cannot
 /// both see an empty cache and then write the same expansion twice.
+///
+/// The transaction is shielded from the cancellation of its request, so it is
+/// not started for a request that has already been dropped: what that request
+/// computed so far may rest on an interrupted statement.
 fn with_immediate_txn<T>(
     conn: &Connection,
     body: impl FnOnce(&Connection) -> Result<T, HtsError>,
 ) -> Result<T, HtsError> {
+    super::request_scope::check()?;
     let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE").map_err(storage_err)?;
     match body(conn) {
@@ -9742,6 +9753,57 @@ mod tests {
 
     fn backend() -> SqliteTerminologyBackend {
         SqliteTerminologyBackend::in_memory().expect("in-memory backend should initialise")
+    }
+
+    /// The helpers behind `$validate-code` read a failed statement as "no
+    /// row", and the statements of a dropped request are interrupted. Whatever
+    /// such a request works out must not reach a cache later requests read.
+    #[test]
+    fn an_abandoned_request_fills_no_shared_cache() {
+        let backend = backend();
+        let conn = backend.pool().get().unwrap();
+        let lens = |b: &SqliteTerminologyBackend| {
+            [
+                b.vs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_content_cache().read().unwrap().len(),
+                b.cs_abstract_prop_cache.read().unwrap().len(),
+                b.cs_inactive_prop_cache.read().unwrap().len(),
+                b.cs_concept_abstract_cache.read().unwrap().len(),
+                b.cs_concept_inactive_cache.read().unwrap().len(),
+            ]
+        };
+        let ask = |url: &str| {
+            lookup_value_set_version(&backend, &conn, url);
+            cs_version_for_msg(&backend, &conn, url);
+            cs_content_for_url(&backend, &conn, url);
+            is_concept_abstract(&backend, &conn, url, "a");
+            is_concept_inactive(&backend, &conn, url, "a");
+        };
+
+        {
+            let _abandoned = super::super::request_scope::abandoned_for_test();
+            ask("http://example.org/cs");
+            assert_eq!(
+                lens(&backend),
+                [0; 7],
+                "an abandoned request stores nothing"
+            );
+
+            assert!(matches!(
+                populate_cache(&conn, "vs", &[]),
+                Err(HtsError::TooCostly(_))
+            ));
+            assert!(matches!(
+                with_immediate_txn(&conn, |_| Ok(())),
+                Err(HtsError::TooCostly(_))
+            ));
+            assert!(conn.is_autocommit(), "no fill was started");
+        }
+
+        ask("http://example.org/cs");
+        assert_eq!(lens(&backend), [1; 7], "a request that is awaited does");
+        with_immediate_txn(&conn, |_| Ok(())).expect("a fill runs again");
     }
 
     #[test]

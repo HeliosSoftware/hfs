@@ -280,6 +280,10 @@ impl SqliteTerminologyBackend {
 ///
 /// A key above [`super::BACKEND_CACHE_MAX_KEY_BYTES`] is not stored: the keys
 /// are built from request parameters, so their size is the caller's choice.
+///
+/// Nothing is stored on behalf of a request that has been dropped: its
+/// statements may have been interrupted, and `value` may come from one that
+/// was (see [`request_scope`]).
 pub(crate) fn bounded_cache_insert<K, V, S>(
     map: &mut HashMap<K, V, S>,
     key: K,
@@ -289,7 +293,7 @@ pub(crate) fn bounded_cache_insert<K, V, S>(
     K: std::hash::Hash + Eq + Clone + super::CacheKeyBytes,
     S: std::hash::BuildHasher,
 {
-    if max == 0 || !super::cache_key_fits(&key) {
+    if max == 0 || !super::cache_key_fits(&key) || request_scope::cancelled() {
         return;
     }
     // Only evict when inserting a genuinely new key would exceed the bound;
@@ -1259,6 +1263,18 @@ mod tests {
             8,
         );
         assert!(pairs.is_empty(), "a pair is measured as a whole");
+    }
+
+    #[test]
+    fn bounded_cache_insert_stores_nothing_for_an_abandoned_request() {
+        let mut map: HashMap<i32, i32> = HashMap::new();
+        {
+            let _abandoned = request_scope::abandoned_for_test();
+            bounded_cache_insert(&mut map, 1, 1, 8);
+            assert!(map.is_empty(), "an abandoned request must not fill a cache");
+        }
+        bounded_cache_insert(&mut map, 1, 1, 8);
+        assert_eq!(map.get(&1), Some(&1));
     }
 
     #[test]

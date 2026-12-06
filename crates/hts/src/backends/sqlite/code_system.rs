@@ -1844,8 +1844,10 @@ fn resolve_code_system(
         }
         // Compute then cache.
         let resolved = resolve_code_system_uncached(conn, url, version, date)?;
-        if let Ok(mut w) = cache.write() {
-            w.insert(key, resolved.clone());
+        if !super::request_scope::cancelled() {
+            if let Ok(mut w) = cache.write() {
+                w.insert(key, resolved.clone());
+            }
         }
         return Ok(resolved);
     }

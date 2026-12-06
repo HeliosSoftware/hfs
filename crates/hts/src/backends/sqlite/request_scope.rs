@@ -12,6 +12,13 @@
 //!
 //! Work that is not started through [`request_blocking`] (startup, imports,
 //! background threads) has no flag and is never interrupted.
+//!
+//! An abandoned closure keeps running until it meets an interrupted statement
+//! and returns the error. Some helpers read a failed statement as "no row",
+//! so what such a closure computes cannot be trusted: the shared caches store
+//! nothing while [`cancelled`] holds, and the cache fills that are shielded
+//! once running are not started ([`check`]). The flag is only ever raised, so
+//! testing it at the time of the write covers everything computed before.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -56,7 +63,8 @@ pub(crate) fn cancelled() -> bool {
 /// Fails once the request this thread is working for has been dropped.
 ///
 /// For loops that issue many short statements, each of which may finish
-/// before the progress handler is consulted.
+/// before the progress handler is consulted, and ahead of a shielded cache
+/// fill. Nobody waits for the error: it only ends the abandoned work.
 pub(crate) fn check() -> Result<(), HtsError> {
     if cancelled() {
         return Err(HtsError::TooCostly(
@@ -73,6 +81,12 @@ pub(crate) fn check() -> Result<(), HtsError> {
 /// start it again.
 pub(crate) fn shield() -> Restore {
     swap(None)
+}
+
+/// Marks this thread as working for a request that was already dropped.
+#[cfg(test)]
+pub(crate) fn abandoned_for_test() -> Restore {
+    swap(Some(Arc::new(AtomicBool::new(true))))
 }
 
 /// Registers the progress handler that interrupts a statement when the
