@@ -108,7 +108,9 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
             matches,
         };
         if let Ok(mut w) = self.translate_response_cache.write() {
-            if w.len() < PG_TRANSLATE_RESPONSE_CACHE_MAX || w.contains_key(&cache_key) {
+            if crate::backends::cache_key_fits(&cache_key)
+                && (w.len() < PG_TRANSLATE_RESPONSE_CACHE_MAX || w.contains_key(&cache_key))
+            {
                 w.insert(cache_key, Arc::new(response.clone()));
             }
         }
@@ -148,6 +150,7 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
         }
 
         let mut groups: Vec<serde_json::Value> = Vec::new();
+        let mut budget = crate::backends::closure::TargetBudget::default();
 
         for (system_url, codes) in &by_system {
             let sql = format!(
@@ -169,7 +172,9 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
             let wanted: HashSet<&str> = codes.iter().copied().collect();
             let mut ancestors = Vec::with_capacity(codes.len());
             for code in &codes {
-                ancestors.push(input_ancestors(&client, &system_id, code, &wanted).await?);
+                let above = input_ancestors(&client, &system_id, code, &wanted).await?;
+                budget.charge(code, &above)?;
+                ancestors.push(above);
             }
             let elements = crate::backends::closure::closure_elements(&codes, &ancestors);
 
