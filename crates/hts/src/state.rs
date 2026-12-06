@@ -9,8 +9,8 @@
 //! [`TerminologyBackend`]: crate::traits::TerminologyBackend
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
-use std::hash::Hash;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -23,6 +23,7 @@ use helios_persistence::backends::postgres::PostgresBackend;
 #[cfg(feature = "sqlite")]
 use helios_persistence::backends::sqlite::SqliteBackend;
 use helios_persistence::core::VersionedStorage;
+use indexmap::IndexMap;
 
 /// Key for the in-process `$expand` result cache.
 ///
@@ -110,24 +111,36 @@ pub const CACHE_MAX_VALUE_BYTES: usize = 32 * 1024 * 1024;
 /// an entry larger than the whole budget is not stored.
 ///
 /// A new key that does not fit makes room by evicting existing entries, one
-/// at a time, until it does. The victim is whichever entry the map iterates
-/// first, which is effectively random because `HashMap` iteration order is
-/// seeded per map. Reads take a shared lock, so no recency is tracked. Every
-/// entry also leaves through [`BoundedCache::clear`].
+/// at a time, until it does. Each victim is drawn uniformly at random from the
+/// entries present (random replacement), so every entry, old or new, is
+/// equally likely to leave: a burst of throwaway keys displaces entries only
+/// while it lasts, and the keys requested afterwards settle back in. Reads
+/// take a shared lock, so no recency is tracked. Every entry also leaves
+/// through [`BoundedCache::clear`].
+///
+/// The entries live in an [`IndexMap`] so that a victim can be picked by
+/// position. Taking the first entry a `HashMap` iterates is not a substitute:
+/// that is always the lowest occupied bucket, so the entries that hash high
+/// are never reached and each new key becomes the next victim.
 pub struct BoundedCache<K, V> {
-    map: HashMap<K, V>,
+    map: IndexMap<K, V>,
     bytes: usize,
     budget: usize,
     max_entries: usize,
+    /// xorshift64 state for picking eviction victims; never zero.
+    rng: u64,
 }
 
-impl<K: Eq + Hash + Clone + CacheCost, V: CacheCost> BoundedCache<K, V> {
+impl<K: Eq + Hash + CacheCost, V: CacheCost> BoundedCache<K, V> {
     pub fn new(max_entries: usize, budget: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: IndexMap::new(),
             bytes: 0,
             budget,
             max_entries,
+            // `RandomState` is seeded per instance from the OS, so the
+            // victim sequence differs per cache and per process.
+            rng: RandomState::new().hash_one(0u8) | 1,
         }
     }
 
@@ -166,13 +179,18 @@ impl<K: Eq + Hash + Clone + CacheCost, V: CacheCost> BoundedCache<K, V> {
         true
     }
 
-    /// Remove one arbitrary entry and release its charge; `false` when the
-    /// cache is already empty.
+    /// Remove one entry chosen uniformly at random and release its charge;
+    /// `false` when the cache is already empty.
     fn evict_one(&mut self) -> bool {
-        let Some(victim) = self.map.keys().next().cloned() else {
+        if self.map.is_empty() {
             return false;
-        };
-        if let Some(value) = self.map.remove(&victim) {
+        }
+        // xorshift64; the modulo bias is negligible at these sizes.
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        let index = (self.rng % self.map.len() as u64) as usize;
+        if let Some((victim, value)) = self.map.swap_remove_index(index) {
             let freed = victim.cache_cost() + value.cache_cost();
             self.bytes = self.bytes.saturating_sub(freed);
         }
@@ -681,6 +699,65 @@ mod bounded_cache_tests {
 
         assert!(cache.insert("wanted".into(), bytes(3)));
         assert!(cache.get("wanted").is_some());
+    }
+
+    /// A burst of throwaway keys several times the entry limit must not
+    /// leave the cache holding only those keys: the keys requested once the
+    /// burst is over have to be served from the cache again. Picking the
+    /// first entry the map iterates as the victim fails this, because each
+    /// new key is then the next one evicted.
+    #[test]
+    fn a_workload_is_cached_again_after_a_flood_of_throwaway_keys() {
+        for max in [EXPAND_CACHE_MAX, LOOKUP_HANDLER_CACHE_MAX] {
+            let mut cache: BoundedCache<String, Bytes> = BoundedCache::new(max, usize::MAX);
+            for i in 0..max * 8 {
+                cache.insert(format!("throwaway-{i}"), bytes(1));
+            }
+            assert_eq!(cache.len(), max);
+
+            let wanted: Vec<String> = (0..100).map(|i| format!("wanted-{i}")).collect();
+            let (mut hits, mut asked) = (0, 0);
+            for round in 0..20 {
+                for key in &wanted {
+                    if round >= 10 {
+                        asked += 1;
+                        if cache.get(key.as_str()).is_some() {
+                            hits += 1;
+                        }
+                    }
+                    cache.insert(key.clone(), bytes(1));
+                }
+            }
+            assert_eq!(cache.len(), max);
+            // Each miss evicts one of `max` entries at random, so a wanted
+            // key is rarely the victim; the first-iterated policy scores 0.
+            assert!(
+                hits * 10 >= asked * 9,
+                "max={max}: {hits} of {asked} repeat requests were cached"
+            );
+        }
+    }
+
+    /// Eviction is not biased towards the entries stored last.
+    #[test]
+    fn eviction_spares_no_fixed_set_of_entries() {
+        let max = 64;
+        let mut cache: BoundedCache<String, Bytes> = BoundedCache::new(max, usize::MAX);
+        for i in 0..max {
+            cache.insert(format!("first-{i}"), bytes(1));
+        }
+        for i in 0..max * 20 {
+            cache.insert(format!("later-{i}"), bytes(1));
+        }
+        let survivors = (0..max)
+            .filter(|i| cache.get(format!("first-{i}").as_str()).is_some())
+            .count();
+        assert_eq!(survivors, 0, "the first entries are all displaced in time");
+        assert_eq!((cache.len(), cache.bytes()), (max, cache_bytes(&cache)));
+    }
+
+    fn cache_bytes(cache: &BoundedCache<String, Bytes>) -> usize {
+        cache.map.iter().map(|(k, v)| k.len() + v.len()).sum()
     }
 
     #[test]
