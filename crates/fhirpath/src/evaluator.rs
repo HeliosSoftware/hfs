@@ -2301,9 +2301,17 @@ fn evaluate_literal(literal: &Literal) -> EvaluationResult {
         Literal::DateTime(dt) => EvaluationResult::datetime(dt.original_string().to_string()),
         Literal::Time(t) => EvaluationResult::time(t.original_string().to_string()),
         Literal::Quantity(value, unit) => {
-            // Normalize the unit to canonical form for consistency
-            let normalized_unit = normalize_unit_for_equality(unit);
-            EvaluationResult::quantity(*value, normalized_unit)
+            // `'{day}'` is read as the calendar duration `day` (R4
+            // testStringQuantityDayLiteralToQuantity). Any other unit stays as
+            // written: the braces of a UCUM annotation (`'{tablets}'`) are part
+            // of it, and without them it is not a valid unit.
+            let unbraced = normalize_unit_for_equality(unit);
+            let unit = if crate::ucum::calendar_to_ucum_unit(&unbraced) != unbraced {
+                unbraced
+            } else {
+                unit.clone()
+            };
+            EvaluationResult::quantity(*value, unit)
         }
     }
 }
@@ -7987,6 +7995,33 @@ fn apply_additive(
     Ok(result)
 }
 
+/// `left + right`, or `left - right` when `subtract`, for two Quantities. A
+/// plain number is passed with the unit `'1'`, which is what it converts to.
+///
+/// The operands are brought to one unit first (see
+/// [`crate::ucum::additive_operands`]): the more granular of the two when the
+/// dimensions are the same (`3 'm' - 3 'cm'` is `297 'cm'`), and the other
+/// side's unit when one side is a plain number (`1 'mg' + 1` is `2 'mg'`).
+/// Empty when the units cannot be combined. The result is a System.Quantity.
+fn quantity_additive(
+    val_l: Decimal,
+    unit_l: &str,
+    val_r: Decimal,
+    unit_r: &str,
+    subtract: bool,
+) -> Result<EvaluationResult, EvaluationError> {
+    let Some((val_l, val_r, unit)) = crate::ucum::additive_operands(val_l, unit_l, val_r, unit_r)
+    else {
+        return Ok(EvaluationResult::Empty);
+    };
+    let value = if subtract {
+        dec_sub(val_l, val_r)?
+    } else {
+        dec_add(val_l, val_r)?
+    };
+    Ok(EvaluationResult::quantity(value, unit))
+}
+
 fn apply_additive_unchecked(
     left: &EvaluationResult,
     op: &str,
@@ -8001,14 +8036,27 @@ fn apply_additive_unchecked(
     let right = valueless_element_as_empty(right);
 
     // Arithmetic on a decimal beyond rust_decimal's range (`1e999999999`) would
-    // mean expanding it, so the result is empty (#2716). String concatenation
-    // (`&`) uses the exponent form instead.
+    // mean expanding it, so the result is empty (#2716). `&` is not arithmetic:
+    // it refuses an operand that is not a String, this one included.
     if op != "&"
         && (crate::out_of_range::is_out_of_range(left)
             || crate::out_of_range::is_out_of_range(right))
     {
         return Ok(EvaluationResult::Empty);
     }
+
+    // A FHIR Quantity (or Age, Duration, ...) element adds and subtracts as a
+    // System.Quantity, as it compares: `Observation.value + 1 'kg'`.
+    let as_quantity = |v: &EvaluationResult| match v {
+        EvaluationResult::Object { map, type_info, .. } if op != "&" => {
+            fhir_quantity_from_object(map, type_info.as_ref())
+        }
+        _ => None,
+    };
+    let left_quantity = as_quantity(left);
+    let right_quantity = as_quantity(right);
+    let left = left_quantity.as_ref().unwrap_or(left);
+    let right = right_quantity.as_ref().unwrap_or(right);
 
     match op {
         "+" => {
@@ -8028,71 +8076,28 @@ fn apply_additive_unchecked(
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
                     EvaluationResult::decimal(dec_add(Decimal::from(*l), *r)?)
                 }
-                // Quantity addition (requires comparable units)
+                // Quantity + Quantity, or a Quantity and a plain number (which is a
+                // Quantity with the unit '1'): see `quantity_additive`.
                 (
                     EvaluationResult::Quantity(val_l, unit_l, _, _),
                     EvaluationResult::Quantity(val_r, unit_r, _, _),
-                ) => {
-                    if unit_l == unit_r {
-                        EvaluationResult::quantity(dec_add(*val_l, *val_r)?, unit_l.clone())
-                    } else if crate::ucum::units_are_comparable(unit_l, unit_r) {
-                        // Convert right to left's unit and add
-                        match crate::ucum::convert_units(*val_r, unit_r, unit_l) {
-                            Ok(converted_val_r) => EvaluationResult::quantity(
-                                dec_add(*val_l, converted_val_r)?,
-                                unit_l.clone(),
-                            ),
-                            Err(_) => EvaluationResult::Empty,
-                        }
-                    } else {
-                        // Incompatible units
-                        EvaluationResult::Empty
-                    }
-                }
-                // Quantity + Integer (implicit conversion: Integer becomes Quantity with unit '1')
+                ) => quantity_additive(*val_l, unit_l, *val_r, unit_r, false)?,
                 (
                     EvaluationResult::Quantity(val, unit, _, _),
                     EvaluationResult::Integer(n, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable(unit, "1") {
-                        EvaluationResult::quantity(dec_add(*val, Decimal::from(*n))?, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Integer + Quantity (implicit conversion: Integer becomes Quantity with unit '1')
+                ) => quantity_additive(*val, unit, Decimal::from(*n), "1", false)?,
                 (
                     EvaluationResult::Integer(n, _, _),
                     EvaluationResult::Quantity(val, unit, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable("1", unit) {
-                        EvaluationResult::quantity(Decimal::from(*n) + *val, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Quantity + Decimal (implicit conversion: Decimal becomes Quantity with unit '1')
+                ) => quantity_additive(Decimal::from(*n), "1", *val, unit, false)?,
                 (
                     EvaluationResult::Quantity(val, unit, _, _),
                     EvaluationResult::Decimal(d, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable(unit, "1") {
-                        EvaluationResult::quantity(*val + *d, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Decimal + Quantity (implicit conversion: Decimal becomes Quantity with unit '1')
+                ) => quantity_additive(*val, unit, *d, "1", false)?,
                 (
                     EvaluationResult::Decimal(d, _, _),
                     EvaluationResult::Quantity(val, unit, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable("1", unit) {
-                        EvaluationResult::quantity(*d + *val, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
+                ) => quantity_additive(*d, "1", *val, unit, false)?,
                 // Date/DateTime + Quantity (time duration)
                 (
                     EvaluationResult::Date(date_str, _, _),
@@ -8304,63 +8309,28 @@ fn apply_additive_unchecked(
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
                     EvaluationResult::decimal(dec_sub(Decimal::from(*l), *r)?)
                 }
-                // Quantity subtraction (requires same units) - Added
+                // Quantity - Quantity, or a Quantity and a plain number (which is a
+                // Quantity with the unit '1'): see `quantity_additive`.
                 (
                     EvaluationResult::Quantity(val_l, unit_l, _, _),
                     EvaluationResult::Quantity(val_r, unit_r, _, _),
-                ) => {
-                    if unit_l == unit_r {
-                        EvaluationResult::quantity(dec_sub(*val_l, *val_r)?, unit_l.clone())
-                    } else {
-                        // Incompatible units for now, return empty
-                        // TODO: Implement UCUM conversion if needed
-                        EvaluationResult::Empty
-                    }
-                }
-                // Quantity - Integer (implicit conversion: Integer becomes Quantity with unit '1')
+                ) => quantity_additive(*val_l, unit_l, *val_r, unit_r, true)?,
                 (
                     EvaluationResult::Quantity(val, unit, _, _),
                     EvaluationResult::Integer(n, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable(unit, "1") {
-                        EvaluationResult::quantity(dec_sub(*val, Decimal::from(*n))?, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Integer - Quantity (implicit conversion: Integer becomes Quantity with unit '1')
+                ) => quantity_additive(*val, unit, Decimal::from(*n), "1", true)?,
                 (
                     EvaluationResult::Integer(n, _, _),
                     EvaluationResult::Quantity(val, unit, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable("1", unit) {
-                        EvaluationResult::quantity(Decimal::from(*n) - *val, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Quantity - Decimal (implicit conversion: Decimal becomes Quantity with unit '1')
+                ) => quantity_additive(Decimal::from(*n), "1", *val, unit, true)?,
                 (
                     EvaluationResult::Quantity(val, unit, _, _),
                     EvaluationResult::Decimal(d, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable(unit, "1") {
-                        EvaluationResult::quantity(*val - *d, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Decimal - Quantity (implicit conversion: Decimal becomes Quantity with unit '1')
+                ) => quantity_additive(*val, unit, *d, "1", true)?,
                 (
                     EvaluationResult::Decimal(d, _, _),
                     EvaluationResult::Quantity(val, unit, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable("1", unit) {
-                        EvaluationResult::quantity(*d - *val, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
+                ) => quantity_additive(*d, "1", *val, unit, true)?,
                 // Handle String - Number (attempt conversion, prioritize Integer result if possible)
                 (EvaluationResult::String(s, _, _), EvaluationResult::Integer(i, _, _)) => {
                     // Try parsing string as Integer first
@@ -8501,11 +8471,27 @@ fn apply_additive_unchecked(
                 )));
             }
 
+            // `&` is for strings: nothing converts to a String implicitly, so
+            // an Integer, a Quantity or any other operand is refused, as `+`
+            // refuses `1 + 'a'`. An empty operand is the empty string.
+            for operand in [left, right] {
+                let operand = match operand {
+                    EvaluationResult::Collection { items, .. } if items.len() == 1 => &items[0],
+                    other => other,
+                };
+                if !matches!(
+                    operand,
+                    EvaluationResult::String(..) | EvaluationResult::Empty
+                ) && operand.count() > 0
+                {
+                    return Err(EvaluationError::TypeError(format!(
+                        "Operator '&' requires String operands, found {}",
+                        operand.type_name()
+                    )));
+                }
+            }
+
             // If one of the operands is Empty, to_string_value() will convert it to "".
-            // The multi-item collection check above ensures that if an operand is a collection,
-            // it's not a multi-item collection. Empty collections have count() = 0.
-            // The spec says: "Otherwise, the operator concatenates the string representation of its operands."
-            // This implies that Empty operands should also have their string representation used for concatenation.
             let left_str = left.to_string_value();
             let right_str = right.to_string_value();
 
@@ -9180,8 +9166,10 @@ pub(crate) fn compare_equality(
                     if crate::ucum::units_are_comparable(unit, "1") {
                         EvaluationResult::boolean(*val == Decimal::from(*n))
                     } else {
-                        // Not commensurable: equality is empty (spec: Quantity Equality)
-                        EvaluationResult::Empty
+                        // A number is not a Quantity with a dimension: `1 'mg' = 1`
+                        // is false. (Two Quantities that are not commensurable
+                        // give empty, above.)
+                        EvaluationResult::boolean(false)
                     }
                 }
                 // Integer vs Quantity (implicit conversion: Integer becomes Quantity with unit '1')
@@ -9192,8 +9180,10 @@ pub(crate) fn compare_equality(
                     if crate::ucum::units_are_comparable("1", unit) {
                         EvaluationResult::boolean(Decimal::from(*n) == *val)
                     } else {
-                        // Not commensurable: equality is empty (spec: Quantity Equality)
-                        EvaluationResult::Empty
+                        // A number is not a Quantity with a dimension: `1 'mg' = 1`
+                        // is false. (Two Quantities that are not commensurable
+                        // give empty, above.)
+                        EvaluationResult::boolean(false)
                     }
                 }
                 // Quantity vs Decimal (implicit conversion: Decimal becomes Quantity with unit '1')
@@ -9204,8 +9194,10 @@ pub(crate) fn compare_equality(
                     if crate::ucum::units_are_comparable(unit, "1") {
                         EvaluationResult::boolean(*val == *d)
                     } else {
-                        // Not commensurable: equality is empty (spec: Quantity Equality)
-                        EvaluationResult::Empty
+                        // A number is not a Quantity with a dimension: `1 'mg' = 1`
+                        // is false. (Two Quantities that are not commensurable
+                        // give empty, above.)
+                        EvaluationResult::boolean(false)
                     }
                 }
                 // Decimal vs Quantity (implicit conversion: Decimal becomes Quantity with unit '1')
@@ -9216,8 +9208,10 @@ pub(crate) fn compare_equality(
                     if crate::ucum::units_are_comparable("1", unit) {
                         EvaluationResult::boolean(*d == *val)
                     } else {
-                        // Not commensurable: equality is empty (spec: Quantity Equality)
-                        EvaluationResult::Empty
+                        // A number is not a Quantity with a dimension: `1 'mg' = 1`
+                        // is false. (Two Quantities that are not commensurable
+                        // give empty, above.)
+                        EvaluationResult::boolean(false)
                     }
                 }
                 // Date vs Time comparison - these are different types that can never be equal
