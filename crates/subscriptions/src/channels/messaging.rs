@@ -207,6 +207,9 @@ impl MessagingChannel {
             if let Some(reason) = check_endpoint_host(endpoint) {
                 return Ok(DispatchResult::PermanentError(reason));
             }
+            if let Some(reason) = egress::check_endpoint_resolution(endpoint).await {
+                return Ok(DispatchResult::PermanentError(reason));
+            }
         }
 
         // Wrap the prebuilt notification bundle as a message bundle.
@@ -942,5 +945,61 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(result, DispatchResult::Success));
+    }
+
+    /// The server's bearer token goes to a credential host without the
+    /// Subscription's forwarding and rewrite headers beside it.
+    #[tokio::test]
+    async fn forwarding_and_rewrite_headers_do_not_travel_with_the_outbound_bearer() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let channel = channel_with_bearer("outbound-token")
+            .with_credential_hosts([server.address().to_string()]);
+        let mut sub = test_subscription(
+            &format!("{}/any/path", server.uri()),
+            PayloadContent::IdOnly,
+        );
+        sub.channel.headers = vec![
+            "Forwarded: for=127.0.0.1;host=internal-admin.example".to_string(),
+            "X-Forwarded-Host: internal-admin.example".to_string(),
+            "X-Forwarded-For: 127.0.0.1".to_string(),
+            "X-Real-IP: 127.0.0.1".to_string(),
+            "X-Original-URL: /admin".to_string(),
+            "X-Rewrite-URL: /admin".to_string(),
+            "X-HTTP-Method-Override: DELETE".to_string(),
+            "X-Method-Override: DELETE".to_string(),
+            "X-HTTP-Method: DELETE".to_string(),
+            "X-Correlation-Id: abc".to_string(),
+        ];
+        let result = channel
+            .dispatch(&sub, &handshake_bundle(&sub))
+            .await
+            .unwrap();
+        assert!(matches!(result, DispatchResult::Success), "{result:?}");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        for name in [
+            "forwarded",
+            "x-forwarded-host",
+            "x-forwarded-for",
+            "x-real-ip",
+            "x-original-url",
+            "x-rewrite-url",
+            "x-http-method-override",
+            "x-method-override",
+            "x-http-method",
+        ] {
+            assert!(requests[0].headers.get(name).is_none(), "{name}");
+        }
+        assert_eq!(
+            requests[0].headers.get("authorization").unwrap(),
+            "Bearer outbound-token"
+        );
+        assert_eq!(requests[0].headers.get("x-correlation-id").unwrap(), "abc");
     }
 }

@@ -68,7 +68,7 @@ def group_by_branch(runs, current_branch, exclude_id, max_branches):
 def fetch(repo, workflow, exclude_id, current_branch, out_dir, per_branch=10, max_branches=8,
           time_budget=240, clock=time.monotonic, data_fn=None):
     """Download what fits in the time budget; returns a summary dict. Never raises."""
-    data_fn = data_fn or (lambda run, d: history.fetch_data(repo, run, d, legacy=False))
+    data_fn = data_fn or (lambda run, d: history.fetch_data(repo, run, d))
     t0, manifest = clock(), {}
     summary = {"branches": {}, "skipped": 0, "listed": 0, "over_budget": False}
     try:
