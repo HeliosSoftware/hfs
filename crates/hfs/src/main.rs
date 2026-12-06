@@ -1823,6 +1823,7 @@ fn mount_ui(
         moving_secs: u32::try_from(config.dashboard_refresh_secs).unwrap_or(u32::MAX),
         settled_secs: u32::try_from(config.dashboard_idle_refresh_secs).unwrap_or(u32::MAX),
     });
+    helios_ui::set_request_timeout(std::time::Duration::from_secs(config.request_timeout));
     helios_ui::mount_with_body_limit_and_tenant_routing(
         app,
         env!("CARGO_PKG_VERSION"),
@@ -3584,6 +3585,11 @@ async fn build_bulk_submit(
             "$bulk-submit fetches from any public origin a submitter names; list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS to confine it"
         );
     }
+    if trusted_providers.names_are_resolved_by_a_proxy() {
+        tracing::warn!(
+            "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: $bulk-submit requests go through that proxy, which resolves the host names. A name that resolves here only to loopback, private or link-local addresses is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS or have the proxy refuse internal destinations"
+        );
+    }
     // Which tenants may have HFS present its outbound identity at which
     // provider (HFS_BULK_SUBMIT_PROVIDER_TENANTS); empty maps none.
     let provider_tenants =
@@ -3595,9 +3601,12 @@ async fn build_bulk_submit(
                 "HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY are set but HFS_BULK_SUBMIT_PROVIDER_TENANTS maps no Data Provider to a tenant: every $bulk-submit kick-off that names an oauthMetadataUrl is refused with 403 until it does (origin=tenant1|tenant2, comma-separated)"
             );
         }
-        if !AuthConfig::from_env().enabled {
+        let auth_enabled = AuthConfig::from_env().enabled;
+        cfg.check_outbound_oauth_auth(auth_enabled)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if !auth_enabled {
             tracing::warn!(
-                "authentication is disabled and $bulk-submit outbound OAuth is configured: any caller can kick off a submission for a tenant mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's providers with its client identity"
+                "HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH is set: authentication is disabled and $bulk-submit outbound OAuth is configured, so any caller can kick off a submission for a tenant mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's providers with its client identity (local development and CI only)"
             );
         }
     } else if !provider_tenants.is_empty() {

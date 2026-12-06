@@ -377,6 +377,91 @@ mod tests {
         assert_eq!(group["element"].as_array().unwrap().len(), 2, "{group}");
     }
 
+    /// A chain of `len` codes `n0` ← `n1` ← … in its own code system, with
+    /// the `$closure` request that lists every one of them.
+    fn chain_app(len: usize) -> (Router, Value) {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        {
+            let conn = backend.pool().get().unwrap();
+            conn.execute_batch(
+                "INSERT INTO code_systems
+                     (id, url, version, name, status, content, created_at, updated_at)
+                 VALUES ('chain', 'http://example.org/chain', '1.0', 'Chain',
+                         'active', 'complete', '2024-01-01', '2024-01-01');",
+            )
+            .unwrap();
+            for i in 0..len {
+                conn.execute(
+                    "INSERT INTO concepts (system_id, code, display) VALUES ('chain', ?1, ?1)",
+                    rusqlite::params![format!("n{i}")],
+                )
+                .unwrap();
+            }
+            for i in 1..len {
+                conn.execute(
+                    "INSERT INTO concept_hierarchy (system_id, parent_code, child_code)
+                     VALUES ('chain', ?1, ?2)",
+                    rusqlite::params![format!("n{}", i - 1), format!("n{i}")],
+                )
+                .unwrap();
+            }
+        }
+        let app = Router::new()
+            .route(
+                "/ConceptMap/$closure",
+                post(closure_handler::<SqliteTerminologyBackend>),
+            )
+            .with_state(AppState::new(backend));
+        let mut parameter = vec![json!({"name": "name", "valueString": "chain"})];
+        parameter
+            .extend((0..len).map(|i| concept_param("http://example.org/chain", &format!("n{i}"))));
+        (
+            app,
+            json!({"resourceType": "Parameters", "parameter": parameter}),
+        )
+    }
+
+    /// The shortest chain whose closure holds more targets than the answer
+    /// may: a chain of `n` codes has `n·(n−1)/2` ancestor/descendant pairs.
+    fn shortest_chain_past_the_target_limit() -> usize {
+        let limit = crate::backends::closure::MAX_CLOSURE_TARGETS;
+        (2usize..)
+            .find(|n| n * (n - 1) / 2 > limit)
+            .expect("some chain is long enough")
+    }
+
+    /// A hierarchy in which the input codes are all related is refused once
+    /// its pairs pass the answer's bound, well inside the concept cap.
+    #[tokio::test]
+    async fn closure_past_the_target_limit_is_too_costly() {
+        let len = shortest_chain_past_the_target_limit();
+        assert!(len <= MAX_CLOSURE_CONCEPTS, "{len}");
+        let (app, body) = chain_app(len);
+        let resp = post_json(app, "/ConceptMap/$closure", body).await;
+        assert_eq!(resp.status(), 422);
+        let json = body_json(resp).await;
+        assert_eq!(json["resourceType"], "OperationOutcome", "{json}");
+        assert_eq!(json["issue"][0]["code"], "too-costly", "{json}");
+    }
+
+    /// One code fewer and the same hierarchy is answered in full.
+    #[tokio::test]
+    async fn closure_within_the_target_limit_is_served_in_full() {
+        let len = shortest_chain_past_the_target_limit() - 1;
+        let (app, body) = chain_app(len);
+        let resp = post_json(app, "/ConceptMap/$closure", body).await;
+        assert_eq!(resp.status(), 200);
+        let json = body_json(resp).await;
+        let elements = json["parameter"][0]["resource"]["group"][0]["element"]
+            .as_array()
+            .unwrap();
+        let targets: usize = elements
+            .iter()
+            .map(|element| element["target"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(targets, len * (len - 1) / 2);
+    }
+
     /// A code sent twice is one element with its targets listed once.
     #[tokio::test]
     async fn closure_repeated_codes_are_paired_once() {
