@@ -565,3 +565,54 @@ fn valueless_primitive_deserialized_from_fhir_json_is_empty() {
         EvaluationResult::integer(5)
     );
 }
+
+/// Complex-value equality over `patient-equality.json` from the upstream
+/// conformance suite: a `_family` / `_given` extension is part of the child, and
+/// `intersect()` / `exclude()` / `~` compare names as complex values (#3448).
+#[test]
+fn complex_equality_sees_primitive_extensions_from_json() {
+    let patient: r4::Patient =
+        serde_json::from_str(include_str!("data/r4/input/patient-equality.json")).unwrap();
+    let ctx = ctx_with_patient(patient);
+
+    for (expression, expected) in [
+        ("Patient.name[1] = Patient.name[2]", true),
+        ("Patient.name[1] = Patient.name[8]", false),
+        ("Patient.name[8] = Patient.name[1]", false),
+        ("Patient.name[8] = Patient.name[8]", true),
+        ("Patient.name[1] = Patient.name[12]", false),
+        ("Patient.name[1] ~ Patient.name[12]", true),
+        ("Patient.name[1] ~ Patient.name[8]", false),
+        ("Patient.name[0] ~ Patient.name[1]", false),
+        ("Patient.name[6] ~ Patient.name[7]", false),
+        ("Patient.name[1] !~ Patient.name[0]", true),
+    ] {
+        assert_eq!(
+            eval(expression, &ctx),
+            EvaluationResult::boolean(expected),
+            "{expression}"
+        );
+    }
+
+    for (expression, expected) in [
+        ("Patient.name.take(2).intersect(Patient.name[1]).count()", 1),
+        ("Patient.name.take(2).intersect(Patient.name[0]).count()", 1),
+        ("Patient.name.take(2).exclude(Patient.name[0]).count()", 1),
+        ("Patient.name.take(2).exclude(Patient.name[1]).count()", 1),
+        (
+            "Patient.name.skip(1).take(8).intersect(Patient.name[1]).count()",
+            1,
+        ),
+        (
+            "Patient.name.skip(1).take(8).exclude(Patient.name[1]).count()",
+            5,
+        ),
+        ("Patient.name[1].union(Patient.name[8]).count()", 2),
+    ] {
+        assert_eq!(
+            eval(expression, &ctx),
+            EvaluationResult::integer(expected),
+            "{expression}"
+        );
+    }
+}
