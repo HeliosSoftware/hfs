@@ -527,6 +527,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` | *(none)* | Comma-separated origins (`scheme://host[:port]`) trusted as Data Providers. Unset, `$bulk-submit` fetches from any public origin the submitter names (see `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`), a file-retrieval token is sent only to the origin of the token endpoint that issued it, and the HTTP status, transport error or body detail (a manifest parse error, a failed decryption, a body above its ceiling) of a failed fetch stays in the server log rather than in the submitter's error artifact. A body that is not a JSON object with an `output` array is not a manifest and fails the manifest instead of completing it empty. Set, the `manifestUrl`, the `oauthMetadataUrl`, the token endpoint it names, every manifest output URL and every redirect must be at listed origins (the token endpoint's own origin always qualifies as a token destination); a kick-off naming another origin is refused with `400`, and fetch failures then carry their detail. An entry with a path, query or fragment fails startup. The web UI's Import page presents the server's bulk-submit client assertion only to token endpoints at listed origins; unset, its backend-services authentication is refused. |
 | `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS` | `false` | With no `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` listed, lets `$bulk-submit` reach loopback, private, link-local and shared addresses. Off, a kick-off naming such an address literally is `400`, and a fetch whose host resolves only to such addresses fails. For local development and CI fixtures; list an internal provider's origin in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` instead. No effect when that list is set. |
 | `HFS_BULK_SUBMIT_PROVIDER_TENANTS` | *(none)* | Comma-separated `location=tenant1|tenant2` entries: the Data Provider locations each tenant may have HFS fetch from with its outbound client identity. A location is an origin (`scheme://host[:port]`), or an origin and a path prefix (`https://ehr.example/org-a`, matched by whole path segments) when several providers share one origin. The `oauthMetadataUrl`, the token endpoint it names, the `manifestUrl` and every manifest output URL must each be at a location mapped to the submission's tenant, so a provider whose authorization server and data are at different locations is listed under each, and a mapping to an authorization server that several providers share grants nothing at their data locations. With `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set, a kick-off naming an `oauthMetadataUrl` is refused with `403` when that URL or the `manifestUrl` is not at a location mapped to its tenant, and the worker refuses the token request the same way for each URL it fetches; unset maps no provider, so every such kick-off is refused (**breaking change**, see below). Tokens are cached per tenant. An entry that is not `location=tenant`, or whose location has a query, a fragment or a percent-encoded slash, fails startup. No effect without outbound OAuth. |
+| `HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH` | `false` | Lets the outbound client identity be used while authentication is disabled (`HFS_AUTH_ENABLED`). Off, a server with `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set and authentication disabled refuses to start (**breaking change**, see below): the tenant of a request is then whatever the caller sends, so `HFS_BULK_SUBMIT_PROVIDER_TENANTS` confines nothing. On, the server starts and logs a warning. For local development and CI only. No effect with authentication enabled or without outbound OAuth. |
 | `HFS_BULK_SUBMIT_DECRYPTION_KEY` | *(none)* | P-256/P-384 private key(s) for `ECDH-ES*` JWE key management — PEM (PKCS#8/SEC1) or a JWK / JWK Set. |
 
 ##### `$bulk-submit` indexing mode per storage backend
@@ -576,8 +577,23 @@ and the entry to add. The worker checks again when it asks for a token, for the
 metadata URL and for the token endpoint that the metadata names, so a
 submission queued before the mapping changed is refused too, with a
 manifest-level error. A token is cached per tenant, never shared between
-tenants. With authentication disabled any caller can kick off a submission for
-a mapped tenant, and the server logs a warning at startup.
+tenants.
+
+**Breaking change (outbound OAuth without authentication).** With
+authentication disabled the tenant of a request is whatever the caller sends,
+so any caller could kick off a submission for a mapped tenant, have HFS fetch
+from that tenant's Data Providers with its client identity, and read the
+result. A server with `HFS_BULK_SUBMIT_CLIENT_ID` and
+`HFS_BULK_SUBMIT_PRIVATE_KEY` set and authentication disabled therefore
+refuses to start, with an error naming the three ways out: enable
+authentication, unset the outbound identity, or accept the exposure for local
+development and CI:
+
+```bash
+HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH=true
+```
+
+With the opt-in set the server starts and logs a warning.
 
 The mapping covers where the data is fetched from as well as where the token is
 obtained. An authorization server often issues tokens for more than one
@@ -790,6 +806,8 @@ which subject failed without parsing the message.
 | `HFS_EXPORT_PRESIGN_TTL_SECS` | `86400` | Pre-signed download-URL lifetime for the `s3` sink, seconds (spec requires ≥ 24h). Each URL is capped at the job's remaining `HFS_EXPORT_OUTPUT_TTL` retention (never below 60 s), so a late poll does not hand out a URL that outlives the object. |
 | `HFS_EXPORT_MAX_CONCURRENCY` | `4` | Maximum concurrent export jobs. |
 | `HFS_EXPORT_MAX_JOBS_PER_TENANT` | `8` | Maximum export jobs one tenant may have queued or running at once (must be ≥ 1). A job counts from kick-off until its worker ends, so a job cancelled while it waits for an `HFS_EXPORT_MAX_CONCURRENCY` slot counts until its turn comes. Beyond it `$sql-export` answers `429 Too Many Requests` with `Retry-After: 5`. |
+| `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT` | one less than `HFS_EXPORT_MAX_CONCURRENCY`, at least `1` | Maximum export jobs one tenant runs at once (must be ≥ 1). Its further jobs stay queued without taking an `HFS_EXPORT_MAX_CONCURRENCY` slot, so with the default one tenant cannot hold every slot. A single-tenant deployment can set it to `HFS_EXPORT_MAX_CONCURRENCY` to use them all. |
+| `HFS_EXPORT_VIEW_TIMEOUT_SECS` | `3600` | Time limit, seconds, for the ViewDefinition subjects of one export job together, counted from when the job starts running (time spent queued does not count). A job past it fails, its result URL answers `504` with code `timeout`, its partial shards are deleted and its slot is freed. `0` disables the limit. SQL Query subjects are bounded by `HFS_SOF_SQLQUERY_TIMEOUT_SECS` instead. |
 | `HFS_EXPORT_SHARD_ROWS` | `500000` | Target rows per output shard; larger result sets are split across files. A ViewDefinition subject's rows are encoded as they arrive and written as each shard fills, so it holds at most one encoded shard in memory (the buffer can briefly reach about twice that while it grows by doubling). With `0` the whole output is one shard and stays in memory. A running view job keeps its row stream, and the storage connection or cursor behind it, open while it writes each shard, so keep `HFS_EXPORT_MAX_CONCURRENCY` below the storage connection pool size. |
 | `HFS_EXPORT_CONTROLLER` | `memory` | Job-controller backend (`memory`, in-process; `kafka`/`sqs` reserved for future use). |
 | `HFS_EXPORT_OUTPUT_TTL` | `86400` | Retention for a finished job's output and bookkeeping, seconds. After this the cleanup reaper deletes the shards and drops the job, so later polls/downloads return `404`; a failed delete is retried on the next sweep. Aligns with the manifest's advertised 24h `Expires`. |
@@ -822,6 +840,11 @@ checkpoint (before each subject, before each shard, and every 4096 rows it
 reads) and frees its slot. A SQL statement that is already executing is not
 interrupted; `HFS_SOF_SQLQUERY_TIMEOUT_SECS` bounds it. A mid-run failure also
 deletes the partial shards.
+
+A job nobody cancels does not run for ever: its ViewDefinition subjects have
+`HFS_EXPORT_VIEW_TIMEOUT_SECS` between them, after which the job fails with a
+`504` `timeout`. One tenant runs at most `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT`
+jobs at once, so its jobs leave a slot for other tenants.
 
 The reaper reclaims every finished job (completed, failed or cancelled) once it
 ages past `HFS_EXPORT_OUTPUT_TTL`. If deleting a job's output fails, the job
