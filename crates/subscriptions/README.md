@@ -201,11 +201,16 @@ The email channel is enabled only when `HFS_SUBSCRIPTION_SMTP_HOST` and `HFS_SUB
 | `HFS_SUBSCRIPTION_SMTP_USERNAME` | (none) | SMTP auth username. |
 | `HFS_SUBSCRIPTION_SMTP_PASSWORD` | (none) | SMTP auth password. |
 | `HFS_SUBSCRIPTION_SMTP_ENCRYPTION` | `starttls` | `none` \| `starttls` \| `tls`. |
-| `HFS_SUBSCRIPTION_SMTP_FROM` | (unset → email disabled) | Default `From:` mailbox (RFC 5322). |
+| `HFS_SUBSCRIPTION_SMTP_FROM` | (unset → email disabled) | `From:` mailbox (RFC 5322) of every notification, and the SMTP envelope sender. |
+| `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE` | `false` | `true` or `1` lets a Subscription's `From` header replace the visible `From:`. Off, a Subscription carrying a `From` header is not registered. |
 | `HFS_SUBSCRIPTION_SMTP_DEFAULT_SUBJECT` | built-in template | Default `Subject:` template. Supports `{notification-type}`, `{topic-url}`, `{event-number}`. |
 | `HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS` | `30` | Per-send timeout. |
 
-Subscription `header` entries (R4 backport `channel.header`, native `Subscription.parameter`) named `Subject`, `From`, `Reply-To`, and `Cc` override the server defaults on a per-subscription basis. Subscriptions requesting `content=full-resource` over an `HFS_SUBSCRIPTION_SMTP_ENCRYPTION=none` transport are rejected at dispatch time (analogous to the HTTPS requirement on the rest-hook channel).
+Subscription `header` entries (R4 backport `channel.header`, native `Subscription.parameter`) named `Subject`, `Reply-To`, and `Cc` override the server defaults on a per-subscription basis.
+
+The visible `From:` is the operator's: by default it is always `HFS_SUBSCRIPTION_SMTP_FROM`, and the engine refuses to register an email Subscription that carries a `From` header entry (`invalid subscription resource`, logged as `Failed to register subscription`), on a write and at startup alike, so whoever can write a Subscription cannot make the server's mail display as coming from another mailbox. Such a Subscription sends no mail until the entry is removed. Set `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE=true` to accept `From` entries; the override then sets the visible `From:` only, while the envelope sender and the `Sender:` header stay the configured address. Only enable it when every client allowed to write Subscriptions is trusted to choose the sender.
+
+Subscriptions requesting `content=full-resource` over an `HFS_SUBSCRIPTION_SMTP_ENCRYPTION=none` transport are rejected at dispatch time (analogous to the HTTPS requirement on the rest-hook channel).
 
 ### FHIR Messaging channel
 
@@ -227,9 +232,11 @@ A Subscription's endpoint is written by whoever can write the resource, so rest-
 - A DNS name is checked when it is resolved: if it resolves only to such addresses (`localhost`, an internal record) the delivery is refused, and the connection is made to the address that was checked.
 - Redirects are never followed. A `3xx` answer is a permanent delivery error, so the Subscription's headers are not re-sent to a host the endpoint did not name. Register the final URL.
 
-`HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true` lifts the first two rules for local development and CI. Deliveries made through an HTTP proxy are resolved by the proxy and are outside these checks.
+`HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true` lifts the first two rules for local development and CI.
 
-Some Subscription headers are never sent on a rest-hook or FHIR Messaging delivery, because they would change which backend answers or how the request is framed: `Host`, `Content-Length`, `Transfer-Encoding`, the hop-by-hop headers `Connection`, `Keep-Alive`, `TE`, `Trailer` and `Upgrade`, and any `Proxy-*` header. Each one is skipped with a `warn` log and the delivery goes ahead without it. Credentials such as `Authorization` and API-key headers are sent as written.
+When `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set, deliveries go through that proxy and the proxy resolves the endpoint's name. HFS then resolves the name itself before each delivery and refuses it when it resolves only to such addresses, but it cannot check what the proxy resolves: a name only the proxy can resolve, or one that answers differently the second time, is the proxy's to refuse, and startup logs a `warn` saying so. The proxy's own host may be on a private address.
+
+Some Subscription headers are never sent on a rest-hook or FHIR Messaging delivery, because they would change which backend answers or how the request is framed: `Host`, `Content-Length`, `Transfer-Encoding`, the hop-by-hop headers `Connection`, `Keep-Alive`, `TE`, `Trailer` and `Upgrade`, any `Proxy-*` header, and the forwarding and rewrite headers a proxy or framework in front of the receiver may trust: `Forwarded`, any `X-Forwarded-*` header, `X-Real-IP`, `X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method-Override`, `X-Method-Override` and `X-HTTP-Method`. Each one is skipped with a `warn` log and the delivery goes ahead without it. Credentials such as `Authorization` and API-key headers are sent as written.
 
 A channel may carry at most 64 headers; a Subscription with more is not registered. A delivery that panics counts as a failed delivery and the notifications queued behind it are dropped, and a handshake that panics sets the Subscription to `error`. Both are counted in the dispatch snapshot (`panicked_deliveries`, `panicked_activations`).
 
