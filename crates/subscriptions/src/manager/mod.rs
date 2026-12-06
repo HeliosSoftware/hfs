@@ -451,6 +451,9 @@ pub struct SubscriptionManager {
 
     /// Events remembered per subscription for `$events` (0 disables).
     event_history_size: usize,
+
+    /// Whether an email Subscription may carry a `From` header.
+    email_from_override_allowed: bool,
 }
 
 impl SubscriptionManager {
@@ -464,7 +467,16 @@ impl SubscriptionManager {
             topic_registry,
             supported_channels,
             event_history_size: DEFAULT_EVENT_HISTORY_SIZE,
+            email_from_override_allowed: false,
         }
+    }
+
+    /// Sets whether an email Subscription may carry a `From` header. Off by
+    /// default: such a Subscription is refused at registration, because the
+    /// visible sender of the server's mail is the operator's choice.
+    pub fn with_email_from_override_allowed(mut self, allowed: bool) -> Self {
+        self.email_from_override_allowed = allowed;
+        self
     }
 
     /// Sets how many recent events are remembered per subscription (0 disables).
@@ -555,6 +567,15 @@ impl SubscriptionManager {
                         message: "email endpoint must be a non-empty mailto: URI".to_string(),
                     });
                 }
+            }
+            if !self.email_from_override_allowed
+                && crate::channels::email::has_from_override(&channel.headers)
+            {
+                return Err(SubscriptionError::InvalidSubscription {
+                    message: "email channel does not accept a From header: the sender address \
+                              is set by the server"
+                        .to_string(),
+                });
             }
         }
 
@@ -1778,6 +1799,96 @@ pub(crate) mod tests {
             result,
             Err(SubscriptionError::InvalidEndpoint { .. })
         ));
+    }
+
+    fn email_subscription_with_headers(headers: &[(&str, &str)]) -> serde_json::Value {
+        let mut resource = build_subscription_json(
+            "http://example.org/topic/encounter-start",
+            "email",
+            Some("mailto:nurse@example.com"),
+        );
+        #[cfg(feature = "R4")]
+        {
+            resource["channel"]["header"] = json!(
+                headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        #[cfg(not(feature = "R4"))]
+        {
+            resource["parameter"] = json!(
+                headers
+                    .iter()
+                    .map(|(name, value)| json!({ "name": name, "value": value }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        resource
+    }
+
+    #[test]
+    fn an_email_subscription_with_a_from_header_is_refused_by_default() {
+        let manager =
+            SubscriptionManager::new(create_test_registry("t1"), vec!["email".to_string()]);
+
+        for name in ["From", "from", "FROM"] {
+            let resource = email_subscription_with_headers(&[
+                ("Subject", "Lab result"),
+                (name, "\"Chief Medical Officer\" <cmo@example.com>"),
+            ]);
+            let result = manager.register("t1", "s1", &resource, FhirVersion::default());
+            assert!(
+                matches!(result, Err(SubscriptionError::InvalidSubscription { ref message }) if message.contains("From header")),
+                "{name}: {result:?}"
+            );
+        }
+        assert!(manager.get_subscription("t1", "s1").is_none());
+    }
+
+    #[test]
+    fn an_email_subscription_without_a_from_header_is_registered() {
+        let manager =
+            SubscriptionManager::new(create_test_registry("t1"), vec!["email".to_string()]);
+
+        let resource = email_subscription_with_headers(&[
+            ("Subject", "Lab result"),
+            ("Reply-To", "lab@example.com"),
+        ]);
+        let result = manager.register("t1", "s1", &resource, FhirVersion::default());
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn an_email_subscription_with_a_from_header_is_registered_when_allowed() {
+        let manager =
+            SubscriptionManager::new(create_test_registry("t1"), vec!["email".to_string()])
+                .with_email_from_override_allowed(true);
+
+        let resource = email_subscription_with_headers(&[("From", "lab@example.com")]);
+        let result = manager.register("t1", "s1", &resource, FhirVersion::default());
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn a_from_header_on_another_channel_is_not_refused() {
+        let manager =
+            SubscriptionManager::new(create_test_registry("t1"), vec!["rest-hook".to_string()]);
+
+        let mut resource = email_subscription_with_headers(&[("From", "lab@example.com")]);
+        #[cfg(feature = "R4")]
+        {
+            resource["channel"]["type"] = json!("rest-hook");
+            resource["channel"]["endpoint"] = json!("https://example.org/hook");
+        }
+        #[cfg(not(feature = "R4"))]
+        {
+            resource["channelType"] = json!({ "code": "rest-hook" });
+            resource["endpoint"] = json!("https://example.org/hook");
+        }
+        let result = manager.register("t1", "s1", &resource, FhirVersion::default());
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[cfg(feature = "R4")]

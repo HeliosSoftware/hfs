@@ -179,6 +179,13 @@ pub struct TransactionOptions {
     /// never mislead about one. The caller owns rebuilding the index
     /// afterwards (`$reindex` / [`crate::search::ReindexOperation`]).
     pub defer_search_indexing: bool,
+    /// Skip keeping the stored copies of ViewDefinitions ("materialized
+    /// views") current for the resources written in this transaction, and
+    /// mark the views of the written resource types for a rebuild instead
+    /// (bulk loads). Until that rebuild, SQL Queries compile those views
+    /// live, so they never read a copy that misses these writes. Only the
+    /// PostgreSQL backend keeps such copies; others ignore this.
+    pub defer_stored_views: bool,
 }
 
 impl TransactionOptions {
@@ -221,6 +228,12 @@ impl TransactionOptions {
     /// Defers search-index and full-text writes to a later reindex (#903).
     pub fn defer_search_indexing(mut self, defer: bool) -> Self {
         self.defer_search_indexing = defer;
+        self
+    }
+
+    /// Defers stored-view maintenance to a rebuild after the load.
+    pub fn defer_stored_views(mut self, defer: bool) -> Self {
+        self.defer_stored_views = defer;
         self
     }
 }
