@@ -32,8 +32,8 @@ use serde_json::{Map, Value};
 use tracing::debug;
 
 use crate::core::sof_runner::{
-    ROW_BATCH_SIZE, RowStream, SofError, SofRunner, ViewFilters, ViewRow, row_batch_channel,
-    row_stream, watch_row_producer,
+    ROW_BATCH_SIZE, ResolveGrant, RowStream, SofError, SofRunner, ViewFilters, ViewRow,
+    row_batch_channel, row_stream, watch_row_producer,
 };
 use crate::sof::reference_resolver::{StorageReferenceResolver, collect_missing_references};
 use crate::tenant::TenantContext;
@@ -346,8 +346,14 @@ fn row_to_view_row(columns: &[String], values: &[Option<Value>]) -> ViewRow {
 ///
 /// Called from the async scan task once per batch, before sending to the
 /// blocking engine task. When `resolver` is `None` this is a no-op.
+///
+/// With a `grant`, only references to a resource type it permits reach the
+/// resolver. The others are dropped before any read and before the resolver's
+/// fan-out cap is applied, so they stay unresolved as a reference to a
+/// missing resource does.
 async fn resolve_batch_external(
     resolver: &Option<Arc<dyn StorageReferenceResolver>>,
+    grant: Option<&ResolveGrant>,
     tenant: &TenantContext,
     fhir_version: FhirVersion,
     resources: &[Value],
@@ -355,7 +361,10 @@ async fn resolve_batch_external(
     let Some(r) = resolver else {
         return Ok(Vec::new());
     };
-    let refs = collect_missing_references(resources);
+    let mut refs = collect_missing_references(resources);
+    if let Some(grant) = grant {
+        refs.retain(|(resource_type, _)| grant.permits(resource_type));
+    }
     if refs.is_empty() {
         return Ok(Vec::new());
     }
@@ -449,6 +458,7 @@ impl SofRunner for InProcessSofRunner {
         let limit = filters.limit;
         let version = run_version;
         let since = filters.since;
+        let resolve_grant = filters.resolve_grant;
         let tenant_owned = tenant.clone();
         let resolver = if uses_resolve {
             self.resolver.clone()
@@ -511,16 +521,21 @@ impl SofRunner for InProcessSofRunner {
                 batch.push(resource);
 
                 if batch.len() >= batch_target {
-                    let external =
-                        match resolve_batch_external(&resolver, &tenant_owned, version, &batch)
-                            .await
-                        {
-                            Ok(external) => external,
-                            Err(e) => {
-                                let _ = res_tx.send(Err(e)).await;
-                                return;
-                            }
-                        };
+                    let external = match resolve_batch_external(
+                        &resolver,
+                        resolve_grant.as_ref(),
+                        &tenant_owned,
+                        version,
+                        &batch,
+                    )
+                    .await
+                    {
+                        Ok(external) => external,
+                        Err(e) => {
+                            let _ = res_tx.send(Err(e)).await;
+                            return;
+                        }
+                    };
                     if res_tx
                         .send(Ok((std::mem::take(&mut batch), external)))
                         .await
@@ -533,9 +548,15 @@ impl SofRunner for InProcessSofRunner {
             }
 
             if !batch.is_empty() {
-                let item = resolve_batch_external(&resolver, &tenant_owned, version, &batch)
-                    .await
-                    .map(|external| (batch, external));
+                let item = resolve_batch_external(
+                    &resolver,
+                    resolve_grant.as_ref(),
+                    &tenant_owned,
+                    version,
+                    &batch,
+                )
+                .await
+                .map(|external| (batch, external));
                 let _ = res_tx.send(item).await;
             }
         });
@@ -948,8 +969,16 @@ mod tests {
     }
 
     async fn collect_rows(runner: &InProcessSofRunner) -> Vec<Value> {
+        collect_view_rows(runner, resolve_view(), ViewFilters::default()).await
+    }
+
+    async fn collect_view_rows(
+        runner: &InProcessSofRunner,
+        view: Value,
+        filters: ViewFilters,
+    ) -> Vec<Value> {
         let mut stream = runner
-            .run_view(&tenant(), resolve_view(), ViewFilters::default())
+            .run_view(&tenant(), view, filters)
             .await
             .expect("run_view");
         let mut rows = Vec::new();
@@ -957,6 +986,160 @@ mod tests {
             rows.push(row.expect("row"));
         }
         rows
+    }
+
+    /// The `(type, id)` references a [`RecordingResolver`] was asked for.
+    type AskedReferences = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// A resolver that serves a fixed pool and records every reference the
+    /// runner asks it for.
+    struct RecordingResolver {
+        inner: StaticResolver,
+        asked: AskedReferences,
+    }
+
+    #[async_trait]
+    impl StorageReferenceResolver for RecordingResolver {
+        async fn resolve(
+            &self,
+            tenant: &TenantContext,
+            fhir_version: FhirVersion,
+            refs: &[(String, String)],
+        ) -> Result<Vec<Value>, SofError> {
+            self.asked.lock().unwrap().extend(refs.iter().cloned());
+            self.inner.resolve(tenant, fhir_version, refs).await
+        }
+    }
+
+    /// An Observation that references a Patient and a Practitioner, neither
+    /// of them in the scanned set.
+    fn observation_with_performer() -> Value {
+        json!({
+            "resourceType": "Observation",
+            "id": "o1",
+            "status": "final",
+            "code": {"text": "test"},
+            "subject": {"reference": "Patient/123"},
+            "performer": [{"reference": "Practitioner/p1"}]
+        })
+    }
+
+    fn practitioner() -> Value {
+        json!({
+            "resourceType": "Practitioner",
+            "id": "p1",
+            "name": [{"family": "Jones"}]
+        })
+    }
+
+    /// A view that dereferences both references of
+    /// [`observation_with_performer`].
+    fn two_reference_view() -> Value {
+        json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "obs_id", "path": "id"},
+                {"name": "patient_family",
+                 "path": "subject.resolve().ofType(Patient).name.family.first()"},
+                {"name": "performer_family",
+                 "path": "performer.resolve().ofType(Practitioner).name.family.first()"}
+            ]}]
+        })
+    }
+
+    /// A runner over [`observation_with_performer`] whose resolver holds both
+    /// referenced resources, and the references that resolver was asked for.
+    fn two_reference_runner() -> (InProcessSofRunner, AskedReferences) {
+        let asked = AskedReferences::default();
+        let runner = InProcessSofRunner::new(
+            StaticScan::of(vec![observation_with_performer()]),
+            FhirVersion::R4,
+            "test",
+        )
+        .with_reference_resolver(Arc::new(RecordingResolver {
+            inner: StaticResolver {
+                pool: vec![patient(), practitioner()],
+            },
+            asked: Arc::clone(&asked),
+        }));
+        (runner, asked)
+    }
+
+    fn granting(types: &'static [&'static str]) -> ViewFilters {
+        ViewFilters {
+            resolve_grant: Some(ResolveGrant::new(move |resource_type| {
+                types.contains(&resource_type)
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// A run with a resolve grant reads through `resolve()` only the types
+    /// the grant permits: a reference to another type never reaches the
+    /// resolver and its columns are null, as for a missing resource.
+    #[tokio::test]
+    async fn a_resolve_grant_limits_the_types_read_through_resolve() {
+        let (runner, asked) = two_reference_runner();
+
+        let rows =
+            collect_view_rows(&runner, two_reference_view(), granting(&["Practitioner"])).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["obs_id"], "o1");
+        assert_eq!(
+            rows[0]["patient_family"],
+            Value::Null,
+            "a Patient must not resolve without a grant on Patient: {:?}",
+            rows[0]
+        );
+        assert_eq!(rows[0]["performer_family"], "Jones", "{:?}", rows[0]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [("Practitioner".to_string(), "p1".to_string())],
+            "only the permitted type may be read"
+        );
+    }
+
+    /// A grant that permits none of the referenced types reads nothing.
+    #[tokio::test]
+    async fn a_resolve_grant_on_no_referenced_type_reads_nothing() {
+        let (runner, asked) = two_reference_runner();
+
+        let rows =
+            collect_view_rows(&runner, two_reference_view(), granting(&["Observation"])).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["patient_family"], Value::Null, "{:?}", rows[0]);
+        assert_eq!(rows[0]["performer_family"], Value::Null, "{:?}", rows[0]);
+        let asked = asked.lock().unwrap().clone();
+        assert!(
+            asked.is_empty(),
+            "no referenced resource may be read: {asked:?}"
+        );
+    }
+
+    /// A run without a resolve grant reads every referenced type.
+    #[tokio::test]
+    async fn a_run_without_a_resolve_grant_resolves_every_type() {
+        let (runner, asked) = two_reference_runner();
+
+        let rows = collect_view_rows(&runner, two_reference_view(), ViewFilters::default()).await;
+        assert_eq!(rows[0]["patient_family"], "Smith", "{:?}", rows[0]);
+        assert_eq!(rows[0]["performer_family"], "Jones", "{:?}", rows[0]);
+        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    /// References the grant refuses do not count toward the resolver's
+    /// fan-out cap: they are dropped before the resolver sees the batch.
+    #[tokio::test]
+    async fn refused_references_never_reach_a_failing_resolver() {
+        let runner =
+            InProcessSofRunner::new(StaticScan::of(vec![observation()]), FhirVersion::R4, "test")
+                .with_reference_resolver(Arc::new(LimitResolver));
+
+        let rows = collect_view_rows(&runner, resolve_view(), granting(&["Observation"])).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["patient_family"], Value::Null, "{:?}", rows[0]);
     }
 
     /// With a resolver, `resolve()` dereferences the stored Patient and the
