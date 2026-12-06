@@ -3736,6 +3736,7 @@ fn spawn_submit_workers(
     }
     let batch_size = cfg.batch_size;
     let manifest_fetch_timeout = std::time::Duration::from_secs(cfg.manifest_fetch_timeout_secs);
+    let sizing_timeout = std::time::Duration::from_secs(cfg.sizing_timeout_secs);
     let max_attempts = cfg.max_attempts;
     let max_line_bytes = cfg.max_line_bytes;
     // Batches of one file written concurrently; the engine caps it (SQLite
@@ -3822,6 +3823,7 @@ fn spawn_submit_workers(
                     .with_file_concurrency(file_concurrency)
                     .with_batch_size(batch_size)
                     .with_manifest_fetch_timeout(manifest_fetch_timeout)
+                    .with_sizing_timeout(sizing_timeout)
                     .with_max_attempts(max_attempts)
                     .with_batch_writers(batch_writers)
                     .with_max_line_bytes(max_line_bytes)
