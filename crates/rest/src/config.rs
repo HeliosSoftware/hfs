@@ -2080,6 +2080,19 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_EXPORT_MAX_JOBS_PER_TENANT", default_value = "8")]
     pub export_max_jobs_per_tenant: usize,
 
+    /// Most export jobs one tenant runs at once; its further jobs stay queued
+    /// without taking an `HFS_EXPORT_MAX_CONCURRENCY` slot. Unset, it is one
+    /// less than `HFS_EXPORT_MAX_CONCURRENCY` (at least 1), so one tenant
+    /// cannot hold every slot.
+    #[arg(long, env = "HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT")]
+    pub export_max_running_jobs_per_tenant: Option<usize>,
+
+    /// Time limit, seconds, of the ViewDefinition subjects of one export job,
+    /// counted from when the job starts running. A job past it fails with a
+    /// `504` `timeout`. `0` disables the limit.
+    #[arg(long, env = "HFS_EXPORT_VIEW_TIMEOUT_SECS", default_value = "3600")]
+    pub export_view_timeout_secs: u64,
+
     /// Target rows per output shard for `$sql-export`.
     /// Large result sets are split into multiple files of this size.
     /// A ViewDefinition subject's rows are written as each shard fills, so it
@@ -2309,6 +2322,8 @@ impl fmt::Debug for ServerConfig {
             export_presign_ttl_secs,
             export_max_concurrency,
             export_max_jobs_per_tenant,
+            export_max_running_jobs_per_tenant,
+            export_view_timeout_secs,
             export_shard_rows,
             export_controller,
             export_output_ttl_secs,
@@ -2437,6 +2452,11 @@ impl fmt::Debug for ServerConfig {
             .field("export_presign_ttl_secs", export_presign_ttl_secs)
             .field("export_max_concurrency", export_max_concurrency)
             .field("export_max_jobs_per_tenant", export_max_jobs_per_tenant)
+            .field(
+                "export_max_running_jobs_per_tenant",
+                export_max_running_jobs_per_tenant,
+            )
+            .field("export_view_timeout_secs", export_view_timeout_secs)
             .field("export_shard_rows", export_shard_rows)
             .field("export_controller", export_controller)
             .field("export_output_ttl_secs", export_output_ttl_secs)
@@ -2654,6 +2674,8 @@ impl Default for ServerConfig {
             export_presign_ttl_secs: 86_400,
             export_max_concurrency: 4,
             export_max_jobs_per_tenant: 8,
+            export_max_running_jobs_per_tenant: None,
+            export_view_timeout_secs: 3600,
             export_shard_rows: 500_000,
             export_controller: "memory".to_string(),
             export_output_ttl_secs: 86_400,
@@ -2676,6 +2698,22 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// The most export jobs one tenant runs at once:
+    /// `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT`, or one less than
+    /// `HFS_EXPORT_MAX_CONCURRENCY` when it is unset. Never below 1.
+    pub fn effective_export_max_running_jobs_per_tenant(&self) -> usize {
+        self.export_max_running_jobs_per_tenant
+            .unwrap_or_else(|| self.export_max_concurrency.saturating_sub(1))
+            .max(1)
+    }
+
+    /// The time limit of an export job's ViewDefinition subjects
+    /// (`HFS_EXPORT_VIEW_TIMEOUT_SECS`), or `None` when it is `0`.
+    pub fn export_view_timeout(&self) -> Option<std::time::Duration> {
+        (self.export_view_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.export_view_timeout_secs))
+    }
+
     /// Creates a new ServerConfig from environment variables.
     ///
     /// This is a convenience method that parses environment variables without
@@ -2805,6 +2843,10 @@ impl ServerConfig {
 
         if self.export_max_jobs_per_tenant == 0 {
             errors.push("HFS_EXPORT_MAX_JOBS_PER_TENANT cannot be 0".to_string());
+        }
+
+        if self.export_max_running_jobs_per_tenant == Some(0) {
+            errors.push("HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT cannot be 0".to_string());
         }
 
         if self.elasticsearch_nested_objects_limit == 0 {
@@ -3023,6 +3065,8 @@ impl ServerConfig {
             export_presign_ttl_secs: 86_400,
             export_max_concurrency: 4,
             export_max_jobs_per_tenant: 8,
+            export_max_running_jobs_per_tenant: None,
+            export_view_timeout_secs: 3600,
             export_shard_rows: 500_000,
             export_controller: "memory".to_string(),
             export_output_ttl_secs: 86_400,
@@ -3202,6 +3246,47 @@ mod tests {
             errors.iter().any(|e| e.contains("max terms count")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_export_max_running_jobs_per_tenant() {
+        let config = ServerConfig {
+            export_max_running_jobs_per_tenant: Some(0),
+            ..Default::default()
+        };
+        let errors = config
+            .validate()
+            .expect_err("a zero per-tenant running export job limit must fail startup validation");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn export_running_jobs_per_tenant_defaults_to_one_below_the_concurrency() {
+        let config = ServerConfig::default();
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 3);
+        assert_eq!(
+            config.export_view_timeout(),
+            Some(std::time::Duration::from_secs(3600))
+        );
+
+        let config = ServerConfig {
+            export_max_concurrency: 1,
+            export_view_timeout_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 1);
+        assert_eq!(config.export_view_timeout(), None);
+
+        let config = ServerConfig {
+            export_max_running_jobs_per_tenant: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 4);
     }
 
     #[test]
