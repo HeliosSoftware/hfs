@@ -2072,11 +2072,37 @@ fn is_implicit_fhir_vs_url(url: &str) -> bool {
     }
 }
 
+/// Parameters `$validate-code` defines or reads (both the CodeSystem and the
+/// ValueSet form) whose values may enter a handler cache key. A request
+/// carrying any other name is answered without the handler cache, so a
+/// parameter the operation ignores cannot mint a cache entry per value.
+const VALIDATE_CODE_CACHE_PARAMS: &[&str] = &[
+    "url",
+    "system",
+    "code",
+    "display",
+    "version",
+    "systemVersion",
+    "valueSetVersion",
+    "date",
+    "displayLanguage",
+    "coding",
+    "valueCoding",
+    "codeableConcept",
+    "valueCodeableConcept",
+    "abstract",
+    "activeOnly",
+    "inferSystem",
+    "lenient-display-validation",
+    "valueset-membership-only",
+];
+
 /// Build a canonical cache key for the `$validate-code` handler-response cache.
 ///
 /// Returns `None` when caching MUST be skipped because the response is
 /// effectively unique-per-request:
 ///
+/// * any parameter is not one of [`VALIDATE_CODE_CACHE_PARAMS`];
 /// * any parameter carries an inline `resource` body (`valueSet`, `tx-resource`,
 ///   `system`, …) — those vary on every distinct compose / supplement payload
 ///   and would pollute the cache;
@@ -2117,6 +2143,14 @@ fn build_validate_code_cache_key(params: &[Value]) -> Option<String> {
             return None;
         }
         if SKIP_NAMES.contains(&name) {
+            return None;
+        }
+        // `_format` arrives here from a GET query string; the response format
+        // is applied after the cached value is produced.
+        if name == "_format" {
+            continue;
+        }
+        if !VALIDATE_CODE_CACHE_PARAMS.contains(&name) {
             return None;
         }
         // Compact JSON of the whole entry — captures every `valueXxx`,
@@ -6370,6 +6404,43 @@ pub async fn get_vs_validate_by_id<B: TerminologyBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_key_is_refused_for_a_parameter_validate_code_does_not_read() {
+        let recognised = vec![
+            json!({"name": "url", "valueUri": "http://example.org/vs"}),
+            json!({"name": "system", "valueUri": "http://example.org/cs"}),
+            json!({"name": "code", "valueCode": "ABC"}),
+            json!({"name": "display", "valueString": "Alpha"}),
+            json!({"name": "displayLanguage", "valueCode": "en"}),
+            json!({"name": "lenient-display-validation", "valueBoolean": true}),
+        ];
+        assert!(build_validate_code_cache_key(&recognised).is_some());
+
+        let mut with_junk = recognised.clone();
+        with_junk.push(json!({"name": "junk", "valueString": "1"}));
+        assert!(build_validate_code_cache_key(&with_junk).is_none());
+
+        let coding = vec![json!({
+            "name": "coding",
+            "valueCoding": {"system": "http://example.org/cs", "code": "ABC"}
+        })];
+        assert!(build_validate_code_cache_key(&coding).is_some());
+    }
+
+    #[test]
+    fn cache_key_does_not_depend_on_the_format_parameter() {
+        let plain = vec![
+            json!({"name": "url", "valueString": "http://example.org/cs"}),
+            json!({"name": "code", "valueString": "ABC"}),
+        ];
+        let mut with_format = plain.clone();
+        with_format.push(json!({"name": "_format", "valueString": "xml"}));
+        assert_eq!(
+            build_validate_code_cache_key(&plain),
+            build_validate_code_cache_key(&with_format)
+        );
+    }
 
     /// A response computed before a terminology write is not cached after it.
     #[test]
