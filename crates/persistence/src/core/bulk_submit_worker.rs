@@ -691,9 +691,12 @@ pub trait SubmitWorkerStorage: Send + Sync {
     /// Counts submissions with work in flight for a tenant (per-tenant
     /// concurrency cap).
     ///
-    /// A submission counts while it is `in-progress` **and** still has work
-    /// pending: either no manifests yet (opened, awaiting its first kick-off)
-    /// or at least one non-terminal manifest. A drained submission — open per
+    /// A submission counts while it still has work pending: `in-progress`
+    /// with no manifests yet (opened, awaiting its first kick-off), or
+    /// `in-progress` or `complete` with at least one non-terminal manifest.
+    /// `complete` only says that no further requests are expected; a manifest
+    /// queued by the closing kick-off itself is still claimed and ingested, so
+    /// it keeps the place until it finishes. A drained submission — open per
     /// the spec so `replacesManifestUrl` can still land, but with every
     /// manifest terminal — holds no slot: the cap bounds concurrent
     /// ingestion, and a submitter that never sends the closing

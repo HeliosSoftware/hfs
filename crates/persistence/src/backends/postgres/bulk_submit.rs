@@ -3317,16 +3317,17 @@ impl SubmitWorkerStorage for PostgresBackend {
         let row = client
             .query_one(
                 "SELECT COUNT(*) FROM bulk_submissions s
-                 WHERE s.tenant_id = $1 AND s.status = 'in-progress'
-                   AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                 WHERE s.tenant_id = $1 AND ((s.status = 'in-progress'
+                        AND NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                                        WHERE m.tenant_id = s.tenant_id
+                                          AND m.submitter = s.submitter
+                                          AND m.submission_id = s.submission_id))
+                    OR (s.status IN ('in-progress', 'complete')
+                        AND EXISTS (SELECT 1 FROM bulk_manifests m
                                     WHERE m.tenant_id = s.tenant_id
                                       AND m.submitter = s.submitter
-                                      AND m.submission_id = s.submission_id)
-                        OR EXISTS (SELECT 1 FROM bulk_manifests m
-                                   WHERE m.tenant_id = s.tenant_id
-                                     AND m.submitter = s.submitter
-                                     AND m.submission_id = s.submission_id
-                                     AND m.status IN ('pending', 'processing')))",
+                                      AND m.submission_id = s.submission_id
+                                      AND m.status IN ('pending', 'processing'))))",
                 &[&tenant.tenant_id().as_str()],
             )
             .await
@@ -3340,16 +3341,17 @@ impl SubmitWorkerStorage for PostgresBackend {
         let row = client
             .query_one(
                 "SELECT COUNT(*) FROM bulk_submissions s
-                 WHERE s.status = 'in-progress'
-                   AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                 WHERE ((s.status = 'in-progress'
+                        AND NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                                        WHERE m.tenant_id = s.tenant_id
+                                          AND m.submitter = s.submitter
+                                          AND m.submission_id = s.submission_id))
+                    OR (s.status IN ('in-progress', 'complete')
+                        AND EXISTS (SELECT 1 FROM bulk_manifests m
                                     WHERE m.tenant_id = s.tenant_id
                                       AND m.submitter = s.submitter
-                                      AND m.submission_id = s.submission_id)
-                        OR EXISTS (SELECT 1 FROM bulk_manifests m
-                                   WHERE m.tenant_id = s.tenant_id
-                                     AND m.submitter = s.submitter
-                                     AND m.submission_id = s.submission_id
-                                     AND m.status IN ('pending', 'processing')))",
+                                      AND m.submission_id = s.submission_id
+                                      AND m.status IN ('pending', 'processing'))))",
                 &[],
             )
             .await

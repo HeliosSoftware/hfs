@@ -2162,7 +2162,14 @@ impl MongoBackend {
     /// Counts submissions with work in flight, for one tenant or, with
     /// `None`, across all tenants.
     async fn active_submission_count(&self, tenant_id: Option<&str>) -> StorageResult<u64> {
-        let mut filter = doc! { "status": SubmissionStatus::InProgress.to_string() };
+        // A `complete` submission still holds its place while a manifest of
+        // its is pending or processing: the kick-off that closed it may have
+        // queued that manifest in the same request, and the worker claims it
+        // all the same.
+        let mut filter = doc! { "status": { "$in": [
+            SubmissionStatus::InProgress.to_string(),
+            SubmissionStatus::Complete.to_string(),
+        ] } };
         if let Some(tenant_id) = tenant_id {
             filter.insert("tenant_id", tenant_id);
         }
@@ -2223,12 +2230,16 @@ impl MongoBackend {
                 ) else {
                     return false;
                 };
-                // No manifests yet → awaiting its first kick-off; otherwise it
-                // counts only while a manifest is still pending/processing.
+                // No manifests yet → an open submission awaiting its first
+                // kick-off; otherwise it counts only while a manifest is still
+                // pending/processing. A closed submission never counts for
+                // having no manifests.
+                let open = d.get_str("status").unwrap_or_default()
+                    == SubmissionStatus::InProgress.to_string();
                 manifests
                     .get(&(tenant, submitter, submission_id))
                     .copied()
-                    .unwrap_or(true)
+                    .unwrap_or(open)
             })
             .count() as u64)
     }
