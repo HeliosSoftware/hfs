@@ -100,6 +100,21 @@ impl SchemaRegistry {
         }
     }
 
+    /// Insert a schema under its canonical `url` only.
+    ///
+    /// Unlike [`Self::insert`], the schema's `name` is not indexed, so the
+    /// schema is never returned for a bare type or resource name. Returns
+    /// `false` (and stores nothing) if the schema carries no `url`.
+    pub fn insert_by_url(&mut self, schema: FhirSchema) -> bool {
+        match schema.url.clone() {
+            Some(url) => {
+                self.map.insert(url, Arc::new(schema));
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Build a registry from `(key, schema)` pairs.
     pub fn from_named(iter: impl IntoIterator<Item = (String, FhirSchema)>) -> Self {
         let mut reg = Self::new();
@@ -162,6 +177,23 @@ mod tests {
         assert!(Arc::ptr_eq(&by_key, &by_url));
         assert!(Arc::ptr_eq(&by_key, &by_name));
         assert!(reg.resolve("nope").is_none());
+    }
+
+    #[test]
+    fn insert_by_url_does_not_index_the_name() {
+        let mut reg = SchemaRegistry::new();
+        assert!(reg.insert_by_url(named("Patient")));
+        assert!(reg.resolve("http://example.org/Patient").is_some());
+        assert!(reg.resolve("Patient").is_none());
+        assert_eq!(reg.len(), 1);
+
+        let nameless_url = FhirSchema {
+            name: Some("Patient".to_string()),
+            ..Default::default()
+        };
+        assert!(!reg.insert_by_url(nameless_url));
+        assert!(reg.resolve("Patient").is_none());
+        assert_eq!(reg.len(), 1);
     }
 
     #[test]

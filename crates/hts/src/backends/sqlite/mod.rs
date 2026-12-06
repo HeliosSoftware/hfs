@@ -273,16 +273,19 @@ impl SqliteTerminologyBackend {
 /// useless for any working set larger than `max` (e.g. diverse-code `$lookup`
 /// traffic against a 600 K-concept SNOMED system). Random replacement keeps the
 /// same memory ceiling while letting hot keys re-enter the cache.
+///
+/// A key above [`super::BACKEND_CACHE_MAX_KEY_BYTES`] is not stored: the keys
+/// are built from request parameters, so their size is the caller's choice.
 pub(crate) fn bounded_cache_insert<K, V, S>(
     map: &mut HashMap<K, V, S>,
     key: K,
     value: V,
     max: usize,
 ) where
-    K: std::hash::Hash + Eq + Clone,
+    K: std::hash::Hash + Eq + Clone + super::CacheKeyBytes,
     S: std::hash::BuildHasher,
 {
-    if max == 0 {
+    if max == 0 || !super::cache_key_fits(&key) {
         return;
     }
     // Only evict when inserting a genuinely new key would exceed the bound;
@@ -1243,6 +1246,25 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map.get("a"), Some(&99));
         assert_eq!(map.get("b"), Some(&2));
+    }
+
+    #[test]
+    fn bounded_cache_insert_refuses_an_oversized_key() {
+        let limit = crate::backends::BACKEND_CACHE_MAX_KEY_BYTES;
+        let mut map: HashMap<String, i32> = HashMap::new();
+        bounded_cache_insert(&mut map, "k".repeat(limit), 1, 8);
+        assert_eq!(map.len(), 1, "a key at the limit is stored");
+        bounded_cache_insert(&mut map, "k".repeat(limit + 1), 2, 8);
+        assert_eq!(map.len(), 1, "a key above the limit is not stored");
+
+        let mut pairs: HashMap<(String, String), bool> = HashMap::new();
+        bounded_cache_insert(
+            &mut pairs,
+            ("s".repeat(limit / 2), "c".repeat(limit / 2 + 1)),
+            true,
+            8,
+        );
+        assert!(pairs.is_empty(), "a pair is measured as a whole");
     }
 
     #[test]
