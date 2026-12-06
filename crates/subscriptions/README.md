@@ -202,7 +202,7 @@ The email channel is enabled only when `HFS_SUBSCRIPTION_SMTP_HOST` and `HFS_SUB
 | `HFS_SUBSCRIPTION_SMTP_PASSWORD` | (none) | SMTP auth password. |
 | `HFS_SUBSCRIPTION_SMTP_ENCRYPTION` | `starttls` | `none` \| `starttls` \| `tls`. |
 | `HFS_SUBSCRIPTION_SMTP_FROM` | (unset → email disabled) | `From:` mailbox (RFC 5322) of every notification, and the SMTP envelope sender. |
-| `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE` | `false` | `true` or `1` lets a Subscription's `From` header replace the visible `From:`. Off, a Subscription carrying a `From` header is not registered. |
+| `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE` | `false` | On (`true`, `1`, `yes` or `on`; `hfs` refuses to start on a value that is not an on/off value) lets a Subscription's `From` header replace the visible `From:`. Off, a Subscription carrying a `From` header is not registered. |
 | `HFS_SUBSCRIPTION_SMTP_DEFAULT_SUBJECT` | built-in template | Default `Subject:` template. Supports `{notification-type}`, `{topic-url}`, `{event-number}`. |
 | `HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS` | `30` | Per-send timeout. |
 
