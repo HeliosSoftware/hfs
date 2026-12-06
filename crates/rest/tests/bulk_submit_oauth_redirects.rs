@@ -352,3 +352,50 @@ async fn a_metadata_redirect_loop_is_given_up() {
     );
     assert_eq!(seen_by(&seen).len(), 11, "the first request and ten hops");
 }
+
+#[tokio::test]
+async fn a_metadata_redirect_out_of_the_mapped_path_is_not_followed() {
+    let (listener, origin) = bind().await;
+    let seen = Seen::default();
+    let app = Router::new()
+        .route(
+            "/org-a/metadata",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/org-b/.well-known/smart-configuration")],
+                )
+            }),
+        )
+        .route(
+            "/org-b/.well-known/smart-configuration",
+            get({
+                let seen = seen.clone();
+                let endpoint = format!("{origin}/org-b/token");
+                move || {
+                    seen.lock().unwrap().push("GET org-b metadata".to_string());
+                    async move { Json(json!({ "token_endpoint": endpoint })) }
+                }
+            }),
+        );
+    serve(listener, app);
+
+    // Only the `/org-a` part of the origin is mapped to the tenant.
+    let mapped = format!("{origin}/org-a");
+    let err = token_from(&provider(&[&mapped]), format!("{mapped}/metadata"), &mapped)
+        .await
+        .expect_err("the redirect is not followed");
+
+    assert_eq!(
+        err,
+        FileTokenError::UnboundProvider {
+            origin: origin.clone(),
+            tenant: "t".to_string(),
+        }
+    );
+    assert_eq!(
+        seen_by(&seen),
+        Vec::<String>::new(),
+        "the metadata outside the mapped path was not requested"
+    );
+}
