@@ -9,6 +9,7 @@
 use futures::Stream;
 use futures::StreamExt;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
 use rusqlite::{Connection, ToSql, params_from_iter};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -333,6 +334,12 @@ pub struct QueryResult {
     pub rows: Vec<Vec<Option<Value>>>,
 }
 
+/// Largest string, BLOB or row, in bytes, that a SQLite connection running a
+/// SQL Query may build or read (`SQLITE_LIMIT_LENGTH`). SQLite's own default
+/// is 1,000,000,000. A statement that passes it fails with SQLite's "string
+/// or blob too big" error instead of allocating the value.
+pub const MAX_SQL_VALUE_BYTES: i32 = 128 * 1024 * 1024;
+
 /// The in-memory SQLite engine.
 pub struct InMemorySqlEngine {
     conn: Connection,
@@ -348,6 +355,7 @@ impl InMemorySqlEngine {
              PRAGMA temp_store = MEMORY;
              PRAGMA foreign_keys = OFF;",
         )?;
+        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE_BYTES)?;
         Ok(Self { conn })
     }
 
@@ -775,6 +783,50 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    fn is_too_big(err: &SqlQueryError) -> bool {
+        matches!(
+            err,
+            SqlQueryError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::TooBig
+        )
+    }
+
+    #[test]
+    fn a_value_past_the_length_limit_fails_the_statement() {
+        let mut engine = InMemorySqlEngine::open().unwrap();
+        let over = i64::from(MAX_SQL_VALUE_BYTES) + 1;
+        for sql in [
+            "SELECT length(zeroblob(900000000)) AS n".to_string(),
+            "SELECT length(randomblob(200000000)) AS n".to_string(),
+            "SELECT length(printf('%.*c', 900000000, 'x')) AS n".to_string(),
+            format!("SELECT length(zeroblob({over})) AS n"),
+            format!("SELECT length(randomblob({over})) AS n"),
+        ] {
+            let err = match engine.execute_select(&sql, &[], 10) {
+                Ok(result) => panic!("{sql}: expected a refusal, got {:?}", result.rows),
+                Err(e) => e,
+            };
+            assert!(is_too_big(&err), "{sql}: {err}");
+            assert!(err.to_string().contains("too big"), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_value_under_the_length_limit_is_returned() {
+        let mut engine = InMemorySqlEngine::open().unwrap();
+        let result = engine
+            .execute_select(
+                "SELECT length(randomblob(1000000)) AS n, length(printf('%.*c', 1000000, 'x')) AS m",
+                &[],
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Some(json!(1_000_000)), Some(json!(1_000_000))]]
+        );
     }
 
     #[test]

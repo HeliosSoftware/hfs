@@ -117,9 +117,9 @@
 //! | `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
 //! | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body size (bytes; measured after decompression for compressed requests) |
-//! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds) |
+//! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds); `/ui` routes answer within it plus 5 seconds |
 //! | `HFS_ENABLE_CORS` | true | Enable CORS |
-//! | `HFS_CORS_ORIGINS` | * | Allowed CORS origins |
+//! | `HFS_CORS_ORIGINS` | * | Allowed CORS origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
 //! | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
 //!
 //! ## HTTP Compression
@@ -156,6 +156,7 @@ pub mod bulk_submit_oauth;
 pub mod chain_access;
 pub mod config;
 mod dashboard;
+pub mod env_value;
 pub mod error;
 pub mod export;
 pub mod extractors;
@@ -638,6 +639,14 @@ where
     if auth_state.is_some() {
         info!("Authentication is ENABLED");
     }
+    match config.effective_large_bundle_concurrency() {
+        0 => info!("Large-Bundle admission gate is off"),
+        permits => info!(
+            permits,
+            threshold_bytes = memory_trim::TRIM_AFTER_BYTES,
+            "Large-Bundle admission gate is on"
+        ),
+    }
 
     // Storage arrives pre-wrapped in an Arc so we can share it with the SofRunner.
     let storage_arc = storage;
@@ -754,6 +763,8 @@ where
             let max_concurrency = Some(config.export_max_concurrency);
             let shard_rows = Some(config.export_shard_rows);
             let max_jobs_per_tenant = config.export_max_jobs_per_tenant;
+            let max_running_per_tenant = config.effective_export_max_running_jobs_per_tenant();
+            let view_timeout = config.export_view_timeout();
             // Reaper that reclaims finished jobs' output after the TTL. The
             // interval is clamped to >= 1s because `tokio::time::interval`
             // panics on a zero period.
@@ -811,7 +822,9 @@ where
                         shard_rows,
                         cleanup,
                     )
-                    .with_max_jobs_per_tenant(max_jobs_per_tenant),
+                    .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_running_jobs_per_tenant(max_running_per_tenant)
+                    .with_view_timeout(view_timeout),
                 )
             } else {
                 info!(dir = %config.export_dir, "Export controller: InMemory + FilesystemSink");
@@ -824,7 +837,9 @@ where
                         shard_rows,
                         cleanup,
                     )
-                    .with_max_jobs_per_tenant(max_jobs_per_tenant),
+                    .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_running_jobs_per_tenant(max_running_per_tenant)
+                    .with_view_timeout(view_timeout),
                 )
             }
 
@@ -846,7 +861,9 @@ where
                         shard_rows,
                         cleanup,
                     )
-                    .with_max_jobs_per_tenant(max_jobs_per_tenant),
+                    .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_running_jobs_per_tenant(max_running_per_tenant)
+                    .with_view_timeout(view_timeout),
                 )
             }
         };
@@ -874,9 +891,7 @@ where
     // Inject subscription engine if enabled
     #[cfg(feature = "subscriptions")]
     let state = {
-        let subscriptions_enabled = std::env::var("HFS_SUBSCRIPTIONS_ENABLED")
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
-            .unwrap_or(false);
+        let subscriptions_enabled = subscription_bool_from_env("HFS_SUBSCRIPTIONS_ENABLED", false);
         if subscriptions_enabled {
             let smtp = build_smtp_settings_from_env();
             let (messaging, resolve_default_message_source) =
@@ -1155,6 +1170,18 @@ where
     };
     let router = router.merge(admin_console);
 
+    // With authentication off, a state-changing request a browser marks as
+    // coming from another origin is refused unless `HFS_CORS_ORIGINS` lists
+    // that origin. Inside the CORS layer so the refusal carries CORS headers.
+    let router = if auth_state.is_none() {
+        router.layer(axum::middleware::from_fn_with_state(
+            middleware::cross_origin::CrossOriginState::from_config(&config),
+            middleware::cross_origin::refuse_foreign_writes,
+        ))
+    } else {
+        router
+    };
+
     // Build middleware stack
     let service_builder = ServiceBuilder::new()
         // Method and path only: the default span logs the query string (#2149).
@@ -1351,13 +1378,12 @@ fn build_rehydration_config_from_env() -> helios_subscriptions::RehydrationConfi
     }
 }
 
-/// Parses a boolean env var, treating `false`/`0` (case-insensitive) as false
-/// and any other set value as true. Mirrors `HFS_SUBSCRIPTIONS_ENABLED`.
+/// Reads an on/off env var as [`env_value::parse_switch`] does. Unset, blank
+/// or unrecognised is `default`; [`env_value::subscription_env_value_errors`]
+/// reports the unrecognised values.
 #[cfg(feature = "subscriptions")]
 fn subscription_bool_from_env(name: &str, default: bool) -> bool {
-    std::env::var(name)
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0"))
-        .unwrap_or(default)
+    env_value::switch(name, std::env::var(name).ok().as_deref(), default).unwrap_or(default)
 }
 
 /// Parse an explicit value so validation tests need no process-env mutation.
@@ -1436,10 +1462,16 @@ fn subscription_dispatch_config(
 
 #[cfg(feature = "subscriptions")]
 fn subscription_u32_from_env(name: &str, default: u32) -> u32 {
-    std::env::var(name)
+    subscription_number_from_env(name, env_value::EXPECTED_U32).unwrap_or(default)
+}
+
+/// A numeric env var, or `None` when it is unset, blank or not a `T`;
+/// [`env_value::subscription_env_value_errors`] reports the last case.
+#[cfg(feature = "subscriptions")]
+fn subscription_number_from_env<T: std::str::FromStr>(name: &str, expected: &str) -> Option<T> {
+    env_value::parsed(name, std::env::var(name).ok().as_deref(), expected)
         .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(default)
+        .flatten()
 }
 
 #[cfg(feature = "subscriptions")]
@@ -1447,9 +1479,7 @@ fn subscription_duration_ms_from_env(
     name: &str,
     default: std::time::Duration,
 ) -> std::time::Duration {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
+    subscription_number_from_env(name, env_value::EXPECTED_U64)
         .map(std::time::Duration::from_millis)
         .unwrap_or(default)
 }
@@ -1467,9 +1497,7 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
         return None;
     }
 
-    let port = std::env::var("HFS_SUBSCRIPTION_SMTP_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
+    let port = subscription_number_from_env("HFS_SUBSCRIPTION_SMTP_PORT", env_value::EXPECTED_PORT)
         .unwrap_or(25);
     let encryption = std::env::var("HFS_SUBSCRIPTION_SMTP_ENCRYPTION")
         .ok()
@@ -1490,13 +1518,16 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
     let password = std::env::var("HFS_SUBSCRIPTION_SMTP_PASSWORD")
         .ok()
         .filter(|s| !s.is_empty());
+    let allow_from_override =
+        subscription_bool_from_env("HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE", false);
     let default_subject = std::env::var("HFS_SUBSCRIPTION_SMTP_DEFAULT_SUBJECT")
         .ok()
         .filter(|s| !s.is_empty());
-    let timeout_secs = std::env::var("HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
+    let timeout_secs = subscription_number_from_env(
+        "HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS",
+        env_value::EXPECTED_U64,
+    )
+    .unwrap_or(30);
     let allowed_recipient_domains =
         std::env::var("HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS")
             .map(|v| {
@@ -1514,6 +1545,7 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
         password,
         encryption,
         from_address,
+        allow_from_override,
         default_subject,
         timeout_secs,
         allowed_recipient_domains,
@@ -1521,13 +1553,10 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
 }
 
 /// `HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS`: whether rest-hook and messaging
-/// deliveries may reach loopback and private addresses. Off unless set to
-/// `true` or `1`.
+/// deliveries may reach loopback and private addresses. Off unless switched on.
 #[cfg(feature = "subscriptions")]
 fn subscription_private_endpoints_allowed() -> bool {
-    std::env::var("HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
-        .unwrap_or(false)
+    subscription_bool_from_env("HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS", false)
 }
 
 #[cfg(feature = "subscriptions")]
@@ -1536,10 +1565,7 @@ fn build_messaging_settings_from_env(
 ) -> Option<(helios_subscriptions::config::MessagingSettings, bool)> {
     use helios_subscriptions::config::MessagingSettings;
 
-    let enabled = std::env::var("HFS_SUBSCRIPTION_MESSAGING_ENABLED")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
-        .unwrap_or(false);
-    if !enabled {
+    if !subscription_bool_from_env("HFS_SUBSCRIPTION_MESSAGING_ENABLED", false) {
         return None;
     }
 

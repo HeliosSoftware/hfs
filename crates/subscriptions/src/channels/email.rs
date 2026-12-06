@@ -65,8 +65,10 @@ fn classify_smtp_error(e: &lettre::transport::smtp::Error) -> TransportOutcome {
 /// Email channel dispatcher.
 ///
 /// Endpoints are expected in RFC 6068 `mailto:` form. Subscription headers
-/// with `Subject:`, `From:`, `Reply-To:`, and `Cc:` override the server
-/// defaults on a per-message basis. Full-resource payloads are refused
+/// with `Subject:`, `Reply-To:`, and `Cc:` override the server defaults on
+/// a per-message basis. A `From:` header does so only when
+/// [`SmtpSettings::allow_from_override`] is set; otherwise the visible sender
+/// is always the configured address. Full-resource payloads are refused
 /// when the SMTP transport is unencrypted — analogous to the HTTPS
 /// requirement on the rest-hook channel.
 pub struct EmailChannel {
@@ -164,9 +166,12 @@ impl EmailChannel {
 
         // 4. Build headers and subject using overrides from the subscription.
         let overrides = HeaderOverrides::from_subscription(&subscription.channel.headers);
-        let from_mailbox = match overrides
-            .from
-            .as_deref()
+        let from_override = if self.settings.allow_from_override {
+            overrides.from.as_deref()
+        } else {
+            None
+        };
+        let from_mailbox = match from_override
             .unwrap_or(&self.settings.from_address)
             .parse::<Mailbox>()
         {
@@ -341,6 +346,12 @@ impl HeaderOverrides {
         }
         out
     }
+}
+
+/// Whether the channel headers of a Subscription carry a `From` entry the
+/// email channel would read as a sender override.
+pub(crate) fn has_from_override(headers: &[String]) -> bool {
+    HeaderOverrides::from_subscription(headers).from.is_some()
 }
 
 fn parse_mailto(endpoint: &str) -> Result<Mailbox, String> {
@@ -574,6 +585,7 @@ mod tests {
             password: None,
             encryption,
             from_address: "hfs@example.test".into(),
+            allow_from_override: false,
             default_subject: None,
             timeout_secs: 10,
             allowed_recipient_domains: vec!["example.test".into()],
@@ -756,8 +768,13 @@ mod tests {
     #[tokio::test]
     async fn test_subscription_overrides_from_and_subject_and_reply_to() {
         let transport = CapturingTransport::new();
-        let channel =
-            EmailChannel::with_transport(transport.clone(), smtp_settings(SmtpEncryption::None));
+        let channel = EmailChannel::with_transport(
+            transport.clone(),
+            SmtpSettings {
+                allow_from_override: true,
+                ..smtp_settings(SmtpEncryption::None)
+            },
+        );
         let s = sub(
             Some("mailto:nurse@example.test"),
             PayloadContent::IdOnly,
@@ -786,6 +803,58 @@ mod tests {
             "{raw}"
         );
         assert!(raw.contains("Sender: hfs@example.test"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn a_from_header_is_ignored_unless_the_operator_allows_it() {
+        let transport = CapturingTransport::new();
+        let channel =
+            EmailChannel::with_transport(transport.clone(), smtp_settings(SmtpEncryption::None));
+        let s = sub(
+            Some("mailto:nurse@example.test"),
+            PayloadContent::IdOnly,
+            vec![
+                "Subject: Custom Subject".into(),
+                "From: \"Chief Medical Officer\" <cmo@example.test>".into(),
+            ],
+            None,
+        );
+        let result = channel.dispatch(&s, &native_bundle()).await.unwrap();
+        assert!(matches!(result, DispatchResult::Success));
+        let sent = transport.take_sent();
+        assert_eq!(sent.len(), 1);
+        let raw = raw_body(&sent[0]);
+        assert!(raw.contains("From: hfs@example.test"), "{raw}");
+        assert!(!raw.contains("cmo@example.test"), "{raw}");
+        assert!(!raw.contains("Chief Medical Officer"), "{raw}");
+        assert!(raw.contains("Subject: Custom Subject"), "{raw}");
+        assert_eq!(
+            sent[0]
+                .envelope()
+                .from()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("hfs@example.test"),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn has_from_override_matches_the_header_the_channel_reads() {
+        let headers = |entries: &[&str]| -> Vec<String> {
+            entries.iter().map(|e| (*e).to_string()).collect()
+        };
+        assert!(has_from_override(&headers(&["From: a@example.test"])));
+        assert!(has_from_override(&headers(&[
+            "Subject: hello",
+            " FROM : a@example.test"
+        ])));
+        assert!(!has_from_override(&headers(&[])));
+        assert!(!has_from_override(&headers(&[
+            "Subject: From: a@example.test",
+            "Reply-To: a@example.test"
+        ])));
+        assert!(!has_from_override(&headers(&["From:   "])));
     }
 
     #[tokio::test]
