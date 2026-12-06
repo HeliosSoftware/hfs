@@ -675,6 +675,17 @@ impl SqliteTerminologyBackend {
         })
     }
 
+    /// Report the CodeSystem, ValueSet and ConceptMap rows that still have no
+    /// `authority_rank` (see [`crate::backends::UnrankedContent`]).
+    pub fn unranked_content(&self) -> Result<crate::backends::UnrankedContent, HtsError> {
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| HtsError::StorageError(format!("Failed to acquire connection: {e}")))?;
+        schema::unranked_content(&conn)
+            .map_err(|e| HtsError::StorageError(format!("Failed to count unranked content: {e}")))
+    }
+
     /// Perform the post-bootstrap preparation that [`Self::new`] would normally
     /// do inline, but on the final post-import data.
     ///

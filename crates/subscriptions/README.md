@@ -205,6 +205,17 @@ The email channel is enabled only when `HFS_SUBSCRIPTION_SMTP_HOST` and `HFS_SUB
 | `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE` | `false` | On (`true`, `1`, `yes` or `on`; `hfs` refuses to start on a value that is not an on/off value) lets a Subscription's `From` header replace the visible `From:`. Off, a Subscription carrying a `From` header is not registered. |
 | `HFS_SUBSCRIPTION_SMTP_DEFAULT_SUBJECT` | built-in template | Default `Subject:` template. Supports `{notification-type}`, `{topic-url}`, `{event-number}`. |
 | `HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS` | `30` | Per-send timeout. |
+| `HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS` | (none → every email Subscription refused) | Comma-separated domains the channel may send to, for example `hospital.example,lab.example`. Applies to the `mailto:` recipient and to a `Cc` header. A domain matches exactly, ignoring case; subdomains are not implied. `*` allows every domain. |
+
+#### Recipients
+
+The recipient of an email Subscription (its `mailto:` endpoint) and a second recipient (a `Cc` header) are chosen by whoever writes the Subscription, and the mail leaves through the operator's relay with the operator's envelope sender. The first message, the handshake, goes out as soon as the Subscription is written, and each rewrite sends another. `HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS` bounds where that mail can go:
+
+- Unset or empty, no address is allowed: an email Subscription is not registered and nothing is sent, although the channel is enabled. The server logs a warning at startup.
+- With a list, a Subscription whose `mailto:` address or `Cc` address is outside the listed domains, or cannot be parsed as a single address, is refused at registration with an `invalid channel endpoint` error. The same check runs again before each send. Stored Subscriptions outside the list are refused the same way when they are loaded at startup.
+- `*` allows any address, which lets every client that may write a Subscription send mail to arbitrary recipients through the relay. Use it only when all Subscription writers are trusted.
+
+The `Subject` and `Reply-To` headers remain the subscriber's choice within the allowed domains, and there is no limit on how many messages a Subscription writer can cause to be sent to an allowed address.
 
 Subscription `header` entries (R4 backport `channel.header`, native `Subscription.parameter`) named `Subject`, `Reply-To`, and `Cc` override the server defaults on a per-subscription basis.
 
@@ -363,7 +374,7 @@ WebSocket subscriptions activate immediately (no outbound handshake is required)
 
 ### Creating an Email Subscription
 
-With the server configured per the SMTP env vars above:
+With the server configured per the SMTP env vars above, and `example.com` listed in `HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS`:
 
 ```bash
 curl -X POST http://localhost:8080/Subscription \
@@ -426,6 +437,8 @@ After a successful bind message, the server sends a handshake notification bundl
 The WebSocket protocol is **unidirectional** (server → client) after binding. Additional bind messages on the same connection are rejected; close frames trigger graceful cleanup.
 
 **Deadlines and queueing:** a connection that sends no bind message within 10 seconds is closed (`1008 bind-timeout`). Each bound client has a queue of 256 notifications; a client that stops reading its socket is given 30 seconds to accept a frame and is dropped once its queue is full, so a stalled client retains no further notifications in the server. It reconnects with a new binding token and replays missed events through `$events`.
+
+**Credential lifetime:** with authentication enabled, a bound stream lives no longer than the bearer token sent on the WebSocket upgrade request. When that token expires the server closes the connection with `1008 credential-expired` and delivers nothing further to it; the client requests a new binding token, binds again with a current bearer token and catches up through `$events`. With authentication disabled a stream has no such deadline.
 
 **Incoming message size:** the server reads only the bind message, so a client message or frame larger than 4 KiB is refused and the connection is closed with `1009 message-too-big`. Notifications the server sends are not limited by this.
 

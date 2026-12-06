@@ -359,6 +359,7 @@ where
     // output URLs).
     let mut patient_refs = patient_refs;
     let mut resource_types = resource_types;
+    let mut confined_to_patient: Option<String> = None;
     if let Some(p) = principal {
         let explicit = !resource_types.is_empty();
         let types_to_check: Vec<String> = if explicit {
@@ -441,6 +442,7 @@ where
                 }
             }
             patient_refs = vec![launch_ref];
+            confined_to_patient = Some(launch_patient);
         }
         if matches!(level, ExportLevel::Group { .. }) {
             helios_auth::SmartScopePolicy::check(p, "Group", helios_auth::FhirOperation::Read)
@@ -505,6 +507,7 @@ where
         batch_size: cfg.batch_size,
         output_format,
         fhir_version,
+        confined_to_patient,
     };
 
     let input = StartExportInput {
@@ -732,7 +735,11 @@ where
             });
         }
     };
-    if !owns_job(principal.as_ref(), meta.owner_subject.as_deref()) {
+    if !owns_job(
+        principal.as_ref(),
+        meta.owner_subject.as_deref(),
+        meta.confined_to_patient.as_deref(),
+    ) {
         return Err(RestError::NotFound {
             resource_type: "export-job".to_string(),
             id: job_id.to_string(),
@@ -896,7 +903,11 @@ where
             });
         }
     };
-    if !owns_job(principal.as_ref(), meta.owner_subject.as_deref()) {
+    if !owns_job(
+        principal.as_ref(),
+        meta.owner_subject.as_deref(),
+        meta.confined_to_patient.as_deref(),
+    ) {
         return Err(RestError::NotFound {
             resource_type: "export-job".to_string(),
             id: job_id.to_string(),
@@ -1074,28 +1085,110 @@ async fn emit_export_audit<S>(
     .await;
 }
 
-/// Ownership check: the principal owns the job, holds a wildcard scope in a
-/// context other than `patient/`, or auth is disabled (no principal).
+/// Whether `principal` may reach a job that `owner_subject` started and whose
+/// kick-off was confined to the launch patient `confined_to_patient`.
 ///
-/// A `patient/*` wildcard is as wide as one patient's compartment, not the
-/// tenant, so it does not override ownership (#1618).
-pub(crate) fn owns_job(principal: Option<&Principal>, owner_subject: Option<&str>) -> bool {
-    match principal {
-        None => true, // auth disabled — no ownership enforcement
-        Some(p) => {
-            owner_subject == Some(p.subject.as_str())
-                || p.scopes.scopes().iter().any(|s| {
-                    s.resource_type == helios_auth::scope::ResourceTypeSpec::Wildcard
-                        && s.context != helios_auth::scope::ScopeContext::Patient
-                })
-        }
+/// With auth disabled there is no principal and no check. Otherwise the
+/// principal must be the job's owner or hold a wildcard scope in a context
+/// other than `patient/`. A `patient/*` wildcard is as wide as one patient's
+/// compartment, not the tenant, so it does not override ownership (#1618).
+///
+/// A token that holds nothing but `patient/` scopes is admitted only as the
+/// owner of a job confined to its own launch patient. It is refused a job
+/// that records no confinement, which includes every job stored before the
+/// confinement was recorded.
+pub(crate) fn owns_job(
+    principal: Option<&Principal>,
+    owner_subject: Option<&str>,
+    confined_to_patient: Option<&str>,
+) -> bool {
+    let Some(p) = principal else {
+        return true;
+    };
+    let is_owner = owner_subject == Some(p.subject.as_str());
+    if p.scopes.is_patient_only() {
+        let launch_patient = p.launch_context.as_ref().and_then(|ctx| ctx.patient_id());
+        return is_owner && launch_patient.is_some() && launch_patient == confined_to_patient;
     }
+    is_owner
+        || p.scopes.scopes().iter().any(|s| {
+            s.resource_type == helios_auth::scope::ResourceTypeSpec::Wildcard
+                && s.context != helios_auth::scope::ScopeContext::Patient
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use helios_persistence::error::BackendError;
+
+    fn job_principal(subject: &str, scopes: &str, launch_patient: Option<&str>) -> Principal {
+        Principal {
+            subject: subject.to_string(),
+            issuer: "https://idp.example.com".to_string(),
+            scopes: helios_auth::ScopeSet::parse(scopes),
+            expires_at: Utc::now() + chrono::Duration::minutes(5),
+            launch_context: launch_patient.map(|p| helios_auth::LaunchContext {
+                patient: Some(p.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn owns_job_admits_everyone_with_auth_off() {
+        assert!(owns_job(None, Some("owner"), None));
+        assert!(owns_job(None, None, Some("pA")));
+    }
+
+    #[test]
+    fn owns_job_admits_the_owner_and_a_wildcard_reader_outside_patient() {
+        let owner = job_principal("owner", "user/Observation.rs", None);
+        assert!(owns_job(Some(&owner), Some("owner"), None));
+        assert!(owns_job(Some(&owner), Some("owner"), Some("pA")));
+        let other = job_principal("other", "user/Observation.rs", None);
+        assert!(!owns_job(Some(&other), Some("owner"), None));
+        let wildcard = job_principal("other", "system/*.rs", None);
+        assert!(owns_job(Some(&wildcard), Some("owner"), None));
+        assert!(owns_job(Some(&wildcard), Some("owner"), Some("pA")));
+    }
+
+    #[test]
+    fn owns_job_admits_a_patient_only_owner_to_its_own_launch_patient_only() {
+        for scopes in ["patient/*.rs", "patient/Observation.rs"] {
+            let same = job_principal("owner", scopes, Some("pA"));
+            assert!(owns_job(Some(&same), Some("owner"), Some("pA")), "{scopes}");
+            let reference = job_principal("owner", scopes, Some("Patient/pA"));
+            assert!(
+                owns_job(Some(&reference), Some("owner"), Some("pA")),
+                "{scopes}"
+            );
+            let another = job_principal("owner", scopes, Some("pB"));
+            assert!(
+                !owns_job(Some(&another), Some("owner"), Some("pA")),
+                "{scopes}"
+            );
+            let no_launch = job_principal("owner", scopes, None);
+            assert!(
+                !owns_job(Some(&no_launch), Some("owner"), Some("pA")),
+                "{scopes}"
+            );
+            let other_subject = job_principal("other", scopes, Some("pA"));
+            assert!(
+                !owns_job(Some(&other_subject), Some("owner"), Some("pA")),
+                "{scopes}"
+            );
+        }
+    }
+
+    #[test]
+    fn owns_job_refuses_a_patient_only_owner_a_job_without_confinement() {
+        let p = job_principal("owner", "patient/*.rs", Some("pA"));
+        assert!(!owns_job(Some(&p), Some("owner"), None));
+        let no_launch = job_principal("owner", "patient/*.rs", None);
+        assert!(!owns_job(Some(&no_launch), Some("owner"), None));
+    }
 
     #[tokio::test]
     async fn streamed_export_body_propagates_reader_errors() {
