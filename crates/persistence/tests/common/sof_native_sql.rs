@@ -59,6 +59,7 @@ fn view(name: &str, labels: &[&str], view: Value) -> NativeRelation {
         display: view["name"].as_str().unwrap_or(name).to_string(),
         labels: labels.iter().map(|l| (*l).to_string()).collect(),
         source: NativeRelationSource::View(view),
+        definition_key: None,
     }
 }
 
@@ -374,6 +375,7 @@ async fn sql_views_and_supplied_rows_are_relations(
         source: NativeRelationSource::Sql(
             "WITH f AS (SELECT id FROM p WHERE gender = 'female') SELECT id FROM f".to_string(),
         ),
+        definition_key: None,
     });
     relations.push(NativeRelation {
         name: "__sof_node_3".to_string(),
@@ -389,6 +391,7 @@ async fn sql_views_and_supplied_rows_are_relations(
                 json!({"system": "http://loinc.org", "code": "it's"}),
             ],
         },
+        definition_key: None,
     });
     let result = run(
         runner,

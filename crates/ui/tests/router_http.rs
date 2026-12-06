@@ -3303,6 +3303,74 @@ async fn unparseable_versions_report_an_error_not_an_empty_diff() {
     assert!(html.contains("history__banner--error"));
 }
 
+#[tokio::test]
+async fn a_diff_past_its_budgets_is_truncated_with_a_notice() {
+    let array = |start: usize| {
+        let items: Vec<String> = (start..start + 20_000).map(|n| n.to_string()).collect();
+        format!("%5B{}%5D", items.join("%2C"))
+    };
+    let html = diff(&format!(
+        "from={}&to={}&show_metadata=true",
+        array(0),
+        array(1_000_000)
+    ))
+    .await;
+
+    assert_eq!(
+        html.matches(r#"class="diff-line diff-line--"#).count(),
+        4_000
+    );
+    assert_eq!(
+        html.matches(r#"class="diff-change diff-change--"#).count(),
+        1_000
+    );
+    assert_eq!(html.matches("diff__truncated").count(), 2);
+    assert!(html.contains("Only the first 4,000 lines are shown"));
+    assert!(html.contains("Only the first 1,000 field changes are shown"));
+    assert!(
+        html.len() < 4 * 1024 * 1024,
+        "the fragment stays bounded, got {} bytes",
+        html.len()
+    );
+}
+
+#[tokio::test]
+async fn a_diff_within_its_budgets_carries_no_truncation_notice() {
+    let html = diff("from=%5B1%2C2%2C3%5D&to=%5B4%2C5%2C6%5D&show_metadata=true").await;
+    assert!(html.contains("diff-table"));
+    assert!(!html.contains("diff__truncated"));
+}
+
+/// A thousand changes under one long key: every row's path names the key, so
+/// the fragment is only bounded if a row cuts what it prints.
+#[tokio::test]
+async fn a_diff_under_a_long_key_does_not_repeat_the_key_in_every_row() {
+    let key = "k".repeat(100_000);
+    let document = |value: u8| {
+        let fields: Vec<String> = (0..1_000)
+            .map(|n| format!("%22a{n}%22%3A{value}"))
+            .collect();
+        format!("%7B%22{key}%22%3A%7B{}%7D%7D", fields.join("%2C"))
+    };
+    let html = diff(&format!(
+        "from={}&to={}&show_metadata=true",
+        document(0),
+        document(1)
+    ))
+    .await;
+
+    assert_eq!(
+        html.matches(r#"class="diff-change diff-change--"#).count(),
+        1_000
+    );
+    assert!(html.contains("/a999</code>"));
+    assert!(
+        html.len() < 2 * 1024 * 1024,
+        "the fragment stays bounded, got {} bytes",
+        html.len()
+    );
+}
+
 /* Resources workspace (#282): the nav submenu + the page that ties the type
  * filter, search, and edit modal together. */
 

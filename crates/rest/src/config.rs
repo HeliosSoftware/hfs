@@ -13,7 +13,7 @@
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body (bytes; applies to the decompressed body for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds) |
 //! | `HFS_ENABLE_CORS` | true | Enable CORS |
-//! | `HFS_CORS_ORIGINS` | * | Allowed origins |
+//! | `HFS_CORS_ORIGINS` | * | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
 //! | `HFS_CORS_METHODS` | GET,POST,PUT,PATCH,DELETE,OPTIONS | Allowed methods |
 //! | `HFS_CORS_HEADERS` | Content-Type,Authorization,Accept,If-Match,If-None-Match,Prefer,Content-Encoding | Allowed headers |
 //! | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
@@ -993,6 +993,13 @@ pub struct BulkSubmitConfig {
     /// and so is the token request; empty maps no provider. See
     /// [`crate::bulk_submit_oauth::ProviderTenants`].
     pub provider_tenants: Vec<String>,
+    /// Lets the outbound client identity (`client_id` and `private_key`) be
+    /// used while authentication is disabled, where the tenant of a request
+    /// is whatever the caller sends and `provider_tenants` confines nothing.
+    /// Off by default, and the server then refuses to start in that
+    /// configuration; for local development and CI. Set with
+    /// `HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH`.
+    pub allow_outbound_oauth_without_auth: bool,
     /// `Retry-After` (seconds) advertised on an in-progress status poll once
     /// ingestion is under way.
     pub retry_after_secs: u64,
@@ -1062,6 +1069,7 @@ impl fmt::Debug for BulkSubmitConfig {
             trusted_providers,
             allow_private_networks,
             provider_tenants,
+            allow_outbound_oauth_without_auth,
             retry_after_secs,
             pre_ingest_retry_after_secs,
             manifest_page_size,
@@ -1117,6 +1125,10 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("trusted_providers", trusted_providers)
             .field("allow_private_networks", allow_private_networks)
             .field("provider_tenants", provider_tenants)
+            .field(
+                "allow_outbound_oauth_without_auth",
+                allow_outbound_oauth_without_auth,
+            )
             .field("retry_after_secs", retry_after_secs)
             .field("pre_ingest_retry_after_secs", pre_ingest_retry_after_secs)
             .field("manifest_page_size", manifest_page_size)
@@ -1172,6 +1184,7 @@ impl Default for BulkSubmitConfig {
             trusted_providers: Vec::new(),
             allow_private_networks: false,
             provider_tenants: Vec::new(),
+            allow_outbound_oauth_without_auth: false,
             retry_after_secs: 120,
             pre_ingest_retry_after_secs: 10,
             manifest_page_size: 1000,
@@ -1208,6 +1221,32 @@ impl BulkSubmitConfig {
     /// provider files with: both `client_id` and `private_key` are set.
     pub fn outbound_oauth_configured(&self) -> bool {
         self.client_id.is_some() && self.private_key.is_some()
+    }
+
+    /// Whether the outbound client identity may be used given whether
+    /// authentication is enabled.
+    ///
+    /// With authentication disabled the tenant of a request is whatever the
+    /// caller sends, so any caller could have HFS fetch from a mapped
+    /// tenant's Data Providers with its identity. That configuration is an
+    /// error naming the opt-in unless `allow_outbound_oauth_without_auth` is
+    /// set. Without an outbound identity there is nothing to refuse.
+    pub fn check_outbound_oauth_auth(&self, auth_enabled: bool) -> Result<(), String> {
+        if !self.outbound_oauth_configured()
+            || auth_enabled
+            || self.allow_outbound_oauth_without_auth
+        {
+            return Ok(());
+        }
+        Err(
+            "HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY are set while \
+             authentication is disabled (HFS_AUTH_ENABLED): any caller could name a tenant \
+             mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's \
+             Data Providers with its client identity. Enable authentication, unset the \
+             outbound identity, or set HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH=true \
+             (local development and CI only)"
+                .to_string(),
+        )
     }
 
     /// The `Retry-After` to advertise while a submission is pre-ingest.
@@ -1379,6 +1418,10 @@ impl BulkSubmitConfig {
                         .collect()
                 })
                 .unwrap_or(d.provider_tenants),
+            allow_outbound_oauth_without_auth: env.flag(
+                "HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH",
+                d.allow_outbound_oauth_without_auth,
+            ),
             retry_after_secs: env.u64("HFS_BULK_SUBMIT_RETRY_AFTER", d.retry_after_secs),
             pre_ingest_retry_after_secs: env.u64(
                 "HFS_BULK_SUBMIT_PRE_INGEST_RETRY_AFTER",
@@ -2015,6 +2058,17 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_SEED_CONFORMANCE", default_value = "true")]
     pub seed_conformance: bool,
 
+    /// Most large Bundle requests (bodies of 8 MiB or more) parsed and
+    /// executed at once; further ones wait. 0 disables the gate. Unset, the
+    /// gate defaults to 2 on SQLite-primary backends (where it stops
+    /// write-lock timeouts under concurrent large imports) and stays off on
+    /// every other backend, which handles that concurrency well and would
+    /// only lose throughput to it. The gate is taken after the request body
+    /// has been buffered, so it bounds parse-and-execute memory, not body
+    /// buffering, and time spent waiting counts toward HFS_REQUEST_TIMEOUT.
+    #[arg(long, env = "HFS_LARGE_BUNDLE_CONCURRENCY")]
+    pub large_bundle_concurrency: Option<usize>,
+
     /// Export sink type: "fs" (default, local filesystem) or "s3" (AWS S3).
     #[arg(long, env = "HFS_EXPORT_SINK", default_value = "fs")]
     pub export_sink: String,
@@ -2061,6 +2115,19 @@ pub struct ServerConfig {
     /// `429` with `Retry-After`.
     #[arg(long, env = "HFS_EXPORT_MAX_JOBS_PER_TENANT", default_value = "8")]
     pub export_max_jobs_per_tenant: usize,
+
+    /// Most export jobs one tenant runs at once; its further jobs stay queued
+    /// without taking an `HFS_EXPORT_MAX_CONCURRENCY` slot. Unset, it is one
+    /// less than `HFS_EXPORT_MAX_CONCURRENCY` (at least 1), so one tenant
+    /// cannot hold every slot.
+    #[arg(long, env = "HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT")]
+    pub export_max_running_jobs_per_tenant: Option<usize>,
+
+    /// Time limit, seconds, of the ViewDefinition subjects of one export job,
+    /// counted from when the job starts running. A job past it fails with a
+    /// `504` `timeout`. `0` disables the limit.
+    #[arg(long, env = "HFS_EXPORT_VIEW_TIMEOUT_SECS", default_value = "3600")]
+    pub export_view_timeout_secs: u64,
 
     /// Target rows per output shard for `$sql-export`.
     /// Large result sets are split into multiple files of this size.
@@ -2124,6 +2191,46 @@ pub struct ServerConfig {
     /// statement it runs (its own SQL and each SQL View's) on MongoDB and S3.
     #[arg(long, env = "HFS_SOF_SQLQUERY_TIMEOUT_SECS", default_value = "30")]
     pub sof_sqlquery_timeout_secs: u64,
+
+    /// Keep a stored copy ("materialized view") of every stored
+    /// ViewDefinition's rows, which SQL Queries (`$sql-run`, `$sql-export`)
+    /// read in place of compiling the view over the JSON documents. PostgreSQL only; ignored
+    /// by the other backends. Triggers on `resources` keep each copy current
+    /// inside the writing transaction; a bulk load rebuilds them afterwards.
+    ///
+    /// `false` removes the triggers, the catalog and the tables of an earlier
+    /// run at startup, and every view is compiled on every query again.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS",
+        default_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    pub sof_materialized_views: bool,
+
+    /// Seconds between passes that make the materialized views match the
+    /// stored ViewDefinitions: build a new or changed view, rebuild after a
+    /// bulk load, retry a failed one, drop a deleted one. Writing a
+    /// ViewDefinition starts a pass at once, whatever the interval.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS_INTERVAL_SECS",
+        default_value = "5",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub sof_materialized_views_interval_secs: u64,
+
+    /// How many seconds after a ViewDefinition was written a SQL Query that
+    /// reads it waits for its materialized view, instead of compiling it
+    /// over the JSON documents at once. A query that comes later, or whose
+    /// view is not built by then, compiles it. `0` never waits; at most half
+    /// of `HFS_REQUEST_TIMEOUT` is used.
+    #[arg(
+        long,
+        env = "HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS",
+        default_value = "15"
+    )]
+    pub sof_materialized_views_wait_secs: u64,
 
     /// Add an `X-HFS-Runner` response header naming the SQL-on-FHIR runner
     /// that served a `$sql-run` ViewDefinition request (e.g. `sqlite-indb`,
@@ -2189,6 +2296,7 @@ impl fmt::Debug for ServerConfig {
             max_body_size,
             request_timeout,
             batch_max_concurrency,
+            large_bundle_concurrency,
             enable_cors,
             cors_origins,
             cors_methods,
@@ -2250,6 +2358,8 @@ impl fmt::Debug for ServerConfig {
             export_presign_ttl_secs,
             export_max_concurrency,
             export_max_jobs_per_tenant,
+            export_max_running_jobs_per_tenant,
+            export_view_timeout_secs,
             export_shard_rows,
             export_controller,
             export_output_ttl_secs,
@@ -2258,6 +2368,9 @@ impl fmt::Debug for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd,
             sof_sqlquery_max_vds,
             sof_sqlquery_timeout_secs,
+            sof_materialized_views,
+            sof_materialized_views_interval_secs,
+            sof_materialized_views_wait_secs,
             sof_runner_header,
             terminology_server,
             multitenancy,
@@ -2272,6 +2385,7 @@ impl fmt::Debug for ServerConfig {
             .field("max_body_size", max_body_size)
             .field("request_timeout", request_timeout)
             .field("batch_max_concurrency", batch_max_concurrency)
+            .field("large_bundle_concurrency", large_bundle_concurrency)
             .field("enable_cors", enable_cors)
             .field("cors_origins", cors_origins)
             .field("cors_methods", cors_methods)
@@ -2374,6 +2488,11 @@ impl fmt::Debug for ServerConfig {
             .field("export_presign_ttl_secs", export_presign_ttl_secs)
             .field("export_max_concurrency", export_max_concurrency)
             .field("export_max_jobs_per_tenant", export_max_jobs_per_tenant)
+            .field(
+                "export_max_running_jobs_per_tenant",
+                export_max_running_jobs_per_tenant,
+            )
+            .field("export_view_timeout_secs", export_view_timeout_secs)
             .field("export_shard_rows", export_shard_rows)
             .field("export_controller", export_controller)
             .field("export_output_ttl_secs", export_output_ttl_secs)
@@ -2385,6 +2504,15 @@ impl fmt::Debug for ServerConfig {
             )
             .field("sof_sqlquery_max_vds", sof_sqlquery_max_vds)
             .field("sof_sqlquery_timeout_secs", sof_sqlquery_timeout_secs)
+            .field("sof_materialized_views", sof_materialized_views)
+            .field(
+                "sof_materialized_views_interval_secs",
+                sof_materialized_views_interval_secs,
+            )
+            .field(
+                "sof_materialized_views_wait_secs",
+                sof_materialized_views_wait_secs,
+            )
             .field("sof_runner_header", sof_runner_header)
             .field(
                 "terminology_server",
@@ -2488,6 +2616,27 @@ impl ServerConfig {
     pub fn storage_backend_mode(&self) -> Result<StorageBackendMode, String> {
         self.storage_backend.parse()
     }
+
+    /// The large-Bundle admission gate size actually in effect: the
+    /// operator's explicit `HFS_LARGE_BUNDLE_CONCURRENCY` if set, otherwise 2
+    /// on SQLite-primary backends and 0 (off) elsewhere (#2020).
+    ///
+    /// The backend is read from `storage_backend`, not from the storage value
+    /// handed to the app, and `storage_backend` defaults to `sqlite`. Code
+    /// that embeds this crate with another backend must set `storage_backend`
+    /// to match, or set `large_bundle_concurrency` explicitly; otherwise it
+    /// gets the SQLite default of 2.
+    pub fn effective_large_bundle_concurrency(&self) -> usize {
+        self.large_bundle_concurrency.unwrap_or_else(|| {
+            match self
+                .storage_backend_mode()
+                .map(StorageBackendMode::primary_backend_kind)
+            {
+                Ok(BackendKind::Sqlite) => 2,
+                _ => 0,
+            }
+        })
+    }
 }
 
 impl Default for ServerConfig {
@@ -2551,6 +2700,7 @@ impl Default for ServerConfig {
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
             seed_conformance: true,
+            large_bundle_concurrency: None,
             export_sink: "fs".to_string(),
             export_dir: "./exports".to_string(),
             export_s3_bucket: None,
@@ -2560,6 +2710,8 @@ impl Default for ServerConfig {
             export_presign_ttl_secs: 86_400,
             export_max_concurrency: 4,
             export_max_jobs_per_tenant: 8,
+            export_max_running_jobs_per_tenant: None,
+            export_view_timeout_secs: 3600,
             export_shard_rows: 500_000,
             export_controller: "memory".to_string(),
             export_output_ttl_secs: 86_400,
@@ -2568,6 +2720,9 @@ impl Default for ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_materialized_views: true,
+            sof_materialized_views_interval_secs: 5,
+            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
@@ -2579,6 +2734,22 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// The most export jobs one tenant runs at once:
+    /// `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT`, or one less than
+    /// `HFS_EXPORT_MAX_CONCURRENCY` when it is unset. Never below 1.
+    pub fn effective_export_max_running_jobs_per_tenant(&self) -> usize {
+        self.export_max_running_jobs_per_tenant
+            .unwrap_or_else(|| self.export_max_concurrency.saturating_sub(1))
+            .max(1)
+    }
+
+    /// The time limit of an export job's ViewDefinition subjects
+    /// (`HFS_EXPORT_VIEW_TIMEOUT_SECS`), or `None` when it is `0`.
+    pub fn export_view_timeout(&self) -> Option<std::time::Duration> {
+        (self.export_view_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.export_view_timeout_secs))
+    }
+
     /// Creates a new ServerConfig from environment variables.
     ///
     /// This is a convenience method that parses environment variables without
@@ -2708,6 +2879,10 @@ impl ServerConfig {
 
         if self.export_max_jobs_per_tenant == 0 {
             errors.push("HFS_EXPORT_MAX_JOBS_PER_TENANT cannot be 0".to_string());
+        }
+
+        if self.export_max_running_jobs_per_tenant == Some(0) {
+            errors.push("HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT cannot be 0".to_string());
         }
 
         if self.elasticsearch_nested_objects_limit == 0 {
@@ -2916,6 +3091,7 @@ impl ServerConfig {
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
             seed_conformance: true,
+            large_bundle_concurrency: None,
             export_sink: "fs".to_string(),
             export_dir: "./exports".to_string(),
             export_s3_bucket: None,
@@ -2925,6 +3101,8 @@ impl ServerConfig {
             export_presign_ttl_secs: 86_400,
             export_max_concurrency: 4,
             export_max_jobs_per_tenant: 8,
+            export_max_running_jobs_per_tenant: None,
+            export_view_timeout_secs: 3600,
             export_shard_rows: 500_000,
             export_controller: "memory".to_string(),
             export_output_ttl_secs: 86_400,
@@ -2933,6 +3111,9 @@ impl ServerConfig {
             sof_sqlquery_max_source_rows_per_vd: 1_000_000,
             sof_sqlquery_max_vds: 16,
             sof_sqlquery_timeout_secs: 30,
+            sof_materialized_views: true,
+            sof_materialized_views_interval_secs: 5,
+            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
@@ -2975,6 +3156,29 @@ fn implicit_default_fhir_version_error_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2020 review: unset, the large-Bundle gate is on (2) only when the
+    /// primary backend is SQLite; an explicit value wins everywhere.
+    #[test]
+    fn large_bundle_gate_defaults_by_backend() {
+        let mut config = ServerConfig::default();
+        assert_eq!(config.effective_large_bundle_concurrency(), 2);
+
+        config.storage_backend = "sqlite-elasticsearch".to_string();
+        assert_eq!(config.effective_large_bundle_concurrency(), 2);
+
+        for backend in ["postgres", "postgres-elasticsearch", "mongodb", "s3"] {
+            config.storage_backend = backend.to_string();
+            assert_eq!(config.effective_large_bundle_concurrency(), 0, "{backend}");
+        }
+
+        config.large_bundle_concurrency = Some(4);
+        assert_eq!(config.effective_large_bundle_concurrency(), 4);
+
+        config.storage_backend = "sqlite".to_string();
+        config.large_bundle_concurrency = Some(0);
+        assert_eq!(config.effective_large_bundle_concurrency(), 0);
+    }
 
     #[test]
     fn auto_or_count_parses_auto_zero_and_counts() {
@@ -3078,6 +3282,47 @@ mod tests {
             errors.iter().any(|e| e.contains("max terms count")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_export_max_running_jobs_per_tenant() {
+        let config = ServerConfig {
+            export_max_running_jobs_per_tenant: Some(0),
+            ..Default::default()
+        };
+        let errors = config
+            .validate()
+            .expect_err("a zero per-tenant running export job limit must fail startup validation");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn export_running_jobs_per_tenant_defaults_to_one_below_the_concurrency() {
+        let config = ServerConfig::default();
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 3);
+        assert_eq!(
+            config.export_view_timeout(),
+            Some(std::time::Duration::from_secs(3600))
+        );
+
+        let config = ServerConfig {
+            export_max_concurrency: 1,
+            export_view_timeout_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 1);
+        assert_eq!(config.export_view_timeout(), None);
+
+        let config = ServerConfig {
+            export_max_running_jobs_per_tenant: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(config.effective_export_max_running_jobs_per_tenant(), 4);
     }
 
     #[test]
@@ -4367,6 +4612,51 @@ mod tests {
             ..BulkSubmitConfig::default()
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_outbound_oauth_without_auth_needs_the_opt_in() {
+        let outbound = BulkSubmitConfig {
+            client_id: Some("hfs-client".to_string()),
+            private_key: Some("pem".to_string()),
+            provider_tenants: vec!["https://p.example=t1".to_string()],
+            ..BulkSubmitConfig::default()
+        };
+        let err = outbound.check_outbound_oauth_auth(false).unwrap_err();
+        assert!(
+            err.contains("HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH"),
+            "{err}"
+        );
+        assert!(err.contains("authentication is disabled"), "{err}");
+        assert!(outbound.check_outbound_oauth_auth(true).is_ok());
+
+        let opted_in = BulkSubmitConfig {
+            allow_outbound_oauth_without_auth: true,
+            ..outbound
+        };
+        assert!(opted_in.check_outbound_oauth_auth(false).is_ok());
+        assert!(opted_in.check_outbound_oauth_auth(true).is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_without_an_outbound_identity_starts_without_auth() {
+        assert!(
+            BulkSubmitConfig::default()
+                .check_outbound_oauth_auth(false)
+                .is_ok()
+        );
+        for cfg in [
+            BulkSubmitConfig {
+                client_id: Some("hfs-client".to_string()),
+                ..BulkSubmitConfig::default()
+            },
+            BulkSubmitConfig {
+                private_key: Some("pem".to_string()),
+                ..BulkSubmitConfig::default()
+            },
+        ] {
+            assert!(cfg.check_outbound_oauth_auth(false).is_ok());
+        }
     }
 
     #[test]

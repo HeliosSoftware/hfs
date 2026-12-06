@@ -291,6 +291,7 @@ impl MailpitHandle {
             password: None,
             encryption: SmtpEncryption::None,
             from_address: from.to_string(),
+            allow_from_override: false,
             default_subject: None,
             timeout_secs: 10,
         }
@@ -575,6 +576,7 @@ async fn email_subscription_with_non_mailto_endpoint_is_rejected_at_registration
                 password: None,
                 encryption: SmtpEncryption::None,
                 from_address: "hfs@integration.test".into(),
+                allow_from_override: false,
                 default_subject: None,
                 timeout_secs: 5,
             }),
@@ -591,6 +593,72 @@ async fn email_subscription_with_non_mailto_endpoint_is_rejected_at_registration
         .register(TENANT_ID, "sub-email-bad", &sub, current_fhir_version())
         .expect_err("non-mailto endpoint should be rejected");
     assert!(matches!(err, SubscriptionError::InvalidEndpoint { .. }));
+}
+
+fn engine_without_relay(allow_from_override: bool) -> SubscriptionEngine {
+    SubscriptionEngine::new(
+        SubscriptionConfig {
+            max_retries: 1,
+            supported_channel_types: vec!["email".to_string()],
+            smtp: Some(SmtpSettings {
+                host: "localhost".into(),
+                port: 25,
+                username: None,
+                password: None,
+                encryption: SmtpEncryption::None,
+                from_address: "hfs@integration.test".into(),
+                allow_from_override,
+                default_subject: None,
+                timeout_secs: 5,
+            }),
+            ..Default::default()
+        },
+        "http://localhost:8080".to_string(),
+    )
+}
+
+#[tokio::test]
+async fn email_subscription_with_from_header_is_rejected_at_registration_by_default() {
+    let engine = engine_without_relay(false);
+    engine.on_resource_event(topic_create_event()).await;
+
+    let sub = email_subscription_resource(
+        "sub-email-from",
+        "mailto:ops@integration.test",
+        "id-only",
+        &[("From", "\"Chief Medical Officer\" <cmo@integration.test>")],
+    );
+    let err = engine
+        .manager()
+        .register(TENANT_ID, "sub-email-from", &sub, current_fhir_version())
+        .expect_err("a From header should be rejected");
+    assert!(
+        matches!(err, SubscriptionError::InvalidSubscription { ref message } if message.contains("From header")),
+        "{err:?}"
+    );
+    assert!(
+        engine
+            .manager()
+            .get_subscription(TENANT_ID, "sub-email-from")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn email_subscription_with_from_header_is_registered_when_the_operator_allows_it() {
+    let engine = engine_without_relay(true);
+    engine.on_resource_event(topic_create_event()).await;
+
+    let sub = email_subscription_resource(
+        "sub-email-from-ok",
+        "mailto:ops@integration.test",
+        "id-only",
+        &[("From", "lab@integration.test")],
+    );
+    engine
+        .manager()
+        .register(TENANT_ID, "sub-email-from-ok", &sub, current_fhir_version())
+        .expect("a From header is accepted once the operator opts in");
 }
 
 #[tokio::test]

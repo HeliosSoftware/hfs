@@ -300,7 +300,7 @@ These functions live in their respective persistence modules (e.g., `helios_pers
 
 | Operation | Event Type | Action | Key Details |
 |-----------|-----------|--------|-------------|
-| `$sql-run`, `$sql-export` | `rest` | `E` | `audit-operation=sql-run` / `sql-export`, one `resource-type` per type read, `subject`; outcome `0` or `8` |
+| `$sql-run`, `$sql-export` | `rest` | `E` | `audit-operation=sql-run` / `sql-export`, one `resource-type` per type read, `subject`, `subject-source` (`inline`, `canonical` or `reference`), and `subject-version` (`type/id/_history/versionId`, a stored subject) or `subject-digest` (`sha256:…`, an inline one); for a Library subject, one `dependency-version` per stored ViewDefinition or Library it depends on and one `dependency-digest` per dependency taken from the request's `context`; outcome `0` or `8` |
 
 ### Batch and Transaction Correlation
 
