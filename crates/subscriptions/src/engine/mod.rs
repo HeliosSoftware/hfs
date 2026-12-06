@@ -13,6 +13,7 @@ use dispatch::{CompletionTicket, SchedulerOwner, SchedulerState};
 use std::sync::{Arc, RwLock};
 
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use helios_persistence::core::ResourceStorage;
 use helios_persistence::error::StorageError;
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
@@ -48,6 +49,8 @@ pub struct SubscriptionEngine {
 struct EngineCore {
     topic_registry: Arc<InMemoryTopicRegistry>,
     topic_resource_index: DashMap<(String, String, String), String>,
+    /// The `(resource type, id)` that owns each registered `(tenant, canonical URL)`.
+    topic_owners: DashMap<(String, String), (String, String)>,
     manager: Arc<SubscriptionManager>,
     evaluator: EventEvaluator,
     rest_hook_channel: Arc<RestHookChannel>,
@@ -178,6 +181,7 @@ impl SubscriptionEngine {
         let core = Arc::new(EngineCore {
             topic_registry,
             topic_resource_index: DashMap::new(),
+            topic_owners: DashMap::new(),
             manager,
             evaluator,
             rest_hook_channel,
@@ -243,9 +247,9 @@ impl SubscriptionEngine {
         resource_type: &str,
         resource_id: Option<&str>,
         topic: TopicDefinition,
-    ) {
+    ) -> bool {
         self.core
-            .register_topic(tenant_id, resource_type, resource_id, topic);
+            .register_topic(tenant_id, resource_type, resource_id, topic)
     }
 
     /// Returns a reference to the subscription manager.
@@ -329,6 +333,9 @@ impl SubscriptionEngine {
         for url in self.core.topic_registry.list_topics(tenant_id) {
             self.core.topic_registry.remove_topic(tenant_id, &url);
         }
+        self.core
+            .topic_owners
+            .retain(|(owner_tenant, _), _| owner_tenant != tenant_id);
     }
 
     fn forget_type(&self, tenant_id: &str, resource_type: &str) {
@@ -632,32 +639,108 @@ impl EngineCore {
     /// Shared by live writes and startup rehydration so rename and payload-free
     /// deletion have the same tenant-scoped index after a restart. Exported
     /// resources without a usable string ID still register their definition.
+    ///
+    /// A canonical URL belongs to the resource that first registered it in the
+    /// tenant. A different resource declaring the same URL is refused: the
+    /// owner's definition stays in place and `false` is returned. A canonical
+    /// the refused resource owned before the write is withdrawn, because the
+    /// resource no longer declares it.
     pub(crate) fn register_topic(
         &self,
         tenant_id: &str,
         resource_type: &str,
         resource_id: Option<&str>,
         topic: TopicDefinition,
-    ) {
+    ) -> bool {
         let canonical_url = topic.canonical_url.clone();
-        if let Some(resource_id) = resource_id.filter(|id| !id.is_empty()) {
-            let key = (
-                tenant_id.to_string(),
-                resource_type.to_string(),
-                resource_id.to_string(),
-            );
-            if let Some(previous_url) = self
-                .topic_resource_index
-                .insert(key, canonical_url.clone())
-                .filter(|previous_url| previous_url != &canonical_url)
-            {
-                self.topic_registry.remove_topic(tenant_id, &previous_url);
-            }
-        } else {
+        let owner = resource_id
+            .filter(|id| !id.is_empty())
+            .map(|id| (resource_type.to_string(), id.to_string()));
+        if owner.is_none() {
             warn!(tenant_id, resource_type, topic_url = %canonical_url,
                 "Registering topic without a resource ID; lifecycle index unavailable");
         }
-        self.topic_registry.add_topic(tenant_id, topic);
+
+        let registered = match self
+            .topic_owners
+            .entry((tenant_id.to_string(), canonical_url.clone()))
+        {
+            Entry::Occupied(entry) => {
+                if owner.as_ref() == Some(entry.get()) {
+                    self.topic_registry.add_topic(tenant_id, topic);
+                    true
+                } else {
+                    warn!(
+                        tenant_id,
+                        resource_type,
+                        resource_id = resource_id.unwrap_or_default(),
+                        topic_url = %canonical_url,
+                        owner_type = %entry.get().0,
+                        owner_id = %entry.get().1,
+                        "Topic canonical URL is already defined by another resource; \
+                         keeping the existing definition"
+                    );
+                    false
+                }
+            }
+            Entry::Vacant(entry) => {
+                self.topic_registry.add_topic(tenant_id, topic);
+                if let Some(owner) = owner.clone() {
+                    entry.insert(owner);
+                }
+                true
+            }
+        };
+
+        if let Some((owner_type, owner_id)) = owner {
+            let key = (tenant_id.to_string(), owner_type, owner_id.clone());
+            let previous_url = if registered {
+                self.topic_resource_index.insert(key, canonical_url.clone())
+            } else {
+                self.topic_resource_index.remove(&key).map(|(_, url)| url)
+            };
+            if let Some(previous_url) = previous_url.filter(|url| url != &canonical_url) {
+                self.release_topic(tenant_id, resource_type, &owner_id, &previous_url);
+            }
+        }
+        registered
+    }
+
+    /// Withdraws a canonical URL on behalf of one resource.
+    ///
+    /// The topic is removed only when that resource owns the canonical, or
+    /// when the canonical has no recorded owner. Returns whether a definition
+    /// was removed.
+    fn release_topic(
+        &self,
+        tenant_id: &str,
+        resource_type: &str,
+        resource_id: &str,
+        canonical_url: &str,
+    ) -> bool {
+        match self
+            .topic_owners
+            .entry((tenant_id.to_string(), canonical_url.to_string()))
+        {
+            Entry::Occupied(entry) => {
+                let (owner_type, owner_id) = entry.get();
+                if owner_type.as_str() == resource_type && owner_id.as_str() == resource_id {
+                    let removed = self.topic_registry.remove_topic(tenant_id, canonical_url);
+                    entry.remove();
+                    removed
+                } else {
+                    debug!(
+                        tenant_id,
+                        resource_type,
+                        resource_id,
+                        topic_url = %canonical_url,
+                        "Topic canonical URL is owned by another resource; not withdrawn"
+                    );
+                    false
+                }
+            }
+            Entry::Vacant(_) => self.topic_registry.remove_topic(tenant_id, canonical_url),
+        }
     }
 
     /// Handle a SubscriptionTopic resource event.
@@ -714,9 +797,12 @@ impl EngineCore {
                 }
 
                 for canonical_url in candidate_urls {
-                    let removed = self
-                        .topic_registry
-                        .remove_topic(event.tenant_id.as_ref(), &canonical_url);
+                    let removed = self.release_topic(
+                        event.tenant_id.as_ref(),
+                        event.resource_type,
+                        event.resource_id,
+                        &canonical_url,
+                    );
                     info!(
                         resource_id = %event.resource_id,
                         topic_url = %canonical_url,
@@ -730,16 +816,17 @@ impl EngineCore {
                     match InMemoryTopicRegistry::parse_topic_resource(resource) {
                         Ok(topic) => {
                             let canonical_url = topic.canonical_url.clone();
-                            info!(
-                                topic_url = %canonical_url,
-                                "Registered SubscriptionTopic"
-                            );
-                            self.register_topic(
+                            if self.register_topic(
                                 event.tenant_id.as_ref(),
                                 event.resource_type,
                                 Some(event.resource_id),
                                 topic,
-                            );
+                            ) {
+                                info!(
+                                    topic_url = %canonical_url,
+                                    "Registered SubscriptionTopic"
+                                );
+                            }
                         }
                         Err(e) => {
                             warn!(
@@ -821,9 +908,12 @@ impl EngineCore {
                 candidate_urls.dedup();
 
                 for canonical_url in candidate_urls {
-                    let removed = self
-                        .topic_registry
-                        .remove_topic(event.tenant_id.as_ref(), &canonical_url);
+                    let removed = self.release_topic(
+                        event.tenant_id.as_ref(),
+                        event.resource_type,
+                        event.resource_id,
+                        &canonical_url,
+                    );
                     info!(
                         resource_id = %event.resource_id,
                         topic_url = %canonical_url,
@@ -839,16 +929,17 @@ impl EngineCore {
                     match InMemoryTopicRegistry::parse_r4_backport_basic_topic_resource(resource) {
                         Ok(Some(topic)) => {
                             let canonical_url = topic.canonical_url.clone();
-                            info!(
-                                topic_url = %canonical_url,
-                                "Registered R4 Basic SubscriptionTopic"
-                            );
-                            self.register_topic(
+                            if self.register_topic(
                                 event.tenant_id.as_ref(),
                                 event.resource_type,
                                 Some(event.resource_id),
                                 topic,
-                            );
+                            ) {
+                                info!(
+                                    topic_url = %canonical_url,
+                                    "Registered R4 Basic SubscriptionTopic"
+                                );
+                            }
                             true
                         }
                         Ok(None) => false,
@@ -1801,6 +1892,260 @@ mod tests {
             assert!(engine.core.topic_resource_index.is_empty());
         }
         assert!(engine.topic_registry().list_topics("tenant-b").is_empty());
+    }
+
+    fn owned_topic_event(
+        version: FhirVersion,
+        id: &str,
+        url: &str,
+        trigger: &str,
+        event_type: ResourceEventType,
+    ) -> ResourceEvent {
+        let mut event = tenant_topic_event(version, "tenant-a", url, trigger);
+        event.resource_id = id.to_string();
+        event.resource.as_mut().unwrap()["id"] = json!(id);
+        event.event_type = event_type;
+        event
+    }
+
+    fn payload_free_delete(version: FhirVersion, id: &str, url: &str) -> ResourceEvent {
+        let mut event = owned_topic_event(version, id, url, "Patient", ResourceEventType::Delete);
+        event.resource = None;
+        event
+    }
+
+    fn trigger_of(engine: &SubscriptionEngine, url: &str) -> Option<String> {
+        engine
+            .topic_registry()
+            .get_topic("tenant-a", url)
+            .map(|topic| topic.resource_triggers[0].resource_type.clone())
+    }
+
+    fn matched_urls(engine: &SubscriptionEngine, resource_type: &str) -> Vec<String> {
+        engine
+            .topic_registry()
+            .matching_topics("tenant-a", resource_type, ResourceEventType::Create)
+            .into_iter()
+            .map(|topic_match| topic_match.topic_url)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_second_resource_cannot_replace_a_canonical_it_does_not_own() {
+        let url = "http://example.org/topic/shared";
+        for version in enabled_versions() {
+            let engine = make_engine("http://example.org/fhir");
+            engine
+                .on_resource_event(owned_topic_event(
+                    version,
+                    "a",
+                    url,
+                    "Encounter",
+                    ResourceEventType::Create,
+                ))
+                .await;
+            for event_type in [ResourceEventType::Create, ResourceEventType::Update] {
+                engine
+                    .on_resource_event(owned_topic_event(
+                        version,
+                        "b",
+                        url,
+                        "Observation",
+                        event_type,
+                    ))
+                    .await;
+                assert_eq!(
+                    trigger_of(&engine, url).as_deref(),
+                    Some("Encounter"),
+                    "{version:?}"
+                );
+                assert_eq!(matched_urls(&engine, "Encounter"), vec![url.to_string()]);
+                assert!(matched_urls(&engine, "Observation").is_empty());
+            }
+
+            engine
+                .on_resource_event(owned_topic_event(
+                    version,
+                    "a",
+                    url,
+                    "Patient",
+                    ResourceEventType::Update,
+                ))
+                .await;
+            assert_eq!(
+                trigger_of(&engine, url).as_deref(),
+                Some("Patient"),
+                "{version:?}: the owner can still update its own definition"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_non_owner_keeps_the_canonical_registered() {
+        let url = "http://example.org/topic/shared";
+        for version in enabled_versions() {
+            for payload in 0..3 {
+                let engine = make_engine("http://example.org/fhir");
+                engine
+                    .on_resource_event(owned_topic_event(
+                        version,
+                        "a",
+                        url,
+                        "Encounter",
+                        ResourceEventType::Create,
+                    ))
+                    .await;
+                let conflicting =
+                    owned_topic_event(version, "b", url, "Observation", ResourceEventType::Create);
+                engine.on_resource_event(conflicting.clone()).await;
+
+                let mut delete = conflicting;
+                delete.event_type = ResourceEventType::Delete;
+                match payload {
+                    0 => {}
+                    1 => {
+                        delete.previous_resource = delete.resource.take();
+                    }
+                    _ => {
+                        delete.resource = None;
+                    }
+                }
+                engine.on_resource_event(delete).await;
+                assert_eq!(
+                    trigger_of(&engine, url).as_deref(),
+                    Some("Encounter"),
+                    "{version:?}, payload {payload}"
+                );
+
+                engine
+                    .on_resource_event(payload_free_delete(version, "a", url))
+                    .await;
+                assert!(
+                    trigger_of(&engine, url).is_none(),
+                    "{version:?}, payload {payload}: the owner withdraws its canonical"
+                );
+                engine
+                    .on_resource_event(owned_topic_event(
+                        version,
+                        "b",
+                        url,
+                        "Observation",
+                        ResourceEventType::Create,
+                    ))
+                    .await;
+                assert_eq!(
+                    trigger_of(&engine, url).as_deref(),
+                    Some("Observation"),
+                    "{version:?}, payload {payload}: a released canonical can be claimed"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn renaming_a_non_owner_keeps_the_canonical_registered() {
+        let url = "http://example.org/topic/shared";
+        let other = "http://example.org/topic/other";
+        for version in enabled_versions() {
+            let engine = make_engine("http://example.org/fhir");
+            engine
+                .on_resource_event(owned_topic_event(
+                    version,
+                    "a",
+                    url,
+                    "Encounter",
+                    ResourceEventType::Create,
+                ))
+                .await;
+            engine
+                .on_resource_event(owned_topic_event(
+                    version,
+                    "b",
+                    url,
+                    "Observation",
+                    ResourceEventType::Create,
+                ))
+                .await;
+
+            engine
+                .on_resource_event(owned_topic_event(
+                    version,
+                    "b",
+                    other,
+                    "Observation",
+                    ResourceEventType::Update,
+                ))
+                .await;
+            assert_eq!(
+                trigger_of(&engine, url).as_deref(),
+                Some("Encounter"),
+                "{version:?}"
+            );
+            assert_eq!(trigger_of(&engine, other).as_deref(), Some("Observation"));
+
+            engine
+                .on_resource_event(owned_topic_event(
+                    version,
+                    "b",
+                    url,
+                    "Observation",
+                    ResourceEventType::Update,
+                ))
+                .await;
+            assert_eq!(
+                trigger_of(&engine, url).as_deref(),
+                Some("Encounter"),
+                "{version:?}"
+            );
+            assert!(
+                trigger_of(&engine, other).is_none(),
+                "{version:?}: a canonical its owner no longer declares is withdrawn"
+            );
+
+            engine
+                .on_resource_event(payload_free_delete(version, "b", url))
+                .await;
+            assert_eq!(
+                trigger_of(&engine, url).as_deref(),
+                Some("Encounter"),
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn register_topic_reports_whether_the_definition_was_accepted() {
+        let engine = make_engine("http://example.org/fhir");
+        let url = "http://example.org/topic/encounter-start";
+        let mut conflicting = encounter_topic();
+        conflicting.resource_triggers[0].resource_type = "Observation".to_string();
+
+        assert!(engine.register_topic(
+            "tenant-a",
+            "SubscriptionTopic",
+            Some("a"),
+            encounter_topic()
+        ));
+        assert!(!engine.register_topic(
+            "tenant-a",
+            "SubscriptionTopic",
+            Some("b"),
+            conflicting.clone()
+        ));
+        assert!(!engine.register_topic("tenant-a", "Basic", Some("a"), conflicting.clone()));
+        assert!(!engine.register_topic("tenant-a", "SubscriptionTopic", None, conflicting.clone()));
+        assert_eq!(trigger_of(&engine, url).as_deref(), Some("Encounter"));
+
+        assert!(engine.register_topic("tenant-b", "SubscriptionTopic", Some("b"), conflicting));
+        assert_eq!(
+            engine
+                .topic_registry()
+                .get_topic("tenant-b", url)
+                .unwrap()
+                .resource_triggers[0]
+                .resource_type,
+            "Observation"
+        );
     }
 
     #[tokio::test]
