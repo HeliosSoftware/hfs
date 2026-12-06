@@ -151,7 +151,7 @@ Comparators supported: `eq` (default), `in`. Native `filterBy.comparator` values
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_SUBSCRIPTIONS_ENABLED` | `false` | Enable the subscription engine |
+| `HFS_SUBSCRIPTIONS_ENABLED` | `false` | Enable the subscription engine. On/off settings in this table accept `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off` in any case; surrounding whitespace is ignored and a blank value keeps the default. `hfs` refuses to start on any other value, and on a handshake, rehydration, status-write or SMTP number that does not parse |
 | `HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY` | `1024` | Resource events waiting for evaluation |
 | `HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS` | `1024` | Global queued + active notifications, including retry sleeps |
 | `HFS_SUBSCRIPTION_PER_SUBSCRIPTION_QUEUE_CAPACITY` | `32` | Queued + active notifications for one `(tenant, subscription_id)` |
@@ -202,7 +202,7 @@ The email channel is enabled only when `HFS_SUBSCRIPTION_SMTP_HOST` and `HFS_SUB
 | `HFS_SUBSCRIPTION_SMTP_PASSWORD` | (none) | SMTP auth password. |
 | `HFS_SUBSCRIPTION_SMTP_ENCRYPTION` | `starttls` | `none` \| `starttls` \| `tls`. |
 | `HFS_SUBSCRIPTION_SMTP_FROM` | (unset → email disabled) | `From:` mailbox (RFC 5322) of every notification, and the SMTP envelope sender. |
-| `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE` | `false` | `true` or `1` lets a Subscription's `From` header replace the visible `From:`. Off, a Subscription carrying a `From` header is not registered. |
+| `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE` | `false` | On (`true`, `1`, `yes` or `on`; `hfs` refuses to start on a value that is not an on/off value) lets a Subscription's `From` header replace the visible `From:`. Off, a Subscription carrying a `From` header is not registered. |
 | `HFS_SUBSCRIPTION_SMTP_DEFAULT_SUBJECT` | built-in template | Default `Subject:` template. Supports `{notification-type}`, `{topic-url}`, `{event-number}`. |
 | `HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS` | `30` | Per-send timeout. |
 
