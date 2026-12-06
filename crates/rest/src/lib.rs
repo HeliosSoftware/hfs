@@ -762,6 +762,8 @@ where
             let max_concurrency = Some(config.export_max_concurrency);
             let shard_rows = Some(config.export_shard_rows);
             let max_jobs_per_tenant = config.export_max_jobs_per_tenant;
+            let max_running_per_tenant = config.effective_export_max_running_jobs_per_tenant();
+            let view_timeout = config.export_view_timeout();
             // Reaper that reclaims finished jobs' output after the TTL. The
             // interval is clamped to >= 1s because `tokio::time::interval`
             // panics on a zero period.
@@ -819,7 +821,9 @@ where
                         shard_rows,
                         cleanup,
                     )
-                    .with_max_jobs_per_tenant(max_jobs_per_tenant),
+                    .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_running_jobs_per_tenant(max_running_per_tenant)
+                    .with_view_timeout(view_timeout),
                 )
             } else {
                 info!(dir = %config.export_dir, "Export controller: InMemory + FilesystemSink");
@@ -832,7 +836,9 @@ where
                         shard_rows,
                         cleanup,
                     )
-                    .with_max_jobs_per_tenant(max_jobs_per_tenant),
+                    .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_running_jobs_per_tenant(max_running_per_tenant)
+                    .with_view_timeout(view_timeout),
                 )
             }
 
@@ -854,7 +860,9 @@ where
                         shard_rows,
                         cleanup,
                     )
-                    .with_max_jobs_per_tenant(max_jobs_per_tenant),
+                    .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_running_jobs_per_tenant(max_running_per_tenant)
+                    .with_view_timeout(view_timeout),
                 )
             }
         };
