@@ -35,7 +35,10 @@
 //! `400 Bad Request` if the header is missing.
 //!
 //! A tenant may have at most `HFS_EXPORT_MAX_JOBS_PER_TENANT` jobs queued or
-//! running; one more is `429 Too Many Requests` with `Retry-After`.
+//! running; one more is `429 Too Many Requests` with `Retry-After`. Requests
+//! without an authenticated principal name their own tenant, so together they
+//! may also have at most `HFS_EXPORT_MAX_JOBS_ANONYMOUS` jobs queued or running
+//! across all tenants, refused the same way.
 //!
 //! A request over any of these fixed limits is a `400 Bad Request` that names
 //! the limit, returned before the work it bounds: 64 `subject` entries, 1000
@@ -782,7 +785,7 @@ where
 
     let job_id = match controller.submit(task) {
         Ok(job_id) => job_id,
-        Err(e @ SubmitError::TenantJobLimit { .. }) => {
+        Err(e @ (SubmitError::TenantJobLimit { .. } | SubmitError::AnonymousJobLimit { .. })) => {
             return Err(RestError::TooManyRequests {
                 message: e.to_string(),
                 retry_after_secs: Some(JOB_LIMIT_RETRY_AFTER_SECS),

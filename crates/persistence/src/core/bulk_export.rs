@@ -1044,6 +1044,11 @@ pub trait BulkExportStorage: Send + Sync {
     /// enforce the per-tenant concurrency cap at kickoff.
     async fn count_active_exports(&self, tenant: &TenantContext) -> StorageResult<u64>;
 
+    /// Counts active (`accepted` or `in_progress`) jobs across *all* tenants —
+    /// used to enforce the server-wide cap on kick-offs whose tenant is not
+    /// validated by authentication.
+    async fn count_active_exports_all_tenants(&self) -> StorageResult<u64>;
+
     /// Counts the tenant's export jobs currently in `status`.
     ///
     /// Used by the dashboard to show the running (`in-progress`) / queued

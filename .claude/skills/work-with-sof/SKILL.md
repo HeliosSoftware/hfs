@@ -159,6 +159,7 @@ in-process fallback.
 | `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT` | `HFS_EXPORT_MAX_CONCURRENCY` − 1 (min `1`) | Maximum export jobs one tenant runs at once; the rest stay queued without taking a concurrency slot |
 | `HFS_EXPORT_VIEW_TIMEOUT_SECS` | `3600` | Time limit for the ViewDefinition subjects of one export job, from when it starts running; past it the job fails with `504` `timeout`. `0` disables it |
 | `HFS_EXPORT_MAX_JOBS_PER_TENANT` | `8` | Maximum queued + running export jobs per tenant; beyond it `$sql-export` returns `429` with `Retry-After: 5` |
+| `HFS_EXPORT_MAX_JOBS_ANONYMOUS` | `32` | Maximum queued + running export jobs, across all tenants, for requests without an authenticated principal; beyond it `$sql-export` returns `429` with `Retry-After: 5` |
 | `HFS_EXPORT_SHARD_ROWS` | `500000` | Target rows per output shard; larger results split across files; `0` = a single shard held fully in memory |
 | `HFS_EXPORT_CONTROLLER` | `memory` | Job-controller backend (`memory` in-process; `kafka`/`sqs` reserved) |
 | `HFS_EXPORT_OUTPUT_TTL` | `86400` | Retention (seconds) for a finished job's output + bookkeeping; the cleanup reaper then deletes shards and drops the job (later polls/downloads → `404`) |

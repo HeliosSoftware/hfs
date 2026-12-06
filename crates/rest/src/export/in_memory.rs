@@ -212,6 +212,10 @@ pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
 /// Default maximum number of export jobs one tenant may have queued or running.
 pub const DEFAULT_MAX_JOBS_PER_TENANT: usize = 8;
 
+/// Default maximum number of export jobs that tasks without an owning subject
+/// may have queued or running, across all tenants.
+pub const DEFAULT_MAX_JOBS_ANONYMOUS: usize = 32;
+
 /// Rows a running export job reads from one row stream between two checks that
 /// it is still `Running` (#1704). `run_view` also checks once per call, so a
 /// cancelled job stops before its next stream and within this many rows of the
@@ -259,7 +263,11 @@ impl From<String> for JobOwner {
 /// in memory, so the queue is bounded per tenant. Of those, at most
 /// [`with_max_running_jobs_per_tenant`](InMemoryController::with_max_running_jobs_per_tenant)
 /// run at once, and a job's ViewDefinition subjects stop at
-/// [`with_view_timeout`](InMemoryController::with_view_timeout).
+/// [`with_view_timeout`](InMemoryController::with_view_timeout). A task without
+/// an owning subject comes from a request that was not authenticated, whose
+/// tenant is whatever the caller named; such tasks also share
+/// [`with_max_jobs_anonymous`](InMemoryController::with_max_jobs_anonymous)
+/// places across all tenants.
 pub struct InMemoryController<Sink: ExportSink> {
     jobs: Arc<DashMap<String, JobStatus>>,
     /// Tenant (and subject) that submitted each job. Used to gate status /
@@ -274,6 +282,10 @@ pub struct InMemoryController<Sink: ExportSink> {
     /// running. A tenant's entry is removed when its count reaches zero.
     active_jobs: Arc<DashMap<String, TenantJobs>>,
     max_jobs_per_tenant: usize,
+    /// The jobs submitted without an owning subject whose worker task has not
+    /// ended, across all tenants.
+    anonymous_jobs: Arc<std::sync::atomic::AtomicUsize>,
+    max_jobs_anonymous: usize,
     /// Most jobs one tenant runs at once; the rest of its jobs stay queued
     /// without holding a permit of `semaphore`.
     max_running_jobs_per_tenant: usize,
@@ -350,6 +362,39 @@ impl Drop for TenantJobSlot {
     }
 }
 
+/// One of the places in [`InMemoryController::anonymous_jobs`], held by the
+/// worker task of a job submitted without an owning subject from `submit`
+/// until the task ends. Dropping it, including on a panic, gives the place
+/// back.
+struct AnonymousJobSlot {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AnonymousJobSlot {
+    /// Takes a place, or returns `None` when `max` are already held.
+    fn acquire(active: &Arc<std::sync::atomic::AtomicUsize>, max: usize) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        // `fetch_update` is deprecated from Rust 1.98 in favour of
+        // `try_update`, which is unstable on the 1.90 MSRV.
+        #[allow(deprecated)]
+        let _ = active
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Self {
+            active: Arc::clone(active),
+        })
+    }
+}
+
+impl Drop for AnonymousJobSlot {
+    fn drop(&mut self) {
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl<Sink: ExportSink> InMemoryController<Sink> {
     /// Creates a new `InMemoryController`.
     ///
@@ -395,6 +440,8 @@ impl<Sink: ExportSink> InMemoryController<Sink> {
             shard_rows: shard_rows.unwrap_or(planner::DEFAULT_SHARD_ROWS),
             active_jobs: Arc::new(DashMap::new()),
             max_jobs_per_tenant: DEFAULT_MAX_JOBS_PER_TENANT,
+            anonymous_jobs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_jobs_anonymous: DEFAULT_MAX_JOBS_ANONYMOUS,
             max_running_jobs_per_tenant: concurrency.max(1),
             view_timeout: None,
             output_ttl: cleanup.map(|c| c.output_ttl),
@@ -431,6 +478,16 @@ impl<Sink: ExportSink> InMemoryController<Sink> {
     /// beyond it with [`SubmitError::TenantJobLimit`].
     pub fn with_max_jobs_per_tenant(mut self, max: usize) -> Self {
         self.max_jobs_per_tenant = max;
+        self
+    }
+
+    /// Sets the most export jobs that tasks without an owning subject may
+    /// have queued or running at once, across all tenants (defaults to
+    /// [`DEFAULT_MAX_JOBS_ANONYMOUS`]). `submit` refuses such a job beyond it
+    /// with [`SubmitError::AnonymousJobLimit`]. A task with an owning subject
+    /// neither counts toward the limit nor is refused by it.
+    pub fn with_max_jobs_anonymous(mut self, max: usize) -> Self {
+        self.max_jobs_anonymous = max;
         self
     }
 
@@ -497,6 +554,18 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
                 limit: self.max_jobs_per_tenant,
             });
         };
+        let anonymous_slot = if task.owner_subject.is_none() {
+            let Some(slot) =
+                AnonymousJobSlot::acquire(&self.anonymous_jobs, self.max_jobs_anonymous)
+            else {
+                return Err(SubmitError::AnonymousJobLimit {
+                    limit: self.max_jobs_anonymous,
+                });
+            };
+            Some(slot)
+        } else {
+            None
+        };
 
         let job_id = Uuid::new_v4().to_string();
         let submitted_at = Utc::now();
@@ -543,6 +612,7 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
             let tenant_running = Arc::clone(&slot.running);
             // Held until this task ends; `let _ = slot` would drop it at once.
             let _slot = slot;
+            let _anonymous_slot = anonymous_slot;
             // The tenant's own permit comes first, so a job waiting for it
             // holds no concurrency permit.
             let _tenant_permit = tenant_running.acquire().await;
@@ -4475,6 +4545,68 @@ x,y
         controller
             .submit(view_task(&["e"]))
             .expect("a place is free once the tenant's jobs have ended");
+    }
+
+    /// Jobs without an owning subject share one limit across tenants, so
+    /// naming a new tenant per job does not get around it. A refused job
+    /// gives its tenant place back, a job with an owning subject is not
+    /// counted, and the places come back when the worker tasks end.
+    #[tokio::test]
+    async fn anonymous_jobs_share_one_limit_across_tenants() {
+        let mut gate = Gate::new(0, 0, false);
+        let controller = InMemoryController::new(
+            gate.runner.clone(),
+            InMemorySink::new("http://localhost"),
+            Some(1),
+        )
+        .with_max_jobs_per_tenant(2)
+        .with_max_jobs_anonymous(3);
+
+        let task_for = |tenant: &str, view: &str| {
+            let mut task = view_task(&[view]);
+            task.tenant =
+                TenantContext::new(TenantId::new(tenant), TenantPermissions::full_access());
+            task
+        };
+
+        controller
+            .submit(task_for("invented-1", "a"))
+            .expect("job accepted");
+        controller
+            .submit(task_for("invented-2", "b"))
+            .expect("job accepted");
+        controller
+            .submit(task_for("invented-3", "c"))
+            .expect("job accepted");
+        assert_eq!(gate.reached().await, "a");
+
+        assert!(matches!(
+            controller.submit(task_for("invented-4", "d")),
+            Err(SubmitError::AnonymousJobLimit { limit: 3 })
+        ));
+        assert!(
+            controller.active_jobs.get("invented-4").is_none(),
+            "a refused job must not keep its tenant place"
+        );
+
+        let mut owned = task_for("invented-4", "e");
+        owned.owner_subject = Some("alice".to_string());
+        controller
+            .submit(owned)
+            .expect("a job with an owning subject is not bound by the anonymous limit");
+
+        gate.open();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while controller.anonymous_jobs.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the anonymous jobs must end");
+
+        controller
+            .submit(task_for("invented-5", "f"))
+            .expect("a place is free once the anonymous jobs have ended");
     }
 
     /// #3128: a tenant runs at most its running-job limit at once, so its
