@@ -763,6 +763,7 @@ where
             let max_concurrency = Some(config.export_max_concurrency);
             let shard_rows = Some(config.export_shard_rows);
             let max_jobs_per_tenant = config.export_max_jobs_per_tenant;
+            let max_jobs_anonymous = config.export_max_jobs_anonymous;
             let max_running_per_tenant = config.effective_export_max_running_jobs_per_tenant();
             let view_timeout = config.export_view_timeout();
             // Reaper that reclaims finished jobs' output after the TTL. The
@@ -823,6 +824,7 @@ where
                         cleanup,
                     )
                     .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_jobs_anonymous(max_jobs_anonymous)
                     .with_max_running_jobs_per_tenant(max_running_per_tenant)
                     .with_view_timeout(view_timeout),
                 )
@@ -838,6 +840,7 @@ where
                         cleanup,
                     )
                     .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_jobs_anonymous(max_jobs_anonymous)
                     .with_max_running_jobs_per_tenant(max_running_per_tenant)
                     .with_view_timeout(view_timeout),
                 )
@@ -862,6 +865,7 @@ where
                         cleanup,
                     )
                     .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_jobs_anonymous(max_jobs_anonymous)
                     .with_max_running_jobs_per_tenant(max_running_per_tenant)
                     .with_view_timeout(view_timeout),
                 )

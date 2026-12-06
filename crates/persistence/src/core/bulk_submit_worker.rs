@@ -701,6 +701,12 @@ pub trait SubmitWorkerStorage: Send + Sync {
     /// (#850). A new manifest on a drained submission makes it count again.
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64>;
 
+    /// Counts submissions with work in flight across *all* tenants, by the
+    /// same rule as [`Self::count_active_submissions`] — used to enforce the
+    /// server-wide cap on kick-offs whose tenant is not validated by
+    /// authentication.
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64>;
+
     /// Lists submissions due for cleanup, across all tenants, for the periodic
     /// cleanup task (bounded by `limit`, oldest `updated_at` first).
     ///
