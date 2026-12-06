@@ -76,8 +76,12 @@ pub(super) fn lookup_property_codes(
     }
     let codes = Arc::new(cs_property_local_codes(conn, system_url, canonical));
     if let Ok(mut w) = cache.write() {
-        w.entry(system_url.to_owned())
-            .or_insert_with(|| codes.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            system_url.to_owned(),
+            codes.clone(),
+            CS_URL_CACHE_MAX,
+        );
     }
     codes
 }
@@ -133,6 +137,12 @@ const LOOKUP_RESPONSE_CACHE_MAX: usize = 4096;
 pub(super) fn lookup_response_cache_max() -> usize {
     LOOKUP_RESPONSE_CACHE_MAX
 }
+
+/// Entry bound for the caches keyed by a CodeSystem or ValueSet URL the
+/// caller names (version, existence, language, content, property codes). A
+/// URL that names nothing is cached too, so without a bound these grow with
+/// every distinct URL asked for.
+pub(super) const CS_URL_CACHE_MAX: usize = 4096;
 
 // ─── Per-instance ValueSet/$validate-code response cache ────────────────────
 //
@@ -728,7 +738,12 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
         if let Ok(mut w) = self.cs_version_for_url_cache().write() {
-            w.insert(url.to_string(), version.clone());
+            super::bounded_cache_insert(
+                &mut *w,
+                url.to_string(),
+                version.clone(),
+                CS_URL_CACHE_MAX,
+            );
         }
         Ok(version)
     }
@@ -766,7 +781,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
         if let Ok(mut w) = self.cs_exists_cache().write() {
-            w.insert(url.to_string(), exists);
+            super::bounded_cache_insert(&mut *w, url.to_string(), exists, CS_URL_CACHE_MAX);
         }
         Ok(exists)
     }
@@ -817,7 +832,7 @@ impl CodeSystemOperations for SqliteTerminologyBackend {
         .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
 
         if let Ok(mut w) = cs_language_cache().write() {
-            w.insert(url.to_string(), lang.clone());
+            super::bounded_cache_insert(&mut *w, url.to_string(), lang.clone(), CS_URL_CACHE_MAX);
         }
         Ok(lang)
     }
