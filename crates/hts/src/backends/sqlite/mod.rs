@@ -8,6 +8,8 @@
 //!
 //! Synchronous `rusqlite` calls are dispatched through
 //! [`tokio::task::spawn_blocking`] to avoid stalling the async runtime.
+//! Work done for a request goes through [`request_blocking`], which stops it
+//! when the request is dropped; startup and import work is not interrupted.
 //!
 //! [`TerminologyBackend`]: crate::traits::TerminologyBackend
 
@@ -16,10 +18,12 @@ pub mod schema;
 mod code_system;
 pub(crate) mod concept_index_cache;
 mod concept_map;
+mod request_scope;
 pub(crate) mod resource_identity;
 mod value_set;
 
 pub(crate) use code_system::invalidate_cs_language_cache;
+pub(crate) use request_scope::request_blocking;
 pub(crate) use value_set::invalidate_cs_id_cache;
 
 use std::collections::{HashMap, HashSet};
@@ -245,7 +249,7 @@ impl SqliteTerminologyBackend {
         query: ResourceSearchQuery,
     ) -> Result<u64, HtsError> {
         let pool = self.pool().clone();
-        tokio::task::spawn_blocking(move || {
+        request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -276,6 +280,10 @@ impl SqliteTerminologyBackend {
 ///
 /// A key above [`super::BACKEND_CACHE_MAX_KEY_BYTES`] is not stored: the keys
 /// are built from request parameters, so their size is the caller's choice.
+///
+/// Nothing is stored on behalf of a request that has been dropped: its
+/// statements may have been interrupted, and `value` may come from one that
+/// was (see [`request_scope`]).
 pub(crate) fn bounded_cache_insert<K, V, S>(
     map: &mut HashMap<K, V, S>,
     key: K,
@@ -285,7 +293,7 @@ pub(crate) fn bounded_cache_insert<K, V, S>(
     K: std::hash::Hash + Eq + Clone + super::CacheKeyBytes,
     S: std::hash::BuildHasher,
 {
-    if max == 0 || !super::cache_key_fits(&key) {
+    if max == 0 || !super::cache_key_fits(&key) || request_scope::cancelled() {
         return;
     }
     // Only evict when inserting a genuinely new key would exceed the bound;
@@ -509,7 +517,8 @@ impl SqliteTerminologyBackend {
                  PRAGMA synchronous=NORMAL;
                  PRAGMA mmap_size=2147483648;
                  PRAGMA wal_autocheckpoint=5000;",
-            )
+            )?;
+            request_scope::install(conn)
         });
 
         // Create and WAL-initialize the database file with a single connection
@@ -734,7 +743,7 @@ impl SqliteTerminologyBackend {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let uri = format!("file:hts_mem_{id}?mode=memory&cache=shared");
 
-        let manager = SqliteConnectionManager::file(&uri);
+        let manager = SqliteConnectionManager::file(&uri).with_init(request_scope::install);
         let pool = Pool::builder()
             .max_size(4)
             .build(manager)
@@ -1116,7 +1125,7 @@ impl BundleImportBackend for SqliteTerminologyBackend {
     ) -> Result<bool, HtsError> {
         let pool = self.pool.clone();
         let url = url.to_string();
-        tokio::task::spawn_blocking(move || -> Result<bool, HtsError> {
+        request_blocking(move || -> Result<bool, HtsError> {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1254,6 +1263,18 @@ mod tests {
             8,
         );
         assert!(pairs.is_empty(), "a pair is measured as a whole");
+    }
+
+    #[test]
+    fn bounded_cache_insert_stores_nothing_for_an_abandoned_request() {
+        let mut map: HashMap<i32, i32> = HashMap::new();
+        {
+            let _abandoned = request_scope::abandoned_for_test();
+            bounded_cache_insert(&mut map, 1, 1, 8);
+            assert!(map.is_empty(), "an abandoned request must not fill a cache");
+        }
+        bounded_cache_insert(&mut map, 1, 1, 8);
+        assert_eq!(map.get(&1), Some(&1));
     }
 
     #[test]
