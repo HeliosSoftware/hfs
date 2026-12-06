@@ -231,10 +231,11 @@ impl TrustedProviders {
     }
 
     /// The redirect policy of a client that sends `$bulk-submit` requests: a
-    /// hop is followed only to a URL [`Self::permits_url`] accepts, so neither
-    /// the manifest and file GETs nor the metadata GET and the token POST
-    /// (whose body is the signed client assertion) leave the listed origins,
-    /// or reach a literal private address, by way of a redirect. With a proxy
+    /// hop is followed only to a URL [`Self::permits_url`] accepts, so the
+    /// manifest and file GETs neither leave the listed origins nor reach a
+    /// literal private address by way of a redirect. (The OAuth client
+    /// follows no redirect by itself; it applies the same rules to each hop
+    /// of the metadata GET.) With a proxy
     /// set and the address rules in force, a hop to a host not yet visited
     /// whose name resolves only to private addresses is not followed either.
     /// With no list and private networks allowed, reqwest's default policy
@@ -549,14 +550,23 @@ impl JwtClientCredentialsTokenProvider {
     }
 
     /// Refuses a redirect of the metadata GET to a URL `$bulk-submit` may
-    /// not fetch from, or whose origin is not mapped to `tenant`.
-    fn require_metadata_hop(
+    /// not fetch from, or whose origin is not mapped to `tenant`. With a
+    /// proxy set and the address rules in force, a hop whose name resolves
+    /// only to private addresses is refused as well, as
+    /// [`TrustedProviders::redirect_policy`] does for the clients that
+    /// follow redirects themselves.
+    async fn require_metadata_hop(
         &self,
         next: &reqwest::Url,
         tenant: &TenantId,
         shown: &str,
     ) -> Result<(), FileTokenError> {
         if let Some(reason) = self.trusted_providers.refusal(next.as_str()) {
+            return Err(FileTokenError::Unavailable(format!(
+                "metadata GET {shown} was redirected to a URL that {reason}"
+            )));
+        }
+        if let Some(reason) = self.trusted_providers.resolved_refusal(next.as_str()).await {
             return Err(FileTokenError::Unavailable(format!(
                 "metadata GET {shown} was redirected to a URL that {reason}"
             )));
@@ -598,7 +608,7 @@ impl JwtClientCredentialsTokenProvider {
                 )));
             }
             hops += 1;
-            self.require_metadata_hop(&next, tenant, &shown)?;
+            self.require_metadata_hop(&next, tenant, &shown).await?;
             url = next;
         };
         if !resp.status().is_success() {
