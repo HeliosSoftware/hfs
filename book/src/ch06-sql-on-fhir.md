@@ -108,6 +108,10 @@ Behavior and limits:
 - A `Type/id` reference that matches no resource yields a typed stub, so
   `resolve() is Patient` still evaluates correctly while data columns are null
   (the reference simply produces null values rather than an error).
+- A reference that is not `#id`, a bare id or `Type/id` (for example a non-FHIR
+  URL, or a canonical URL such as `http://loinc.org/vs/abc`) does not resolve:
+  `resolve()` returns empty. Its last path segment is not matched against
+  resource ids.
 - In **streaming NDJSON mode** (`sof-cli` on large `.ndjson` inputs), the scope
   is limited to the current chunk; a reference that points at a resource in a
   different chunk will not resolve. Use a single Bundle for full cross-resource

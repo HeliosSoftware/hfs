@@ -279,6 +279,7 @@ where
                 subject.resource,
                 &headers,
                 requested_version,
+                principal.as_ref(),
             )
             .await
             .map(|response| end_stalled_stream(response, reader_idle_limit))
@@ -298,6 +299,7 @@ where
                     &merge_params(query_params, &body_params),
                     &body_params,
                     requested_version,
+                    principal.as_ref(),
                 )?
             };
             run_library_subject(
@@ -396,6 +398,10 @@ fn merge_params(query: RunQueryParams, body: &ExtractedRunParams) -> RunQueryPar
 /// so this handler does not require any storage backend when the caller
 /// supplies resources inline. Persistent requests are dispatched to the
 /// backend's in-DB SOF runner.
+///
+/// `principal` bounds what a persistent run reads through FHIRPath
+/// `resolve()` ([`super::authz::resolve_grant`]).
+#[allow(clippy::too_many_arguments)]
 async fn execute_view<S>(
     state: AppState<S>,
     params: RunQueryParams,
@@ -404,6 +410,7 @@ async fn execute_view<S>(
     view_json: Value,
     headers: &HeaderMap,
     requested_version: Option<FhirVersion>,
+    principal: Option<&Principal>,
 ) -> Result<Response, RestError>
 where
     S: SearchProvider + Send + Sync + 'static,
@@ -497,7 +504,7 @@ where
         })?
         .clone();
     let effective_tenant = tenant.context().clone();
-    let filters = build_filters(&params, &body_params, requested_version)?;
+    let filters = build_filters(&params, &body_params, requested_version, principal)?;
 
     debug!(
         runner = runner.runner_name(),
@@ -1863,11 +1870,13 @@ fn effective_patient_group(
 
 /// Builds `ViewFilters` from query parameters. An unparsable `_since` is a
 /// `400`, never a dropped filter. `fhir_version` is the version the request
-/// named, if any (#2254).
+/// named, if any (#2254). `principal` limits the resource types the run
+/// reads through `resolve()` to those its token could read directly.
 fn build_filters(
     params: &RunQueryParams,
     body_extra: &ExtractedRunParams,
     fhir_version: Option<FhirVersion>,
+    principal: Option<&Principal>,
 ) -> Result<ViewFilters, RestError> {
     let since = params
         .since
@@ -1883,6 +1892,7 @@ fn build_filters(
         since,
         limit: params.limit,
         fhir_version,
+        resolve_grant: super::authz::resolve_grant(principal),
     })
 }
 
