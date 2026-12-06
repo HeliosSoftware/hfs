@@ -31652,7 +31652,8 @@ mod postgres_integration {
     /// inline. If that read times out, the batch must leave its resources
     /// untouched and must not start a replay on a second connection. (A
     /// deferred batch indexes nothing and skips the read, #939, so this runs
-    /// with inline indexing.)
+    /// with inline indexing.) The read is the per-tenant epoch row, so the
+    /// test holds that table, not `resources`.
     #[tokio::test]
     async fn postgres_bulk_submit_authoritative_snapshot_failure_does_not_replay() {
         use helios_persistence::core::{BulkSubmitProvider, NdjsonEntry};
@@ -31686,7 +31687,7 @@ mod postgres_integration {
 
         let locker = reindex_test_client_for(&dbname).await;
         locker
-            .batch_execute("BEGIN; LOCK TABLE resources IN ACCESS EXCLUSIVE MODE")
+            .batch_execute("BEGIN; LOCK TABLE search_parameter_epoch IN ACCESS EXCLUSIVE MODE")
             .await
             .unwrap();
         let entries = vec![
