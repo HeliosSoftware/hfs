@@ -140,6 +140,20 @@ impl JobFailure {
         }
     }
 
+    /// The job's ViewDefinition subjects ran past `limit`: a limit the
+    /// request ran into, so a 504 `timeout` with its own wording.
+    fn view_timeout(prefix: &str, limit: Duration) -> Self {
+        Self {
+            message: format!(
+                "{prefix}: the export's ViewDefinition subjects ran longer than their time limit of {} seconds (HFS_EXPORT_VIEW_TIMEOUT_SECS)",
+                limit.as_secs()
+            ),
+            status: StatusCode::GATEWAY_TIMEOUT,
+            code: "timeout",
+            wording: ResultWording::Own,
+        }
+    }
+
     fn from_sof(prefix: &str, err: SofError) -> Self {
         let detail = err.to_string();
         Self::from_rest(prefix, map_sof_error_to_rest(err), detail)
@@ -245,7 +259,10 @@ impl From<String> for JobOwner {
 /// shards based on [`shard_rows`](InMemoryController::new). A tenant may have
 /// at most [`with_max_jobs_per_tenant`](InMemoryController::with_max_jobs_per_tenant)
 /// jobs queued or running; a job waiting for its permit holds its whole task
-/// in memory, so the queue is bounded per tenant.
+/// in memory, so the queue is bounded per tenant. Of those, at most
+/// [`with_max_running_jobs_per_tenant`](InMemoryController::with_max_running_jobs_per_tenant)
+/// run at once, and a job's ViewDefinition subjects stop at
+/// [`with_view_timeout`](InMemoryController::with_view_timeout).
 pub struct InMemoryController<Sink: ExportSink> {
     jobs: Arc<DashMap<String, JobStatus>>,
     /// Tenant (and subject) that submitted each job. Used to gate status /
@@ -258,8 +275,14 @@ pub struct InMemoryController<Sink: ExportSink> {
     shard_rows: usize,
     /// Per tenant, the jobs whose worker task has not ended, queued or
     /// running. A tenant's entry is removed when its count reaches zero.
-    active_jobs: Arc<DashMap<String, usize>>,
+    active_jobs: Arc<DashMap<String, TenantJobs>>,
     max_jobs_per_tenant: usize,
+    /// Most jobs one tenant runs at once; the rest of its jobs stay queued
+    /// without holding a permit of `semaphore`.
+    max_running_jobs_per_tenant: usize,
+    /// Time limit of the ViewDefinition subjects of one job, counted from
+    /// when the job starts running. `None` leaves them unbounded.
+    view_timeout: Option<Duration>,
     /// Retention of a finished job's output when a reaper runs (from
     /// [`CleanupConfig::output_ttl`]); caps the lifetime of the download URLs
     /// handed out. `None` (no reaper) leaves URLs uncapped because nothing
@@ -271,37 +294,61 @@ pub struct InMemoryController<Sink: ExportSink> {
 /// job's worker task from `submit` until the task ends. Dropping it, including
 /// on a panic, gives the place back.
 struct TenantJobSlot {
-    active: Arc<DashMap<String, usize>>,
+    active: Arc<DashMap<String, TenantJobs>>,
     tenant: String,
+    /// The tenant's running-job permits, shared by all of its live jobs.
+    running: Arc<Semaphore>,
+}
+
+/// One tenant's entry in [`InMemoryController::active_jobs`].
+struct TenantJobs {
+    /// Jobs whose worker task has not ended.
+    count: usize,
+    /// One permit per job the tenant may run at once.
+    running: Arc<Semaphore>,
 }
 
 impl TenantJobSlot {
-    /// Takes a place for `tenant`, or returns `None` when it already holds `max`.
-    fn acquire(active: &Arc<DashMap<String, usize>>, tenant: &str, max: usize) -> Option<Self> {
+    /// Takes a place for `tenant`, or returns `None` when it already holds
+    /// `max`. A tenant's first place creates its `max_running` running-job
+    /// permits.
+    fn acquire(
+        active: &Arc<DashMap<String, TenantJobs>>,
+        tenant: &str,
+        max: usize,
+        max_running: usize,
+    ) -> Option<Self> {
         // Refuse before touching the map, so a tenant that can never hold a
         // place leaves no zero-count entry behind.
         if max == 0 {
             return None;
         }
-        {
-            let mut n = active.entry(tenant.to_string()).or_insert(0);
-            if *n >= max {
+        let running = {
+            let mut jobs = active
+                .entry(tenant.to_string())
+                .or_insert_with(|| TenantJobs {
+                    count: 0,
+                    running: Arc::new(Semaphore::new(max_running)),
+                });
+            if jobs.count >= max {
                 return None;
             }
-            *n += 1;
-        }
+            jobs.count += 1;
+            Arc::clone(&jobs.running)
+        };
         Some(Self {
             active: Arc::clone(active),
             tenant: tenant.to_string(),
+            running,
         })
     }
 }
 
 impl Drop for TenantJobSlot {
     fn drop(&mut self) {
-        self.active.remove_if_mut(&self.tenant, |_, n| {
-            *n = n.saturating_sub(1);
-            *n == 0
+        self.active.remove_if_mut(&self.tenant, |_, jobs| {
+            jobs.count = jobs.count.saturating_sub(1);
+            jobs.count == 0
         });
     }
 }
@@ -351,6 +398,8 @@ impl<Sink: ExportSink> InMemoryController<Sink> {
             shard_rows: shard_rows.unwrap_or(planner::DEFAULT_SHARD_ROWS),
             active_jobs: Arc::new(DashMap::new()),
             max_jobs_per_tenant: DEFAULT_MAX_JOBS_PER_TENANT,
+            max_running_jobs_per_tenant: concurrency.max(1),
+            view_timeout: None,
             output_ttl: cleanup.map(|c| c.output_ttl),
         };
 
@@ -385,6 +434,24 @@ impl<Sink: ExportSink> InMemoryController<Sink> {
     /// beyond it with [`SubmitError::TenantJobLimit`].
     pub fn with_max_jobs_per_tenant(mut self, max: usize) -> Self {
         self.max_jobs_per_tenant = max;
+        self
+    }
+
+    /// Sets the most export jobs one tenant runs at once (at least 1;
+    /// defaults to the controller's whole concurrency). A tenant's further
+    /// jobs stay queued without taking a concurrency permit, so with a value
+    /// below the concurrency one tenant cannot hold every permit.
+    pub fn with_max_running_jobs_per_tenant(mut self, max: usize) -> Self {
+        self.max_running_jobs_per_tenant = max.max(1);
+        self
+    }
+
+    /// Sets the time limit of the ViewDefinition subjects of one job, counted
+    /// from when the job starts running (defaults to `None`, no limit). A job
+    /// whose view subjects are not all read and written by then fails with a
+    /// 504 `timeout` and its row stream is dropped, which stops the runner.
+    pub fn with_view_timeout(mut self, limit: Option<Duration>) -> Self {
+        self.view_timeout = limit;
         self
     }
 
@@ -427,6 +494,7 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
             &self.active_jobs,
             task.tenant.tenant_id().as_str(),
             self.max_jobs_per_tenant,
+            self.max_running_jobs_per_tenant,
         ) else {
             return Err(SubmitError::TenantJobLimit {
                 limit: self.max_jobs_per_tenant,
@@ -474,10 +542,15 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
         let semaphore = Arc::clone(&self.semaphore);
         let jid = job_id.clone();
         let shard_rows = self.shard_rows;
+        let view_timeout = self.view_timeout;
 
         tokio::spawn(async move {
+            let tenant_running = Arc::clone(&slot.running);
             // Held until this task ends; `let _ = slot` would drop it at once.
             let _slot = slot;
+            // The tenant's own permit comes first, so a job waiting for it
+            // holds no concurrency permit.
+            let _tenant_permit = tenant_running.acquire().await;
             // Acquire concurrency permit (blocks if too many jobs running)
             let _permit = semaphore.acquire().await;
 
@@ -502,6 +575,7 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
                     &task.work.views,
                     0,
                     total_subjects,
+                    view_timeout,
                 )
                 .await?;
 
@@ -1095,6 +1169,20 @@ impl SofRunner for StopWhenNotRunning {
     }
 }
 
+/// Awaits `fut`, or returns `None` once `deadline` has passed. The deadline
+/// is checked before `fut` is polled, so a future that is always ready does
+/// not outrun it.
+async fn before_deadline<T>(
+    deadline: Option<tokio::time::Instant>,
+    fut: impl Future<Output = T>,
+) -> Option<T> {
+    match deadline {
+        Some(at) if tokio::time::Instant::now() >= at => None,
+        Some(at) => tokio::time::timeout_at(at, fut).await.ok(),
+        None => Some(fut.await),
+    }
+}
+
 /// Records that a subject has started: `subjects_done` is left unchanged and
 /// `current_subject` is set to its output name. A job that is no longer
 /// `Running` (e.g. cancelled mid-run) is left untouched — see
@@ -1431,6 +1519,10 @@ impl ParquetShardEncoder {
 /// subjects' outputs are not published (#1752 keeps this on purpose; reporting
 /// failures per subject is a separate feature). Rows reach the shards in the
 /// order the runner streams them; this function does not sort.
+///
+/// With a `view_timeout`, the views together have that long from this call:
+/// once it has passed, the job fails with a 504 `timeout` at the next row or
+/// while it waits for one, and returning drops the row stream.
 #[allow(clippy::too_many_arguments)]
 async fn run_views_job<Sink: ExportSink>(
     jobs: &DashMap<String, JobStatus>,
@@ -1445,9 +1537,14 @@ async fn run_views_job<Sink: ExportSink>(
     // `total_subjects`: subjects in the whole job, views and queries together.
     progress_offset: u32,
     total_subjects: u32,
+    view_timeout: Option<Duration>,
 ) -> Result<(Vec<CompletedFile>, usize), JobFailure> {
     let format = task.format.to_lowercase();
     let ext = ext_for(&format);
+    let deadline = view_timeout.map(|limit| tokio::time::Instant::now() + limit);
+    let timed_out = |view: &str| {
+        JobFailure::view_timeout(&format!("view '{view}'"), view_timeout.unwrap_or_default())
+    };
 
     let mut completed_files: Vec<CompletedFile> = Vec::new();
     let mut total_rows: usize = 0;
@@ -1478,10 +1575,13 @@ async fn run_views_job<Sink: ExportSink>(
             other => JobFailure::server(format!("view '{}': {other}", named.name)),
         })?;
 
-        let stream = runner
-            .run_view(&task.tenant, named.view.clone(), task.filters.clone())
-            .await
-            .map_err(|e| JobFailure::from_sof(&format!("view '{}'", named.name), e))?;
+        let stream = before_deadline(
+            deadline,
+            runner.run_view(&task.tenant, named.view.clone(), task.filters.clone()),
+        )
+        .await
+        .ok_or_else(|| timed_out(&named.name))?
+        .map_err(|e| JobFailure::from_sof(&format!("view '{}'", named.name), e))?;
 
         // Rows are encoded as they arrive and a shard is written as soon as
         // `shard_rows` of them have, so a subject holds at most one shard's
@@ -1495,7 +1595,10 @@ async fn run_views_job<Sink: ExportSink>(
             (format == "parquet").then(|| ParquetShardEncoder::new(&named.view, shard_rows));
         let mut text = (format != "parquet").then(|| TextShardEncoder::new(&format, task.header));
         let mut stream = stream;
-        while let Some(item) = stream.next().await {
+        while let Some(item) = before_deadline(deadline, stream.next())
+            .await
+            .ok_or_else(|| timed_out(&named.name))?
+        {
             match item {
                 Ok(v) => {
                     if let Some(enc) = parquet.as_mut() {
@@ -1846,7 +1949,9 @@ fn format_csv(rows: &[serde_json::Value], include_header: bool) -> Result<Vec<u8
     Ok(out)
 }
 
-/// Applies the same formula guard as `helios_sof`'s CSV writer to string cells.
+/// Applies the same formula guard as `helios_sof`'s CSV writer to string cells,
+/// then quotes a cell that contains `,`, `"`, LF or CR. A bare CR is a line
+/// break to a spreadsheet, so an unquoted one would end the row.
 fn csv_cell(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Null => String::new(),
@@ -1854,7 +1959,7 @@ fn csv_cell(v: &serde_json::Value) -> String {
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::String(s) => {
             let s = helios_sof::neutralize_csv_formula(s);
-            if s.contains(',') || s.contains('"') || s.contains('\n') {
+            if s.contains([',', '"', '\n', '\r']) {
                 format!("\"{}\"", s.replace('"', "\"\""))
             } else {
                 s.into_owned()
@@ -2085,6 +2190,7 @@ mod tests {
                 internal_name: "vd_0".to_string(),
                 view: leaf_view.clone(),
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
 
@@ -2235,6 +2341,7 @@ mod tests {
                 internal_name: "vd_0".to_string(),
                 view: leaf_view,
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
 
@@ -2717,6 +2824,7 @@ mod tests {
                     "select": [{"column": [{"name": "id", "path": "id"}]}]
                 }),
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
         let job_id = controller
@@ -2789,6 +2897,7 @@ mod tests {
                     "select": [{"column": [{"name": "id", "path": "id"}]}]
                 }),
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
         let job_id = controller
@@ -2858,6 +2967,7 @@ mod tests {
                     "select": [{"column": [{"name": "id", "path": "id"}]}]
                 }),
             }],
+            dependencies: Vec::new(),
             subject_edges: vec![crate::handlers::sof::graph::Edge {
                 label: "obs".to_string(),
                 target_internal_name: "__sof_node_0".to_string(),
@@ -2934,6 +3044,7 @@ mod tests {
                 internal_name: "vd_0".to_string(),
                 view: leaf_view,
             }],
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
 
@@ -3316,6 +3427,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn csv_cell_quotes_a_cell_that_contains_a_carriage_return() {
+        use serde_json::json;
+        for (input, expected) in [
+            (json!("Smith\r=1+2"), "\"Smith\r=1+2\""),
+            (json!("a\r\nb"), "\"a\r\nb\""),
+            (json!("trailing\r"), "\"trailing\r\""),
+            (json!("\r=1+2"), "\"'\r=1+2\""),
+            (json!("say \"hi\"\rbye"), "\"say \"\"hi\"\"\rbye\""),
+        ] {
+            assert_eq!(csv_cell(&input), expected, "input {input}");
+        }
+    }
+
+    /// A data cell or a column name with a bare CR stays one quoted cell, and
+    /// the shard has the bytes `helios_sof::format_csv` writes for the same
+    /// rows.
+    #[test]
+    fn text_shard_encoder_quotes_carriage_returns_like_the_query_csv_writer() {
+        use serde_json::json;
+        let rows = vec![
+            json!({"id": "p1", "na\rme": "Smith\r=cmd|'/c calc'!A1"}),
+            json!({"id": "p2", "na\rme": "\r=1+2"}),
+            json!({"id": "p3", "na\rme": "a\r\nb"}),
+        ];
+        for header in [true, false] {
+            let mut enc = TextShardEncoder::new("csv", header);
+            for row in &rows {
+                enc.push(row).unwrap();
+            }
+            let (shard, count) = enc.take_shard().unwrap();
+            assert_eq!(count, rows.len());
+
+            let head = if header { "id,\"na\rme\"\n" } else { "" };
+            assert_eq!(
+                String::from_utf8(shard.clone()).unwrap(),
+                format!("{head}p1,\"Smith\r=cmd|'/c calc'!A1\"\np2,\"'\r=1+2\"\np3,\"a\r\nb\"\n"),
+                "header={header}"
+            );
+
+            let query =
+                helios_sof::format_csv(helios_sof::rows_to_processed_result(rows.clone()), header)
+                    .unwrap();
+            assert_eq!(shard, query, "header={header}");
+        }
+    }
+
     /// The encoder cuts a shard every `shard_rows` rows (never for 0) and once
     /// at the end; each shard's bytes equal `format_rows` over its rows.
     #[test]
@@ -3331,6 +3489,7 @@ mod tests {
             json!({"id": "e", "n": 5, "note": {"nested": [1, {"k": "v,w"}]}}),
             json!({"id": "f", "n": 6, "note": ["a", "b"]}),
             json!({"id": "@SUM(A1)", "n": -7, "note": "+3.5"}),
+            json!({"id": "g", "n": 8, "note": "Smith\r=1+2"}),
         ];
         for format in ["ndjson", "json", "csv"] {
             for header in [true, false] {
@@ -4080,6 +4239,7 @@ x,y
                         internal_name: "vd_0".to_string(),
                         view: named_view_json("leaf"),
                     }],
+                    dependencies: Vec::new(),
                     subject_edges: Vec::new(),
                 },
                 bindings: Vec::new(),
@@ -4181,6 +4341,7 @@ x,y
                         internal_name: "vd_0".to_string(),
                         view: named_view_json("leaf"),
                     }],
+                    dependencies: Vec::new(),
                     subject_edges: Vec::new(),
                 },
                 bindings: Vec::new(),
@@ -4329,6 +4490,185 @@ x,y
         controller
             .submit(view_task(&["e"]))
             .expect("a place is free once the tenant's jobs have ended");
+    }
+
+    /// #3128: a tenant runs at most its running-job limit at once, so its
+    /// jobs cannot hold every concurrency permit and another tenant's job
+    /// starts while they are still running.
+    #[tokio::test]
+    async fn a_tenant_at_its_running_limit_leaves_a_permit_for_another_tenant() {
+        let mut gate = Gate::new(0, 1, false);
+        let controller = InMemoryController::new(
+            gate.runner.clone(),
+            InMemorySink::new("http://localhost"),
+            Some(2),
+        )
+        .with_max_running_jobs_per_tenant(1);
+
+        let a = controller.submit(view_task(&["a"])).expect("job accepted");
+        let b = controller.submit(view_task(&["b"])).expect("job accepted");
+        assert_eq!(gate.reached().await, "a");
+
+        let mut other = view_task(&["x"]);
+        other.tenant = TenantContext::new(TenantId::new("t2"), TenantPermissions::full_access());
+        let x = controller.submit(other).expect("job accepted");
+        assert_eq!(
+            gate.reached().await,
+            "x",
+            "the other tenant's job starts while the first tenant's second job waits"
+        );
+        assert_eq!(gate.seen(), ["a", "x"]);
+        assert_eq!(controller.semaphore.available_permits(), 0);
+
+        gate.open();
+        assert!(matches!(
+            terminal_status(&controller, &a).await,
+            JobStatus::Completed { .. }
+        ));
+        assert!(matches!(
+            terminal_status(&controller, &b).await,
+            JobStatus::Completed { .. }
+        ));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match controller.get_status("t2", &x) {
+                    Some(JobStatus::Completed { .. }) => return,
+                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .expect("the other tenant's job must complete");
+        assert_eq!(gate.seen(), ["a", "x", "b"]);
+    }
+
+    /// Without a running-job limit of its own, a tenant may use the whole
+    /// concurrency, as before.
+    #[tokio::test]
+    async fn a_controller_without_a_running_limit_lets_one_tenant_use_every_permit() {
+        let mut gate = Gate::new(0, 1, false);
+        let controller = InMemoryController::new(
+            gate.runner.clone(),
+            InMemorySink::new("http://localhost"),
+            Some(2),
+        );
+
+        let a = controller.submit(view_task(&["a"])).expect("job accepted");
+        let b = controller.submit(view_task(&["b"])).expect("job accepted");
+        let mut reached = vec![gate.reached().await, gate.reached().await];
+        reached.sort();
+        assert_eq!(reached, ["a", "b"]);
+
+        gate.open();
+        terminal_status(&controller, &a).await;
+        terminal_status(&controller, &b).await;
+    }
+
+    /// #3128: a view subject that yields nothing is stopped at the view time
+    /// limit: the job fails with a 504 `timeout` and gives its permit back.
+    #[tokio::test]
+    async fn a_view_that_outlasts_the_view_time_limit_fails_the_job_as_a_504_timeout() {
+        let mut gate = Gate::new(0, 1, false);
+        let controller = InMemoryController::new(
+            gate.runner.clone(),
+            InMemorySink::new("http://localhost"),
+            Some(1),
+        )
+        .with_view_timeout(Some(Duration::from_millis(200)));
+
+        let job_id = controller
+            .submit(view_task(&["slow"]))
+            .expect("job accepted");
+        assert_eq!(gate.reached().await, "slow");
+
+        match terminal_status(&controller, &job_id).await {
+            JobStatus::Failed {
+                message,
+                status,
+                code,
+                ..
+            } => {
+                assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+                assert_eq!(code, "timeout");
+                assert!(message.contains("view 'slow'"), "{message}");
+                assert!(
+                    message.contains("HFS_EXPORT_VIEW_TIMEOUT_SECS"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a failed job, got {other:?}"),
+        }
+        wait_until_idle(&controller, 1).await;
+        assert_eq!(gate.produced.load(Ordering::SeqCst), 0);
+    }
+
+    /// The view time limit also stops a stream whose rows are always ready,
+    /// and the shards written before it are deleted with the failed job.
+    #[tokio::test]
+    async fn a_view_that_keeps_yielding_rows_is_stopped_at_the_view_time_limit() {
+        struct EndlessRunner;
+
+        #[async_trait]
+        impl SofRunner for EndlessRunner {
+            async fn run_view(
+                &self,
+                _tenant: &TenantContext,
+                _view_definition: serde_json::Value,
+                _filters: ViewFilters,
+            ) -> Result<RowStream, SofError> {
+                Ok(Box::pin(futures::stream::repeat_with(|| {
+                    Ok::<_, SofError>(serde_json::json!({"id": "p"}))
+                })))
+            }
+
+            fn runner_name(&self) -> &'static str {
+                "endless-test-runner"
+            }
+        }
+
+        let sink = ScriptedSink::new();
+        let controller = InMemoryController::with_shard_rows(
+            Arc::new(EndlessRunner),
+            sink.clone(),
+            Some(1),
+            Some(100),
+        )
+        .with_view_timeout(Some(Duration::from_millis(200)));
+
+        let job_id = controller
+            .submit(view_task(&["endless"]))
+            .expect("job accepted");
+
+        match terminal_status(&controller, &job_id).await {
+            JobStatus::Failed { status, code, .. } => {
+                assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+                assert_eq!(code, "timeout");
+            }
+            other => panic!("expected a failed job, got {other:?}"),
+        }
+        wait_until_idle(&controller, 1).await;
+        assert!(sink.writes() > 0, "the view wrote shards before the limit");
+        assert!(sink.read_shard(&job_id, "shard-0.ndjson").is_none());
+    }
+
+    /// A job that finishes inside the view time limit is unaffected by it.
+    #[tokio::test]
+    async fn a_view_inside_the_view_time_limit_completes() {
+        let gate = Gate::new(0, 3, true);
+        let controller = InMemoryController::new(
+            gate.runner.clone(),
+            InMemorySink::new("http://localhost"),
+            None,
+        )
+        .with_view_timeout(Some(Duration::from_secs(60)));
+
+        let job_id = controller
+            .submit(view_task(&["quick"]))
+            .expect("job accepted");
+        assert!(matches!(
+            terminal_status(&controller, &job_id).await,
+            JobStatus::Completed { .. }
+        ));
     }
 
     /// A limit of zero refuses every submit and must not record the tenant.

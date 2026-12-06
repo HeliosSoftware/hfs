@@ -111,7 +111,7 @@ All configuration is via environment variables. Auth is a runtime toggle — no 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_AUTH_ENABLED` | `false` | Master switch for authentication |
+| `HFS_AUTH_ENABLED` | `false` | Master switch for authentication. Accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; the server refuses to start on any other value |
 | `HFS_AUTH_JWKS_URL` | *(required)* | JWKS endpoint URL |
 | `HFS_AUTH_ISSUER` | *(none)* | Expected JWT `iss` claim |
 | `HFS_AUTH_AUDIENCE` | *(none)* | Expected JWT `aud` claim (**recommended for production** — prevents accepting tokens intended for other services) |
