@@ -25,10 +25,6 @@ impl TestResourceLoader for R5ResourceLoader {
     fn load_resource(&self, filename: &str) -> Result<EvaluationContext, String> {
         load_test_resource_r5(filename)
     }
-
-    fn get_fhir_version(&self) -> &str {
-        "R5"
-    }
 }
 
 #[cfg(feature = "R5")]
@@ -437,7 +433,7 @@ fn test_r5_test_suite() {
             let mut expected_results: Vec<EvaluationResult> = Vec::new();
             let mut parse_error: Option<String> = None;
             for (output_type, output_value) in &test.outputs {
-                match parse_output_value(output_type, output_value, loader.get_fhir_version()) {
+                match parse_output_value(output_type, output_value) {
                     Ok(result) => expected_results.push(result),
                     Err(e) => {
                         parse_error = Some(format!("could not parse expected output: {e}"));

@@ -117,9 +117,9 @@
 //! | `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
 //! | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body size (bytes; measured after decompression for compressed requests) |
-//! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds) |
+//! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds); `/ui` routes answer within it plus 5 seconds |
 //! | `HFS_ENABLE_CORS` | true | Enable CORS |
-//! | `HFS_CORS_ORIGINS` | * | Allowed CORS origins |
+//! | `HFS_CORS_ORIGINS` | * | Allowed CORS origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
 //! | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
 //!
 //! ## HTTP Compression
@@ -638,6 +638,14 @@ where
     if auth_state.is_some() {
         info!("Authentication is ENABLED");
     }
+    match config.effective_large_bundle_concurrency() {
+        0 => info!("Large-Bundle admission gate is off"),
+        permits => info!(
+            permits,
+            threshold_bytes = memory_trim::TRIM_AFTER_BYTES,
+            "Large-Bundle admission gate is on"
+        ),
+    }
 
     // Storage arrives pre-wrapped in an Arc so we can share it with the SofRunner.
     let storage_arc = storage;
@@ -1137,6 +1145,18 @@ where
     };
     let router = router.merge(admin_console);
 
+    // With authentication off, a state-changing request a browser marks as
+    // coming from another origin is refused unless `HFS_CORS_ORIGINS` lists
+    // that origin. Inside the CORS layer so the refusal carries CORS headers.
+    let router = if auth_state.is_none() {
+        router.layer(axum::middleware::from_fn_with_state(
+            middleware::cross_origin::CrossOriginState::from_config(&config),
+            middleware::cross_origin::refuse_foreign_writes,
+        ))
+    } else {
+        router
+    };
+
     // Build middleware stack
     let service_builder = ServiceBuilder::new()
         // Method and path only: the default span logs the query string (#2149).
@@ -1472,6 +1492,9 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
     let password = std::env::var("HFS_SUBSCRIPTION_SMTP_PASSWORD")
         .ok()
         .filter(|s| !s.is_empty());
+    let allow_from_override = std::env::var("HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+        .unwrap_or(false);
     let default_subject = std::env::var("HFS_SUBSCRIPTION_SMTP_DEFAULT_SUBJECT")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1487,6 +1510,7 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
         password,
         encryption,
         from_address,
+        allow_from_override,
         default_subject,
         timeout_secs,
     })
