@@ -391,14 +391,14 @@ the catch-all rule. Keep such a group for test accounts only.
 
 ## 6. Configure HFS
 
-Authentication is off unless `HFS_AUTH_ENABLED` is `true` or `1`. When it is
+Authentication is off unless `HFS_AUTH_ENABLED` is `true`, `1`, `yes` or `on`. The server refuses to start on a value it does not recognise. When it is
 on, `HFS_AUTH_JWKS_URL` and `HFS_AUTH_ISSUER` are required and the server
 refuses to start without them. The browser login is off unless
 `HFS_UI_LOGIN_CLIENT_ID` is set and auth is enabled.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_AUTH_ENABLED` | `false` | Enables JWT bearer validation when `true` or `1`. |
+| `HFS_AUTH_ENABLED` | `false` | Enables JWT bearer validation when `true`, `1`, `yes` or `on`. |
 | `HFS_AUTH_JWKS_URL` | *(unset)* | JWKS endpoint used to verify token signatures. Required when auth is enabled. |
 | `HFS_AUTH_ISSUER` | *(unset)* | Expected `iss` claim, compared exactly. Required when auth is enabled. |
 | `HFS_AUTH_AUDIENCE` | *(unset)* | Expected `aud` claim. If unset, any audience is accepted and a warning is logged at startup. |

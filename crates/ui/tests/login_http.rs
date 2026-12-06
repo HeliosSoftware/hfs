@@ -573,8 +573,16 @@ async fn a_signed_in_page_self_calls_with_the_session_bearer_not_the_service_tok
 /// A login whose provider grants `scopes` to the seeded session, mounted over
 /// an in-memory registry holding tenant `beta`.
 async fn admin_app(scopes: &str) -> (Router, Arc<SessionStore>, Arc<dyn ResourceStorage>) {
+    admin_app_for(scopes, None).await
+}
+
+/// [`admin_app`] with the seeded session's token bound to `tenant`.
+async fn admin_app_for(
+    scopes: &str,
+    tenant: Option<&str>,
+) -> (Router, Arc<SessionStore>, Arc<dyn ResourceStorage>) {
     let sessions = Arc::new(SessionStore::new(login_config()));
-    helios_ui::set_interactive_login(runtime(&sessions, scopes));
+    helios_ui::set_interactive_login(runtime_for(&sessions, scopes, tenant));
     let backend = SqliteBackend::in_memory().expect("in-memory sqlite");
     backend.init_schema().expect("init schema");
     let store: Arc<dyn ResourceStorage> = Arc::new(backend);
@@ -668,6 +676,75 @@ async fn a_session_with_a_system_scope_still_administers() {
         StatusCode::OK
     );
     assert!(store.get_tenant("beta").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_tenant_bound_session_cannot_administer_whatever_its_scopes() {
+    let _serial = SERIAL.lock().await;
+    let (router, sessions, store) = admin_app_for("system/*.cruds", Some("acme")).await;
+    seeded_session(&sessions);
+
+    assert_eq!(
+        signed_in(&router, "GET", "/ui/tenants/rows", "").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        signed_in(
+            &router,
+            "POST",
+            "/ui/tenants",
+            "id=newco&display_name=NewCo"
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(store.get_tenant("newco").await.unwrap().is_none());
+    assert_eq!(
+        signed_in(&router, "DELETE", "/ui/tenants/beta?purge=true", "").await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        store.get_tenant("beta").await.unwrap().is_some(),
+        "the refused purge must leave the tenant intact"
+    );
+    assert_eq!(
+        signed_in(&router, "GET", "/ui/bulk-import", "").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_ne!(
+        signed_in(&router, "GET", "/ui/settings", "").await,
+        StatusCode::FORBIDDEN
+    );
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/tenants")
+                .header(header::COOKIE, "hfs_session=sess-test-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.contains("bound to one tenant"), "{text}");
+}
+
+#[tokio::test]
+async fn an_empty_tenant_claim_is_no_claim_for_administration() {
+    let _serial = SERIAL.lock().await;
+    let (router, sessions, _store) = admin_app_for("system/*.cruds", Some("")).await;
+    seeded_session(&sessions);
+
+    assert_eq!(
+        signed_in(&router, "GET", "/ui/tenants/rows", "").await,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

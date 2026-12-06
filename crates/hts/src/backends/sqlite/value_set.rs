@@ -1260,7 +1260,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             }
 
             if want_tree {
-                let tree = build_hierarchical_expansion(&conn, filtered)?;
+                let tree =
+                    build_hierarchical_expansion(&conn, filtered, req.max_expansion_size)?;
                 return Ok(ExpandResponse {
                     total: Some(total),
                     offset: None,
@@ -2637,6 +2638,7 @@ fn expand_inline_filtered(
     prop_cache: Option<(&str, &super::PropertyResultCache)>,
     plain_fts_cache: Option<(&str, &super::PlainFtsCache)>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
+    ecl::check_compose_focus_budget(compose)?;
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
     let filter_lower = text_filter.to_lowercase();
@@ -3305,6 +3307,7 @@ fn compute_expansion_depth_inner(
 
     let mut compose: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| HtsError::Internal(format!("Failed to parse compose_json: {e}")))?;
+    ecl::check_compose_focus_budget(&compose)?;
 
     // Apply force-system-version / system-version overrides from the request
     // by rewriting the include[].version entries before they reach the
@@ -5615,6 +5618,7 @@ fn try_multiinclude_hierarchy_page(
     if compose_needs_general_path(compose) {
         return Ok(None);
     }
+    ecl::check_compose_focus_budget(compose)?;
     let includes = match compose["include"].as_array() {
         Some(a) if a.len() >= 2 => a,
         _ => return Ok(None),
@@ -6359,6 +6363,7 @@ fn find_cs_for_implicit_vs(
 fn build_hierarchical_expansion(
     conn: &Connection,
     flat: Vec<ExpansionContains>,
+    max_nodes: Option<u32>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     if flat.is_empty() {
         return Ok(flat);
@@ -6427,10 +6432,7 @@ fn build_hierarchical_expansion(
         }
     }
 
-    Ok(crate::backends::hierarchy::nest_expansion(
-        flat,
-        &parent_to_children,
-    ))
+    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children, max_nodes)
 }
 
 /// Write computed expansion entries into the `value_set_expansions` cache.
@@ -6633,7 +6635,12 @@ fn lookup_value_set_version(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -6724,7 +6731,12 @@ fn cs_version_for_msg(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(system_url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            system_url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -6756,7 +6768,12 @@ fn cs_content_for_url(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(system_url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            system_url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -9668,6 +9685,51 @@ fn load_plain_corpus_and_cache(
 
 #[cfg(test)]
 mod tests {
+    /// The URL-keyed caches behind `$validate-code` remember URLs that name
+    /// nothing, so they must refuse an oversized URL and hold a bounded number
+    /// of entries (#2936).
+    #[test]
+    fn url_keyed_message_caches_are_bounded() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let conn = backend.pool().get().unwrap();
+        let lens = |b: &SqliteTerminologyBackend| {
+            [
+                b.vs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_content_cache().read().unwrap().len(),
+                b.cs_abstract_prop_cache.read().unwrap().len(),
+                b.cs_inactive_prop_cache.read().unwrap().len(),
+            ]
+        };
+        let ask = |url: &str| {
+            lookup_value_set_version(&backend, &conn, url);
+            cs_version_for_msg(&backend, &conn, url);
+            cs_content_for_url(&backend, &conn, url);
+            super::super::code_system::cached_abstract_property_codes(&backend, &conn, url);
+            super::super::code_system::cached_inactive_property_codes(&backend, &conn, url);
+        };
+
+        let oversized = format!(
+            "http://example.org/{}",
+            "x".repeat(crate::backends::BACKEND_CACHE_MAX_KEY_BYTES)
+        );
+        ask(&oversized);
+        assert_eq!(lens(&backend), [0; 5], "an oversized URL is not stored");
+
+        ask("http://example.org/unknown");
+        assert_eq!(lens(&backend), [1; 5], "an ordinary URL is stored");
+
+        let max = super::super::code_system::CS_URL_CACHE_MAX;
+        for i in 0..max + 16 {
+            ask(&format!("http://example.org/unknown-{i}"));
+        }
+        assert_eq!(
+            lens(&backend),
+            [max; 5],
+            "the entry count stays at the bound"
+        );
+    }
+
     use super::*;
     use crate::backends::sqlite::SqliteTerminologyBackend;
     use crate::import::BundleImportBackend;
@@ -10597,6 +10659,64 @@ mod tests {
             }
           ]
         }"#
+    }
+
+    /// A CodeSystem whose concepts form one `parent` chain `len` long, and a
+    /// ValueSet including all of it.
+    fn bundle_with_parent_chain(len: usize) -> String {
+        let concepts: Vec<serde_json::Value> = (0..len)
+            .map(|i| {
+                let mut concept = serde_json::json!({ "code": format!("n{i:05}") });
+                if i > 0 {
+                    concept["property"] = serde_json::json!([
+                        { "code": "parent", "valueCode": format!("n{:05}", i - 1) }
+                    ]);
+                }
+                concept
+            })
+            .collect();
+        serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [
+                { "resource": {
+                    "resourceType": "CodeSystem",
+                    "id": "cs-chain",
+                    "url": "http://example.org/cs-chain",
+                    "status": "active",
+                    "content": "complete",
+                    "property": [{ "code": "parent", "type": "code" }],
+                    "concept": concepts
+                } },
+                { "resource": {
+                    "resourceType": "ValueSet",
+                    "id": "vs-chain",
+                    "url": "http://example.org/vs-chain",
+                    "status": "active",
+                    "compose": { "include": [{ "system": "http://example.org/cs-chain" }] }
+                } }
+            ]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn expand_hierarchical_refuses_a_parent_chain_past_the_depth_bound() {
+        let b = backend();
+        b.import_bundle(&ctx(), bundle_with_parent_chain(400).as_bytes())
+            .await
+            .unwrap();
+        let request = |hierarchical| ExpandRequest {
+            url: Some("http://example.org/vs-chain".into()),
+            hierarchical,
+            ..Default::default()
+        };
+
+        let err = b.expand(&ctx(), request(Some(true))).await.unwrap_err();
+        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+
+        let flat = b.expand(&ctx(), request(None)).await.unwrap();
+        assert_eq!(flat.total, Some(400));
     }
 
     #[tokio::test]
