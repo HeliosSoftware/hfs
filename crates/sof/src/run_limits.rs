@@ -5,8 +5,8 @@
 //! and a bound on the traversal work one request can cause however many
 //! resources it carries. [`RunLimits`] holds both. It is installed for the
 //! duration of a call with [`with_run_limits`]; the engine carries it onto its
-//! rayon workers and consults it per resource, per select and per `repeat`
-//! node. A run with no limits installed (the CLI, library callers) is not
+//! rayon workers and consults it per resource, per select, per `repeat` node
+//! and per row combination a select expands. A run with no limits installed (the CLI, library callers) is not
 //! affected.
 //!
 //! [`run_blocking`] is the server entry point: it moves the engine call off

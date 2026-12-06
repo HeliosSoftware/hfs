@@ -132,3 +132,56 @@ fn limits_do_not_outlive_the_call_that_installed_them() {
     let out = run(column_view()).expect("rows");
     assert_eq!(row_count(&out), RESOURCES);
 }
+
+/// Two sibling `forEach` selects over the same collection expand to its square
+/// inside one select of one resource. The run has to notice a cancellation in
+/// the middle of that expansion, not only between selects and resources.
+#[test]
+fn a_run_cancelled_inside_one_select_expansion_stops() {
+    const ITEMS: usize = 4_000;
+    let view = json!({
+        "resourceType": "ViewDefinition",
+        "status": "active",
+        "resource": "Questionnaire",
+        "select": [
+            {"forEach": "item", "column": [{"name": "a", "path": "linkId"}]},
+            {"forEach": "item", "column": [{"name": "b", "path": "linkId"}]}
+        ]
+    });
+    let view = SofViewDefinition::R4(serde_json::from_value(view).expect("view"));
+    let questionnaire = json!({
+        "resourceType": "Questionnaire",
+        "id": "wide",
+        "status": "active",
+        "item": (0..ITEMS)
+            .map(|i| json!({"linkId": format!("i{i}"), "type": "display"}))
+            .collect::<Vec<_>>()
+    });
+    let bundle = bundle(&[questionnaire]);
+
+    let limits = Arc::new(RunLimits::default());
+    let canceller = {
+        let limits = Arc::clone(&limits);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            limits.cancel();
+        })
+    };
+    let started = std::time::Instant::now();
+    let result = with_run_limits(limits, || {
+        run_view_definition(view, bundle, ContentType::Json)
+    });
+    let elapsed = started.elapsed();
+    canceller.join().expect("canceller");
+
+    // Uncancelled, the 16,000,000 rows take far longer than this to build.
+    match result {
+        Err(SofError::Cancelled) => {}
+        Ok(_) => panic!("the run finished in {elapsed:?} instead of being cancelled"),
+        Err(other) => panic!("expected the run to be cancelled, got {other:?}"),
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "the run took {elapsed:?} to notice the cancellation"
+    );
+}
