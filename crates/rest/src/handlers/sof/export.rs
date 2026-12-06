@@ -348,7 +348,8 @@ where
             tenant.context(),
             principal,
             "$sql-export",
-            body,
+            super::authz::AuditedSubject::inline(body),
+            &[],
             super::authz::view_resource_type(body),
         )
         .await?;
@@ -446,7 +447,8 @@ where
                     tenant.context(),
                     principal,
                     "$sql-export",
-                    &subject.resource,
+                    super::authz::AuditedSubject::from(&subject),
+                    &[],
                     super::authz::view_resource_type(&subject.resource),
                 )
                 .await?;
@@ -462,7 +464,7 @@ where
                         tenant,
                         principal,
                         Some(output_name),
-                        &subject.resource,
+                        &subject,
                         bindings.as_ref(),
                         &table_sources,
                     )
@@ -505,13 +507,14 @@ async fn prepare_named_sqlquery<S>(
     tenant: &TenantExtractor,
     principal: Option<&Principal>,
     name_hint: Option<String>,
-    library_json: &Value,
+    subject: &super::subject::ResolvedSubject,
     supplied_params: Option<&Value>,
     table_sources: &[Value],
 ) -> Result<NamedSqlQuery, RestError>
 where
     S: ResourceStorage + SearchProvider + Send + Sync + 'static,
 {
+    let library_json = &subject.resource;
     // A backend that speaks SQL runs the Library's SQL itself, so the SQL is
     // read (and parsed) in that database's dialect.
     let native_sql = state.sof_runner().and_then(|r| r.native_sql_dialect());
@@ -550,7 +553,8 @@ where
         tenant.context(),
         principal,
         "$sql-export",
-        library_json,
+        super::authz::AuditedSubject::from(subject),
+        &plan.dependencies,
         super::authz::plan_resource_types(&plan),
     )
     .await?;
