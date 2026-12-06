@@ -339,6 +339,12 @@ impl ValidationService {
     /// (called after successful StructureDefinition writes). Conversion
     /// failures are logged, never fatal — the write itself already
     /// succeeded.
+    ///
+    /// The profile is resolvable by its canonical `url` only, never by its
+    /// `name`. A StructureDefinition whose `url` is a key of the core pack
+    /// (a core canonical, or a bare core type or resource name) is not
+    /// registered, so core names and canonicals always resolve to the core
+    /// pack.
     pub fn upsert_stored_profile(&self, tenant: &str, version: FhirVersion, sd: &Value) {
         let Some(registries) = &self.tenant_profiles else {
             return;
@@ -348,6 +354,18 @@ impl ValidationService {
                 for w in &conversion.warnings {
                     warn!(tenant = %tenant, "profile conversion warning: {w}");
                 }
+                if let Some(url) = conversion.schema.url.as_deref()
+                    && helios_fhir_validator::packs::core_registry(version)
+                        .resolve(url)
+                        .is_some()
+                {
+                    warn!(
+                        tenant = %tenant,
+                        url = %url,
+                        "stored StructureDefinition uses a core definition's url; not registered"
+                    );
+                    return;
+                }
                 let registry = registries
                     .entry((tenant.to_string(), version))
                     .or_insert_with(|| Arc::new(RwLock::new(SchemaRegistry::new())))
@@ -355,11 +373,11 @@ impl ValidationService {
                 let inserted = registry
                     .write()
                     .expect("tenant profile registry lock")
-                    .insert(conversion.schema);
+                    .insert_by_url(conversion.schema);
                 if inserted {
                     debug!(tenant = %tenant, url = ?sd.get("url"), "tenant profile registered");
                 } else {
-                    warn!(tenant = %tenant, "stored StructureDefinition has neither url nor name; not registered");
+                    warn!(tenant = %tenant, "stored StructureDefinition has no url; not registered");
                 }
             }
             Err(e) => {
@@ -711,5 +729,130 @@ mod remote_terminology_redaction_tests {
             .expect_err("the server answers 503");
         assert_redacted(&err.0, &addr.to_string());
         assert!(err.0.contains("503"), "{}", err.0);
+    }
+}
+
+#[cfg(test)]
+mod stored_profile_tests {
+    use super::*;
+
+    const TENANT: &str = "t1";
+    const PROFILE: &str = "http://example.org/StructureDefinition/birthdate-required";
+
+    fn invalid_patient() -> Value {
+        json!({"resourceType": "Patient", "birthDate": "not-a-date", "gender": 5})
+    }
+
+    fn permissive_patient(url: &str, name: &str) -> Value {
+        json!({
+            "resourceType": "StructureDefinition",
+            "id": "shadow",
+            "url": url,
+            "name": name,
+            "status": "active",
+            "kind": "resource",
+            "abstract": false,
+            "type": "Patient",
+            "derivation": "specialization",
+            "differential": {"element": [
+                {"id": "Patient", "path": "Patient"},
+                {"id": "Patient.birthDate", "path": "Patient.birthDate",
+                 "type": [{"code": "string"}]},
+                {"id": "Patient.gender", "path": "Patient.gender",
+                 "type": [{"code": "integer"}]}
+            ]}
+        })
+    }
+
+    async fn issues_for(service: &ValidationService, resource: &Value) -> Vec<ValidationError> {
+        service
+            .validate_resource(FhirVersion::R4, resource, Vec::new(), Some(TENANT))
+            .await
+    }
+
+    /// A stored StructureDefinition whose `name` is a core resource name does
+    /// not replace the core schema of that name.
+    #[tokio::test]
+    async fn a_profile_named_like_a_core_type_does_not_replace_it() {
+        let service = ValidationService::new();
+        assert!(has_errors(&issues_for(&service, &invalid_patient()).await));
+
+        service.upsert_stored_profile(
+            TENANT,
+            FhirVersion::R4,
+            &permissive_patient(
+                "https://example.invalid/StructureDefinition/anything",
+                "Patient",
+            ),
+        );
+
+        let issues = issues_for(&service, &invalid_patient()).await;
+        assert!(has_errors(&issues), "{issues:?}");
+        assert!(
+            issues.iter().any(|issue| issue.path == "Patient.birthDate"),
+            "{issues:?}"
+        );
+    }
+
+    /// A stored StructureDefinition whose `url` is a core canonical, or a bare
+    /// core name, is not registered.
+    #[tokio::test]
+    async fn a_profile_with_a_core_url_is_not_registered() {
+        for url in ["http://hl7.org/fhir/StructureDefinition/Patient", "Patient"] {
+            let service = ValidationService::new();
+            service.upsert_stored_profile(
+                TENANT,
+                FhirVersion::R4,
+                &permissive_patient(url, "Shadow"),
+            );
+
+            let overlay_hit = service
+                .tenant_overlay(Some(TENANT), FhirVersion::R4)
+                .and_then(|overlay| overlay.resolve(url));
+            assert!(overlay_hit.is_none(), "{url} was registered");
+
+            let issues = issues_for(&service, &invalid_patient()).await;
+            assert!(has_errors(&issues), "{url}: {issues:?}");
+        }
+    }
+
+    /// A stored profile is still applied when a resource claims its canonical
+    /// url, and is reachable under that url only.
+    #[tokio::test]
+    async fn a_profile_is_resolved_by_its_canonical_url() {
+        let service = ValidationService::new();
+        service.upsert_stored_profile(
+            TENANT,
+            FhirVersion::R4,
+            &json!({
+                "resourceType": "StructureDefinition",
+                "id": "birthdate-required",
+                "url": PROFILE,
+                "name": "BirthDateRequired",
+                "status": "active",
+                "kind": "resource",
+                "abstract": false,
+                "type": "Patient",
+                "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Patient",
+                "derivation": "constraint",
+                "differential": {"element": [
+                    {"id": "Patient", "path": "Patient"},
+                    {"id": "Patient.birthDate", "path": "Patient.birthDate", "min": 1}
+                ]}
+            }),
+        );
+
+        let overlay = service
+            .tenant_overlay(Some(TENANT), FhirVersion::R4)
+            .expect("tenant overlay");
+        assert!(overlay.resolve(PROFILE).is_some());
+        assert!(overlay.resolve("BirthDateRequired").is_none());
+
+        let plain = json!({"resourceType": "Patient"});
+        assert!(!has_errors(&issues_for(&service, &plain).await));
+
+        let claiming = json!({"resourceType": "Patient", "meta": {"profile": [PROFILE]}});
+        let issues = issues_for(&service, &claiming).await;
+        assert!(has_errors(&issues), "{issues:?}");
     }
 }

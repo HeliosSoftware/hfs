@@ -58,6 +58,15 @@ pub fn to_decimal_function(
     })
 }
 
+/// `value` as an Integer, or empty when it is outside the 32-bit Integer range.
+fn integer_in_range(value: i64) -> EvaluationResult {
+    if crate::evaluator::fits_integer(value) {
+        EvaluationResult::integer(value)
+    } else {
+        EvaluationResult::Empty
+    }
+}
+
 /// Implements the FHIRPath toInteger() function
 ///
 /// Converts the input to an Integer value according to FHIRPath rules.
@@ -86,22 +95,23 @@ pub fn to_integer_function(
     Ok(match invocation_base {
         EvaluationResult::Empty => EvaluationResult::Empty,
         EvaluationResult::Boolean(b, _, _) => EvaluationResult::integer(if *b { 1 } else { 0 }),
-        EvaluationResult::Integer(i, _, _) => EvaluationResult::integer(*i),
+        // An Integer is a 32-bit value: a Long outside that range does not convert.
+        EvaluationResult::Integer(i, _, _) => integer_in_range(*i),
         #[cfg(not(any(feature = "R4", feature = "R4B")))]
-        EvaluationResult::Integer64(i, _, _) => EvaluationResult::integer(*i),
+        EvaluationResult::Integer64(i, _, _) => integer_in_range(*i),
         EvaluationResult::String(s, _, _) => {
-            // Try parsing as i64
-            s.parse::<i64>()
-                .map(EvaluationResult::integer)
-                .unwrap_or(EvaluationResult::Empty) // Return Empty if parsing fails
+            // Empty if the string is not an integer, or is outside the Integer range
+            s.parse::<i32>()
+                .map(|i| EvaluationResult::integer(i64::from(i)))
+                .unwrap_or(EvaluationResult::Empty)
         }
         // Per FHIRPath spec, Decimal cannot be converted to Integer via toInteger()
         EvaluationResult::Decimal(_, _, _) => EvaluationResult::Empty,
         // Quantity to Integer (returns value if integer, else empty)
         EvaluationResult::Quantity(val, _, _, _) => {
             if val.is_integer() {
-                val.to_i64()
-                    .map(EvaluationResult::integer)
+                val.to_i32()
+                    .map(|i| EvaluationResult::integer(i64::from(i)))
                     .unwrap_or(EvaluationResult::Empty)
             } else {
                 EvaluationResult::Empty
