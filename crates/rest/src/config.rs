@@ -991,13 +991,14 @@ pub struct BulkSubmitConfig {
     /// `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`.
     pub allow_private_networks: bool,
     /// The Data Providers each tenant may have HFS fetch from with its
-    /// outbound client identity, as `origin=tenant1|tenant2` entries
-    /// (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`, comma-separated). The origin is
-    /// the `oauthMetadataUrl`'s or the token endpoint's. With outbound OAuth
+    /// outbound client identity, as `location=tenant1|tenant2` entries
+    /// (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`, comma-separated). A location is
+    /// an origin, optionally followed by a path prefix. With outbound OAuth
     /// configured (`client_id` and `private_key`), a kick-off that names an
-    /// `oauthMetadataUrl` at a provider not mapped to its tenant is refused,
-    /// and so is the token request; empty maps no provider. See
-    /// [`crate::bulk_submit_oauth::ProviderTenants`].
+    /// `oauthMetadataUrl` is refused unless that URL and the `manifestUrl`
+    /// are at locations mapped to its tenant, and the worker obtains or
+    /// attaches a token only for URLs at such locations; empty maps no
+    /// provider. See [`crate::bulk_submit_oauth::ProviderTenants`].
     pub provider_tenants: Vec<String>,
     /// Lets the outbound client identity (`client_id` and `private_key`) be
     /// used while authentication is disabled, where the tenant of a request
@@ -4604,7 +4605,7 @@ mod tests {
         for (entry, reason) in [
             ("https://p.example", "is not origin=tenant1|tenant2"),
             ("https://p.example=", "names no tenant"),
-            ("https://p.example/fhir=t1", "names more than an origin"),
+            ("https://p.example/fhir?a=t1", "has a query or fragment"),
         ] {
             let cfg = BulkSubmitConfig {
                 provider_tenants: vec![entry.to_string()],
@@ -4621,6 +4622,7 @@ mod tests {
             provider_tenants: vec![
                 "https://p.example=t1|t2".to_string(),
                 "https://auth.p.example:8443=t1".to_string(),
+                "https://p.example/org-a=t3".to_string(),
             ],
             ..BulkSubmitConfig::default()
         };
