@@ -1419,19 +1419,32 @@ impl<'de> Deserialize<'de> for PrecisionInstant {
 
 impl IntoEvaluationResult for PrecisionDate {
     fn to_evaluation_result(&self) -> EvaluationResult {
-        EvaluationResult::date(self.original_string.to_string())
+        // A FHIR value: FHIR.date, not the System.Date a literal is.
+        EvaluationResult::Date(
+            self.original_string.to_string(),
+            Some(TypeInfoResult::new("FHIR", "date")),
+            None,
+        )
     }
 }
 
 impl IntoEvaluationResult for PrecisionTime {
     fn to_evaluation_result(&self) -> EvaluationResult {
-        EvaluationResult::time(self.original_string.to_string())
+        EvaluationResult::Time(
+            self.original_string.to_string(),
+            Some(TypeInfoResult::new("FHIR", "time")),
+            None,
+        )
     }
 }
 
 impl IntoEvaluationResult for PrecisionDateTime {
     fn to_evaluation_result(&self) -> EvaluationResult {
-        EvaluationResult::datetime(self.original_string.to_string())
+        EvaluationResult::DateTime(
+            self.original_string.to_string(),
+            Some(TypeInfoResult::new("FHIR", "dateTime")),
+            None,
+        )
     }
 }
 

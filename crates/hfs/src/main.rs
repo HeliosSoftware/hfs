@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 mod env_names;
+mod env_values;
 mod worker_shutdown;
 
 use helios_audit::{
@@ -105,13 +106,12 @@ fn is_database_audit_dedicated(config: &AuditConfig, backend_kind: BackendKind) 
     }
 }
 
+/// Reads an on/off setting as `helios_rest::env_value::parse_switch` does.
+/// Unset, blank or unrecognised is `default_value`; startup refuses the
+/// unrecognised values first (`env_values::startup_env_value_errors`).
 #[cfg(feature = "s3")]
 fn parse_env_bool(var: &str, default_value: bool) -> bool {
-    std::env::var(var)
-        .map(|v| {
-            let normalized = v.trim().to_ascii_lowercase();
-            !(normalized == "false" || normalized == "0")
-        })
+    helios_rest::env_value::switch(var, std::env::var(var).ok().as_deref(), default_value)
         .unwrap_or(default_value)
 }
 
@@ -468,23 +468,17 @@ fn is_mongodb_url(url: &str) -> bool {
 /// semantics at the cost of extra latency on each write.
 #[cfg(feature = "elasticsearch")]
 fn composite_sync_mode_from_env() -> helios_persistence::composite::SyncMode {
+    use env_values::CompositeSyncMode;
     use helios_persistence::composite::SyncMode;
-    match std::env::var("HFS_COMPOSITE_SYNC_MODE") {
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "synchronous" | "sync" => SyncMode::Synchronous,
-            "asynchronous" | "async" => SyncMode::Asynchronous,
-            "hybrid" => SyncMode::Hybrid {
-                sync_for_search: true,
-            },
-            other => {
-                tracing::warn!(
-                    value = other,
-                    "Unknown HFS_COMPOSITE_SYNC_MODE; defaulting to asynchronous"
-                );
-                SyncMode::Asynchronous
-            }
+    let mode = std::env::var(env_values::COMPOSITE_SYNC_MODE_VAR)
+        .ok()
+        .and_then(|raw| env_values::parse_composite_sync_mode(&raw).ok().flatten());
+    match mode {
+        Some(CompositeSyncMode::Synchronous) => SyncMode::Synchronous,
+        Some(CompositeSyncMode::Hybrid) => SyncMode::Hybrid {
+            sync_for_search: true,
         },
-        Err(_) => SyncMode::Asynchronous,
+        Some(CompositeSyncMode::Asynchronous) | None => SyncMode::Asynchronous,
     }
 }
 
@@ -903,14 +897,14 @@ where
 
     let database_name = env("HFS_MONGODB_DATABASE").unwrap_or_else(|| "helios".to_string());
     let max_connections =
-        env("HFS_MONGODB_MAX_CONNECTIONS").and_then(|value| value.parse::<u32>().ok());
+        env("HFS_MONGODB_MAX_CONNECTIONS").and_then(|value| value.trim().parse::<u32>().ok());
     let connect_timeout_ms =
-        env("HFS_MONGODB_CONNECT_TIMEOUT_MS").and_then(|value| value.parse::<u64>().ok());
+        env("HFS_MONGODB_CONNECT_TIMEOUT_MS").and_then(|value| value.trim().parse::<u64>().ok());
     // Bounds how long an operation waits for a usable server. `connect_timeout_ms`
     // only bounds a TCP handshake, so this is what actually decides how quickly an
     // unreachable MongoDB surfaces an error.
-    let server_selection_timeout_ms =
-        env("HFS_MONGODB_SERVER_SELECTION_TIMEOUT_MS").and_then(|value| value.parse::<u64>().ok());
+    let server_selection_timeout_ms = env("HFS_MONGODB_SERVER_SELECTION_TIMEOUT_MS")
+        .and_then(|value| value.trim().parse::<u64>().ok());
     // Bounds `_include`/`_revinclude` resolution per directive (#1061), so a
     // wide reverse-reference set can't grow a searchset Bundle without limit.
     let max_included_resources = env("HFS_MONGODB_MAX_INCLUDED_RESOURCES")
@@ -1173,13 +1167,13 @@ async fn create_audit_mongodb_storage(
 
         let max_connections = std::env::var("HFS_MONGODB_MAX_CONNECTIONS")
             .ok()
-            .and_then(|v| v.parse::<u32>().ok());
+            .and_then(|v| v.trim().parse::<u32>().ok());
         let connect_timeout_ms = std::env::var("HFS_MONGODB_CONNECT_TIMEOUT_MS")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok());
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let server_selection_timeout_ms = std::env::var("HFS_MONGODB_SERVER_SELECTION_TIMEOUT_MS")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok());
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let index_build = match std::env::var("HFS_MONGODB_INDEX_BUILD") {
             Ok(raw) => raw
                 .parse::<IndexBuildMode>()
@@ -1552,7 +1546,7 @@ async fn start_mongodb(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -1823,6 +1817,7 @@ fn mount_ui(
         moving_secs: u32::try_from(config.dashboard_refresh_secs).unwrap_or(u32::MAX),
         settled_secs: u32::try_from(config.dashboard_idle_refresh_secs).unwrap_or(u32::MAX),
     });
+    helios_ui::set_request_timeout(std::time::Duration::from_secs(config.request_timeout));
     helios_ui::mount_with_body_limit_and_tenant_routing(
         app,
         env!("CARGO_PKG_VERSION"),
@@ -1874,6 +1869,13 @@ async fn init_auth_with_audit(
     tenant_url_routing: bool,
     public_base_url: &str,
 ) -> anyhow::Result<(AuthConfig, Option<Arc<AuthMiddlewareState>>)> {
+    let value_errors = AuthConfig::env_value_errors();
+    if !value_errors.is_empty() {
+        anyhow::bail!(
+            "Invalid auth configuration:\n  - {}",
+            value_errors.join("\n  - ")
+        );
+    }
     let auth_config = AuthConfig::from_env();
 
     if !auth_config.enabled {
@@ -2187,6 +2189,17 @@ async fn main() -> anyhow::Result<()> {
 
     if let Err(errors) = config.validate() {
         for error in &errors {
+            eprintln!("Configuration error: {}", error);
+        }
+        std::process::exit(1);
+    }
+
+    let mut env_value_errors = AuditConfig::env_value_errors();
+    env_value_errors.extend(env_values::startup_env_value_errors(|name| {
+        std::env::var(name).ok()
+    }));
+    if !env_value_errors.is_empty() {
+        for error in &env_value_errors {
             eprintln!("Configuration error: {}", error);
         }
         std::process::exit(1);
@@ -2890,7 +2903,7 @@ async fn start_sqlite(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, Some(backend.clone())));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -3125,8 +3138,9 @@ fn wire_reindex(
 /// Builds the deferred bulk-submit hook using the existing submit-worker
 /// concurrency as the per-process automatic reindex limit, plus where to clear
 /// the persisted "this manifest still owes a rebuild" marker when a generation
-/// finishes (#1125). Without a ledger (`None`) nothing is recorded and a
-/// restart cannot resume, as before.
+/// finishes (#1125). Without a ledger (`None`) the marker is never cleared:
+/// that is for tests only, and every startup path goes through
+/// [`automatic_reindex_hook_with_ledger`], which requires one (#3271).
 ///
 /// Split into this function and [`automatic_reindex_hook_with_ledger`] so a
 /// test can read the concrete `ReindexOnFinish`'s `batch_bytes()` (#1499)
@@ -3165,6 +3179,12 @@ fn build_automatic_reindex_hook(
 /// `Arc<dyn DeferredReindexHook>`, the shape every wiring site outside tests
 /// needs. See that function's doc comment for what it configures and why the
 /// two are split (#1499).
+///
+/// `ledger` is the deployment's bulk-submit job store, and is not optional:
+/// a startup path that records the "rebuild owed" marker but hands the hook
+/// nothing to clear it with re-runs every completed rebuild on every restart
+/// (#3271). A store that keeps no marker (S3) is still passed; clearing is a
+/// no-op there.
 #[cfg(any(
     feature = "sqlite",
     feature = "postgres",
@@ -3174,9 +3194,9 @@ fn build_automatic_reindex_hook(
 fn automatic_reindex_hook_with_ledger(
     op: Arc<ReindexOperation>,
     config: &ServerConfig,
-    ledger: Option<Arc<dyn helios_persistence::search::DeferredReindexLedger>>,
+    ledger: Arc<dyn helios_persistence::search::DeferredReindexLedger>,
 ) -> Arc<dyn helios_persistence::core::DeferredReindexHook> {
-    Arc::new(build_automatic_reindex_hook(op, config, ledger))
+    Arc::new(build_automatic_reindex_hook(op, config, Some(ledger)))
 }
 
 /// Ops bundle for a backend that indexes itself — the standalone deployments
@@ -3570,6 +3590,11 @@ async fn build_bulk_submit(
             "$bulk-submit fetches from any public origin a submitter names; list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS to confine it"
         );
     }
+    if trusted_providers.names_are_resolved_by_a_proxy() {
+        tracing::warn!(
+            "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: $bulk-submit requests go through that proxy, which resolves the host names. A name that resolves here only to loopback, private or link-local addresses is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS or have the proxy refuse internal destinations"
+        );
+    }
     // Which tenants may have HFS present its outbound identity at which
     // provider (HFS_BULK_SUBMIT_PROVIDER_TENANTS); empty maps none.
     let provider_tenants =
@@ -3581,9 +3606,12 @@ async fn build_bulk_submit(
                 "HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY are set but HFS_BULK_SUBMIT_PROVIDER_TENANTS maps no Data Provider to a tenant: every $bulk-submit kick-off that names an oauthMetadataUrl is refused with 403 until it does (origin=tenant1|tenant2, comma-separated)"
             );
         }
-        if !AuthConfig::from_env().enabled {
+        let auth_enabled = AuthConfig::from_env().enabled;
+        cfg.check_outbound_oauth_auth(auth_enabled)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if !auth_enabled {
             tracing::warn!(
-                "authentication is disabled and $bulk-submit outbound OAuth is configured: any caller can kick off a submission for a tenant mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's providers with its client identity"
+                "HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH is set: authentication is disabled and $bulk-submit outbound OAuth is configured, so any caller can kick off a submission for a tenant mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's providers with its client identity (local development and CI only)"
             );
         }
     } else if !provider_tenants.is_empty() {
@@ -3633,6 +3661,10 @@ async fn build_bulk_submit(
         .with_encrypted_file_fetch_timeout(std::time::Duration::from_secs(
             cfg.encrypted_file_fetch_timeout_secs,
         ))
+        .with_min_stream_rate(
+            cfg.min_stream_bytes_per_sec,
+            std::time::Duration::from_secs(cfg.min_stream_window_secs),
+        )
         .with_trusted_providers(trusted_providers),
     );
 
@@ -3713,6 +3745,7 @@ fn spawn_submit_workers(
     }
     let batch_size = cfg.batch_size;
     let manifest_fetch_timeout = std::time::Duration::from_secs(cfg.manifest_fetch_timeout_secs);
+    let sizing_timeout = std::time::Duration::from_secs(cfg.sizing_timeout_secs);
     let max_attempts = cfg.max_attempts;
     let max_line_bytes = cfg.max_line_bytes;
     // Batches of one file written concurrently; the engine caps it (SQLite
@@ -3799,6 +3832,7 @@ fn spawn_submit_workers(
                     .with_file_concurrency(file_concurrency)
                     .with_batch_size(batch_size)
                     .with_manifest_fetch_timeout(manifest_fetch_timeout)
+                    .with_sizing_timeout(sizing_timeout)
                     .with_max_attempts(max_attempts)
                     .with_batch_writers(batch_writers)
                     .with_max_line_bytes(max_line_bytes)
@@ -4045,7 +4079,7 @@ async fn start_sqlite_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, Some(sqlite.clone())));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, sqlite.clone()));
     // Bulk ingestion runs on the SQLite primary's engine, but wrapped so that
     // finished manifests sync their resources into Elasticsearch — the raw
     // primary skips local indexing when search is offloaded, and without the
@@ -4194,7 +4228,7 @@ async fn start_postgres(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -4419,7 +4453,7 @@ async fn start_postgres_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, pg.clone()));
     // Wrapped like sqlite-es: finished manifests sync their ingested
     // resources into Elasticsearch, which the raw primary never does (#882),
     // unless fast-load's post-manifest reindex covers it (#903); rollbacks are
@@ -4665,7 +4699,7 @@ async fn start_mongodb_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, mongo.clone()));
     // Bulk submit runs against the MongoDB primary, which hosts its own job
     // state, but wrapped like sqlite-es and pg-es so finished manifests sync
     // their resources into Elasticsearch (#882). The comment this replaces said
@@ -5145,7 +5179,7 @@ async fn start_s3_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, s3.clone()));
     let bulk_submit = if s3.supports_bulk_submit_worker() {
         let submit_jobs = composite_submit_jobs(
             s3.clone(),
