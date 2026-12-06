@@ -439,6 +439,62 @@ pub struct NativeRelation {
     pub labels: Vec<String>,
     /// Where its rows come from.
     pub source: NativeRelationSource,
+    /// For a ViewDefinition relation, [`view_definition_key`] of the view as
+    /// declared (before unused columns were dropped from `source`). A backend
+    /// that keeps stored copies of ViewDefinitions finds the copy by it;
+    /// `None` always reads the view live.
+    pub definition_key: Option<String>,
+}
+
+/// Identifies what a ViewDefinition computes: a hash of its JSON without
+/// `id`, `meta` and `text`, with object keys in sorted order. Two
+/// ViewDefinitions with the same key yield the same rows over the same data,
+/// so an edit that changes the rows changes the key.
+pub fn view_definition_key(view: &Value) -> String {
+    use sha2::{Digest, Sha256};
+
+    fn write(value: &Value, out: &mut String) {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for key in keys {
+                    out.push_str(&Value::String(key.clone()).to_string());
+                    out.push(':');
+                    write(&map[key], out);
+                    out.push(',');
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for item in items {
+                    write(item, out);
+                    out.push(',');
+                }
+                out.push(']');
+            }
+            scalar => out.push_str(&scalar.to_string()),
+        }
+    }
+
+    let mut canonical = String::new();
+    match view {
+        Value::Object(map) => {
+            let content: serde_json::Map<String, Value> = map
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "id" | "meta" | "text"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            write(&Value::Object(content), &mut canonical);
+        }
+        other => write(other, &mut canonical),
+    }
+    Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// A SQL Query (or SQL View) Library and its resolved dependency graph, to be
