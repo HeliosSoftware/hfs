@@ -229,6 +229,7 @@ The middleware uses interaction-aware detection (`detect_interaction`) instead o
 | `GET`/`HEAD` type search or history (`/Patient`, `/Patient/_history`) | `Query` (`E`) |
 | `GET`/`HEAD` system history (`/_history`) | `Query` (`E`) |
 | `GET`/`HEAD` instance history (`/Patient/123/_history`) | `Query` (`E`) |
+| `GET`/`HEAD` compartment search (`/Patient/123/Observation`, `/Patient/123/*`) | `Query` (`E`), no resource entity; a `Patient` compartment names the patient entity |
 | `GET`/`HEAD` instance read (`/Patient/123`) | `Read` (`R`) |
 | `POST` with `/_search` | `Query` (`E`) |
 | `POST /[type]` create | `Create` (`C`) |
