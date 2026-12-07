@@ -10,6 +10,8 @@
 //! Stages 2–5 progressively add IR-variant coverage. Anything the emitter
 //! doesn't yet understand returns [`SofError::Uncompilable`].
 
+use helios_sof::{MAX_REPEAT_DEPTH, MAX_REPEAT_NODES};
+
 use crate::core::sof_runner::SofError;
 
 use super::decode::ColumnDecode;
@@ -24,6 +26,114 @@ use super::ir::{
 /// in pre-order. A sortable, zero-padded, dot-joined path of array indices;
 /// ranking it per resource yields the 0-based `%rowIndex`.
 const REPEAT_ORD_PATH_COL: &str = "ord_path";
+
+/// Column of a recursive `repeat` CTE holding the level of its node: 1 for a
+/// node the seed reaches, one more for each step below it.
+const REPEAT_DEPTH_COL: &str = "depth";
+
+/// PostgreSQL column of a recursive `repeat` CTE: the nodes the traversal of
+/// this row has collected up to and including the row's level.
+const REPEAT_SEEN_COL: &str = "seen";
+
+/// Start of the error a `repeat` traversal raises inside the database when it
+/// passes [`MAX_REPEAT_DEPTH`] or [`MAX_REPEAT_NODES`]. The runners turn an
+/// error carrying it into the refusal the in-process engine gives for the
+/// same traversal.
+pub(super) const REPEAT_LIMIT_MARKER: &str = "sof-repeat-limit: ";
+
+/// What a traversal deeper than [`MAX_REPEAT_DEPTH`] is refused with.
+pub(super) fn repeat_depth_message() -> String {
+    format!(
+        "repeat traversal is deeper than {MAX_REPEAT_DEPTH} levels; \
+         check that its paths only descend"
+    )
+}
+
+/// What a traversal of more than [`MAX_REPEAT_NODES`] nodes is refused with.
+pub(super) fn repeat_nodes_message() -> String {
+    format!("repeat traversal collected more than {MAX_REPEAT_NODES} nodes")
+}
+
+/// The refusal a database error stands for, when its text carries
+/// [`REPEAT_LIMIT_MARKER`] followed by one of the two limit messages.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mongodb", test))]
+pub(super) fn repeat_limit_refusal(text: &str) -> Option<SofError> {
+    let at = text.find(REPEAT_LIMIT_MARKER)?;
+    let tail = &text[at + REPEAT_LIMIT_MARKER.len()..];
+    [repeat_depth_message(), repeat_nodes_message()]
+        .into_iter()
+        .find(|message| tail.starts_with(message.as_str()))
+        .map(SofError::InvalidViewDefinition)
+}
+
+/// Last projection of a SQLite `repeat` CTE row: the node's level, computed by
+/// the `sof_repeat_guard` function, which fails the statement when the level
+/// reaches [`MAX_REPEAT_DEPTH`] or the traversal `(rid, pkey)` of the CTE
+/// `out_alias` has produced more than [`MAX_REPEAT_NODES`] rows.
+fn sqlite_repeat_guard(out_alias: &str, rid: &str, pkey: &str, parent_depth: &str) -> String {
+    format!("sof_repeat_guard('{out_alias}', {rid}, {pkey}, {parent_depth}) AS {REPEAT_DEPTH_COL}")
+}
+
+/// PostgreSQL expression of type `bigint` that fails the statement with
+/// `message` when it is evaluated. `anchor` is a column of the row: it keeps
+/// the planner from evaluating the cast ahead of the `CASE` arm it sits in.
+fn pg_repeat_refusal(message: &str, anchor: &str) -> String {
+    format!("('{REPEAT_LIMIT_MARKER}{message}' || left({anchor}::text, 0))::bigint")
+}
+
+/// PostgreSQL `seen` projection: `count`, or the node-limit refusal once it
+/// passes [`MAX_REPEAT_NODES`].
+fn pg_repeat_seen(count: &str, anchor: &str) -> String {
+    format!(
+        "CASE WHEN {count} > {MAX_REPEAT_NODES} THEN {refusal} ELSE {count} END AS {REPEAT_SEEN_COL}",
+        refusal = pg_repeat_refusal(&repeat_nodes_message(), anchor),
+    )
+}
+
+/// PostgreSQL non-recursive term of a `repeat` CTE: every seed branch, with
+/// the level and the per-traversal node count of the seed level appended.
+fn pg_repeat_seeds(seed_branches: &[String], with_pkey: bool) -> String {
+    let partition = if with_pkey { "s.rid, s.pkey" } else { "s.rid" };
+    format!(
+        "SELECT s.*, 1::bigint AS {REPEAT_DEPTH_COL}, {seen}\n  FROM (\n  {seeds}\n  ) s",
+        seen = pg_repeat_seen(
+            &format!("count(*) OVER (PARTITION BY {partition})"),
+            "s.rid"
+        ),
+        seeds = seed_branches.join("\n  UNION ALL\n  "),
+    )
+}
+
+/// PostgreSQL projections a recursive `repeat` term ends with: the next level
+/// (refused at [`MAX_REPEAT_DEPTH`]) and the running node count of the
+/// traversal. The count is a window over the whole level, which PostgreSQL
+/// builds from the previous one in a single pass of the recursive term.
+fn pg_repeat_step_tail(out_alias: &str, with_pkey: bool) -> String {
+    let anchor = format!("{out_alias}.rid");
+    let partition = if with_pkey {
+        format!("{out_alias}.rid, {out_alias}.pkey")
+    } else {
+        anchor.clone()
+    };
+    let next = format!("{out_alias}.{REPEAT_DEPTH_COL} + 1");
+    format!(
+        ", CASE WHEN {next} >= {MAX_REPEAT_DEPTH} THEN {refusal} ELSE {next} END AS {REPEAT_DEPTH_COL}, {seen}",
+        refusal = pg_repeat_refusal(&repeat_depth_message(), &anchor),
+        seen = pg_repeat_seen(
+            &format!("{out_alias}.{REPEAT_SEEN_COL} + count(*) OVER (PARTITION BY {partition})"),
+            &anchor
+        ),
+    )
+}
+
+/// Names of the limit columns a `repeat` CTE declares after its own.
+fn repeat_limit_cols(is_sqlite: bool) -> String {
+    if is_sqlite {
+        format!(", {REPEAT_DEPTH_COL}")
+    } else {
+        format!(", {REPEAT_DEPTH_COL}, {REPEAT_SEEN_COL}")
+    }
+}
 
 /// Table every compiled view scans. Expressions always read it as `r`.
 const RESOURCES_TABLE: &str = "resources";
@@ -363,12 +473,13 @@ fn emit_recurse_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<Emitted
             // array index so the outer query can rank traversal nodes in
             // pre-order for `%rowIndex` (see REPEAT_ORD_PATH_COL).
             format!(
-                "SELECT r.id AS rid, je.value AS node, printf('%010d', je.key) AS {ord}\n  \
+                "SELECT r.id AS rid, je.value AS node, printf('%010d', je.key) AS {ord}, {guard}\n  \
                  FROM {} r, {} je\n  WHERE {}",
                 scan.table,
                 emit_sqlite_unnest_source(&src)?,
                 where_pred,
                 ord = REPEAT_ORD_PATH_COL,
+                guard = sqlite_repeat_guard(out_alias, "r.id", "''", "0"),
             )
         } else {
             // PostgreSQL: `WITH ORDINALITY` exposes the 1-based element position
@@ -397,6 +508,9 @@ fn emit_recurse_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<Emitted
     }
 
     let step_branches = build_step_branches(step_paths, out_alias, dialect, emit_ord_path, false)?;
+    if !is_sqlite {
+        seed_branches = vec![pg_repeat_seeds(&seed_branches, false)];
+    }
 
     let cte_body = assemble_cte_body(seed_branches, step_branches, dialect);
 
@@ -449,11 +563,12 @@ fn emit_recurse_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<Emitted
 
     // The CTE carries the extra `ord_path` column (used by `%rowIndex` ranking)
     // whenever we emit it; otherwise it keeps the original `(rid, node)` shape.
-    let cte_cols = if emit_ord_path {
+    let mut cte_cols = if emit_ord_path {
         format!("rid, node, {REPEAT_ORD_PATH_COL}")
     } else {
         "rid, node".to_string()
     };
+    cte_cols.push_str(&repeat_limit_cols(is_sqlite));
     let sql = format!(
         "WITH RECURSIVE {out_alias}({cte_cols}) AS (\n  {cte_body}\n)\nSELECT\n  {}\nFROM {from_clause}",
         select_parts.join(",\n  ")
@@ -482,6 +597,22 @@ fn build_step_branches(
         format!(", {out_alias}.pkey")
     } else {
         String::new()
+    };
+    let tail = if is_sqlite {
+        let pkey = if with_pkey {
+            format!("{out_alias}.pkey")
+        } else {
+            "''".to_string()
+        };
+        let guard = sqlite_repeat_guard(
+            out_alias,
+            &format!("{out_alias}.rid"),
+            &pkey,
+            &format!("{out_alias}.{REPEAT_DEPTH_COL}"),
+        );
+        format!("{pk}, {guard}")
+    } else {
+        format!("{pk}{}", pg_repeat_step_tail(out_alias, with_pkey))
     };
     let mut step_branches: Vec<String> = Vec::with_capacity(step_paths.len());
     // Step branches — walk each path off `<alias>.node`. Multi-segment
@@ -559,7 +690,7 @@ fn build_step_branches(
             let from_clause = format!("{out_alias}, {}", from_parts.join(", "));
             step_branches.push(format!(
                 "SELECT {out_alias}.rid, {leaf_alias}.value AS node, \
-                 {out_alias}.{ord} || '.' || printf('%010d', {leaf_alias}.key) AS {ord}{pk}\n  \
+                 {out_alias}.{ord} || '.' || printf('%010d', {leaf_alias}.key) AS {ord}{tail}\n  \
                  FROM {from_clause}",
                 ord = REPEAT_ORD_PATH_COL,
             ));
@@ -574,13 +705,13 @@ fn build_step_branches(
                 // Extend the parent's `ord_path` with this child's position.
                 step_branches.push(format!(
                     "SELECT {out_alias}.rid, {leaf_alias}.value AS node, \
-                     {out_alias}.{ord} || '.' || lpad(({leaf_alias}.ord - 1)::text, 10, '0') AS {ord}{pk}\n  \
+                     {out_alias}.{ord} || '.' || lpad(({leaf_alias}.ord - 1)::text, 10, '0') AS {ord}{tail}\n  \
                      FROM {s}",
                     ord = REPEAT_ORD_PATH_COL,
                 ));
             } else {
                 step_branches.push(format!(
-                    "SELECT {out_alias}.rid, {leaf_alias}.value AS node{pk}\n  FROM {s}"
+                    "SELECT {out_alias}.rid, {leaf_alias}.value AS node{tail}\n  FROM {s}"
                 ));
             }
         }
@@ -590,7 +721,7 @@ fn build_step_branches(
         // explores all step paths via a lateral UNION ALL of leaf values.
         let unioned = pg_lateral_branches.join("\n    UNION ALL\n    ");
         step_branches.push(format!(
-            "SELECT {out_alias}.rid, _step.value AS node{pk}\n  \
+            "SELECT {out_alias}.rid, _step.value AS node{tail}\n  \
              FROM {out_alias}, LATERAL ({unioned}) AS _step(value)"
         ));
     }
@@ -963,9 +1094,10 @@ fn emit_recurse_general(
             let branch = if is_sqlite {
                 format!(
                     "SELECT r.id AS rid, je.value AS node, printf('%010d', je.key) AS {ord}, \
-                     {key} AS pkey\n  FROM {table} r{prefix}\n  JOIN {} je ON 1=1\n  WHERE {seed_where}",
+                     {key} AS pkey, {guard}\n  FROM {table} r{prefix}\n  JOIN {} je ON 1=1\n  WHERE {seed_where}",
                     emit_sqlite_unnest_source(&src)?,
                     ord = REPEAT_ORD_PATH_COL,
+                    guard = sqlite_repeat_guard(out_alias, "r.id", &key, "0"),
                 )
             } else {
                 let unnest = dialect.unnest_array(&emit_pg_unnest_source(&src)?);
@@ -991,12 +1123,16 @@ fn emit_recurse_general(
         }
         let step_branches =
             build_step_branches(step_paths, out_alias, dialect, emit_ord_path, true)?;
+        if !is_sqlite {
+            seeds = vec![pg_repeat_seeds(&seeds, true)];
+        }
         let cte_body = assemble_cte_body(seeds, step_branches, dialect);
-        let cols = if emit_ord_path {
+        let mut cols = if emit_ord_path {
             format!("rid, node, {REPEAT_ORD_PATH_COL}, pkey")
         } else {
             "rid, node, pkey".to_string()
         };
+        cols.push_str(&repeat_limit_cols(is_sqlite));
         ctes.push(format!("{out_alias}({cols}) AS (\n  {cte_body}\n)"));
         keyed.push(out_alias.clone());
     }
@@ -2972,7 +3108,7 @@ mod tests {
             let sql = emit_plan(&plan, dialect).unwrap().sql;
             assert_eq!(sql.matches("WITH RECURSIVE").count(), 1, "{label}: {sql}");
             assert!(
-                sql.contains("rec_1(rid, node, ord_path, pkey)"),
+                sql.contains("rec_1(rid, node, ord_path, pkey, depth"),
                 "{label}: {sql}"
             );
             // The seed replays the enclosing forEach before descending.
@@ -3015,7 +3151,7 @@ mod tests {
             );
             // The parent CTE keeps the resource-level (empty) scope key.
             assert!(
-                sql.contains("rec_0(rid, node, ord_path, pkey)"),
+                sql.contains("rec_0(rid, node, ord_path, pkey, depth"),
                 "{label}: {sql}"
             );
         }
@@ -3102,6 +3238,142 @@ mod tests {
         for (label, dialect, _) in targets() {
             let sql = emit_plan(&plan, dialect).unwrap().sql;
             assert!(sql.contains("JOIN rec_0 ON"), "{label}: {sql}");
+        }
+    }
+
+    /// Every row a SQLite `repeat` CTE produces, seed or step, goes through
+    /// the guard that counts it and checks its level.
+    #[test]
+    fn sqlite_repeat_rows_all_pass_the_limit_guard() {
+        let each = unnest(json_path("r.data", vec![field("item")]));
+        let cases = [
+            (rec(scan(), "r.data", &[&["item"]], "rec_0"), "rec_0", 2),
+            (
+                rec(scan(), "r.data", &[&["item"], &["item"]], "rec_0"),
+                "rec_0",
+                4,
+            ),
+            (rec(each, "fe.value", &[&["item"]], "rec_1"), "rec_1", 2),
+        ];
+        for (body, alias, rows) in cases {
+            let keyed = alias == "rec_1";
+            let sql = emit_plan(
+                &project(body, link_of(&format!("{alias}.node"))),
+                &SqliteDialect,
+            )
+            .unwrap()
+            .sql;
+            let guard = format!("sof_repeat_guard('{alias}', ");
+            assert_eq!(sql.matches(&guard).count(), rows, "{sql}");
+            let seed_scope = if keyed {
+                "r.id, '' || '/' || "
+            } else {
+                "r.id, '', 0)"
+            };
+            assert!(sql.contains(&format!("{guard}{seed_scope}")), "{sql}");
+            let step_scope = if keyed {
+                format!("{alias}.rid, {alias}.pkey, {alias}.depth) AS depth")
+            } else {
+                format!("{alias}.rid, '', {alias}.depth) AS depth")
+            };
+            assert!(sql.contains(&format!("{guard}{step_scope}")), "{sql}");
+            assert!(sql.contains(", depth) AS (\n"), "{sql}");
+            assert!(!sql.contains("seen"), "{sql}");
+        }
+    }
+
+    /// A PostgreSQL `repeat` CTE counts the nodes of each traversal level by
+    /// level and refuses the level that passes a limit.
+    #[test]
+    fn postgres_repeat_counts_nodes_per_traversal_and_checks_the_level() {
+        let each = unnest(json_path("r.data", vec![field("item")]));
+        let cases = [
+            (rec(scan(), "r.data", &[&["item"]], "rec_0"), "rec_0", false),
+            (
+                rec(scan(), "r.data", &[&["item"], &["item"]], "rec_0"),
+                "rec_0",
+                false,
+            ),
+            (rec(each, "fe.value", &[&["item"]], "rec_1"), "rec_1", true),
+        ];
+        for (body, alias, keyed) in cases {
+            let sql = emit_plan(
+                &project(body, link_of(&format!("{alias}.node"))),
+                &PgDialect,
+            )
+            .unwrap()
+            .sql;
+            assert!(sql.contains(", depth, seen) AS (\n"), "{sql}");
+            let (seed_partition, step_partition) = if keyed {
+                (
+                    "s.rid, s.pkey".to_string(),
+                    format!("{alias}.rid, {alias}.pkey"),
+                )
+            } else {
+                ("s.rid".to_string(), format!("{alias}.rid"))
+            };
+            assert!(
+                sql.contains(&format!(
+                    "SELECT s.*, 1::bigint AS depth, CASE WHEN count(*) OVER (PARTITION BY \
+                     {seed_partition}) > {MAX_REPEAT_NODES} THEN "
+                )),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "CASE WHEN {alias}.depth + 1 >= {MAX_REPEAT_DEPTH} THEN "
+                )),
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "CASE WHEN {alias}.seen + count(*) OVER (PARTITION BY {step_partition}) > \
+                     {MAX_REPEAT_NODES} THEN "
+                )),
+                "{sql}"
+            );
+            // One non-recursive and one recursive term, so the window of the
+            // recursive term spans the whole level.
+            let cte = sql.split("\n)\nSELECT").next().unwrap();
+            assert_eq!(cte.matches(&format!("FROM {alias}")).count(), 1, "{sql}");
+            for message in [repeat_depth_message(), repeat_nodes_message()] {
+                assert!(
+                    sql.contains(&format!("('{REPEAT_LIMIT_MARKER}{message}' || left(")),
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_limit_error_from_the_database_is_read_back_as_a_refusal() {
+        let nodes = repeat_nodes_message();
+        let depth = repeat_depth_message();
+        for (text, message) in [
+            (format!("row error: {REPEAT_LIMIT_MARKER}{nodes}"), &nodes),
+            (
+                format!(
+                    "ERROR (SQLSTATE 22P02): invalid input syntax for type bigint: \
+                     \"{REPEAT_LIMIT_MARKER}{depth}\""
+                ),
+                &depth,
+            ),
+            (
+                format!("Error: {REPEAT_LIMIT_MARKER}{nodes} :\nvisit@:12:5"),
+                &nodes,
+            ),
+        ] {
+            match repeat_limit_refusal(&text) {
+                Some(SofError::InvalidViewDefinition(got)) => assert_eq!(&got, message),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        for text in [
+            "row error: malformed JSON".to_string(),
+            format!("{REPEAT_LIMIT_MARKER}something else"),
+            nodes.clone(),
+        ] {
+            assert!(repeat_limit_refusal(&text).is_none(), "{text}");
         }
     }
 
