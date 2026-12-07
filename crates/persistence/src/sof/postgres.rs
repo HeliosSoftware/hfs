@@ -146,6 +146,11 @@ impl SofRunner for PgInDbRunner {
                 reason: "cannot combine a peek slice with export paging".to_string(),
             });
         }
+        if self.statement_timeout.is_some_and(|b| b.is_zero()) {
+            return Err(SofError::Timeout(
+                "postgres peek_page_bound time budget expired".to_string(),
+            ));
+        }
         let mut client = acquire(&self.pool).await?;
         let tx = begin_read_only_tx(&mut client, self.statement_timeout).await?;
         let max_i64 = i64::try_from(max).unwrap_or(i64::MAX - 1).min(i64::MAX - 1);

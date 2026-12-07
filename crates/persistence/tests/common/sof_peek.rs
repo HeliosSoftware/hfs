@@ -30,6 +30,10 @@ pub struct PeekSuiteOptions {
     /// True when the backend maintains a local reference index for non-Patient
     /// `patient` / `group` filters (`false` on search-offloaded composites).
     pub supports_compartment_filter: bool,
+    /// True when the 1 ms heavy-expansion timeout fixture reliably forces a
+    /// `SofError::Timeout` on this backend, so the suite MUST fail if the
+    /// runner ignores the statement timeout budget (F7).
+    pub can_force_timeout: bool,
 }
 
 impl Default for PeekSuiteOptions {
@@ -37,6 +41,7 @@ impl Default for PeekSuiteOptions {
         Self {
             tombstones_counted_in_bounds: false,
             supports_compartment_filter: true,
+            can_force_timeout: true,
         }
     }
 }
@@ -783,16 +788,37 @@ pub async fn run_suite<S: ResourceStorage + Sync>(
         }
     }
 
-    // 7. Best-effort statement timeout check: a tiny budget over a heavy
-    //    cartesian expansion yields SofError::Timeout (never Backend) if it
-    //    exceeds the budget.
+    // 7. Statement timeout contract check (F7):
+    //    (a) `peek_page_bound` with an already-expired zero budget must return
+    //        `SofError::Timeout`, and with a 1 ms budget must never fail as a
+    //        generic `Backend` error;
+    //    (b) a 1 ms budget over a heavy cartesian expansion must yield
+    //        `SofError::Timeout` (never `Backend`), failing the test when
+    //        `opts.can_force_timeout` is true if the runner ignores the budget.
+    if let Some(zero_budget) = runner.with_statement_timeout(Duration::ZERO) {
+        let err = zero_budget
+            .peek_page_bound(&main_tenant, "Patient", "", 5)
+            .await
+            .expect_err("peek_page_bound with zero budget must time out");
+        assert!(
+            matches!(err, SofError::Timeout(_)),
+            "expected SofError::Timeout from zero-budget peek_page_bound, got {err:?}"
+        );
+    }
     if let Some(tight) = runner.with_statement_timeout(Duration::from_millis(1)) {
+        if let Err(err) = tight.peek_page_bound(&main_tenant, "Patient", "", 5).await {
+            assert!(
+                matches!(err, SofError::Timeout(_)),
+                "expected SofError::Timeout from 1 ms peek_page_bound, got {err:?}"
+            );
+        }
+
         let heavy_tenant = tenant(&format!("{tenant_prefix}-timeout"));
-        let items: Vec<Value> = (0..120)
+        let items: Vec<Value> = (0..150)
             .map(|i| json!({"family": format!("F{i}")}))
             .collect();
-        let addrs: Vec<Value> = (0..120).map(|i| json!({"city": format!("C{i}")})).collect();
-        for i in 0..8 {
+        let addrs: Vec<Value> = (0..150).map(|i| json!({"city": format!("C{i}")})).collect();
+        for i in 0..12 {
             storage
                 .create(
                     &heavy_tenant,
@@ -829,6 +855,7 @@ pub async fn run_suite<S: ResourceStorage + Sync>(
             }),
             ..Default::default()
         };
+        let mut saw_timeout = false;
         match tight.run_view(&heavy_tenant, heavy_view, filters).await {
             Ok(mut stream) => {
                 while let Some(item) = stream.next().await {
@@ -837,6 +864,7 @@ pub async fn run_suite<S: ResourceStorage + Sync>(
                             matches!(err, SofError::Timeout(_)),
                             "expected SofError::Timeout under tight budget, got {err:?}"
                         );
+                        saw_timeout = true;
                         break;
                     }
                 }
@@ -846,8 +874,21 @@ pub async fn run_suite<S: ResourceStorage + Sync>(
                     matches!(err, SofError::Timeout(_)),
                     "expected SofError::Timeout under tight budget, got {err:?}"
                 );
+                saw_timeout = true;
             }
         }
+        if opts.can_force_timeout {
+            assert!(
+                saw_timeout,
+                "runner {} completed the heavy cartesian slice without honouring the 1 ms statement timeout",
+                runner.runner_name()
+            );
+        }
+    } else if opts.can_force_timeout {
+        panic!(
+            "runner {} reported with_statement_timeout(..) == None while can_force_timeout == true",
+            runner.runner_name()
+        );
     }
 }
 

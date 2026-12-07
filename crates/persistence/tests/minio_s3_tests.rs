@@ -3237,6 +3237,7 @@ async fn test_minio_sof_peek_slice_contract_v1() {
         sof_peek::PeekSuiteOptions {
             tombstones_counted_in_bounds: true,
             supports_compartment_filter: true,
+            can_force_timeout: true,
         },
     )
     .await;
@@ -3261,6 +3262,7 @@ async fn test_minio_sof_peek_slice_contract_v2() {
         sof_peek::PeekSuiteOptions {
             tombstones_counted_in_bounds: true,
             supports_compartment_filter: true,
+            can_force_timeout: true,
         },
     )
     .await;

@@ -437,18 +437,30 @@ Prefer: peek, wait=5
   Currently single ViewDefinitions run in prefix mode and echo `peek=prefix` in
   `Preference-Applied`; `peek=cohort` with `Prefer: handling=strict` returns
   `422`.
-- **Adaptive id-page scan**: instead of sorting the entire type by
-  `(last_updated, id)`, peek walks live resources in slice order (bytewise
-  resource ID on SQLite and PostgreSQL) in growing pages (`256`, `1024`,
-  `4096`, … ×4) until it collects `_limit + 1` rows, reads
-  `HFS_SOF_PEEK_MAX_RESOURCES` live resources, exhausts the type, or reaches
-  the wall-clock deadline (`min(wait, HFS_SOF_PEEK_MAX_WAIT_SECS,
-  HFS_REQUEST_TIMEOUT − 1 s)` minus a 250 ms format reserve). Because pages are
-  separate statements, a peek is not a point-in-time snapshot; writes behind
-  the cursor while the peek runs may not appear.
+- **Adaptive slice scan**: instead of sorting the entire type by
+  `(last_updated, id)`, peek walks resources in backend slice order in growing
+  pages (`256`, `1024`, `4096`, … ×4; MongoDB caps `unionAll` pages at `1024`)
+  until it collects `_limit + 1` rows, reads `HFS_SOF_PEEK_MAX_RESOURCES`
+  resources, exhausts the type, or reaches the wall-clock deadline
+  (`min(wait, HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT − 1 s)` minus a
+  250 ms format reserve). Because pages are separate statements, a peek is not
+  a point-in-time snapshot; writes behind the cursor while the peek runs may
+  not appear.
+- **Slice order by backend**:
+  - **SQLite, PostgreSQL, and MongoDB** walk live resources in bytewise
+    resource `id` order; soft-deleted tombstones are excluded from `resources`.
+  - **S3** walks resource directories in object-key order (flat key order in V1
+    keyspace layout, hash-sharded key order in V2); soft-deleted tombstones
+    count toward `resources` in `X-HFS-Peek` while yielding no rows.
 - **Row order**: flat and `forEach` views emit rows in slice order plus
   occurrence ordinals; `unionAll` and `repeat` views emit rows in a
   deterministic per-page order. `_limit` defaults to `100` (`1..=1000`).
+- **Views using `resolve()`**: on in-process runners, FHIRPath `resolve()`
+  operates over per-page resolution pools, so slicing across page boundaries
+  can change emitted rows. Whenever a ViewDefinition uses `resolve()` in any
+  expression (`path`, `forEach`, `forEachOrNull`, `repeat`, or `where.path`),
+  `X-HFS-Peek` still reports `basis` per reach (`all` or `prefix`) but always
+  sets `fidelity=subset` and `complete=?0`.
 - **Buffered response and receipt**: every peek returns a buffered `200 OK`
   (unless the request or ViewDefinition is invalid) with `Cache-Control:
   no-store`, `Vary: Prefer`, `Preference-Applied: peek=prefix, wait=N`, and an
@@ -461,11 +473,11 @@ X-HFS-Peek: complete=?0, stop=rows, basis=prefix, fidelity=subset, rows=100, res
 
 | Key | Values | Meaning |
 |-----|--------|---------|
-| `complete` | `?1` / `?0` | `?1` only when the whole type was read and no row was cut (`basis=all` and `stop=end`). |
+| `complete` | `?1` / `?0` | `?1` only when the whole type was read, no row was cut (`basis=all` and `stop=end`), and `fidelity=exact`. |
 | `stop` | `end`, `rows`, `scan`, `time` | Input exhausted, `_limit` reached, resource cap reached, or time budget elapsed. |
 | `basis` | `all`, `prefix` | `all` when the end-of-type page finished (`stop=end`) or was cut by `stop=rows`; else `prefix`. |
-| `fidelity` | `exact`, `subset` | `exact` when `basis=all`; else `subset` (every returned row is real, others may be unread). |
-| `rows`, `resources`, `elapsed-ms` | integers | Rows returned, live resources in completed pages, and server time in milliseconds. |
+| `fidelity` | `exact`, `subset` | `exact` when `basis=all` and the view does not use `resolve()`; else `subset` (every returned row is real, others may be unread or differ across page boundaries). |
+| `rows`, `resources`, `elapsed-ms` | integers | Rows returned, resources covered by completed pages (live resources on SQLite/PostgreSQL/MongoDB; live + tombstone directories on S3), and server time in milliseconds. |
 
 Empty results preserve the view's declared columns (CSV header, Parquet and
 Arrow schemas). `_format=fhir` adds `Parameters.meta.tag` `SUBSETTED` whenever
@@ -509,7 +521,7 @@ These limits apply to SQL Query and SQL View subjects of `$sql-run` and `$sql-ex
 | `HFS_SOF_SQLQUERY_MAX_ROWS` | `100000` | Maximum rows in a SQL Query's own result. Rows beyond it are silently dropped, not an error. |
 | `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` | `1000000` | MongoDB and S3 only. Maximum rows materialized per dependency (a `depends-on` ViewDefinition or SQL View). A dependency that produces more fails the request with a `422` naming it. A plain `WHERE` filter of the query on a typed column of its single dependency is pushed into the view first (see above), so only the rows it keeps count. Not used on SQLite and PostgreSQL, where nothing is materialized. |
 | `HFS_SOF_SQLQUERY_MAX_VDS` | `16` | Maximum nodes in the resolved dependency graph: every ViewDefinition and SQL View reached, not just the direct `depends-on` entries. |
-| `HFS_SOF_SQLQUERY_TIMEOUT_SECS` | `30` | Timeout, in seconds, for a SQL Query. On SQLite and PostgreSQL the query is one statement and this bounds it (on PostgreSQL as `SET LOCAL statement_timeout`, so `HFS_PG_STATEMENT_TIMEOUT_MS` does not cut it short). On MongoDB and S3 it bounds each step: the query's own SQL, each SQL View's, and the materialization of each ViewDefinition it depends on. A query that runs out of it answers `504` with an OperationOutcome code of `timeout`. On MongoDB and S3 a `$sql-export` job bounds each statement the same way but not the read of a dependency as a whole. |
+| `HFS_SOF_SQLQUERY_TIMEOUT_SECS` | `30` | Timeout, in seconds, for a SQL Query. On SQLite and PostgreSQL the query is one statement and this bounds it (on PostgreSQL as `SET LOCAL statement_timeout`, so `HFS_PG_STATEMENT_TIMEOUT_MS` does not cut it short). On MongoDB and S3 it bounds each step — the query's own SQL, each SQL View's, and each leaf ViewDefinition read from storage (via MongoDB `maxTimeMS` and the in-process runner deadline on S3). A query that runs out of it answers `504` with an OperationOutcome code of `timeout`. On MongoDB and S3 a `$sql-export` job bounds each statement the same way but not the read of a dependency as a whole. |
 | `HFS_SOF_PEEK_ENABLED` | `true` | Master switch for `$sql-run` `Prefer: peek` bounded preview mode. When `false`, `Prefer: peek` is ignored everywhere (including `$sql-export`) and omitted from `/metadata`. |
 | `HFS_SOF_PEEK_DEFAULT_WAIT_SECS` | `5` | Default wall-clock budget, in seconds, for `$sql-run` `Prefer: peek` when the caller omits `wait=N`. Must be ≥ 1 and ≤ `HFS_SOF_PEEK_MAX_WAIT_SECS`. |
 | `HFS_SOF_PEEK_MAX_WAIT_SECS` | `30` | Maximum wall-clock budget, in seconds, for `$sql-run` `Prefer: peek, wait=N`. Larger client `wait` values are clamped to `min(HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT − 1)`. |

@@ -201,6 +201,7 @@ async fn sof_peek_composite_sqlite_es_wiremock() {
         sof_peek::PeekSuiteOptions {
             tombstones_counted_in_bounds: false,
             supports_compartment_filter: false,
+            can_force_timeout: true,
         },
     )
     .await;
@@ -261,6 +262,7 @@ async fn es_integration_sof_peek_composite_sqlite_es() {
         sof_peek::PeekSuiteOptions {
             tombstones_counted_in_bounds: false,
             supports_compartment_filter: false,
+            can_force_timeout: true,
         },
     )
     .await;

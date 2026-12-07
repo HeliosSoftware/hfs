@@ -173,6 +173,11 @@ impl SofRunner for SqliteInDbRunner {
         let resource_type = resource_type.to_string();
         let after = after.to_string();
         let budget = self.statement_timeout;
+        if budget.is_some_and(|b| b.is_zero()) {
+            return Err(SofError::Timeout(
+                "sqlite peek_page_bound time budget expired".to_string(),
+            ));
+        }
         tokio::task::spawn_blocking(move || {
             let conn = pool.get().map_err(|e| {
                 SofError::Storage(format!("failed to acquire SQLite connection: {e}"))
