@@ -1682,6 +1682,7 @@ async fn serve(
     // inside it ran while requests were still in flight and lost every audit
     // event and span they produced. Flush on a serve error too.
     if let Some(state) = audit_state {
+        helios_rest::flush_failed_auth_summaries(&*state.sink, &state.config.source_observer).await;
         lifecycle::record_shutdown(&*state.sink, &state.config.source_observer).await;
         state.sink.flush().await;
     }
@@ -1954,6 +1955,10 @@ async fn init_auth_with_audit(
         sessions,
         public_base_url: public_base_url.to_string(),
     });
+
+    if audit_config.backend != AuditBackend::None {
+        helios_rest::spawn_failed_auth_summary_flush(&auth_state);
+    }
 
     Ok((auth_config, Some(auth_state)))
 }

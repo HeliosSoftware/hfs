@@ -217,7 +217,9 @@ pub(crate) mod test_support {
 // Re-export commonly used types
 pub use config::{MultitenancyConfig, ServerConfig, StorageBackendMode, TenantRoutingMode};
 pub use error::{RestError, RestResult};
-pub use middleware::auth::AuthMiddlewareState;
+pub use middleware::auth::{
+    AuthMiddlewareState, flush_failed_auth_summaries, spawn_failed_auth_summary_flush,
+};
 pub use state::{AppState, WriteObservability};
 pub use tenant::{ResolvedTenant, TenantResolver, TenantSource};
 
