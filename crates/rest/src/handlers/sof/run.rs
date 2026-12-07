@@ -288,7 +288,9 @@ where
             let library_query = SqlQueryRunQuery {
                 format: query_params.format.clone(),
                 header: query_params.header.clone(),
-                limit: query_params.limit.map(|n| n as u32),
+                limit: query_params
+                    .limit
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
             };
             // `patient`, `group` and `_since` narrow every dependency view
             // (#1701); `_limit` caps the subject's final rows, never a

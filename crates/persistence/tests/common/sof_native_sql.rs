@@ -449,6 +449,7 @@ async fn request_filters_narrow_every_view(runner: &Arc<dyn SofRunner>, main: &T
 }
 
 async fn the_result_is_capped_not_refused(runner: &Arc<dyn SofRunner>, main: &TenantContext) {
+    // Below total row count (5 observations): capped at 2.
     let mut q = query(standard_relations(), "SELECT id FROM o ORDER BY id");
     q.max_rows = 2;
     let result = run(runner, main, q).await;
@@ -456,6 +457,39 @@ async fn the_result_is_capped_not_refused(runner: &Arc<dyn SofRunner>, main: &Te
         objects(&result),
         vec![json!({"id": "o1"}), json!({"id": "o2"})]
     );
+
+    // Zero: returns no rows (never treated as unlimited) while preserving columns.
+    let mut q = query(standard_relations(), "SELECT id, value FROM o ORDER BY id");
+    q.max_rows = 0;
+    let result = run(runner, main, q).await;
+    assert_eq!(result.columns, vec!["id", "value"]);
+    assert!(result.rows.is_empty(), "{:?}", objects(&result));
+
+    // Above total row count: returns every row without error.
+    let mut q = query(standard_relations(), "SELECT id FROM o ORDER BY id");
+    q.max_rows = 100;
+    let result = run(runner, main, q).await;
+    assert_eq!(result.rows.len(), 5);
+
+    // Interaction with an in-query LIMIT: effective bound is min(inner LIMIT, max_rows).
+    let mut q = query(standard_relations(), "SELECT id FROM o ORDER BY id LIMIT 1");
+    q.max_rows = 3;
+    let result = run(runner, main, q).await;
+    assert_eq!(objects(&result), vec![json!({"id": "o1"})]);
+
+    let mut q = query(standard_relations(), "SELECT id FROM o ORDER BY id LIMIT 4");
+    q.max_rows = 2;
+    let result = run(runner, main, q).await;
+    assert_eq!(
+        objects(&result),
+        vec![json!({"id": "o1"}), json!({"id": "o2"})]
+    );
+
+    let mut q = query(standard_relations(), "SELECT id FROM o ORDER BY id LIMIT 4");
+    q.max_rows = 0;
+    let result = run(runner, main, q).await;
+    assert_eq!(result.columns, vec!["id"]);
+    assert!(result.rows.is_empty(), "{:?}", objects(&result));
 }
 
 async fn stored_tables_and_unsafe_sql_are_refused(

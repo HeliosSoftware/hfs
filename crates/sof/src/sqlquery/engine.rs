@@ -616,8 +616,10 @@ impl InMemorySqlEngine {
 /// NULLs or text is `string`).
 ///
 /// A result longer than `max_rows` is cut, not an error: SoF v2 (spec PR
-/// #353) lets a server silently cap a result at a server-defined maximum.
-/// Caller-supplied `_limit` is also a silent cap, enforced by the handler.
+/// #353) lets a server silently cap a result at a server-defined maximum, and
+/// caller-supplied `_limit` is pushed into `max_rows` the same way. When
+/// `max_rows` is `0`, no rows are stepped and the statement's output column
+/// names are still returned.
 ///
 /// Shared by the embedded engine and by the SQLite backend, which runs a SQL
 /// Query in the primary database with the same value mapping.
@@ -633,11 +635,16 @@ pub fn read_query_result(
         .collect();
     let mut rows_out: Vec<Vec<Option<Value>>> = Vec::new();
 
+    if max_rows == 0 {
+        return Ok(QueryResult {
+            columns,
+            column_types,
+            rows: rows_out,
+        });
+    }
+
     let mut rows_iter = stmt.raw_query();
     while let Some(row) = rows_iter.next()? {
-        if rows_out.len() >= max_rows {
-            break;
-        }
         let mut row_vals: Vec<Option<Value>> = Vec::with_capacity(columns.len());
         for (i, _) in columns.iter().enumerate() {
             let v: rusqlite::types::Value = row.get(i)?;
@@ -650,6 +657,9 @@ pub fn read_query_result(
             row_vals.push(json_val);
         }
         rows_out.push(row_vals);
+        if rows_out.len() >= max_rows {
+            break;
+        }
     }
 
     Ok(QueryResult {
@@ -1578,5 +1588,52 @@ mod tests {
             .execute_select("SELECT COUNT(*) FROM v", &[], 10)
             .unwrap();
         assert_eq!(result.rows[0][0], Some(Value::Number(2.into())));
+    }
+
+    #[tokio::test]
+    async fn execute_select_max_rows_zero_returns_columns_without_stepping() {
+        let engine = InMemorySqlEngine::open().unwrap();
+        let s = schema(&[("n", ColumnFhirType::Integer)]);
+        engine.create_table("t", &s).unwrap();
+        let rows = stream::iter((1..=5).map(|i| Ok(json!({"n": i}))));
+        let (mut engine, _) = engine
+            .insert_rows("t", &s, Box::pin(rows), 100)
+            .await
+            .unwrap();
+
+        let result = engine
+            .execute_select("SELECT n, n + 1 AS next_n FROM t ORDER BY n", &[], 0)
+            .unwrap();
+        assert_eq!(result.columns, vec!["n", "next_n"]);
+        assert!(result.rows.is_empty());
+
+        // An unbounded recursive CTE proves max_rows = 0 does not step even once,
+        // and max_rows = 3 stops right after the third row without stepping a fourth.
+        let zero = engine
+            .execute_select(
+                "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) SELECT i FROM r",
+                &[],
+                0,
+            )
+            .unwrap();
+        assert_eq!(zero.columns, vec!["i"]);
+        assert!(zero.rows.is_empty());
+
+        let three = engine
+            .execute_select(
+                "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) SELECT i FROM r",
+                &[],
+                3,
+            )
+            .unwrap();
+        assert_eq!(three.columns, vec!["i"]);
+        assert_eq!(
+            three.rows,
+            vec![
+                vec![Some(json!(1))],
+                vec![Some(json!(2))],
+                vec![Some(json!(3))],
+            ]
+        );
     }
 }
