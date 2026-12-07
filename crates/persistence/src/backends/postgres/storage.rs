@@ -1504,9 +1504,7 @@ impl ResourceStorage for PostgresBackend {
             "Creating SofRunner"
         );
         Some(std::sync::Arc::new(
-            PgInDbRunner::new(self.pool())
-                .with_fhir_version(fhir_version)
-                .with_stored_views(self.stored_views_enabled.clone()),
+            PgInDbRunner::new(self.pool()).with_fhir_version(fhir_version),
         ))
     }
 

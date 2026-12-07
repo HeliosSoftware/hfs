@@ -155,10 +155,6 @@ pub struct PostgresBackend {
     /// Bulk index rebuild window state (`begin/end_bulk_index_rebuild`),
     /// shared by clones; see `bulk_index_rebuild.rs`.
     pub(super) bulk_index_rebuild: super::bulk_index_rebuild::BulkIndexRebuild,
-    /// Set once the stored-view catalog and triggers are installed
-    /// (`enable_stored_views`); SQL Queries read stored views only then.
-    /// Shared by clones and by the SQL-on-FHIR runner; see `sof_views.rs`.
-    pub(super) stored_views_enabled: Arc<AtomicBool>,
     #[cfg(test)]
     pub(super) reindex_test_hook: Option<Arc<super::storage::ReindexTestHook>>,
     #[cfg(test)]
@@ -919,7 +915,6 @@ impl PostgresBackend {
             reindex_width: 1,
             cleanup_tracker: super::cleanup::CleanupTracker::new(),
             bulk_index_rebuild: Default::default(),
-            stored_views_enabled: Arc::default(),
             #[cfg(test)]
             reindex_test_hook: None,
             #[cfg(test)]

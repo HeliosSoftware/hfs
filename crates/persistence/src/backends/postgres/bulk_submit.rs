@@ -967,9 +967,6 @@ impl BulkSubmitProvider for PostgresBackend {
         let transaction_options = crate::core::TransactionOptions {
             fhir_version: Some(FhirVersion::default_enabled()),
             defer_search_indexing: options.defer_indexing,
-            // A load rewrites whole resource types: rebuilding each stored
-            // view once afterwards is cheaper than maintaining it per batch.
-            defer_stored_views: true,
             ..Default::default()
         };
         let lock_plan = planned_batch_keys(&entries);
