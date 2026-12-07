@@ -2139,3 +2139,95 @@ async fn test_incremental_export_since_derived_from_downloaded_meta() {
         );
     }
 }
+
+/// #2711: without authentication the tenant is whatever the caller names, so
+/// a kick-off without a principal is also held to a server-wide cap that
+/// counts export jobs across all tenants. Naming a new tenant per kick-off
+/// does not get around it.
+#[tokio::test]
+async fn test_anonymous_kickoffs_share_one_cap_across_invented_tenants() {
+    let (server, backend, _output, _tmp) = create_bulk_export_server().await;
+    let cap = helios_rest::config::BulkExportConfig::default().max_concurrent_anonymous;
+    let kickoff = |tenant: String| {
+        server
+            .get("/$export")
+            .add_header("x-tenant-id", tenant)
+            .add_header("prefer", "respond-async")
+            .add_query_param("_type", "Patient")
+    };
+
+    for n in 0..cap {
+        let resp = kickoff(format!("invented-{n}")).await;
+        assert_eq!(
+            resp.status_code(),
+            StatusCode::ACCEPTED,
+            "kick-off {n}: {}",
+            resp.text()
+        );
+    }
+    assert_eq!(
+        backend.count_active_exports_all_tenants().await.unwrap(),
+        u64::from(cap)
+    );
+
+    let refused = kickoff("invented-one-more".to_string()).await;
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.text()
+    );
+    let body: Value = refused.json();
+    assert_eq!(body["issue"][0]["code"], "throttled");
+    assert_eq!(
+        backend.count_active_exports_all_tenants().await.unwrap(),
+        u64::from(cap),
+        "a refused kick-off must not create a job"
+    );
+}
+
+/// #2711: the server-wide cap binds only a kick-off without a principal. An
+/// authenticated caller, whose tenant is the validated claim, is held to the
+/// per-tenant cap alone even when jobs across all tenants are at the
+/// server-wide figure.
+#[tokio::test]
+async fn test_authenticated_kickoff_is_not_bound_by_the_anonymous_cap() {
+    let (server, backend, _output, _tmp) = create_bulk_export_server_with(
+        TenantRoutingMode::UrlPath,
+        "https://public.example/fhir/",
+        "default",
+        Some("acme"),
+    )
+    .await;
+    let cap = helios_rest::config::BulkExportConfig::default().max_concurrent_anonymous;
+    for n in 0..cap {
+        let other = TenantContext::new(
+            TenantId::new(format!("other-{n}")),
+            TenantPermissions::full_access(),
+        );
+        backend
+            .start_export(
+                &other,
+                helios_persistence::core::StartExportInput {
+                    request: helios_persistence::core::ExportRequest::system(),
+                    transaction_time: Utc::now(),
+                    request_url: "https://public.example/fhir/$export".to_string(),
+                    owner_subject: None,
+                    fhir_version: FhirVersion::default(),
+                },
+            )
+            .await
+            .expect("seed a job for another tenant");
+    }
+    assert_eq!(
+        backend.count_active_exports_all_tenants().await.unwrap(),
+        u64::from(cap)
+    );
+
+    let resp = server
+        .get("/acme/$export")
+        .add_header("prefer", "respond-async")
+        .add_query_param("_type", "Patient")
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::ACCEPTED, "{}", resp.text());
+}
