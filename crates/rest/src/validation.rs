@@ -1036,6 +1036,9 @@ pub fn to_outcome_issue(error: &ValidationError) -> Issue {
         // A known extension outside its declared context (#615): invalid
         // content by placement, not a structural malformation.
         ErrorKind::ExtensionContext => IssueType::Invalid,
+        // A reference to a resource type the element does not allow
+        // (#3612): well-formed content that breaks a rule of the element.
+        ErrorKind::ReferenceTarget => IssueType::Invalid,
         ErrorKind::TerminologyBinding => IssueType::CodeInvalid,
         ErrorKind::UnknownSchema | ErrorKind::UnknownProfile => IssueType::NotSupported,
         // Everything structural: unknown-element, shape, cardinality,
