@@ -19,6 +19,7 @@
 //! | [`Conflict`] | 409 | `conflict` | `conflict` |
 //! | [`PreconditionFailed`] | 412 | `conflict` | `conflict` |
 //! | [`TooCostly`] | 422 | `too-costly` | `too-costly` |
+//! | [`Busy`] | 503 | `throttled` | `throttled` |
 //!
 //! [`NotFound`]: HtsError::NotFound
 //! [`Gone`]: HtsError::Gone
@@ -30,10 +31,11 @@
 //! [`Conflict`]: HtsError::Conflict
 //! [`PreconditionFailed`]: HtsError::PreconditionFailed
 //! [`TooCostly`]: HtsError::TooCostly
+//! [`Busy`]: HtsError::Busy
 
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header::RETRY_AFTER},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -100,7 +102,16 @@ pub enum HtsError {
     /// `too-costly`, per the FHIR `$expand` specification.
     #[error("Expansion too costly: {0}")]
     TooCostly(String),
+
+    /// The server is already running as much of this kind of work as it
+    /// allows at once. The caller may retry. Maps to HTTP 503 with a
+    /// `Retry-After` header and FHIR issue code `throttled`.
+    #[error("Server busy: {0}")]
+    Busy(String),
 }
+
+/// The `Retry-After` value, in seconds, sent with [`HtsError::Busy`].
+pub const BUSY_RETRY_AFTER_SECS: u64 = 5;
 
 impl HtsError {
     /// The `too-costly` error for an expansion of `total` codes over `limit`.
@@ -157,6 +168,8 @@ impl IntoResponse for HtsError {
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response();
         }
 
+        let retry_after = matches!(self, HtsError::Busy(_));
+
         // (status, FHIR-issue-code, tx-issue-type, diagnostics)
         // The FHIR issue `code` and the `tx-issue-type` coding are usually
         // identical, but VsInvalid splits them: FHIR code stays `invalid`
@@ -206,6 +219,12 @@ impl IntoResponse for HtsError {
                 msg.as_str(),
             ),
             HtsError::TooCostly(_) => unreachable!("handled above"),
+            HtsError::Busy(msg) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "throttled",
+                "throttled",
+                msg.as_str(),
+            ),
         };
 
         // The HL7 IG validator's TxTesterScrubbers strips OperationOutcome.issue
@@ -228,6 +247,38 @@ impl IntoResponse for HtsError {
             }]
         });
 
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if retry_after {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(BUSY_RETRY_AFTER_SECS));
+        }
+        response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn busy_is_a_503_with_retry_after_and_a_throttled_outcome() {
+        let response = HtsError::Busy("too many expansions".into()).into_response();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("5")
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let outcome: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+        assert_eq!(outcome["resourceType"], "OperationOutcome");
+        assert_eq!(outcome["issue"][0]["code"], "throttled");
+        assert_eq!(outcome["issue"][0]["diagnostics"], "too many expansions");
     }
 }
