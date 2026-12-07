@@ -10,6 +10,45 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
+use crate::error::HtsError;
+
+/// Most `target` entries one `$closure` answer may hold, summed over every
+/// code system of the request. Related input codes pair off quadratically, so
+/// the answer is bounded by its own size rather than by the number of codes.
+pub(crate) const MAX_CLOSURE_TARGETS: usize = 50_000;
+
+/// Running count of the `target` entries a `$closure` request has earned so
+/// far, checked as each input code's ancestors are loaded so that an answer
+/// past [`MAX_CLOSURE_TARGETS`] is refused before it is built.
+#[derive(Debug, Default)]
+pub(crate) struct TargetBudget {
+    used: usize,
+}
+
+impl TargetBudget {
+    /// Counts the targets `code` adds to the answer: one under each of its
+    /// `ancestors`, which must already be limited to the input codes. A code
+    /// listed among its own ancestors is not counted against itself.
+    ///
+    /// Returns [`HtsError::TooCostly`] once the request's total passes
+    /// [`MAX_CLOSURE_TARGETS`].
+    pub(crate) fn charge(
+        &mut self,
+        code: &str,
+        ancestors: &HashSet<String>,
+    ) -> Result<(), HtsError> {
+        let own = usize::from(ancestors.contains(code));
+        self.used = self.used.saturating_add(ancestors.len() - own);
+        if self.used > MAX_CLOSURE_TARGETS {
+            return Err(HtsError::TooCostly(format!(
+                "$closure answer would hold more than {MAX_CLOSURE_TARGETS} targets; \
+                 send fewer related concepts per request"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The distinct codes of `codes`, in first-seen order.
 pub(crate) fn distinct_codes(codes: &[String]) -> Vec<&str> {
     let mut seen = HashSet::new();
@@ -72,6 +111,44 @@ mod tests {
                 ]}),
             ]
         );
+    }
+
+    #[test]
+    fn the_budget_counts_one_target_per_input_ancestor() {
+        let mut budget = TargetBudget::default();
+        budget.charge("leaf", &set(&["mid", "root"])).unwrap();
+        budget.charge("root", &set(&[])).unwrap();
+        budget.charge("mid", &set(&["root"])).unwrap();
+        assert_eq!(budget.used, 3);
+    }
+
+    #[test]
+    fn the_budget_does_not_count_a_code_against_itself() {
+        let mut budget = TargetBudget::default();
+        budget.charge("a", &set(&["a", "b"])).unwrap();
+        budget.charge("b", &set(&["a", "b"])).unwrap();
+        assert_eq!(budget.used, 2);
+    }
+
+    #[test]
+    fn the_budget_is_spent_exactly_at_the_limit_and_refuses_one_more() {
+        let wide: HashSet<String> = (0..MAX_CLOSURE_TARGETS).map(|i| format!("a{i}")).collect();
+        let mut budget = TargetBudget::default();
+        budget.charge("leaf", &wide).unwrap();
+        budget.charge("unrelated", &set(&[])).unwrap();
+        let err = budget.charge("other", &set(&["a0"])).unwrap_err();
+        assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}");
+    }
+
+    #[test]
+    fn the_budget_adds_up_across_code_systems() {
+        let half: HashSet<String> = (0..MAX_CLOSURE_TARGETS / 2 + 1)
+            .map(|i| format!("a{i}"))
+            .collect();
+        let mut budget = TargetBudget::default();
+        budget.charge("first-system-leaf", &half).unwrap();
+        let err = budget.charge("second-system-leaf", &half).unwrap_err();
+        assert!(matches!(err, HtsError::TooCostly(_)), "{err:?}");
     }
 
     #[test]

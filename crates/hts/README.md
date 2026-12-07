@@ -29,7 +29,7 @@ All six standard [FHIR Terminology Service](http://hl7.org/fhir/terminology-serv
 | `$subsumes` | [CodeSystem/$subsumes](https://hl7.org/fhir/codesystem-operation-subsumes.html) | Test concept hierarchy (subsumes / subsumed-by / equivalent / not-subsumed) via recursive CTE - no runtime graph traversal |
 | `$expand` | [ValueSet/$expand](https://hl7.org/fhir/valueset-operation-expand.html) | Expand a ValueSet with lazy evaluation and materialized cache (computed once, cached across requests) |
 | `$translate` | [ConceptMap/$translate](https://hl7.org/fhir/conceptmap-operation-translate.html) | Translate a code using a ConceptMap |
-| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Compute transitive closure over a concept hierarchy and ConceptMap mappings; at most 1000 `concept` parameters per request (more is 422 `too-costly`) |
+| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Compute transitive closure over a concept hierarchy and ConceptMap mappings; at most 1000 `concept` parameters per request and at most 50,000 `target` entries in the answer (more of either is 422 `too-costly`) |
 
 - [CRUD and search](https://hl7.org/fhir/http.html) for CodeSystem, ValueSet, and ConceptMap resources
 - [Batch](https://hl7.org/fhir/http.html#transaction) endpoint supporting `$validate-code` and `$translate` in a single request
@@ -383,15 +383,46 @@ Options:
 | `HTS_ENABLE_CORS` | true | Enable CORS |
 | `HTS_CORS_ORIGINS` | * | Allowed CORS origins. A write (`POST /import`, resource create, update or delete, `$closure`) sent by a page on another origin is refused with `403` unless its origin is listed here explicitly; `*` lists none. Reads and non-browser clients are not affected. |
 | `HTS_MAX_BODY_SIZE` | 10485760 | Max request body size (bytes; applies to the decompressed body for compressed requests) |
-| `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. Not checked when `count` pages the response, except for a tree (`hierarchical=true`) expansion, which ignores `count` and is always checked. |
+| `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. A request that sets `count` is served a page instead: the total is not checked, and a `count` above the limit in force for the request is lowered to it (`expansion.parameter` reports the page size served). A tree (`hierarchical=true`) expansion ignores `count` and is always checked. A tree lists a concept under each of its parents, so it can hold more entries than `expansion.total` reports; the limit applies to the entries of the tree as well as to the total. |
 | `HTS_MAX_EXPANSION_SIZE_CEILING` | 100000 | Largest value a request may set the limit to through the `X-TOO-COSTLY-THRESHOLD` header. The header lowers the limit for its own request or raises it up to this ceiling, never beyond. A ceiling below `HTS_MAX_EXPANSION_SIZE` is treated as `HTS_MAX_EXPANSION_SIZE`, with a warning at startup. The built-in web UI offers thresholds up to this value. |
 | `HTS_BOOTSTRAP_DIR` | (none) | Directory of terminology files synchronized into the database on startup. The Docker image sets this to `/app/terminology-data`. |
 | `HTS_BOOTSTRAP_BATCH_SIZE` | 5000 | Concepts per import batch during bootstrap sync. Larger batches amortize per-batch transaction/bookkeeping overhead for big terminologies (SNOMED CT, LOINC) at the cost of peak memory. |
 | `HTS_IMPORT_LANGUAGES` | (all) | Comma-separated BCP-47 tags restricting which translation languages are imported from multilingual distributions (SNOMED RF2 descriptions, LOINC linguistic variants), e.g. `de,fr-FR`. Matching is BCP-47-aware and *best-tier*: a specific `es-ES` imports only `es-ES` (not the siblings `es-AR`/`es-MX`), while a bare `es` imports every `es-*`. English is always retained. Also available as `--languages` on `hts import`. Changing it re-triggers bootstrap imports of affected files. |
 
+A terminology operation (`$lookup`, `$validate-code`, `$expand`, `$subsumes`,
+`$translate`, `$closure`, `$batch-validate-code`) is refused with `400` when a
+parameter name or a scalar parameter value is longer than 8192 bytes. This
+limit is fixed. It applies to POST bodies and query strings, and to the
+strings inside a `valueCoding` or `valueCodeableConcept`. Inline resources
+(`valueSet`, `tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a
+VCL implicit ValueSet `url` has its own limit (see
+[Expand a VCL expression](#expand-a-vcl-expression)).
+
 Request bodies sent with `Content-Encoding: gzip` (also `deflate`, `br`,
 `zstd`) are decompressed transparently; unsupported encodings are rejected
 with `415`. Responses are compressed when the client sends `Accept-Encoding`.
+
+### Upgrading a database that predates import ownership
+
+HTS records, for each stored CodeSystem, ValueSet and ConceptMap, whether the
+package that supplied it owns its canonical URL. An import that carries no such
+claim is refused when it would replace content an owner supplied. A database
+created before this was recorded has no rank on its existing rows. On the first
+start after the upgrade HTS imports every `.tgz` package in
+`HTS_BOOTSTRAP_DIR` again, which ranks what those packages hold.
+
+Content that reached the database another way is not ranked by that step:
+
+- a package or bundle imported with `hts import` or `POST /import`;
+- a package that was bootstrapped and has since been removed from
+  `HTS_BOOTSTRAP_DIR`.
+
+Until it is ranked, an unattributed import of the same canonical URL can
+replace it. On every start, after the bootstrap sync, HTS logs a warning while
+such rows remain. The warning gives the number of unranked CodeSystem, ValueSet
+and ConceptMap rows and up to 20 of their canonical URLs. To clear it, import
+the package or bundle that supplied the content again, for example
+`hts import ./package.tgz`.
 
 ## Storage Backends
 
@@ -451,7 +482,9 @@ hts run --storage-backend postgres \
   --database-url "postgresql://user:pass@db.example.com/hts?sslmode=verify-full&sslrootcert=/etc/hts/db-ca.pem"
 ```
 
-Terminology statements run with a 30 s `statement_timeout`, the same as the HTTP request timeout, so a statement is stopped once its request has timed out. An `options=-c statement_timeout=...` parameter in the URL takes precedence; other `options` are kept. The timeout is for requests: startup migration, the bootstrap import and `hts import` run without it. A `regex` filter value longer than 1,024 bytes is refused with 400.
+Terminology statements run with a 30 s `statement_timeout`, the same as the HTTP request timeout, so a statement is stopped once its request has timed out. An `options=-c statement_timeout=...` parameter in the URL takes precedence; other `options` are kept. The timeout is for requests: startup migration, the bootstrap import and `hts import` run without it. A `regex` filter value longer than 1,024 bytes is refused with 400. `regex` filters are matched by the server with the Rust `regex` crate on both backends, in time linear in the pattern and the data; a pattern that uses backreferences or lookaround is refused with 400.
+
+The PostgreSQL pool holds 32 connections. A ValueSet expansion that no cache answers (`$expand`, and `ValueSet/$validate-code` when it has to compute the expansion) runs in one of 8 slots, so that slow expansions cannot occupy the whole pool and `$lookup`, `$validate-code` and reads keep being answered. An expansion waits up to 5 s for a slot without holding a connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`.
 
 ## API Endpoints
 
@@ -798,7 +831,7 @@ curl -G http://localhost:8090/ValueSet/\$expand \
 - `(system)<<code` (hierarchy operator without a property) is accepted as `concept<<code`.
 - Supported: `*`, `=`, `<<`, `~<<`, `<`, `<!`, `>>`, `/` (regex), `^{a,b}` / `~^{a,b}`, `^(valueSet)`, `;` `,` `-`, grouping. Parsed but answered with 501: `!!<`, `?`, `.` (of), `^{filter…}`, `prop^URI`.
 - Malformed VCL returns 400 with an `OperationOutcome` naming the 1-based position.
-- Limits: 64 KiB expression, 32 nesting levels; `$validate-code` over very large sets returns 422 `too-costly`.
+- Limits: 64 KiB expression (measured after percent-decoding; the `url` value itself may be up to three times that), 32 nesting levels; `$validate-code` over very large sets returns 422 `too-costly`.
 
 ### Check Concept Hierarchy
 
