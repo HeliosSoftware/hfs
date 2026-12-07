@@ -381,6 +381,30 @@ BEGIN
         VALUES ('#migration:native-authority-rank-2899', '', 0);
     END IF;
 END $$;
+
+-- ── Native ConceptMap rank backfill (issue #3158) ──────────────────────────────
+-- Rank the association-refset ConceptMap rows the SNOMED CT RF2 importer wrote
+-- as owned (0). They were left NULL or ranked 1 (unknown), so an unattributed
+-- bundle could replace them, and the archive is not re-imported to rank them.
+-- Only the importer's own row is promoted: its URL is the association-map
+-- prefix followed by a refset id and its id is 'snomed-assoc-' followed by the
+-- same refset id. A map another source stored at such a URL keeps its rank.
+-- Mirrors sqlite/schema.rs::migrate_native_concept_map_authority_rank; a test
+-- keeps the literals in step with the importer's constants.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM bootstrap_imports
+         WHERE path = '#migration:native-concept-map-authority-rank-3158'
+    ) THEN
+        UPDATE concept_maps SET authority_rank = 0
+         WHERE (authority_rank IS NULL OR authority_rank = 1)
+           AND left(url, length('http://snomed.info/sct?fhir_cm=')) = 'http://snomed.info/sct?fhir_cm='
+           AND id = 'snomed-assoc-' || substr(url, length('http://snomed.info/sct?fhir_cm=') + 1);
+        INSERT INTO bootstrap_imports (path, content_hash, size_bytes)
+        VALUES ('#migration:native-concept-map-authority-rank-3158', '', 0);
+    END IF;
+END $$;
 ";
 
 #[cfg(test)]
@@ -400,6 +424,23 @@ mod tests {
             let condition = format!("(url = '{url}' AND (id = '{id}' OR id LIKE '{id}|%'))");
             assert!(block.contains(&condition), "{condition} is missing");
         }
+    }
+
+    /// The PostgreSQL ConceptMap backfill writes the SNOMED CT association-map
+    /// prefixes as SQL literals; they must be the importer's constants.
+    #[test]
+    fn native_concept_map_backfill_uses_the_importer_prefixes() {
+        use crate::import::snomed_rf2::{SNOMED_ASSOC_MAP_ID_PREFIX, SNOMED_ASSOC_MAP_URL_PREFIX};
+
+        let start = super::SCHEMA
+            .find("#migration:native-concept-map-authority-rank-3158")
+            .expect("the native ConceptMap backfill block");
+        let block = &super::SCHEMA[start..];
+        let block = &block[..block.find("END $$;").unwrap()];
+        let url_literal = format!("'{SNOMED_ASSOC_MAP_URL_PREFIX}'");
+        assert_eq!(block.matches(url_literal.as_str()).count(), 3, "{block}");
+        let id_condition = format!("id = '{SNOMED_ASSOC_MAP_ID_PREFIX}' || substr(url");
+        assert!(block.contains(id_condition.as_str()), "{block}");
     }
 }
 

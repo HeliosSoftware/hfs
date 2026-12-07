@@ -8,6 +8,8 @@
 //!
 //! Synchronous `rusqlite` calls are dispatched through
 //! [`tokio::task::spawn_blocking`] to avoid stalling the async runtime.
+//! Work done for a request goes through [`request_blocking`], which stops it
+//! when the request is dropped; startup and import work is not interrupted.
 //!
 //! [`TerminologyBackend`]: crate::traits::TerminologyBackend
 
@@ -16,10 +18,12 @@ pub mod schema;
 mod code_system;
 pub(crate) mod concept_index_cache;
 mod concept_map;
+mod request_scope;
 pub(crate) mod resource_identity;
 mod value_set;
 
 pub(crate) use code_system::invalidate_cs_language_cache;
+pub(crate) use request_scope::request_blocking;
 pub(crate) use value_set::invalidate_cs_id_cache;
 
 use std::collections::{HashMap, HashSet};
@@ -245,7 +249,7 @@ impl SqliteTerminologyBackend {
         query: ResourceSearchQuery,
     ) -> Result<u64, HtsError> {
         let pool = self.pool().clone();
-        tokio::task::spawn_blocking(move || {
+        request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -273,16 +277,23 @@ impl SqliteTerminologyBackend {
 /// useless for any working set larger than `max` (e.g. diverse-code `$lookup`
 /// traffic against a 600 K-concept SNOMED system). Random replacement keeps the
 /// same memory ceiling while letting hot keys re-enter the cache.
+///
+/// A key above [`super::BACKEND_CACHE_MAX_KEY_BYTES`] is not stored: the keys
+/// are built from request parameters, so their size is the caller's choice.
+///
+/// Nothing is stored on behalf of a request that has been dropped: its
+/// statements may have been interrupted, and `value` may come from one that
+/// was (see [`request_scope`]).
 pub(crate) fn bounded_cache_insert<K, V, S>(
     map: &mut HashMap<K, V, S>,
     key: K,
     value: V,
     max: usize,
 ) where
-    K: std::hash::Hash + Eq + Clone,
+    K: std::hash::Hash + Eq + Clone + super::CacheKeyBytes,
     S: std::hash::BuildHasher,
 {
-    if max == 0 {
+    if max == 0 || !super::cache_key_fits(&key) || request_scope::cancelled() {
         return;
     }
     // Only evict when inserting a genuinely new key would exceed the bound;
@@ -506,7 +517,8 @@ impl SqliteTerminologyBackend {
                  PRAGMA synchronous=NORMAL;
                  PRAGMA mmap_size=2147483648;
                  PRAGMA wal_autocheckpoint=5000;",
-            )
+            )?;
+            request_scope::install(conn)
         });
 
         // Create and WAL-initialize the database file with a single connection
@@ -591,6 +603,11 @@ impl SqliteTerminologyBackend {
                     "Failed to apply native authority_rank backfill: {e}"
                 ))
             })?;
+            schema::migrate_native_concept_map_authority_rank(&conn).map_err(|e| {
+                HtsError::StorageError(format!(
+                    "Failed to apply native ConceptMap authority_rank backfill: {e}"
+                ))
+            })?;
 
             // FTS prebuild + index pre-warm. Skipped when `prebuild_fts` is
             // false (server startup path): bootstrap re-imports run first and
@@ -663,6 +680,17 @@ impl SqliteTerminologyBackend {
         })
     }
 
+    /// Report the CodeSystem, ValueSet and ConceptMap rows that still have no
+    /// `authority_rank` (see [`crate::backends::UnrankedContent`]).
+    pub fn unranked_content(&self) -> Result<crate::backends::UnrankedContent, HtsError> {
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| HtsError::StorageError(format!("Failed to acquire connection: {e}")))?;
+        schema::unranked_content(&conn)
+            .map_err(|e| HtsError::StorageError(format!("Failed to count unranked content: {e}")))
+    }
+
     /// Perform the post-bootstrap preparation that [`Self::new`] would normally
     /// do inline, but on the final post-import data.
     ///
@@ -731,7 +759,7 @@ impl SqliteTerminologyBackend {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let uri = format!("file:hts_mem_{id}?mode=memory&cache=shared");
 
-        let manager = SqliteConnectionManager::file(&uri);
+        let manager = SqliteConnectionManager::file(&uri).with_init(request_scope::install);
         let pool = Pool::builder()
             .max_size(4)
             .build(manager)
@@ -775,6 +803,11 @@ impl SqliteTerminologyBackend {
             schema::migrate_native_authority_rank(&conn).map_err(|e| {
                 HtsError::StorageError(format!(
                     "Failed to apply native authority_rank backfill: {e}"
+                ))
+            })?;
+            schema::migrate_native_concept_map_authority_rank(&conn).map_err(|e| {
+                HtsError::StorageError(format!(
+                    "Failed to apply native ConceptMap authority_rank backfill: {e}"
                 ))
             })?;
         }
@@ -1154,7 +1187,7 @@ impl BundleImportBackend for SqliteTerminologyBackend {
     ) -> Result<bool, HtsError> {
         let pool = self.pool.clone();
         let url = url.to_string();
-        tokio::task::spawn_blocking(move || -> Result<bool, HtsError> {
+        request_blocking(move || -> Result<bool, HtsError> {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1273,6 +1306,37 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map.get("a"), Some(&99));
         assert_eq!(map.get("b"), Some(&2));
+    }
+
+    #[test]
+    fn bounded_cache_insert_refuses_an_oversized_key() {
+        let limit = crate::backends::BACKEND_CACHE_MAX_KEY_BYTES;
+        let mut map: HashMap<String, i32> = HashMap::new();
+        bounded_cache_insert(&mut map, "k".repeat(limit), 1, 8);
+        assert_eq!(map.len(), 1, "a key at the limit is stored");
+        bounded_cache_insert(&mut map, "k".repeat(limit + 1), 2, 8);
+        assert_eq!(map.len(), 1, "a key above the limit is not stored");
+
+        let mut pairs: HashMap<(String, String), bool> = HashMap::new();
+        bounded_cache_insert(
+            &mut pairs,
+            ("s".repeat(limit / 2), "c".repeat(limit / 2 + 1)),
+            true,
+            8,
+        );
+        assert!(pairs.is_empty(), "a pair is measured as a whole");
+    }
+
+    #[test]
+    fn bounded_cache_insert_stores_nothing_for_an_abandoned_request() {
+        let mut map: HashMap<i32, i32> = HashMap::new();
+        {
+            let _abandoned = request_scope::abandoned_for_test();
+            bounded_cache_insert(&mut map, 1, 1, 8);
+            assert!(map.is_empty(), "an abandoned request must not fill a cache");
+        }
+        bounded_cache_insert(&mut map, 1, 1, 8);
+        assert_eq!(map.get(&1), Some(&1));
     }
 
     #[test]
