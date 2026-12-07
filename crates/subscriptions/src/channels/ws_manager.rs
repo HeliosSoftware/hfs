@@ -16,6 +16,7 @@
 //! subscription has at most [`MAX_CLIENTS_PER_SUBSCRIPTION`] bound clients.
 
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -37,11 +38,25 @@ pub type WsPayload = Bytes;
 /// Sender half given to a connected WebSocket client.
 pub type WsClientSender = mpsc::Sender<WsPayload>;
 
+/// One bound client of a subscription.
+struct BoundClient {
+    id: String,
+    sender: WsClientSender,
+    /// When the credential that authorized the bind expires, if it has an
+    /// expiry. Nothing is delivered to the client from then on.
+    deadline: Option<DateTime<Utc>>,
+}
+
+impl BoundClient {
+    fn is_past_deadline(&self, now: DateTime<Utc>) -> bool {
+        self.deadline.is_some_and(|deadline| deadline <= now)
+    }
+}
+
 /// Manages connected WebSocket clients for all active subscriptions.
 pub struct WebSocketManager {
     /// Connected clients keyed by (tenant_id, subscription_id).
-    /// Each entry is a vec of (client_id, sender).
-    clients: DashMap<(String, String), Vec<(String, WsClientSender)>>,
+    clients: DashMap<(String, String), Vec<BoundClient>>,
 }
 
 impl WebSocketManager {
@@ -63,16 +78,46 @@ impl WebSocketManager {
     ///
     /// Returns `None` when the subscription already has
     /// [`MAX_CLIENTS_PER_SUBSCRIPTION`] connected clients.
+    ///
+    /// The client has no deadline; see
+    /// [`register_client_until`](Self::register_client_until).
     pub fn register_client(
         &self,
         tenant_id: &str,
         subscription_id: &str,
     ) -> Option<(String, mpsc::Receiver<WsPayload>)> {
+        self.register_client_until(tenant_id, subscription_id, None)
+    }
+
+    /// Registers a client like [`register_client`](Self::register_client),
+    /// bound until `deadline`: the time the credential that authorized the
+    /// bind expires, or `None` when it has no expiry.
+    ///
+    /// A client past its deadline is released the next time its subscription
+    /// is broadcast to or bound: its receiver closes and it receives nothing
+    /// further.
+    ///
+    /// Returns `None` when `deadline` has already passed, or when the
+    /// subscription has [`MAX_CLIENTS_PER_SUBSCRIPTION`] connected clients.
+    pub fn register_client_until(
+        &self,
+        tenant_id: &str,
+        subscription_id: &str,
+        deadline: Option<DateTime<Utc>>,
+    ) -> Option<(String, mpsc::Receiver<WsPayload>)> {
+        let now = Utc::now();
+        if deadline.is_some_and(|deadline| deadline <= now) {
+            warn!(
+                tenant_id,
+                subscription_id, "WebSocket bind refused: its credential has already expired"
+            );
+            return None;
+        }
         let mut entry = self
             .clients
             .entry((tenant_id.to_string(), subscription_id.to_string()))
             .or_default();
-        entry.retain(|(_, sender)| !sender.is_closed());
+        entry.retain(|client| !client.sender.is_closed() && !client.is_past_deadline(now));
         if entry.len() >= MAX_CLIENTS_PER_SUBSCRIPTION {
             warn!(
                 tenant_id,
@@ -84,7 +129,11 @@ impl WebSocketManager {
         }
         let (tx, rx) = mpsc::channel(CLIENT_QUEUE_CAPACITY);
         let client_id = Uuid::new_v4().to_string();
-        entry.push((client_id.clone(), tx));
+        entry.push(BoundClient {
+            id: client_id.clone(),
+            sender: tx,
+            deadline,
+        });
         drop(entry);
 
         debug!(
@@ -102,7 +151,7 @@ impl WebSocketManager {
         let key = (tenant_id.to_string(), subscription_id.to_string());
 
         if let Some(mut entry) = self.clients.get_mut(&key) {
-            entry.retain(|(id, _)| id != client_id);
+            entry.retain(|client| client.id != client_id);
             let is_empty = entry.is_empty();
             drop(entry);
 
@@ -151,9 +200,21 @@ impl WebSocketManager {
         let mut delivered = 0;
         let initial_count = entry.len();
 
-        // Send to all clients, removing those with closed or full channels.
-        entry.retain(
-            |(client_id, sender)| match sender.try_send(payload.clone()) {
+        let now = Utc::now();
+
+        // Send to all clients, removing those past their deadline and those
+        // with closed or full channels.
+        entry.retain(|client| {
+            if client.is_past_deadline(now) {
+                warn!(
+                    tenant_id,
+                    subscription_id,
+                    client_id = %client.id,
+                    "WebSocket client outlived the credential that bound it; dropping it"
+                );
+                return false;
+            }
+            match client.sender.try_send(payload.clone()) {
                 Ok(()) => {
                     delivered += 1;
                     true
@@ -162,24 +223,26 @@ impl WebSocketManager {
                     warn!(
                         tenant_id,
                         subscription_id,
-                        client_id = %client_id,
+                        client_id = %client.id,
                         queued = CLIENT_QUEUE_CAPACITY,
                         "WebSocket client is not draining its notifications; dropping it"
                     );
                     false
                 }
                 Err(TrySendError::Closed(_)) => {
-                    debug!(client_id = %client_id, "Pruning disconnected WebSocket client");
+                    debug!(client_id = %client.id, "Pruning disconnected WebSocket client");
                     false
                 }
-            },
-        );
+            }
+        });
 
         let pruned = initial_count - entry.len();
         if pruned > 0 {
             warn!(
                 tenant_id,
-                subscription_id, pruned, "Pruned disconnected or lagging WebSocket clients"
+                subscription_id,
+                pruned,
+                "Pruned disconnected, lagging or expired WebSocket clients"
             );
         }
 
@@ -383,6 +446,81 @@ mod tests {
             queued += 1;
         }
         assert_eq!(queued, CLIENT_QUEUE_CAPACITY);
+    }
+
+    /// A client bound until a deadline receives notifications before it and
+    /// none after it: the broadcast releases it and closes its receiver.
+    #[tokio::test]
+    async fn a_client_past_its_deadline_is_dropped_by_the_next_broadcast() {
+        let mgr = WebSocketManager::new();
+        let deadline = Utc::now() + chrono::Duration::milliseconds(300);
+        let (_expiring, mut expiring_rx) = mgr
+            .register_client_until("t1", "sub-1", Some(deadline))
+            .unwrap();
+        let (_unbounded, mut unbounded_rx) = mgr.register_client("t1", "sub-1").unwrap();
+
+        let before = json!({"type": "event-notification", "n": 1});
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &before), 2);
+        assert_eq!(json(expiring_rx.recv().await.unwrap()), before);
+        assert_eq!(json(unbounded_rx.recv().await.unwrap()), before);
+
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+        let after = json!({"type": "event-notification", "n": 2});
+        assert_eq!(
+            mgr.send_to_subscription("t1", "sub-1", &after),
+            1,
+            "only the client without a deadline receives it"
+        );
+        assert_eq!(json(unbounded_rx.recv().await.unwrap()), after);
+        assert!(expiring_rx.recv().await.is_none());
+        assert_eq!(mgr.client_count("t1", "sub-1"), 1);
+    }
+
+    /// The last client of a subscription leaving through its deadline leaves
+    /// no entry behind.
+    #[tokio::test]
+    async fn a_subscription_whose_only_client_expired_has_no_clients() {
+        let mgr = WebSocketManager::new();
+        let deadline = Utc::now() + chrono::Duration::milliseconds(100);
+        let (_id, mut rx) = mgr
+            .register_client_until("t1", "sub-1", Some(deadline))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let n = json!({"type": "event-notification"});
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &n), 0);
+        assert!(rx.recv().await.is_none());
+        assert_eq!(mgr.client_count("t1", "sub-1"), 0);
+    }
+
+    /// A bind whose credential has already expired is refused, and a client
+    /// past its deadline does not hold a place against the client cap.
+    #[tokio::test]
+    async fn an_expired_deadline_neither_binds_nor_holds_a_place() {
+        let mgr = WebSocketManager::new();
+        let past = Utc::now() - chrono::Duration::seconds(1);
+        assert!(
+            mgr.register_client_until("t1", "sub-1", Some(past))
+                .is_none()
+        );
+        assert_eq!(mgr.client_count("t1", "sub-1"), 0);
+
+        let deadline = Utc::now() + chrono::Duration::milliseconds(100);
+        let _held: Vec<_> = (0..MAX_CLIENTS_PER_SUBSCRIPTION)
+            .map(|i| {
+                mgr.register_client_until("t1", "sub-1", Some(deadline))
+                    .unwrap_or_else(|| panic!("client {i} fits"))
+            })
+            .collect();
+        assert!(mgr.register_client("t1", "sub-1").is_none());
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            mgr.register_client("t1", "sub-1").is_some(),
+            "expired clients free their places"
+        );
+        assert_eq!(mgr.client_count("t1", "sub-1"), 1);
     }
 
     #[test]

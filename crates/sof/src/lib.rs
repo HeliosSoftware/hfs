@@ -201,6 +201,7 @@ mod parquet_zip;
 pub mod reference_collector;
 pub mod remote_fetch;
 pub mod remote_resolver;
+pub mod run_limits;
 pub mod sqlquery;
 pub mod traits;
 
@@ -219,6 +220,7 @@ pub use remote_resolver::{
     AllowedBaseUrl, DenyReason, FetchDecision, RemoteResolveConfig, is_blocked_address,
     is_disallowed_ip, parse_allowed_base_urls,
 };
+pub use run_limits::{MAX_REPEAT_NODES_PER_RUN, RunLimits, run_blocking, with_run_limits};
 pub use sqlquery::{
     BINDABLE_PARAMETER_TYPES, BoundParam, ColumnFhirType, DependsOnView, InMemorySqlEngine,
     LibraryParameter, NativeDialect, Placeholder, QueryResult, ScanError, ScanResult,
@@ -660,6 +662,11 @@ pub enum SofError {
     /// `invalid`), not a silent empty-result.
     #[error("Referenced resource not found: {0}")]
     ReferencedResourceNotFound(String),
+
+    /// The run was cancelled through its [`RunLimits`] before it finished,
+    /// because the caller that was waiting for it went away.
+    #[error("View execution was cancelled")]
+    Cancelled,
 }
 
 /// Supported output content types for ViewDefinition transformations.
@@ -1907,6 +1914,8 @@ impl PreparedViewDefinition {
         let resolution_scope: std::sync::Arc<Vec<helios_fhir::FhirResource>> =
             std::sync::Arc::new(pool);
 
+        let limits = run_limits::current();
+
         // Process resources in parallel using rayon
         let results: Result<Vec<Vec<ProcessedRow>>, SofError> = chunk
             .resources
@@ -1922,7 +1931,10 @@ impl PreparedViewDefinition {
                     None
                 } else {
                     // Process single resource based on version
-                    Some(self.process_single_resource(resource_json, &resolution_scope))
+                    Some(run_limits::scope(limits.clone(), || {
+                        run_limits::check_cancelled()?;
+                        self.process_single_resource(resource_json, &resolution_scope)
+                    }))
                 }
             })
             .collect();
@@ -3082,6 +3094,7 @@ where
         let mut filtered = Vec::new();
 
         for resource in resources {
+            run_limits::check_cancelled()?;
             let mut include_resource = true;
 
             // All where clauses must evaluate to true for the resource to be included
@@ -3275,21 +3288,26 @@ where
     S: ViewDefinitionSelectTrait + Sync,
     S::Select: ViewDefinitionSelectTrait,
 {
+    let limits = run_limits::current();
+
     // Process resources in parallel
     let resource_results: Result<Vec<_>, _> = resources
         .par_iter()
         .map(|resource| {
-            // Each thread gets its own local column vector
-            let mut local_columns = Vec::new();
-            let resource_rows = generate_rows_for_resource(
-                *resource,
-                selects,
-                &mut local_columns,
-                variables,
-                resolution_scope,
-                terminology,
-            )?;
-            Ok::<(Vec<String>, Vec<ProcessedRow>), SofError>((local_columns, resource_rows))
+            run_limits::scope(limits.clone(), || {
+                run_limits::check_cancelled()?;
+                // Each thread gets its own local column vector
+                let mut local_columns = Vec::new();
+                let resource_rows = generate_rows_for_resource(
+                    *resource,
+                    selects,
+                    &mut local_columns,
+                    variables,
+                    resolution_scope,
+                    terminology,
+                )?;
+                Ok::<(Vec<String>, Vec<ProcessedRow>), SofError>((local_columns, resource_rows))
+            })
         })
         .collect();
 
@@ -3423,6 +3441,8 @@ where
     S: ViewDefinitionSelectTrait,
     S::Select: ViewDefinitionSelectTrait,
 {
+    run_limits::check_cancelled()?;
+
     // Handle forEach and forEachOrNull
     if let Some(for_each_path) = select.for_each() {
         return expand_for_each_combinations(
@@ -3464,6 +3484,7 @@ where
     let mut new_combinations = Vec::new();
 
     for existing_combo in existing_combinations {
+        run_limits::check_cancelled()?;
         let mut new_combo = existing_combo.clone();
 
         // Add values from this select's columns
@@ -3591,6 +3612,7 @@ where
             let item_vars = vars_with_row_index(variables, 0);
             let mut new_combinations = Vec::new();
             for existing_combo in existing_combinations {
+                run_limits::check_cancelled()?;
                 let mut new_combo = existing_combo.clone();
 
                 if let Some(columns) = select.column() {
@@ -3639,6 +3661,7 @@ where
         let item_vars = vars_with_row_index(variables, idx);
 
         for existing_combo in existing_combinations {
+            run_limits::check_cancelled()?;
             let mut new_combo = existing_combo.clone();
 
             // Evaluate columns in the context of the iteration item
@@ -3692,6 +3715,7 @@ where
             // For each iteration item, we need to start with the combinations that have
             // the correct column values for this forEach scope
             for existing_combo in existing_combinations {
+                run_limits::check_cancelled()?;
                 // Find the combination that corresponds to this iteration item
                 // by looking at the values we set for columns in this forEach scope
                 let mut base_combo = existing_combo.clone();
@@ -3761,6 +3785,7 @@ where
 
             // For each iteration item, process all unionAll selects
             for existing_combo in existing_combinations {
+                run_limits::check_cancelled()?;
                 let mut base_combo = existing_combo.clone();
 
                 // Update the base combination with column values for this iteration item
@@ -3932,7 +3957,8 @@ pub fn check_crossed_iterations(selects: &[serde_json::Value]) -> Result<(), Sof
 /// what `%rowIndex` enumerates over.
 ///
 /// A traversal deeper than [`MAX_REPEAT_DEPTH`] or longer than [`MAX_REPEAT_NODES`] is an
-/// [`SofError::InvalidViewDefinition`].
+/// [`SofError::InvalidViewDefinition`]. Under [`RunLimits`] every collected node also counts
+/// against the run's budget, and a cancelled run stops here with [`SofError::Cancelled`].
 fn collect_repeat_nodes(
     context: &EvaluationContext,
     repeat_paths: &[&str],
@@ -3973,6 +3999,7 @@ fn collect_repeat_nodes_at(
                     "repeat traversal collected more than {MAX_REPEAT_NODES} nodes"
                 )));
             }
+            run_limits::charge_repeat_node()?;
             let child_context = create_iteration_context(&child_item, variables, context);
             out.push(child_item);
             collect_repeat_nodes_at(&child_context, repeat_paths, variables, out, depth + 1)?;
@@ -4009,6 +4036,7 @@ where
     // Process each existing combination, emitting one row per traversed node (cross product).
     for existing_combo in existing_combinations {
         for (idx, node) in nodes.iter().enumerate() {
+            run_limits::check_cancelled()?;
             // Each traversed node gets its own `%rowIndex` (its position in the flattened list).
             let item_vars = vars_with_row_index(variables, idx);
             let node_context = create_iteration_context(node, &item_vars, context);
