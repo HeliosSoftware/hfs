@@ -9,8 +9,8 @@
 //! [`TerminologyBackend`]: crate::traits::TerminologyBackend
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
-use std::hash::Hash;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -23,6 +23,7 @@ use helios_persistence::backends::postgres::PostgresBackend;
 #[cfg(feature = "sqlite")]
 use helios_persistence::backends::sqlite::SqliteBackend;
 use helios_persistence::core::VersionedStorage;
+use indexmap::IndexMap;
 
 /// Key for the in-process `$expand` result cache.
 ///
@@ -104,25 +105,42 @@ pub const CACHE_MAX_KEY_BYTES: usize = 16 * 1024;
 /// Largest value a handler-tier cache admits.
 pub const CACHE_MAX_VALUE_BYTES: usize = 32 * 1024 * 1024;
 
-/// A map that admits an entry only while the bytes it retains stay within a
-/// budget, on top of an entry-count limit. Keys and values are charged by
-/// [`CacheCost`]; a key above [`CACHE_MAX_KEY_BYTES`], a value above
-/// [`CACHE_MAX_VALUE_BYTES`], or an entry that would overrun the budget is
-/// not stored. Entries leave only through [`BoundedCache::clear`].
+/// A map that keeps the bytes it retains within a budget, on top of an
+/// entry-count limit. Keys and values are charged by [`CacheCost`]; a key
+/// above [`CACHE_MAX_KEY_BYTES`], a value above [`CACHE_MAX_VALUE_BYTES`], or
+/// an entry larger than the whole budget is not stored.
+///
+/// A new key that does not fit makes room by evicting existing entries, one
+/// at a time, until it does. Each victim is drawn uniformly at random from the
+/// entries present (random replacement), so every entry, old or new, is
+/// equally likely to leave: a burst of throwaway keys displaces entries only
+/// while it lasts, and the keys requested afterwards settle back in. Reads
+/// take a shared lock, so no recency is tracked. Every entry also leaves
+/// through [`BoundedCache::clear`].
+///
+/// The entries live in an [`IndexMap`] so that a victim can be picked by
+/// position. Taking the first entry a `HashMap` iterates is not a substitute:
+/// that is always the lowest occupied bucket, so the entries that hash high
+/// are never reached and each new key becomes the next victim.
 pub struct BoundedCache<K, V> {
-    map: HashMap<K, V>,
+    map: IndexMap<K, V>,
     bytes: usize,
     budget: usize,
     max_entries: usize,
+    /// xorshift64 state for picking eviction victims; never zero.
+    rng: u64,
 }
 
 impl<K: Eq + Hash + CacheCost, V: CacheCost> BoundedCache<K, V> {
     pub fn new(max_entries: usize, budget: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: IndexMap::new(),
             bytes: 0,
             budget,
             max_entries,
+            // `RandomState` is seeded per instance from the OS, so the
+            // victim sequence differs per cache and per process.
+            rng: RandomState::new().hash_one(0u8) | 1,
         }
     }
 
@@ -135,7 +153,9 @@ impl<K: Eq + Hash + CacheCost, V: CacheCost> BoundedCache<K, V> {
     }
 
     /// Store `value` under `key`; `false` when the entry was not admitted. A
-    /// key that is already present keeps its current value.
+    /// key that is already present keeps its current value. A new key that
+    /// does not fit evicts existing entries until it does; an entry that
+    /// could not fit in an empty cache is refused and evicts nothing.
     pub fn insert(&mut self, key: K, value: V) -> bool {
         let key_bytes = key.cache_cost();
         let value_bytes = value.cache_cost();
@@ -146,11 +166,34 @@ impl<K: Eq + Hash + CacheCost, V: CacheCost> BoundedCache<K, V> {
             return true;
         }
         let cost = key_bytes + value_bytes;
-        if self.map.len() >= self.max_entries || self.bytes + cost > self.budget {
+        if self.max_entries == 0 || cost > self.budget {
             return false;
+        }
+        while self.map.len() >= self.max_entries || self.bytes.saturating_add(cost) > self.budget {
+            if !self.evict_one() {
+                return false;
+            }
         }
         self.map.insert(key, value);
         self.bytes += cost;
+        true
+    }
+
+    /// Remove one entry chosen uniformly at random and release its charge;
+    /// `false` when the cache is already empty.
+    fn evict_one(&mut self) -> bool {
+        if self.map.is_empty() {
+            return false;
+        }
+        // xorshift64; the modulo bias is negligible at these sizes.
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        let index = (self.rng % self.map.len() as u64) as usize;
+        if let Some((victim, value)) = self.map.swap_remove_index(index) {
+            let freed = victim.cache_cost() + value.cache_cost();
+            self.bytes = self.bytes.saturating_sub(freed);
+        }
         true
     }
 
@@ -178,8 +221,8 @@ impl<K: Eq + Hash + CacheCost, V: CacheCost> BoundedCache<K, V> {
 /// Keyed on [`ExpandCacheKey`]; values are pre-serialized FHIR JSON bytes
 /// stored as [`bytes::Bytes`] — a reference-counted buffer that can be cloned
 /// in O(1) and sent as an HTTP body without an extra allocation.
-/// Bounded to [`EXPAND_CACHE_MAX`] entries; once full, new entries are
-/// silently dropped (the benchmark never exceeds ~50 unique keys).
+/// Bounded to [`EXPAND_CACHE_MAX`] entries; once full, a new entry evicts an
+/// existing one (see [`BoundedCache`]).
 pub type ExpandCache = Arc<RwLock<BoundedCache<ExpandCacheKey, Bytes>>>;
 
 pub const EXPAND_CACHE_MAX: usize = 2048;
@@ -243,9 +286,9 @@ impl CacheEpoch {
 /// that influences the response.  Values are stored as `Arc<Value>` so warm
 /// hits clone an Arc rather than re-serialising the whole tree.
 ///
-/// Bounded to [`VALIDATE_CODE_HANDLER_CACHE_MAX`] entries — once full new
-/// entries are dropped silently (the benchmark never exceeds a few hundred
-/// distinct keys per cache).  Cleared alongside [`ExpandCache`] on bundle
+/// Bounded to [`VALIDATE_CODE_HANDLER_CACHE_MAX`] entries — once full a new
+/// entry evicts an existing one (see [`BoundedCache`]).  Cleared alongside
+/// [`ExpandCache`] on bundle
 /// import / CRUD writes via [`AppState::clear_expand_cache`].
 pub type ValidateCodeHandlerCache = Arc<RwLock<BoundedCache<String, Arc<serde_json::Value>>>>;
 
@@ -266,8 +309,8 @@ pub const VALIDATE_CODE_HANDLER_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// that influences the response.  Values are stored as [`Bytes`] which already
 /// share their backing buffer reference-counted style.
 ///
-/// Bounded to [`EXPAND_HANDLER_CACHE_MAX`] entries — once full new entries are
-/// dropped silently.  Cleared alongside [`ExpandCache`] on bundle import /
+/// Bounded to [`EXPAND_HANDLER_CACHE_MAX`] entries — once full a new entry
+/// evicts an existing one.  Cleared alongside [`ExpandCache`] on bundle import /
 /// CRUD writes via [`AppState::clear_expand_cache`].
 pub type ExpandHandlerCache = Arc<RwLock<BoundedCache<String, Bytes>>>;
 
@@ -288,8 +331,8 @@ pub const EXPAND_HANDLER_CACHE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 /// supplement resolution, the synthesised `preferredForLanguage` designation,
 /// and the Parameters builder.  This cache short-circuits ALL of that.
 ///
-/// Bounded to [`LOOKUP_HANDLER_CACHE_MAX`] entries — once full new entries
-/// drop silently.  Cleared on bundle import / CRUD writes via
+/// Bounded to [`LOOKUP_HANDLER_CACHE_MAX`] entries — once full a new entry
+/// evicts an existing one.  Cleared on bundle import / CRUD writes via
 /// [`AppState::clear_expand_cache`].
 pub type LookupHandlerCache = Arc<RwLock<BoundedCache<String, Arc<serde_json::Value>>>>;
 
@@ -608,18 +651,120 @@ mod bounded_cache_tests {
     }
 
     #[test]
-    fn admits_within_the_budget_and_refuses_beyond_it() {
+    fn a_new_key_over_the_budget_evicts_until_it_fits() {
         let mut cache: BoundedCache<String, Bytes> = BoundedCache::new(100, 1_000);
         assert!(cache.insert("a".into(), bytes(400)));
         assert!(cache.insert("b".into(), bytes(400)));
         assert_eq!(cache.bytes(), 802);
-        assert!(!cache.insert("c".into(), bytes(400)), "over budget");
-        assert_eq!(cache.len(), 2);
-        assert!(cache.get("c").is_none());
+
+        assert!(cache.insert("c".into(), bytes(400)), "makes room");
+        assert_eq!(cache.get("c").map(Bytes::len), Some(400));
+        assert_eq!(cache.len(), 2, "one of the two earlier entries left");
+        assert_eq!(cache.bytes(), 802);
+
+        assert!(cache.insert("d".into(), bytes(900)), "evicts both");
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get("d").is_some());
+        assert_eq!(cache.bytes(), 901);
+
         assert!(
-            cache.insert("d".into(), bytes(100)),
-            "a smaller entry still fits"
+            cache.insert("e".into(), bytes(50)),
+            "a smaller entry fits beside it"
         );
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 952);
+    }
+
+    #[test]
+    fn an_entry_larger_than_the_budget_is_refused_and_evicts_nothing() {
+        let mut cache: BoundedCache<String, Bytes> = BoundedCache::new(100, 1_000);
+        assert!(cache.insert("a".into(), bytes(400)));
+        assert!(!cache.insert("big".into(), bytes(1_000)));
+        assert!(cache.get("a").is_some());
+        assert_eq!((cache.len(), cache.bytes()), (1, 401));
+    }
+
+    #[test]
+    fn a_full_cache_keeps_admitting_new_keys() {
+        let max = 8;
+        let mut cache: BoundedCache<String, Bytes> = BoundedCache::new(max, usize::MAX);
+        for i in 0..max * 10 {
+            let key = format!("throwaway-{i:04}");
+            assert!(cache.insert(key.clone(), bytes(3)), "admitted when full");
+            assert!(cache.get(key.as_str()).is_some());
+            assert!(cache.len() <= max);
+            assert_eq!(cache.bytes(), cache.len() * (key.len() + 3));
+        }
+        assert_eq!(cache.len(), max);
+
+        assert!(cache.insert("wanted".into(), bytes(3)));
+        assert!(cache.get("wanted").is_some());
+    }
+
+    /// A burst of throwaway keys several times the entry limit must not
+    /// leave the cache holding only those keys: the keys requested once the
+    /// burst is over have to be served from the cache again. Picking the
+    /// first entry the map iterates as the victim fails this, because each
+    /// new key is then the next one evicted.
+    #[test]
+    fn a_workload_is_cached_again_after_a_flood_of_throwaway_keys() {
+        for max in [EXPAND_CACHE_MAX, LOOKUP_HANDLER_CACHE_MAX] {
+            let mut cache: BoundedCache<String, Bytes> = BoundedCache::new(max, usize::MAX);
+            for i in 0..max * 8 {
+                cache.insert(format!("throwaway-{i}"), bytes(1));
+            }
+            assert_eq!(cache.len(), max);
+
+            let wanted: Vec<String> = (0..100).map(|i| format!("wanted-{i}")).collect();
+            let (mut hits, mut asked) = (0, 0);
+            for round in 0..20 {
+                for key in &wanted {
+                    if round >= 10 {
+                        asked += 1;
+                        if cache.get(key.as_str()).is_some() {
+                            hits += 1;
+                        }
+                    }
+                    cache.insert(key.clone(), bytes(1));
+                }
+            }
+            assert_eq!(cache.len(), max);
+            // Each miss evicts one of `max` entries at random, so a wanted
+            // key is rarely the victim; the first-iterated policy scores 0.
+            assert!(
+                hits * 10 >= asked * 9,
+                "max={max}: {hits} of {asked} repeat requests were cached"
+            );
+        }
+    }
+
+    /// Eviction is not biased towards the entries stored last.
+    #[test]
+    fn eviction_spares_no_fixed_set_of_entries() {
+        let max = 64;
+        let mut cache: BoundedCache<String, Bytes> = BoundedCache::new(max, usize::MAX);
+        for i in 0..max {
+            cache.insert(format!("first-{i}"), bytes(1));
+        }
+        for i in 0..max * 20 {
+            cache.insert(format!("later-{i}"), bytes(1));
+        }
+        let survivors = (0..max)
+            .filter(|i| cache.get(format!("first-{i}").as_str()).is_some())
+            .count();
+        assert_eq!(survivors, 0, "the first entries are all displaced in time");
+        assert_eq!((cache.len(), cache.bytes()), (max, cache_bytes(&cache)));
+    }
+
+    fn cache_bytes(cache: &BoundedCache<String, Bytes>) -> usize {
+        cache.map.iter().map(|(k, v)| k.len() + v.len()).sum()
+    }
+
+    #[test]
+    fn a_cache_with_no_room_stores_nothing() {
+        let mut cache: BoundedCache<String, Bytes> = BoundedCache::new(0, usize::MAX);
+        assert!(!cache.insert("a".into(), bytes(1)));
+        assert!(cache.is_empty());
     }
 
     #[test]
@@ -645,7 +790,8 @@ mod bounded_cache_tests {
         let mut cache: BoundedCache<String, Bytes> = BoundedCache::new(2, usize::MAX);
         assert!(cache.insert("a".into(), bytes(1)));
         assert!(cache.insert("b".into(), bytes(1)));
-        assert!(!cache.insert("c".into(), bytes(1)));
+        assert!(cache.insert("c".into(), bytes(1)));
+        assert_eq!((cache.len(), cache.bytes()), (2, 4));
         cache.clear();
         assert_eq!((cache.len(), cache.bytes()), (0, 0));
         assert!(cache.insert("c".into(), bytes(1)));
