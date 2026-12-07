@@ -345,8 +345,15 @@ mod sof_peek_tests {
             &self,
             _tenant: &TenantContext,
             _view_definition: Value,
-            _filters: ViewFilters,
+            filters: ViewFilters,
         ) -> Result<RowStream, SofError> {
+            if matches!(
+                &filters.slice,
+                Some(helios_persistence::core::sof_runner::ViewSlice::Range { after, through })
+                    if after == through
+            ) {
+                return Ok(Box::pin(futures::stream::empty()));
+            }
             let rows_before_stall = self.rows_before_stall;
             let stall = self.stall;
             let (tx, rx) = tokio::sync::mpsc::channel(8);
@@ -1100,6 +1107,36 @@ mod sof_peek_tests {
         assert!(event_details(&plain_events[0], "peek-requested").is_empty());
         assert!(event_details(&plain_events[0], "peek-basis-requested").is_empty());
         assert!(event_details(&plain_events[0], "peek-wait").is_empty());
+
+        // Malformed Prefer: peek -> still audited (F9), without peek details,
+        // and answers 400.
+        sink.events.lock().unwrap().clear();
+        let bad = server
+            .post("/$sql-run?_format=json")
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer system/Patient.rs"),
+            )
+            .add_header(PREFER, HeaderValue::from_static("peek=bogus"))
+            .json(&patient_view())
+            .await;
+        bad.assert_status(StatusCode::BAD_REQUEST);
+        let bad_events: Vec<Value> = sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .filter(|e| event_details(e, "audit-operation") == ["sql-run"])
+            .collect();
+        assert_eq!(
+            bad_events.len(),
+            1,
+            "malformed Prefer: peek must still write a sql-run AuditEvent"
+        );
+        assert!(event_details(&bad_events[0], "peek-requested").is_empty());
+        assert!(event_details(&bad_events[0], "peek-basis-requested").is_empty());
+        assert!(event_details(&bad_events[0], "peek-wait").is_empty());
     }
 
     // =========================================================================

@@ -217,11 +217,12 @@ where
     }
 
     // Parse `Prefer: peek` for stored ViewDefinition runs on a slice-capable
-    // runner before authz so malformed peek preferences fail 400 up front and
-    // valid ones record pre-run peek audit details. Inline `resource` runs and
-    // Library subjects ignore peek in H3.
+    // runner before authz so valid requests carry pre-run peek audit details,
+    // while malformed peek preferences still pass through `authorize_reads`
+    // (auditing the request like other parameter errors) before returning 400.
+    // Inline `resource` runs and Library subjects ignore peek in H3.
     let peek_settings = super::peek::PeekSettings::from_config(state.config());
-    let peek_request = if subject.kind == SubjectKind::ViewDefinition
+    let peek_result = if subject.kind == SubjectKind::ViewDefinition
         && body_params.inline_resources.is_empty()
         && state.sof_runner().is_some_and(|r| r.supports_slices())
     {
@@ -229,9 +230,9 @@ where
             &headers,
             &peek_settings,
             state.config().request_timeout,
-        )?
+        )
     } else {
-        None
+        Ok(None)
     };
 
     // A ViewDefinition reads the resource type it names, so that type needs
@@ -240,8 +241,10 @@ where
     // Library subject is checked once its dependency graph is resolved, in
     // `run_library_subject`.
     if subject.kind == SubjectKind::ViewDefinition && body_params.inline_resources.is_empty() {
-        let peek_audit = peek_request
+        let peek_audit = peek_result
             .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
             .map(super::peek::PeekRequest::audit_details);
         super::authz::authorize_reads(
             &state,
@@ -255,6 +258,8 @@ where
         )
         .await?;
     }
+
+    let peek_request = peek_result?;
 
     // `resource` carries inline FHIR resources to transform instead of using
     // server data, and requires a ViewDefinition subject: how inline resources

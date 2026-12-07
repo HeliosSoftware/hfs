@@ -392,6 +392,15 @@ impl PeekReceipt {
         }
     }
 
+    /// Applies the `resolve()` receipt caveat: keeps `basis` per reach while
+    /// marking `fidelity = Subset` and `complete = false` because cross-page
+    /// reference resolution on in-process runners can differ from a full run.
+    pub fn with_resolve_caveat(mut self) -> Self {
+        self.fidelity = PeekFidelity::Subset;
+        self.complete = false;
+        self
+    }
+
     /// Serializes this receipt as an RFC 8941 Structured Fields Dictionary for
     /// the `X-HFS-Peek` response header.
     pub fn to_rfc8941(&self) -> String {
@@ -438,6 +447,7 @@ impl PeekReceipt {
 }
 
 /// Output of [`run_prefix_peek`]: the buffered rows and their receipt.
+#[derive(Debug)]
 pub struct PeekOutcome {
     /// Buffered output rows in slice order (at most `_limit`).
     pub rows: Vec<Value>,
@@ -445,15 +455,57 @@ pub struct PeekOutcome {
     pub receipt: PeekReceipt,
 }
 
+/// Minimum budget given to the upfront empty-range validation call so an
+/// invalid ViewDefinition still surfaces as 4xx even when request setup
+/// consumed the wait budget.
+const VALIDATION_MIN_BUDGET: Duration = Duration::from_millis(250);
+
+/// Returns `true` when any FHIRPath expression field (`path`, `forEach`,
+/// `forEachOrNull`, `repeat`, including `where[*].path`) in `view` contains
+/// a `resolve(` call.
+///
+/// On in-process runners `resolve()` operates over chunk/page-local pools, so
+/// slicing across page boundaries can change emitted rows. Peek receipts for
+/// views using `resolve()` therefore keep `basis` per reach while reporting
+/// `complete=?0` and `fidelity=subset`.
+pub fn view_uses_resolve(view: &Value) -> bool {
+    fn value_contains_resolve(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s.contains("resolve("),
+            Value::Array(items) => items.iter().any(value_contains_resolve),
+            _ => false,
+        }
+    }
+
+    fn walk(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => map.iter().any(|(k, val)| {
+                if matches!(k.as_str(), "path" | "forEach" | "forEachOrNull" | "repeat")
+                    && value_contains_resolve(val)
+                {
+                    return true;
+                }
+                walk(val)
+            }),
+            Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+
+    walk(view)
+}
+
 /// Executes a single-ViewDefinition prefix peek as an adaptive loop of
 /// id-ordered slices (`first_page_size`, ×4, capped at `max_resources`).
 ///
-/// The deadline is `entry + effective_wait - FORMAT_RESERVE`. Every backend
-/// call (`peek_page_bound`, `run_view`, and draining each row) runs with the
-/// remaining budget via [`SofRunner::with_statement_timeout`] and
-/// `tokio::time::timeout`. On timeout, completed rows already received are
-/// returned with `stop=time` (never 408/504). Compile, validation, and
-/// non-timeout storage errors propagate as `Err(SofError)`.
+/// The loop always validates/compiles the ViewDefinition first via an
+/// empty-range `run_view` (budgeted at `max(remaining, 250 ms)`) so invalid or
+/// uncompilable views still surface as 4xx even when setup used the wait
+/// budget or the target type is empty. Every subsequent call runs within
+/// `entry + effective_wait - FORMAT_RESERVE` via
+/// [`SofRunner::with_statement_timeout`] and `tokio::time::timeout`. On
+/// timeout, completed rows already received are returned with `stop=time`
+/// (never 408/504).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_prefix_peek(
     runner: &dyn SofRunner,
@@ -468,10 +520,11 @@ pub async fn run_prefix_peek(
 ) -> Result<PeekOutcome, SofError> {
     let budget = Duration::from_secs(effective_wait_secs).saturating_sub(FORMAT_RESERVE);
     let deadline = entry + budget;
+    let uses_resolve = view_uses_resolve(view_json);
 
     let finish = |rows: Vec<Value>, stop: StopReason, end_reached: bool, resources: usize| {
         let elapsed_ms = u64::try_from(entry.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let receipt = PeekReceipt::compute(
+        let mut receipt = PeekReceipt::compute(
             end_reached,
             stop,
             rows.len(),
@@ -479,43 +532,68 @@ pub async fn run_prefix_peek(
             elapsed_ms,
             effective_wait_secs,
         );
+        if uses_resolve {
+            receipt = receipt.with_resolve_caveat();
+        }
         PeekOutcome { rows, receipt }
     };
 
-    // If setup (subject resolution, authz, audit) already consumed the budget,
-    // answer 200 `stop=time, rows=0` without starting any read.
-    let Some(initial_remaining) = remaining_until(deadline) else {
+    // Always validate/compile the ViewDefinition before checking the deadline
+    // or issuing `peek_page_bound`, using an empty slice and at least 250 ms,
+    // so invalid views still surface as 4xx even when setup exhausted the wait
+    // budget or the target type is empty.
+    {
+        let val_budget = remaining_until(deadline)
+            .unwrap_or(Duration::ZERO)
+            .max(VALIDATION_MIN_BUDGET);
+        let val_deadline = Instant::now() + val_budget;
+        let budgeted = runner.with_statement_timeout(val_budget);
+        let active = budgeted.as_deref().unwrap_or(runner);
+        let mut val_filters = base_filters.clone();
+        val_filters.limit = Some(1);
+        val_filters.slice = Some(ViewSlice::Range {
+            after: String::new(),
+            through: String::new(),
+        });
+        let mut stream = match tokio::time::timeout(
+            val_budget,
+            active.run_view(tenant, view_json.clone(), val_filters),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(SofError::Timeout(_))) | Err(_) => {
+                return Ok(finish(Vec::new(), StopReason::Time, false, 0));
+            }
+            Ok(Err(e)) => return Err(e),
+        };
+        loop {
+            let Some(rem) = remaining_until(val_deadline) else {
+                return Ok(finish(Vec::new(), StopReason::Time, false, 0));
+            };
+            match tokio::time::timeout(rem, stream.next()).await {
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(SofError::Timeout(_)))) | Err(_) => {
+                    return Ok(finish(Vec::new(), StopReason::Time, false, 0));
+                }
+                Ok(Some(Err(e))) => return Err(e),
+                Ok(None) => break,
+            }
+        }
+    }
+
+    // If setup (or upfront validation) already consumed the budget, answer 200
+    // `stop=time, rows=0` without starting any data read.
+    if remaining_until(deadline).is_none() {
         return Ok(finish(Vec::new(), StopReason::Time, false, 0));
-    };
+    }
 
     let resource_type = view_json
         .get("resource")
         .and_then(Value::as_str)
         .unwrap_or("");
-
-    // A stored ViewDefinition missing its `resource` field still goes through
-    // `run_view` so validation surfaces as 422 rather than silently returning 0 rows.
     if resource_type.is_empty() {
-        let budgeted = runner.with_statement_timeout(initial_remaining);
-        let active = budgeted.as_deref().unwrap_or(runner);
-        let mut filters = base_filters.clone();
-        filters.limit = Some(1);
-        filters.slice = Some(ViewSlice::Range {
-            after: String::new(),
-            through: String::new(),
-        });
-        match tokio::time::timeout(
-            initial_remaining,
-            active.run_view(tenant, view_json.clone(), filters),
-        )
-        .await
-        {
-            Ok(Ok(_)) => return Ok(finish(Vec::new(), StopReason::End, true, 0)),
-            Ok(Err(SofError::Timeout(_))) | Err(_) => {
-                return Ok(finish(Vec::new(), StopReason::Time, false, 0));
-            }
-            Ok(Err(e)) => return Err(e),
-        }
+        return Ok(finish(Vec::new(), StopReason::End, true, 0));
     }
 
     let mut cursor = String::new();
@@ -526,7 +604,6 @@ pub async fn run_prefix_peek(
     }
     let mut resources_read: usize = 0;
     let mut rows: Vec<Value> = Vec::new();
-    let mut first_page = true;
 
     loop {
         let Some(remaining) = remaining_until(deadline) else {
@@ -537,6 +614,10 @@ pub async fn run_prefix_peek(
         if let Some(cap) = max_page {
             want = want.min(cap);
         }
+        if want == 0 {
+            return Ok(finish(rows, StopReason::Scan, false, resources_read));
+        }
+
         let budgeted = runner.with_statement_timeout(remaining);
         let active = budgeted.as_deref().unwrap_or(runner);
 
@@ -554,42 +635,8 @@ pub async fn run_prefix_peek(
         };
 
         let Some(through) = bound.through else {
-            if first_page {
-                // Validate/compile the ViewDefinition even when the type has no
-                // live resources so invalid/uncompilable views still fail 4xx.
-                let Some(rem) = remaining_until(deadline) else {
-                    return Ok(finish(rows, StopReason::Time, false, resources_read));
-                };
-                let budgeted = runner.with_statement_timeout(rem);
-                let active = budgeted.as_deref().unwrap_or(runner);
-                let mut filters = base_filters.clone();
-                filters.limit = Some(1);
-                filters.slice = Some(ViewSlice::Range {
-                    after: String::new(),
-                    through: String::new(),
-                });
-                let mut stream = match tokio::time::timeout(
-                    rem,
-                    active.run_view(tenant, view_json.clone(), filters),
-                )
-                .await
-                {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(SofError::Timeout(_))) | Err(_) => {
-                        return Ok(finish(rows, StopReason::Time, false, resources_read));
-                    }
-                    Ok(Err(e)) => return Err(e),
-                };
-                while let Some(rem) = remaining_until(deadline) {
-                    match tokio::time::timeout(rem, stream.next()).await {
-                        Ok(Some(Ok(_))) => {}
-                        Ok(Some(Err(SofError::Timeout(_)))) | Err(_) => {
-                            return Ok(finish(rows, StopReason::Time, false, resources_read));
-                        }
-                        Ok(Some(Err(e))) => return Err(e),
-                        Ok(None) => break,
-                    }
-                }
+            if bound.has_more {
+                return Ok(finish(rows, StopReason::Scan, false, resources_read));
             }
             return Ok(finish(rows, StopReason::End, true, resources_read));
         };
@@ -662,7 +709,6 @@ pub async fn run_prefix_peek(
 
         cursor = through;
         page_size = page_size.saturating_mul(PAGE_GROWTH_FACTOR);
-        first_page = false;
     }
 }
 
@@ -1177,5 +1223,327 @@ mod tests {
 
         assert_eq!(outcome.receipt.stop, StopReason::End);
         assert_eq!(*requested.lock().unwrap(), vec![256, 1024, 1024, 1024]);
+    }
+
+    #[tokio::test]
+    async fn invalid_view_with_exhausted_budget_still_returns_validation_error() {
+        use helios_persistence::core::sof_runner::{PageBound, RowStream, SofRunner};
+        use helios_persistence::tenant::{TenantId, TenantPermissions};
+        use serde_json::json;
+
+        struct RejectingRunner;
+
+        #[async_trait::async_trait]
+        impl SofRunner for RejectingRunner {
+            fn runner_name(&self) -> &'static str {
+                "rejecting"
+            }
+
+            fn supports_slices(&self) -> bool {
+                true
+            }
+
+            async fn peek_page_bound(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _after: &str,
+                _max: usize,
+            ) -> Result<PageBound, SofError> {
+                panic!("peek_page_bound must not run before validation");
+            }
+
+            async fn run_view(
+                &self,
+                _tenant: &TenantContext,
+                _view_definition: Value,
+                _filters: ViewFilters,
+            ) -> Result<RowStream, SofError> {
+                Err(SofError::InvalidViewDefinition("bad path".to_string()))
+            }
+        }
+
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "x", "path": "invalid((("}]}]
+        });
+        let expired_entry = Instant::now() - Duration::from_secs(10);
+        let err = run_prefix_peek(
+            &RejectingRunner,
+            &tenant,
+            &view,
+            &ViewFilters::default(),
+            100,
+            expired_entry,
+            1,
+            10_000,
+            256,
+        )
+        .await
+        .expect_err("invalid view must fail even when setup exhausted the budget");
+        assert!(matches!(err, SofError::InvalidViewDefinition(_)));
+    }
+
+    #[tokio::test]
+    async fn stalled_empty_type_validation_returns_stop_time_incomplete() {
+        use helios_persistence::core::sof_runner::{PageBound, RowStream, SofRunner};
+        use helios_persistence::tenant::{TenantId, TenantPermissions};
+        use serde_json::json;
+
+        struct StallingValidationRunner;
+
+        #[async_trait::async_trait]
+        impl SofRunner for StallingValidationRunner {
+            fn runner_name(&self) -> &'static str {
+                "stalling"
+            }
+
+            fn supports_slices(&self) -> bool {
+                true
+            }
+
+            async fn peek_page_bound(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _after: &str,
+                _max: usize,
+            ) -> Result<PageBound, SofError> {
+                Ok(PageBound {
+                    count: 0,
+                    through: None,
+                    has_more: false,
+                })
+            }
+
+            async fn run_view(
+                &self,
+                _tenant: &TenantContext,
+                _view_definition: Value,
+                _filters: ViewFilters,
+            ) -> Result<RowStream, SofError> {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+        }
+
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+        let expired_entry = Instant::now() - Duration::from_secs(10);
+        let outcome = run_prefix_peek(
+            &StallingValidationRunner,
+            &tenant,
+            &view,
+            &ViewFilters::default(),
+            100,
+            expired_entry,
+            1,
+            10_000,
+            256,
+        )
+        .await
+        .expect("stalled validation returns 200 stop=time");
+        assert_eq!(outcome.receipt.stop, StopReason::Time);
+        assert!(!outcome.receipt.complete);
+        assert_eq!(outcome.receipt.basis, PeekBasis::Prefix);
+        assert_eq!(outcome.receipt.fidelity, PeekFidelity::Subset);
+    }
+
+    #[tokio::test]
+    async fn max_resources_zero_and_truncated_empty_bound_return_stop_scan() {
+        use helios_persistence::core::sof_runner::{PageBound, RowStream, SofRunner};
+        use helios_persistence::tenant::{TenantId, TenantPermissions};
+        use serde_json::json;
+
+        struct TruncatedNoneBoundRunner;
+
+        #[async_trait::async_trait]
+        impl SofRunner for TruncatedNoneBoundRunner {
+            fn runner_name(&self) -> &'static str {
+                "trunc-none"
+            }
+
+            fn supports_slices(&self) -> bool {
+                true
+            }
+
+            async fn peek_page_bound(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _after: &str,
+                _max: usize,
+            ) -> Result<PageBound, SofError> {
+                Ok(PageBound {
+                    count: 0,
+                    through: None,
+                    has_more: true,
+                })
+            }
+
+            async fn run_view(
+                &self,
+                _tenant: &TenantContext,
+                _view_definition: Value,
+                _filters: ViewFilters,
+            ) -> Result<RowStream, SofError> {
+                Ok(Box::pin(futures::stream::empty()))
+            }
+        }
+
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+
+        let zero_cap = run_prefix_peek(
+            &TruncatedNoneBoundRunner,
+            &tenant,
+            &view,
+            &ViewFilters::default(),
+            100,
+            Instant::now(),
+            5,
+            0,
+            256,
+        )
+        .await
+        .expect("max_resources=0 ok");
+        assert_eq!(zero_cap.receipt.stop, StopReason::Scan);
+        assert!(!zero_cap.receipt.complete);
+        assert_eq!(zero_cap.receipt.basis, PeekBasis::Prefix);
+
+        let trunc = run_prefix_peek(
+            &TruncatedNoneBoundRunner,
+            &tenant,
+            &view,
+            &ViewFilters::default(),
+            100,
+            Instant::now(),
+            5,
+            100,
+            256,
+        )
+        .await
+        .expect("truncated empty bound ok");
+        assert_eq!(trunc.receipt.stop, StopReason::Scan);
+        assert!(!trunc.receipt.complete);
+        assert_eq!(trunc.receipt.basis, PeekBasis::Prefix);
+    }
+
+    #[tokio::test]
+    async fn resolve_view_reports_basis_per_reach_but_incomplete_and_subset() {
+        use helios_persistence::core::sof_runner::{PageBound, RowStream, SofRunner};
+        use helios_persistence::tenant::{TenantId, TenantPermissions};
+        use serde_json::json;
+
+        assert!(!view_uses_resolve(&json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "description": "Mentions resolve() only in prose",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        })));
+        for view_with_resolve in [
+            json!({"select": [{"column": [{"name": "p", "path": "subject.resolve().id"}]}]}),
+            json!({"select": [{"forEach": "subject.resolve()", "column": [{"name": "id", "path": "id"}]}]}),
+            json!({"select": [{"forEachOrNull": "subject.resolve()", "column": [{"name": "id", "path": "id"}]}]}),
+            json!({"select": [{"repeat": ["item.resolve()"], "column": [{"name": "id", "path": "id"}]}]}),
+            json!({"where": [{"path": "subject.resolve().active = true"}], "select": [{"column": [{"name": "id", "path": "id"}]}]}),
+        ] {
+            assert!(
+                view_uses_resolve(&view_with_resolve),
+                "expected resolve() detection for {view_with_resolve}"
+            );
+        }
+
+        struct SinglePageRunner;
+
+        #[async_trait::async_trait]
+        impl SofRunner for SinglePageRunner {
+            fn runner_name(&self) -> &'static str {
+                "single"
+            }
+
+            fn supports_slices(&self) -> bool {
+                true
+            }
+
+            async fn peek_page_bound(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _after: &str,
+                _max: usize,
+            ) -> Result<PageBound, SofError> {
+                Ok(PageBound {
+                    count: 2,
+                    through: Some("o2".to_string()),
+                    has_more: false,
+                })
+            }
+
+            async fn run_view(
+                &self,
+                _tenant: &TenantContext,
+                _view_definition: Value,
+                filters: ViewFilters,
+            ) -> Result<RowStream, SofError> {
+                match filters.slice {
+                    Some(ViewSlice::Range { after, through }) if after == through => {
+                        Ok(Box::pin(futures::stream::empty()))
+                    }
+                    _ => Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(json!({"id": "o1"})),
+                        Ok(json!({"id": "o2"})),
+                    ]))),
+                }
+            }
+        }
+
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id"},
+                {"name": "pat", "path": "subject.resolve().id"}
+            ]}]
+        });
+
+        let outcome = run_prefix_peek(
+            &SinglePageRunner,
+            &tenant,
+            &view,
+            &ViewFilters::default(),
+            100,
+            Instant::now(),
+            5,
+            10_000,
+            256,
+        )
+        .await
+        .expect("peek ok");
+
+        assert_eq!(outcome.receipt.stop, StopReason::End);
+        assert_eq!(outcome.receipt.basis, PeekBasis::All);
+        assert_eq!(outcome.receipt.fidelity, PeekFidelity::Subset);
+        assert!(!outcome.receipt.complete);
+        assert!(
+            outcome
+                .receipt
+                .to_rfc8941()
+                .starts_with("complete=?0, stop=end, basis=all, fidelity=subset")
+        );
     }
 }
