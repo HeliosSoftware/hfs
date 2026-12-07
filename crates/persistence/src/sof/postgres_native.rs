@@ -4,8 +4,16 @@
 //! `READ ONLY` transaction with `statement_timeout` set to the query's time
 //! limit, the layer below the SQL check of `helios_sof::sqlquery::native`:
 //! whatever the statement contains, PostgreSQL refuses a write and stops it
-//! at the limit. At most `max_rows` rows are fetched, through a portal, so a
-//! larger result is not sent by the server.
+//! at the limit.
+//!
+//! At most `max_rows` rows are returned: the statement runs as
+//! `SELECT * FROM (<statement>) AS hfs_query_result LIMIT <max_rows>`, so the
+//! server computes and sends no more, and it is executed to completion in one
+//! round. It used to be fetched `max_rows` at a time through a portal, and a
+//! statement whose execution may be suspended like that is never planned in
+//! parallel by PostgreSQL: the joins and aggregates of a query over large
+//! views ran on one core. The wrapper keeps the statement's row order (a
+//! subquery with `ORDER BY` is not flattened) and its column names and types.
 
 use std::error::Error;
 use std::time::Duration;
@@ -98,7 +106,9 @@ async fn execute(
     tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
         .await?;
 
-    let statement = tx.prepare(sql).await?;
+    let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
+    let sql = format!("SELECT * FROM (\n{sql}\n) AS hfs_query_result LIMIT {limit}");
+    let statement = tx.prepare(&sql).await?;
     let mut columns = Vec::with_capacity(statement.columns().len());
     let mut column_types = Vec::with_capacity(statement.columns().len());
     for column in statement.columns() {
@@ -119,9 +129,7 @@ async fn execute(
         .iter()
         .map(|p| p.as_ref() as &(dyn ToSql + Sync))
         .collect();
-    let portal = tx.bind(&statement, &refs).await?;
-    let fetch = i32::try_from(max_rows).unwrap_or(i32::MAX).max(1);
-    let fetched = tx.query_portal(&portal, fetch).await?;
+    let fetched = tx.query(&statement, &refs).await?;
 
     let mut rows = Vec::with_capacity(fetched.len().min(max_rows));
     for row in fetched.iter().take(max_rows) {

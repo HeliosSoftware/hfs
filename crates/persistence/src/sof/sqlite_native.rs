@@ -203,7 +203,6 @@ mod tests {
             ComposedQuery {
                 sql: sql.to_string(),
                 params: Vec::new(),
-                used_stored: false,
             },
             10,
             Duration::from_secs(30),
