@@ -323,6 +323,12 @@ impl SqliteBackend {
             let uri = format!("file:hfs_mem_{}?mode=memory&cache=shared", db_id);
             SqliteConnectionManager::file(uri)
         } else {
+            super::private_fs::create_private_db_file(path.as_ref()).map_err(|e| {
+                crate::error::StorageError::Backend(BackendError::ConnectionFailed {
+                    backend_name: "sqlite".to_string(),
+                    message: format!("create database file {}: {e}", path.as_ref().display()),
+                })
+            })?;
             SqliteConnectionManager::file(path.as_ref())
         };
         // Per-connection initialiser. `busy_timeout` and `foreign_keys` are
@@ -1044,6 +1050,49 @@ mod tests {
             synchronous, 1,
             "a WAL file backend should use synchronous=NORMAL"
         );
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// #3526: a database file the backend creates is owner-only, and so is
+    /// the WAL file SQLite creates next to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_created_database_file_and_its_wal_are_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.db");
+        let backend = SqliteBackend::open(&path).unwrap();
+        backend.init_schema().unwrap();
+
+        assert_eq!(mode_of(&path), 0o600);
+        let wal = dir.path().join("private.db-wal");
+        assert!(wal.exists(), "a WAL file backend should have a -wal file");
+        assert_eq!(mode_of(&wal), 0o600);
+        let shm = dir.path().join("private.db-shm");
+        if shm.exists() {
+            assert_eq!(mode_of(&shm), 0o600);
+        }
+    }
+
+    /// #3526: a database file that already exists keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_database_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.db");
+        std::fs::File::create(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let backend = SqliteBackend::open(&path).unwrap();
+        backend.init_schema().unwrap();
+
+        assert_eq!(mode_of(&path), 0o644);
     }
 
     /// #2365: `init_schema`, the entry point every SQLite start goes through,

@@ -2978,7 +2978,7 @@ fn build_embedded_job_store(config: &ServerConfig) -> anyhow::Result<Arc<dyn Bul
     if let Some(parent) = std::path::Path::new(&job_db).parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|e| {
+        helios_persistence::backends::sqlite::create_private_dir_all(parent).map_err(|e| {
             anyhow::anyhow!(
                 "create bulk export job DB directory {}: {e}",
                 parent.display()
