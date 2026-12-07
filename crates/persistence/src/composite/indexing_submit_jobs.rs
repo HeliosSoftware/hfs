@@ -1016,6 +1016,10 @@ impl SubmitWorkerStorage for IndexingSubmitJobs {
         self.inner.count_active_submissions(tenant).await
     }
 
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
+        self.inner.count_active_submissions_all_tenants().await
+    }
+
     async fn list_expired_submissions(
         &self,
         now: DateTime<Utc>,
