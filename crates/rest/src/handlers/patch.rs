@@ -305,6 +305,17 @@ where
         )
         .await?;
     super::sof::reject_unknown_view_definition_resource(&resource_type, &patched_content)?;
+    // #3609: under `HFS_REFERENCE_POLICY`, the references this patch
+    // introduces resolve in this tenant.
+    crate::reference_integrity::check_patch(
+        &state,
+        &tenant,
+        principal.as_ref().map(|p| &p.0),
+        &patch_format,
+        &resource_type,
+        &patched_content,
+    )
+    .await?;
 
     // Update the resource
     let stored = state
@@ -418,7 +429,7 @@ pub async fn conditional_patch_handler<S>(
     body: Bytes,
 ) -> RestResult<Response>
 where
-    S: ResourceStorage + ConditionalStorage + Send + Sync,
+    S: ResourceStorage + ConditionalStorage + SearchProvider + Send + Sync,
 {
     super::conditional_support::require_patch(state.storage())?;
     super::conditional_support::require_search_grant(
@@ -509,6 +520,15 @@ where
                 principal.as_ref().map(|p| &p.0),
             )?;
             super::sof::reject_unknown_view_definition_resource(&resource_type, &patched)?;
+            crate::reference_integrity::check_patch(
+                &state,
+                &tenant,
+                principal.as_ref().map(|p| &p.0),
+                &patch_format,
+                &resource_type,
+                &patched,
+            )
+            .await?;
             let stored = state
                 .storage()
                 .update(tenant.context(), &current, patched)
