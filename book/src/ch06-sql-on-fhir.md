@@ -422,6 +422,60 @@ in a different sequence. The additional sort keys can increase query cost,
 especially for unlimited output; a preview limit does not guarantee that
 the database reads only N source rows.
 
+### Peek (`Prefer: peek`)
+
+To preview a ViewDefinition over a large stored dataset in bounded time without
+risking a `408`/`504` timeout, send an RFC 7240 `Prefer` header on `$sql-run`:
+
+```http
+POST /$sql-run?_format=json&_limit=100
+Prefer: peek, wait=5
+```
+
+- **Opt-in modes**: `Prefer: peek` or `peek=auto`, `peek=prefix`, or
+  `peek=cohort` (with optional `; patients=K`, `1..=HFS_SOF_PEEK_MAX_PATIENTS`).
+  Currently single ViewDefinitions run in prefix mode and echo `peek=prefix` in
+  `Preference-Applied`; `peek=cohort` with `Prefer: handling=strict` returns
+  `422`.
+- **Adaptive id-page scan**: instead of sorting the entire type by
+  `(last_updated, id)`, peek walks live resources in slice order (bytewise
+  resource ID on SQLite and PostgreSQL) in growing pages (`256`, `1024`,
+  `4096`, … ×4) until it collects `_limit + 1` rows, reads
+  `HFS_SOF_PEEK_MAX_RESOURCES` live resources, exhausts the type, or reaches
+  the wall-clock deadline (`min(wait, HFS_SOF_PEEK_MAX_WAIT_SECS,
+  HFS_REQUEST_TIMEOUT − 1 s)` minus a 250 ms format reserve). Because pages are
+  separate statements, a peek is not a point-in-time snapshot; writes behind
+  the cursor while the peek runs may not appear.
+- **Row order**: flat and `forEach` views emit rows in slice order plus
+  occurrence ordinals; `unionAll` and `repeat` views emit rows in a
+  deterministic per-page order. `_limit` defaults to `100` (`1..=1000`).
+- **Buffered response and receipt**: every peek returns a buffered `200 OK`
+  (unless the request or ViewDefinition is invalid) with `Cache-Control:
+  no-store`, `Vary: Prefer`, `Preference-Applied: peek=prefix, wait=N`, and an
+  RFC 8941 `X-HFS-Peek` dictionary:
+
+```text
+Preference-Applied: peek=prefix, wait=5
+X-HFS-Peek: complete=?0, stop=rows, basis=prefix, fidelity=subset, rows=100, resources=256, elapsed-ms=41
+```
+
+| Key | Values | Meaning |
+|-----|--------|---------|
+| `complete` | `?1` / `?0` | `?1` only when the whole type was read and no row was cut (`basis=all` and `stop=end`). |
+| `stop` | `end`, `rows`, `scan`, `time` | Input exhausted, `_limit` reached, resource cap reached, or time budget elapsed. |
+| `basis` | `all`, `prefix` | `all` when the end-of-type page finished (`stop=end`) or was cut by `stop=rows`; else `prefix`. |
+| `fidelity` | `exact`, `subset` | `exact` when `basis=all`; else `subset` (every returned row is real, others may be unread). |
+| `rows`, `resources`, `elapsed-ms` | integers | Rows returned, live resources in completed pages, and server time in milliseconds. |
+
+Empty results preserve the view's declared columns (CSV header, Parquet and
+Arrow schemas). `_format=fhir` adds `Parameters.meta.tag` `SUBSETTED` whenever
+`complete=?0`; the `Binary` envelope carries the same response headers. Inline
+`resource` inputs and Library subjects ignore `Prefer: peek`; `$sql-export`
+rejects `Prefer: peek` with `400` while peek is enabled. Capability discovery
+is advertised via an extension
+(`http://helios.software/fhir/StructureDefinition/sof-peek`) on the `sql-run`
+operation entry in `/metadata` when enabled on a slice-capable backend.
+
 ---
 
 ## SQL Query and SQL View Subjects
@@ -454,6 +508,11 @@ These limits apply to SQL Query and SQL View subjects of `$sql-run` and `$sql-ex
 | `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` | `1000000` | MongoDB and S3 only. Maximum rows materialized per dependency (a `depends-on` ViewDefinition or SQL View). A dependency that produces more fails the request with a `422` naming it. A plain `WHERE` filter of the query on a typed column of its single dependency is pushed into the view first (see above), so only the rows it keeps count. Not used on SQLite and PostgreSQL, where nothing is materialized. |
 | `HFS_SOF_SQLQUERY_MAX_VDS` | `16` | Maximum nodes in the resolved dependency graph: every ViewDefinition and SQL View reached, not just the direct `depends-on` entries. |
 | `HFS_SOF_SQLQUERY_TIMEOUT_SECS` | `30` | Timeout, in seconds, for a SQL Query. On SQLite and PostgreSQL the query is one statement and this bounds it (on PostgreSQL as `SET LOCAL statement_timeout`, so `HFS_PG_STATEMENT_TIMEOUT_MS` does not cut it short). On MongoDB and S3 it bounds each step: the query's own SQL, each SQL View's, and the materialization of each ViewDefinition it depends on. A query that runs out of it answers `504` with an OperationOutcome code of `timeout`. On MongoDB and S3 a `$sql-export` job bounds each statement the same way but not the read of a dependency as a whole. |
+| `HFS_SOF_PEEK_ENABLED` | `true` | Master switch for `$sql-run` `Prefer: peek` bounded preview mode. When `false`, `Prefer: peek` is ignored everywhere (including `$sql-export`) and omitted from `/metadata`. |
+| `HFS_SOF_PEEK_DEFAULT_WAIT_SECS` | `5` | Default wall-clock budget, in seconds, for `$sql-run` `Prefer: peek` when the caller omits `wait=N`. Must be ≥ 1 and ≤ `HFS_SOF_PEEK_MAX_WAIT_SECS`. |
+| `HFS_SOF_PEEK_MAX_WAIT_SECS` | `30` | Maximum wall-clock budget, in seconds, for `$sql-run` `Prefer: peek, wait=N`. Larger client `wait` values are clamped to `min(HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT − 1)`. |
+| `HFS_SOF_PEEK_MAX_RESOURCES` | `50000` | Maximum live resources read per relation during a `$sql-run` peek before stopping with `stop=scan`. |
+| `HFS_SOF_PEEK_MAX_PATIENTS` | `1000` | Maximum `patients=K` parameter accepted on `Prefer: peek; patients=K`. |
 
 ---
 
