@@ -103,8 +103,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// resume and framing logic. Credentials (`Authorization`) stay allowed:
 /// carrying them is what the parameter is for.
 pub fn is_refused_file_request_header(name: &str) -> bool {
-    let name = name.trim();
-    is_refused_outbound_header(name)
+    let name = name.trim().replace('_', "-");
+    is_refused_outbound_header(&name)
         || name.eq_ignore_ascii_case("range")
         || name.eq_ignore_ascii_case("if-range")
         || name.eq_ignore_ascii_case("accept-encoding")
@@ -1562,6 +1562,12 @@ mod tests {
             "X-HTTP-Method-Override",
             "X-HTTP-Method",
             "X-Method-Override",
+            "X-Forwarded",
+            "X-Host",
+            "True-Client-IP",
+            "X-Envoy-Original-Path",
+            "X_Forwarded_Host",
+            "If_Range",
         ] {
             assert!(is_refused_file_request_header(name), "{name}");
         }
@@ -1572,7 +1578,6 @@ mod tests {
             "X-Proxy-Hint",
             "Proxy",
             "X-Api-Key",
-            "X-Forwarded",
             "X-Forward",
             "X-Real-IP-Hint",
             "X-Original-URL-Hint",

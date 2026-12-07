@@ -458,11 +458,16 @@ them, and exposes results through a status manifest.
   that routes the request or frames the transfer is refused with `400` on the
   kick-off: `Host`, `Range`, `If-Range`, `Accept-Encoding`, `Content-Length`,
   `Transfer-Encoding`, `Connection`, `TE`, `Trailer`, `Upgrade`, `Keep-Alive`,
-  `Proxy-*`, `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Original-URL`,
-  `X-Rewrite-URL`, `X-HTTP-Method-Override`, `X-HTTP-Method` and
-  `X-Method-Override`. The trusted-provider check judges the URL, and `Host` or a
-  forwarding or rewrite header would otherwise pick the backend, path or method
-  that answers on an origin that trusts it.
+  `Proxy-*`, `Forwarded`, `X-Forwarded`, `X-Forwarded-*`, `X-Host`,
+  `X-Original-Host`, `X-Original-Forwarded-For`, `X-Real-IP`, `X-Client-IP`,
+  `True-Client-IP`, `X-Cluster-Client-IP`, `CF-Connecting-IP`,
+  `Fastly-Client-IP`, `X-Envoy-*`, `X-Original-URL`, `X-Rewrite-URL`,
+  `X-Original-Method`, `X-HTTP-Method-Override`, `X-HTTP-Method` and
+  `X-Method-Override`. `_` in a name is read as `-`. The trusted-provider check
+  judges the URL, and `Host` or a forwarding or rewrite header would otherwise
+  pick the backend, path or method that answers on an origin that trusts it. The
+  list names the spellings in common use and is not complete: a provider behind
+  a proxy that trusts another header has to strip it there.
 - **Resume after a lease reclaim**: every backend records each output file the
   worker walked to its end, and the run that reclaims the manifest skips those
   files; the file that was in flight resumes past the lines its committed batches

@@ -30,7 +30,7 @@ The kick-off `Parameters` resource supports:
 - `replacesManifestUrl`.
 - `outputFormat`.
 - `fhirBaseUrl`: required when `manifestUrl` is present.
-- `fileRequestHeader`: part. Applied after the headers HFS sets, so `Authorization` wins; `Host`, `Range`, `If-Range`, `Accept-Encoding`, `Content-Length`, `Transfer-Encoding`, `Connection`, `TE`, `Trailer`, `Upgrade`, `Keep-Alive`, `Proxy-*`, `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override` are refused with `400` (they would route the request, rewrite its path or method, or reframe the transfer).
+- `fileRequestHeader`: part. Applied after the headers HFS sets, so `Authorization` wins; `Host`, `Range`, `If-Range`, `Accept-Encoding`, `Content-Length`, `Transfer-Encoding`, `Connection`, `TE`, `Trailer`, `Upgrade`, `Keep-Alive`, `Proxy-*`, `Forwarded`, `X-Forwarded`, `X-Forwarded-*`, `X-Host`, `X-Original-Host`, `X-Original-Forwarded-For`, `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `X-Cluster-Client-IP`, `CF-Connecting-IP`, `Fastly-Client-IP`, `X-Envoy-*`, `X-Original-URL`, `X-Rewrite-URL`, `X-Original-Method`, `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override` are refused with `400` (they would route the request, rewrite its path or method, or reframe the transfer). `_` in a name is read as `-`. The list is not complete: a provider behind a proxy that trusts another header has to strip it there.
 - `oauthMetadataUrl`.
 - `fileEncryptionKey`: part.
 - `metadata` / `import`: parts (`parameterUrl` + `parameterValue`, both required; `parameterUrl` SHALL be absolute).
