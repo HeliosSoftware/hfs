@@ -604,7 +604,7 @@ Each request served from the default tenant this way is logged at `debug` with t
 
 ### Requiring the tenant claim
 
-`HFS_AUTH_REQUIRE_TENANT_CLAIM=true` (default `false`; `true` or `1` turns it on) removes that fallback for user tokens. A token with no tenant claim, or with the claim as `null`, is refused with `401` and an OperationOutcome that names the configured claim (`Missing required tenant claim 'tenant_id'`). The check is part of token validation, so it applies to every authenticated route, including the web UI's signed-in sessions.
+`HFS_AUTH_REQUIRE_TENANT_CLAIM=true` (default `false`; it accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`, and the server refuses to start on any other value) removes that fallback for user tokens. A token with no tenant claim, or with the claim as `null`, is refused with `401` and an OperationOutcome that names the configured claim (`Missing required tenant claim 'tenant_id'`). The check is part of token validation, so it applies to every authenticated route, including the web UI's signed-in sessions.
 
 Backend-service tokens are exempt: a token that holds at least one `system/` scope and no `user/` or `patient/` scope is accepted without the claim. Scopes outside the three SMART contexts (`openid`, `offline_access`) do not count either way. That keeps the claimless tokens the server relies on working: the web UI's conformance self-calls (`HFS_OUTBOUND_BEARER_TOKEN`) and the cross-tenant admin API, which only takes a `system/*` token with no tenant claim. An exempt token is treated as any claimless token is with the setting off: it is served from `HFS_DEFAULT_TENANT`, and a request naming another tenant is refused with `403`.
 
