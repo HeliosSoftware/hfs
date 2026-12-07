@@ -759,6 +759,17 @@ or display-only references, empty values, and unsupported value fields return
 resources, stored ViewDefinitions and Library subjects, and is shared with
 `$sql-export`.
 
+With authentication enabled, `$sql-run` and `$sql-export` need an unrestricted
+search grant (one that does not rest on a `patient/` scope) on every resource
+type the subject reads: a ViewDefinition's `resource`, and for a Library the
+`resource` of each ViewDefinition it depends on. The `patient` and `group`
+parameters read as well (#3482): a request that names a `patient` also needs
+that grant on `Patient`, and one that names a `group` needs it on `Group` and
+on `Patient`, for its members. Without it the request is `403` before the
+named Patient or Group is looked up, so the answer is the same for an id that
+exists and one that does not. A `$sql-run` over inline `resource` data reads
+nothing from the server and is not checked.
+
 SQLite, PostgreSQL and S3 stored-data SOF runners use `HFS_DEFAULT_FHIR_VERSION`
 for cardinality and compartment metadata. Results on a server configured for
 another version can change when earlier runs incorrectly used R4 metadata.
