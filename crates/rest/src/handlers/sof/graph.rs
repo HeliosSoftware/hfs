@@ -918,9 +918,17 @@ pub(crate) async fn execute_plan_counting(
     // each dependency included; a runner that executes views as backend
     // statements runs them under it too (#2577).
     let budget = Duration::from_secs(limits.timeout_secs);
-    let leaf_runner: Arc<dyn SofRunner> = runner
-        .with_statement_timeout(budget)
-        .unwrap_or_else(|| Arc::clone(runner));
+    // An export job (`bound_materialization == false`) reads each dependency
+    // whole without a deadline: on MongoDB and S3 a runner budget bounds the
+    // read of a dependency as a whole (`maxTimeMS`, the in-process run
+    // deadline), which would cut a large export short.
+    let leaf_runner: Arc<dyn SofRunner> = if limits.bound_materialization {
+        runner
+            .with_statement_timeout(budget)
+            .unwrap_or_else(|| Arc::clone(runner))
+    } else {
+        Arc::clone(runner)
+    };
     // A filter of the subject's SQL can be pushed into a dependency only when
     // the subject is the sole reader of it (#2574): an interior SQL View
     // reads its dependencies in full.

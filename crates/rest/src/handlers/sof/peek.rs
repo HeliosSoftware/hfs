@@ -469,9 +469,16 @@ const VALIDATION_MIN_BUDGET: Duration = Duration::from_millis(250);
 /// views using `resolve()` therefore keep `basis` per reach while reporting
 /// `complete=?0` and `fidelity=subset`.
 pub fn view_uses_resolve(view: &Value) -> bool {
+    /// `resolve` followed by optional whitespace and `(`: FHIRPath allows
+    /// whitespace between a function name and its argument list.
+    fn calls_resolve(s: &str) -> bool {
+        s.match_indices("resolve")
+            .any(|(i, m)| s[i + m.len()..].trim_start().starts_with('('))
+    }
+
     fn value_contains_resolve(v: &Value) -> bool {
         match v {
-            Value::String(s) => s.contains("resolve("),
+            Value::String(s) => calls_resolve(s),
             Value::Array(items) => items.iter().any(value_contains_resolve),
             _ => false,
         }
@@ -1455,6 +1462,8 @@ mod tests {
         })));
         for view_with_resolve in [
             json!({"select": [{"column": [{"name": "p", "path": "subject.resolve().id"}]}]}),
+            json!({"select": [{"column": [{"name": "p", "path": "subject.resolve ().id"}]}]}),
+            json!({"select": [{"column": [{"name": "p", "path": "subject.resolve\t(\n).id"}]}]}),
             json!({"select": [{"forEach": "subject.resolve()", "column": [{"name": "id", "path": "id"}]}]}),
             json!({"select": [{"forEachOrNull": "subject.resolve()", "column": [{"name": "id", "path": "id"}]}]}),
             json!({"select": [{"repeat": ["item.resolve()"], "column": [{"name": "id", "path": "id"}]}]}),

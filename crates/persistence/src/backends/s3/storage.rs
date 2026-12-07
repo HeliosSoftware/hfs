@@ -3153,7 +3153,7 @@ impl crate::sof::in_process::ResourceScan for S3Backend {
                 if collected.len() >= probe_target {
                     break;
                 }
-                match next_delimited_cursor(&page) {
+                match next_delimited_cursor(&page)? {
                     Some(next) => cursor = Some(next),
                     None => break,
                 }
@@ -3270,8 +3270,15 @@ impl crate::sof::in_process::ResourceScan for S3Backend {
 
                 if passed_through {
                     queue.clear();
-                } else if let Some(next) = next_delimited_cursor(&page) {
-                    queue.push_front((parent_prefix, Some(next)));
+                } else {
+                    match next_delimited_cursor(&page) {
+                        Ok(Some(next)) => queue.push_front((parent_prefix, Some(next))),
+                        Ok(None) => {}
+                        Err(e) => {
+                            batch.push(Err(e));
+                            queue.clear();
+                        }
+                    }
                 }
 
                 Some((stream::iter(batch), queue))
@@ -3369,14 +3376,27 @@ impl OwnedDelimitedCursor {
 /// `start_after` with `continuation_token`), falling back to
 /// `StartAfter(start_after_entry(last))` only when a truncated non-empty page
 /// carried no token.
-fn next_delimited_cursor(page: &super::client::DelimitedListPage) -> Option<OwnedDelimitedCursor> {
+///
+/// A truncated page with neither a token nor an entry to resume after is an
+/// error: treating it as the end of the listing would let a peek report
+/// `complete=?1` while objects remain.
+fn next_delimited_cursor(
+    page: &super::client::DelimitedListPage,
+) -> Result<Option<OwnedDelimitedCursor>, SofError> {
     if !page.is_truncated {
-        return None;
+        return Ok(None);
     }
     if let Some(token) = &page.next_continuation_token {
-        return Some(OwnedDelimitedCursor::ContinuationToken(token.clone()));
+        return Ok(Some(OwnedDelimitedCursor::ContinuationToken(token.clone())));
     }
-    last_page_entry(page).map(|last| OwnedDelimitedCursor::StartAfter(start_after_entry(last)))
+    match last_page_entry(page) {
+        Some(last) => Ok(Some(OwnedDelimitedCursor::StartAfter(start_after_entry(
+            last,
+        )))),
+        None => Err(SofError::Storage(
+            "S3 returned a truncated, empty listing page without a continuation token".into(),
+        )),
+    }
 }
 
 /// Extracts the V2 shard prefix (`"{type_prefix}{h2}/"`) containing `cursor`,
@@ -3441,7 +3461,7 @@ impl S3Backend {
                     .map_err(|e| SofError::from_storage(self.map_client_error(e)))?;
 
                     shards.extend(page.common_prefixes.iter().cloned());
-                    match next_delimited_cursor(&page) {
+                    match next_delimited_cursor(&page)? {
                         Some(next) => list_cursor = Some(next),
                         None => break,
                     }

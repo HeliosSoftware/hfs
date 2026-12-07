@@ -384,7 +384,9 @@ mod sof_peek_postgres_tests {
                      WHERE datname = current_database() \
                        AND pid <> pg_backend_pid() \
                        AND state = 'active' \
-                       AND query ILIKE '%resources%'",
+                       AND query ILIKE '%resources%' \
+                       AND query ILIKE '%telecom%' \
+                       AND query ILIKE '%address%'",
                     &[],
                 )
                 .await
