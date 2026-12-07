@@ -367,8 +367,8 @@ impl HttpSubmitInputFetcher {
     }
 
     /// Refuses a URL outside the trusted providers, a literal private
-    /// address or, with a proxy set, a name that resolves only to private
-    /// addresses, before any request is sent.
+    /// address or, with a proxy set, a name that resolves to any private
+    /// address, before any request is sent.
     async fn check_source(&self, url: &str) -> StorageResult<()> {
         let refusal = match self.trusted_providers.refusal(url) {
             Some(reason) => Some(reason),
