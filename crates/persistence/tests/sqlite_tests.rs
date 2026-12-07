@@ -5894,6 +5894,19 @@ async fn test_bulk_submit_marked_manifest_is_listed_until_cleared() {
     .await;
 }
 
+/// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
+#[tokio::test]
+async fn test_bulk_submit_finished_rebuild_clears_the_marker() {
+    let backend = Arc::new(create_backend());
+    let registries = backend.tenant_registries().clone();
+    index_pending_contract::finished_rebuild_clears_the_marker(
+        backend,
+        registries,
+        &create_tenant("submit-index-pending-ledger"),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn sqlite_reindex_scoped_clear_preserves_other_types_and_tenants() {
     scoped_clear::assert_scoped_clear(&create_backend()).await;

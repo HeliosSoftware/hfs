@@ -13,6 +13,11 @@
 //! token granted `Subscription.c` and nothing on `Observation` cannot arrange
 //! to receive every Observation written in its tenant.
 //!
+//! Reading back what a registered Subscription delivers is bounded the same
+//! way: `admit_delivery_read` judges `$events`, which lists the resources
+//! the Subscription matched, and `$get-ws-binding-token`, which opens its
+//! notification stream, by the caller's Search grant on the same types.
+//!
 //! Without a principal (authentication disabled) or without the engine
 //! (nothing is delivered) nothing is judged.
 
@@ -228,6 +233,38 @@ fn writer_authority(principal: &Principal) -> helios_persistence::core::Subscrip
         expires_at: Some(principal.expires_at),
         recorded_at: chrono::Utc::now(),
     }
+}
+
+/// Judges a read of what the registered Subscription on `topic_url` delivers
+/// (its event history or its websocket stream) by `principal`'s Search grant
+/// on every resource type the topic names, as [`admit_write`] judges the
+/// Subscription's writer.
+///
+/// A topic the tenant's registry no longer holds is refused: the resource
+/// types the Subscription delivered are unknown.
+#[cfg(feature = "subscriptions")]
+pub(crate) fn admit_delivery_read(
+    engine: &helios_subscriptions::SubscriptionEngine,
+    tenant_id: &str,
+    topic_url: &str,
+    principal: Option<&Principal>,
+) -> RestResult<()> {
+    let Some(principal) = principal else {
+        return Ok(());
+    };
+    let Some(topic) = engine.topic_registry().get_topic(tenant_id, topic_url) else {
+        return Err(crate::error::RestError::Forbidden {
+            message: format!(
+                "a Subscription on {topic_url} cannot be judged: the tenant has no such topic, \
+                 so the resource types it delivers are unknown"
+            ),
+        });
+    };
+    require_search_grants(
+        principal,
+        &format!("a Subscription on {topic_url}"),
+        topic_resource_types(&topic),
+    )
 }
 
 /// The resource types a topic names, each once: its triggers and its

@@ -2346,6 +2346,20 @@ mod postgres_integration {
         .await;
     }
 
+    /// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
+    #[tokio::test]
+    async fn postgres_bulk_submit_finished_rebuild_clears_the_marker() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        index_pending_contract::finished_rebuild_clears_the_marker(
+            backend,
+            registries,
+            &create_tenant("submit-index-pending-ledger"),
+        )
+        .await;
+    }
+
     mod claim_contract {
         use helios_persistence as persistence;
         include!(concat!(
