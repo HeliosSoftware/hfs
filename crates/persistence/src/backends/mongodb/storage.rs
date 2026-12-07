@@ -2442,6 +2442,143 @@ impl crate::sof::in_process::ResourceScan for MongoResourceScan {
         }
         Ok(out)
     }
+
+    fn supports_slices(&self) -> bool {
+        true
+    }
+
+    async fn page_bound(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        after: &str,
+        max: usize,
+        budget: Option<std::time::Duration>,
+    ) -> Result<crate::core::sof_runner::PageBound, crate::core::sof_runner::SofError> {
+        use crate::core::sof_runner::SofError;
+        use crate::sof::mongodb::mongo_peek_page_bound;
+
+        let client = self
+            .client
+            .get_or_try_init(|| {
+                super::backend::connect_client(&self.config, Some(self.topology_events.clone()))
+            })
+            .await
+            .map_err(|e| SofError::Storage(e.to_string()))?;
+        let collection = client
+            .database(&self.config.database_name)
+            .collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
+
+        mongo_peek_page_bound(&collection, tenant, resource_type, after, max, budget).await
+    }
+
+    async fn scan_range(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        version: Option<FhirVersion>,
+        after: &str,
+        through: &str,
+        budget: Option<std::time::Duration>,
+    ) -> Result<crate::sof::in_process::ResourceStream, crate::core::sof_runner::SofError> {
+        use crate::core::sof_runner::SofError;
+        use crate::sof::mongodb::{
+            is_mongo_hint_rejected, is_mongo_timeout_error, remaining_mongo_budget,
+        };
+        use futures::stream;
+        use mongodb::options::Hint;
+
+        if after == through || through.is_empty() {
+            return Ok(Box::pin(stream::empty()));
+        }
+
+        let deadline = budget.map(|b| std::time::Instant::now() + b);
+        let client = self
+            .client
+            .get_or_try_init(|| {
+                super::backend::connect_client(&self.config, Some(self.topology_events.clone()))
+            })
+            .await
+            .map_err(|e| SofError::Storage(e.to_string()))?;
+        let collection = client
+            .database(&self.config.database_name)
+            .collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
+
+        let id_bounds = if after.is_empty() {
+            doc! { "$lte": through }
+        } else {
+            doc! { "$gt": after, "$lte": through }
+        };
+        let mut filter = doc! {
+            "tenant_id": tenant.tenant_id().as_str(),
+            "resource_type": resource_type,
+            "is_deleted": false,
+            "id": id_bounds,
+        };
+        if let Some(version) = version {
+            filter.insert("fhir_version", version.as_mime_param());
+        }
+
+        let mut hint_name = super::schema::RESOURCES_LIVENESS_INDEX;
+        let cursor = loop {
+            let mut op = collection
+                .find(filter.clone())
+                .sort(doc! { "id": 1 })
+                .batch_size(self.config.sof_cursor_batch_size)
+                .hint(Hint::Name(hint_name.to_owned()));
+            if let Some(rem) = remaining_mongo_budget(deadline, "scan_range")? {
+                op = op.max_time(rem);
+            }
+            match op.await {
+                Ok(c) => break c,
+                Err(e)
+                    if hint_name == super::schema::RESOURCES_LIVENESS_INDEX
+                        && is_mongo_hint_rejected(&e) =>
+                {
+                    tracing::warn!(
+                        error = %e,
+                        hint = hint_name,
+                        fallback = RESOURCES_IDENTITY_INDEX,
+                        "Liveness index missing for scan_range; falling back to identity index"
+                    );
+                    hint_name = RESOURCES_IDENTITY_INDEX;
+                }
+                Err(e) if is_mongo_timeout_error(&e) => {
+                    return Err(SofError::Timeout(format!("scan_range: {e}")));
+                }
+                Err(e) => return Err(SofError::Storage(e.to_string())),
+            }
+        };
+
+        let tenant_owned = tenant.clone();
+        let resource_type = resource_type.to_string();
+
+        let scan_stream = stream::try_unfold(cursor, move |mut cursor| {
+            let tenant_owned = tenant_owned.clone();
+            let resource_type = resource_type.clone();
+            async move {
+                match cursor.advance().await {
+                    Err(e) if is_mongo_timeout_error(&e) => {
+                        Err(SofError::Timeout(format!("scan_range cursor: {e}")))
+                    }
+                    Err(e) => Err(SofError::Storage(e.to_string())),
+                    Ok(false) => Ok(None),
+                    Ok(true) => {
+                        let doc = cursor
+                            .deserialize_current()
+                            .map_err(|e| SofError::Storage(e.to_string()))?;
+                        let value =
+                            document_to_stored_resource(&doc, &tenant_owned, &resource_type)
+                                .map(StoredResource::into_content_with_meta)
+                                .map_err(|e| SofError::Storage(e.to_string()))?;
+                        Ok(Some((value, cursor)))
+                    }
+                }
+            }
+        });
+
+        Ok(Box::pin(scan_stream))
+    }
 }
 
 /// What a successful `hello` says about the deployment a write is going to.

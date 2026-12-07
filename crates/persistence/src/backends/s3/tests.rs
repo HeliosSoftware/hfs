@@ -10750,3 +10750,319 @@ mod sof_terminology {
         );
     }
 }
+
+/// No-container unit tests for S3 peek-by-slice primitives (`page_bound` and
+/// `scan_range`) on both V1 and V2 keyspaces using [`MockS3Client`].
+#[cfg(feature = "R4")]
+mod sof_peek_slices {
+    use super::*;
+    use crate::backends::s3::keyspace::KeyspaceLayout;
+    use crate::core::sof_runner::{PageBound, SofError, ViewFilters, ViewSlice};
+    use crate::sof::in_process::ResourceScan;
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    fn make_backend_for_layout(mock: Arc<MockS3Client>, layout: KeyspaceLayout) -> S3Backend {
+        let config = S3BackendConfig {
+            tenancy_mode: S3TenancyMode::PrefixPerTenant {
+                bucket: "test-bucket".to_string(),
+            },
+            prefix: Some("hfs".to_string()),
+            validate_buckets_on_startup: false,
+            default_keyspace_layout: layout,
+            ..Default::default()
+        };
+        S3Backend::with_client(config, mock).expect("create S3 backend")
+    }
+
+    #[tokio::test]
+    async fn page_bound_and_scan_range_handle_tricky_ids_deep_history_and_tombstones_v1_and_v2() {
+        for layout in [KeyspaceLayout::V1, KeyspaceLayout::V2] {
+            let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+            let backend = make_backend_for_layout(mock.clone(), layout);
+            let tenant = tenant("peek-tenant");
+
+            // Seed tricky IDs + a tombstone + a distractor tenant.
+            let live_ids = ["A", "a", "a-b", "a.b", "a0", "p-001", "p-002"];
+            for id in live_ids {
+                backend
+                    .create(
+                        &tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": id, "gender": "female"}),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // Create deep `_history/` (20 updates on Patient/a) to verify
+            // delimited listing collapses `_history/` into one resource dir.
+            let mut current = backend
+                .read(&tenant, "Patient", "a")
+                .await
+                .unwrap()
+                .unwrap();
+            for rev in 1..=20 {
+                current = backend
+                    .update(
+                        &tenant,
+                        &current,
+                        json!({
+                            "resourceType": "Patient",
+                            "id": "a",
+                            "gender": if rev == 20 { "male" } else { "other" },
+                            "name": [{"family": format!("Rev{rev}")}]
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // Seed and delete two tombstones.
+            for del_id in ["0-del", "a-del"] {
+                backend
+                    .create(
+                        &tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": del_id}),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .unwrap();
+                backend.delete(&tenant, "Patient", del_id).await.unwrap();
+            }
+
+            // Distractor tenant must not leak into bounds or rows.
+            let other = super::tenant("other-tenant");
+            backend
+                .create(
+                    &other,
+                    "Patient",
+                    json!({"resourceType": "Patient", "id": "other-pat"}),
+                    FhirVersion::R4,
+                )
+                .await
+                .unwrap();
+
+            assert!(backend.supports_slices());
+            let total_dirs = live_ids.len() + 2; // tombstones have directories
+
+            // Walk with tiny page sizes (1, 2, 3) and exact boundary.
+            for page_size in [1, 2, 3, total_dirs] {
+                let lists_before = mock.recorded_lists().len();
+                let mut cursor = String::new();
+                let mut seen_dirs = 0usize;
+                let mut seen_ids = Vec::new();
+                loop {
+                    let bound = backend
+                        .page_bound(&tenant, "Patient", &cursor, page_size, None)
+                        .await
+                        .unwrap();
+                    let Some(through) = bound.through.clone() else {
+                        assert_eq!(bound.count, 0);
+                        assert!(!bound.has_more);
+                        break;
+                    };
+                    if !cursor.is_empty() {
+                        assert!(
+                            through > cursor,
+                            "{layout:?} page_size={page_size}: cursor did not advance: {cursor} -> {through}"
+                        );
+                    }
+                    seen_dirs += bound.count;
+                    let mut stream = backend
+                        .scan_range(
+                            &tenant,
+                            "Patient",
+                            Some(FhirVersion::R4),
+                            &cursor,
+                            &through,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    while let Some(item) = stream.next().await {
+                        let res = item.unwrap();
+                        seen_ids.push(res["id"].as_str().unwrap().to_string());
+                        if res["id"] == "a" {
+                            assert_eq!(res["gender"], "male");
+                            assert_eq!(res["name"][0]["family"], "Rev20");
+                        }
+                    }
+                    if !bound.has_more {
+                        break;
+                    }
+                    cursor = through;
+                }
+                assert_eq!(seen_dirs, total_dirs, "{layout:?} page_size={page_size}");
+
+                // Every LIST issued during page_bound + scan_range MUST be a
+                // delimited listing (`delimiter == "/"`), so `_history/` keys
+                // never consume LIST entries.
+                let all_lists = mock.recorded_lists();
+                let lists = &all_lists[lists_before..];
+                assert!(!lists.is_empty());
+                assert!(
+                    lists.iter().all(|l| l.delimiter.as_deref() == Some("/")),
+                    "{layout:?}: expected only delimited listings, got {lists:?}"
+                );
+
+                // Every live ID appears exactly once, no tombstones, no foreign tenant.
+                let mut sorted_seen = seen_ids.clone();
+                sorted_seen.sort();
+                let mut expected: Vec<String> = live_ids.iter().map(|s| (*s).to_string()).collect();
+                expected.sort();
+                assert_eq!(sorted_seen, expected, "{layout:?} page_size={page_size}");
+            }
+
+            // Determinism: two scans of the full range return the exact same order.
+            let full_bound = backend
+                .page_bound(&tenant, "Patient", "", total_dirs, None)
+                .await
+                .unwrap();
+            assert_eq!(full_bound.count, total_dirs);
+            assert!(!full_bound.has_more);
+            let through = full_bound.through.unwrap();
+            let run1: Vec<Value> = backend
+                .scan_range(&tenant, "Patient", None, "", &through, None)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            let run2: Vec<Value> = backend
+                .scan_range(&tenant, "Patient", None, "", &through, None)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(
+                run1, run2,
+                "{layout:?}: ordered buffered scan must be deterministic"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn page_bound_handles_empty_type_max_zero_and_expired_budget() {
+        for layout in [KeyspaceLayout::V1, KeyspaceLayout::V2] {
+            let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+            let backend = make_backend_for_layout(mock.clone(), layout);
+            let tenant = tenant("empty-tenant");
+
+            let empty = backend
+                .page_bound(&tenant, "Patient", "", 256, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                empty,
+                PageBound {
+                    count: 0,
+                    through: None,
+                    has_more: false,
+                }
+            );
+
+            backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({"resourceType": "Patient", "id": "p1"}),
+                    FhirVersion::R4,
+                )
+                .await
+                .unwrap();
+            let zero = backend
+                .page_bound(&tenant, "Patient", "", 0, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                zero,
+                PageBound {
+                    count: 0,
+                    through: None,
+                    has_more: true,
+                }
+            );
+
+            let err = backend
+                .page_bound(&tenant, "Patient", "", 10, Some(Duration::ZERO))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SofError::Timeout(_)),
+                "{layout:?}: expected SofError::Timeout, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_sof_runner_g1_flatness_standin_v1_and_v2() {
+        for layout in [KeyspaceLayout::V1, KeyspaceLayout::V2] {
+            let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+            let backend = make_backend_for_layout(mock.clone(), layout);
+            let tenant = tenant("g1-tenant");
+
+            for i in 0..2_048 {
+                backend
+                    .create(
+                        &tenant,
+                        "Patient",
+                        json!({
+                            "resourceType": "Patient",
+                            "id": format!("g1-{i:05}"),
+                            "gender": if i % 2 == 0 { "female" } else { "male" }
+                        }),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let runner = backend.sof_runner().expect("S3 SOF runner");
+            assert!(runner.supports_slices());
+
+            let bound = runner
+                .peek_page_bound(&tenant, "Patient", "", 256)
+                .await
+                .unwrap();
+            assert_eq!(bound.count, 256);
+            assert!(bound.has_more);
+            let through = bound.through.unwrap();
+
+            let view = json!({
+                "resourceType": "ViewDefinition",
+                "resource": "Patient",
+                "status": "active",
+                "select": [{"column": [{"name": "id", "path": "id"}]}]
+            });
+            let rows: Vec<Value> = runner
+                .run_view(
+                    &tenant,
+                    view,
+                    ViewFilters {
+                        limit: Some(101),
+                        slice: Some(ViewSlice::Range {
+                            after: String::new(),
+                            through,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(rows.len(), 101, "{layout:?}: page 1 must satisfy limit+1");
+        }
+    }
+}

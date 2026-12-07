@@ -19,30 +19,269 @@
 //! silent end of stream.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
-use mongodb::bson::{DateTime as BsonDateTime, Document, doc};
+use mongodb::bson::{Bson, DateTime as BsonDateTime, Document, doc};
 use mongodb::event::{EventHandler, sdam::SdamEvent};
+use mongodb::options::Hint;
 use mongodb::{Client, Collection};
 use tokio::sync::OnceCell;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::backends::mongodb::backend::{MongoBackend, MongoBackendConfig, connect_client};
+use crate::backends::mongodb::schema::{RESOURCES_IDENTITY_INDEX, RESOURCES_LIVENESS_INDEX};
 use crate::core::sof_runner::{
-    RowBatcher, RowStream, SofError, SofRunner, ViewFilters, ViewRow, row_batch_channel,
-    row_stream, watch_row_producer,
+    PageBound, RowBatcher, RowStream, SofError, SofRunner, ViewFilters, ViewRow, ViewSlice,
+    row_batch_channel, row_stream, watch_row_producer,
 };
 use crate::tenant::TenantContext;
 
 use super::compiler::compile_view_definition_mongo;
 use super::emit::repeat_limit_refusal;
 
-/// A failure of the running pipeline under `context`: the
-/// [`SofError::InvalidViewDefinition`] of a `repeat` traversal refused at a
-/// limit, else a [`SofError::Backend`].
-fn pipeline_error(context: &str, e: mongodb::error::Error) -> SofError {
+/// Per-page resource cap for MongoDB `unionAll` (`$facet`) views so a single
+/// `$facet` document stays well below MongoDB's 16 MiB BSON document limit.
+pub const MONGO_UNION_MAX_SLICE_PAGE: usize = 1024;
+
+/// MongoDB server error codes that report an expired time budget.
+const MONGO_MAX_TIME_MS_EXPIRED: i32 = 50;
+const MONGO_EXCEEDED_TIME_LIMIT: i32 = 262;
+const MONGO_BAD_VALUE: i32 = 2;
+
+/// True when `error` reports a server-side deadline expiry
+/// (`MaxTimeMSExpired` = 50 or `ExceededTimeLimit` = 262).
+pub(crate) fn is_mongo_timeout_error(error: &mongodb::error::Error) -> bool {
+    match error.kind.as_ref() {
+        mongodb::error::ErrorKind::Command(cmd) => {
+            matches!(
+                cmd.code,
+                MONGO_MAX_TIME_MS_EXPIRED | MONGO_EXCEEDED_TIME_LIMIT
+            )
+        }
+        _ => false,
+    }
+}
+
+/// True when MongoDB rejected a hinted index name because that index does not
+/// exist (for example `idx_resources_live_id` when `search_offloaded = true`).
+pub(crate) fn is_mongo_hint_rejected(error: &mongodb::error::Error) -> bool {
+    match error.kind.as_ref() {
+        mongodb::error::ErrorKind::Command(cmd) => {
+            cmd.code == MONGO_BAD_VALUE
+                && cmd
+                    .message
+                    .contains("hint provided does not correspond to an existing index")
+        }
+        _ => false,
+    }
+}
+
+/// Clamps a positive duration to at least 1 ms because MongoDB treats
+/// `maxTimeMS: 0` as "no timeout".
+pub(crate) fn mongo_max_time(budget: Duration) -> Duration {
+    budget.max(Duration::from_millis(1))
+}
+
+/// Remaining duration until `deadline`, or `SofError::Timeout` if expired.
+pub(crate) fn remaining_mongo_budget(
+    deadline: Option<Instant>,
+    context: &str,
+) -> Result<Option<Duration>, SofError> {
+    let Some(deadline) = deadline else {
+        return Ok(None);
+    };
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => Ok(Some(mongo_max_time(rem))),
+        _ => Err(SofError::Timeout(format!("{context}: time budget expired"))),
+    }
+}
+
+/// A failure of the running pipeline under `context`: a server-side timeout
+/// (codes 50 / 262) becomes [`SofError::Timeout`], a `repeat` traversal
+/// refusal becomes [`SofError::InvalidViewDefinition`], else
+/// [`SofError::Backend`].
+pub(crate) fn pipeline_error(context: &str, e: mongodb::error::Error) -> SofError {
+    if is_mongo_timeout_error(&e) {
+        return SofError::Timeout(format!("{context}: {e}"));
+    }
     let text = e.to_string();
     repeat_limit_refusal(&text).unwrap_or_else(|| SofError::Backend(format!("{context}: {text}")))
+}
+
+/// True when a ViewDefinition JSON contains any non-empty `unionAll` clause.
+pub(crate) fn view_has_union_all(view: &serde_json::Value) -> bool {
+    match view {
+        serde_json::Value::Object(map) => {
+            if map
+                .get("unionAll")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                return true;
+            }
+            map.values().any(view_has_union_all)
+        }
+        serde_json::Value::Array(items) => items.iter().any(view_has_union_all),
+        _ => false,
+    }
+}
+
+/// Builds the final MongoDB aggregation pipeline from a compiled view pipeline
+/// and request-level [`ViewFilters`].
+///
+/// Merges `tenant_id`, optional slice `id` bounds, `_since`, and stored
+/// `fhir_version` into stage 0's `$match` (alongside `resource_type` and
+/// `is_deleted: false`) so the liveness/identity index serves the scan directly.
+/// When a slice is active, inserts `$sort: { id: 1 }` immediately after stage 0
+/// so rows within the page are emitted in deterministic order. When `limit` is
+/// set, pushes `{ "$limit": limit }` into every `$facet` branch sub-pipeline as
+/// well as at the outer pipeline tail so wide `unionAll` views cannot overflow
+/// MongoDB's 16 MiB `$facet` document cap.
+pub(crate) fn build_mongo_pipeline(
+    mut compiled_pipeline: Vec<Document>,
+    tenant_id: &str,
+    filters: &ViewFilters,
+) -> Vec<Document> {
+    let mut stage0 = doc! { "tenant_id": tenant_id };
+    if compiled_pipeline
+        .first()
+        .and_then(|d| d.get_document("$match").ok())
+        .is_some()
+    {
+        let lead = compiled_pipeline.remove(0);
+        if let Ok(lead_match) = lead.get_document("$match") {
+            for (k, v) in lead_match {
+                stage0.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    if let Some(ViewSlice::Range { after, through }) = &filters.slice {
+        let id_bounds = if after.is_empty() {
+            doc! { "$lte": through }
+        } else {
+            doc! { "$gt": after, "$lte": through }
+        };
+        stage0.insert("id", id_bounds);
+    }
+
+    if let Some(since) = filters.since {
+        stage0.insert(
+            "last_updated",
+            doc! { "$gte": BsonDateTime::from_millis(since.timestamp_millis()) },
+        );
+    }
+
+    if let Some(version) = filters.fhir_version {
+        stage0.insert("fhir_version", version.as_mime_param());
+    }
+
+    let extra = usize::from(filters.slice.is_some()) + usize::from(filters.limit.is_some()) + 1;
+    let mut pipeline = Vec::with_capacity(compiled_pipeline.len() + extra);
+    pipeline.push(doc! { "$match": stage0 });
+
+    if filters.slice.is_some() {
+        pipeline.push(doc! { "$sort": { "id": 1 } });
+    }
+
+    for mut stage in compiled_pipeline {
+        if let Some(limit) = filters.limit
+            && let Ok(facet) = stage.get_document_mut("$facet")
+        {
+            for (_, branch) in facet.iter_mut() {
+                if let Bson::Array(stages) = branch {
+                    stages.push(Bson::Document(doc! { "$limit": limit as i64 }));
+                }
+            }
+        }
+        pipeline.push(stage);
+    }
+
+    if let Some(limit) = filters.limit {
+        pipeline.push(doc! { "$limit": limit as i64 });
+    }
+
+    pipeline
+}
+
+/// Computes the next [`PageBound`] for `resource_type` after `after` on
+/// MongoDB, hinting [`RESOURCES_LIVENESS_INDEX`] and falling back to
+/// [`RESOURCES_IDENTITY_INDEX`] when the liveness index is absent
+/// (`search_offloaded = true`).
+pub(crate) async fn mongo_peek_page_bound(
+    collection: &Collection<Document>,
+    tenant: &TenantContext,
+    resource_type: &str,
+    after: &str,
+    max: usize,
+    budget: Option<Duration>,
+) -> Result<PageBound, SofError> {
+    let deadline = budget.map(|b| Instant::now() + b);
+    let mut filter = doc! {
+        "tenant_id": tenant.tenant_id().as_str(),
+        "resource_type": resource_type,
+        "is_deleted": false,
+    };
+    if !after.is_empty() {
+        filter.insert("id", doc! { "$gt": after });
+    }
+
+    let probe_limit = i64::try_from(max.saturating_add(1)).unwrap_or(i64::MAX);
+
+    let mut hint_name = RESOURCES_LIVENESS_INDEX;
+    let mut cursor = loop {
+        let mut op = collection
+            .find(filter.clone())
+            .sort(doc! { "id": 1 })
+            .projection(doc! { "id": 1, "_id": 0 })
+            .limit(probe_limit)
+            .hint(Hint::Name(hint_name.to_owned()));
+        if let Some(rem) = remaining_mongo_budget(deadline, "peek_page_bound")? {
+            op = op.max_time(rem);
+        }
+        match op.await {
+            Ok(cursor) => break cursor,
+            Err(e) if hint_name == RESOURCES_LIVENESS_INDEX && is_mongo_hint_rejected(&e) => {
+                warn!(
+                    error = %e,
+                    hint = hint_name,
+                    fallback = RESOURCES_IDENTITY_INDEX,
+                    "Liveness index missing for peek_page_bound; falling back to identity index"
+                );
+                hint_name = RESOURCES_IDENTITY_INDEX;
+            }
+            Err(e) => return Err(pipeline_error("peek_page_bound", e)),
+        }
+    };
+
+    let mut count = 0usize;
+    let mut through: Option<String> = None;
+    let mut has_more = false;
+    while cursor
+        .advance()
+        .await
+        .map_err(|e| pipeline_error("peek_page_bound cursor", e))?
+    {
+        if count == max {
+            has_more = true;
+            break;
+        }
+        let doc = cursor
+            .deserialize_current()
+            .map_err(|e| SofError::Backend(format!("peek_page_bound decode: {e}")))?;
+        let id = doc
+            .get_str("id")
+            .map_err(|e| SofError::Backend(format!("peek_page_bound missing id: {e}")))?;
+        through = Some(id.to_owned());
+        count += 1;
+    }
+
+    Ok(PageBound {
+        count,
+        through,
+        has_more,
+    })
 }
 
 /// SQL-on-FHIR runner that compiles ViewDefinitions to MongoDB aggregation
@@ -60,6 +299,9 @@ pub struct MongoInDbRunner {
     /// runner (the backend wires the in-process engine over a scan of the
     /// same collection) instead of failing as uncompilable.
     compartment_fallback: Option<Arc<dyn SofRunner>>,
+    /// Optional per-statement time limit installed by
+    /// [`SofRunner::with_statement_timeout`].
+    statement_timeout: Option<Duration>,
 }
 
 impl MongoInDbRunner {
@@ -70,6 +312,7 @@ impl MongoInDbRunner {
             config,
             topology_events: None,
             compartment_fallback: None,
+            statement_timeout: None,
         }
     }
 
@@ -108,17 +351,54 @@ impl SofRunner for MongoInDbRunner {
         "mongo-indb"
     }
 
+    fn with_statement_timeout(&self, budget: Duration) -> Option<Arc<dyn SofRunner>> {
+        let compartment_fallback = self.compartment_fallback.as_ref().map(|runner| {
+            runner
+                .with_statement_timeout(budget)
+                .unwrap_or_else(|| Arc::clone(runner))
+        });
+        Some(Arc::new(Self {
+            client: Arc::clone(&self.client),
+            config: self.config.clone(),
+            topology_events: self.topology_events.clone(),
+            compartment_fallback,
+            statement_timeout: Some(budget),
+        }))
+    }
+
+    fn supports_slices(&self) -> bool {
+        true
+    }
+
+    fn max_slice_page(&self, view_definition: &serde_json::Value) -> Option<usize> {
+        view_has_union_all(view_definition).then_some(MONGO_UNION_MAX_SLICE_PAGE)
+    }
+
+    async fn peek_page_bound(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        after: &str,
+        max: usize,
+    ) -> Result<PageBound, SofError> {
+        let collection = self.resources().await?;
+        mongo_peek_page_bound(
+            &collection,
+            tenant,
+            resource_type,
+            after,
+            max,
+            self.statement_timeout,
+        )
+        .await
+    }
+
     async fn run_view(
         &self,
         tenant: &TenantContext,
         view_definition: serde_json::Value,
         filters: ViewFilters,
     ) -> Result<RowStream, SofError> {
-        if filters.slice.is_some() {
-            return Err(SofError::Uncompilable {
-                reason: "slice peeks are not supported by the MongoDB runner".to_string(),
-            });
-        }
         if !filters.patient.is_empty() || !filters.group.is_empty() {
             // Compartment filtering has no pipeline form yet: hand the run to
             // the fallback runner when the backend wired one.
@@ -145,54 +425,66 @@ impl SofRunner for MongoInDbRunner {
             filters.fhir_version.unwrap_or(self.config.fhir_version),
         )?;
 
+        if let Some(ViewSlice::Range { after, through }) = &filters.slice
+            && (after == through || through.is_empty())
+        {
+            return Ok(Box::pin(futures::stream::empty()));
+        }
+
         debug!(
             runner = "mongo-indb",
             tenant = %tenant.tenant_id(),
             "executing compiled ViewDefinition"
         );
 
-        // Leading tenant (and optional `since`) predicate, prepended to the
-        // compiled pipeline. Kept first so the `tenant_id + resource_type +
-        // is_deleted` index can serve the scan.
-        let mut tenant_match = doc! { "tenant_id": tenant.tenant_id().to_string() };
-        if let Some(since) = filters.since {
-            tenant_match.insert(
-                "last_updated",
-                doc! { "$gte": BsonDateTime::from_millis(since.timestamp_millis()) },
-            );
-        }
-        // A version-restricted run (#2254) reads only resources stored under
-        // that version. The compiled pipeline is one scan (its unionAll
-        // branches are `$facet` sub-pipelines over the matched documents), so
-        // this leading `$match` covers every branch.
-        if let Some(version) = filters.fhir_version {
-            tenant_match.insert("fhir_version", version.as_mime_param());
-        }
-
-        let mut pipeline: Vec<Document> = Vec::with_capacity(compiled.pipeline.len() + 2);
-        pipeline.push(doc! { "$match": tenant_match });
-        pipeline.extend(compiled.pipeline);
-        if let Some(limit) = filters.limit {
-            pipeline.push(doc! { "$limit": limit as i64 });
-        }
+        let is_sliced = filters.slice.is_some();
+        let pipeline =
+            build_mongo_pipeline(compiled.pipeline, tenant.tenant_id().as_str(), &filters);
 
         let collection = self.resources().await?;
         let (tx, rx) = row_batch_channel();
         let guard_tx = tx.clone();
 
         let batch_size = self.config.sof_cursor_batch_size;
+        let statement_timeout = self.statement_timeout;
         let producer = tokio::spawn(async move {
             let mut batcher = RowBatcher::new(tx);
-            let mut cursor = match collection
-                .aggregate(pipeline)
-                .batch_size(batch_size)
-                .with_type::<ViewRow>()
-                .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    batcher.error(pipeline_error("aggregate failed", e)).await;
-                    return;
+            let deadline = statement_timeout.map(|b| Instant::now() + b);
+            let mut hint_name = is_sliced.then_some(RESOURCES_LIVENESS_INDEX);
+            let mut cursor = loop {
+                let mut op = collection
+                    .aggregate(pipeline.clone())
+                    .batch_size(batch_size)
+                    .with_type::<ViewRow>();
+                if let Some(name) = hint_name {
+                    op = op.hint(Hint::Name(name.to_owned()));
+                }
+                match remaining_mongo_budget(deadline, "aggregate failed") {
+                    Ok(Some(rem)) => op = op.max_time(rem),
+                    Ok(None) => {}
+                    Err(e) => {
+                        batcher.error(e).await;
+                        return;
+                    }
+                }
+                match op.await {
+                    Ok(c) => break c,
+                    Err(e)
+                        if hint_name == Some(RESOURCES_LIVENESS_INDEX)
+                            && is_mongo_hint_rejected(&e) =>
+                    {
+                        warn!(
+                            error = %e,
+                            hint = RESOURCES_LIVENESS_INDEX,
+                            fallback = RESOURCES_IDENTITY_INDEX,
+                            "Liveness index missing for sliced aggregate; falling back to identity index"
+                        );
+                        hint_name = Some(RESOURCES_IDENTITY_INDEX);
+                    }
+                    Err(e) => {
+                        batcher.error(pipeline_error("aggregate failed", e)).await;
+                        return;
+                    }
                 }
             };
 
@@ -315,5 +607,157 @@ mod tests {
         let row = doc! { "v": "1.5".parse::<Decimal128>().unwrap() };
         assert!(bson::from_slice::<ViewRow>(&bson::to_vec(&row).unwrap()).is_err());
         assert!(bson::from_bson::<ViewRow>(Bson::Document(row)).is_err());
+    }
+
+    #[cfg(feature = "R4")]
+    #[test]
+    fn sliced_pipeline_merges_stage0_match_and_sorts_by_id() {
+        use super::*;
+        use crate::sof::compiler::compile_view_definition_mongo;
+        use helios_fhir::FhirVersion;
+        use serde_json::json;
+
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+        let compiled = compile_view_definition_mongo(&view, FhirVersion::R4).unwrap();
+        let filters = ViewFilters {
+            slice: Some(ViewSlice::Range {
+                after: "p01".to_string(),
+                through: "p10".to_string(),
+            }),
+            limit: Some(50),
+            fhir_version: Some(FhirVersion::R4),
+            ..Default::default()
+        };
+
+        let pipeline = build_mongo_pipeline(compiled.pipeline, "tenant-a", &filters);
+        let stage0 = pipeline[0].get_document("$match").expect("stage 0 $match");
+        assert_eq!(stage0.get_str("tenant_id").unwrap(), "tenant-a");
+        assert_eq!(stage0.get_str("resource_type").unwrap(), "Patient");
+        assert!(!stage0.get_bool("is_deleted").unwrap());
+        assert_eq!(stage0.get_str("fhir_version").unwrap(), "4.0");
+        assert_eq!(
+            stage0.get_document("id").unwrap(),
+            &doc! { "$gt": "p01", "$lte": "p10" }
+        );
+
+        assert_eq!(pipeline[1], doc! { "$sort": { "id": 1 } });
+        assert_eq!(pipeline.last().unwrap(), &doc! { "$limit": 50_i64 });
+    }
+
+    #[cfg(feature = "R4")]
+    #[test]
+    fn sliced_first_page_uses_lte_only_and_caps_each_facet_branch() {
+        use super::*;
+        use crate::sof::compiler::compile_view_definition_mongo;
+        use helios_fhir::FhirVersion;
+        use serde_json::json;
+
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{
+                "unionAll": [
+                    {"column": [{"name": "id", "path": "id"}, {"name": "src", "path": "'a'"}]},
+                    {"column": [{"name": "id", "path": "id"}, {"name": "src", "path": "'b'"}]}
+                ]
+            }]
+        });
+        assert!(view_has_union_all(&view));
+
+        let compiled = compile_view_definition_mongo(&view, FhirVersion::R4).unwrap();
+        let filters = ViewFilters {
+            slice: Some(ViewSlice::Range {
+                after: String::new(),
+                through: "p99".to_string(),
+            }),
+            limit: Some(25),
+            ..Default::default()
+        };
+        let pipeline = build_mongo_pipeline(compiled.pipeline, "t1", &filters);
+        let stage0 = pipeline[0].get_document("$match").unwrap();
+        assert_eq!(stage0.get_document("id").unwrap(), &doc! { "$lte": "p99" });
+        assert_eq!(pipeline[1], doc! { "$sort": { "id": 1 } });
+
+        let facet = pipeline[2]
+            .get_document("$facet")
+            .expect("stage 2 should be $facet");
+        assert_eq!(facet.len(), 2);
+        for (_, branch) in facet {
+            let stages = branch.as_array().expect("branch pipeline array");
+            assert_eq!(
+                stages.last().unwrap(),
+                &Bson::Document(doc! { "$limit": 25_i64 }),
+                "every $facet branch must end with $limit"
+            );
+        }
+        assert_eq!(pipeline.last().unwrap(), &doc! { "$limit": 25_i64 });
+    }
+
+    #[test]
+    fn max_slice_page_caps_union_views_at_1024() {
+        use super::*;
+        use serde_json::json;
+
+        let flat = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+        let union_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{
+                "unionAll": [
+                    {"column": [{"name": "id", "path": "id"}]}
+                ]
+            }]
+        });
+        assert!(!view_has_union_all(&flat));
+        assert!(view_has_union_all(&union_view));
+
+        let runner = MongoInDbRunner::new(Arc::new(OnceCell::new()), MongoBackendConfig::default());
+        assert_eq!(runner.max_slice_page(&flat), None);
+        assert_eq!(
+            runner.max_slice_page(&union_view),
+            Some(MONGO_UNION_MAX_SLICE_PAGE)
+        );
+    }
+
+    #[test]
+    fn server_timeout_codes_map_to_sof_timeout_and_hint_rejection_detected() {
+        use super::*;
+
+        for (code, code_name) in [(50, "MaxTimeMSExpired"), (262, "ExceededTimeLimit")] {
+            let cmd: mongodb::error::CommandError = bson::from_document(doc! {
+                "code": code,
+                "codeName": code_name,
+                "errmsg": "operation exceeded time limit",
+            })
+            .unwrap();
+            let err: mongodb::error::Error = mongodb::error::ErrorKind::Command(cmd).into();
+            assert!(is_mongo_timeout_error(&err));
+            assert!(matches!(
+                pipeline_error("aggregate", err),
+                SofError::Timeout(_)
+            ));
+        }
+
+        let hint_cmd: mongodb::error::CommandError = bson::from_document(doc! {
+            "code": 2,
+            "codeName": "BadValue",
+            "errmsg": "error processing query: hint provided does not correspond to an existing index",
+        })
+        .unwrap();
+        let hint_err: mongodb::error::Error = mongodb::error::ErrorKind::Command(hint_cmd).into();
+        assert!(is_mongo_hint_rejected(&hint_err));
+        assert!(!is_mongo_timeout_error(&hint_err));
     }
 }

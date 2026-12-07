@@ -3084,6 +3084,380 @@ impl crate::sof::in_process::ResourceScan for S3Backend {
         }
         Ok(out)
     }
+
+    fn supports_slices(&self) -> bool {
+        true
+    }
+
+    async fn page_bound(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        after: &str,
+        max: usize,
+        budget: Option<std::time::Duration>,
+    ) -> Result<crate::core::sof_runner::PageBound, crate::core::sof_runner::SofError> {
+        use crate::core::sof_runner::{PageBound, SofError};
+
+        let deadline = budget.map(|b| std::time::Instant::now() + b);
+        let location = s3_await_budget(self.resource_location(tenant), deadline, "peek_page_bound")
+            .await?
+            .map_err(SofError::from_storage)?;
+
+        let type_prefix = location.keyspace.resource_type_prefix(resource_type);
+        let parents = self
+            .slice_parent_prefixes(
+                &location.bucket,
+                &type_prefix,
+                location.keyspace.layout(),
+                after,
+                None,
+                deadline,
+                "peek_page_bound",
+            )
+            .await?;
+
+        let probe_target = max.saturating_add(1);
+        let mut collected: Vec<String> = Vec::with_capacity(probe_target.min(1024));
+
+        for (parent_prefix, mut start_after) in parents {
+            loop {
+                let need = probe_target.saturating_sub(collected.len());
+                if need == 0 {
+                    break;
+                }
+                let max_keys = i32::try_from(need.min(1000)).unwrap_or(1000);
+                let page = s3_await_budget(
+                    self.client.list_common_prefixes_page(
+                        &location.bucket,
+                        &parent_prefix,
+                        "/",
+                        start_after.as_deref(),
+                        Some(max_keys),
+                    ),
+                    deadline,
+                    "peek_page_bound",
+                )
+                .await?
+                .map_err(|e| SofError::from_storage(self.map_client_error(e)))?;
+
+                for dir in &page.common_prefixes {
+                    if !after.is_empty() && dir.as_str() <= after {
+                        continue;
+                    }
+                    collected.push(dir.clone());
+                    if collected.len() >= probe_target {
+                        break;
+                    }
+                }
+                if collected.len() >= probe_target {
+                    break;
+                }
+                match last_page_entry(&page).map(start_after_entry) {
+                    Some(next) if page.is_truncated => start_after = Some(next),
+                    _ => break,
+                }
+            }
+            if collected.len() >= probe_target {
+                break;
+            }
+        }
+
+        let count = collected.len().min(max);
+        let through = if count > 0 {
+            Some(collected[count - 1].clone())
+        } else {
+            None
+        };
+        let has_more = collected.len() > max;
+
+        Ok(PageBound {
+            count,
+            through,
+            has_more,
+        })
+    }
+
+    async fn scan_range(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        version: Option<FhirVersion>,
+        after: &str,
+        through: &str,
+        budget: Option<std::time::Duration>,
+    ) -> Result<crate::sof::in_process::ResourceStream, crate::core::sof_runner::SofError> {
+        use crate::core::sof_runner::SofError;
+        use futures::stream::{self, StreamExt};
+        use std::collections::VecDeque;
+
+        if after == through || through.is_empty() || (!after.is_empty() && after >= through) {
+            return Ok(Box::pin(stream::empty()));
+        }
+
+        let deadline = budget.map(|b| std::time::Instant::now() + b);
+        let location = s3_await_budget(self.resource_location(tenant), deadline, "scan_range")
+            .await?
+            .map_err(SofError::from_storage)?;
+
+        let type_prefix = location.keyspace.resource_type_prefix(resource_type);
+        let parents: VecDeque<(String, Option<String>)> = self
+            .slice_parent_prefixes(
+                &location.bucket,
+                &type_prefix,
+                location.keyspace.layout(),
+                after,
+                Some(through),
+                deadline,
+                "scan_range",
+            )
+            .await?
+            .into();
+
+        let bucket = location.bucket;
+        let list_backend = self.clone();
+        let list_bucket = bucket.clone();
+        let after_owned = after.to_string();
+        let through_owned = through.to_string();
+
+        // Stream resource directories in `(after, through]` one delimited LIST
+        // page at a time so `_history/` keys never consume pages and stopping
+        // early stops listing too.
+        let keys = stream::unfold(parents, move |mut queue| {
+            let backend = list_backend.clone();
+            let bucket = list_bucket.clone();
+            let after = after_owned.clone();
+            let through = through_owned.clone();
+            async move {
+                let (parent_prefix, start_after) = queue.pop_front()?;
+                let page_res = s3_await_budget(
+                    backend.client.list_common_prefixes_page(
+                        &bucket,
+                        &parent_prefix,
+                        "/",
+                        start_after.as_deref(),
+                        Some(1000),
+                    ),
+                    deadline,
+                    "scan_range",
+                )
+                .await;
+
+                let page = match page_res {
+                    Ok(Ok(page)) => page,
+                    Ok(Err(e)) => {
+                        let err = SofError::from_storage(backend.map_client_error(e));
+                        return Some((stream::iter(vec![Err(err)]), VecDeque::new()));
+                    }
+                    Err(timeout_err) => {
+                        return Some((stream::iter(vec![Err(timeout_err)]), VecDeque::new()));
+                    }
+                };
+
+                let mut batch: Vec<Result<String, SofError>> =
+                    Vec::with_capacity(page.common_prefixes.len());
+                let mut passed_through = false;
+                for dir in &page.common_prefixes {
+                    if !after.is_empty() && dir.as_str() <= after.as_str() {
+                        continue;
+                    }
+                    if dir.as_str() > through.as_str() {
+                        passed_through = true;
+                        break;
+                    }
+                    batch.push(Ok(format!("{dir}current.json")));
+                }
+
+                if passed_through {
+                    queue.clear();
+                } else if page.is_truncated
+                    && let Some(next) = last_page_entry(&page).map(start_after_entry)
+                {
+                    queue.push_front((parent_prefix, Some(next)));
+                }
+
+                Some((stream::iter(batch), queue))
+            }
+        })
+        .flatten();
+
+        let backend = self.clone();
+        let concurrency = self.scan_concurrency();
+
+        // Ordered `.buffered(concurrency)` preserves deterministic S3 key order
+        // across every page.
+        let scan_stream = keys
+            .map(move |key_res| {
+                let backend = backend.clone();
+                let bucket = bucket.clone();
+                async move {
+                    let key = key_res?;
+                    let read = s3_await_budget(
+                        backend.get_json_object_limited::<StoredResource>(&bucket, &key),
+                        deadline,
+                        "scan_range",
+                    )
+                    .await?
+                    .map_err(SofError::from_storage)?;
+                    Ok(read.map(|(resource, _meta)| resource))
+                }
+            })
+            .buffered(concurrency)
+            .filter_map(move |result| async move {
+                match result {
+                    Err(e) => Some(Err(e)),
+                    Ok(None) => None,
+                    Ok(Some(resource)) if resource.is_deleted() => None,
+                    Ok(Some(resource)) if version.is_some_and(|v| v != resource.fhir_version()) => {
+                        None
+                    }
+                    Ok(Some(resource)) => Some(Ok(resource.into_content_with_meta())),
+                }
+            });
+
+        Ok(Box::pin(scan_stream))
+    }
+}
+
+/// Awaits `fut` within the remaining time until `deadline`, returning
+/// [`SofError::Timeout`] if `deadline` has elapsed before or during the call.
+async fn s3_await_budget<F, T>(
+    fut: F,
+    deadline: Option<std::time::Instant>,
+    context: &str,
+) -> Result<T, crate::core::sof_runner::SofError>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(deadline) = deadline else {
+        return Ok(fut.await);
+    };
+    let rem = match deadline.checked_duration_since(std::time::Instant::now()) {
+        Some(r) if !r.is_zero() => r,
+        _ => {
+            return Err(crate::core::sof_runner::SofError::Timeout(format!(
+                "s3 {context} timed out"
+            )));
+        }
+    };
+    tokio::time::timeout(rem, fut)
+        .await
+        .map_err(|_| crate::core::sof_runner::SofError::Timeout(format!("s3 {context} timed out")))
+}
+
+/// Extracts the V2 shard prefix (`"{type_prefix}{h2}/"`) containing `cursor`,
+/// or `None` when `cursor` does not lie under `type_prefix`.
+fn v2_shard_prefix_of(type_prefix: &str, cursor: &str) -> Option<String> {
+    let rest = cursor.strip_prefix(type_prefix)?;
+    let slash = rest.find('/')?;
+    Some(format!("{type_prefix}{}", &rest[..=slash]))
+}
+
+impl S3Backend {
+    /// Returns the ordered `(parent_prefix, initial_start_after)` list to walk
+    /// when enumerating resource directories for a slice `(after, through]`.
+    ///
+    /// - For V1, the single parent is `type_prefix`.
+    /// - For V2, active shard prefixes (`{type_prefix}{h2}/`, at most 256) are
+    ///   discovered in one delimited LIST and filtered to shards overlapping
+    ///   `(after, through]`.
+    #[allow(clippy::too_many_arguments)]
+    async fn slice_parent_prefixes(
+        &self,
+        bucket: &str,
+        type_prefix: &str,
+        layout: KeyspaceLayout,
+        after: &str,
+        through: Option<&str>,
+        deadline: Option<std::time::Instant>,
+        context: &str,
+    ) -> Result<Vec<(String, Option<String>)>, crate::core::sof_runner::SofError> {
+        use crate::core::sof_runner::SofError;
+
+        match layout {
+            KeyspaceLayout::V1 => {
+                let start_after = if after.is_empty() {
+                    None
+                } else {
+                    Some(start_after_entry(after))
+                };
+                Ok(vec![(type_prefix.to_string(), start_after)])
+            }
+            KeyspaceLayout::V2 => {
+                // Discover active shards under `type_prefix` via delimited LIST.
+                // There are at most 256 hex shards (`00`..`ff`), so this finishes
+                // in a single LIST call in practice.
+                let mut shards = Vec::new();
+                let mut list_start: Option<String> = None;
+                loop {
+                    let page = s3_await_budget(
+                        self.client.list_common_prefixes_page(
+                            bucket,
+                            type_prefix,
+                            "/",
+                            list_start.as_deref(),
+                            Some(1000),
+                        ),
+                        deadline,
+                        context,
+                    )
+                    .await?
+                    .map_err(|e| SofError::from_storage(self.map_client_error(e)))?;
+
+                    shards.extend(page.common_prefixes.iter().cloned());
+                    match last_page_entry(&page).map(start_after_entry) {
+                        Some(next) if page.is_truncated => list_start = Some(next),
+                        _ => break,
+                    }
+                }
+
+                let after_shard = if after.is_empty() {
+                    None
+                } else if let Some(s) = v2_shard_prefix_of(type_prefix, after) {
+                    Some(s)
+                } else if after < type_prefix {
+                    None
+                } else {
+                    // `after` is past every key under `type_prefix`.
+                    return Ok(Vec::new());
+                };
+
+                let through_shard = match through {
+                    None => None,
+                    Some(t) => {
+                        if let Some(s) = v2_shard_prefix_of(type_prefix, t) {
+                            Some(s)
+                        } else if t < type_prefix {
+                            return Ok(Vec::new());
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                let mut parents = Vec::new();
+                for shard in shards {
+                    if let Some(a) = &after_shard
+                        && shard.as_str() < a.as_str()
+                    {
+                        continue;
+                    }
+                    if let Some(t) = &through_shard
+                        && shard.as_str() > t.as_str()
+                    {
+                        break;
+                    }
+                    let init_start = if after_shard.as_deref() == Some(shard.as_str()) {
+                        Some(start_after_entry(after))
+                    } else {
+                        None
+                    };
+                    parents.push((shard, init_start));
+                }
+                Ok(parents)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
