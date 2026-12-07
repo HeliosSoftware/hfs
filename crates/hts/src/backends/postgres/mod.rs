@@ -407,6 +407,36 @@ impl PostgresTerminologyBackend {
         Ok(rebuilt)
     }
 
+    /// Report the CodeSystem, ValueSet and ConceptMap rows that still have no
+    /// `authority_rank` (see [`crate::backends::UnrankedContent`]).
+    pub async fn unranked_content(&self) -> Result<crate::backends::UnrankedContent, HtsError> {
+        use crate::backends::{UNRANKED_COUNTS_SQL, UNRANKED_SAMPLE_SQL, UnrankedContent};
+
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
+        let counts = client
+            .query_one(UNRANKED_COUNTS_SQL, &[])
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+        let mut unranked = UnrankedContent {
+            code_systems: counts.get(0),
+            value_sets: counts.get(1),
+            concept_maps: counts.get(2),
+            sample_urls: Vec::new(),
+        };
+        if !unranked.is_empty() {
+            let rows = client
+                .query(UNRANKED_SAMPLE_SQL, &[])
+                .await
+                .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+            unranked.sample_urls = rows.iter().map(|row| row.get(0)).collect();
+        }
+        Ok(unranked)
+    }
+
     /// Lifts the statement timeout from imports and closure rebuilds for as
     /// long as the returned guard lives.
     ///
