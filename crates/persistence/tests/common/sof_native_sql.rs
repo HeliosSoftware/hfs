@@ -453,6 +453,49 @@ async fn the_result_is_capped_not_refused(runner: &Arc<dyn SofRunner>, main: &Te
         objects(&result),
         vec![json!({"id": "o1"}), json!({"id": "o2"})]
     );
+
+    // PostgreSQL applies the cap as a `LIMIT` around the statement, so the
+    // statement may be planned in parallel. The statement's own order, its own
+    // `LIMIT`/`OFFSET`, a top-level `WITH` and repeated column names all
+    // survive the cap, on every backend.
+    let capped = |sql: &str, max_rows: usize| {
+        let mut q = query(standard_relations(), sql);
+        q.max_rows = max_rows;
+        q
+    };
+    let ids = |result: &QueryResult| -> Vec<Value> {
+        result
+            .rows
+            .iter()
+            .map(|row| row[0].clone().unwrap_or(Value::Null))
+            .collect()
+    };
+    let result = run(runner, main, capped("SELECT id FROM o ORDER BY id DESC", 2)).await;
+    assert_eq!(ids(&result), vec![json!("o5"), json!("o4")]);
+    let result = run(
+        runner,
+        main,
+        capped("SELECT id FROM o ORDER BY id LIMIT 1 OFFSET 1", 100),
+    )
+    .await;
+    assert_eq!(ids(&result), vec![json!("o2")]);
+    let result = run(
+        runner,
+        main,
+        capped(
+            "WITH f AS (SELECT id, code FROM o WHERE code = '8302-2') \
+             SELECT a.id, b.id, a.code FROM f a JOIN f b ON a.id = b.id ORDER BY 1 DESC",
+            100,
+        ),
+    )
+    .await;
+    assert_eq!(result.columns, vec!["id", "id", "code"]);
+    assert_eq!(
+        ids(&result),
+        vec![json!("o5"), json!("o3"), json!("o2"), json!("o1")]
+    );
+    let result = run(runner, main, capped("SELECT id FROM o", 0)).await;
+    assert!(result.rows.is_empty(), "{:?}", objects(&result));
 }
 
 async fn stored_tables_and_unsafe_sql_are_refused(
