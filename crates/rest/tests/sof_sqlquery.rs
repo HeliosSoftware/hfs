@@ -2110,12 +2110,19 @@ mod sof_sqlquery_tests {
             json!({"resourceType": "Parameters"})
         );
 
-        // Parquet returns a valid 0-row Parquet file carrying both columns.
+        // Parquet returns a valid 0-row Parquet file preserving both declared
+        // ViewDefinition column types and undeclared computed column types.
+        let parquet_lib = library_with_canonical_vd(
+            "SELECT patient_id, active, COUNT(*) AS n FROM t GROUP BY patient_id, active ORDER BY patient_id",
+            &vd_url,
+            "t",
+            vec![],
+        );
         let parquet_body = json!({
             "resourceType": "Parameters",
             "parameter": [
                 {"name": "_format", "valueCode": "parquet"},
-                {"name": "subjectResource", "resource": lib},
+                {"name": "subjectResource", "resource": parquet_lib},
                 {"name": "_limit", "valueInteger": 0}
             ]
         });
@@ -2130,14 +2137,26 @@ mod sof_sqlquery_tests {
             .await;
         parquet_resp.assert_status(StatusCode::OK);
         use arrow::array::RecordBatchReader as _;
+        use arrow::datatypes::DataType;
         let bytes = bytes::Bytes::from(parquet_resp.as_bytes().to_vec());
         let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
             .expect("valid parquet")
             .build()
             .expect("parquet reader");
         let schema = reader.schema();
-        let col_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-        assert_eq!(col_names, vec!["patient_id", "family"]);
+        let fields: Vec<(&str, &DataType)> = schema
+            .fields()
+            .iter()
+            .map(|f| (f.name().as_str(), f.data_type()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("patient_id", &DataType::Utf8),
+                ("active", &DataType::Boolean),
+                ("n", &DataType::Utf8),
+            ]
+        );
         let total_rows: usize = reader.map(|b| b.expect("batch").num_rows()).sum();
         assert_eq!(total_rows, 0);
     }

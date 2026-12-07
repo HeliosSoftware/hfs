@@ -3479,11 +3479,6 @@ mod tests {
         assert!(matches!(err, SqlQueryError::MalformedLibrary(_)), "{err:?}");
     }
 
-    // ------------------------------------------------------------------
-    // Phase 2 — `ExecLimits.max_rows` reaches both native and embedded
-    // execution paths, including `max_rows = 0`.
-    // ------------------------------------------------------------------
-
     #[derive(Default)]
     struct RecordingNativeRunner {
         seen_max_rows: std::sync::Mutex<Vec<usize>>,

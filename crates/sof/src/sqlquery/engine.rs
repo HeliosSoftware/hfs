@@ -1607,11 +1607,13 @@ mod tests {
         assert_eq!(result.columns, vec!["n", "next_n"]);
         assert!(result.rows.is_empty());
 
-        // An unbounded recursive CTE proves max_rows = 0 does not step even once,
-        // and max_rows = 3 stops right after the third row without stepping a fourth.
+        // Each query fails with a malformed-JSON error on the exact row just
+        // past `max_rows` (row 1 for `max_rows = 0`, row 4 for `max_rows = 3`),
+        // proving `read_query_result` never steps past the cap.
         let zero = engine
             .execute_select(
-                "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) SELECT i FROM r",
+                "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) \
+                 SELECT CASE WHEN i = 1 THEN json('invalid') ELSE i END AS i FROM r",
                 &[],
                 0,
             )
@@ -1621,7 +1623,8 @@ mod tests {
 
         let three = engine
             .execute_select(
-                "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) SELECT i FROM r",
+                "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) \
+                 SELECT CASE WHEN i = 4 THEN json('invalid') ELSE i END AS i FROM r",
                 &[],
                 3,
             )
