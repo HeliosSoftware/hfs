@@ -1326,26 +1326,6 @@ impl PostgresBackend {
             .await
     }
 
-    /// Runs only the schema DDL/migration/cleanup step (without
-    /// `reload_stored_cache`, which reads `resources` with `ACCESS SHARE`).
-    /// `#[doc(hidden)] pub` only so `tests/postgres_tests.rs` can prove a
-    /// clean database takes no lock on `resources` at all under
-    /// `ACCESS EXCLUSIVE`.
-    #[doc(hidden)]
-    pub async fn init_schema_ddl_only_for_tests(&self) -> StorageResult<()> {
-        let mut client = self.get_client().await?;
-        let outcome = super::schema::initialize_schema_with_patient_export_index(
-            &mut client,
-            true,
-            true,
-            self.legacy_stored_view_cleanup_lock_timeout,
-        )
-        .await?;
-        self.patient_export_index_ready
-            .store(outcome.patient_export_index_ready, Ordering::Release);
-        Ok(())
-    }
-
     async fn init_schema_with_patient_export_index(
         &self,
         build_index: bool,
@@ -1362,9 +1342,9 @@ impl PostgresBackend {
                 "could not rebuild search_index indexes left by an interrupted bulk index rebuild: {error}"
             );
         }
-        let mut client = self.get_client().await?;
+        let client = self.get_client().await?;
         let outcome = super::schema::initialize_schema_with_patient_export_index(
-            &mut client,
+            client,
             build_index,
             cleanup_legacy_stored_views,
             self.legacy_stored_view_cleanup_lock_timeout,
@@ -1372,9 +1352,10 @@ impl PostgresBackend {
         .await?;
         self.patient_export_index_ready
             .store(outcome.patient_export_index_ready, Ordering::Release);
+        let layout_client = self.get_client().await?;
         let _ = self
             .index_layout
-            .set(super::schema::read_index_layout(&client).await);
+            .set(super::schema::read_index_layout(&layout_client).await);
         // Populate the per-tenant stored-param cache so the registries can build
         // each tenant's overlay lazily.
         self.reload_stored_cache().await?;

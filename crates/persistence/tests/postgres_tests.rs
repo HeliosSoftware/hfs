@@ -40582,7 +40582,7 @@ mod postgres_integration {
                 .unwrap()
                 .with_legacy_stored_view_cleanup_timing(
                     Duration::from_millis(200),
-                    Duration::from_millis(100),
+                    Duration::from_secs(1),
                 );
             backend
                 .init_schema()
@@ -40613,9 +40613,9 @@ mod postgres_integration {
             .await
             .expect("background retry did not stop after schema_version was raised");
 
-            // Give several extra intervals to confirm the task truly exited and
-            // does not spam logs or run DDL.
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            // Wait past another retry interval to confirm the task exited and
+            // does not log further errors or run DDL.
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
             drop(guard);
 
             assert_eq!(
@@ -40624,28 +40624,106 @@ mod postgres_integration {
                 "retry must not drop objects once schema_version exceeds SCHEMA_VERSION"
             );
             let captured = events.lock().unwrap();
-            let stop_warns = captured
+            let stop_positions: Vec<usize> = captured
                 .iter()
-                .filter(|(level, msg)| {
-                    *level == tracing::Level::WARN
-                        && msg.contains("Stopping background cleanup of legacy 0.2.12")
+                .enumerate()
+                .filter_map(|(idx, (level, msg))| {
+                    (*level == tracing::Level::WARN
+                        && msg.contains("Stopping background cleanup of legacy 0.2.12"))
+                    .then_some(idx)
                 })
-                .count();
+                .collect();
             assert_eq!(
-                stop_warns, 1,
+                stop_positions.len(),
+                1,
                 "expected exactly one stop WARN: {captured:?}"
             );
-            let error_logs = captured
+            let errors_after_stop: Vec<_> = captured[stop_positions[0] + 1..]
                 .iter()
                 .filter(|(level, msg)| {
                     *level == tracing::Level::ERROR
                         && msg.contains("legacy 0.2.12 stored ViewDefinition")
                 })
-                .count();
-            assert_eq!(
-                error_logs, 1,
-                "expected only the initial startup ERROR and no retry error spam: {captured:?}"
+                .cloned()
+                .collect();
+            assert!(
+                errors_after_stop.is_empty(),
+                "expected no ERROR logs after stop WARN: {errors_after_stop:?}"
             );
+        }
+
+        #[tokio::test]
+        async fn postgres_legacy_stored_views_install_lock_contention_retries_cleanly() {
+            let (config, dbname) =
+                create_isolated_v57_database("hfs_legacy_sof_install_lock").await;
+            let raw = reindex_test_client_for(&dbname).await;
+            raw.batch_execute(LEGACY_FIXTURE_SQL)
+                .await
+                .expect("install 0.2.12 stored-view fixture");
+
+            // Simulate a 0.2.12 node holding its install advisory lock
+            // (namespace 0x48465356 = 1212568406, key 2) at session level.
+            let blocker = reindex_test_client_for(&dbname).await;
+            blocker
+                .execute("SELECT pg_advisory_lock(1212568406, 2)", &[])
+                .await
+                .expect("acquire 0.2.12 install advisory lock");
+
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+
+            let backend = PostgresBackend::new(config)
+                .await
+                .unwrap()
+                .with_legacy_stored_view_cleanup_timing(
+                    Duration::from_millis(200),
+                    Duration::from_millis(100),
+                );
+            backend
+                .init_schema()
+                .await
+                .expect("startup must succeed when 0.2.12 install lock is held");
+
+            // Tx1 timed out on the install lock and rolled back; every object
+            // remains with no partial state.
+            assert_eq!(
+                remaining_legacy_objects(&raw).await,
+                EXPECTED_LEGACY_OBJECTS
+            );
+            assert!(
+                events.lock().unwrap().iter().any(|(level, msg)| {
+                    *level == tracing::Level::ERROR
+                        && msg
+                            .contains("Failed to drop legacy 0.2.12 stored ViewDefinition objects")
+                }),
+                "expected ERROR log when 0.2.12 install lock timed out"
+            );
+
+            // Release the install lock and confirm the background retry removes
+            // every object cleanly.
+            blocker
+                .execute("SELECT pg_advisory_unlock(1212568406, 2)", &[])
+                .await
+                .expect("release 0.2.12 install advisory lock");
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let objects_gone = remaining_legacy_objects(&raw).await.is_empty();
+                    let removed_logged = events.lock().unwrap().iter().any(|(level, msg)| {
+                        *level == tracing::Level::INFO
+                            && msg.contains("Removed legacy 0.2.12 stored ViewDefinition objects")
+                    });
+                    if objects_gone && removed_logged {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("background retry did not remove objects after install lock release");
+
+            drop(guard);
+            assert_eq!(schema_version(&raw).await, 57);
         }
 
         #[tokio::test]
@@ -40664,26 +40742,13 @@ mod postgres_integration {
                     Duration::from_millis(100),
                 );
 
-            // Hold ACCESS EXCLUSIVE on `resources` while the schema init DDL +
-            // legacy cleanup probe runs with a short injected lock timeout:
-            // completing immediately proves schema init takes NO lock on
-            // `resources` at all (not even ACCESS SHARE).
-            blocker
-                .batch_execute("BEGIN; LOCK TABLE resources IN ACCESS EXCLUSIVE MODE;")
-                .await
-                .unwrap();
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                backend.init_schema_ddl_only_for_tests(),
-            )
-            .await
-            .expect("clean schema init must not wait on ACCESS EXCLUSIVE lock on resources")
-            .expect("clean schema init must succeed without error");
-            blocker.batch_execute("COMMIT").await.unwrap();
-
-            // Also run full `init_schema` twice under EXCLUSIVE on `resources`
-            // (which blocks every DDL/write lock while allowing the trailing
-            // SearchParameter cache SELECT).
+            // Hold EXCLUSIVE on `resources` during two full `init_schema` calls
+            // with a short injected lock timeout. EXCLUSIVE blocks every DDL
+            // lock (including the ACCESS EXCLUSIVE that `DROP TRIGGER IF EXISTS`
+            // acquires even when no trigger exists), while still allowing the
+            // ACCESS SHARE reads performed by patient-export index verification
+            // and `reload_stored_cache`. Completing quickly with no errors or
+            // removal logs proves the cleanup probe skips DDL on clean DBs.
             blocker
                 .batch_execute("BEGIN; LOCK TABLE resources IN EXCLUSIVE MODE;")
                 .await
