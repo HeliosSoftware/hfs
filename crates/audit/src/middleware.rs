@@ -126,6 +126,8 @@ pub async fn audit_middleware(
     }
 
     let resource_id = extract_resource_id(&path);
+    let compartment_search =
+        matches!(method.as_str(), "GET" | "HEAD") && balp::is_compartment_search_path(&path);
     let query_params = request.uri().query().map(parse_query_params);
     let agent = request.extensions().get::<AuditAgent>().cloned();
     let tenant = AuditTenant::default();
@@ -172,10 +174,15 @@ pub async fn audit_middleware(
         .action(action)
         .outcome(outcome);
 
-    if let Some(rt) = &resource_type {
-        if let Some(rid) = &resource_id {
-            builder = builder.resource(rt, rid);
-        }
+    // A compartment search reads the target type, not the resource that names
+    // the compartment, so it records no resource entity.
+    let entity = if compartment_search {
+        None
+    } else {
+        resource_type.as_deref().zip(resource_id.as_deref())
+    };
+    if let Some((rt, rid)) = entity {
+        builder = builder.resource(rt, rid);
     }
     if let Some(pr) = patient_ref {
         builder = builder.patient(pr);

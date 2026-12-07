@@ -289,6 +289,16 @@ pub enum SubmitError {
         /// The per-tenant limit that was reached.
         limit: usize,
     },
+    /// The task has no owning subject, and tasks without one already hold the
+    /// controller's maximum number of jobs queued or running across all
+    /// tenants (`HFS_EXPORT_MAX_JOBS_ANONYMOUS`).
+    #[error(
+        "requests without authentication already have {limit} export jobs queued or running across all tenants, the most HFS_EXPORT_MAX_JOBS_ANONYMOUS allows; retry once one of them has finished"
+    )]
+    AnonymousJobLimit {
+        /// The server-wide limit that was reached.
+        limit: usize,
+    },
 }
 
 /// Trait for managing async export jobs.
@@ -312,7 +322,9 @@ pub trait ExportJobController: Send + Sync + 'static {
     ///
     /// Refuses the job with [`SubmitError::TenantJobLimit`] when the task's
     /// tenant already has the controller's maximum number of jobs queued or
-    /// running.
+    /// running, and with [`SubmitError::AnonymousJobLimit`] when the task has
+    /// no owning subject and such tasks already hold the controller's maximum
+    /// across all tenants.
     fn submit(&self, task: ExportTask) -> Result<JobId, SubmitError>;
 
     /// Returns the current [`JobStatus`] for the given job, or `None` if
@@ -325,6 +337,15 @@ pub trait ExportJobController: Send + Sync + 'static {
     /// with auth off; only a wildcard reader may reach such a job when auth is
     /// on.
     fn owner_subject(&self, tenant_id: &str, job_id: &str) -> Option<String> {
+        let _ = (tenant_id, job_id);
+        None
+    }
+
+    /// The resource types the subjects of `job_id` in `tenant_id` read, if
+    /// the job recorded them. `None` for an unknown job, another tenant's
+    /// job, or a job completed before the types were recorded; with auth on,
+    /// only a wildcard reader may read the output of such a job.
+    fn read_types(&self, tenant_id: &str, job_id: &str) -> Option<Vec<String>> {
         let _ = (tenant_id, job_id);
         None
     }

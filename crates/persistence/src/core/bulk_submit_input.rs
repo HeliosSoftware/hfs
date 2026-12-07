@@ -98,11 +98,13 @@ pub enum FileTokenError {
         /// Origin of the token endpoint that issued the token.
         token_origin: String,
     },
-    /// The Data Provider at `origin` is not mapped to the submission's
+    /// A URL at `origin` is not at a location mapped to the submission's
     /// tenant (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`), so HFS does not spend its
-    /// outbound client identity there on that tenant's behalf.
+    /// outbound client identity, or a token obtained with it, there on that
+    /// tenant's behalf.
     UnboundProvider {
-        /// The metadata URL or token endpoint, reduced to its origin.
+        /// The metadata URL, the token endpoint or the request's
+        /// destination, reduced to its origin.
         origin: String,
         /// The tenant the submission belongs to.
         tenant: String,
