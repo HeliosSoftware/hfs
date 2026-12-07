@@ -460,6 +460,8 @@ Stored-data runners on SQLite, PostgreSQL and S3 use `HFS_DEFAULT_FHIR_VERSION` 
 
 When SQLite or PostgreSQL cannot lower a computed iteration source, a direct ViewDefinition `$sql-run` returns `422`, including a NUL string literal inside a nested `extension()` or `where()` focus. It no longer substitutes an empty source. A non-path `forEach` source remains unsupported. A compilation failure inside a SQL Query or SQL View dependency is a `422` naming the view on SQLite and PostgreSQL; on MongoDB and S3 it currently surfaces as `500`, tracked in [#1864](https://github.com/HeliosSoftware/hfs/issues/1864).
 
+Where the SQL runs in SQLite (the primary database of a SQLite server, the embedded engine on MongoDB and S3), one statement is also bounded by fixed limits of the SQLite connection, set for that statement only: a string, BLOB or row of at most 128 MiB, a statement of at most 8 MiB, a `LIKE` or `GLOB` pattern of at most 1,024 bytes, and at most 128 `SELECT`s in one `UNION`, `INTERSECT` or `EXCEPT` chain. On a SQLite server the statement is the Library's SQL together with the SQL compiled for every ViewDefinition and SQL View it reaches, so the 8 MiB cover them all. A statement past a limit is a `422` carrying SQLite's message (`string or blob too big`, `statement too long`, `LIKE or GLOB pattern too complex`, `too many terms in compound SELECT`). They are not configurable and do not apply on PostgreSQL.
+
 These limits apply to SQL Query and SQL View subjects of `$sql-run` and `$sql-export`:
 
 | Variable | Default | Description |

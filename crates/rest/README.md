@@ -840,6 +840,24 @@ Fixed request limits (not configurable) bound the size of a request's inputs:
 Each is a `400` that names the limit. It is returned before the work it bounds
 (subject resolution, `patient`/`group` lookups, dependency fetches) starts.
 
+Where a SQL Query runs in SQLite (the primary database of a SQLite server, the
+embedded engine on MongoDB and S3), fixed limits of the SQLite connection also
+bound one statement, and are in force for that statement only:
+
+- a string, BLOB or row of at most 128 MiB (`SQLITE_LIMIT_LENGTH`);
+- a statement of at most 8 MiB (`SQLITE_LIMIT_SQL_LENGTH`); on a SQLite server
+  that is the Library's SQL together with the SQL compiled for every
+  ViewDefinition and SQL View it reaches;
+- a `LIKE` or `GLOB` pattern of at most 1,024 bytes
+  (`SQLITE_LIMIT_LIKE_PATTERN_LENGTH`);
+- at most 128 `SELECT`s in one `UNION`, `INTERSECT` or `EXCEPT` chain
+  (`SQLITE_LIMIT_COMPOUND_SELECT`).
+
+A statement past one is a `422` carrying SQLite's message. SQLite's other
+limits keep their defaults; the values and the reasons are documented on
+`MAX_SQL_VALUE_BYTES` in `crates/sof/src/sqlquery/engine.rs`. PostgreSQL is
+not affected.
+
 Cancelling a job (`DELETE` on the status URL) deletes its already-written
 partial shards immediately and stops the job. A job still waiting for an
 `HFS_EXPORT_MAX_CONCURRENCY` slot never starts. A running job stops at its next
