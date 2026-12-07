@@ -1186,6 +1186,13 @@ where
         router
     };
 
+    if config.sof_enabled && config.sof_peek_enabled && config.request_timeout < 2 {
+        tracing::warn!(
+            request_timeout = config.request_timeout,
+            "HFS_REQUEST_TIMEOUT is below 2 s; $sql-run Prefer: peek will not be applied"
+        );
+    }
+
     // Build middleware stack
     let service_builder = ServiceBuilder::new()
         // Method and path only: the default span logs the query string (#2149).
@@ -1640,6 +1647,11 @@ fn build_cors_layer(config: &ServerConfig) -> CorsLayer {
             .collect();
         cors = cors.allow_headers(headers);
     }
+
+    cors = cors.expose_headers([
+        crate::handlers::sof::peek::PREFERENCE_APPLIED_HEADER,
+        crate::handlers::sof::peek::X_HFS_PEEK_HEADER,
+    ]);
 
     cors
 }

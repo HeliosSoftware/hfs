@@ -1,0 +1,1088 @@
+//! `$sql-run` peek-by-slice support: RFC 7240 `Prefer` parsing, the adaptive
+//! id-page loop, and RFC 8941 `X-HFS-Peek` receipt serialization.
+//!
+//! A peek bounds what the backend reads rather than only what it returns: the
+//! handler walks live resource pages via [`SofRunner::peek_page_bound`] and
+//! runs the unchanged ViewDefinition over each page via [`ViewFilters::slice`]
+//! (`256`, `1024`, `4096`, … ×4) until it holds `_limit + 1` rows, reaches the
+//! resource cap `S`, exhausts the type, or runs out of its entry-anchored time
+//! budget (leaving a 250 ms reserve for formatting).
+
+use std::time::{Duration, Instant};
+
+use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
+use futures::StreamExt;
+use helios_persistence::core::sof_runner::{SofError, SofRunner, ViewFilters, ViewSlice};
+use helios_persistence::tenant::TenantContext;
+use serde_json::Value;
+
+use crate::config::ServerConfig;
+use crate::error::RestError;
+
+/// Default `_limit` when `Prefer: peek` is active and the caller omits `_limit`.
+pub const PEEK_DEFAULT_LIMIT: usize = 100;
+
+/// Maximum `_limit` permitted when `Prefer: peek` is active.
+pub const PEEK_MAX_LIMIT: usize = 1000;
+
+/// Default size of the first resource page in the adaptive peek loop.
+pub const DEFAULT_FIRST_PAGE_SIZE: usize = 256;
+
+/// Factor by which page size grows after each completed page (`256 -> 1024 -> 4096 -> ...`).
+pub const PAGE_GROWTH_FACTOR: usize = 4;
+
+/// Time reserved at the end of the effective `wait` budget so buffered
+/// formatting and HTTP serialization finish ahead of `HFS_REQUEST_TIMEOUT`.
+pub const FORMAT_RESERVE: Duration = Duration::from_millis(250);
+
+/// CapabilityStatement extension URL advertising supported `$sql-run` peek bases.
+pub const SOF_PEEK_EXTENSION_URL: &str = "http://helios.software/fhir/StructureDefinition/sof-peek";
+
+/// Response header name for the RFC 8941 peek receipt dictionary.
+pub const X_HFS_PEEK_HEADER: HeaderName = HeaderName::from_static("x-hfs-peek");
+
+/// Response header name for RFC 7240 applied preferences.
+pub const PREFERENCE_APPLIED_HEADER: HeaderName = HeaderName::from_static("preference-applied");
+
+/// Runtime peek configuration derived from [`ServerConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeekSettings {
+    /// Whether `Prefer: peek` is enabled on this server.
+    pub enabled: bool,
+    /// Default peek wall-clock budget in seconds when `wait` is omitted.
+    pub default_wait_secs: u64,
+    /// Maximum peek wall-clock budget in seconds.
+    pub max_wait_secs: u64,
+    /// Maximum live resources read per relation before `stop=scan`.
+    pub max_resources: usize,
+    /// Maximum `patients=K` parameter accepted on `Prefer: peek`.
+    pub max_patients: usize,
+    /// Size of the first page in the adaptive peek loop.
+    pub first_page_size: usize,
+}
+
+impl PeekSettings {
+    /// Builds [`PeekSettings`] from [`ServerConfig`].
+    pub fn from_config(config: &ServerConfig) -> Self {
+        Self {
+            enabled: config.sof_peek_enabled,
+            default_wait_secs: config.sof_peek_default_wait_secs,
+            max_wait_secs: config.sof_peek_max_wait_secs,
+            max_resources: config.sof_peek_max_resources,
+            max_patients: config.sof_peek_max_patients,
+            first_page_size: config
+                .sof_peek_first_page_size
+                .unwrap_or(DEFAULT_FIRST_PAGE_SIZE)
+                .max(1),
+        }
+    }
+}
+
+/// Requested peek slice mode from `Prefer: peek[=auto|prefix|cohort]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeekMode {
+    /// Server picks the slice strategy (`Prefer: peek` or `peek=auto`).
+    Auto,
+    /// Prefix slice in backend slice order (`Prefer: peek=prefix`).
+    Prefix,
+    /// Patient-cohort slice (`Prefer: peek=cohort`).
+    Cohort,
+}
+
+impl PeekMode {
+    /// Lowercase wire token for this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Prefix => "prefix",
+            Self::Cohort => "cohort",
+        }
+    }
+}
+
+/// Parsed, validated peek preference for one `$sql-run` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeekRequest {
+    /// Requested slice mode.
+    pub mode: PeekMode,
+    /// Optional validated `patients=K` parameter.
+    pub patients: Option<usize>,
+    /// Effective wall-clock budget in seconds after clamping.
+    pub effective_wait_secs: u64,
+    /// Whether `Prefer: handling=strict` was requested.
+    pub strict: bool,
+}
+
+/// Pre-run peek audit details recorded on the `$sql-run` `AuditEvent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeekAuditDetails {
+    /// Requested peek basis token (`auto`, `prefix`, or `cohort`).
+    pub basis_requested: &'static str,
+    /// Effective wait budget in seconds.
+    pub wait_secs: u64,
+}
+
+impl PeekRequest {
+    /// Parses all `Prefer` header lines per RFC 7240.
+    ///
+    /// Returns `Ok(None)` when peek is disabled, when `request_timeout_secs < 2`
+    /// (too short to leave a 1 s floor below the request timeout), or when no
+    /// `peek` preference is present (`wait` alone is ignored).
+    pub fn from_headers(
+        headers: &HeaderMap,
+        settings: &PeekSettings,
+        request_timeout_secs: u64,
+    ) -> Result<Option<Self>, RestError> {
+        if !settings.enabled || request_timeout_secs < 2 {
+            return Ok(None);
+        }
+
+        let prefs = parse_prefer_headers(headers);
+
+        // RFC 7240 §2: when a preference is specified more than once, only the
+        // first occurrence is used.
+        let mut peek_pref: Option<&ParsedPreference> = None;
+        let mut wait_pref: Option<&ParsedPreference> = None;
+        let mut handling_pref: Option<&ParsedPreference> = None;
+
+        for pref in &prefs {
+            if peek_pref.is_none() && pref.name.eq_ignore_ascii_case("peek") {
+                peek_pref = Some(pref);
+            } else if wait_pref.is_none() && pref.name.eq_ignore_ascii_case("wait") {
+                wait_pref = Some(pref);
+            } else if handling_pref.is_none() && pref.name.eq_ignore_ascii_case("handling") {
+                handling_pref = Some(pref);
+            }
+        }
+
+        let Some(peek_pref) = peek_pref else {
+            return Ok(None);
+        };
+
+        let mode = match peek_pref.value.as_deref() {
+            None => PeekMode::Auto,
+            Some(v) if v.eq_ignore_ascii_case("auto") => PeekMode::Auto,
+            Some(v) if v.eq_ignore_ascii_case("prefix") => PeekMode::Prefix,
+            Some(v) if v.eq_ignore_ascii_case("cohort") => PeekMode::Cohort,
+            Some(other) => {
+                return Err(RestError::BadRequest {
+                    message: format!(
+                        "unsupported Prefer peek value '{other}'; expected auto, prefix, or cohort"
+                    ),
+                });
+            }
+        };
+
+        let mut patients: Option<usize> = None;
+        for (k, v) in &peek_pref.params {
+            if k.eq_ignore_ascii_case("patients") {
+                let raw = v.as_deref().ok_or_else(|| RestError::BadRequest {
+                    message: format!(
+                        "Prefer peek 'patients' parameter must be an integer between 1 and {}",
+                        settings.max_patients
+                    ),
+                })?;
+                let parsed: usize = raw.parse().map_err(|_| RestError::BadRequest {
+                    message: format!(
+                        "invalid Prefer peek 'patients' value '{raw}'; must be an integer between 1 and {}",
+                        settings.max_patients
+                    ),
+                })?;
+                if parsed == 0 || parsed > settings.max_patients {
+                    return Err(RestError::BadRequest {
+                        message: format!(
+                            "Prefer peek 'patients' value {parsed} out of range; must be between 1 and {}",
+                            settings.max_patients
+                        ),
+                    });
+                }
+                patients = Some(parsed);
+                // First occurrence wins for repeated parameters as well.
+                break;
+            }
+        }
+
+        let requested_wait = match wait_pref {
+            None => settings.default_wait_secs,
+            Some(wp) => {
+                let raw = wp.value.as_deref().ok_or_else(|| RestError::BadRequest {
+                    message: "Prefer 'wait' must be a positive integer number of seconds"
+                        .to_string(),
+                })?;
+                let parsed: u64 = raw.parse().map_err(|_| RestError::BadRequest {
+                    message: format!(
+                        "invalid Prefer 'wait' value '{raw}'; must be a positive integer number of seconds"
+                    ),
+                })?;
+                if parsed == 0 {
+                    return Err(RestError::BadRequest {
+                        message: "Prefer 'wait' must be at least 1 second".to_string(),
+                    });
+                }
+                parsed
+            }
+        };
+
+        let max_allowed = settings
+            .max_wait_secs
+            .min(request_timeout_secs.saturating_sub(1))
+            .max(1);
+        let effective_wait_secs = requested_wait.min(max_allowed).max(1);
+
+        let strict = handling_pref
+            .and_then(|hp| hp.value.as_deref())
+            .is_some_and(|v| v.eq_ignore_ascii_case("strict"));
+
+        Ok(Some(Self {
+            mode,
+            patients,
+            effective_wait_secs,
+            strict,
+        }))
+    }
+
+    /// Returns the pre-run peek details to attach to the `$sql-run` `AuditEvent`.
+    pub fn audit_details(&self) -> PeekAuditDetails {
+        PeekAuditDetails {
+            basis_requested: self.mode.as_str(),
+            wait_secs: self.effective_wait_secs,
+        }
+    }
+}
+
+/// Returns `true` when any `Prefer` header line carries a `peek` preference
+/// (case-insensitive). Used by `$sql-export` to refuse peek requests with 400
+/// when peek is enabled.
+pub fn has_peek_preference(headers: &HeaderMap) -> bool {
+    parse_prefer_headers(headers)
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case("peek"))
+}
+
+/// Validates and defaults `_limit` under `Prefer: peek` (`1..=1000`, default `100`).
+pub fn validate_peek_limit(limit: Option<usize>) -> Result<usize, RestError> {
+    match limit {
+        None => Ok(PEEK_DEFAULT_LIMIT),
+        Some(n) if (1..=PEEK_MAX_LIMIT).contains(&n) => Ok(n),
+        Some(n) => Err(RestError::BadRequest {
+            message: format!(
+                "_limit value {n} is out of range under Prefer: peek; must be between 1 and {PEEK_MAX_LIMIT}"
+            ),
+        }),
+    }
+}
+
+/// Why the peek loop stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// Every live resource of the type was read and no row was cut by `_limit`.
+    End,
+    /// The `(_limit + 1)`-th row was observed.
+    Rows,
+    /// `HFS_SOF_PEEK_MAX_RESOURCES` resources were read and more remain.
+    Scan,
+    /// The entry-anchored time budget (minus format reserve) elapsed.
+    Time,
+}
+
+impl StopReason {
+    /// RFC 8941 token representing this stop reason.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::End => "end",
+            Self::Rows => "rows",
+            Self::Scan => "scan",
+            Self::Time => "time",
+        }
+    }
+}
+
+/// What slice of the type the peek saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeekBasis {
+    /// Every live resource of the type was included in the read pages.
+    All,
+    /// Only a prefix of the type in slice order was read.
+    Prefix,
+}
+
+impl PeekBasis {
+    /// RFC 8941 token representing this basis.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Prefix => "prefix",
+        }
+    }
+}
+
+/// How far the returned rows represent the full answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeekFidelity {
+    /// Rows match the full answer (possibly cut at `_limit`).
+    Exact,
+    /// Every returned row is real, but other rows may remain unread.
+    Subset,
+}
+
+impl PeekFidelity {
+    /// RFC 8941 token representing this fidelity.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Subset => "subset",
+        }
+    }
+}
+
+/// Machine-readable receipt emitted on `X-HFS-Peek` and `Preference-Applied`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeekReceipt {
+    /// True iff `basis == All` and `stop == End` (no row cut).
+    pub complete: bool,
+    /// Why the peek loop stopped.
+    pub stop: StopReason,
+    /// What slice of the type was read.
+    pub basis: PeekBasis,
+    /// How closely the rows represent the full answer.
+    pub fidelity: PeekFidelity,
+    /// Number of rows returned.
+    pub rows: usize,
+    /// Live resources covered by completed pages.
+    pub resources: usize,
+    /// Server-side elapsed time in milliseconds.
+    pub elapsed_ms: u64,
+    /// Effective wait budget in seconds applied to the request.
+    pub effective_wait_secs: u64,
+}
+
+impl PeekReceipt {
+    /// Computes the receipt from whether the end-of-type page was reached and
+    /// why the loop stopped.
+    ///
+    /// `basis=all` holds only when the end-of-type page was drained (`End`) or
+    /// cut by the row cap (`Rows`). `Scan` and `Time` always yield
+    /// `basis=prefix, fidelity=subset, complete=?0`.
+    pub fn compute(
+        end_reached: bool,
+        stop: StopReason,
+        rows: usize,
+        resources: usize,
+        elapsed_ms: u64,
+        effective_wait_secs: u64,
+    ) -> Self {
+        let basis = match (end_reached, stop) {
+            (true, StopReason::End | StopReason::Rows) => PeekBasis::All,
+            _ => PeekBasis::Prefix,
+        };
+        let fidelity = match basis {
+            PeekBasis::All => PeekFidelity::Exact,
+            PeekBasis::Prefix => PeekFidelity::Subset,
+        };
+        let complete = basis == PeekBasis::All && stop == StopReason::End;
+        Self {
+            complete,
+            stop,
+            basis,
+            fidelity,
+            rows,
+            resources,
+            elapsed_ms,
+            effective_wait_secs,
+        }
+    }
+
+    /// Serializes this receipt as an RFC 8941 Structured Fields Dictionary for
+    /// the `X-HFS-Peek` response header.
+    pub fn to_rfc8941(&self) -> String {
+        format!(
+            "complete={}, stop={}, basis={}, fidelity={}, rows={}, resources={}, elapsed-ms={}",
+            if self.complete { "?1" } else { "?0" },
+            self.stop.as_str(),
+            self.basis.as_str(),
+            self.fidelity.as_str(),
+            self.rows,
+            self.resources,
+            self.elapsed_ms,
+        )
+    }
+
+    /// Value for the `Preference-Applied` response header.
+    pub fn preference_applied_value(&self) -> String {
+        format!("peek=prefix, wait={}", self.effective_wait_secs)
+    }
+
+    /// Inserts `Preference-Applied`, `X-HFS-Peek`, and `Cache-Control: no-store`.
+    pub fn apply_headers(&self, headers: &mut HeaderMap) {
+        if let Ok(val) = HeaderValue::from_str(&self.preference_applied_value()) {
+            headers.insert(PREFERENCE_APPLIED_HEADER, val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&self.to_rfc8941()) {
+            headers.insert(X_HFS_PEEK_HEADER, val);
+        }
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+
+    /// Emits the structured `hfs::sof::peek` log line for this completed peek.
+    pub fn log(&self) {
+        tracing::info!(
+            target: "hfs::sof::peek",
+            basis = self.basis.as_str(),
+            stop = self.stop.as_str(),
+            rows = self.rows,
+            resources = self.resources,
+            elapsed_ms = self.elapsed_ms,
+            "completed $sql-run peek"
+        );
+    }
+}
+
+/// Output of [`run_prefix_peek`]: the buffered rows and their receipt.
+pub struct PeekOutcome {
+    /// Buffered output rows in slice order (at most `_limit`).
+    pub rows: Vec<Value>,
+    /// Computed receipt describing what was read and why the loop stopped.
+    pub receipt: PeekReceipt,
+}
+
+/// Executes a single-ViewDefinition prefix peek as an adaptive loop of
+/// id-ordered slices (`first_page_size`, ×4, capped at `max_resources`).
+///
+/// The deadline is `entry + effective_wait - FORMAT_RESERVE`. Every backend
+/// call (`peek_page_bound`, `run_view`, and draining each row) runs with the
+/// remaining budget via [`SofRunner::with_statement_timeout`] and
+/// `tokio::time::timeout`. On timeout, completed rows already received are
+/// returned with `stop=time` (never 408/504). Compile, validation, and
+/// non-timeout storage errors propagate as `Err(SofError)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_prefix_peek(
+    runner: &dyn SofRunner,
+    tenant: &TenantContext,
+    view_json: &Value,
+    base_filters: &ViewFilters,
+    limit: usize,
+    entry: Instant,
+    effective_wait_secs: u64,
+    max_resources: usize,
+    first_page_size: usize,
+) -> Result<PeekOutcome, SofError> {
+    let budget = Duration::from_secs(effective_wait_secs).saturating_sub(FORMAT_RESERVE);
+    let deadline = entry + budget;
+
+    let finish = |rows: Vec<Value>, stop: StopReason, end_reached: bool, resources: usize| {
+        let elapsed_ms = u64::try_from(entry.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let receipt = PeekReceipt::compute(
+            end_reached,
+            stop,
+            rows.len(),
+            resources,
+            elapsed_ms,
+            effective_wait_secs,
+        );
+        PeekOutcome { rows, receipt }
+    };
+
+    // If setup (subject resolution, authz, audit) already consumed the budget,
+    // answer 200 `stop=time, rows=0` without starting any read.
+    let Some(initial_remaining) = remaining_until(deadline) else {
+        return Ok(finish(Vec::new(), StopReason::Time, false, 0));
+    };
+
+    let resource_type = view_json
+        .get("resource")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    // A stored ViewDefinition missing its `resource` field still goes through
+    // `run_view` so validation surfaces as 422 rather than silently returning 0 rows.
+    if resource_type.is_empty() {
+        let budgeted = runner.with_statement_timeout(initial_remaining);
+        let active = budgeted.as_deref().unwrap_or(runner);
+        let mut filters = base_filters.clone();
+        filters.limit = Some(1);
+        filters.slice = Some(ViewSlice::Range {
+            after: String::new(),
+            through: String::new(),
+        });
+        match tokio::time::timeout(
+            initial_remaining,
+            active.run_view(tenant, view_json.clone(), filters),
+        )
+        .await
+        {
+            Ok(Ok(_)) => return Ok(finish(Vec::new(), StopReason::End, true, 0)),
+            Ok(Err(SofError::Timeout(_))) | Err(_) => {
+                return Ok(finish(Vec::new(), StopReason::Time, false, 0));
+            }
+            Ok(Err(e)) => return Err(e),
+        }
+    }
+
+    let mut cursor = String::new();
+    let mut page_size = first_page_size.max(1);
+    let mut resources_read: usize = 0;
+    let mut rows: Vec<Value> = Vec::new();
+    let mut first_page = true;
+
+    loop {
+        let Some(remaining) = remaining_until(deadline) else {
+            return Ok(finish(rows, StopReason::Time, false, resources_read));
+        };
+
+        let want = page_size.min(max_resources.saturating_sub(resources_read));
+        let budgeted = runner.with_statement_timeout(remaining);
+        let active = budgeted.as_deref().unwrap_or(runner);
+
+        let bound = match tokio::time::timeout(
+            remaining,
+            active.peek_page_bound(tenant, resource_type, &cursor, want),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(SofError::Timeout(_))) | Err(_) => {
+                return Ok(finish(rows, StopReason::Time, false, resources_read));
+            }
+            Ok(Err(e)) => return Err(e),
+        };
+
+        let Some(through) = bound.through else {
+            if first_page {
+                // Validate/compile the ViewDefinition even when the type has no
+                // live resources so invalid/uncompilable views still fail 4xx.
+                let Some(rem) = remaining_until(deadline) else {
+                    return Ok(finish(rows, StopReason::Time, false, resources_read));
+                };
+                let budgeted = runner.with_statement_timeout(rem);
+                let active = budgeted.as_deref().unwrap_or(runner);
+                let mut filters = base_filters.clone();
+                filters.limit = Some(1);
+                filters.slice = Some(ViewSlice::Range {
+                    after: String::new(),
+                    through: String::new(),
+                });
+                let mut stream = match tokio::time::timeout(
+                    rem,
+                    active.run_view(tenant, view_json.clone(), filters),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(SofError::Timeout(_))) | Err(_) => {
+                        return Ok(finish(rows, StopReason::Time, false, resources_read));
+                    }
+                    Ok(Err(e)) => return Err(e),
+                };
+                while let Some(rem) = remaining_until(deadline) {
+                    match tokio::time::timeout(rem, stream.next()).await {
+                        Ok(Some(Ok(_))) => {}
+                        Ok(Some(Err(SofError::Timeout(_)))) | Err(_) => {
+                            return Ok(finish(rows, StopReason::Time, false, resources_read));
+                        }
+                        Ok(Some(Err(e))) => return Err(e),
+                        Ok(None) => break,
+                    }
+                }
+            }
+            return Ok(finish(rows, StopReason::End, true, resources_read));
+        };
+
+        let Some(rem) = remaining_until(deadline) else {
+            return Ok(finish(rows, StopReason::Time, false, resources_read));
+        };
+        let budgeted = runner.with_statement_timeout(rem);
+        let active = budgeted.as_deref().unwrap_or(runner);
+
+        let need = limit.saturating_add(1).saturating_sub(rows.len());
+        let mut filters = base_filters.clone();
+        filters.limit = Some(need);
+        filters.slice = Some(ViewSlice::Range {
+            after: cursor.clone(),
+            through: through.clone(),
+        });
+
+        let mut stream =
+            match tokio::time::timeout(rem, active.run_view(tenant, view_json.clone(), filters))
+                .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(SofError::Timeout(_))) | Err(_) => {
+                    return Ok(finish(rows, StopReason::Time, false, resources_read));
+                }
+                Ok(Err(e)) => return Err(e),
+            };
+
+        let mut hit_row_cap = false;
+        loop {
+            let Some(rem) = remaining_until(deadline) else {
+                return Ok(finish(rows, StopReason::Time, false, resources_read));
+            };
+            match tokio::time::timeout(rem, stream.next()).await {
+                Ok(Some(Ok(row))) => {
+                    if rows.len() >= limit {
+                        hit_row_cap = true;
+                        break;
+                    }
+                    rows.push(row);
+                }
+                Ok(Some(Err(SofError::Timeout(_)))) | Err(_) => {
+                    return Ok(finish(rows, StopReason::Time, false, resources_read));
+                }
+                Ok(Some(Err(e))) => return Err(e),
+                Ok(None) => break,
+            }
+        }
+        drop(stream);
+
+        resources_read = resources_read.saturating_add(bound.count);
+
+        if hit_row_cap {
+            return Ok(finish(
+                rows,
+                StopReason::Rows,
+                !bound.has_more,
+                resources_read,
+            ));
+        }
+
+        if !bound.has_more {
+            return Ok(finish(rows, StopReason::End, true, resources_read));
+        }
+
+        if resources_read >= max_resources {
+            return Ok(finish(rows, StopReason::Scan, false, resources_read));
+        }
+
+        cursor = through;
+        page_size = page_size.saturating_mul(PAGE_GROWTH_FACTOR);
+        first_page = false;
+    }
+}
+
+fn remaining_until(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+}
+
+// ============================================================================
+// RFC 7240 `Prefer` header parser
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedPreference {
+    name: String,
+    value: Option<String>,
+    params: Vec<(String, Option<String>)>,
+}
+
+/// Parses every `Prefer` header line in `headers` into ordered preferences,
+/// preserving `;` parameters and handling RFC 7240 quoted-strings.
+fn parse_prefer_headers(headers: &HeaderMap) -> Vec<ParsedPreference> {
+    let mut out = Vec::new();
+    for raw in headers.get_all("prefer") {
+        let Ok(line) = raw.to_str() else {
+            continue;
+        };
+        for item in split_unquoted(line, ',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(pref) = parse_single_preference(trimmed) {
+                out.push(pref);
+            }
+        }
+    }
+    out
+}
+
+fn parse_single_preference(raw: &str) -> Option<ParsedPreference> {
+    let mut parts = split_unquoted(raw, ';').into_iter();
+    let head = parts.next()?.trim();
+    if head.is_empty() {
+        return None;
+    }
+    let (name, value) = split_name_value(head);
+    if name.is_empty() {
+        return None;
+    }
+    let mut params = Vec::new();
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let (k, v) = split_name_value(p);
+        if !k.is_empty() {
+            params.push((k, v));
+        }
+    }
+    Some(ParsedPreference {
+        name,
+        value,
+        params,
+    })
+}
+
+fn split_name_value(token: &str) -> (String, Option<String>) {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut eq_idx = None;
+    for (idx, ch) in token.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '=' if !in_quotes => {
+                eq_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    match eq_idx {
+        None => (token.trim().to_string(), None),
+        Some(idx) => {
+            let name = token[..idx].trim().to_string();
+            let raw_val = token[idx + 1..].trim();
+            (name, Some(unquote(raw_val)))
+        }
+    }
+}
+
+fn unquote(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        raw.to_string()
+    }
+}
+
+fn split_unquoted(input: &str, delim: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            c if c == delim && !in_quotes => {
+                parts.push(&input[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_settings() -> PeekSettings {
+        PeekSettings {
+            enabled: true,
+            default_wait_secs: 5,
+            max_wait_secs: 30,
+            max_resources: 50_000,
+            max_patients: 1_000,
+            first_page_size: 256,
+        }
+    }
+
+    fn headers_with(lines: &[&str]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for line in lines {
+            map.append("prefer", HeaderValue::from_str(line).unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn parse_bare_and_explicit_modes_case_insensitive() {
+        let s = default_settings();
+
+        let bare = PeekRequest::from_headers(&headers_with(&["peek"]), &s, 30)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bare.mode, PeekMode::Auto);
+        assert_eq!(bare.patients, None);
+        assert_eq!(bare.effective_wait_secs, 5);
+        assert!(!bare.strict);
+
+        let prefix = PeekRequest::from_headers(
+            &headers_with(&["PEEK=PREFIX; PATIENTS=42, WAIT=12, handling=STRICT"]),
+            &s,
+            30,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(prefix.mode, PeekMode::Prefix);
+        assert_eq!(prefix.patients, Some(42));
+        assert_eq!(prefix.effective_wait_secs, 12);
+        assert!(prefix.strict);
+
+        let cohort = PeekRequest::from_headers(
+            &headers_with(&[
+                "return=representation",
+                "peek=\"cohort\"; patients=\"50\"",
+                "wait=\"7\"",
+            ]),
+            &s,
+            30,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cohort.mode, PeekMode::Cohort);
+        assert_eq!(cohort.patients, Some(50));
+        assert_eq!(cohort.effective_wait_secs, 7);
+    }
+
+    #[test]
+    fn first_occurrence_wins_across_prefer_lines() {
+        let s = default_settings();
+        let req = PeekRequest::from_headers(
+            &headers_with(&[
+                "peek=prefix; patients=10; patients=99, wait=4",
+                "peek=cohort; patients=20, wait=15, handling=lenient",
+                "handling=strict",
+            ]),
+            &s,
+            30,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(req.mode, PeekMode::Prefix);
+        assert_eq!(req.patients, Some(10));
+        assert_eq!(req.effective_wait_secs, 4);
+        assert!(!req.strict);
+    }
+
+    #[test]
+    fn wait_without_peek_is_ignored_even_if_zero() {
+        let s = default_settings();
+        assert!(
+            PeekRequest::from_headers(&headers_with(&["wait=0"]), &s, 30)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            PeekRequest::from_headers(&headers_with(&["wait=5, handling=strict"]), &s, 30)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!has_peek_preference(&headers_with(&["wait=5"])));
+        assert!(has_peek_preference(&headers_with(&[
+            "return=minimal",
+            "PEEK=prefix"
+        ])));
+    }
+
+    #[test]
+    fn wait_clamping_and_disabled_and_short_timeout() {
+        let mut s = default_settings();
+        s.max_wait_secs = 20;
+
+        // Above max_wait_secs -> clamped to 20.
+        let req = PeekRequest::from_headers(&headers_with(&["peek, wait=999"]), &s, 60)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.effective_wait_secs, 20);
+
+        // Above request_timeout - 1 -> clamped to request_timeout - 1.
+        let req = PeekRequest::from_headers(&headers_with(&["peek, wait=15"]), &s, 8)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.effective_wait_secs, 7);
+
+        // Default wait above request_timeout - 1 -> clamped to 1 when timeout is 2.
+        let req = PeekRequest::from_headers(&headers_with(&["peek"]), &s, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.effective_wait_secs, 1);
+
+        // request_timeout < 2 -> peek not applied.
+        assert!(
+            PeekRequest::from_headers(&headers_with(&["peek"]), &s, 1)
+                .unwrap()
+                .is_none()
+        );
+
+        // Disabled -> ignored even with malformed values.
+        s.enabled = false;
+        assert!(
+            PeekRequest::from_headers(&headers_with(&["peek=bogus, wait=0"]), &s, 30)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_peek_preferences_return_bad_request() {
+        let s = default_settings();
+        for bad in [
+            "peek=bogus",
+            "peek=",
+            "peek, wait=0",
+            "peek, wait=-5",
+            "peek, wait=abc",
+            "peek, wait=",
+            "peek; patients=0",
+            "peek; patients=1001",
+            "peek; patients=abc",
+            "peek; patients=",
+        ] {
+            let err = PeekRequest::from_headers(&headers_with(&[bad]), &s, 30)
+                .expect_err(&format!("expected 400 for {bad:?}"));
+            assert!(
+                matches!(err, RestError::BadRequest { .. }),
+                "expected BadRequest for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_peek_limit_bounds() {
+        assert_eq!(validate_peek_limit(None).unwrap(), 100);
+        assert_eq!(validate_peek_limit(Some(1)).unwrap(), 1);
+        assert_eq!(validate_peek_limit(Some(1000)).unwrap(), 1000);
+        assert!(matches!(
+            validate_peek_limit(Some(0)),
+            Err(RestError::BadRequest { .. })
+        ));
+        assert!(matches!(
+            validate_peek_limit(Some(1001)),
+            Err(RestError::BadRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn receipt_matrix_end_reached_by_stop_reason() {
+        let cases = [
+            // (end_reached, stop, expected_basis, expected_fidelity, expected_complete)
+            (
+                true,
+                StopReason::End,
+                PeekBasis::All,
+                PeekFidelity::Exact,
+                true,
+            ),
+            (
+                true,
+                StopReason::Rows,
+                PeekBasis::All,
+                PeekFidelity::Exact,
+                false,
+            ),
+            (
+                true,
+                StopReason::Scan,
+                PeekBasis::Prefix,
+                PeekFidelity::Subset,
+                false,
+            ),
+            (
+                true,
+                StopReason::Time,
+                PeekBasis::Prefix,
+                PeekFidelity::Subset,
+                false,
+            ),
+            (
+                false,
+                StopReason::End,
+                PeekBasis::Prefix,
+                PeekFidelity::Subset,
+                false,
+            ),
+            (
+                false,
+                StopReason::Rows,
+                PeekBasis::Prefix,
+                PeekFidelity::Subset,
+                false,
+            ),
+            (
+                false,
+                StopReason::Scan,
+                PeekBasis::Prefix,
+                PeekFidelity::Subset,
+                false,
+            ),
+            (
+                false,
+                StopReason::Time,
+                PeekBasis::Prefix,
+                PeekFidelity::Subset,
+                false,
+            ),
+        ];
+
+        for (end_reached, stop, basis, fidelity, complete) in cases {
+            let r = PeekReceipt::compute(end_reached, stop, 10, 256, 41, 5);
+            assert_eq!(r.basis, basis, "end_reached={end_reached} stop={stop:?}");
+            assert_eq!(
+                r.fidelity, fidelity,
+                "end_reached={end_reached} stop={stop:?}"
+            );
+            assert_eq!(
+                r.complete, complete,
+                "end_reached={end_reached} stop={stop:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc8941_receipt_serialization() {
+        let r = PeekReceipt::compute(false, StopReason::Rows, 100, 256, 41, 5);
+        assert_eq!(
+            r.to_rfc8941(),
+            "complete=?0, stop=rows, basis=prefix, fidelity=subset, rows=100, resources=256, elapsed-ms=41"
+        );
+        assert_eq!(r.preference_applied_value(), "peek=prefix, wait=5");
+
+        let complete = PeekReceipt::compute(true, StopReason::End, 12, 12, 3, 5);
+        assert_eq!(
+            complete.to_rfc8941(),
+            "complete=?1, stop=end, basis=all, fidelity=exact, rows=12, resources=12, elapsed-ms=3"
+        );
+    }
+
+    #[test]
+    fn quoted_strings_with_commas_and_semicolons_parse_cleanly() {
+        let s = default_settings();
+        let req = PeekRequest::from_headers(
+            &headers_with(&["other=\"a,b;c\", peek=prefix; note=\"x;y\", wait=3"]),
+            &s,
+            30,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(req.mode, PeekMode::Prefix);
+        assert_eq!(req.effective_wait_secs, 3);
+    }
+}

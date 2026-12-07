@@ -127,6 +127,7 @@ pub(crate) fn sql_run_definition() -> Value {
         "kind": "operation",
         "code": "sql-run",
         "base": helios_sof::canonical::SQL_RUN_OPERATION_DEFINITION,
+        "description": "Evaluates a ViewDefinition, SQLQuery Library, or SQLView Library synchronously. For single ViewDefinitions over stored data, supports RFC 7240 Prefer: peek[=auto|prefix|cohort][; patients=K], wait=N for bounded, id-ordered peeks that return a buffered 200 response with Preference-Applied and X-HFS-Peek headers.",
         "system": true,
         "type": false,
         "instance": false,
@@ -157,7 +158,10 @@ pub(crate) fn sql_run_definition() -> Value {
             {"name": "patient", "use": "in", "min": 0, "max": "*", "type": "Reference"},
             {"name": "group", "use": "in", "min": 0, "max": "*", "type": "Reference"},
             {"name": "_since", "use": "in", "min": 0, "max": "1", "type": "instant"},
-            {"name": "_limit", "use": "in", "min": 0, "max": "1", "type": "integer"},
+            {
+                "name": "_limit", "use": "in", "min": 0, "max": "1", "type": "integer",
+                "documentation": "Maximum number of rows to return (1..=10000 for plain runs; 1..=1000 with default 100 under Prefer: peek)."
+            },
             {"name": "return", "use": "out", "min": 1, "max": "1", "type": "Binary"}
         ]
     })

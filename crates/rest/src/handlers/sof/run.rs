@@ -170,6 +170,7 @@ pub async fn sql_run_handler<S>(
 where
     S: SearchProvider + Send + Sync + 'static,
 {
+    let request_entry = std::time::Instant::now();
     let body_value = body.map(|j| j.0);
     let principal = principal.map(|axum::Extension(p)| p);
 
@@ -215,12 +216,33 @@ where
         lint_inline_view_definition(&subject.resource)?;
     }
 
+    // Parse `Prefer: peek` for stored ViewDefinition runs on a slice-capable
+    // runner before authz so malformed peek preferences fail 400 up front and
+    // valid ones record pre-run peek audit details. Inline `resource` runs and
+    // Library subjects ignore peek in H3.
+    let peek_settings = super::peek::PeekSettings::from_config(state.config());
+    let peek_request = if subject.kind == SubjectKind::ViewDefinition
+        && body_params.inline_resources.is_empty()
+        && state.sof_runner().is_some_and(|r| r.supports_slices())
+    {
+        super::peek::PeekRequest::from_headers(
+            &headers,
+            &peek_settings,
+            state.config().request_timeout,
+        )?
+    } else {
+        None
+    };
+
     // A ViewDefinition reads the resource type it names, so that type needs
     // the same Search grant a plain search on it would. Inline `resource`
     // data is transformed instead of server data and reads nothing. A
     // Library subject is checked once its dependency graph is resolved, in
     // `run_library_subject`.
     if subject.kind == SubjectKind::ViewDefinition && body_params.inline_resources.is_empty() {
+        let peek_audit = peek_request
+            .as_ref()
+            .map(super::peek::PeekRequest::audit_details);
         super::authz::authorize_reads(
             &state,
             tenant.context(),
@@ -229,6 +251,7 @@ where
             super::authz::AuditedSubject::from(&subject),
             &[],
             super::authz::view_resource_type(&subject.resource),
+            peek_audit.as_ref(),
         )
         .await?;
     }
@@ -267,11 +290,13 @@ where
     let requested_version =
         get_content_type_fhir_version(&headers).or_else(|| get_accept_fhir_version(&headers));
 
-    match subject.kind {
+    let peek_enabled = state.config().sof_peek_enabled;
+    let is_peek = peek_request.is_some();
+    let mut response = match subject.kind {
         SubjectKind::ViewDefinition => {
             let params = merge_params(query_params, &body_params);
             let reader_idle_limit = std::time::Duration::from_secs(state.config().request_timeout);
-            execute_view(
+            let resp = execute_view(
                 state,
                 params,
                 body_params,
@@ -280,9 +305,17 @@ where
                 &headers,
                 requested_version,
                 principal.as_ref(),
+                peek_request,
+                peek_settings,
+                request_entry,
             )
-            .await
-            .map(|response| end_stalled_stream(response, reader_idle_limit))
+            .await?;
+            // Buffered peek responses skip `end_stalled_stream`.
+            if is_peek {
+                resp
+            } else {
+                end_stalled_stream(resp, reader_idle_limit)
+            }
         }
         SubjectKind::SqlQuery | SubjectKind::SqlView => {
             let library_query = SqlQueryRunQuery {
@@ -312,8 +345,31 @@ where
                 filters,
                 principal.as_ref(),
             )
-            .await
+            .await?
         }
+    };
+    if peek_enabled {
+        append_vary_prefer(response.headers_mut());
+    }
+    Ok(response)
+}
+
+/// Ensures `Vary` includes `Prefer` on every `$sql-run` response while peek is
+/// enabled, without duplicating an existing `Prefer` entry.
+fn append_vary_prefer(headers: &mut HeaderMap) {
+    if let Some(existing) = headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
+        if existing
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("prefer"))
+        {
+            return;
+        }
+        let merged = format!("{existing}, Prefer");
+        if let Ok(val) = HeaderValue::from_str(&merged) {
+            headers.insert(header::VARY, val);
+        }
+    } else {
+        headers.insert(header::VARY, HeaderValue::from_static("Prefer"));
     }
 }
 
@@ -411,6 +467,9 @@ async fn execute_view<S>(
     headers: &HeaderMap,
     requested_version: Option<FhirVersion>,
     principal: Option<&Principal>,
+    peek_request: Option<super::peek::PeekRequest>,
+    peek_settings: super::peek::PeekSettings,
+    request_entry: std::time::Instant,
 ) -> Result<Response, RestError>
 where
     S: SearchProvider + Send + Sync + 'static,
@@ -471,18 +530,15 @@ where
         )
     };
 
-    // Audit item #10: enforce the same `_limit` bound as sof-server so
-    // both binaries reject the same out-of-range values consistently.
-    // The spec leaves `_limit` unbounded; this is a deployment-policy
-    // safety cap.
-    validate_limit(params.limit)?;
-
     // Bound the effective `patient` plus `group` values (same precedence as
     // `build_filters`) before they reach the runner or the inline path.
     let (patient, group) = effective_patient_group(&params, &body_params);
     super::input_limits::check_patient_group_values(patient.len() + group.len())?;
 
+    // Check inline `resource` before peek's `_limit` validation: inline runs
+    // ignore peek and keep the standard `1..=10000` `_limit` bound.
     if !body_params.inline_resources.is_empty() {
+        validate_limit(params.limit)?;
         return execute_view_inline(
             &state,
             &params,
@@ -494,6 +550,97 @@ where
         )
         .await;
     }
+
+    if let Some(peek) = peek_request {
+        if peek.mode == super::peek::PeekMode::Cohort && peek.strict {
+            return Err(RestError::UnprocessableEntity {
+                message: "Prefer: peek=cohort is not supported on this server with handling=strict"
+                    .to_string(),
+            });
+        }
+        let peek_limit = super::peek::validate_peek_limit(params.limit)?;
+        let runner = state
+            .sof_runner()
+            .ok_or_else(|| RestError::NotImplemented {
+                feature: "$viewdefinition-run is not available: the configured storage backend \
+                          does not provide an in-DB SOF runner"
+                    .to_string(),
+            })?
+            .clone();
+        let effective_tenant = tenant.context().clone();
+        let mut base_filters = build_filters(&params, &body_params, requested_version, principal)?;
+        base_filters.limit = None;
+        base_filters.slice = None;
+
+        let runner_label = state
+            .config()
+            .sof_runner_header
+            .then(|| runner.runner_name());
+        let parquet_options = parquet_options_from_params(&body_params)?;
+
+        let outcome = super::peek::run_prefix_peek(
+            runner.as_ref(),
+            &effective_tenant,
+            &view_json,
+            &base_filters,
+            peek_limit,
+            request_entry,
+            peek.effective_wait_secs,
+            peek_settings.max_resources,
+            peek_settings.first_page_size,
+        )
+        .await
+        .map_err(map_sof_error_to_rest)?;
+        outcome.receipt.log();
+
+        let declared = try_declared_columns(&view_json).map_err(map_sof_lib_error_to_rest)?;
+        let mut processed = helios_sof::rows_to_processed_result(outcome.rows);
+        if processed.columns.is_empty() {
+            processed.columns = declared.iter().map(|d| d.name.clone()).collect();
+        }
+
+        let mut response = match content_type {
+            Some(ct) => {
+                let body = helios_sof::format_output_with_schema(
+                    processed,
+                    ct,
+                    parquet_options.as_ref(),
+                    &declared,
+                )
+                .map_err(map_sof_lib_error_to_rest)?;
+                buffered_response(
+                    content_type_headers(ct).0,
+                    body,
+                    wants_envelope,
+                    runner_label,
+                    &format,
+                )?
+            }
+            None => {
+                let mut body = format_view_fhir_parameters(&processed, &view_json)
+                    .map_err(map_sof_lib_error_to_rest)?;
+                if !outcome.receipt.complete {
+                    let mut val: Value =
+                        serde_json::from_slice(&body).map_err(|e| RestError::InternalError {
+                            message: format!("failed to parse formatted FHIR Parameters: {e}"),
+                        })?;
+                    crate::responses::subsetting::add_subsetted_tag(&mut val);
+                    body = serde_json::to_vec(&val).map_err(|e| RestError::InternalError {
+                        message: format!("failed to serialize FHIR Parameters: {e}"),
+                    })?;
+                }
+                build_response(StatusCode::OK, FHIR_JSON_MIME, body, runner_label, "fhir")
+            }
+        };
+        outcome.receipt.apply_headers(response.headers_mut());
+        return Ok(response);
+    }
+
+    // Audit item #10: enforce the same `_limit` bound as sof-server so
+    // both binaries reject the same out-of-range values consistently.
+    // The spec leaves `_limit` unbounded; this is a deployment-policy
+    // safety cap.
+    validate_limit(params.limit)?;
 
     let runner = state
         .sof_runner()
@@ -1893,6 +2040,7 @@ fn build_filters(
         limit: params.limit,
         fhir_version,
         resolve_grant: super::authz::resolve_grant(principal),
+        slice: None,
     })
 }
 

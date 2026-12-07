@@ -436,11 +436,23 @@ fn build_rest_operations<S: ResourceStorage + Send + Sync + 'static>(
         }),
     ];
 
-    if state.sof_runner().is_some() {
-        ops.push(serde_json::json!({
+    if let Some(runner) = state.sof_runner() {
+        let mut op = serde_json::json!({
             "name": "sql-run",
             "definition": format!("/OperationDefinition/{SQL_RUN_DEFINITION_ID}")
-        }));
+        });
+        if state.config().sof_peek_enabled
+            && state.config().request_timeout >= 2
+            && runner.supports_slices()
+        {
+            op["extension"] = serde_json::json!([
+                {
+                    "url": crate::handlers::sof::peek::SOF_PEEK_EXTENSION_URL,
+                    "valueCode": "prefix"
+                }
+            ]);
+        }
+        ops.push(op);
     }
 
     if state.export_controller().is_some() {

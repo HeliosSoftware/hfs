@@ -227,6 +227,12 @@ where
     if let Err(resp) = check_prefer_async(&headers) {
         return Ok(resp);
     }
+    if state.config().sof_peek_enabled && super::peek::has_peek_preference(&headers) {
+        return Err(RestError::BadRequest {
+            message: "Prefer: peek is not supported on $sql-export; $sql-export always runs the full export"
+                .to_string(),
+        });
+    }
     let params = match parse_export_query(raw_query.as_deref()) {
         Ok(p) => p,
         Err(resp) => return Ok(resp),
@@ -373,6 +379,7 @@ where
             super::authz::AuditedSubject::inline(body),
             &[],
             super::authz::view_resource_type(body),
+            None,
         )
         .await?;
         work.views.push(NamedView {
@@ -472,6 +479,7 @@ where
                     super::authz::AuditedSubject::from(&subject),
                     &[],
                     super::authz::view_resource_type(&subject.resource),
+                    None,
                 )
                 .await?;
                 work.views.push(NamedView {
@@ -578,6 +586,7 @@ where
         super::authz::AuditedSubject::from(subject),
         &plan.dependencies,
         super::authz::plan_resource_types(&plan),
+        None,
     )
     .await?;
 
@@ -794,6 +803,7 @@ where
         group: inputs.group.clone(),
         fhir_version: inputs.fhir_version,
         resolve_grant: inputs.resolve_grant.clone(),
+        slice: None,
     };
 
     let task = ExportTask {
