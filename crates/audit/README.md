@@ -243,6 +243,8 @@ Response status is translated into a coarse outcome:
 - `status < 400` -> outcome `0`
 - `status >= 400` -> outcome `8`
 
+A `403` whose response carries a `ForbiddenReason` extension (`helios-rest` attaches one to every refusal a handler returns) is recorded with that reason as `outcomeDesc`, cut to 512 characters. The middleware then marks the response `DenialRecorded`, so the authorization layer does not record the same refusal again.
+
 For query events, BALP profile selection uses query profiles (`IHE.BasicAudit.Query` / `IHE.BasicAudit.PatientQuery`) and RESTful interaction subtype `search`.
 
 ### Write Context Enrichment (`AuditResponseContext`)
@@ -272,6 +274,7 @@ When the crate tries to attach patient context, it checks in this order:
 - **Authentication failure** (invalid/missing token) as action `E`, outcome `8`
 - **Authorization grant** (scope check passed) as action `E`, outcome `0`, with resource type and operation
 - **Authorization denial** (insufficient scopes) as action `E`, outcome `8`, with resource type and operation
+- **Authorization denial by a handler** as action `E`, outcome `8`, with the handler's reason. A `403` that follows a grant names the resource type and operation. A `403` from an operation authorized only in its handler, which has no grant (`POST /$reindex`, `POST /$bulk-submit`, `POST /$export`, a transaction Bundle refused whole), names the method and path. Such a refusal is recorded once: this event is not written when the audit middleware already recorded the reason (`GET /$export`, `$purge`, the `$reindex-status` and export job routes), when the handler recorded its own denial (`$sql-run`, `$sql-export`), or when the path is in `HFS_AUDIT_EXCLUDE_PATHS`
 
 ### Lifecycle Events
 
