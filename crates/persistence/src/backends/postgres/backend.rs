@@ -155,6 +155,21 @@ pub struct PostgresBackend {
     /// Bulk index rebuild window state (`begin/end_bulk_index_rebuild`),
     /// shared by clones; see `bulk_index_rebuild.rs`.
     pub(super) bulk_index_rebuild: super::bulk_index_rebuild::BulkIndexRebuild,
+    /// Lock timeout used when dropping legacy 0.2.12 stored ViewDefinition
+    /// objects during schema initialization. Defaults to 10 s; overridden only
+    /// by integration tests.
+    legacy_stored_view_cleanup_lock_timeout: Duration,
+    /// Interval between background retries when startup cleanup of legacy
+    /// 0.2.12 stored ViewDefinition objects fails. Defaults to 30 s; overridden
+    /// only by integration tests.
+    legacy_stored_view_cleanup_retry_interval: Duration,
+    /// Ensures at most one background cleanup retry loop runs per backend
+    /// handle group.
+    legacy_stored_view_cleanup_retry_running: Arc<AtomicBool>,
+    /// Liveness token shared across clones of this backend; the background
+    /// retry task holds a `Weak` and exits at its next tick once all backend
+    /// handles are dropped.
+    legacy_stored_view_cleanup_alive: Arc<()>,
     #[cfg(test)]
     pub(super) reindex_test_hook: Option<Arc<super::storage::ReindexTestHook>>,
     #[cfg(test)]
@@ -915,6 +930,12 @@ impl PostgresBackend {
             reindex_width: 1,
             cleanup_tracker: super::cleanup::CleanupTracker::new(),
             bulk_index_rebuild: Default::default(),
+            legacy_stored_view_cleanup_lock_timeout:
+                super::schema::LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT,
+            legacy_stored_view_cleanup_retry_interval:
+                super::schema::LEGACY_STORED_VIEW_RETRY_INTERVAL,
+            legacy_stored_view_cleanup_retry_running: Arc::new(AtomicBool::new(false)),
+            legacy_stored_view_cleanup_alive: Arc::new(()),
             #[cfg(test)]
             reindex_test_hook: None,
             #[cfg(test)]
@@ -930,6 +951,20 @@ impl PostgresBackend {
     #[doc(hidden)]
     pub fn with_overlay_fingerprint_ttl(mut self, ttl: Duration) -> Self {
         self.overlay_fingerprint_ttl = ttl;
+        self
+    }
+
+    /// Overrides the lock timeout and background retry interval of the legacy
+    /// 0.2.12 stored ViewDefinition cleanup. `#[doc(hidden)] pub` only for the
+    /// PostgreSQL integration tests (`tests/postgres_tests.rs`).
+    #[doc(hidden)]
+    pub fn with_legacy_stored_view_cleanup_timing(
+        mut self,
+        lock_timeout: Duration,
+        retry_interval: Duration,
+    ) -> Self {
+        self.legacy_stored_view_cleanup_lock_timeout = lock_timeout;
+        self.legacy_stored_view_cleanup_retry_interval = retry_interval;
         self
     }
 
@@ -1281,16 +1316,21 @@ impl PostgresBackend {
     /// Builds the patient export candidate index even when search is
     /// offloaded: `$export` still reads compartments from PostgreSQL (#1663).
     pub async fn init_schema(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(true).await
+        self.init_schema_with_patient_export_index(true, true).await
     }
 
     /// Initialize the schema for an audit-only backend without the large
-    /// patient export acceleration index.
+    /// patient export acceleration index or legacy stored-view cleanup.
     pub async fn init_schema_without_patient_export_index(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(false).await
+        self.init_schema_with_patient_export_index(false, false)
+            .await
     }
 
-    async fn init_schema_with_patient_export_index(&self, build_index: bool) -> StorageResult<()> {
+    async fn init_schema_with_patient_export_index(
+        &self,
+        build_index: bool,
+        cleanup_legacy_stored_views: bool,
+    ) -> StorageResult<()> {
         self.patient_export_index_ready
             .store(false, Ordering::Release);
         // A bulk index rebuild that died inside its window left value
@@ -1302,18 +1342,37 @@ impl PostgresBackend {
                 "could not rebuild search_index indexes left by an interrupted bulk index rebuild: {error}"
             );
         }
-        let mut client = self.get_client().await?;
-        let index_ready =
-            super::schema::initialize_schema_with_patient_export_index(&mut client, build_index)
-                .await?;
+        let client = self.get_client().await?;
+        let outcome = super::schema::initialize_schema_with_patient_export_index(
+            client,
+            build_index,
+            cleanup_legacy_stored_views,
+            self.legacy_stored_view_cleanup_lock_timeout,
+        )
+        .await?;
         self.patient_export_index_ready
-            .store(index_ready, Ordering::Release);
+            .store(outcome.patient_export_index_ready, Ordering::Release);
+        let layout_client = self.get_client().await?;
         let _ = self
             .index_layout
-            .set(super::schema::read_index_layout(&client).await);
+            .set(super::schema::read_index_layout(&layout_client).await);
         // Populate the per-tenant stored-param cache so the registries can build
         // each tenant's overlay lazily.
         self.reload_stored_cache().await?;
+        if outcome.legacy_stored_views_retry_needed
+            && self
+                .legacy_stored_view_cleanup_retry_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            super::schema::spawn_legacy_stored_view_cleanup_retry(
+                self.pool.clone(),
+                self.legacy_stored_view_cleanup_retry_interval,
+                self.legacy_stored_view_cleanup_lock_timeout,
+                Arc::clone(&self.legacy_stored_view_cleanup_retry_running),
+                Arc::downgrade(&self.legacy_stored_view_cleanup_alive),
+            );
+        }
         Ok(())
     }
 

@@ -506,6 +506,25 @@ mod tests {
         );
     }
 
+    /// The PostgreSQL stored view settings of 0.2.12 were removed; a
+    /// deployment that still sets them is told nothing reads them.
+    #[test]
+    fn the_retired_stored_view_settings_are_warned_about() {
+        let retired = [
+            "HFS_SOF_MATERIALIZED_VIEWS",
+            "HFS_SOF_MATERIALIZED_VIEWS_INTERVAL_SECS",
+            "HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS",
+        ];
+        let warnings = unknown_variable_warnings(retired);
+        assert_eq!(warnings.len(), retired.len(), "{warnings:?}");
+        for (warning, name) in warnings.iter().zip(retired) {
+            assert!(
+                warning.starts_with(&format!("{name} is set but no Helios component reads it")),
+                "{warning}"
+            );
+        }
+    }
+
     #[test]
     fn known_harness_and_other_variables_are_not_warned_about() {
         assert!(

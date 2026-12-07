@@ -39999,4 +39999,831 @@ mod postgres_integration {
         }
         assert_history_versions(&handles.a, &tenant, "Patient", &id, 2).await;
     }
+
+    /// Forward cleanup of PostgreSQL stored ViewDefinition objects installed
+    /// by HFS 0.2.12 (triggers on `resources`, trigger functions, `hfs_sof_views`
+    /// schema, and catalog tables).
+    mod legacy_stored_view_cleanup {
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use helios_fhir::FhirVersion;
+        use helios_persistence::backends::postgres::{PostgresBackend, PostgresConfig};
+        use helios_persistence::core::{
+            BulkProcessingOptions, BulkSubmitProvider, NdjsonEntry, ResourceStorage, SubmissionId,
+        };
+        use helios_persistence::error::{ResourceError, StorageError};
+        use serde_json::json;
+
+        use super::{create_tenant, reindex_test_client, reindex_test_client_for, shared_pg};
+
+        const LEGACY_FIXTURE_SQL: &str = include_str!("fixtures/postgres_0_2_12_stored_views.sql");
+
+        const EXPECTED_LEGACY_OBJECTS: &[&str] = &[
+            "function:hfs_sof_views_maintain",
+            "function:hfs_sof_views_truncated",
+            "schema:hfs_sof_views",
+            "table:sof_stored_view_pending",
+            "table:sof_stored_view_stale",
+            "table:sof_stored_views",
+            "trigger:hfs_sof_views_delete",
+            "trigger:hfs_sof_views_insert",
+            "trigger:hfs_sof_views_truncate",
+            "trigger:hfs_sof_views_update",
+        ];
+
+        struct CaptureEvents(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+        impl tracing::Subscriber for CaptureEvents {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct Text(String);
+                impl tracing::field::Visit for Text {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        self.0.push_str(&format!("{}={:?} ", field.name(), value));
+                    }
+                }
+                let level = *event.metadata().level();
+                if level <= tracing::Level::INFO {
+                    let mut text = Text(String::new());
+                    event.record(&mut text);
+                    self.0.lock().unwrap().push((level, text.0));
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        async fn create_isolated_v57_database(prefix: &str) -> (PostgresConfig, String) {
+            let pg = shared_pg().await;
+            let dbname = format!("{prefix}_{}", uuid::Uuid::new_v4().simple());
+            reindex_test_client()
+                .await
+                .batch_execute(&format!("CREATE DATABASE {dbname}"))
+                .await
+                .expect("create isolated legacy-cleanup database");
+
+            let config = PostgresConfig {
+                host: pg.host.clone(),
+                port: pg.port,
+                dbname: dbname.clone(),
+                user: "postgres".to_string(),
+                password: Some("postgres".to_string()),
+                max_connections: 5,
+                data_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")),
+                ..Default::default()
+            };
+            let setup = PostgresBackend::new(config.clone())
+                .await
+                .expect("connect to isolated database");
+            setup
+                .init_schema()
+                .await
+                .expect("initialize isolated v57 database");
+            drop(setup);
+            (config, dbname)
+        }
+
+        async fn remaining_legacy_objects(client: &tokio_postgres::Client) -> Vec<String> {
+            let mut found = Vec::new();
+            let schema: String = client
+                .query_one("SELECT current_schema()::text", &[])
+                .await
+                .expect("read current_schema")
+                .get(0);
+
+            for row in client
+                .query(
+                    "SELECT tgname::text
+                     FROM pg_trigger
+                     WHERE tgrelid = 'resources'::regclass
+                       AND NOT tgisinternal
+                       AND tgname LIKE 'hfs_sof_views_%'",
+                    &[],
+                )
+                .await
+                .expect("query hfs_sof_views triggers")
+            {
+                let name: String = row.get(0);
+                found.push(format!("trigger:{name}"));
+            }
+
+            for func in ["hfs_sof_views_maintain", "hfs_sof_views_truncated"] {
+                let sig = format!("{schema}.{func}()");
+                let exists: bool = client
+                    .query_one("SELECT to_regprocedure($1) IS NOT NULL", &[&sig])
+                    .await
+                    .expect("probe trigger function via to_regprocedure")
+                    .get(0);
+                if exists {
+                    found.push(format!("function:{func}"));
+                }
+            }
+
+            let schema_exists: bool = client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'hfs_sof_views')",
+                    &[],
+                )
+                .await
+                .expect("probe hfs_sof_views schema")
+                .get(0);
+            if schema_exists {
+                found.push("schema:hfs_sof_views".to_string());
+            }
+
+            for table in [
+                "sof_stored_view_pending",
+                "sof_stored_view_stale",
+                "sof_stored_views",
+            ] {
+                let qualified = format!("{schema}.{table}");
+                let exists: bool = client
+                    .query_one("SELECT to_regclass($1) IS NOT NULL", &[&qualified])
+                    .await
+                    .expect("probe catalog table via to_regclass")
+                    .get(0);
+                if exists {
+                    found.push(format!("table:{table}"));
+                }
+            }
+
+            found.sort();
+            found
+        }
+
+        async fn schema_version(client: &tokio_postgres::Client) -> i32 {
+            client
+                .query_one(
+                    "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1",
+                    &[],
+                )
+                .await
+                .expect("read schema_version")
+                .get(0)
+        }
+
+        #[tokio::test]
+        async fn postgres_legacy_stored_views_full_0_2_12_state_cleaned_on_startup() {
+            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_full").await;
+            let raw = reindex_test_client_for(&dbname).await;
+
+            // Keep a ViewDefinition and a Library row in `resources` to confirm
+            // cleanup never touches `resources` rows.
+            let seed_backend = PostgresBackend::new(config.clone()).await.unwrap();
+            let tenant = create_tenant("legacy-full");
+            let vd = seed_backend
+                .create(
+                    &tenant,
+                    "ViewDefinition",
+                    json!({
+                        "resourceType": "ViewDefinition",
+                        "status": "active",
+                        "resource": "Patient",
+                        "select": [{"column": [{"name": "id", "path": "id"}]}]
+                    }),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+            let library = seed_backend
+                .create(
+                    &tenant,
+                    "Library",
+                    json!({
+                        "resourceType": "Library",
+                        "status": "active",
+                        "type": {
+                            "coding": [{
+                                "system": "http://terminology.hl7.org/CodeSystem/library-type",
+                                "code": "logic-library"
+                            }]
+                        }
+                    }),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+            drop(seed_backend);
+
+            raw.batch_execute(LEGACY_FIXTURE_SQL)
+                .await
+                .expect("install 0.2.12 stored-view fixture");
+            assert_eq!(
+                remaining_legacy_objects(&raw).await,
+                EXPECTED_LEGACY_OBJECTS
+            );
+
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+            let backend = PostgresBackend::new(config).await.unwrap();
+            backend
+                .init_schema()
+                .await
+                .expect("startup cleanup succeeds");
+            drop(guard);
+
+            assert!(
+                remaining_legacy_objects(&raw).await.is_empty(),
+                "all 0.2.12 stored-view objects must be removed"
+            );
+            assert_eq!(
+                schema_version(&raw).await,
+                57,
+                "schema_version must remain 57"
+            );
+
+            // Generated view table and function inside hfs_sof_views are gone too.
+            let generated_leftovers: i64 = raw
+                .query_one(
+                    "SELECT COUNT(*) FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = 'hfs_sof_views'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(generated_leftovers, 0);
+
+            // Existing ViewDefinition and Library rows are intact.
+            let preserved_vd = backend
+                .read(&tenant, "ViewDefinition", vd.id())
+                .await
+                .unwrap()
+                .expect("ViewDefinition row must remain intact");
+            assert_eq!(preserved_vd.id(), vd.id());
+            let preserved_lib = backend
+                .read(&tenant, "Library", library.id())
+                .await
+                .unwrap()
+                .expect("Library row must remain intact");
+            assert_eq!(preserved_lib.id(), library.id());
+
+            let removed_logs: Vec<String> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(level, msg)| {
+                    *level == tracing::Level::INFO
+                        && msg.contains("Removed legacy 0.2.12 stored ViewDefinition objects")
+                })
+                .map(|(_, msg)| msg.clone())
+                .collect();
+            assert_eq!(
+                removed_logs.len(),
+                1,
+                "expected exactly one INFO summary of removed objects: {removed_logs:?}"
+            );
+            for needle in [
+                "hfs_sof_views_insert",
+                "hfs_sof_views_update",
+                "hfs_sof_views_delete",
+                "hfs_sof_views_truncate",
+                "hfs_sof_views_maintain()",
+                "hfs_sof_views_truncated()",
+                "schema hfs_sof_views",
+                "sof_stored_view_pending",
+                "sof_stored_view_stale",
+                "sof_stored_views",
+            ] {
+                assert!(
+                    removed_logs[0].contains(needle),
+                    "expected {needle:?} in INFO log: {}",
+                    removed_logs[0]
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn postgres_legacy_stored_views_partial_states_converge() {
+            // Case 1: only the hfs_sof_views schema (with a table + function)
+            // and the sof_stored_views catalog table remain.
+            {
+                let (config, dbname) =
+                    create_isolated_v57_database("hfs_legacy_sof_partial_schema").await;
+                let raw = reindex_test_client_for(&dbname).await;
+                raw.batch_execute(
+                    "CREATE SCHEMA hfs_sof_views;
+                     CREATE TABLE hfs_sof_views.\"v9_1\" (rid text NOT NULL);
+                     CREATE FUNCTION hfs_sof_views.\"v9_1_maintain\"(text[]) RETURNS void
+                     LANGUAGE plpgsql AS $$ BEGIN END $$;
+                     CREATE TABLE sof_stored_views (view_key BIGSERIAL PRIMARY KEY);",
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    remaining_legacy_objects(&raw).await,
+                    vec!["schema:hfs_sof_views", "table:sof_stored_views"]
+                );
+
+                let backend = PostgresBackend::new(config).await.unwrap();
+                backend.init_schema().await.unwrap();
+                assert!(remaining_legacy_objects(&raw).await.is_empty());
+                assert_eq!(schema_version(&raw).await, 57);
+            }
+
+            // Case 2: only one trigger and its trigger function remain.
+            {
+                let (config, dbname) =
+                    create_isolated_v57_database("hfs_legacy_sof_partial_trigger").await;
+                let raw = reindex_test_client_for(&dbname).await;
+                raw.batch_execute(
+                    "CREATE FUNCTION hfs_sof_views_maintain() RETURNS trigger
+                     LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+                     CREATE TRIGGER hfs_sof_views_insert AFTER INSERT ON resources
+                         REFERENCING NEW TABLE AS hfs_changed
+                         FOR EACH STATEMENT EXECUTE FUNCTION hfs_sof_views_maintain();",
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    remaining_legacy_objects(&raw).await,
+                    vec![
+                        "function:hfs_sof_views_maintain",
+                        "trigger:hfs_sof_views_insert"
+                    ]
+                );
+
+                let backend = PostgresBackend::new(config).await.unwrap();
+                backend.init_schema().await.unwrap();
+                assert!(remaining_legacy_objects(&raw).await.is_empty());
+                assert_eq!(schema_version(&raw).await, 57);
+            }
+
+            // Case 3: only pending and stale catalog tables remain.
+            {
+                let (config, dbname) =
+                    create_isolated_v57_database("hfs_legacy_sof_partial_tables").await;
+                let raw = reindex_test_client_for(&dbname).await;
+                raw.batch_execute(
+                    "CREATE TABLE sof_stored_view_pending (view_key BIGINT NOT NULL, rid TEXT NOT NULL);
+                     CREATE TABLE sof_stored_view_stale (stale_id BIGSERIAL PRIMARY KEY, tenant_id TEXT NOT NULL, resource_type TEXT NOT NULL);",
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    remaining_legacy_objects(&raw).await,
+                    vec![
+                        "table:sof_stored_view_pending",
+                        "table:sof_stored_view_stale"
+                    ]
+                );
+
+                let backend = PostgresBackend::new(config).await.unwrap();
+                backend.init_schema().await.unwrap();
+                assert!(remaining_legacy_objects(&raw).await.is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn postgres_legacy_stored_views_crud_and_bulk_submit_succeed_after_cleanup() {
+            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_writes").await;
+            let raw = reindex_test_client_for(&dbname).await;
+            raw.batch_execute(LEGACY_FIXTURE_SQL)
+                .await
+                .expect("install 0.2.12 stored-view fixture");
+
+            let backend = PostgresBackend::new(config).await.unwrap();
+            backend.init_schema().await.unwrap();
+            assert!(remaining_legacy_objects(&raw).await.is_empty());
+
+            // CRUD: create + update + delete.
+            let tenant = create_tenant("legacy-writes");
+            let created = backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({"resourceType": "Patient", "gender": "female"}),
+                    FhirVersion::default(),
+                )
+                .await
+                .expect("create after cleanup");
+            let updated = backend
+                .update(
+                    &tenant,
+                    &created,
+                    json!({"resourceType": "Patient", "id": created.id(), "gender": "other"}),
+                )
+                .await
+                .expect("update after cleanup");
+            assert_eq!(updated.version_id(), "2");
+            backend
+                .delete(&tenant, "Patient", created.id())
+                .await
+                .expect("delete after cleanup");
+            assert!(matches!(
+                backend.read(&tenant, "Patient", created.id()).await,
+                Err(StorageError::Resource(ResourceError::Gone { .. }))
+            ));
+
+            // PostgreSQL bulk-submit batch write.
+            let submission = SubmissionId::generate("legacy-cleanup-bulk");
+            backend
+                .create_submission(&tenant, &submission, None)
+                .await
+                .expect("create submission");
+            let manifest = backend
+                .add_manifest(&tenant, &submission, None, None)
+                .await
+                .expect("add manifest");
+            let results = backend
+                .process_entries(
+                    &tenant,
+                    &submission,
+                    &manifest.manifest_id,
+                    vec![
+                        NdjsonEntry::new(
+                            1,
+                            "Patient",
+                            json!({"resourceType": "Patient", "id": "bulk-p1", "gender": "male"}),
+                        ),
+                        NdjsonEntry::new(
+                            2,
+                            "Patient",
+                            json!({"resourceType": "Patient", "id": "bulk-p2", "gender": "female"}),
+                        ),
+                    ],
+                    &BulkProcessingOptions::new(),
+                )
+                .await
+                .expect("bulk-submit process_entries after cleanup");
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().all(|r| r.is_success()), "{results:?}");
+            assert!(
+                backend
+                    .read(&tenant, "Patient", "bulk-p1")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                backend
+                    .read(&tenant, "Patient", "bulk-p2")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        #[tokio::test]
+        async fn postgres_legacy_stored_views_lock_timeout_retries_in_background() {
+            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_retry").await;
+            let raw = reindex_test_client_for(&dbname).await;
+            raw.batch_execute(LEGACY_FIXTURE_SQL)
+                .await
+                .expect("install 0.2.12 stored-view fixture");
+
+            // Hold ACCESS SHARE on `resources` from a separate connection to
+            // block the ACCESS EXCLUSIVE lock needed by DROP TRIGGER.
+            let blocker = reindex_test_client_for(&dbname).await;
+            blocker
+                .batch_execute("BEGIN; LOCK TABLE resources IN ACCESS SHARE MODE;")
+                .await
+                .expect("lock resources in ACCESS SHARE mode");
+
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+
+            let backend = PostgresBackend::new(config)
+                .await
+                .unwrap()
+                .with_legacy_stored_view_cleanup_timing(
+                    Duration::from_millis(200),
+                    Duration::from_millis(100),
+                );
+            backend
+                .init_schema()
+                .await
+                .expect("startup must still succeed when cleanup hits lock timeout");
+
+            // The transaction rolled back, so all objects still exist.
+            assert_eq!(
+                remaining_legacy_objects(&raw).await,
+                EXPECTED_LEGACY_OBJECTS
+            );
+            {
+                let captured = events.lock().unwrap();
+                let error_line = captured
+                    .iter()
+                    .find(|(level, msg)| {
+                        *level == tracing::Level::ERROR
+                            && msg.contains(
+                                "Failed to drop legacy 0.2.12 stored ViewDefinition objects",
+                            )
+                    })
+                    .map(|(_, msg)| msg.clone())
+                    .unwrap_or_else(|| panic!("expected ERROR log on lock timeout: {captured:?}"));
+                for needle in ["hfs_sof_views_insert", "sof_stored_views", "retry"] {
+                    assert!(
+                        error_line.contains(needle),
+                        "expected {needle:?} in ERROR log: {error_line}"
+                    );
+                }
+            }
+
+            // Release the conflicting lock and wait for BOTH the objects to be
+            // gone AND the INFO removal event to be captured before dropping
+            // the subscriber guard (avoids racing commit vs tracing::info!).
+            blocker.batch_execute("COMMIT").await.unwrap();
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let objects_gone = remaining_legacy_objects(&raw).await.is_empty();
+                    let removed_logged = events.lock().unwrap().iter().any(|(level, msg)| {
+                        *level == tracing::Level::INFO
+                            && msg.contains("Removed legacy 0.2.12 stored ViewDefinition objects")
+                    });
+                    if objects_gone && removed_logged {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("background retry did not remove legacy 0.2.12 objects and log INFO in time");
+
+            drop(guard);
+
+            assert_eq!(schema_version(&raw).await, 57);
+        }
+
+        #[tokio::test]
+        async fn postgres_legacy_stored_views_retry_stops_when_schema_version_raised() {
+            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_retry_newer").await;
+            let raw = reindex_test_client_for(&dbname).await;
+            raw.batch_execute(LEGACY_FIXTURE_SQL)
+                .await
+                .expect("install 0.2.12 stored-view fixture");
+
+            let blocker = reindex_test_client_for(&dbname).await;
+            blocker
+                .batch_execute("BEGIN; LOCK TABLE resources IN ACCESS SHARE MODE;")
+                .await
+                .expect("lock resources in ACCESS SHARE mode");
+
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+
+            let backend = PostgresBackend::new(config)
+                .await
+                .unwrap()
+                .with_legacy_stored_view_cleanup_timing(
+                    Duration::from_millis(200),
+                    Duration::from_secs(1),
+                );
+            backend
+                .init_schema()
+                .await
+                .expect("startup succeeds and schedules retry");
+
+            // Another node upgrades the database before the retry runs.
+            raw.execute("UPDATE schema_version SET version = 58", &[])
+                .await
+                .unwrap();
+            blocker.batch_execute("COMMIT").await.unwrap();
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let stopped = events.lock().unwrap().iter().any(|(level, msg)| {
+                        *level == tracing::Level::WARN
+                            && msg.contains(
+                                "Stopping background cleanup of legacy 0.2.12 stored ViewDefinition objects",
+                            )
+                            && msg.contains("schema_version 58")
+                    });
+                    if stopped {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("background retry did not stop after schema_version was raised");
+
+            // Wait past another retry interval to confirm the task exited and
+            // does not log further errors or run DDL.
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            drop(guard);
+
+            assert_eq!(
+                remaining_legacy_objects(&raw).await,
+                EXPECTED_LEGACY_OBJECTS,
+                "retry must not drop objects once schema_version exceeds SCHEMA_VERSION"
+            );
+            let captured = events.lock().unwrap();
+            let stop_positions: Vec<usize> = captured
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (level, msg))| {
+                    (*level == tracing::Level::WARN
+                        && msg.contains("Stopping background cleanup of legacy 0.2.12"))
+                    .then_some(idx)
+                })
+                .collect();
+            assert_eq!(
+                stop_positions.len(),
+                1,
+                "expected exactly one stop WARN: {captured:?}"
+            );
+            let errors_after_stop: Vec<_> = captured[stop_positions[0] + 1..]
+                .iter()
+                .filter(|(level, msg)| {
+                    *level == tracing::Level::ERROR
+                        && msg.contains("legacy 0.2.12 stored ViewDefinition")
+                })
+                .cloned()
+                .collect();
+            assert!(
+                errors_after_stop.is_empty(),
+                "expected no ERROR logs after stop WARN: {errors_after_stop:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn postgres_legacy_stored_views_install_lock_contention_retries_cleanly() {
+            let (config, dbname) =
+                create_isolated_v57_database("hfs_legacy_sof_install_lock").await;
+            let raw = reindex_test_client_for(&dbname).await;
+            raw.batch_execute(LEGACY_FIXTURE_SQL)
+                .await
+                .expect("install 0.2.12 stored-view fixture");
+
+            // Simulate a 0.2.12 node holding its install advisory lock
+            // (namespace 0x48465356 = 1212568406, key 2) at session level.
+            let blocker = reindex_test_client_for(&dbname).await;
+            blocker
+                .execute("SELECT pg_advisory_lock(1212568406, 2)", &[])
+                .await
+                .expect("acquire 0.2.12 install advisory lock");
+
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+
+            let backend = PostgresBackend::new(config)
+                .await
+                .unwrap()
+                .with_legacy_stored_view_cleanup_timing(
+                    Duration::from_millis(200),
+                    Duration::from_millis(100),
+                );
+            backend
+                .init_schema()
+                .await
+                .expect("startup must succeed when 0.2.12 install lock is held");
+
+            // Tx1 timed out on the install lock and rolled back; every object
+            // remains with no partial state.
+            assert_eq!(
+                remaining_legacy_objects(&raw).await,
+                EXPECTED_LEGACY_OBJECTS
+            );
+            assert!(
+                events.lock().unwrap().iter().any(|(level, msg)| {
+                    *level == tracing::Level::ERROR
+                        && msg
+                            .contains("Failed to drop legacy 0.2.12 stored ViewDefinition objects")
+                }),
+                "expected ERROR log when 0.2.12 install lock timed out"
+            );
+
+            // Release the install lock and confirm the background retry removes
+            // every object cleanly.
+            blocker
+                .execute("SELECT pg_advisory_unlock(1212568406, 2)", &[])
+                .await
+                .expect("release 0.2.12 install advisory lock");
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let objects_gone = remaining_legacy_objects(&raw).await.is_empty();
+                    let removed_logged = events.lock().unwrap().iter().any(|(level, msg)| {
+                        *level == tracing::Level::INFO
+                            && msg.contains("Removed legacy 0.2.12 stored ViewDefinition objects")
+                    });
+                    if objects_gone && removed_logged {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("background retry did not remove objects after install lock release");
+
+            drop(guard);
+            assert_eq!(schema_version(&raw).await, 57);
+        }
+
+        #[tokio::test]
+        async fn postgres_legacy_stored_views_clean_database_is_silent_and_lock_free() {
+            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_clean").await;
+            let blocker = reindex_test_client_for(&dbname).await;
+
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let guard = tracing::subscriber::set_default(CaptureEvents(Arc::clone(&events)));
+
+            let backend = PostgresBackend::new(config)
+                .await
+                .unwrap()
+                .with_legacy_stored_view_cleanup_timing(
+                    Duration::from_millis(200),
+                    Duration::from_millis(100),
+                );
+
+            // Hold EXCLUSIVE on `resources` during two full `init_schema` calls
+            // with a short injected lock timeout. EXCLUSIVE blocks every DDL
+            // lock (including the ACCESS EXCLUSIVE that `DROP TRIGGER IF EXISTS`
+            // acquires even when no trigger exists), while still allowing the
+            // ACCESS SHARE reads performed by patient-export index verification
+            // and `reload_stored_cache`. Completing quickly with no errors or
+            // removal logs proves the cleanup probe skips DDL on clean DBs.
+            blocker
+                .batch_execute("BEGIN; LOCK TABLE resources IN EXCLUSIVE MODE;")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), backend.init_schema())
+                .await
+                .expect("first clean init_schema must not wait on EXCLUSIVE lock")
+                .expect("first clean init");
+            tokio::time::timeout(Duration::from_secs(5), backend.init_schema())
+                .await
+                .expect("second clean init_schema must not wait on EXCLUSIVE lock")
+                .expect("second clean init");
+            blocker.batch_execute("COMMIT").await.unwrap();
+
+            drop(guard);
+
+            let legacy_logs: Vec<_> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, msg)| msg.contains("legacy 0.2.12") || msg.contains("hfs_sof_views"))
+                .cloned()
+                .collect();
+            assert!(
+                legacy_logs.is_empty(),
+                "clean database must log nothing about legacy stored views: {legacy_logs:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn postgres_legacy_stored_views_skipped_on_audit_only_init() {
+            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_audit").await;
+            let raw = reindex_test_client_for(&dbname).await;
+            raw.batch_execute(LEGACY_FIXTURE_SQL)
+                .await
+                .expect("install 0.2.12 stored-view fixture");
+
+            let backend = PostgresBackend::new(config).await.unwrap();
+            backend
+                .init_schema_without_patient_export_index()
+                .await
+                .expect("audit-only init succeeds");
+
+            assert_eq!(
+                remaining_legacy_objects(&raw).await,
+                EXPECTED_LEGACY_OBJECTS,
+                "audit-only init must not touch legacy stored-view objects"
+            );
+        }
+
+        #[tokio::test]
+        async fn postgres_legacy_stored_views_skipped_on_newer_schema_version() {
+            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_newer").await;
+            let raw = reindex_test_client_for(&dbname).await;
+            raw.batch_execute(LEGACY_FIXTURE_SQL)
+                .await
+                .expect("install 0.2.12 stored-view fixture");
+            raw.execute("UPDATE schema_version SET version = 58", &[])
+                .await
+                .unwrap();
+
+            let backend = PostgresBackend::new(config).await.unwrap();
+            let err = backend
+                .init_schema()
+                .await
+                .expect_err("newer schema_version must be refused");
+            assert!(
+                err.to_string().contains("schema_version 58"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                remaining_legacy_objects(&raw).await,
+                EXPECTED_LEGACY_OBJECTS,
+                "refused newer database must not be modified by legacy cleanup"
+            );
+        }
+    }
 }
