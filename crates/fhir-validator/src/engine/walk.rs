@@ -195,16 +195,45 @@ fn add_profile(
     }
 }
 
+/// Longest chain of `base`, `type` and `elementReference` hops
+/// [`add_schemas_to_set`] follows from one schema.
+///
+/// The closure recurses once per hop, so the registry's content would
+/// otherwise set the stack it needs, and a tenant profile can declare a chain
+/// of any length. Chains in the core packs and published profiles are a
+/// handful of hops long.
+pub(crate) const MAX_SCHEMA_CHAIN_DEPTH: usize = 64;
+
 /// Pull `schema` into `set` together with everything it references:
 /// its `base` chain first (ancestors-first ordering), then its complex
 /// `type` (skipped for primitive leaves), then any `elementReference`
 /// target, then the schema itself.
+///
+/// A chain longer than [`MAX_SCHEMA_CHAIN_DEPTH`] is reported as an
+/// [`ErrorKind::UnknownSchema`] error and not followed further.
 pub(super) fn add_schemas_to_set(
     ctx: &mut WalkCtx<'_>,
     set: &mut SchemaSet,
     schema: Arc<FhirSchema>,
     key: &str,
 ) {
+    add_schemas_at_depth(ctx, set, schema, key, 0);
+}
+
+fn add_schemas_at_depth(
+    ctx: &mut WalkCtx<'_>,
+    set: &mut SchemaSet,
+    schema: Arc<FhirSchema>,
+    key: &str,
+    depth: usize,
+) {
+    if depth > MAX_SCHEMA_CHAIN_DEPTH {
+        ctx.error(
+            ErrorKind::UnknownSchema,
+            errors::msg_schema_chain_too_deep(key, MAX_SCHEMA_CHAIN_DEPTH),
+        );
+        return;
+    }
     let identity = Arc::as_ptr(&schema) as usize;
     if !set.seen.insert(identity) {
         return;
@@ -214,7 +243,7 @@ pub(super) fn add_schemas_to_set(
         && !set.contains_key(&base)
     {
         match ctx.resolver.resolve(&base) {
-            Some(base_schema) => add_schemas_to_set(ctx, set, base_schema, &base),
+            Some(base_schema) => add_schemas_at_depth(ctx, set, base_schema, &base, depth + 1),
             None => ctx.error(ErrorKind::UnknownSchema, errors::msg_unknown_schema(&base)),
         }
     }
@@ -224,7 +253,7 @@ pub(super) fn add_schemas_to_set(
         && !set.contains_key(&type_ref)
     {
         match ctx.resolver.resolve(&type_ref) {
-            Some(type_schema) => add_schemas_to_set(ctx, set, type_schema, &type_ref),
+            Some(type_schema) => add_schemas_at_depth(ctx, set, type_schema, &type_ref, depth + 1),
             None => ctx.error(
                 ErrorKind::UnknownSchema,
                 errors::msg_unknown_schema(&type_ref),
@@ -243,7 +272,7 @@ pub(super) fn add_schemas_to_set(
             Some(target) => {
                 if set.followed.insert(Arc::as_ptr(&target) as usize) {
                     let stripped = Arc::new(target.without_cardinality());
-                    add_schemas_to_set(ctx, set, stripped, &ref_key);
+                    add_schemas_at_depth(ctx, set, stripped, &ref_key, depth + 1);
                 }
             }
             None => ctx.error(
@@ -823,7 +852,8 @@ fn merge_extension_schema(entry: &FhirSchema, resolved: Option<&FhirSchema>) -> 
 
 /// Lodash-style `_.isMatch`: partial deep match. Every key present in
 /// `pattern` must exist in `data` and match recursively; extra data keys are
-/// permitted. Arrays match index-wise as a prefix; scalars by equality.
+/// permitted. Each pattern array item must match at least one data array item,
+/// in any order (FHIR pattern[x]); scalars by equality.
 pub(crate) fn is_partial_match(data: &Value, pattern: &Value) -> bool {
     match pattern {
         Value::Object(pattern_map) => {
@@ -838,13 +868,28 @@ pub(crate) fn is_partial_match(data: &Value, pattern: &Value) -> bool {
             let Some(data_items) = data.as_array() else {
                 return false;
             };
-            pattern_items.len() <= data_items.len()
-                && pattern_items
-                    .iter()
-                    .zip(data_items.iter())
-                    .all(|(pv, dv)| is_partial_match(dv, pv))
+            pattern_items
+                .iter()
+                .all(|pv| data_items.iter().any(|dv| is_partial_match(dv, pv)))
         }
         scalar => data == scalar,
+    }
+}
+
+/// Slice membership for a `value`/`pattern` discriminator. The discriminator
+/// path is FHIRPath, so it reaches every item of a repeating element: where
+/// the data holds an array and the converter could not infer that shape from
+/// a sparse differential, one matching item is enough.
+pub(crate) fn is_slice_match(data: &Value, pattern: &Value) -> bool {
+    match (data, pattern) {
+        (Value::Array(items), p) if !p.is_array() => items.iter().any(|d| is_slice_match(d, p)),
+        (Value::Array(items), Value::Array(p)) => p
+            .iter()
+            .all(|pv| items.iter().any(|d| is_slice_match(d, pv))),
+        (Value::Object(d), Value::Object(p)) => p
+            .iter()
+            .all(|(k, pv)| d.get(k).is_some_and(|dv| is_slice_match(dv, pv))),
+        _ => is_partial_match(data, pattern),
     }
 }
 
@@ -915,7 +960,30 @@ mod tests {
             &json!({"a": {"b": 1}})
         ));
         assert!(is_partial_match(&json!([1, 2, 3]), &json!([1, 2])));
-        assert!(!is_partial_match(&json!([2, 1]), &json!([1])));
+        assert!(is_partial_match(&json!([2, 1]), &json!([1])));
         assert!(is_partial_match(&json!(5), &json!(5)));
+    }
+
+    #[test]
+    fn slice_match_reaches_into_repeating_elements() {
+        let pattern = json!({"coding": {"system": "s", "code": "vital-signs"}});
+        let item = json!({"coding": [
+            {"system": "x", "code": "local"},
+            {"system": "s", "code": "vital-signs"}
+        ]});
+        assert!(is_slice_match(&item, &pattern));
+        // Sibling discriminators must hold on the same coding.
+        let split = json!({"coding": [
+            {"system": "s", "code": "local"},
+            {"system": "x", "code": "vital-signs"}
+        ]});
+        assert!(!is_slice_match(&split, &pattern));
+        // A known array can hold an element whose shape was not known.
+        assert!(is_slice_match(
+            &json!({"coding": [{"extension": [{"url": "u"}]}]}),
+            &json!({"coding": [{"extension": {"url": "u"}}]}),
+        ));
+        // The general pattern keyword keeps strict shapes.
+        assert!(!is_partial_match(&item, &pattern));
     }
 }

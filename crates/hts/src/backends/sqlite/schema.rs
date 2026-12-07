@@ -602,6 +602,37 @@ pub fn migrate_authority_rank(conn: &rusqlite::Connection) -> rusqlite::Result<(
     Ok(())
 }
 
+/// Report the rows that still have no `authority_rank`.
+///
+/// Clearing the `.tgz` ledger entries in [`migrate_authority_rank`] only
+/// re-imports packages the bootstrap directory still holds. Content imported
+/// with `hts import`, through `POST /import`, or from a package since removed
+/// from the bootstrap directory has no ledger row and stays unranked until it
+/// is imported again.
+pub fn unranked_content(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<crate::backends::UnrankedContent> {
+    use crate::backends::{UNRANKED_COUNTS_SQL, UNRANKED_SAMPLE_SQL, UnrankedContent};
+
+    let (code_systems, value_sets, concept_maps): (i64, i64, i64) =
+        conn.query_row(UNRANKED_COUNTS_SQL, [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    let mut unranked = UnrankedContent {
+        code_systems,
+        value_sets,
+        concept_maps,
+        sample_urls: Vec::new(),
+    };
+    if !unranked.is_empty() {
+        let mut stmt = conn.prepare(UNRANKED_SAMPLE_SQL)?;
+        unranked.sample_urls = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+    }
+    Ok(unranked)
+}
+
 /// One-time backfill: rank the CodeSystem rows the native importers wrote as
 /// [`AUTHORITY_OWNER`](crate::import::bundle_parser::AUTHORITY_OWNER).
 ///
@@ -662,6 +693,65 @@ pub fn migrate_native_authority_rank(conn: &rusqlite::Connection) -> rusqlite::R
         tracing::info!(
             promoted_code_systems = promoted,
             "Ranked natively imported CodeSystems as owned by their importer"
+        );
+    }
+
+    Ok(())
+}
+
+/// One-time backfill: rank the association-refset ConceptMap rows the SNOMED
+/// CT RF2 importer wrote as
+/// [`AUTHORITY_OWNER`](crate::import::bundle_parser::AUTHORITY_OWNER).
+///
+/// The importer builds those maps from the publisher's own distribution, but
+/// it wrote them unranked or as `AUTHORITY_UNKNOWN`, like any other bundle,
+/// so the import check let an unattributed bundle replace them. The SNOMED CT
+/// archive keeps its ledger entry and is not re-imported to rank them, as for
+/// [`migrate_native_authority_rank`].
+///
+/// Only the importer's own row is promoted: its URL is the association-map
+/// prefix followed by a refset id, and its id is the importer's id for that
+/// refset. A map another source stored at such a URL under its own id keeps
+/// its rank. A sentinel ledger row records that the backfill ran.
+pub fn migrate_native_concept_map_authority_rank(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<()> {
+    use crate::import::bundle_parser::{AUTHORITY_OWNER, AUTHORITY_UNKNOWN};
+    use crate::import::snomed_rf2::{SNOMED_ASSOC_MAP_ID_PREFIX, SNOMED_ASSOC_MAP_URL_PREFIX};
+    use rusqlite::OptionalExtension;
+
+    const MARKER: &str = "#migration:native-concept-map-authority-rank-3158";
+
+    let already_ran: bool = conn
+        .query_row(
+            "SELECT 1 FROM bootstrap_imports WHERE path = ?1",
+            [MARKER],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if already_ran {
+        return Ok(());
+    }
+
+    let promoted = conn.execute(
+        &format!(
+            "UPDATE concept_maps SET authority_rank = {AUTHORITY_OWNER}
+             WHERE (authority_rank IS NULL OR authority_rank = {AUTHORITY_UNKNOWN})
+               AND substr(url, 1, length(?1)) = ?1
+               AND id = ?2 || substr(url, length(?1) + 1)"
+        ),
+        [SNOMED_ASSOC_MAP_URL_PREFIX, SNOMED_ASSOC_MAP_ID_PREFIX],
+    )?;
+    conn.execute(
+        "INSERT INTO bootstrap_imports (path, content_hash, size_bytes) VALUES (?1, '', 0)",
+        [MARKER],
+    )?;
+
+    if promoted > 0 {
+        tracing::info!(
+            promoted_concept_maps = promoted,
+            "Ranked SNOMED CT association-refset ConceptMaps as owned by their importer"
         );
     }
 
@@ -1109,6 +1199,94 @@ mod tests {
         assert!(has_authority_rank(&conn, "code_systems"));
     }
 
+    #[test]
+    fn unranked_content_is_empty_on_a_fresh_schema() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+
+        let unranked = unranked_content(&conn).unwrap();
+
+        assert_eq!(unranked, crate::backends::UnrankedContent::default());
+        assert!(unranked.is_empty());
+        assert!(!unranked.warn_if_any());
+    }
+
+    /// After the upgrade, a row no bootstrap package re-imports keeps a NULL
+    /// rank. It must be reported, and a ranked row must not be.
+    #[test]
+    fn unranked_content_reports_rows_left_null_by_the_upgrade() {
+        let conn = legacy_db();
+        conn.execute_batch(
+            "INSERT INTO code_systems (id, url, version, created_at, updated_at)
+             VALUES ('cs2', 'http://example.org/cs', '2.0.0', 'x', 'x');
+             INSERT INTO value_sets (id, url, version, created_at, updated_at)
+             VALUES ('vs1', 'http://example.org/vs', '1.0.0', 'x', 'x'),
+                    ('vs2', 'http://example.org/ranked-vs', '1.0.0', 'x', 'x');
+             INSERT INTO concept_maps (id, url, created_at)
+             VALUES ('cm1', 'http://example.org/cm', 'x');",
+        )
+        .unwrap();
+        migrate_authority_rank(&conn).unwrap();
+        conn.execute(
+            "UPDATE value_sets SET authority_rank = 1 WHERE id = 'vs2'",
+            [],
+        )
+        .unwrap();
+
+        let unranked = unranked_content(&conn).unwrap();
+
+        assert_eq!(unranked.code_systems, 2);
+        assert_eq!(unranked.value_sets, 1);
+        assert_eq!(unranked.concept_maps, 1);
+        assert_eq!(unranked.total(), 4);
+        assert_eq!(
+            unranked.sample_urls,
+            vec![
+                "http://example.org/cm".to_string(),
+                "http://example.org/cs".to_string(),
+                "http://example.org/vs".to_string(),
+            ],
+            "URLs are distinct and sorted, and a ranked row is left out"
+        );
+        assert!(unranked.warn_if_any());
+    }
+
+    #[test]
+    fn unranked_content_is_empty_once_every_row_is_ranked() {
+        let conn = legacy_db();
+        migrate_authority_rank(&conn).unwrap();
+        assert_eq!(unranked_content(&conn).unwrap().code_systems, 1);
+
+        conn.execute("UPDATE code_systems SET authority_rank = 0", [])
+            .unwrap();
+
+        assert!(unranked_content(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unranked_content_caps_the_sampled_urls() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+        let rows = crate::backends::UnrankedContent::SAMPLE_LIMIT + 5;
+        for i in 0..rows {
+            conn.execute(
+                "INSERT INTO code_systems (id, url, status, content, created_at, updated_at)
+                 VALUES (?1, ?2, 'active', 'complete', 'x', 'x')",
+                rusqlite::params![format!("cs{i}"), format!("http://example.org/cs/{i:03}")],
+            )
+            .unwrap();
+        }
+
+        let unranked = unranked_content(&conn).unwrap();
+
+        assert_eq!(unranked.code_systems, rows as i64);
+        assert_eq!(
+            unranked.sample_urls.len(),
+            crate::backends::UnrankedContent::SAMPLE_LIMIT
+        );
+        assert_eq!(unranked.sample_urls[0], "http://example.org/cs/000");
+    }
+
     fn rank_of(conn: &rusqlite::Connection, id: &str) -> Option<i32> {
         conn.query_row(
             "SELECT authority_rank FROM code_systems WHERE id = ?1",
@@ -1169,6 +1347,67 @@ mod tests {
         .unwrap();
         migrate_native_authority_rank(&conn).unwrap();
         assert_eq!(rank_of(&conn, "rxnorm"), Some(1));
+    }
+
+    fn concept_map_rank_of(conn: &rusqlite::Connection, id: &str) -> Option<i32> {
+        conn.query_row(
+            "SELECT authority_rank FROM concept_maps WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn native_concept_map_backfill_ranks_snomed_association_maps_once() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO concept_maps (id, url, created_at, authority_rank) VALUES
+               ('snomed-assoc-900000000000526001', 'http://snomed.info/sct?fhir_cm=900000000000526001', 'x', NULL),
+               ('snomed-assoc-900000000000527005', 'http://snomed.info/sct?fhir_cm=900000000000527005', 'x', 1),
+               ('foreign', 'http://snomed.info/sct?fhir_cm=900000000000528000', 'x', 1),
+               ('snomed-assoc-900000000000523009', 'http://snomed.info/sctXfhirXcm=900000000000523009', 'x', 1),
+               ('snomed-assoc-1', 'http://example.org/ConceptMap/1', 'x', NULL),
+               ('other', 'http://example.org/ConceptMap/other', 'x', NULL);",
+        )
+        .unwrap();
+
+        migrate_native_concept_map_authority_rank(&conn).unwrap();
+
+        assert_eq!(
+            concept_map_rank_of(&conn, "snomed-assoc-900000000000526001"),
+            Some(0)
+        );
+        assert_eq!(
+            concept_map_rank_of(&conn, "snomed-assoc-900000000000527005"),
+            Some(0)
+        );
+        assert_eq!(
+            concept_map_rank_of(&conn, "foreign"),
+            Some(1),
+            "a map another source stored at an association URL keeps its rank"
+        );
+        assert_eq!(
+            concept_map_rank_of(&conn, "snomed-assoc-900000000000523009"),
+            Some(1),
+            "the URL prefix is matched literally"
+        );
+        assert_eq!(concept_map_rank_of(&conn, "snomed-assoc-1"), None);
+        assert_eq!(concept_map_rank_of(&conn, "other"), None);
+
+        conn.execute(
+            "UPDATE concept_maps SET authority_rank = 1
+              WHERE id = 'snomed-assoc-900000000000526001'",
+            [],
+        )
+        .unwrap();
+        migrate_native_concept_map_authority_rank(&conn).unwrap();
+        assert_eq!(
+            concept_map_rank_of(&conn, "snomed-assoc-900000000000526001"),
+            Some(1),
+            "the sentinel makes it a one-time backfill"
+        );
     }
 
     const ICD9CM_MARKER: &str = "#migration:icd9cm-space-delimited-802";
