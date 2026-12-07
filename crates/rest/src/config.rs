@@ -946,6 +946,13 @@ pub struct BulkSubmitConfig {
     /// reaches this budget the remaining files are not fetched and the
     /// manifest fails. Set with `HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`.
     pub failed_fetch_budget_secs: u64,
+    /// Most files one manifest may list, `output` and `deleted` together. A
+    /// manifest listing more fails with one error naming this setting,
+    /// before any of its files is fetched. Each file that fails or is
+    /// skipped writes its own error artifact and progress update, so this
+    /// also bounds those per manifest. Set with
+    /// `HFS_BULK_SUBMIT_MAX_MANIFEST_FILES`.
+    pub max_manifest_files: u64,
     /// Ceiling, in decoded bytes, on a Bulk Export manifest the worker
     /// fetches; the manifest is read whole. Set with
     /// `HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES`.
@@ -1097,6 +1104,7 @@ impl fmt::Debug for BulkSubmitConfig {
             max_attempts,
             encrypted_file_fetch_timeout_secs,
             failed_fetch_budget_secs,
+            max_manifest_files,
             max_manifest_bytes,
             max_encrypted_file_bytes,
             min_stream_bytes_per_sec,
@@ -1155,6 +1163,7 @@ impl fmt::Debug for BulkSubmitConfig {
                 encrypted_file_fetch_timeout_secs,
             )
             .field("failed_fetch_budget_secs", failed_fetch_budget_secs)
+            .field("max_manifest_files", max_manifest_files)
             .field("max_manifest_bytes", max_manifest_bytes)
             .field("max_encrypted_file_bytes", max_encrypted_file_bytes)
             .field("min_stream_bytes_per_sec", min_stream_bytes_per_sec)
@@ -1223,6 +1232,8 @@ impl Default for BulkSubmitConfig {
             encrypted_file_fetch_timeout_secs: 600,
             failed_fetch_budget_secs:
                 helios_persistence::core::bulk_submit_worker::DEFAULT_FAILED_FETCH_BUDGET.as_secs(),
+            max_manifest_files:
+                helios_persistence::core::bulk_submit_worker::DEFAULT_MAX_MANIFEST_FILES,
             max_manifest_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_MANIFEST_BYTES,
             max_encrypted_file_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_ENCRYPTED_FILE_BYTES,
             min_stream_bytes_per_sec: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_BYTES_PER_SEC,
@@ -1431,6 +1442,7 @@ impl BulkSubmitConfig {
                 "HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET",
                 d.failed_fetch_budget_secs,
             ),
+            max_manifest_files: env.u64("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES", d.max_manifest_files),
             max_manifest_bytes: env.u64("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES", d.max_manifest_bytes),
             max_encrypted_file_bytes: env.u64(
                 "HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES",
@@ -1590,6 +1602,9 @@ impl BulkSubmitConfig {
         }
         if self.failed_fetch_budget_secs == 0 {
             errors.push("HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET must be > 0".to_string());
+        }
+        if self.max_manifest_files == 0 {
+            errors.push("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES must be >= 1".to_string());
         }
         if self.max_manifest_bytes == 0 {
             errors.push("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES must be > 0".to_string());
@@ -5065,6 +5080,24 @@ mod tests {
         };
         let errs = cfg.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("LEASE_DURATION")));
+    }
+
+    #[test]
+    fn test_bulk_submit_config_max_manifest_files_defaults_to_10000_and_rejects_zero() {
+        let cfg = BulkSubmitConfig::default();
+        assert_eq!(cfg.max_manifest_files, 10_000);
+        assert!(cfg.validate().is_ok());
+
+        let cfg = BulkSubmitConfig {
+            max_manifest_files: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES")),
+            "{errs:?}"
+        );
     }
 
     #[test]
