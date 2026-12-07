@@ -877,6 +877,11 @@ pub struct BulkSubmitConfig {
     /// principal. Without authentication the tenant is whatever the caller
     /// names, so the per-tenant cap alone does not bound such a caller.
     pub max_concurrent_anonymous: u32,
+    /// Cap on the manifests one submission may have queued — `pending` or
+    /// `processing` — at a time. A submission holds a single place under the
+    /// two caps above however many manifests it carries, so without this one
+    /// open submission could queue work without bound.
+    pub max_queued_manifests_per_submission: u32,
     /// Resources per ingestion batch — one database transaction per batch.
     /// Defaults to `1000`. The engine ran at `100` for a long time on the
     /// strength of one measurement taken with index-during-ingest on (382 s
@@ -1078,6 +1083,7 @@ impl fmt::Debug for BulkSubmitConfig {
             disable_local_worker,
             max_concurrent_per_tenant,
             max_concurrent_anonymous,
+            max_queued_manifests_per_submission,
             batch_size,
             batch_writers,
             max_line_bytes,
@@ -1132,6 +1138,10 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("disable_local_worker", disable_local_worker)
             .field("max_concurrent_per_tenant", max_concurrent_per_tenant)
             .field("max_concurrent_anonymous", max_concurrent_anonymous)
+            .field(
+                "max_queued_manifests_per_submission",
+                max_queued_manifests_per_submission,
+            )
             .field("batch_size", batch_size)
             .field("batch_writers", batch_writers)
             .field("max_line_bytes", max_line_bytes)
@@ -1200,6 +1210,7 @@ impl Default for BulkSubmitConfig {
             reindex_ids_max: 50_000,
             max_concurrent_per_tenant: 4,
             max_concurrent_anonymous: 16,
+            max_queued_manifests_per_submission: 16,
             batch_size: 1000,
             batch_writers: 4,
             max_line_bytes: helios_persistence::core::bulk_submit::DEFAULT_MAX_LINE_BYTES,
@@ -1396,6 +1407,10 @@ impl BulkSubmitConfig {
                 "HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS",
                 d.max_concurrent_anonymous,
             ),
+            max_queued_manifests_per_submission: env.u32(
+                "HFS_BULK_SUBMIT_MAX_QUEUED_MANIFESTS_PER_SUBMISSION",
+                d.max_queued_manifests_per_submission,
+            ),
             batch_size: env.u32("HFS_BULK_SUBMIT_BATCH_SIZE", d.batch_size),
             batch_writers: env.u32("HFS_BULK_SUBMIT_BATCH_WRITERS", d.batch_writers),
             max_line_bytes: env.u64("HFS_BULK_SUBMIT_MAX_LINE_BYTES", d.max_line_bytes),
@@ -1545,6 +1560,11 @@ impl BulkSubmitConfig {
         }
         if self.max_concurrent_anonymous == 0 {
             errors.push("HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS must be >= 1".to_string());
+        }
+        if self.max_queued_manifests_per_submission == 0 {
+            errors.push(
+                "HFS_BULK_SUBMIT_MAX_QUEUED_MANIFESTS_PER_SUBMISSION must be >= 1".to_string(),
+            );
         }
         if self.batch_size == 0 {
             errors.push("HFS_BULK_SUBMIT_BATCH_SIZE must be >= 1".to_string());
@@ -4796,6 +4816,20 @@ mod tests {
         assert!(
             errs.iter()
                 .any(|e| e.contains("HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn test_bulk_submit_config_zero_max_queued_manifests_per_submission() {
+        let submit = BulkSubmitConfig {
+            max_queued_manifests_per_submission: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = submit.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_MAX_QUEUED_MANIFESTS_PER_SUBMISSION")),
             "{errs:?}"
         );
     }
