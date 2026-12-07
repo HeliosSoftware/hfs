@@ -128,30 +128,10 @@ impl SearchParams {
     /// Includes: _id, _lastUpdated, _tag, _profile, _security, _source, _has,
     ///           _list, _text, _content, _filter, _query, _type
     pub fn search_params(&self) -> impl Iterator<Item = (&String, &String)> {
-        const EXCLUDED_PARAMS: &[&str] = &[
-            "_count",
-            "_offset",
-            "_cursor",
-            "_sort",
-            "_total",
-            "_summary",
-            "_elements",
-            "_include",
-            "_include:iterate",
-            "_revinclude",
-            "_revinclude:iterate",
-            "_contained",
-            "_containedType",
-            // `_score` is an output/sort concept (Bundle.entry.search.score,
-            // `_sort=_score`), never a result filter — ignore it as an input.
-            "_score",
-            "_format",
-            "_pretty",
-        ];
         self.pairs
             .iter()
             .map(|(k, v)| (k, v))
-            .filter(|(k, _)| !EXCLUDED_PARAMS.contains(&k.as_str()))
+            .filter(|(k, _)| !is_result_parameter(k))
     }
 
     /// Returns the page size (_count).
@@ -224,6 +204,32 @@ fn collect_includes(pairs: &[(String, String)], base: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether `name` is a result format/pagination parameter, which
+/// [`SearchParams::search_params`] leaves out, rather than one that filters.
+pub(crate) fn is_result_parameter(name: &str) -> bool {
+    const RESULT_PARAMS: &[&str] = &[
+        "_count",
+        "_offset",
+        "_cursor",
+        "_sort",
+        "_total",
+        "_summary",
+        "_elements",
+        "_include",
+        "_include:iterate",
+        "_revinclude",
+        "_revinclude:iterate",
+        "_contained",
+        "_containedType",
+        // `_score` is an output/sort concept (Bundle.entry.search.score,
+        // `_sort=_score`), never a result filter — ignore it as an input.
+        "_score",
+        "_format",
+        "_pretty",
+    ];
+    RESULT_PARAMS.contains(&name)
 }
 
 /// Parses a single sort token into a structured param (`-field` = descending).

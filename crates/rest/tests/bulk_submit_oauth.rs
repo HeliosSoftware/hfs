@@ -281,7 +281,7 @@ async fn a_trusted_provider_origin_may_receive_the_token() {
     let (idp, _, token_hits) = spawn_idp(None).await;
     let files = other_origin().await;
     let discovery = vec![format!("{idp}/.well-known/smart-configuration")];
-    let provider = provider(&[&idp, &files], &[&idp]);
+    let provider = provider(&[&idp, &files], &[&idp, &files]);
 
     let token = provider
         .token(

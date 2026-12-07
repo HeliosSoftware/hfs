@@ -1043,6 +1043,78 @@ async fn expand_tree_with_count_is_subject_to_the_limit() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// A `count` larger than the limit does not switch the limit off. The header
+/// sets the limit to two codes for these requests; the ECL is-a value set
+/// has three (limb, arm, leg).
+#[tokio::test(flavor = "multi_thread")]
+async fn expand_count_above_the_limit_is_lowered_to_the_limit() {
+    let app = TestAppPg::new().await;
+    app.import_bundle_ok(bundles::ecl_bundle()).await;
+
+    let request = |paging: &[(&str, u64)]| {
+        let mut parameter = vec![
+            serde_json::json!({"name": "url", "valueUri": bundles::ECL_ISA_VS_URL}),
+            serde_json::json!({"name": "hierarchical", "valueBoolean": false}),
+        ];
+        for (name, value) in paging {
+            parameter.push(serde_json::json!({"name": name, "valueInteger": value}));
+        }
+        serde_json::json!({"resourceType": "Parameters", "parameter": parameter}).to_string()
+    };
+    let codes = |body: &serde_json::Value| -> Vec<String> {
+        body["expansion"]["contains"]
+            .as_array()
+            .map(|contains| {
+                contains
+                    .iter()
+                    .filter_map(|entry| entry["code"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let limit = ("x-too-costly-threshold", "2");
+
+    // No `count`: the whole expansion is over the limit.
+    let (status, body) = app
+        .post_fhir_with_header("/ValueSet/$expand", request(&[]), limit)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // A `count` over the limit is served as a page of the limit's size.
+    let (status, body) = app
+        .post_fhir_with_header(
+            "/ValueSet/$expand",
+            request(&[("count", u64::from(u32::MAX))]),
+            limit,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(codes(&body).len(), 2, "{body}");
+    let echoed = body["expansion"]["parameter"]
+        .as_array()
+        .and_then(|parameters| parameters.iter().find(|p| p["name"] == "count"))
+        .and_then(|p| p["valueInteger"].as_u64());
+    assert_eq!(echoed, Some(2), "{body}");
+
+    // A `count` within the limit still pages through the larger expansion.
+    let mut seen = Vec::new();
+    for offset in 0..3 {
+        let (status, body) = app
+            .post_fhir_with_header(
+                "/ValueSet/$expand",
+                request(&[("count", 1), ("offset", offset)]),
+                limit,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let page = codes(&body);
+        assert_eq!(page.len(), 1, "{body}");
+        seen.extend(page);
+    }
+    seen.sort();
+    assert_eq!(seen, ["arm", "leg", "limb"]);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Multi-version ConceptMap translate
 // ═══════════════════════════════════════════════════════════════════════════════
