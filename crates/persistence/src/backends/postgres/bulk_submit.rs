@@ -967,6 +967,9 @@ impl BulkSubmitProvider for PostgresBackend {
         let transaction_options = crate::core::TransactionOptions {
             fhir_version: Some(FhirVersion::default_enabled()),
             defer_search_indexing: options.defer_indexing,
+            // A load rewrites whole resource types: rebuilding each stored
+            // view once afterwards is cheaper than maintaining it per batch.
+            defer_stored_views: true,
             ..Default::default()
         };
         let lock_plan = planned_batch_keys(&entries);
@@ -3325,6 +3328,29 @@ impl SubmitWorkerStorage for PostgresBackend {
                                      AND m.submission_id = s.submission_id
                                      AND m.status IN ('pending', 'processing')))",
                 &[&tenant.tenant_id().as_str()],
+            )
+            .await
+            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+        let count: i64 = row.get(0);
+        Ok(count.max(0) as u64)
+    }
+
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_one(
+                "SELECT COUNT(*) FROM bulk_submissions s
+                 WHERE s.status = 'in-progress'
+                   AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                                    WHERE m.tenant_id = s.tenant_id
+                                      AND m.submitter = s.submitter
+                                      AND m.submission_id = s.submission_id)
+                        OR EXISTS (SELECT 1 FROM bulk_manifests m
+                                   WHERE m.tenant_id = s.tenant_id
+                                     AND m.submitter = s.submitter
+                                     AND m.submission_id = s.submission_id
+                                     AND m.status IN ('pending', 'processing')))",
+                &[],
             )
             .await
             .map_err(|e| internal_error(format!("count active submissions: {e}")))?;

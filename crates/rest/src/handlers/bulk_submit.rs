@@ -444,20 +444,28 @@ fn check_sources(req: &SubmitRequest, cfg: &BulkSubmitConfig) -> RestResult<()> 
 /// tenant (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`), before anything is stored.
 /// HFS presents that identity only for an `oauthMetadataUrl` and only with
 /// outbound OAuth configured, so a kick-off without either is not checked.
-/// The worker checks the token endpoint the metadata names again.
+/// With both, the `manifestUrl` is fetched with the token obtained there, so
+/// it must be at a location mapped to the tenant as well. The worker checks
+/// again, and also checks the token endpoint the metadata names and every
+/// manifest output URL.
 fn check_provider_tenants(
     req: &SubmitRequest,
     cfg: &BulkSubmitConfig,
     tenant_id: &str,
 ) -> RestResult<()> {
-    if !cfg.outbound_oauth_configured() {
+    if !cfg.outbound_oauth_configured() || req.oauth_metadata_urls.is_empty() {
         return Ok(());
     }
     let bindings = ProviderTenants::parse(&cfg.provider_tenants).unwrap_or_default();
-    for url in &req.oauth_metadata_urls {
+    let named = req
+        .oauth_metadata_urls
+        .iter()
+        .map(|url| ("oauthMetadataUrl", url))
+        .chain(req.manifest_url.iter().map(|url| ("manifestUrl", url)));
+    for (parameter, url) in named {
         if let Some(reason) = bindings.refusal(url, tenant_id) {
             return Err(RestError::Forbidden {
-                message: format!("`oauthMetadataUrl` {} {reason}", redact_url(url)),
+                message: format!("`{parameter}` {} {reason}", redact_url(url)),
             });
         }
     }
@@ -823,6 +831,23 @@ where
                 // available and keeps retries off a tight loop.
                 retry_after_secs: Some(cfg.retry_after_secs),
             });
+        }
+        // Server-wide concurrency cap for a caller without a principal, whose
+        // tenant is whatever it named.
+        if principal.is_none() {
+            let active = jobs
+                .count_active_submissions_all_tenants()
+                .await
+                .map_err(RestError::from)?;
+            if active >= cfg.max_concurrent_anonymous as u64 {
+                return Err(RestError::TooManyRequests {
+                    message: format!(
+                        "too many concurrent submissions across all tenants for requests without authentication (max {})",
+                        cfg.max_concurrent_anonymous
+                    ),
+                    retry_after_secs: Some(cfg.retry_after_secs),
+                });
+            }
         }
         let requires_token = cfg.requires_access_token != "false";
         jobs.create_submission(ctx, &sub_id, None)
@@ -1924,7 +1949,10 @@ mod tests {
         assert!(!err.contains("secret123"), "{err}");
         assert!(!err.contains("  "), "one sentence, single-spaced: {err}");
 
-        let mapped = outbound(&["https://auth.example=t1|t2"]);
+        let mapped = outbound(&[
+            "https://auth.example=t1|t2",
+            "https://provider.example=t1|t2",
+        ]);
         assert_eq!(refusal(&mapped, "t1"), None);
         assert_eq!(refusal(&mapped, "t2"), None);
         let err = refusal(&mapped, "t3").expect("another tenant is refused");
@@ -1933,8 +1961,73 @@ mod tests {
         let elsewhere = outbound(&["https://provider.example=t1"]);
         assert!(
             refusal(&elsewhere, "t1").is_some(),
-            "the metadata origin is the one that must be mapped"
+            "the metadata origin must be mapped"
         );
+    }
+
+    #[test]
+    fn test_check_provider_tenants_refuses_a_manifest_at_another_tenants_provider() {
+        let request = |manifest_url: &str, with_metadata: bool| {
+            let mut parameter = vec![
+                json!({"name": "submitter", "valueIdentifier": {"system": "http://ehr", "value": "ehr-1"}}),
+                json!({"name": "submissionId", "valueString": "s1"}),
+                json!({"name": "manifestUrl", "valueUrl": manifest_url}),
+                json!({"name": "fhirBaseUrl", "valueUrl": "https://data.example/fhir"}),
+            ];
+            if with_metadata {
+                parameter.push(json!({
+                    "name": "oauthMetadataUrl",
+                    "valueUrl": "https://auth.example/.well-known/smart-configuration"
+                }));
+            }
+            parse_submit_request(&json!({"resourceType": "Parameters", "parameter": parameter}))
+                .expect("valid")
+        };
+        let cfg = |bindings: &[&str]| BulkSubmitConfig {
+            client_id: Some("hfs".to_string()),
+            private_key: Some("pem".to_string()),
+            provider_tenants: bindings.iter().map(|s| s.to_string()).collect(),
+            ..BulkSubmitConfig::default()
+        };
+        let refusal = |req: &SubmitRequest, cfg: &BulkSubmitConfig, tenant: &str| {
+            match check_provider_tenants(req, cfg, tenant) {
+                Ok(()) => None,
+                Err(RestError::Forbidden { message }) => Some(message),
+                Err(other) => panic!("expected a 403, got {other:?}"),
+            }
+        };
+
+        // One authorization server issues tokens for both tenants' providers;
+        // the data of `ty`'s provider is on its own origin.
+        let shared = cfg(&["https://auth.example=tx|ty", "https://data.example=ty"]);
+        let manifest = request(
+            "https://data.example/bulk/manifest.json?sig=secret123",
+            true,
+        );
+        assert_eq!(refusal(&manifest, &shared, "ty"), None);
+        let err = refusal(&manifest, &shared, "tx").expect("tx is not mapped to the data origin");
+        assert!(err.contains("`manifestUrl`"), "{err}");
+        assert!(err.contains("https://data.example"), "{err}");
+        assert!(err.contains("'tx'"), "{err}");
+        assert!(err.contains("HFS_BULK_SUBMIT_PROVIDER_TENANTS"), "{err}");
+        assert!(!err.contains("secret123"), "{err}");
+
+        // Providers that share one origin are told apart by path.
+        let by_path = cfg(&[
+            "https://auth.example=tx|ty",
+            "https://data.example/org-a=tx",
+            "https://data.example/org-b=ty",
+        ]);
+        let org_b = request("https://data.example/org-b/manifest.json", true);
+        assert_eq!(refusal(&org_b, &by_path, "ty"), None);
+        assert!(refusal(&org_b, &by_path, "tx").is_some());
+        let org_a = request("https://data.example/org-a/manifest.json", true);
+        assert_eq!(refusal(&org_a, &by_path, "tx"), None);
+
+        // Without an oauthMetadataUrl no token is obtained, so the manifest
+        // is fetched anonymously and the mapping does not apply.
+        let anonymous = request("https://data.example/bulk/manifest.json", false);
+        assert_eq!(refusal(&anonymous, &shared, "tx"), None);
     }
 
     #[test]

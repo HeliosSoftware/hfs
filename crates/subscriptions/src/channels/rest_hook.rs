@@ -82,6 +82,9 @@ impl RestHookChannel {
             if let Some(reason) = check_endpoint_host(endpoint) {
                 return Ok(DispatchResult::PermanentError(reason));
             }
+            if let Some(reason) = egress::check_endpoint_resolution(endpoint).await {
+                return Ok(DispatchResult::PermanentError(reason));
+            }
         }
 
         let mut request = self
@@ -493,11 +496,18 @@ mod tests {
         let channel = RestHookChannel::new().with_private_endpoints_allowed(true);
         let mut sub = test_subscription(&format!("{}/hook", server.uri()), PayloadContent::IdOnly);
         sub.channel.headers = vec![
+            "Forwarded: for=127.0.0.1;host=internal-admin.example".to_string(),
+            "X-Forwarded-For: 127.0.0.1".to_string(),
             "X-Forwarded-Host: internal-admin.example".to_string(),
-            "Forwarded: host=internal-admin.example".to_string(),
-            "X-Real-IP: 10.0.0.1".to_string(),
+            "X-Forwarded-Proto: https".to_string(),
+            "X-Forwarded-Port: 443".to_string(),
+            "X-Forwarded-Prefix: /admin".to_string(),
+            "X-Real-IP: 127.0.0.1".to_string(),
             "X-Original-URL: /admin".to_string(),
+            "X-Rewrite-URL: /admin".to_string(),
             "X-HTTP-Method-Override: DELETE".to_string(),
+            "X-Method-Override: DELETE".to_string(),
+            "X-HTTP-Method: DELETE".to_string(),
             "X-Api-Key: receiver-secret".to_string(),
         ];
         let result = channel.dispatch(&sub, &test_bundle()).await.unwrap();
@@ -506,11 +516,18 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
         for name in [
-            "x-forwarded-host",
             "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-forwarded-port",
+            "x-forwarded-prefix",
             "x-real-ip",
             "x-original-url",
+            "x-rewrite-url",
             "x-http-method-override",
+            "x-method-override",
+            "x-http-method",
         ] {
             assert!(requests[0].headers.get(name).is_none(), "{name}");
         }

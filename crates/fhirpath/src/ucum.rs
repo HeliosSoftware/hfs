@@ -96,7 +96,7 @@ pub fn is_calendar_vs_ucum_year_or_month(unit1: &str, unit2: &str) -> bool {
 }
 
 /// Whether `unit` is the calendar keyword `year` or `month` (singular or plural).
-fn is_calendar_year_or_month(unit: &str) -> bool {
+pub(crate) fn is_calendar_year_or_month(unit: &str) -> bool {
     matches!(
         unit.to_lowercase().as_str(),
         "year" | "years" | "month" | "months"
@@ -117,6 +117,125 @@ pub fn is_calendar_year_or_month_unorderable(unit1: &str, unit2: &str) -> bool {
         (true, true) => calendar_to_ucum_unit(unit1) != calendar_to_ucum_unit(unit2),
         (true, false) | (false, true) => true,
         (false, false) => false,
+    }
+}
+
+/// Whether `unit` is a calendar duration keyword (`year`, `days`, ...), as
+/// opposed to a UCUM unit.
+fn is_calendar_keyword(unit: &str) -> bool {
+    calendar_to_ucum_unit(unit) != unit
+}
+
+/// The unit as UCUM sees it for `+` and `-`: a calendar keyword as its UCUM
+/// unit, and a unit that is only an annotation (`{tablets}`) as `1`, which is
+/// what UCUM defines an annotation to be.
+fn additive_ucum_unit(unit: &str) -> String {
+    let is_annotation = unit.len() > 2
+        && unit.starts_with('{')
+        && unit.ends_with('}')
+        && !unit[1..unit.len() - 1].contains(['{', '}']);
+    if is_annotation {
+        "1".to_string()
+    } else {
+        calendar_to_ucum_unit(unit)
+    }
+}
+
+/// Brings the two operands of a Quantity `+` or `-` to one unit.
+///
+/// Returns the left value, the right value and the unit they are both in, or
+/// `None` when the two cannot be added (the result of the operator is empty):
+///
+/// - The same unit, or the singular and plural of one calendar keyword: the
+///   values as they are, in the left unit.
+/// - A calendar keyword and the UCUM unit it stands for (`4 days + 1 'd'`):
+///   the values as they are, in the UCUM unit.
+/// - A unit of `'1'` (which is also what a plain number converts to) against
+///   a unit that has a dimension: the number counts in the other side's unit,
+///   so `1 'mg' + 1` is `2 'mg'` and `1 day + 1` is `2 days`.
+/// - A calendar `year` or `month` against anything but a calendar year or
+///   month: `None`. They have no fixed length, so `1 year + 1 day` and
+///   `1 year + 1 'a'` are empty; `1 year + 6 months` is `18 months`.
+/// - Units of the same dimension: both in the more granular unit, so
+///   `3 'm' + 3 'cm'` is `303 'cm'` and `5 '%' + 1` is `105 '%'`. Of two units
+///   of the same size the one that is not `'1'` is kept
+///   (`1 + 2 '{tablets}'` is `3 '{tablets}'`), otherwise the left one.
+/// - Different dimensions, or a unit that is not valid: `None`.
+///
+/// A calendar keyword as the unit of the result is the plural, whichever way
+/// the operands were written: `1 year + 1 year` is `2 years`.
+pub fn additive_operands(
+    val_l: Decimal,
+    unit_l: &str,
+    val_r: Decimal,
+    unit_r: &str,
+) -> Option<(Decimal, Decimal, String)> {
+    let (val_l, val_r, unit) = additive_operands_in_one_unit(val_l, unit_l, val_r, unit_r)?;
+    let unit = if is_calendar_keyword(&unit) && !unit.ends_with('s') {
+        format!("{unit}s")
+    } else {
+        unit
+    };
+    Some((val_l, val_r, unit))
+}
+
+fn additive_operands_in_one_unit(
+    val_l: Decimal,
+    unit_l: &str,
+    val_r: Decimal,
+    unit_r: &str,
+) -> Option<(Decimal, Decimal, String)> {
+    let ucum_l = additive_ucum_unit(unit_l);
+    let ucum_r = additive_ucum_unit(unit_r);
+
+    if unit_l == unit_r
+        || (is_calendar_keyword(unit_l) && is_calendar_keyword(unit_r) && ucum_l == ucum_r)
+    {
+        return Some((val_l, val_r, unit_l.to_string()));
+    }
+
+    // A unit that is valid and is not a pure number.
+    let has_dimension = |ucum: &str| {
+        ucum != "1" && validate(ucum).is_ok() && !is_comparable(ucum, "1").unwrap_or(false)
+    };
+    if unit_l == "1" && has_dimension(&ucum_r) {
+        return Some((val_l, val_r, unit_r.to_string()));
+    }
+    if unit_r == "1" && has_dimension(&ucum_l) {
+        return Some((val_l, val_r, unit_l.to_string()));
+    }
+
+    if is_calendar_year_or_month(unit_l) != is_calendar_year_or_month(unit_r) {
+        return None;
+    }
+    // Two spellings of one UCUM unit (`day` and `'d'`, `{tablets}` and `1`).
+    if ucum_l == ucum_r && (ucum_l == "1" || validate(&ucum_l).is_ok()) {
+        let unit = if unit_l == "1" || (is_calendar_keyword(unit_l) && !is_calendar_keyword(unit_r))
+        {
+            unit_r
+        } else {
+            unit_l
+        };
+        return Some((val_l, val_r, unit.to_string()));
+    }
+    if !is_comparable(&ucum_l, &ucum_r).unwrap_or(false) {
+        return None;
+    }
+
+    // The more granular unit is the one more of which make up the other.
+    let one_l_in_r = convert_units(Decimal::ONE, &ucum_l, &ucum_r).ok()?;
+    let one_r_in_l = convert_units(Decimal::ONE, &ucum_r, &ucum_l).ok()?;
+    let right_is_finer = if one_l_in_r == one_r_in_l {
+        unit_l == "1"
+    } else {
+        one_l_in_r > one_r_in_l
+    };
+    if right_is_finer {
+        let converted = convert_units(val_l, &ucum_l, &ucum_r).ok()?;
+        Some((converted, val_r, unit_r.to_string()))
+    } else {
+        let converted = convert_units(val_r, &ucum_r, &ucum_l).ok()?;
+        Some((val_l, converted, unit_l.to_string()))
     }
 }
 
