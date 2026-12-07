@@ -214,10 +214,12 @@ fn administrative_permission(method: &axum::http::Method) -> helios_auth::SmartP
 
 /// Middleware: with a login installed, an administrative route is reached
 /// only when the principal [`require_session`] stamped from the session's
-/// verified token carries a `system/*` scope with the method's permission.
-/// Anything else is answered `403` with the shell's notice. Without a login
-/// installed this is a no-op: the bearer-only posture refuses these routes
-/// elsewhere, and with authentication off nothing can be asked.
+/// verified token carries no tenant claim and holds a `system/*` scope with
+/// the method's permission. A token bound to a tenant is refused on every
+/// method, as on the JSON `/admin/tenants` API. Anything else is answered
+/// `403` with the shell's notice. Without a login installed this is a no-op:
+/// the bearer-only posture refuses these routes elsewhere, and with
+/// authentication off nothing can be asked.
 pub(crate) async fn require_system_scope(
     State(state): State<WebState>,
     request: Request,
@@ -227,26 +229,28 @@ pub(crate) async fn require_system_scope(
         return next.run(request).await;
     }
     let permission = administrative_permission(request.method());
-    let allowed = request
-        .extensions()
-        .get::<helios_auth::Principal>()
-        .is_some_and(|principal| principal.scopes.has_system_scope(permission));
-    match allowed {
-        true => next.run(request).await,
-        false => {
-            let locale = request
-                .extensions()
-                .get::<crate::i18n::RequestLocale>()
-                .copied()
-                .unwrap_or_default();
-            (
-                StatusCode::FORBIDDEN,
-                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                crate::i18n::I18n::new(locale).t("auth-admin-scope"),
-            )
-                .into_response()
+    let principal = request.extensions().get::<helios_auth::Principal>();
+    let refusal = match principal {
+        Some(principal) if principal.tenant_id().is_some_and(|t| !t.is_empty()) => {
+            Some("auth-admin-tenant-bound")
         }
-    }
+        Some(principal) if principal.scopes.has_system_scope(permission) => None,
+        _ => Some("auth-admin-scope"),
+    };
+    let Some(notice) = refusal else {
+        return next.run(request).await;
+    };
+    let locale = request
+        .extensions()
+        .get::<crate::i18n::RequestLocale>()
+        .copied()
+        .unwrap_or_default();
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        crate::i18n::I18n::new(locale).t(notice),
+    )
+        .into_response()
 }
 
 /// Stamped by [`require_session`] next to the identity-only principal when

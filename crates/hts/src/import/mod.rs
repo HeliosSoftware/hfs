@@ -365,11 +365,11 @@ pub trait BundleImportBackend: Send + Sync {
 
     /// [`Self::import_bundle`] (or [`Self::import_bundle_deferred`] with
     /// `defer_closure`) for a bundle a native importer built from a
-    /// publisher's own distribution. Its CodeSystems are ranked
-    /// [`bundle_parser::AUTHORITY_OWNER`], as
+    /// publisher's own distribution. Its CodeSystems, ValueSets and
+    /// ConceptMaps are ranked [`bundle_parser::AUTHORITY_OWNER`], as
     /// `bundle_builder::build_parsed_code_system` ranks SNOMED CT and LOINC,
-    /// so an unattributed import of the same `(url, version)` cannot replace
-    /// them. A parsed bundle has no package canonical, which would rank them
+    /// so an unattributed import of the same canonical cannot replace them.
+    /// A parsed bundle has no package canonical, which would rank them
     /// [`bundle_parser::AUTHORITY_UNKNOWN`], the rank of any other bundle.
     async fn import_native_bundle(
         &self,
@@ -380,6 +380,12 @@ pub trait BundleImportBackend: Send + Sync {
         let mut parsed = bundle_parser::parse_bundle(data)?;
         for cs in &mut parsed.code_systems {
             cs.authority_rank = bundle_parser::AUTHORITY_OWNER;
+        }
+        for vs in &mut parsed.value_sets {
+            vs.authority_rank = bundle_parser::AUTHORITY_OWNER;
+        }
+        for cm in &mut parsed.concept_maps {
+            cm.authority_rank = bundle_parser::AUTHORITY_OWNER;
         }
         parsed.defer_closure = defer_closure;
         self.import_parsed(ctx, parsed).await
