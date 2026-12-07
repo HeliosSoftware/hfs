@@ -475,6 +475,11 @@ where
     F: Fn(Vec<String>) -> Fut,
     Fut: Future<Output = Result<Vec<Value>, SofError>>,
 {
+    if query.filters.slice.is_some() {
+        return Err(SqlQueryError::Internal(
+            "slice filters are not supported on NativeSqlQuery.filters".to_string(),
+        ));
+    }
     let mut labels = HashSet::new();
     for relation in &query.relations {
         for label in &relation.labels {

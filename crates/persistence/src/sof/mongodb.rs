@@ -114,6 +114,11 @@ impl SofRunner for MongoInDbRunner {
         view_definition: serde_json::Value,
         filters: ViewFilters,
     ) -> Result<RowStream, SofError> {
+        if filters.slice.is_some() {
+            return Err(SofError::Uncompilable {
+                reason: "slice peeks are not supported by the MongoDB runner".to_string(),
+            });
+        }
         if !filters.patient.is_empty() || !filters.group.is_empty() {
             // Compartment filtering has no pipeline form yet: hand the run to
             // the fallback runner when the backend wired one.

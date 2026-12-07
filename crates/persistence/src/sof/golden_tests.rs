@@ -6,7 +6,7 @@
 use helios_fhir::FhirVersion;
 use serde_json::{Value, json};
 
-use crate::core::sof_runner::ViewFilters;
+use crate::core::sof_runner::{ViewFilters, ViewSlice};
 
 use super::compiler::SqlDialect;
 use super::ir::LitValue;
@@ -183,6 +183,7 @@ fn cases() -> Vec<Case> {
             limit: Some(50),
             fhir_version: None,
             resolve_grant: None,
+            slice: None,
         },
         paged: false,
     });
@@ -314,6 +315,35 @@ fn cases() -> Vec<Case> {
             paged: true,
         });
     }
+    // Peek slice pages: real cursor values bound in the trailing range slots,
+    // explicit total order for unionAll/repeat, SQL LIMIT kept per dialect.
+    for (name, source) in [
+        ("peek-page-flat", "flat"),
+        ("peek-page-foreach", "foreach"),
+        ("peek-page-union", "union"),
+        ("peek-page-repeat", "repeat"),
+    ] {
+        let view = cases
+            .iter()
+            .find(|c| c.name == source)
+            .unwrap()
+            .view
+            .clone();
+        cases.push(Case {
+            name,
+            view,
+            filters: ViewFilters {
+                since: Some("2024-01-01T00:00:00Z".parse().unwrap()),
+                limit: Some(50),
+                slice: Some(ViewSlice::Range {
+                    after: "p-010".to_string(),
+                    through: "p-050".to_string(),
+                }),
+                ..Default::default()
+            },
+            paged: false,
+        });
+    }
     cases
 }
 
@@ -339,7 +369,7 @@ async fn check(dialect: SqlDialect, name: &str) {
         std::fs::create_dir_all(&directory).unwrap();
     }
     let cases = cases();
-    assert_eq!(cases.len(), 35, "all golden cases must execute");
+    assert_eq!(cases.len(), 39, "all golden cases must execute");
     for case in cases {
         let groups = || {
             vec![

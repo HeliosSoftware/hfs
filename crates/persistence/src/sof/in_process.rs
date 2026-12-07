@@ -395,6 +395,14 @@ impl SofRunner for InProcessSofRunner {
         view_definition: Value,
         filters: ViewFilters,
     ) -> Result<RowStream, SofError> {
+        if filters.slice.is_some() {
+            return Err(SofError::Uncompilable {
+                reason: format!(
+                    "the {} runner does not support slice peeks",
+                    self.runner_name
+                ),
+            });
+        }
         let uses_resolve = view_uses_resolve(&view_definition);
         // A client-named version (#2254) is both what the run reads — only
         // resources stored under it — and what it parses them, the view and
@@ -1710,5 +1718,38 @@ mod tests {
                 assert!(err.to_string().contains(col), "{col}: {err}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn in_process_runner_rejects_slice_and_reports_unsupported() {
+        use crate::core::sof_runner::ViewSlice;
+
+        let runner =
+            InProcessSofRunner::new(StaticScan::of(vec![patient()]), FhirVersion::R4, "test");
+        assert!(!runner.supports_slices());
+        let bound_err = runner
+            .peek_page_bound(&tenant(), "Patient", "", 10)
+            .await
+            .expect_err("peek_page_bound must error when slices are unsupported");
+        assert!(matches!(bound_err, SofError::Uncompilable { .. }));
+
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+        let filters = ViewFilters {
+            slice: Some(ViewSlice::Range {
+                after: String::new(),
+                through: "z".to_string(),
+            }),
+            ..Default::default()
+        };
+        let err = match runner.run_view(&tenant(), view, filters).await {
+            Err(e) => e,
+            Ok(_) => panic!("in-process runner must reject slice filters"),
+        };
+        assert!(matches!(err, SofError::Uncompilable { .. }));
     }
 }

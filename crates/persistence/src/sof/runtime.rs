@@ -10,7 +10,7 @@ use std::future::Future;
 use helios_fhir::FhirVersion;
 use serde_json::Value;
 
-use crate::core::sof_runner::{SofError, ViewFilters};
+use crate::core::sof_runner::{SofError, ViewFilters, ViewSlice};
 
 use super::compile_view::build_plan;
 use super::compiler::{CompileTarget, CompiledQuery, OutputLimitStrategy, SqlDialect, dialect_for};
@@ -107,6 +107,11 @@ impl SqlRunPlan {
         paged: bool,
     ) -> Result<PreparedSqlRun, SofError> {
         debug_assert!(filters.group.is_empty(), "resolve groups before binding");
+        if paged && filters.slice.is_some() {
+            return Err(SofError::Uncompilable {
+                reason: "cannot combine a peek slice with export paging".to_string(),
+            });
+        }
         let mut params = vec![
             RuntimeParam::Text(tenant_id.to_string()),
             RuntimeParam::Text(self.resource_type.clone()),
@@ -119,6 +124,11 @@ impl SqlRunPlan {
             let after = push_param(&mut params, RuntimeParam::Text(String::new()));
             let through = push_param(&mut params, RuntimeParam::Text(String::new()));
             filter.id_range = Some((after, through));
+        } else if let Some(ViewSlice::Range { after, through }) = &filters.slice {
+            // Bind the real cursor bounds in the same trailing range slots.
+            let after_slot = push_param(&mut params, RuntimeParam::Text(after.clone()));
+            let through_slot = push_param(&mut params, RuntimeParam::Text(through.clone()));
+            filter.id_range = Some((after_slot, through_slot));
         }
         attach_resource_filter(&mut self.plan, &filter);
         let emitted = emit_plan(&self.plan, dialect_for(self.dialect).as_ref())?;
@@ -128,6 +138,19 @@ impl SqlRunPlan {
             column_decodes: emitted.column_decodes,
             constants: self.constants,
         };
+        // Explicit total order inside a slice page for unionAll/repeat plans,
+        // which emit no outer ORDER BY on their own. Flat and forEach plans
+        // already order by id + occurrence ordinals when `id_range` is set.
+        if filters.slice.is_some()
+            && self.limit_strategy == OutputLimitStrategy::RuntimeOnly
+            && !query.columns.is_empty()
+        {
+            let ordinals = (1..=query.columns.len())
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            query.sql.push_str(&format!("\nORDER BY {ordinals}"));
+        }
         let (sql_limit, client_limit) = if paged {
             (None, filters.limit)
         } else {

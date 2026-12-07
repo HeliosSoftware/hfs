@@ -48,7 +48,15 @@ pub(super) async fn run_sql_query(
         fhir_version,
         &tenant_id,
         &query,
-        |refs| load_group_documents(pool.clone(), tenant_id.clone(), stored_version, refs),
+        |refs| {
+            load_group_documents(
+                pool.clone(),
+                tenant_id.clone(),
+                stored_version,
+                Some(query.timeout),
+                refs,
+            )
+        },
     )
     .await?;
     debug!(runner = "sqlite-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");

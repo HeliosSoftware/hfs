@@ -206,8 +206,8 @@ pub use search::{
     resolve_includes_iterative,
 };
 pub use sof_runner::{
-    BatchStream, NativeRelation, NativeRelationSource, NativeSqlQuery, ResolveGrant, RowStream,
-    SofError, SofRunner, ViewFilters, ViewRow,
+    BatchStream, NativeRelation, NativeRelationSource, NativeSqlQuery, PageBound, ResolveGrant,
+    RowStream, SofError, SofRunner, ViewFilters, ViewRow, ViewSlice,
 };
 pub use storage::{
     ActivityCell, ConditionalCreateResult, ConditionalDeleteResult, ConditionalInteraction,

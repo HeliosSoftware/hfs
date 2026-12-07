@@ -34,6 +34,10 @@ mod sof_pr410_views;
 #[path = "common/sof_native_sql.rs"]
 mod sof_native_sql;
 
+#[cfg(feature = "R4")]
+#[path = "common/sof_peek.rs"]
+mod sof_peek;
+
 mod sof_pg_runner_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -280,6 +284,31 @@ mod sof_pg_runner_tests {
         );
         let prefix = format!("native-{}", uuid::Uuid::new_v4());
         super::sof_native_sql::run_suite(backend.as_ref(), runner, &prefix).await;
+    }
+
+    /// Peek-by-slice contract suite on the PostgreSQL in-DB runner.
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn postgres_peek_slice_contract() {
+        let backend = create_backend().await;
+        let runner = backend.sof_runner().expect("runner");
+        let prefix = format!("pg-peek-{}", uuid::Uuid::new_v4());
+        super::sof_peek::run_suite(
+            backend.as_ref(),
+            runner,
+            &prefix,
+            super::sof_peek::PeekSuiteOptions::default(),
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    #[tokio::test]
+    async fn postgres_peek_slice_fhir_version_contract() {
+        let backend = create_backend().await;
+        let runner = backend.sof_runner().expect("runner");
+        let prefix = format!("pg-peek-ver-{}", uuid::Uuid::new_v4());
+        super::sof_peek::run_fhir_version_slice_suite(backend.as_ref(), runner, &prefix).await;
     }
 
     #[cfg(all(feature = "R4", feature = "R5"))]

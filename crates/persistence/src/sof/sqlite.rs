@@ -31,8 +31,8 @@ use helios_sof::sqlquery::engine::declared_columns;
 use helios_sof::sqlquery::{NativeDialect, QueryResult, SqlQueryError};
 
 use crate::core::sof_runner::{
-    BatchStream, NativeSqlQuery, RowBatchSender, RowBatcher, RowStream, SofError, SofRunner,
-    ViewFilters, row_batch_channel, row_stream, watch_row_producer,
+    BatchStream, NativeSqlQuery, PageBound, RowBatchSender, RowBatcher, RowStream, SofError,
+    SofRunner, ViewFilters, row_batch_channel, row_stream, watch_row_producer,
 };
 use crate::tenant::TenantContext;
 
@@ -157,6 +157,48 @@ impl SofRunner for SqliteInDbRunner {
         }))
     }
 
+    fn supports_slices(&self) -> bool {
+        true
+    }
+
+    async fn peek_page_bound(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        after: &str,
+        max: usize,
+    ) -> Result<PageBound, SofError> {
+        let pool = self.pool.clone();
+        let tenant_id = tenant.tenant_id().to_string();
+        let resource_type = resource_type.to_string();
+        let after = after.to_string();
+        let budget = self.statement_timeout;
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get().map_err(|e| {
+                SofError::Storage(format!("failed to acquire SQLite connection: {e}"))
+            })?;
+            let conn = WatchedConnection::new(conn, || false, budget);
+            let max_i64 = i64::try_from(max).unwrap_or(i64::MAX - 1).min(i64::MAX - 1);
+            let probe_limit = max_i64 + 1;
+            let mut stmt = conn
+                .prepare(sqlite_peek_bound_sql())
+                .map_err(|e| conn.statement_error("failed to prepare peek bound SQL", e))?;
+            let (count, through, has_more): (i64, Option<String>, bool) = stmt
+                .query_row(
+                    rusqlite::params![tenant_id, resource_type, after, probe_limit, max_i64],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|e| conn.statement_error("peek page bound failed", e))?;
+            Ok(PageBound {
+                count: usize::try_from(count).unwrap_or(0),
+                through,
+                has_more,
+            })
+        })
+        .await
+        .map_err(|e| SofError::Backend(format!("sqlite peek bound task failed: {e}")))?
+    }
+
     async fn run_view(
         &self,
         tenant: &TenantContext,
@@ -167,13 +209,16 @@ impl SofRunner for SqliteInDbRunner {
         let group_pool = self.pool.clone();
         let group_tenant = tenant_id.clone();
         let group_version = filters.fhir_version.map(|v| v.as_mime_param());
+        let group_budget = self.statement_timeout;
         let Some(prepared) = prepare_sql_run(
             &view_definition,
             SqlDialect::Sqlite,
             self.fhir_version,
             &tenant_id,
             filters,
-            move |refs| load_group_documents(group_pool, group_tenant, group_version, refs),
+            move |refs| {
+                load_group_documents(group_pool, group_tenant, group_version, group_budget, refs)
+            },
         )
         .await?
         else {
@@ -232,13 +277,16 @@ impl SofRunner for SqliteInDbRunner {
         let group_pool = self.pool.clone();
         let group_tenant = tenant_id.clone();
         let group_version = filters.fhir_version.map(|v| v.as_mime_param());
+        let group_budget = self.statement_timeout;
         let Some(prepared) = prepare_sql_run(
             &view_definition,
             SqlDialect::Sqlite,
             self.fhir_version,
             &tenant_id,
             filters,
-            move |refs| load_group_documents(group_pool, group_tenant, group_version, refs),
+            move |refs| {
+                load_group_documents(group_pool, group_tenant, group_version, group_budget, refs)
+            },
         )
         .await?
         else {
@@ -290,6 +338,14 @@ impl SofRunner for SqliteInDbRunner {
     }
 }
 
+/// SQL for [`SqliteInDbRunner::peek_page_bound`]: walks the primary key
+/// `(tenant_id, resource_type, id)` in `BINARY` order for up to `max + 1`
+/// live resources after `after`, returning `(count, through, has_more)` in
+/// one row.
+fn sqlite_peek_bound_sql() -> &'static str {
+    "SELECT\n  count(*) FILTER (WHERE rn <= ?5) AS page_count,\n  max(id COLLATE BINARY) FILTER (WHERE rn <= ?5) AS through_id,\n  (count(*) > ?5) AS has_more\nFROM (\n  SELECT id, row_number() OVER (ORDER BY id COLLATE BINARY) AS rn\n  FROM (\n    SELECT id FROM resources\n    WHERE tenant_id = ?1\n      AND resource_type = ?2\n      AND is_deleted = 0\n      AND id COLLATE BINARY > ?3\n    ORDER BY id COLLATE BINARY\n    LIMIT ?4\n  ) s\n) p"
+}
+
 /// Backend-only Group document loading. Acquisition, query preparation,
 /// reads and JSON decoding all run outside the async runtime. A run
 /// restricted to one stored FHIR version (#2254) reads only Groups stored
@@ -298,12 +354,14 @@ pub(super) async fn load_group_documents(
     pool: Pool<SqliteConnectionManager>,
     tenant_id: String,
     stored_version: Option<&'static str>,
+    budget: Option<Duration>,
     group_refs: Vec<String>,
 ) -> Result<Vec<Value>, SofError> {
     tokio::task::spawn_blocking(move || {
         let conn = pool
             .get()
             .map_err(|e| SofError::Storage(format!("failed to get sqlite connection: {e}")))?;
+        let conn = WatchedConnection::new(conn, || false, budget);
         let version_clause = stored_version
             .map(|v| format!(" AND fhir_version = '{v}'"))
             .unwrap_or_default();
@@ -315,7 +373,7 @@ pub(super) async fn load_group_documents(
                AND id = ?2 \
                AND is_deleted = 0{version_clause}",
             ))
-            .map_err(|e| SofError::Storage(format!("prepare failed: {e}")))?;
+            .map_err(|e| conn.statement_error("prepare failed", e))?;
         let mut groups = Vec::with_capacity(group_refs.len());
         for reference in &group_refs {
             let id = reference.strip_prefix("Group/").unwrap_or(reference);
@@ -328,9 +386,9 @@ pub(super) async fn load_group_documents(
                 },
                 Err(rusqlite::Error::QueryReturnedNoRows) => continue,
                 Err(e) => {
-                    return Err(SofError::Storage(format!(
-                        "group lookup failed for {reference}: {e}"
-                    )));
+                    return Err(
+                        conn.statement_error(&format!("group lookup failed for {reference}"), e)
+                    );
                 }
             }
         }
@@ -1053,6 +1111,7 @@ mod tests {
         let groups = load_group_documents(
             pool,
             "tenant".into(),
+            None,
             None,
             vec![
                 "live".into(),

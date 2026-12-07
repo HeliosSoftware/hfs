@@ -26,6 +26,50 @@ mod sof_fhir_version_filter;
 #[path = "common/sof_native_sql.rs"]
 mod sof_native_sql;
 
+#[cfg(all(feature = "sqlite", feature = "R4"))]
+#[path = "common/sof_peek.rs"]
+mod sof_peek;
+
+/// Peek-by-slice contract suite on the SQLite in-DB runner.
+#[cfg(all(feature = "sqlite", feature = "R4"))]
+mod peek_slice_contract {
+    use helios_persistence::backends::sqlite::{SqliteBackend, SqliteBackendConfig};
+    use helios_persistence::core::ResourceStorage;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlite_peek_slice_contract() {
+        let backend = SqliteBackend::with_config(
+            ":memory:",
+            SqliteBackendConfig {
+                data_dir: Some(
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+                ),
+                ..Default::default()
+            },
+        )
+        .expect("failed to create SQLite backend");
+        backend.init_schema().expect("failed to init schema");
+        let runner = backend.sof_runner().expect("runner");
+        super::sof_peek::run_suite(
+            &backend,
+            runner,
+            "sqlite-peek",
+            super::sof_peek::PeekSuiteOptions::default(),
+        )
+        .await;
+    }
+
+    #[cfg(feature = "R5")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlite_peek_slice_fhir_version_contract() {
+        let backend = SqliteBackend::with_config(":memory:", Default::default())
+            .expect("failed to create SQLite backend");
+        backend.init_schema().expect("failed to init schema");
+        let runner = backend.sof_runner().expect("runner");
+        super::sof_peek::run_fhir_version_slice_suite(&backend, runner, "sqlite-peek").await;
+    }
+}
+
 /// #2902: a SQL Query Library runs inside the primary SQLite database.
 #[cfg(all(feature = "sqlite", feature = "R4"))]
 mod native_sql_query {

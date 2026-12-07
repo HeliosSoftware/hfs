@@ -32,8 +32,8 @@ use tracing::{debug, trace};
 use helios_sof::arrow::record_batch::RecordBatch;
 
 use crate::core::sof_runner::{
-    BatchSender, BatchStream, NativeSqlQuery, RowBatchSender, RowBatcher, RowStream, SofError,
-    SofRunner, ViewFilters, ViewRow, row_batch_channel, row_stream, watch_row_producer,
+    BatchSender, BatchStream, NativeSqlQuery, PageBound, RowBatchSender, RowBatcher, RowStream,
+    SofError, SofRunner, ViewFilters, ViewRow, row_batch_channel, row_stream, watch_row_producer,
 };
 use crate::tenant::TenantContext;
 
@@ -130,6 +130,58 @@ impl SofRunner for PgInDbRunner {
         }))
     }
 
+    fn supports_slices(&self) -> bool {
+        self.export_page_size.is_none()
+    }
+
+    async fn peek_page_bound(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        after: &str,
+        max: usize,
+    ) -> Result<PageBound, SofError> {
+        if self.export_page_size.is_some() {
+            return Err(SofError::Uncompilable {
+                reason: "cannot combine a peek slice with export paging".to_string(),
+            });
+        }
+        let mut client = acquire(&self.pool).await?;
+        let tx = begin_read_only_tx(&mut client, self.statement_timeout).await?;
+        let max_i64 = i64::try_from(max).unwrap_or(i64::MAX - 1).min(i64::MAX - 1);
+        let probe_limit = max_i64 + 1;
+        let tenant_id = tenant.tenant_id().as_str();
+        let result = async {
+            let stmt = tx.prepare(pg_peek_bound_sql()).await.map_err(|e| {
+                pg_statement_error("failed to prepare peek bound SQL", &e, pg_error_text(&e))
+            })?;
+            let row = tx
+                .query_one(
+                    &stmt,
+                    &[&tenant_id, &resource_type, &after, &probe_limit, &max_i64],
+                )
+                .await
+                .map_err(|e| pg_statement_error("peek page bound failed", &e, pg_error_text(&e)))?;
+            let count: i64 = row
+                .try_get(0)
+                .map_err(|e| SofError::Backend(format!("failed to read peek bound count: {e}")))?;
+            let through: Option<String> = row
+                .try_get(1)
+                .map_err(|e| SofError::Backend(format!("failed to read peek bound cursor: {e}")))?;
+            let has_more: bool = row.try_get(2).map_err(|e| {
+                SofError::Backend(format!("failed to read peek bound has_more: {e}"))
+            })?;
+            Ok(PageBound {
+                count: usize::try_from(count).unwrap_or(0),
+                through,
+                has_more,
+            })
+        }
+        .await;
+        let _ = tx.rollback().await;
+        result
+    }
+
     fn native_sql_dialect(&self) -> Option<NativeDialect> {
         Some(NativeDialect::Postgres)
     }
@@ -148,12 +200,26 @@ impl SofRunner for PgInDbRunner {
         view_definition: Value,
         filters: ViewFilters,
     ) -> Result<RowStream, SofError> {
+        if self.export_page_size.is_some() && filters.slice.is_some() {
+            return Err(SofError::Uncompilable {
+                reason: "cannot combine a peek slice with export paging".to_string(),
+            });
+        }
+        let is_slice = filters.slice.is_some();
         let tenant_id = tenant.tenant_id().to_string();
         let group_pool = self.pool.clone();
         let group_tenant = tenant_id.clone();
         let group_version = filters.fhir_version.map(|v| v.as_mime_param());
+        let group_budget = self.statement_timeout;
         let load_groups = move |refs: Vec<String>| async move {
-            load_group_documents(&group_pool, &group_tenant, group_version, &refs).await
+            load_group_documents(
+                &group_pool,
+                &group_tenant,
+                group_version,
+                group_budget,
+                &refs,
+            )
+            .await
         };
         let prepared = match self.export_page_size {
             Some(_) => {
@@ -218,6 +284,7 @@ impl SofRunner for PgInDbRunner {
                     stream_pg_rows(
                         pool,
                         budget,
+                        is_slice,
                         compiled.sql,
                         params,
                         compiled.columns,
@@ -246,10 +313,17 @@ impl SofRunner for PgInDbRunner {
         view_definition: Value,
         filters: ViewFilters,
     ) -> Result<Option<BatchStream>, SofError> {
+        if self.export_page_size.is_some() && filters.slice.is_some() {
+            return Err(SofError::Uncompilable {
+                reason: "cannot combine a peek slice with export paging".to_string(),
+            });
+        }
+        let is_slice = filters.slice.is_some();
         let tenant_id = tenant.tenant_id().to_string();
         let group_pool = self.pool.clone();
         let group_tenant = tenant_id.clone();
         let group_version = filters.fhir_version.map(|v| v.as_mime_param());
+        let group_budget = self.statement_timeout;
         let Some(prepared) = prepare_sql_run(
             &view_definition,
             SqlDialect::Postgres,
@@ -257,7 +331,14 @@ impl SofRunner for PgInDbRunner {
             &tenant_id,
             filters,
             move |refs| async move {
-                load_group_documents(&group_pool, &group_tenant, group_version, &refs).await
+                load_group_documents(
+                    &group_pool,
+                    &group_tenant,
+                    group_version,
+                    group_budget,
+                    &refs,
+                )
+                .await
             },
         )
         .await?
@@ -289,6 +370,7 @@ impl SofRunner for PgInDbRunner {
             stream_pg_batches(
                 pool,
                 budget,
+                is_slice,
                 compiled.sql,
                 params,
                 compiled.columns,
@@ -304,6 +386,13 @@ impl SofRunner for PgInDbRunner {
     }
 }
 
+/// SQL for [`PgInDbRunner::peek_page_bound`]: walks `idx_resources_reindex_id`
+/// in `id COLLATE "C"` order for up to `max + 1` live resources after `after`,
+/// returning `(count, through, has_more)` in one row.
+fn pg_peek_bound_sql() -> &'static str {
+    "SELECT\n  count(*) FILTER (WHERE rn <= $5) AS page_count,\n  max(id COLLATE \"C\") FILTER (WHERE rn <= $5) AS through_id,\n  (count(*) > $5) AS has_more\nFROM (\n  SELECT id, row_number() OVER (ORDER BY id COLLATE \"C\") AS rn\n  FROM (\n    SELECT id FROM resources\n    WHERE tenant_id = $1\n      AND resource_type = $2\n      AND is_deleted = FALSE\n      AND id COLLATE \"C\" > $3\n    ORDER BY id COLLATE \"C\"\n    LIMIT $4\n  ) s\n) p"
+}
+
 /// Backend-only tenant-scoped Group document loading. Shared runtime
 /// preparation interprets and merges the membership of these documents. A
 /// run restricted to one stored FHIR version (#2254) reads only Groups stored
@@ -312,42 +401,63 @@ pub(super) async fn load_group_documents(
     pool: &Pool,
     tenant_id: &str,
     stored_version: Option<&'static str>,
+    budget: Option<Duration>,
     group_refs: &[String],
 ) -> Result<Vec<Value>, SofError> {
     if group_refs.is_empty() {
         return Ok(Vec::new());
     }
-    let client = pool
+    let mut client = pool
         .get()
         .await
         .map_err(|e| SofError::Storage(format!("failed to get pg connection: {e}")))?;
     let version_clause = stored_version
         .map(|v| format!(" AND fhir_version = '{v}'"))
         .unwrap_or_default();
-    let stmt = client
-        .prepare(&format!(
-            "SELECT data FROM resources \
-             WHERE tenant_id = $1 \
-               AND resource_type = 'Group' \
-               AND id = $2 \
-               AND is_deleted = false{version_clause}",
-        ))
+    let sql = format!(
+        "SELECT data FROM resources \
+         WHERE tenant_id = $1 \
+           AND resource_type = 'Group' \
+           AND id = $2 \
+           AND is_deleted = false{version_clause}",
+    );
+    match budget {
+        Some(budget) => {
+            let tx = begin_read_only_tx(&mut client, Some(budget)).await?;
+            let result = query_group_documents(&tx, &sql, tenant_id, group_refs).await;
+            let _ = tx.rollback().await;
+            result
+        }
+        None => query_group_documents(&**client, &sql, tenant_id, group_refs).await,
+    }
+}
+
+async fn query_group_documents<C: GenericClient>(
+    exec: &C,
+    sql: &str,
+    tenant_id: &str,
+    group_refs: &[String],
+) -> Result<Vec<Value>, SofError> {
+    let stmt = exec
+        .prepare(sql)
         .await
-        .map_err(|e| SofError::Storage(format!("prepare failed: {e}")))?;
+        .map_err(|e| pg_statement_error("prepare failed", &e, pg_error_text(&e)))?;
 
     let mut groups = Vec::with_capacity(group_refs.len());
     for r in group_refs {
         let id = r.strip_prefix("Group/").unwrap_or(r);
-        match client.query_opt(&stmt, &[&tenant_id, &id]).await {
+        match exec.query_opt(&stmt, &[&tenant_id, &id]).await {
             Ok(Some(row)) => {
                 let data: Value = row.get(0);
                 groups.push(data);
             }
             Ok(None) => continue,
             Err(e) => {
-                return Err(SofError::Storage(format!(
-                    "group lookup failed for {r}: {e}"
-                )));
+                return Err(pg_statement_error(
+                    &format!("group lookup failed for {r}"),
+                    &e,
+                    pg_error_text(&e),
+                ));
             }
         }
     }
@@ -404,6 +514,7 @@ impl PgParam {
 async fn stream_pg_rows(
     pool: Pool,
     budget: Option<Duration>,
+    is_slice: bool,
     sql: String,
     params: Vec<PgParam>,
     columns: Vec<String>,
@@ -415,6 +526,7 @@ async fn stream_pg_rows(
     match stream_pg_rows_inner(
         pool,
         budget,
+        is_slice,
         sql,
         params,
         columns,
@@ -436,22 +548,26 @@ async fn acquire(pool: &Pool) -> Result<deadpool_postgres::Object, SofError> {
         .map_err(|e| SofError::Storage(format!("failed to acquire Postgres connection: {e}")))
 }
 
-/// Opens the transaction a budgeted view reads in, with `statement_timeout`
-/// set locally to `budget` (at least 1 ms: `0` would lift the limit). The
-/// pool's session value is untouched, so it applies again once the
-/// transaction ends.
-async fn begin_with_statement_timeout(
+/// Opens a `READ ONLY` transaction for a budgeted or sliced view read, setting
+/// `statement_timeout` locally to `budget` (at least 1 ms: `0` would lift the
+/// limit) when present. The pool's session value is untouched, so it applies
+/// again once the transaction ends.
+async fn begin_read_only_tx(
     client: &mut tokio_postgres::Client,
-    budget: Duration,
+    budget: Option<Duration>,
 ) -> Result<tokio_postgres::Transaction<'_>, SofError> {
     let tx = client
-        .transaction()
+        .build_transaction()
+        .read_only(true)
+        .start()
         .await
         .map_err(|e| pg_statement_error("failed to begin view transaction", &e, e.to_string()))?;
-    let ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX).max(1);
-    tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
-        .await
-        .map_err(|e| pg_statement_error("failed to set statement budget", &e, e.to_string()))?;
+    if let Some(budget) = budget {
+        let ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX).max(1);
+        tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
+            .await
+            .map_err(|e| pg_statement_error("failed to set statement budget", &e, e.to_string()))?;
+    }
     Ok(tx)
 }
 
@@ -479,6 +595,7 @@ fn pg_statement_error(context: &str, e: &tokio_postgres::Error, text: String) ->
 async fn stream_pg_rows_inner(
     pool: Pool,
     budget: Option<Duration>,
+    is_slice: bool,
     sql: String,
     params: Vec<PgParam>,
     columns: Vec<String>,
@@ -487,14 +604,13 @@ async fn stream_pg_rows_inner(
     batcher: &mut RowBatcher,
 ) -> Result<(), SofError> {
     let mut client = acquire(&pool).await?;
-    match budget {
-        Some(budget) => {
-            let tx = begin_with_statement_timeout(&mut client, budget).await?;
-            let result = fetch_rows(&tx, &sql, params, &columns, &decodes, limit, batcher).await;
-            let _ = tx.rollback().await;
-            result
-        }
-        None => fetch_rows(&**client, &sql, params, &columns, &decodes, limit, batcher).await,
+    if budget.is_some() || is_slice {
+        let tx = begin_read_only_tx(&mut client, budget).await?;
+        let result = fetch_rows(&tx, &sql, params, &columns, &decodes, limit, batcher).await;
+        let _ = tx.rollback().await;
+        result
+    } else {
+        fetch_rows(&**client, &sql, params, &columns, &decodes, limit, batcher).await
     }
 }
 
@@ -747,7 +863,7 @@ async fn stream_pg_pages_inner(
     let mut client = acquire(&pool).await?;
     match budget {
         Some(budget) => {
-            let tx = begin_with_statement_timeout(&mut client, budget).await?;
+            let tx = begin_read_only_tx(&mut client, Some(budget)).await?;
             let result = fetch_pages(
                 &tx, sql, params, columns, decodes, limit, page_size, batcher,
             )
@@ -879,6 +995,7 @@ async fn fetch_pages<C: GenericClient>(
 async fn stream_pg_batches(
     pool: Pool,
     budget: Option<Duration>,
+    is_slice: bool,
     sql: String,
     params: Vec<PgParam>,
     columns: Vec<String>,
@@ -888,7 +1005,7 @@ async fn stream_pg_batches(
     tx: BatchSender,
 ) {
     if let Err(e) = stream_pg_batches_inner(
-        pool, budget, sql, params, columns, decodes, &declared, limit, &tx,
+        pool, budget, is_slice, sql, params, columns, decodes, &declared, limit, &tx,
     )
     .await
     {
@@ -900,6 +1017,7 @@ async fn stream_pg_batches(
 async fn stream_pg_batches_inner(
     pool: Pool,
     budget: Option<Duration>,
+    is_slice: bool,
     sql: String,
     params: Vec<PgParam>,
     columns: Vec<String>,
@@ -909,20 +1027,17 @@ async fn stream_pg_batches_inner(
     tx: &BatchSender,
 ) -> Result<(), SofError> {
     let mut client = acquire(&pool).await?;
-    match budget {
-        Some(budget) => {
-            let pg_tx = begin_with_statement_timeout(&mut client, budget).await?;
-            let result =
-                fetch_batches(&pg_tx, sql, params, columns, decodes, declared, limit, tx).await;
-            let _ = pg_tx.rollback().await;
-            result
-        }
-        None => {
-            fetch_batches(
-                &**client, sql, params, columns, decodes, declared, limit, tx,
-            )
-            .await
-        }
+    if budget.is_some() || is_slice {
+        let pg_tx = begin_read_only_tx(&mut client, budget).await?;
+        let result =
+            fetch_batches(&pg_tx, sql, params, columns, decodes, declared, limit, tx).await;
+        let _ = pg_tx.rollback().await;
+        result
+    } else {
+        fetch_batches(
+            &**client, sql, params, columns, decodes, declared, limit, tx,
+        )
+        .await
     }
 }
 
@@ -1390,5 +1505,58 @@ mod tests {
             assert_eq!(refs.len(), 70_000);
             assert_eq!(refs[0], first);
         }
+    }
+
+    #[test]
+    fn test_pg_peek_bound_sql_uses_reindex_id_index_and_probes_max_plus_one() {
+        let sql = pg_peek_bound_sql();
+        for needle in [
+            "tenant_id = $1",
+            "resource_type = $2",
+            "is_deleted = FALSE",
+            "id COLLATE \"C\" > $3",
+            "ORDER BY id COLLATE \"C\"\n    LIMIT $4",
+            "rn <= $5",
+            "count(*) > $5",
+        ] {
+            assert!(sql.contains(needle), "missing {needle:?} in {sql}");
+        }
+        assert!(!sql.contains("last_updated"));
+    }
+
+    #[tokio::test]
+    async fn test_pg_export_runner_disables_and_rejects_slices() {
+        use crate::core::sof_runner::ViewSlice;
+        use crate::tenant::{TenantId, TenantPermissions};
+
+        let mut config = deadpool_postgres::Config::new();
+        config.dbname = Some("unused".into());
+        let pool = config.create_pool(None, tokio_postgres::NoTls).unwrap();
+
+        let plain = PgInDbRunner::new(pool.clone());
+        assert!(plain.supports_slices());
+
+        let export = PgInDbRunner::new(pool).with_export_page_size(100);
+        assert!(!export.supports_slices());
+
+        let tenant = TenantContext::new(TenantId::new("t"), TenantPermissions::full_access());
+        let bound_err = export
+            .peek_page_bound(&tenant, "Patient", "", 10)
+            .await
+            .expect_err("export-paged PG runner must reject peek_page_bound");
+        assert!(matches!(bound_err, SofError::Uncompilable { .. }));
+
+        let filters = ViewFilters {
+            slice: Some(ViewSlice::Range {
+                after: String::new(),
+                through: "z".to_string(),
+            }),
+            ..Default::default()
+        };
+        let run_err = match export.run_view(&tenant, flat_view(), filters).await {
+            Err(e) => e,
+            Ok(_) => panic!("export-paged PG runner must reject slice filters"),
+        };
+        assert!(matches!(run_err, SofError::Uncompilable { .. }));
     }
 }

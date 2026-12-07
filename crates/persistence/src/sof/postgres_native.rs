@@ -50,7 +50,16 @@ pub(super) async fn run_sql_query(
         fhir_version,
         &tenant_id,
         &query,
-        |refs| async move { load_group_documents(pool, group_tenant, stored_version, &refs).await },
+        |refs| async move {
+            load_group_documents(
+                pool,
+                group_tenant,
+                stored_version,
+                Some(query.timeout),
+                &refs,
+            )
+            .await
+        },
     )
     .await?;
     debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");

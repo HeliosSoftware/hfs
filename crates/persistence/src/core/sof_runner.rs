@@ -40,6 +40,40 @@ use tracing::warn;
 
 use crate::tenant::TenantContext;
 
+/// A bounded slice of the resources of a view's type, in the backend's slice
+/// order.
+///
+/// Slice cursors are opaque, backend-defined strings returned by
+/// [`SofRunner::peek_page_bound`]: bytewise resource IDs on SQLite, PostgreSQL
+/// and MongoDB, and object-directory keys on S3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewSlice {
+    /// Resources whose cursor lies in `(after, through]`, in the backend's
+    /// slice order. An empty `after` starts from the beginning of the type;
+    /// when `after == through` (including both empty), the range matches no
+    /// resources while still compiling and validating the ViewDefinition.
+    Range {
+        /// Exclusive lower-bound cursor (`""` starts from the beginning).
+        after: String,
+        /// Inclusive upper-bound cursor.
+        through: String,
+    },
+}
+
+/// Result of [`SofRunner::peek_page_bound`]: the next page of up to `max`
+/// live resources of a type after a cursor, plus whether more exist past it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageBound {
+    /// Number of live resources in `(after, through]` (at most `max`).
+    pub count: usize,
+    /// Inclusive upper-bound cursor of the page, or `None` when no live
+    /// resource exists after `after` (or `max == 0`).
+    pub through: Option<String>,
+    /// True when at least one live resource exists strictly after `through`
+    /// (or after `after` when `max == 0`).
+    pub has_more: bool,
+}
+
 /// Filters that narrow which resources are processed by a view run.
 ///
 /// Per the SQL-on-FHIR v2 spec, `patient` and `group` are `0..*` — supplying
@@ -79,6 +113,12 @@ pub struct ViewFilters {
     /// to a missing resource does. `None` reads every type, which is what a
     /// run without a principal (authentication disabled) gets.
     pub resolve_grant: Option<ResolveGrant>,
+
+    /// Restrict the run to a bounded slice of resources in the backend's slice
+    /// order (used by `$sql-run` peek). Runners that do not support slices
+    /// MUST reject `Some(_)` with an error rather than silently running
+    /// unfiltered.
+    pub slice: Option<ViewSlice>,
 }
 
 /// Decides, per resource type, whether a view run may read a referenced
@@ -632,6 +672,39 @@ pub trait SofRunner: Send + Sync {
     fn with_statement_timeout(&self, _budget: Duration) -> Option<Arc<dyn SofRunner>> {
         None
     }
+
+    /// Whether this runner honours [`ViewFilters::slice`] and implements
+    /// [`peek_page_bound`](Self::peek_page_bound).
+    ///
+    /// Defaults to `false`. The REST peek handler never sets `slice` on a
+    /// runner that reports `false`, and every such runner must reject a
+    /// `slice: Some(_)` with an error rather than silently scanning in full.
+    fn supports_slices(&self) -> bool {
+        false
+    }
+
+    /// Returns the next page of up to `max` live resources of `resource_type`
+    /// after cursor `after` (`""` starts from the beginning), in the backend's
+    /// slice order.
+    ///
+    /// Probes up to `max + 1` entries so [`PageBound::has_more`] distinguishes
+    /// "exactly `max` live resources remain" from "more exist past `through`".
+    /// Respects any budget installed via
+    /// [`with_statement_timeout`](Self::with_statement_timeout).
+    async fn peek_page_bound(
+        &self,
+        _tenant: &TenantContext,
+        _resource_type: &str,
+        _after: &str,
+        _max: usize,
+    ) -> Result<PageBound, SofError> {
+        Err(SofError::Uncompilable {
+            reason: format!(
+                "the {} runner does not support slice peeks",
+                self.runner_name()
+            ),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -941,5 +1014,42 @@ mod tests {
             SofError::Storage(m) => assert_eq!(m, text),
             other => panic!("expected SofError::Storage, got {other:?}"),
         }
+    }
+
+    struct DummyRunner;
+
+    #[async_trait]
+    impl SofRunner for DummyRunner {
+        async fn run_view(
+            &self,
+            _tenant: &TenantContext,
+            _view_definition: Value,
+            filters: ViewFilters,
+        ) -> Result<RowStream, SofError> {
+            if filters.slice.is_some() {
+                return Err(SofError::Uncompilable {
+                    reason: "dummy runner does not support slices".to_string(),
+                });
+            }
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
+        fn runner_name(&self) -> &'static str {
+            "dummy"
+        }
+    }
+
+    #[tokio::test]
+    async fn default_sof_runner_does_not_support_slices() {
+        use crate::tenant::{TenantId, TenantPermissions};
+
+        let runner = DummyRunner;
+        assert!(!runner.supports_slices());
+        let tenant = TenantContext::new(TenantId::new("t"), TenantPermissions::full_access());
+        let err = runner
+            .peek_page_bound(&tenant, "Patient", "", 10)
+            .await
+            .expect_err("default peek_page_bound must error");
+        assert!(matches!(err, SofError::Uncompilable { .. }));
     }
 }
