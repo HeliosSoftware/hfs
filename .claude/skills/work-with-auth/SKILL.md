@@ -13,6 +13,7 @@ Use this when working in `helios-auth` or HFS auth behavior. The crate validates
 - Validates JWTs against a JWKS endpoint (`HFS_AUTH_JWKS_URL`), checking issuer, audience, and signing algorithm.
 - Enforces SMART v2 scopes (e.g. `system/Patient.rs`) via `SmartScopePolicy` / `ScopeSet` / `SmartPermissions`.
 - Derives the tenant from a JWT claim (`HFS_AUTH_TENANT_CLAIM`, default `tenant_id`).
+- A token without the claim is served from `HFS_DEFAULT_TENANT` (`403` if the request names another tenant); `TenantExtractor` logs that at `debug` and counts it in `auth_tenant_claim_fallback_total` (`helios_observability::auth_metrics`). `HFS_AUTH_REQUIRE_TENANT_CLAIM=true` makes `JwksBearerAuthProvider` refuse such a token with `401` (`Missing required tenant claim '<name>'`) unless `ScopeSet::is_system_only()` holds: at least one `system/` scope and no `user/` or `patient/` scope (#2704).
 - Parses the SMART launch context (`patient`/`encounter`/`fhirUser`; claim names via `HFS_AUTH_PATIENT_CLAIM` / `HFS_AUTH_ENCOUNTER_CLAIM` / `HFS_AUTH_FHIR_USER_CLAIM`) onto `Principal::launch_context`. Type-level `Patient/$everything` narrows to the `patient` context.
 - Confines a `patient/` scope to the launch patient's compartment (#1618): `SmartScopePolicy::check` returns `AccessScope::PatientCompartment` for a grant that rests on a `patient/` scope (`403` when the token has no usable `patient` claim — never widened to `user/`); `authz_middleware` stores it in the request extensions and refuses paths that cannot be confined (history, conditional writes, other compartments, most `$`-operations); handlers read it through `helios_rest::patient_compartment::PatientCompartment` to filter searches (compartment filter, Patient pinned by `_id` also on `/Patient/{launch}/Patient` and `/*`, includes dropped) and to judge instance payloads with `PatientCompartmentMatcher`. `Patient/$export` is pinned to the launch patient; bundles confine `GET` entries and refuse writes. Every hop of a chained or `_has` search is judged like a direct search on its type (`helios_rest::chain_access::ChainAccess`, a `ChainHopGuard` passed in `ChainResolveOptions`, #2501): no Search scope is `403`, a `patient/`-only grant is confined. See the auth README "Patient scopes".
 - Serves `/.well-known/smart-configuration` (SMART discovery), populated from the `HFS_SMART_*` endpoints.
@@ -28,6 +29,7 @@ Use this when working in `helios-auth` or HFS auth behavior. The crate validates
 | `HFS_AUTH_AUDIENCE` | none | Expected `aud` |
 | `HFS_AUTH_ALGORITHMS` | `RS256,RS384,ES256,ES384` | Allowed signing algorithms |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim used to resolve the tenant |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt |
 | `HFS_AUTH_PATIENT_CLAIM` | `patient` | JWT claim carrying the SMART `patient` launch context |
 | `HFS_AUTH_ENCOUNTER_CLAIM` | `encounter` | JWT claim carrying the SMART `encounter` launch context |
 | `HFS_AUTH_FHIR_USER_CLAIM` | `fhirUser` | JWT claim carrying the SMART `fhirUser` |

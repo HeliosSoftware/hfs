@@ -311,6 +311,7 @@ The server is configured via environment variables:
 | `HFS_TENANT_ROUTING_MODE` | header_only | Tenant routing mode |
 | `HFS_TENANT_STRICT_VALIDATION` | false | Error on tenant mismatch |
 | `HFS_AUTH_TENANT_CLAIM` | tenant_id | JWT claim carrying the tenant id (read by `helios-auth`) |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | false | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt (read by `helios-auth`) |
 
 ### Batch entry concurrency
 
@@ -372,7 +373,7 @@ Bulk export is available on the `sqlite`, `postgres`, `sqlite-elasticsearch`, an
 |----------|---------|-------------|
 | `HFS_BULK_EXPORT_ENABLED` | `true` | Master switch — when `false`, all `$export` endpoints return `501` and `/metadata` lists none of them. |
 | `HFS_BULK_EXPORT_OUTPUT_BACKEND` | `local-fs` | Output store: `local-fs` or `s3`. |
-| `HFS_BULK_EXPORT_OUTPUT_DIR` | `${HFS_DATA_DIR}/exports` | Local-FS output root. |
+| `HFS_BULK_EXPORT_OUTPUT_DIR` | `${HFS_DATA_DIR}/exports` | Local-FS output root. Job directories and output files created under it are owner-only (`0700` / `0600`) on Unix. |
 | `HFS_BULK_EXPORT_S3_BUCKET` | *(none)* | S3 bucket — required when `OUTPUT_BACKEND=s3`. |
 | `HFS_BULK_EXPORT_S3_ENDPOINT` | *(AWS)* | S3-compatible endpoint URL (e.g. MinIO). |
 | `HFS_BULK_EXPORT_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing for S3-compatible providers. Forced on when `HFS_BULK_EXPORT_S3_ENDPOINT` is set. |
@@ -383,6 +384,7 @@ Bulk export is available on the `sqlite`, `postgres`, `sqlite-elasticsearch`, an
 | `HFS_BULK_EXPORT_WORKER_CONCURRENCY` | `2` | In-process worker pool size. |
 | `HFS_BULK_EXPORT_DISABLE_LOCAL_WORKER` | `false` | Disable in-pod workers (use a separate exporter deployment). |
 | `HFS_BULK_EXPORT_MAX_CONCURRENT_PER_TENANT` | `4` | Per-tenant active-job cap (kick-off returns `429` if exceeded). |
+| `HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS` | `16` | Server-wide active-job cap, counted across all tenants, applied to a kick-off without an authenticated principal (must be ≥ 1; kick-off returns `429` if exceeded). With authentication off the tenant is whatever the caller names, so the per-tenant cap alone does not bound one caller. |
 | `HFS_BULK_EXPORT_MAX_ATTEMPTS` | `3` | How many times one job may be claimed before it is failed as abandoned. A run that meets a transient storage failure (an error answered with `503`) leaves its lease to lapse; the next claim restarts the export from scratch and spends one of these. A transient failure on the last attempt fails the job with `export failed: storage temporarily unavailable; retry the export` (#2384). |
 | `HFS_BULK_EXPORT_BATCH_SIZE` | `1000` | Resources per export batch. |
 | `HFS_BULK_EXPORT_LEASE_DURATION` | `60` | Initial lease length, seconds. Must be greater than the heartbeat interval. |
@@ -482,7 +484,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 |----------|---------|-------------|
 | `HFS_BULK_SUBMIT_ENABLED` | `true` | Master switch — when `false`, all `$bulk-submit` endpoints return `501`. |
 | `HFS_BULK_SUBMIT_OUTPUT_BACKEND` | `local-fs` | Status-artifact store: `local-fs` or `s3`. |
-| `HFS_BULK_SUBMIT_OUTPUT_DIR` | `${HFS_DATA_DIR}/submit` | Local-FS artifact root. |
+| `HFS_BULK_SUBMIT_OUTPUT_DIR` | `${HFS_DATA_DIR}/submit` | Local-FS artifact root. Job directories and artifact files created under it are owner-only (`0700` / `0600`) on Unix. |
 | `HFS_BULK_SUBMIT_S3_BUCKET` | *(none)* | S3 bucket — required when `OUTPUT_BACKEND=s3`. |
 | `HFS_BULK_SUBMIT_S3_ENDPOINT` | *(AWS)* | S3-compatible endpoint URL (e.g. MinIO). Blank is treated as unset. |
 | `HFS_BULK_SUBMIT_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing for S3-compatible providers; forced on when `HFS_BULK_SUBMIT_S3_ENDPOINT` is set. |
@@ -500,6 +502,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_BATCH_WRITERS` | `4` | How many batches of one output file are written concurrently. The next batch is always parsed while the current one writes; above `1`, up to this many batches are in flight on PostgreSQL (capped at half of `HFS_PG_MAX_CONNECTIONS`), MongoDB and S3, while the file watermark and manifest counters (and PostgreSQL's `COMMIT`) still advance in file order, so receipts, resume after a crash, rollback and cancellation keep their semantics. **SQLite always writes one batch at a time.** Forced to `1` for a manifest whose `max_errors` / `continue_on_error = false` can stop a file mid-way. On PostgreSQL every in-flight batch holds a pooled connection, so keep `HFS_BULK_SUBMIT_FILE_CONCURRENCY × HFS_BULK_SUBMIT_BATCH_WRITERS` well below the pool size. Measured on the 72k mix: PostgreSQL deferred ingest 7.0 s → 2.5 s (4) / 2.05 s (8), MongoDB inline 31.2 s → 10.4 s (4) / 7.7 s (8), S3 89 s → 37 s (4). |
 | `HFS_BULK_SUBMIT_DISABLE_LOCAL_WORKER` | `false` | Disable in-pod workers. |
 | `HFS_BULK_SUBMIT_MAX_CONCURRENT_PER_TENANT` | `4` | Per-tenant active-submission cap (kick-off returns `429` if exceeded). |
+| `HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS` | `16` | Server-wide active-submission cap, counted across all tenants, applied to a kick-off without an authenticated principal (must be ≥ 1; kick-off returns `429` if exceeded). With authentication off the tenant is whatever the caller names, so the per-tenant cap alone does not bound one caller. |
 | `HFS_BULK_SUBMIT_BATCH_SIZE` | `1000` | Resources per ingestion batch, one database transaction each. Was `100` before #945. Honoured by the worker since #1127 (before, every run used `100` whatever this said). An older measurement (index-during-ingest on, before the Elasticsearch recipe below) found `1000` slower than `100`. The recipe below, measured later on the same 133,527-resource slice, uses `1000` as part of a combined setting and was the better combination; batch size alone was not isolated again. |
 | `HFS_BULK_SUBMIT_MAX_LINE_BYTES` | `134217728` | Longest line of an NDJSON input file the ingest buffers before parsing it (bytes). A longer line is rejected like a malformed one, its bytes are discarded up to the next newline, and the file continues or aborts under the `max_errors` rules, so one provider-served line can never take more than this much memory in the server process. The default is the REST API body ceiling, so a submitted resource may be as large as one the API accepts. |
 | `HFS_BULK_SUBMIT_FETCH_READ_TIMEOUT` | `60` | Seconds the input-file fetcher waits for the next bytes before treating the body as broken and resuming it with `Range`. Connecting is capped at 10 s. |
@@ -810,6 +813,7 @@ which subject failed without parsing the message.
 | `HFS_EXPORT_PRESIGN_TTL_SECS` | `86400` | Pre-signed download-URL lifetime for the `s3` sink, seconds (spec requires ≥ 24h). Each URL is capped at the job's remaining `HFS_EXPORT_OUTPUT_TTL` retention (never below 60 s), so a late poll does not hand out a URL that outlives the object. |
 | `HFS_EXPORT_MAX_CONCURRENCY` | `4` | Maximum concurrent export jobs. |
 | `HFS_EXPORT_MAX_JOBS_PER_TENANT` | `8` | Maximum export jobs one tenant may have queued or running at once (must be ≥ 1). A job counts from kick-off until its worker ends, so a job cancelled while it waits for an `HFS_EXPORT_MAX_CONCURRENCY` slot counts until its turn comes. Beyond it `$sql-export` answers `429 Too Many Requests` with `Retry-After: 5`. |
+| `HFS_EXPORT_MAX_JOBS_ANONYMOUS` | `32` | Maximum export jobs that requests without an authenticated principal may have queued or running at once, counted across all tenants (must be ≥ 1). With authentication off the tenant is whatever the caller names, so the per-tenant limit alone does not bound one caller. Beyond it `$sql-export` answers `429 Too Many Requests` with `Retry-After: 5`. |
 | `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT` | one less than `HFS_EXPORT_MAX_CONCURRENCY`, at least `1` | Maximum export jobs one tenant runs at once (must be ≥ 1). Its further jobs stay queued without taking an `HFS_EXPORT_MAX_CONCURRENCY` slot, so with the default one tenant cannot hold every slot. A single-tenant deployment can set it to `HFS_EXPORT_MAX_CONCURRENCY` to use them all. |
 | `HFS_EXPORT_VIEW_TIMEOUT_SECS` | `3600` | Time limit, seconds, for the ViewDefinition subjects of one export job together, counted from when the job starts running (time spent queued does not count). A job past it fails, its result URL answers `504` with code `timeout`, its partial shards are deleted and its slot is freed. `0` disables the limit. SQL Query subjects are bounded by `HFS_SOF_SQLQUERY_TIMEOUT_SECS` instead. |
 | `HFS_EXPORT_SHARD_ROWS` | `500000` | Target rows per output shard; larger result sets are split across files. A ViewDefinition subject's rows are encoded as they arrive and written as each shard fills, so it holds at most one encoded shard in memory (the buffer can briefly reach about twice that while it grows by doubling). With `0` the whole output is one shard and stays in memory. A running view job keeps its row stream, and the storage connection or cursor behind it, open while it writes each shard, so keep `HFS_EXPORT_MAX_CONCURRENCY` below the storage connection pool size. |
