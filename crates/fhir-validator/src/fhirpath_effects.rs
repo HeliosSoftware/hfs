@@ -30,7 +30,9 @@
 //! evaluable (surfaced as a warning issue by the effects layer). An error
 //! the evaluator raises is an evaluation failure, reported by the effects
 //! layer at the constraint's severity, unless it is one no resource could
-//! avoid (see `evaluation_error`). Note the JS
+//! avoid (see `evaluation_error`) or the invariant is one the core
+//! specification publishes with a defective expression (see
+//! `DEFECTIVE_AS_PUBLISHED`). Note the JS
 //! reference validator fails on empty — a known bug there, upstream
 //! fixtures don't pin it.
 //!
@@ -139,6 +141,26 @@ impl ConstraintEvaluator for FhirPathConstraintEvaluator {
 
 impl FhirPathConstraintEvaluator {
     fn evaluate_one(
+        &self,
+        path: &str,
+        expression: &str,
+        context: &EvaluationContext,
+    ) -> ConstraintOutcome {
+        match self.evaluate_as_written(path, expression, context) {
+            // The error comes from the published expression, not from what
+            // the author of the resource chose: see the list.
+            ConstraintOutcome::EvaluationFailed(detail)
+                if DEFECTIVE_AS_PUBLISHED.contains(&expression) =>
+            {
+                ConstraintOutcome::NotEvaluable(format!(
+                    "{detail} (the expression is defective as published)"
+                ))
+            }
+            outcome => outcome,
+        }
+    }
+
+    fn evaluate_as_written(
         &self,
         path: &str,
         expression: &str,
@@ -370,6 +392,28 @@ fn relative_path(path: &str) -> Option<String> {
     }
     (!relative.is_empty()).then_some(relative)
 }
+
+/// Invariants of the core specification whose expression, as published,
+/// raises an evaluation error on valid resources. They stay not evaluable (a
+/// warning), as they were before evaluation errors took the constraint's
+/// severity: reported as errors they refuse valid writes in enforce mode.
+///
+/// Matched on the whole expression, so a profile's own invariant is never
+/// exempt, and the corrected expression of a later FHIR version is not
+/// either. `tests/constraint_corpus.rs` runs the invariants over the
+/// specification's examples and fails when an entry here is no longer
+/// needed, or when another invariant needs one. Making these evaluate is
+/// #3163.
+const DEFECTIVE_AS_PUBLISHED: &[&str] = &[
+    // R4 dom-3: `as()` over every descendant of the resource. `as()` takes a
+    // single item; R5 publishes the invariant with `ofType()`.
+    "contained.where((('#'+id in (%resource.descendants().reference | %resource.descendants().as(canonical) | %resource.descendants().as(uri) | %resource.descendants().as(url))) or descendants().where(reference = '#').exists() or descendants().where(as(canonical) = '#').exists() or descendants().where(as(canonical) = '#').exists()).not()).trace('unmatched', id).empty()",
+    // R4B dom-3: the same use of `as()`.
+    "contained.where(((id.exists() and ('#'+id in (%resource.descendants().reference | %resource.descendants().as(canonical) | %resource.descendants().as(uri) | %resource.descendants().as(url)))) or descendants().where(reference = '#').exists() or descendants().where(as(canonical) = '#').exists() or descendants().where(as(uri) = '#').exists()).not()).trace('unmatched', id).empty()",
+    // R4B sdf-24: `$this.length()` where `$this` is an ElementDefinition, not
+    // a string; R5 publishes it as `$this.path.length()`.
+    "element.where(type.code='Reference' and id.endsWith('.reference') and type.targetProfile.exists() and id.substring(0,$this.length()-10) in %context.element.where(type.code='CodeableReference').id).exists().not()",
+];
 
 /// The outcome for an error the evaluator raised on an invariant.
 ///
@@ -802,6 +846,35 @@ mod evaluation_tests {
                 "{expression}: got {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_invariant_published_with_a_defective_expression_stays_not_evaluable() {
+        // R4 dom-3 applies `as()` to every descendant of the resource.
+        let resource = json!({
+            "resourceType": "Patient",
+            "contained": [{ "resourceType": "Organization", "id": "org", "name": "Org" }],
+            "managingOrganization": { "reference": "#org" },
+            "generalPractitioner": [{ "reference": "#org" }]
+        });
+        let published = super::DEFECTIVE_AS_PUBLISHED[0];
+        let result = outcome(resource.clone(), "Patient", published);
+        assert!(
+            matches!(&result, ConstraintOutcome::NotEvaluable(detail) if detail.contains("defective as published")),
+            "got {result:?}"
+        );
+
+        // Only the published text is exempt: the same mistake in another
+        // expression is an evaluation failure.
+        let result = outcome(
+            resource,
+            "Patient",
+            "%resource.descendants().as(uri).exists()",
+        );
+        assert!(
+            matches!(result, ConstraintOutcome::EvaluationFailed(_)),
+            "got {result:?}"
+        );
     }
 
     #[test]

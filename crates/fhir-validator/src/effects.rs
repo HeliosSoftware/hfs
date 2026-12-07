@@ -15,8 +15,9 @@
 //!   warning issues, `guideline` entries are skipped, ids on the suppress
 //!   list are skipped. An expression that raises an error on the resource's
 //!   data is reported at the constraint's own severity, like a failure; one
-//!   that can never be evaluated (it does not parse, or uses a function the
-//!   engine lacks) surfaces as a warning issue (never silent), so a profile
+//!   that can never be evaluated (it does not parse, uses a function the
+//!   engine lacks, or is one the core specification publishes with a
+//!   defective expression) surfaces as a warning issue (never silent), so a profile
 //!   the engine cannot run does not refuse every resource. An **empty**
 //!   FHIRPath result counts as a pass, per
 //!   FHIR invariant semantics (the reference validator treats empty as a
