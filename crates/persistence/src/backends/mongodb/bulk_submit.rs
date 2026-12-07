@@ -2158,6 +2158,82 @@ impl SubmitClaimStrategy for MongoBackend {
     }
 }
 
+impl MongoBackend {
+    /// Counts submissions with work in flight, for one tenant or, with
+    /// `None`, across all tenants.
+    async fn active_submission_count(&self, tenant_id: Option<&str>) -> StorageResult<u64> {
+        let mut filter = doc! { "status": SubmissionStatus::InProgress.to_string() };
+        if let Some(tenant_id) = tenant_id {
+            filter.insert("tenant_id", tenant_id);
+        }
+        let cursor = self
+            .submissions()
+            .await?
+            .find(filter)
+            .await
+            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+        let subs = collect(cursor).await?;
+        if subs.is_empty() {
+            return Ok(0);
+        }
+
+        let keys: Vec<Document> = subs
+            .iter()
+            .filter_map(|d| {
+                Some(doc! {
+                    "tenant_id": opt_str(d, "tenant_id")?,
+                    "submitter": opt_str(d, "submitter")?,
+                    "submission_id": opt_str(d, "submission_id")?,
+                })
+            })
+            .collect();
+        let cursor = self
+            .manifests()
+            .await?
+            .find(doc! { "$or": keys })
+            .await
+            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+        // (tenant_id, submitter, submission_id) → has a non-terminal manifest.
+        // Presence in the map at all means the submission has manifests.
+        let mut manifests: HashMap<(String, String, String), bool> = HashMap::new();
+        for m in &collect(cursor).await? {
+            let (Some(tenant), Some(submitter), Some(submission_id)) = (
+                opt_str(m, "tenant_id"),
+                opt_str(m, "submitter"),
+                opt_str(m, "submission_id"),
+            ) else {
+                continue;
+            };
+            let live = matches!(
+                m.get_str("status").unwrap_or_default(),
+                "pending" | "processing"
+            );
+            *manifests
+                .entry((tenant, submitter, submission_id))
+                .or_insert(false) |= live;
+        }
+
+        Ok(subs
+            .iter()
+            .filter(|d| {
+                let (Some(tenant), Some(submitter), Some(submission_id)) = (
+                    opt_str(d, "tenant_id"),
+                    opt_str(d, "submitter"),
+                    opt_str(d, "submission_id"),
+                ) else {
+                    return false;
+                };
+                // No manifests yet → awaiting its first kick-off; otherwise it
+                // counts only while a manifest is still pending/processing.
+                manifests
+                    .get(&(tenant, submitter, submission_id))
+                    .copied()
+                    .unwrap_or(true)
+            })
+            .count() as u64)
+    }
+}
+
 #[async_trait]
 impl SubmitWorkerStorage for MongoBackend {
     /// #1125: the marker that says this manifest still owes a search-index
@@ -2799,68 +2875,12 @@ impl SubmitWorkerStorage for MongoBackend {
     }
 
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64> {
-        let tenant_id = tenant.tenant_id().as_str();
-        let cursor = self
-            .submissions()
-            .await?
-            .find(doc! {
-                "tenant_id": tenant_id,
-                "status": SubmissionStatus::InProgress.to_string(),
-            })
+        self.active_submission_count(Some(tenant.tenant_id().as_str()))
             .await
-            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
-        let subs = collect(cursor).await?;
-        if subs.is_empty() {
-            return Ok(0);
-        }
+    }
 
-        let keys: Vec<Document> = subs
-            .iter()
-            .filter_map(|d| {
-                Some(doc! {
-                    "submitter": opt_str(d, "submitter")?,
-                    "submission_id": opt_str(d, "submission_id")?,
-                })
-            })
-            .collect();
-        let cursor = self
-            .manifests()
-            .await?
-            .find(doc! { "tenant_id": tenant_id, "$or": keys })
-            .await
-            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
-        // (submitter, submission_id) → has a non-terminal manifest. Presence in
-        // the map at all means the submission has manifests.
-        let mut manifests: HashMap<(String, String), bool> = HashMap::new();
-        for m in &collect(cursor).await? {
-            let (Some(submitter), Some(submission_id)) =
-                (opt_str(m, "submitter"), opt_str(m, "submission_id"))
-            else {
-                continue;
-            };
-            let live = matches!(
-                m.get_str("status").unwrap_or_default(),
-                "pending" | "processing"
-            );
-            *manifests.entry((submitter, submission_id)).or_insert(false) |= live;
-        }
-
-        Ok(subs
-            .iter()
-            .filter(|d| {
-                let (Some(submitter), Some(submission_id)) =
-                    (opt_str(d, "submitter"), opt_str(d, "submission_id"))
-                else {
-                    return false;
-                };
-                // No manifests yet → awaiting its first kick-off; otherwise it
-                // counts only while a manifest is still pending/processing.
-                manifests
-                    .get(&(submitter, submission_id))
-                    .copied()
-                    .unwrap_or(true)
-            })
-            .count() as u64)
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
+        self.active_submission_count(None).await
     }
 
     async fn list_expired_submissions(

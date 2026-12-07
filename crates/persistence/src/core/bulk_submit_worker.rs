@@ -709,6 +709,12 @@ pub trait SubmitWorkerStorage: Send + Sync {
     /// (#850). A new manifest on a drained submission makes it count again.
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64>;
 
+    /// Counts submissions with work in flight across *all* tenants, by the
+    /// same rule as [`Self::count_active_submissions`] — used to enforce the
+    /// server-wide cap on kick-offs whose tenant is not validated by
+    /// authentication.
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64>;
+
     /// Lists submissions due for cleanup, across all tenants, for the periodic
     /// cleanup task (bounded by `limit`, oldest `updated_at` first).
     ///
@@ -1266,6 +1272,10 @@ pub struct DefaultSubmitWorker<Js: ?Sized, Fetcher: ?Sized, Os: ?Sized> {
     /// that the idle read timeout cannot bound, since a body that keeps
     /// producing bytes never idles.
     manifest_fetch_timeout: Duration,
+    /// Wall-clock budget for sizing a manifest's output files before the
+    /// ingest (`HFS_BULK_SUBMIT_SIZING_TIMEOUT`). A slow answer to a size
+    /// probe is not an error, so nothing else bounds the phase.
+    sizing_timeout: Duration,
     /// Claims one manifest may use (`HFS_BULK_SUBMIT_MAX_ATTEMPTS`). A claim
     /// past it fails the manifest instead of running it.
     max_attempts: u32,
@@ -1874,6 +1884,9 @@ fn log_wind_down(lease: &ManifestLease, cancelled: bool) {
 /// Default for [`DefaultSubmitWorker::with_manifest_fetch_timeout`].
 pub const DEFAULT_MANIFEST_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Default for [`DefaultSubmitWorker::with_sizing_timeout`].
+pub const DEFAULT_SIZING_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Default for [`DefaultSubmitWorker::with_max_attempts`].
 pub const DEFAULT_MAX_MANIFEST_ATTEMPTS: u32 = 3;
 
@@ -1931,6 +1944,7 @@ where
             owned_file_executor: None,
             batch_size: None,
             manifest_fetch_timeout: DEFAULT_MANIFEST_FETCH_TIMEOUT,
+            sizing_timeout: DEFAULT_SIZING_TIMEOUT,
             max_attempts: DEFAULT_MAX_MANIFEST_ATTEMPTS,
             max_line_bytes: None,
             batch_writers: None,
@@ -1968,6 +1982,16 @@ where
     /// with a fetch error and the worker moves on.
     pub fn with_manifest_fetch_timeout(mut self, timeout: Duration) -> Self {
         self.manifest_fetch_timeout = timeout.max(Duration::from_secs(1));
+        self
+    }
+
+    /// Sets the wall-clock budget for sizing a manifest's output files
+    /// (`HFS_BULK_SUBMIT_SIZING_TIMEOUT`). Past it the worker stops probing
+    /// sizes, treats the byte total as unknown, and goes on to the ingest,
+    /// which learns each file's size as it opens it. The manifest does not
+    /// fail.
+    pub fn with_sizing_timeout(mut self, timeout: Duration) -> Self {
+        self.sizing_timeout = timeout;
         self
     }
 
@@ -2317,7 +2341,10 @@ where
         // total — learned lazily per file, each newly opened file yanked the
         // bar backwards on multi-file manifests (#874). Encrypted files are
         // skipped (wire length ≠ decrypted length); any unknown size falls
-        // back to lazy accumulation below.
+        // back to lazy accumulation below, and so does a pre-size that
+        // outlasts its budget: a slow answer to a HEAD is not an error, so
+        // without the budget the origin decides how long this phase holds
+        // the worker.
         //
         // The HEADs run `file_concurrency` at a time, like the ingest fan-out
         // below: serially, a manifest with hundreds of outputs spent hundreds
@@ -2386,17 +2413,32 @@ where
                         .await;
                 })
                 .buffer_unordered(self.file_concurrency.max(1));
+            let mut over_budget = false;
             let lost = tokio::select! {
                 biased;
                 _ = keeper.lost() => true,
-                _ = async {
+                drained = tokio::time::timeout(self.sizing_timeout, async {
                     while sizing.next().await.is_some() {}
-                } => false,
+                }) => {
+                    over_budget = drained.is_err();
+                    false
+                }
             };
             drop(sizing);
             if lost {
                 warn_lease_lost(&lease, "sizing the output files");
                 return Ok(());
+            }
+            if over_budget {
+                all_known.store(false, Ordering::Relaxed);
+                tracing::warn!(
+                    submission = %lease.submission_id,
+                    manifest = %lease.manifest_id,
+                    sized = sized.load(Ordering::Relaxed),
+                    files = file_count,
+                    budget_secs = self.sizing_timeout.as_secs(),
+                    "bulk-submit stopped sizing the output files: the phase exceeded HFS_BULK_SUBMIT_SIZING_TIMEOUT; the ingest goes on and learns each file's size as it opens it"
+                );
             }
 
             // A zero sum (every file empty, or a source misreporting sizes)
@@ -5003,6 +5045,158 @@ mod tests {
             message.as_deref().unwrap_or("").contains("exceeded"),
             "{message:?}"
         );
+    }
+
+    /// Serves files like [`MockFetcher`], except that a size probe never
+    /// answers.
+    struct UnansweredSizeFetcher {
+        inner: MockFetcher,
+        size_probes: AtomicU64,
+        opens: AtomicU64,
+    }
+
+    #[async_trait]
+    impl SubmitInputFetcher for UnansweredSizeFetcher {
+        async fn fetch_manifest(
+            &self,
+            tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
+            url: &str,
+            headers: &[(String, String)],
+            oauth: &[String],
+            encryption_key: Option<&Value>,
+        ) -> StorageResult<RemoteManifest> {
+            self.inner
+                .fetch_manifest(tenant, owner, url, headers, oauth, encryption_key)
+                .await
+        }
+
+        async fn open_file_stream(
+            &self,
+            tenant: &crate::tenant::TenantId,
+            owner: Option<&str>,
+            url: &str,
+            headers: &[(String, String)],
+            requires_access_token: bool,
+            oauth: &[String],
+            encryption_key: Option<&Value>,
+        ) -> StorageResult<(Box<dyn tokio::io::AsyncBufRead + Send + Unpin>, Option<u64>)> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .open_file_stream(
+                    tenant,
+                    owner,
+                    url,
+                    headers,
+                    requires_access_token,
+                    oauth,
+                    encryption_key,
+                )
+                .await
+        }
+
+        async fn file_size(
+            &self,
+            _tenant: &crate::tenant::TenantId,
+            _owner: Option<&str>,
+            _url: &str,
+            _headers: &[(String, String)],
+            _requires_access_token: bool,
+            _oauth: &[String],
+        ) -> StorageResult<Option<u64>> {
+            self.size_probes.fetch_add(1, Ordering::Relaxed);
+            std::future::pending().await
+        }
+    }
+
+    /// A manifest whose origin never answers a size probe is ingested all the
+    /// same once the sizing budget runs out, with the byte total learned file
+    /// by file. The fetcher never answers, so only the budget can end the
+    /// phase: a slow machine makes the test slower, not wrong.
+    #[tokio::test]
+    async fn sizing_that_outlasts_its_budget_gives_way_to_the_ingest() {
+        for file_concurrency in [1, 4] {
+            let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+            backend.init_schema().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let tenant = tenant();
+            let sub = SubmissionId::generate("slow-sizing");
+            backend
+                .create_submission(&tenant, &sub, None)
+                .await
+                .unwrap();
+            backend
+                .add_manifest(&tenant, &sub, Some("http://provider/manifest.json"), None)
+                .await
+                .unwrap();
+
+            let types = ["Patient", "Observation", "Condition"];
+            let mut files = std::collections::HashMap::new();
+            let mut output_files = Vec::new();
+            let mut expected: u64 = 0;
+            for ty in types {
+                let url = format!("http://provider/{ty}.ndjson");
+                let body = format!("{{\"resourceType\":\"{ty}\",\"id\":\"x1\"}}\n").into_bytes();
+                expected += body.len() as u64;
+                files.insert(url.clone(), body);
+                output_files.push(RemoteFile {
+                    resource_type: Some(ty.to_string()),
+                    url,
+                    count: None,
+                });
+            }
+            let fetcher = Arc::new(UnansweredSizeFetcher {
+                inner: MockFetcher {
+                    files,
+                    manifest: RemoteManifest {
+                        requires_access_token: false,
+                        output: output_files,
+                        deleted: vec![],
+                    },
+                },
+                size_probes: AtomicU64::new(0),
+                opens: AtomicU64::new(0),
+            });
+
+            let lease = backend
+                .claim_next_manifest(&WorkerId::new("slow-sizing"), StdDuration::from_secs(60))
+                .await
+                .unwrap()
+                .expect("claimable manifest");
+            let worker = DefaultSubmitWorker::new(
+                backend.clone(),
+                fetcher.clone(),
+                Arc::new(LocalFsOutputStore::new(
+                    tmp.path().to_path_buf(),
+                    "http://localhost",
+                )),
+                WorkerId::new("slow-sizing"),
+            )
+            .with_file_concurrency(file_concurrency)
+            .with_sizing_timeout(StdDuration::from_millis(50));
+
+            tokio::time::timeout(StdDuration::from_secs(30), worker.run_job(lease))
+                .await
+                .expect("the sizing phase is bounded by its budget, not by this test")
+                .unwrap();
+
+            let probes = fetcher.size_probes.load(Ordering::Relaxed);
+            assert!(
+                (1..=file_concurrency as u64).contains(&probes),
+                "file concurrency {file_concurrency}: {probes} size probes"
+            );
+            assert_eq!(
+                fetcher.opens.load(Ordering::Relaxed),
+                3,
+                "file concurrency {file_concurrency}: every file is still ingested"
+            );
+            let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+            assert_eq!(manifests[0].status, ManifestStatus::Completed);
+            assert_eq!(
+                manifests[0].bytes_total, expected,
+                "file concurrency {file_concurrency}: the total is learned as files open"
+            );
+        }
     }
 
     /// An empty manifest — one listing no output files — stores no entry

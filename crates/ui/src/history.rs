@@ -28,6 +28,22 @@ use std::time::Duration;
 /// minutes; past the deadline it settles for a correct, coarser diff.
 pub const TEXT_DIFF_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Most rows the textual layer renders. A row is several hundred bytes of
+/// markup around a line that may be a few bytes of JSON, so two documents that
+/// share no lines would otherwise come back many times the size they were
+/// posted at. Past the budget the view stops and says so.
+pub const MAX_DIFF_LINES: usize = 4_000;
+
+/// Most rows the semantic layer renders, for the same reason: two long arrays
+/// that differ in every element yield one operation per element.
+pub const MAX_FIELD_CHANGES: usize = 1_000;
+
+/// Most characters of a path or of a value that one row of the semantic layer
+/// prints. The row budget alone does not bound the output: every change under
+/// one long object key repeats that key in its path, so a thousand rows could
+/// each carry most of the posted document.
+pub const MAX_CHANGE_FIELD_CHARS: usize = 200;
+
 /// One field-level change from the semantic layer.
 pub struct FieldChange {
     /// `add` | `remove` | `replace` | `move` | `copy`
@@ -65,11 +81,17 @@ pub struct Segment {
 pub struct Diff {
     /// The field-level semantic view.
     pub changes: Vec<FieldChange>,
+    /// True when there were more field-level changes than
+    /// [`MAX_FIELD_CHANGES`] and the rest were left out.
+    pub changes_truncated: bool,
     /// The metadata ops that were filtered out (count, so the toggle can say
     /// how many are hidden).
     pub metadata_hidden: usize,
     /// The textual line-by-line view.
     pub lines: Vec<DiffLine>,
+    /// True when the line-by-line view had more rows than [`MAX_DIFF_LINES`]
+    /// and the rest were left out.
+    pub lines_truncated: bool,
     /// True when the two documents are byte-identical after normalisation.
     pub identical: bool,
 }
@@ -80,7 +102,7 @@ pub struct Diff {
 /// view; by default they are filtered, since they change on every version and
 /// would bury the real edit.
 pub fn diff(old: &Value, new: &Value, show_metadata: bool) -> Diff {
-    let changes = semantic_changes(old, new, show_metadata);
+    let (changes, changes_truncated) = semantic_changes(old, new, show_metadata);
     let metadata_hidden = if show_metadata {
         0
     } else {
@@ -92,13 +114,15 @@ pub fn diff(old: &Value, new: &Value, show_metadata: bool) -> Diff {
 
     let old_pretty = serde_json::to_string_pretty(old).unwrap_or_default();
     let new_pretty = serde_json::to_string_pretty(new).unwrap_or_default();
-    let lines = textual_lines(&old_pretty, &new_pretty);
+    let (lines, lines_truncated) = textual_lines(&old_pretty, &new_pretty);
 
     Diff {
         identical: changes.is_empty() && old_pretty == new_pretty,
         changes,
+        changes_truncated,
         metadata_hidden,
         lines,
+        lines_truncated,
     }
 }
 
@@ -112,19 +136,45 @@ fn strip_meta(value: &Value) -> Value {
     clone
 }
 
-/// The semantic layer: `json_patch::diff`, rendered field by field.
-fn semantic_changes(old: &Value, new: &Value, show_metadata: bool) -> Vec<FieldChange> {
+/// The semantic layer: `json_patch::diff`, rendered field by field, and
+/// whether operations past [`MAX_FIELD_CHANGES`] were left out.
+fn semantic_changes(old: &Value, new: &Value, show_metadata: bool) -> (Vec<FieldChange>, bool) {
     let (old, new) = if show_metadata {
         (old.clone(), new.clone())
     } else {
         (strip_meta(old), strip_meta(new))
     };
 
-    json_patch::diff(&old, &new)
-        .0
+    let operations = json_patch::diff(&old, &new).0;
+    let truncated = operations.len() > MAX_FIELD_CHANGES;
+    let changes = operations
         .into_iter()
+        .take(MAX_FIELD_CHANGES)
         .map(|operation| render_operation(operation, &old))
-        .collect()
+        .collect();
+    (changes, truncated)
+}
+
+/// At most `max` characters of `text`: its start, then an ellipsis when any
+/// were cut.
+fn clip_end(text: &str, max: usize) -> String {
+    if text.char_indices().nth(max).is_none() {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// At most `max` characters of `text`: an ellipsis when any were cut, then its
+/// end. A JSON pointer is cut from the front because its last segments are
+/// what tell one change from the next.
+fn clip_start(text: &str, max: usize) -> String {
+    if text.char_indices().rev().nth(max).is_none() {
+        return text.to_string();
+    }
+    let tail: Vec<char> = text.chars().rev().take(max.saturating_sub(1)).collect();
+    std::iter::once('…').chain(tail.into_iter().rev()).collect()
 }
 
 /// Turns one RFC 6902 operation into a display row. For a `replace`, the old
@@ -147,45 +197,46 @@ fn render_operation(operation: json_patch::PatchOperation, previous: &Value) -> 
     };
     let plain = |value: &Value| -> String {
         match value {
-            Value::String(text) => text.clone(),
+            Value::String(text) => clip_end(text, MAX_CHANGE_FIELD_CHARS),
             other => one_line(other),
         }
     };
+    let path = |pointer: &str| clip_start(pointer, MAX_CHANGE_FIELD_CHARS);
 
     match operation {
         Add(op) => FieldChange {
             op: "add",
-            path: op.path.to_string(),
+            path: path(op.path.as_str()),
             value: plain(&op.value),
             was: None,
         },
         Remove(op) => FieldChange {
             op: "remove",
-            path: op.path.to_string(),
+            path: path(op.path.as_str()),
             value: String::new(),
             was: previous.pointer(op.path.as_str()).map(plain),
         },
         Replace(op) => FieldChange {
             op: "replace",
-            path: op.path.to_string(),
+            path: path(op.path.as_str()),
             value: plain(&op.value),
             was: previous.pointer(op.path.as_str()).map(plain),
         },
         Move(op) => FieldChange {
             op: "move",
-            path: op.path.to_string(),
-            value: format!("from {}", op.from),
+            path: path(op.path.as_str()),
+            value: format!("from {}", path(op.from.as_str())),
             was: None,
         },
         Copy(op) => FieldChange {
             op: "copy",
-            path: op.path.to_string(),
-            value: format!("from {}", op.from),
+            path: path(op.path.as_str()),
+            value: format!("from {}", path(op.from.as_str())),
             was: None,
         },
         Test(op) => FieldChange {
             op: "test",
-            path: op.path.to_string(),
+            path: path(op.path.as_str()),
             value: plain(&op.value),
             was: None,
         },
@@ -198,15 +249,22 @@ fn render_operation(operation: json_patch::PatchOperation, previous: &Value) -> 
 /// differ — so a one-character rename highlights `Smith`→`Smythe`, not the
 /// whole line. `grouped_ops(3)` keeps three lines of context around each
 /// change, the way a unified diff reads.
-fn textual_lines(old: &str, new: &str) -> Vec<DiffLine> {
+///
+/// Stops at [`MAX_DIFF_LINES`] rows; the flag says whether any were left out.
+fn textual_lines(old: &str, new: &str) -> (Vec<DiffLine>, bool) {
     let text_diff = TextDiff::configure()
         .timeout(TEXT_DIFF_TIMEOUT)
         .diff_lines(old, new);
     let mut lines = Vec::new();
+    let mut truncated = false;
 
-    for group in text_diff.grouped_ops(3) {
+    'groups: for group in text_diff.grouped_ops(3) {
         for op in group {
             for change in text_diff.iter_inline_changes(&op) {
+                if lines.len() >= MAX_DIFF_LINES {
+                    truncated = true;
+                    break 'groups;
+                }
                 let tag = match change.tag() {
                     ChangeTag::Equal => "ctx",
                     ChangeTag::Delete => "del",
@@ -235,7 +293,7 @@ fn textual_lines(old: &str, new: &str) -> Vec<DiffLine> {
             }
         }
     }
-    lines
+    (lines, truncated)
 }
 
 #[cfg(test)]
@@ -263,6 +321,87 @@ mod tests {
             .recv_timeout(Duration::from_secs(20))
             .expect("the diff finishes");
         assert!(lines > 0);
+    }
+
+    fn numbers(start: usize, count: usize) -> Value {
+        json!({
+            "resourceType": "Basic",
+            "item": (start..start + count).collect::<Vec<_>>()
+        })
+    }
+
+    #[test]
+    fn the_textual_layer_stops_at_its_line_budget() {
+        let result = diff(&numbers(0, 20_000), &numbers(1_000_000, 20_000), true);
+        assert_eq!(result.lines.len(), MAX_DIFF_LINES);
+        assert!(result.lines_truncated);
+    }
+
+    #[test]
+    fn the_semantic_layer_stops_at_its_change_budget() {
+        let result = diff(&numbers(0, 20_000), &numbers(1_000_000, 20_000), true);
+        assert_eq!(result.changes.len(), MAX_FIELD_CHANGES);
+        assert!(result.changes_truncated);
+        assert!(!result.identical);
+    }
+
+    #[test]
+    fn a_diff_within_both_budgets_is_complete() {
+        let result = diff(&numbers(0, 500), &numbers(1_000_000, 500), true);
+        assert_eq!(result.changes.len(), 500);
+        assert!(!result.changes_truncated);
+        assert!(!result.lines_truncated);
+        let last_added: String = result
+            .lines
+            .iter()
+            .rfind(|line| line.tag == "add")
+            .map(|line| line.segments.iter().map(|s| s.text.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(last_added.trim(), "1000499");
+    }
+
+    /// Every change under one long key repeats that key in its path: the row
+    /// budget alone would let a thousand rows each carry the whole key.
+    #[test]
+    fn a_change_row_cuts_a_long_path_and_a_long_string() {
+        let key = "k".repeat(10_000);
+        let children = |value: usize| -> Value {
+            let fields: serde_json::Map<String, Value> =
+                (0..50).map(|n| (format!("a{n}"), json!(value))).collect();
+            json!({ key.clone(): fields, "text": "é".repeat(value * 5_000) })
+        };
+        let result = diff(&children(1), &children(2), true);
+
+        assert_eq!(result.changes.len(), 51);
+        for change in &result.changes {
+            assert!(change.path.chars().count() <= MAX_CHANGE_FIELD_CHARS);
+            assert!(change.value.chars().count() <= MAX_CHANGE_FIELD_CHARS);
+            let was = change.was.as_deref().unwrap_or_default();
+            assert!(was.chars().count() <= MAX_CHANGE_FIELD_CHARS);
+        }
+        // The cut keeps the end of a path, which is what tells rows apart.
+        let last = result
+            .changes
+            .iter()
+            .find(|change| change.path.ends_with("/a49"))
+            .expect("the last child's row");
+        assert!(last.path.starts_with('…'));
+        assert_eq!(last.path.chars().count(), MAX_CHANGE_FIELD_CHARS);
+        // A long string keeps its start.
+        let text = result
+            .changes
+            .iter()
+            .find(|change| change.path == "/text")
+            .expect("the string's row");
+        assert!(text.value.starts_with('é') && text.value.ends_with('…'));
+        assert_eq!(text.value.chars().count(), MAX_CHANGE_FIELD_CHARS);
+    }
+
+    #[test]
+    fn a_path_and_a_string_at_the_limit_are_not_cut() {
+        let text = "x".repeat(MAX_CHANGE_FIELD_CHARS);
+        assert_eq!(clip_end(&text, MAX_CHANGE_FIELD_CHARS), text);
+        assert_eq!(clip_start(&text, MAX_CHANGE_FIELD_CHARS), text);
     }
 
     /// The exact scenario the decision doc characterizes: v4 renames a family,

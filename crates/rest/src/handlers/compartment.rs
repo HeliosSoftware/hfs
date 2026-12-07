@@ -24,7 +24,7 @@ use crate::extractors::{
 };
 use crate::handlers::search::{
     append_ignored_params_outcome, append_omitted_types_outcome, append_truncation_outcomes,
-    finish_includes,
+    finish_includes, narrow_includes,
 };
 use crate::middleware::prefer::PreferHeader;
 use crate::patient_compartment::PatientCompartment;
@@ -156,6 +156,7 @@ where
 
     // A parameter with no value is ignored, as in a type-level search (#1380).
     let pairs = crate::extractors::drop_empty_parameters(pairs);
+    crate::extractors::check_search_request_size(&pairs)?;
     crate::handlers::search::validate_membership_params(&pairs, fhir_version)?;
     let mut search_params = SearchParams::from_pairs(pairs);
 
@@ -210,7 +211,8 @@ where
         .min(state.max_page_size());
     query.count = Some(count as u32);
 
-    let query = resolve_out_of_band(state, tenant, chains, query, fhir_version).await?;
+    let mut query = resolve_out_of_band(state, tenant, chains, query, fhir_version).await?;
+    let omitted_include_types = narrow_includes(state, tenant, chains, &mut query.includes);
 
     // Execute the search
     let mut result = state
@@ -268,7 +270,7 @@ where
         append_ignored_params_outcome(&mut bundle_json, &ignored_params);
     }
     append_truncation_outcomes(&mut bundle_json, &includes.truncation);
-    append_omitted_types_outcome(&mut bundle_json, &includes.omitted_types);
+    append_omitted_types_outcome(&mut bundle_json, &omitted_include_types);
 
     Ok(bundle_json)
 }
@@ -310,6 +312,7 @@ where
     let compartment_ref = format!("{}/{}", compartment_type, compartment_id);
     // A parameter with no value is ignored, as in a type-level search (#1380).
     let pairs = crate::extractors::drop_empty_parameters(pairs);
+    crate::extractors::check_search_request_size(&pairs)?;
     crate::handlers::search::validate_membership_params(&pairs, fhir_version)?;
     // `_type` picks which member types are searched; it is not a filter any
     // backend evaluates. Left in the per-type queries, SQLite refuses it as a
@@ -528,7 +531,8 @@ where
 ///   (501 otherwise), and cannot be combined with `_list`, `_has` or a chained
 ///   parameter, which select top-level resources (400, as in the type search).
 /// - `_list`, `_has` and chained parameters are resolved into an `_id` filter,
-///   each hop judged against the token ([`ChainAccess`], #2501).
+///   each hop judged against the token ([`ChainAccess`], #2501), as is the
+///   container a `_list` or `_in` names (#3070).
 ///   Unlike the type search this passes no terminology expander: a
 ///   terminology-backed modifier on a chain's terminal parameter is refused by
 ///   the resolver rather than expanded.
@@ -551,14 +555,32 @@ where
             ),
         });
     }
-    let query = helios_persistence::search::resolve_list(state.storage(), tenant.context(), &query)
-        .await
-        .map_err(RestError::from)?;
+    let membership_access = if helios_persistence::search::query_has_list(&query)
+        || helios_persistence::search::query_has_in(&query)
+    {
+        chains.membership_guard(fhir_version, || {
+            state.storage().search_param_registry(tenant.context())
+        })
+    } else {
+        None
+    };
+    let membership_guard = membership_access
+        .as_ref()
+        .map(|g| g as &dyn helios_persistence::search::MembershipGuard);
+    let query = helios_persistence::search::resolve_list_with(
+        state.storage(),
+        tenant.context(),
+        &query,
+        membership_guard,
+    )
+    .await
+    .map_err(RestError::from)?;
     let query = crate::handlers::search::resolve_membership(
         state.storage(),
         tenant.context(),
         query,
         fhir_version,
+        membership_guard,
     )
     .await?;
     // Every hop of a chain or `_has` is judged against the token, as the

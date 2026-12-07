@@ -2768,3 +2768,84 @@ async fn test_capability_statement_lists_submit_exactly_where_served() {
         [StatusCode::NOT_IMPLEMENTED; 2]
     );
 }
+
+/// #2711: without authentication the tenant is whatever the caller names, so
+/// a kick-off without a principal is also held to a server-wide cap that
+/// counts submissions across all tenants. Naming a new tenant per kick-off
+/// does not get around it, and a slot frees when a submission is closed.
+#[tokio::test]
+async fn test_anonymous_kickoffs_share_one_cap_across_invented_tenants() {
+    let (server, backend, ..) = create_submit_server_with(
+        mock_fetcher(),
+        BulkSubmitConfig {
+            max_concurrent_anonymous: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    for tenant in ["invented-1", "invented-2"] {
+        assert_eq!(
+            server
+                .post("/$bulk-submit")
+                .add_header("x-tenant-id", tenant)
+                .json(&kickoff_body_with_status("sub-1", "in-progress"))
+                .await
+                .status_code(),
+            StatusCode::OK,
+            "kick-off for {tenant}"
+        );
+    }
+    assert_eq!(
+        backend
+            .count_active_submissions_all_tenants()
+            .await
+            .expect("count across tenants"),
+        2
+    );
+
+    let refused = server
+        .post("/$bulk-submit")
+        .add_header("x-tenant-id", "invented-3")
+        .json(&kickoff_body_with_status("sub-1", "in-progress"))
+        .await;
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.text()
+    );
+    assert!(refused.headers().get("retry-after").is_some());
+    let invented = TenantContext::new(
+        TenantId::new("invented-3"),
+        TenantPermissions::full_access(),
+    );
+    assert_eq!(
+        backend
+            .count_active_submissions(&invented)
+            .await
+            .expect("count for the refused tenant"),
+        0,
+        "a refused kick-off must not create a submission"
+    );
+
+    assert_eq!(
+        server
+            .post("/$bulk-submit")
+            .add_header("x-tenant-id", "invented-1")
+            .json(&status_only_body("sub-1", "completed"))
+            .await
+            .status_code(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        server
+            .post("/$bulk-submit")
+            .add_header("x-tenant-id", "invented-3")
+            .json(&kickoff_body_with_status("sub-1", "in-progress"))
+            .await
+            .status_code(),
+        StatusCode::OK,
+        "a closed submission must free its place under the server-wide cap"
+    );
+}

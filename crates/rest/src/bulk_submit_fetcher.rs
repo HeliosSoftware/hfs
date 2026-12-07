@@ -50,6 +50,18 @@
 //! every attempt is logged at `warn`. JWE files, buffered whole, are
 //! re-fetched whole instead.
 //!
+//! # Slow bodies (#2773)
+//!
+//! The idle read timeout resets on every chunk, and a resume budget is only
+//! spent by a body that fails, so neither ends a body that keeps arriving a
+//! little at a time. A streamed file is therefore held to a minimum average
+//! rate: the wire bytes received over each
+//! `HFS_BULK_SUBMIT_MIN_STREAM_WINDOW` seconds spent waiting on the origin
+//! must reach `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC`, or the read fails
+//! and the file is not requested again. Only time spent waiting on the origin
+//! counts (reads, resume back-offs and re-requests), so an ingest that reads
+//! slowly does not fail an origin that sends quickly.
+//!
 //! Every URL that reaches an error message or a log line goes through
 //! [`redact_url`]: a presigned input URL carries its signature in the query
 //! string, and those messages end up in the manifest's `error` artifact.
@@ -124,6 +136,14 @@ pub const DEFAULT_MAX_ENCRYPTED_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 /// (`HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`).
 pub const DEFAULT_ENCRYPTED_FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Default floor on the average rate of a streamed file, in wire bytes per
+/// second (`HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC`).
+pub const DEFAULT_MIN_STREAM_BYTES_PER_SEC: u64 = 1024;
+
+/// Default time spent waiting on the origin over which the rate of a streamed
+/// file is averaged (`HFS_BULK_SUBMIT_MIN_STREAM_WINDOW`).
+pub const DEFAULT_MIN_STREAM_WINDOW: Duration = Duration::from_secs(120);
+
 /// How many times one file may be re-requested after its transfer broke.
 pub const MAX_BODY_RETRIES: u32 = 3;
 
@@ -154,6 +174,75 @@ impl Default for RetryPolicy {
     }
 }
 
+/// The slowest a streamed file may arrive: `bytes_per_sec` on average over
+/// each `window` spent waiting on the origin. A zero rate sets no floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MinStreamRate {
+    bytes_per_sec: u64,
+    window: Duration,
+}
+
+impl Default for MinStreamRate {
+    fn default() -> Self {
+        Self {
+            bytes_per_sec: DEFAULT_MIN_STREAM_BYTES_PER_SEC,
+            window: DEFAULT_MIN_STREAM_WINDOW,
+        }
+    }
+}
+
+/// A window that averaged below the floor: what arrived, and in how long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BelowFloor {
+    received: u64,
+    waited: Duration,
+}
+
+/// Holds a body to a [`MinStreamRate`]. It is told how long each wait on the
+/// origin took and how many wire bytes the wait produced; time the reader
+/// spends elsewhere is never reported to it. Each time the reported waits add
+/// up to a window, the bytes of that window are compared with the floor and
+/// the window starts again, so a fast start buys no credit for a later crawl.
+#[derive(Debug)]
+struct RateMeter {
+    floor: MinStreamRate,
+    waited: Duration,
+    received: u64,
+}
+
+impl RateMeter {
+    fn new(floor: MinStreamRate) -> Self {
+        Self {
+            floor,
+            waited: Duration::ZERO,
+            received: 0,
+        }
+    }
+
+    /// Adds one wait on the origin and the bytes it produced.
+    fn record(&mut self, waited: Duration, bytes: u64) -> Result<(), BelowFloor> {
+        if self.floor.bytes_per_sec == 0 || self.floor.window.is_zero() {
+            return Ok(());
+        }
+        self.waited = self.waited.saturating_add(waited);
+        self.received = self.received.saturating_add(bytes);
+        if self.waited < self.floor.window {
+            return Ok(());
+        }
+        let required = u128::from(self.floor.bytes_per_sec) * self.waited.as_millis() / 1000;
+        let window = BelowFloor {
+            received: self.received,
+            waited: self.waited,
+        };
+        self.waited = Duration::ZERO;
+        self.received = 0;
+        if u128::from(window.received) < required {
+            return Err(window);
+        }
+        Ok(())
+    }
+}
+
 /// Fetches submit input over HTTP(S) using `reqwest`.
 pub struct HttpSubmitInputFetcher {
     /// Decodes `gzip` transparently: manifests and JWE files, read whole.
@@ -179,6 +268,8 @@ pub struct HttpSubmitInputFetcher {
     max_encrypted_file_bytes: u64,
     /// Wall-clock budget for reading one JWE file whole, retries included.
     encrypted_file_fetch_timeout: Duration,
+    /// Floor on the average rate of a streamed file.
+    min_stream_rate: MinStreamRate,
 }
 
 /// Builds the decoding and the non-decoding client with the same timeouts,
@@ -223,6 +314,7 @@ impl HttpSubmitInputFetcher {
             max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
             max_encrypted_file_bytes: DEFAULT_MAX_ENCRYPTED_FILE_BYTES,
             encrypted_file_fetch_timeout: DEFAULT_ENCRYPTED_FILE_FETCH_TIMEOUT,
+            min_stream_rate: MinStreamRate::default(),
         }
     }
 
@@ -274,10 +366,15 @@ impl HttpSubmitInputFetcher {
         !self.trusted_providers.is_empty()
     }
 
-    /// Refuses a URL outside the trusted providers, or a literal private
-    /// address, before any request is sent.
-    fn check_source(&self, url: &str) -> StorageResult<()> {
-        match self.trusted_providers.refusal(url) {
+    /// Refuses a URL outside the trusted providers, a literal private
+    /// address or, with a proxy set, a name that resolves only to private
+    /// addresses, before any request is sent.
+    async fn check_source(&self, url: &str) -> StorageResult<()> {
+        let refusal = match self.trusted_providers.refusal(url) {
+            Some(reason) => Some(reason),
+            None => self.trusted_providers.resolved_refusal(url).await,
+        };
+        match refusal {
             None => Ok(()),
             Some(reason) => Err(Self::err(format!("{} {reason}", redact_url(url)))),
         }
@@ -309,6 +406,20 @@ impl HttpSubmitInputFetcher {
     /// time holds a worker for as long as the provider likes.
     pub fn with_encrypted_file_fetch_timeout(mut self, timeout: Duration) -> Self {
         self.encrypted_file_fetch_timeout = timeout;
+        self
+    }
+
+    /// The slowest a streamed (unencrypted) file may arrive:
+    /// `bytes_per_sec` wire bytes per second
+    /// (`HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC`) on average over each
+    /// `window` spent waiting on the origin
+    /// (`HFS_BULK_SUBMIT_MIN_STREAM_WINDOW`). A window below it fails the
+    /// file, which is not requested again. A zero rate sets no floor.
+    pub fn with_min_stream_rate(mut self, bytes_per_sec: u64, window: Duration) -> Self {
+        self.min_stream_rate = MinStreamRate {
+            bytes_per_sec,
+            window,
+        };
         self
     }
 
@@ -854,6 +965,8 @@ struct ResumableBody {
     /// progress, so a resent prefix that breaks again does not count.
     progress_mark: u64,
     policy: RetryPolicy,
+    /// Wire bytes received against time spent waiting on the origin.
+    meter: RateMeter,
 }
 
 impl ResumableBody {
@@ -862,6 +975,7 @@ impl ResumableBody {
         first: reqwest::Response,
         encoding: BodyEncoding,
         policy: RetryPolicy,
+        floor: MinStreamRate,
     ) -> Self {
         let (validator, complete_length) = match encoding {
             BodyEncoding::Identity => (if_range_validator(first.headers()), first.content_length()),
@@ -879,6 +993,7 @@ impl ResumableBody {
             retries: 0,
             progress_mark: 0,
             policy,
+            meter: RateMeter::new(floor),
         }
     }
 
@@ -897,6 +1012,7 @@ impl ResumableBody {
     }
 
     async fn next_chunk(&mut self) -> std::io::Result<Option<Bytes>> {
+        let mut asked = tokio::time::Instant::now();
         loop {
             let Some(body) = self.body.as_mut() else {
                 return Ok(None);
@@ -913,6 +1029,13 @@ impl ResumableBody {
                     Some(cause) => cause,
                 },
                 Some(Ok(mut chunk)) => {
+                    let arrived = tokio::time::Instant::now();
+                    let waited = arrived.duration_since(asked);
+                    asked = arrived;
+                    if let Err(window) = self.meter.record(waited, chunk.len() as u64) {
+                        self.body = None;
+                        return Err(self.too_slow(window));
+                    }
                     if self.skip > 0 {
                         let dropped = self.skip.min(chunk.len() as u64);
                         chunk = chunk.slice(dropped as usize..);
@@ -1014,6 +1137,32 @@ impl ResumableBody {
         } else {
             withheld_text(&self.request.shown_url)
         })
+    }
+
+    /// The error for a window below the rate floor. It ends the read: a
+    /// resume would only give the origin another window. The message names
+    /// the settings and states HFS's own limit, not what the origin answered,
+    /// so the submitter reads it with or without trusted providers.
+    fn too_slow(&self, window: BelowFloor) -> std::io::Error {
+        let floor = self.meter.floor;
+        let message = format!(
+            "file {} sent {} bytes in {} s, below the floor of {} bytes/s averaged over {} s \
+             (HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC, HFS_BULK_SUBMIT_MIN_STREAM_WINDOW)",
+            self.request.shown_url,
+            window.received,
+            window.waited.as_secs_f64().ceil(),
+            floor.bytes_per_sec,
+            floor.window.as_secs_f64().ceil(),
+        );
+        tracing::warn!(
+            url = %self.request.shown_url,
+            delivered_bytes = self.delivered,
+            window_bytes = window.received,
+            window_secs = window.waited.as_secs_f64(),
+            min_bytes_per_sec = floor.bytes_per_sec,
+            "bulk-submit file stream is slower than the minimum rate; the file is abandoned"
+        );
+        std::io::Error::other(message)
     }
 
     /// Records a complete length a response stated, failing when it
@@ -1151,7 +1300,7 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         // The manifest itself may be protected; attempt with a token when one is
         // configured, falling back to anonymous when not.
         let with_token = self.token_provider.is_some() && !oauth_metadata_urls.is_empty();
-        self.check_source(url)?;
+        self.check_source(url).await?;
         let shown = redact_url(url);
         let rb = self
             .build_get(
@@ -1233,7 +1382,7 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         oauth_metadata_urls: &[String],
         encryption_key: Option<&Value>,
     ) -> StorageResult<(Box<dyn AsyncBufRead + Send + Unpin>, Option<u64>)> {
-        self.check_source(url)?;
+        self.check_source(url).await?;
         // Resolve the key before the fetch so a misconfigured submission fails
         // without pulling the file body.
         let keys = self.resolve_keys(encryption_key)?;
@@ -1306,7 +1455,10 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         };
         // Stream the body straight through to the ingestion engine, so peak
         // memory stays bounded by the buffer size rather than by the file size.
-        let wire = Box::pin(ResumableBody::new(request, resp, encoding, self.retry).into_stream());
+        let wire = Box::pin(
+            ResumableBody::new(request, resp, encoding, self.retry, self.min_stream_rate)
+                .into_stream(),
+        );
         let reader = StreamReader::new(wire);
         let reader: Box<dyn AsyncBufRead + Send + Unpin> = match encoding {
             BodyEncoding::Identity => Box::new(tokio::io::BufReader::new(reader)),
@@ -1329,7 +1481,9 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         requires_access_token: bool,
         oauth_metadata_urls: &[String],
     ) -> StorageResult<Option<u64>> {
-        if !self.trusted_providers.permits_url(url) {
+        if !self.trusted_providers.permits_url(url)
+            || self.trusted_providers.resolved_refusal(url).await.is_some()
+        {
             // The GET that follows refuses the URL with the reason; the probe
             // is best-effort and says nothing.
             return Ok(None);
@@ -2755,6 +2909,236 @@ mod tests {
             started.elapsed() < Duration::from_secs(10),
             "the budget, not the idle timeout, ended the read"
         );
+    }
+
+    const SLOW_FLOOR: MinStreamRate = MinStreamRate {
+        bytes_per_sec: 1024,
+        window: Duration::from_secs(60),
+    };
+
+    #[test]
+    fn test_rate_meter_fails_the_first_full_window_below_the_floor() {
+        let mut meter = RateMeter::new(SLOW_FLOOR);
+        for _ in 0..29 {
+            assert_eq!(meter.record(Duration::from_secs(2), 100), Ok(()));
+        }
+        assert_eq!(
+            meter.record(Duration::from_secs(2), 100),
+            Err(BelowFloor {
+                received: 3000,
+                waited: Duration::from_secs(60),
+            })
+        );
+    }
+
+    #[test]
+    fn test_rate_meter_passes_a_window_at_the_floor_and_starts_again() {
+        let mut meter = RateMeter::new(SLOW_FLOOR);
+        assert_eq!(meter.record(Duration::from_secs(60), 60 * 1024), Ok(()));
+        assert_eq!(meter.record(Duration::from_secs(59), 0), Ok(()));
+        assert_eq!(meter.record(Duration::from_secs(1), 60 * 1024), Ok(()));
+    }
+
+    #[test]
+    fn test_rate_meter_gives_no_credit_for_an_earlier_fast_window() {
+        let mut meter = RateMeter::new(SLOW_FLOOR);
+        assert_eq!(
+            meter.record(Duration::from_secs(60), 1024 * 1024 * 1024),
+            Ok(())
+        );
+        assert_eq!(
+            meter.record(Duration::from_secs(60), 100),
+            Err(BelowFloor {
+                received: 100,
+                waited: Duration::from_secs(60),
+            })
+        );
+    }
+
+    #[test]
+    fn test_rate_meter_measures_one_long_wait_against_its_own_length() {
+        let mut meter = RateMeter::new(SLOW_FLOOR);
+        assert_eq!(
+            meter.record(Duration::from_secs(120), 100 * 1024),
+            Err(BelowFloor {
+                received: 100 * 1024,
+                waited: Duration::from_secs(120),
+            })
+        );
+        assert_eq!(meter.record(Duration::from_secs(120), 120 * 1024), Ok(()));
+    }
+
+    #[test]
+    fn test_rate_meter_with_a_zero_rate_never_fails() {
+        let mut meter = RateMeter::new(MinStreamRate {
+            bytes_per_sec: 0,
+            window: Duration::from_secs(1),
+        });
+        for _ in 0..10 {
+            assert_eq!(meter.record(Duration::from_secs(3600), 0), Ok(()));
+        }
+    }
+
+    /// A body of `chunks` chunks of `chunk_len` bytes, each arriving `every`
+    /// after the one before was taken, on the tokio clock. No request is sent.
+    fn paced_body(
+        chunks: usize,
+        chunk_len: usize,
+        every: Duration,
+        floor: MinStreamRate,
+    ) -> ResumableBody {
+        let fetcher = fetcher();
+        let request = fetcher.file_request(
+            &fetcher.stream_client,
+            &tenant(),
+            None,
+            "http://provider.example/f.ndjson?sig=secret",
+            &[],
+            false,
+            &[],
+        );
+        let wire = futures::stream::unfold(0usize, move |sent| async move {
+            if sent == chunks {
+                return None;
+            }
+            if !every.is_zero() {
+                tokio::time::sleep(every).await;
+            }
+            Some((
+                Ok::<Bytes, reqwest::Error>(Bytes::from(vec![b'a'; chunk_len])),
+                sent + 1,
+            ))
+        });
+        ResumableBody {
+            request,
+            body: Some(Box::pin(wire)),
+            encoding: BodyEncoding::Identity,
+            delivered: 0,
+            skip: 0,
+            validator: None,
+            complete_length: None,
+            body_end: None,
+            retries: 0,
+            progress_mark: 0,
+            policy: RetryPolicy::default(),
+            meter: RateMeter::new(floor),
+        }
+    }
+
+    /// One line every 2 s never trips the idle read timeout and never fails,
+    /// so only the rate floor ends it: at the end of the first window, with
+    /// an error naming both settings, and without a resume (#2773).
+    #[tokio::test(start_paused = true)]
+    async fn test_a_dripping_stream_fails_at_the_end_of_its_first_window() {
+        let mut body = paced_body(1_000_000, 100, Duration::from_secs(2), SLOW_FLOOR);
+        let started = tokio::time::Instant::now();
+        let mut chunks = 0usize;
+        let err = loop {
+            match body.next_chunk().await {
+                Ok(Some(_)) => chunks += 1,
+                Ok(None) => panic!("a dripping body does not end cleanly"),
+                Err(e) => break e.to_string(),
+            }
+        };
+        assert_eq!(chunks, 29);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(60) && elapsed < Duration::from_secs(61),
+            "{elapsed:?}"
+        );
+        assert!(
+            err.contains("HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC"),
+            "{err}"
+        );
+        assert!(err.contains("HFS_BULK_SUBMIT_MIN_STREAM_WINDOW"), "{err}");
+        assert!(err.contains("http://provider.example/f.ndjson"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+        assert_eq!(body.retries, 0, "a slow file is not resumed");
+        assert!(matches!(body.next_chunk().await, Ok(None)));
+    }
+
+    /// The same origin read by an ingest that takes far longer than a window
+    /// between reads: the time the reader spends elsewhere is not the
+    /// origin's, so the file completes.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_slow_reader_does_not_fail_a_fast_origin() {
+        let mut body = paced_body(20, 100, Duration::ZERO, SLOW_FLOOR);
+        let started = tokio::time::Instant::now();
+        let mut delivered = 0usize;
+        while let Some(chunk) = body.next_chunk().await.expect("the origin is not slow") {
+            delivered += chunk.len();
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+        assert_eq!(delivered, 2000);
+        assert!(started.elapsed() >= Duration::from_secs(6000));
+    }
+
+    /// Hours of a body arriving above the floor are left alone.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_long_stream_above_the_floor_completes() {
+        let mut body = paced_body(7200, 2048, Duration::from_secs(1), SLOW_FLOOR);
+        let mut delivered = 0usize;
+        while let Some(chunk) = body.next_chunk().await.expect("the body is fast enough") {
+            delivered += chunk.len();
+        }
+        assert_eq!(delivered, 7200 * 2048);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_dripping_stream_completes_when_the_floor_is_off() {
+        let off = MinStreamRate {
+            bytes_per_sec: 0,
+            window: Duration::from_secs(60),
+        };
+        let mut body = paced_body(500, 1, Duration::from_secs(30), off);
+        let mut delivered = 0usize;
+        while let Some(chunk) = body.next_chunk().await.expect("no floor is set") {
+            delivered += chunk.len();
+        }
+        assert_eq!(delivered, 500);
+    }
+
+    /// Through `open_file_stream`, against a socket: the configured floor
+    /// reaches the body, the read fails naming the setting, and the file is
+    /// requested once.
+    #[tokio::test]
+    async fn test_a_dripping_file_fails_through_open_file_stream_and_is_not_requested_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let _ = socket.read(&mut request).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50000000\r\n\r\n")
+                        .await;
+                    let line = b"{\"resourceType\":\"Patient\",\"id\":\"p\"}\n";
+                    while socket.write_all(line).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                });
+            }
+        });
+
+        let fetcher = quick_fetcher().with_min_stream_rate(1_000_000, Duration::from_millis(100));
+        let (read, len) = read_file(&fetcher, &format!("http://{addr}/f.ndjson"), None).await;
+        assert_eq!(len, Some(50_000_000));
+        let err = read.expect_err("a dripping file fails").to_string();
+        assert!(
+            err.contains("HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC"),
+            "{err}"
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "{err}");
     }
 
     #[test]
