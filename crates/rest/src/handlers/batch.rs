@@ -42,6 +42,7 @@ use crate::fhir_types::{
 };
 use crate::handlers::extract_patient_from_resource;
 use crate::handlers::history::{HistoryLevel, execute_history_bundle, parse_history_query};
+use crate::handlers::patch::StoredContentGrant;
 use crate::handlers::vread::execute_vread;
 use crate::middleware::prefer::PreferHeader;
 use crate::patient_compartment::PatientCompartment;
@@ -551,6 +552,10 @@ where
     // instance read, which runs inside the storage transaction.
     let mut parsed_entries: Vec<(usize, BundleEntry, Option<String>, Option<DeferredGet>)> =
         Vec::with_capacity(json_entries.len());
+    // The PATCH entries whose patched resource the caller may not read; their
+    // response entries carry no resource.
+    let mut withheld_patch_bodies: std::collections::HashSet<usize> =
+        std::collections::HashSet::new();
 
     for (index, entry) in json_entries.into_iter().enumerate() {
         match parse_bundle_entry(entry) {
@@ -689,6 +694,25 @@ where
                                     bundle_entry.method, bundle_entry.url, index
                                 ),
                             });
+                        }
+                    }
+                    // A PATCH entry is applied inside the storage transaction,
+                    // so what it may disclose is judged here: a patch that
+                    // tests stored content needs `read`, and so does the
+                    // patched resource in the response.
+                    if bundle_entry.method == BundleMethod::Patch {
+                        let read = StoredContentGrant::of(Some(principal), &resource_type);
+                        if let Some(document) = &bundle_entry.resource
+                            && let Ok(patch) = decode_bundle_patch_resource(document, fhir_version)
+                        {
+                            read.admit_unseen_tests(
+                                &resource_type,
+                                &patch,
+                                Some(&format!("transaction entry {index}")),
+                            )?;
+                        }
+                        if !read.is_unconfined() {
+                            withheld_patch_bodies.insert(index);
                         }
                     }
                 }
@@ -981,6 +1005,19 @@ where
                         resource,
                     );
                 }
+                if entry.method == BundleMethod::Delete
+                    && let Ok((resource_type, id)) =
+                        parse_bundle_request_url(&entry.method, &entry.url)
+                    && resource_type == "StructureDefinition"
+                {
+                    if id.is_empty() {
+                        state.validation().reset_stored_profiles(tenant.tenant_id());
+                    } else {
+                        state
+                            .validation()
+                            .remove_stored_profile(tenant.tenant_id(), &id);
+                    }
+                }
                 if entry.method == BundleMethod::Patch
                     && let Ok((resource_type, id)) = parse_request_url(&entry.url)
                     && resource_type == "StructureDefinition"
@@ -1098,7 +1135,13 @@ where
             let public_base = state.public_base_url_for_request(&tenant);
             let response_entries: Vec<Value> = owned_results
                 .into_iter()
-                .map(|(_, result)| bundle_entry_result_to_json(result, &public_base, prefer))
+                .map(|(orig_idx, result)| {
+                    if withheld_patch_bodies.contains(&orig_idx) {
+                        bundle_entry_result_to_json(without_resource(&result), &public_base, prefer)
+                    } else {
+                        bundle_entry_result_to_json(result, &public_base, prefer)
+                    }
+                })
                 .collect();
 
             let response_bundle = serde_json::json!({
@@ -1961,6 +2004,11 @@ where
                     .await
                 {
                     Ok(ConditionalDeleteResult::Deleted(deleted)) => {
+                        if resource_type == "StructureDefinition" {
+                            state
+                                .validation()
+                                .remove_stored_profile(tenant.tenant_id(), deleted.id());
+                        }
                         // Announced like the unconditional DELETE below (#862),
                         // naming the resource the criteria resolved to, with the
                         // pre-delete content the result carries.
@@ -2032,6 +2080,11 @@ where
             };
             match deleted {
                 Ok(()) => {
+                    if resource_type == "StructureDefinition" {
+                        state
+                            .validation()
+                            .remove_stored_profile(tenant.tenant_id(), &id);
+                    }
                     super::write_event::report(
                         state,
                         tenant.context(),
@@ -2061,6 +2114,7 @@ where
                 tenant,
                 fhir_version,
                 entry,
+                index,
                 &resource_type,
                 &id,
                 criteria,
@@ -2079,6 +2133,7 @@ async fn process_batch_patch<S>(
     tenant: &TenantExtractor,
     fhir_version: FhirVersion,
     entry: &Value,
+    index: usize,
     resource_type: &str,
     id: &str,
     criteria: Option<&str>,
@@ -2106,6 +2161,12 @@ where
         Ok(patch) => patch,
         Err(error) => return entry_failure(error.into()),
     };
+    let read = StoredContentGrant::of(principal, resource_type);
+    if let Err(error) =
+        read.admit_unseen_tests(resource_type, &patch, Some(&format!("batch entry {index}")))
+    {
+        return entry_failure(error);
+    }
 
     let (current, candidate) = if let Some(criteria) = criteria {
         if let Err(error) = super::conditional_support::require_patch(state.storage()) {
@@ -2218,7 +2279,24 @@ where
     let location = criteria.is_none().then(|| stored.versioned_url());
     let mut result = BundleEntryResult::updated(stored);
     result.location = location;
+    if !read.is_unconfined() {
+        result.resource = None;
+    }
     result
+}
+
+/// `result` without its resource, for a response entry whose resource the
+/// caller may not read.
+fn without_resource(result: &BundleEntryResult) -> BundleEntryResult {
+    BundleEntryResult {
+        status: result.status,
+        location: result.location.clone(),
+        etag: result.etag.clone(),
+        last_modified: result.last_modified.clone(),
+        resource: None,
+        outcome: result.outcome.clone(),
+        effect: result.effect,
+    }
 }
 
 /// Applies the type and immutability gates shared by batch and transaction
@@ -2539,7 +2617,8 @@ fn emit_entry_audit<S>(
     // audit middleware records those through `balp::detect_interaction`, which
     // calls all of them a query (`E`) and names `Type/id` for a vread and an
     // instance history, the type alone for a type history and nothing for a
-    // system history. Read and search entries keep the Read action.
+    // system history. A compartment search is a query that names no entity
+    // (#3051). Read and type-search entries keep the Read action.
     let get_target = (method == "GET")
         .then(|| classify_get_entry_url(url).ok())
         .flatten();
@@ -2628,13 +2707,15 @@ fn emit_entry_audit<S>(
         // Bundle names none), so it falls back to the entity, as the audit
         // middleware does for the direct request (#2380).
         .or_else(|| {
-            history_audit.as_ref().and_then(|_| {
-                helios_audit::patient::PatientResolver::resolve(
-                    &resource_type,
-                    resource_id.as_deref(),
-                    None,
-                    None,
-                )
+            history_audit.as_ref().and_then(|audit| {
+                audit.patient.clone().or_else(|| {
+                    helios_audit::patient::PatientResolver::resolve(
+                        &resource_type,
+                        resource_id.as_deref(),
+                        None,
+                        None,
+                    )
+                })
             })
         });
 
@@ -3298,22 +3379,30 @@ fn classify_get_entry_url(url: &str) -> Result<GetEntryTarget, String> {
     }
 }
 
-/// How the audit trail names a vread or history `GET` entry, which is not how
-/// it names a plain read or search (#2380).
+/// How the audit trail names a vread, history or compartment-search `GET`
+/// entry, which is not how it names a plain read or type search (#2380, #3051).
 struct HistoryAudit<'a> {
     /// What the audit middleware records for the direct request.
     action: AuditAction,
     resource_type: &'a str,
     id: Option<&'a str>,
     /// The entry answers with a `history` Bundle, which names no entity. A
-    /// vread's body is the version itself, and does.
+    /// vread's body is the version itself, and does. A compartment search
+    /// answers with a `searchset` Bundle, which names none either.
     answers_with_bundle: bool,
+    /// The patient a search of a `Patient` compartment is about; `None` for
+    /// every other shape, whose patient comes from the entity.
+    patient: Option<String>,
 }
 
 impl GetEntryTarget {
     /// How the audit event of this entry is named, as the audit middleware
-    /// names the direct request; `None` for a read or a (compartment) search, which keep their
-    /// own action and the entity the URL and the body give.
+    /// names the direct request; `None` for a read or a type search, which
+    /// keep their own action and the entity the URL and the body give.
+    ///
+    /// A compartment search is a query (`E`) with no resource entity: neither
+    /// the resource that names the compartment nor the `searchset` Bundle is
+    /// what was read. A `Patient` compartment names its patient.
     ///
     /// `balp::detect_interaction` calls a vread and every history read a query
     /// (`E`), because it matches any `/_history` path. A vread and an instance
@@ -3343,7 +3432,27 @@ impl GetEntryTarget {
                 ),
                 HistoryLevel::System => ("/_history".to_string(), "", None),
             },
-            Self::Search { .. } | Self::Read { .. } | Self::CompartmentSearch { .. } => {
+            Self::CompartmentSearch {
+                compartment_type,
+                compartment_id,
+                target_type,
+                ..
+            } => {
+                return Some(HistoryAudit {
+                    action: helios_audit::balp::detect_interaction(
+                        "GET",
+                        &format!("/{compartment_type}/{compartment_id}/{target_type}"),
+                        Some(compartment_type.as_str()),
+                        Some(compartment_id.as_str()),
+                    ),
+                    resource_type: target_type.as_str(),
+                    id: None,
+                    answers_with_bundle: true,
+                    patient: (compartment_type.as_str() == "Patient")
+                        .then(|| format!("Patient/{compartment_id}")),
+                });
+            }
+            Self::Search { .. } | Self::Read { .. } => {
                 return None;
             }
         };
@@ -3357,6 +3466,7 @@ impl GetEntryTarget {
             resource_type,
             id,
             answers_with_bundle: matches!(self, Self::History { .. }),
+            patient: None,
         })
     }
 }
@@ -5503,6 +5613,108 @@ mod tests {
                     "{url}: patient entity"
                 );
             }
+        }
+    }
+
+    /// A compartment-search entry is audited as the direct request is: a query
+    /// (`E`) with no resource entity. It was audited as a read of
+    /// `Bundle/[compartment-id]`, taking the compartment id from the URL and
+    /// the type from the `searchset` Bundle the entry answers with.
+    #[tokio::test]
+    async fn compartment_search_entries_are_audited_as_queries_without_an_entity() {
+        let sink = Arc::new(CollectorSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let state = AppState::with_auth_and_audit(
+            Arc::new(MockStorage),
+            crate::config::ServerConfig::default(),
+            helios_auth::AuthConfig::default(),
+            None,
+            Some(Arc::clone(&sink) as Arc<dyn AuditSink>),
+            "Device/hfs",
+        );
+
+        let searchset = serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "searchset",
+            "total": 1,
+            "entry": [{"resource": {
+                "resourceType": "Observation",
+                "id": "o1",
+                "subject": {"reference": "Patient/p1"}
+            }}]
+        });
+        // (url, expected patient entity references)
+        let cases: [(&str, Vec<&str>); 4] = [
+            ("Patient/p1/Observation", vec!["Patient/p1"]),
+            ("Patient/p1/Observation?code=1234-5", vec!["Patient/p1"]),
+            ("Patient/p1/*", vec!["Patient/p1"]),
+            ("Encounter/e1/Observation", vec![]),
+        ];
+
+        let correlation = AuditCorrelation::new("batch");
+        for (index, (url, _)) in cases.iter().enumerate() {
+            let entry = serde_json::json!({"request": {"method": "GET", "url": url}});
+            let result = BundleEntryResult {
+                status: 200,
+                location: None,
+                etag: None,
+                last_modified: None,
+                resource: Some(searchset.clone()),
+                outcome: None,
+                effect: BundleEntryEffect::Read,
+            };
+            emit_batch_entry_audit(
+                &state,
+                "default",
+                &entry,
+                &result,
+                None,
+                None,
+                None,
+                Some(&EntryAuditCorrelation::from_bundle(&correlation, index)),
+            );
+        }
+
+        for _ in 0..50 {
+            if sink.events.lock().await.len() == cases.len() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let events = sink.events.lock().await;
+        assert_eq!(events.len(), cases.len());
+        for (index, (url, patients)) in cases.iter().enumerate() {
+            let event = events
+                .iter()
+                .find(|event| {
+                    detail_map(event).get("entry-index").map(String::as_str)
+                        == Some(index.to_string().as_str())
+                })
+                .unwrap_or_else(|| panic!("no audit event for entry {index} ({url})"));
+            assert_eq!(
+                event.action.as_ref().and_then(|a| a.value.as_deref()),
+                Some("E"),
+                "{url}: audit action"
+            );
+            let subtypes: Vec<&str> = event
+                .subtype
+                .iter()
+                .flatten()
+                .filter_map(|coding| coding.code.as_ref().and_then(|c| c.value.as_deref()))
+                .collect();
+            assert_eq!(subtypes, ["search"], "{url}: subtype");
+            assert_eq!(
+                entity_references(event, "2"),
+                Vec::<String>::new(),
+                "{url}: resource entity"
+            );
+            assert_eq!(
+                entity_references(event, "1"),
+                *patients,
+                "{url}: patient entity"
+            );
         }
     }
 

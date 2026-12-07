@@ -16116,6 +16116,22 @@ mod bulk_submit {
         .await;
     }
 
+    /// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
+    #[tokio::test]
+    async fn test_submit_finished_rebuild_clears_the_marker() {
+        let Some(backend) = create_backend("submit_index_pending_ledger").await else {
+            return;
+        };
+        let backend = Arc::new(backend);
+        let registries = backend.tenant_registries().clone();
+        index_pending_contract::finished_rebuild_clears_the_marker(
+            backend,
+            registries,
+            &create_tenant("submit-index-pending-ledger"),
+        )
+        .await;
+    }
+
     mod claim_contract {
         use helios_persistence as persistence;
         include!(concat!(

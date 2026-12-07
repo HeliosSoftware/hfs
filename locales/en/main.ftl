@@ -223,6 +223,8 @@ chart-legend-history-loading = history loading
 # primary). Shown in the chart area; the notice line below explains it.
 chart-counts-unsupported = Resource counts are not available for this storage backend.
 chart-counts-unsupported-note = This storage backend cannot count stored resources, so no totals or chart are shown. This does not mean the tenant is empty.
+chart-withheld = Resource figures are not shown without a verified sign-in.
+chart-withheld-note = No totals or chart are shown: this request carries no verified sign-in, so the server cannot tell which tenant's figures it may show. This does not mean the tenant is empty.
 # #1078: when the figures on the page were read. $time is a UTC time,
 # prefixed with the date when it is not today (e.g. "14:02:31 UTC").
 chart-as-of = As of { $time }.
@@ -287,6 +289,8 @@ history-metadata-hidden = { $count ->
    *[other] { $count } metadata changes hidden
 }
 history-textual = Show full text diff
+history-changes-truncated = Only the first { $count } field changes are shown; these versions differ in more.
+history-textual-truncated = Only the first { $count } lines are shown; these versions are too different for a complete line-by-line view.
 history-only-metadata = Only metadata changed between these versions.
 history-identical = These two versions are identical.
 history-deleted = { $version } is a deletion — there is nothing to diff against.

@@ -19,6 +19,29 @@ use serde_json::Value;
 use crate::error::RestError;
 use crate::state::AppState;
 
+/// A definition read from storage, and the version that was read.
+pub(crate) struct StoredArtifact {
+    /// The resource's content.
+    pub(crate) content: Value,
+    /// The `versionId` of the version read, when the backend reports one.
+    pub(crate) version_id: Option<String>,
+}
+
+/// [`resolve_stored_artifact`] for a caller that needs only the content.
+pub(super) async fn resolve_resource_canonical_or_relative<S>(
+    state: &AppState<S>,
+    tenant: &TenantContext,
+    resource_type: &str,
+    reference: &str,
+) -> Result<Value, RestError>
+where
+    S: SearchProvider + Send + Sync + 'static,
+{
+    resolve_stored_artifact(state, tenant, resource_type, reference)
+        .await
+        .map(|artifact| artifact.content)
+}
+
 /// Resolves a canonical-or-relative reference for the given resource type.
 ///
 /// Accepts:
@@ -33,12 +56,12 @@ use crate::state::AppState;
 /// `|version`. We accept both — `|` takes precedence; `@version` is
 /// recognised only when no `|` is present and the segment after the last
 /// `/` contains an `@`.
-pub(super) async fn resolve_resource_canonical_or_relative<S>(
+pub(super) async fn resolve_stored_artifact<S>(
     state: &AppState<S>,
     tenant: &TenantContext,
     resource_type: &str,
     reference: &str,
-) -> Result<Value, RestError>
+) -> Result<StoredArtifact, RestError>
 where
     S: SearchProvider + Send + Sync + 'static,
 {
@@ -60,7 +83,10 @@ where
                 resource_type: resource_type.to_string(),
                 id: id.to_string(),
             })?;
-        return Ok(stored.content().clone());
+        return Ok(StoredArtifact {
+            content: stored.content().clone(),
+            version_id: Some(stored.version_id().to_string()),
+        });
     }
     resolve_by_canonical_url(state, tenant, resource_type, trimmed).await
 }
@@ -70,7 +96,7 @@ async fn resolve_by_canonical_url<S>(
     tenant: &TenantContext,
     resource_type: &str,
     url: &str,
-) -> Result<Value, RestError>
+) -> Result<StoredArtifact, RestError>
 where
     S: SearchProvider + Send + Sync + 'static,
 {
@@ -142,7 +168,10 @@ where
         .ok_or_else(|| RestError::InternalError {
             message: "unreachable: candidates was non-empty".into(),
         })?;
-    Ok(chosen.content().clone())
+    Ok(StoredArtifact {
+        content: chosen.content().clone(),
+        version_id: Some(chosen.version_id().to_string()),
+    })
 }
 
 /// Resolves a canonical on a backend that has no search, by scanning the
@@ -155,7 +184,7 @@ async fn resolve_by_scan<S>(
     tenant: &TenantContext,
     resource_type: &str,
     url: &str,
-) -> Result<Value, RestError>
+) -> Result<StoredArtifact, RestError>
 where
     S: SearchProvider + Send + Sync + 'static,
 {
@@ -172,13 +201,21 @@ where
         .scan_resources(tenant, resource_type)
         .await
         .map_err(|e| canonical_scan_error(resource_type, url, e))?;
-    newest_canonical_match(resources, url)
+    let content = newest_canonical_match(resources, url)
         .await
         .map_err(|e| canonical_scan_error(resource_type, url, e))?
         .ok_or_else(|| RestError::NotFound {
             resource_type: resource_type.to_string(),
             id: url.to_string(),
-        })
+        })?;
+    let version_id = content
+        .pointer("/meta/versionId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(StoredArtifact {
+        content,
+        version_id,
+    })
 }
 
 /// The error for a failed storage read made while resolving a definition: a
@@ -622,7 +659,9 @@ mod tests {
         url: &str,
     ) -> Result<Value, RestError> {
         let state = AppState::new(Arc::new(storage), ServerConfig::default());
-        resolve_by_canonical_url(&state, &tenant(), resource_type, url).await
+        resolve_by_canonical_url(&state, &tenant(), resource_type, url)
+            .await
+            .map(|artifact| artifact.content)
     }
 
     fn id(resource: Value) -> String {

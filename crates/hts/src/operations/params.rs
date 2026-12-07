@@ -42,6 +42,114 @@ pub fn extract_parameter_array(body: &Value) -> Result<Vec<Value>, HtsError> {
     Ok(arr)
 }
 
+/// Longest scalar an operation parameter may carry, in bytes: a parameter
+/// name, a `valueXxx` string, or any string or key inside a `valueCoding`,
+/// `valueCodeableConcept` or `part`.
+pub const MAX_SCALAR_PARAM_BYTES: usize = 8 * 1024;
+
+/// Longest VCL implicit value set URL a `url` parameter may carry, in bytes.
+///
+/// The expression inside is bounded by [`crate::vcl::MAX_EXPRESSION_LEN`]
+/// once it is percent-decoded; percent-encoding makes the URL at most three
+/// times as long, plus the base URL and `?v1=`.
+pub const MAX_VCL_URL_BYTES: usize = 3 * crate::vcl::MAX_EXPRESSION_LEN + 64;
+
+/// Refuse a parameter list in which any scalar is longer than
+/// [`MAX_SCALAR_PARAM_BYTES`].
+///
+/// Inline resources (`valueSet`, `tx-resource`, `codeSystem`, a nested
+/// `Parameters`) are not inspected; the request body limit bounds them. A
+/// `resource` that spells a `Coding` or `CodeableConcept` is a scalar input
+/// and is inspected.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::InvalidRequest`] naming the first offending parameter.
+pub fn ensure_scalar_params_within_limit(params: &[Value]) -> Result<(), HtsError> {
+    check_scalar_params(params, false)
+}
+
+/// [`ensure_scalar_params_within_limit`] for the operations that accept a VCL
+/// implicit value set URL (`ValueSet/$expand`, `ValueSet/$validate-code`,
+/// `ValueSet/$batch-validate-code`): the value of a `url` parameter that is a
+/// VCL URL may be up to [`MAX_VCL_URL_BYTES`] long, so that an expression of
+/// [`crate::vcl::MAX_EXPRESSION_LEN`] bytes still reaches the VCL parser.
+/// Every other scalar keeps the [`MAX_SCALAR_PARAM_BYTES`] limit.
+///
+/// ## Errors
+///
+/// Returns [`HtsError::InvalidRequest`] naming the first offending parameter.
+pub fn ensure_value_set_scalar_params_within_limit(params: &[Value]) -> Result<(), HtsError> {
+    check_scalar_params(params, true)
+}
+
+fn check_scalar_params(params: &[Value], allow_vcl_url: bool) -> Result<(), HtsError> {
+    for (index, param) in params.iter().enumerate() {
+        let name = param.get("name").and_then(|v| v.as_str());
+        if name.is_some_and(|n| n.len() > MAX_SCALAR_PARAM_BYTES) {
+            return Err(HtsError::InvalidRequest(format!(
+                "The name of parameter {index} is longer than {MAX_SCALAR_PARAM_BYTES} bytes"
+            )));
+        }
+        let exceeded = match name {
+            Some("url") if allow_vcl_url => vcl_url_param_exceeded_limit(param),
+            _ => None,
+        }
+        .unwrap_or_else(|| has_oversized_scalar(param).then_some(MAX_SCALAR_PARAM_BYTES));
+        if let Some(limit) = exceeded {
+            return Err(HtsError::InvalidRequest(match name {
+                Some(name) => {
+                    format!("Parameter '{name}' carries a value longer than {limit} bytes")
+                }
+                None => format!("Parameter {index} carries a value longer than {limit} bytes"),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// For a `url` parameter whose value is a VCL implicit value set URL: the
+/// limit it exceeds, if any. The URL itself may be [`MAX_VCL_URL_BYTES`]
+/// long; everything else in the parameter keeps [`MAX_SCALAR_PARAM_BYTES`].
+/// `None` when the parameter carries no VCL URL, so the ordinary limit
+/// applies to all of it.
+fn vcl_url_param_exceeded_limit(param: &Value) -> Option<Option<usize>> {
+    let map = param.as_object()?;
+    let (url_key, url) = map.iter().find_map(|(key, value)| {
+        let url = value.as_str()?;
+        (key.starts_with("value") && crate::vcl::is_vcl_url(url)).then_some((key, url))
+    })?;
+    let rest_is_oversized = map.iter().any(|(key, child)| {
+        key != url_key && (key.len() > MAX_SCALAR_PARAM_BYTES || has_oversized_scalar(child))
+    });
+    Some(if rest_is_oversized {
+        Some(MAX_SCALAR_PARAM_BYTES)
+    } else if url.len() > MAX_VCL_URL_BYTES {
+        Some(MAX_VCL_URL_BYTES)
+    } else {
+        None
+    })
+}
+
+fn has_oversized_scalar(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.len() > MAX_SCALAR_PARAM_BYTES,
+        Value::Array(items) => items.iter().any(has_oversized_scalar),
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            let exempt = key == "resource" && is_inline_resource(child);
+            key.len() > MAX_SCALAR_PARAM_BYTES || (!exempt && has_oversized_scalar(child))
+        }),
+        _ => false,
+    }
+}
+
+fn is_inline_resource(value: &Value) -> bool {
+    value
+        .get("resourceType")
+        .and_then(|v| v.as_str())
+        .is_some_and(|rt| rt != "Coding" && rt != "CodeableConcept")
+}
+
 /// Return the string value of the first parameter named `name`, or `None`.
 pub fn find_str_param(params: &[Value], name: &str) -> Option<String> {
     params
@@ -510,6 +618,153 @@ mod tests {
         let body = json!({"resourceType": "Patient"});
         let err = extract_parameter_array(&body).unwrap_err();
         assert!(matches!(err, crate::error::HtsError::InvalidRequest(_)));
+    }
+
+    fn too_long() -> String {
+        "x".repeat(MAX_SCALAR_PARAM_BYTES + 1)
+    }
+
+    fn rejection(params: &[Value]) -> String {
+        match ensure_scalar_params_within_limit(params) {
+            Err(HtsError::InvalidRequest(message)) => message,
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scalar_limit_accepts_a_value_at_the_limit() {
+        let params = vec![
+            json!({"name": "url", "valueUri": "x".repeat(MAX_SCALAR_PARAM_BYTES)}),
+            json!({"name": "activeOnly", "valueBoolean": true}),
+            json!({"name": "count", "valueInteger": 10}),
+        ];
+        assert!(ensure_scalar_params_within_limit(&params).is_ok());
+    }
+
+    #[test]
+    fn scalar_limit_rejects_a_long_string_value_and_names_the_parameter() {
+        let params = vec![
+            json!({"name": "system", "valueUri": "http://example.org"}),
+            json!({"name": "code", "valueCode": too_long()}),
+        ];
+        let message = rejection(&params);
+        assert!(message.contains("'code'"), "{message}");
+        assert!(message.len() < 200, "the value must not be echoed");
+    }
+
+    #[test]
+    fn scalar_limit_rejects_long_strings_inside_coding_concept_and_part() {
+        let coding = vec![json!({
+            "name": "coding",
+            "valueCoding": {"system": "http://example.org", "code": "a", "display": too_long()}
+        })];
+        assert!(rejection(&coding).contains("'coding'"));
+
+        let concept = vec![json!({
+            "name": "codeableConcept",
+            "valueCodeableConcept": {"coding": [{"system": too_long(), "code": "a"}]}
+        })];
+        assert!(rejection(&concept).contains("'codeableConcept'"));
+
+        let part = vec![json!({
+            "name": "property",
+            "part": [{"name": "code", "valueCode": too_long()}]
+        })];
+        assert!(rejection(&part).contains("'property'"));
+    }
+
+    #[test]
+    fn scalar_limit_rejects_a_long_name_and_a_long_key() {
+        let named = vec![json!({"name": too_long(), "valueString": "a"})];
+        assert!(rejection(&named).contains("name of parameter 0"));
+
+        let mut entry = serde_json::Map::new();
+        entry.insert("name".into(), json!("code"));
+        entry.insert(too_long(), json!("a"));
+        assert!(rejection(&[Value::Object(entry)]).contains("'code'"));
+
+        let unnamed = vec![json!({"valueString": too_long()})];
+        assert!(rejection(&unnamed).contains("Parameter 0"));
+    }
+
+    #[test]
+    fn scalar_limit_leaves_inline_resources_alone() {
+        let params = vec![
+            json!({
+                "name": "valueSet",
+                "resource": {"resourceType": "ValueSet", "description": too_long()}
+            }),
+            json!({
+                "name": "tx-resource",
+                "resource": {"resourceType": "CodeSystem", "url": too_long()}
+            }),
+            json!({
+                "name": "validation",
+                "resource": {
+                    "resourceType": "Parameters",
+                    "parameter": [{"name": "code", "valueCode": too_long()}]
+                }
+            }),
+        ];
+        assert!(ensure_scalar_params_within_limit(&params).is_ok());
+    }
+
+    #[test]
+    fn scalar_limit_inspects_a_coding_spelled_as_a_resource() {
+        let params = vec![json!({
+            "name": "coding",
+            "resource": {"resourceType": "Coding", "system": "http://example.org", "code": too_long()}
+        })];
+        assert!(rejection(&params).contains("'coding'"));
+    }
+
+    fn vcl_url(len: usize) -> String {
+        let prefix = format!("{}?v1=", crate::vcl::VCL_URL_PREFIX);
+        format!("{prefix}{}", "a".repeat(len - prefix.len()))
+    }
+
+    #[test]
+    fn value_set_limit_lets_a_vcl_url_up_to_its_own_limit_through() {
+        let at_limit = vec![json!({"name": "url", "valueUri": vcl_url(MAX_VCL_URL_BYTES)})];
+        assert!(ensure_value_set_scalar_params_within_limit(&at_limit).is_ok());
+        // The other operations keep the ordinary limit for the same value.
+        assert!(rejection(&at_limit).contains("'url'"));
+
+        let over = vec![json!({"name": "url", "valueUri": vcl_url(MAX_VCL_URL_BYTES + 1)})];
+        let message = match ensure_value_set_scalar_params_within_limit(&over) {
+            Err(HtsError::InvalidRequest(message)) => message,
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        };
+        assert!(
+            message.contains(&MAX_VCL_URL_BYTES.to_string()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn value_set_limit_exempts_only_the_vcl_url_itself() {
+        let refused = |params: Vec<Value>| {
+            assert!(
+                ensure_value_set_scalar_params_within_limit(&params).is_err(),
+                "{}",
+                params[0]["name"]
+            );
+        };
+        // A `url` that is not a VCL URL.
+        refused(vec![json!({"name": "url", "valueUri": too_long()})]);
+        // A VCL URL in a parameter that is not `url`.
+        refused(vec![json!({"name": "system", "valueUri": vcl_url(9000)})]);
+        // Another long string beside the VCL URL.
+        refused(vec![json!({
+            "name": "url",
+            "valueUri": vcl_url(9000),
+            "extension": [{"url": "http://example.org", "valueString": too_long()}]
+        })]);
+        // Other parameters of the same request.
+        refused(vec![
+            json!({"name": "url", "valueUri": vcl_url(9000)}),
+            json!({"name": "filter", "valueString": too_long()}),
+        ]);
     }
 
     #[test]
