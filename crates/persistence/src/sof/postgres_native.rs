@@ -16,28 +16,25 @@
 //! subquery with `ORDER BY` is not flattened) and its column names and types.
 
 use std::error::Error;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
-use deadpool_postgres::{GenericClient, Pool};
+use deadpool_postgres::Pool;
 use helios_fhir::FhirVersion;
 use helios_sof::sqlquery::{ColumnFhirType, QueryResult, SqlQueryError, SqlValue};
 use serde_json::Value;
-
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tracing::{debug, trace, warn};
 
-use crate::core::sof_runner::{
-    NativeRelation, NativeRelationSource, NativeSqlQuery, view_definition_key,
-};
+use crate::core::sof_runner::NativeSqlQuery;
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
 use super::native_query::{NativeParam, StoredViewRef, StoredViews, compose};
 use super::postgres::{PgParam, box_params, load_group_documents};
-use super::stored_view::{CATALOG_TABLE, STALE_TABLE, StoredViewsState, qualified_table};
+use super::stored_view::{CATALOG_TABLE, STALE_TABLE, qualified_table};
 
 /// Stored copies of the query's ViewDefinitions that are complete as of the
 /// transaction's snapshot: built (`ready`) with the FHIR version this runner
@@ -90,120 +87,10 @@ async fn stored_views(
     Ok(stored)
 }
 
-/// How often a query that waits for a stored view looks again.
-const BUILD_POLL: Duration = Duration::from_millis(100);
-
-/// A ViewDefinition of the query that may be a stored one: its resource id
-/// and [`view_definition_key`].
-struct Candidate {
-    id: String,
-    key: String,
-}
-
-/// How much longer to wait for the stored copies of `candidates`: the time
-/// left until the newest ViewDefinition whose copy is still to be built was
-/// written `wait` ago. `None` when there is nothing to wait for.
-///
-/// A copy is on its way when the ViewDefinition is stored in the tenant with
-/// the content the query uses and the catalog does not know that content yet,
-/// or is building it. A view that failed or cannot be stored, and a resource
-/// type a bulk load is writing, is not waited for, and neither is an inline
-/// view (no such resource).
-async fn builds_to_wait_for(
-    client: &impl GenericClient,
-    tenant_id: &str,
-    fhir_version: FhirVersion,
-    candidates: &[Candidate],
-    wait: Duration,
-) -> Result<Option<Duration>, tokio_postgres::Error> {
-    let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
-    let keys: Vec<&str> = candidates.iter().map(|c| c.key.as_str()).collect();
-    let rows = client
-        .query(
-            &format!(
-                "SELECT w.key, r.data,
-                        EXTRACT(EPOCH FROM (clock_timestamp() - r.last_updated))::float8
-                   FROM unnest($2::text[], $3::text[]) AS w(id, key)
-                   JOIN resources r
-                     ON r.tenant_id = $1 AND r.resource_type = 'ViewDefinition'
-                    AND r.id = w.id AND r.is_deleted = false
-                   LEFT JOIN {CATALOG_TABLE} s
-                     ON s.tenant_id = $1 AND s.view_id = w.id AND s.definition_key = w.key
-                  WHERE (s.status IS NULL OR s.status IN ('building', 'catchup'))
-                    AND clock_timestamp() - r.last_updated
-                        < make_interval(secs => $4::float8)
-                    AND NOT EXISTS (SELECT 1 FROM {CATALOG_TABLE} c
-                                     WHERE c.tenant_id = $1 AND c.definition_key = w.key
-                                       AND c.fhir_version = $5 AND c.status = 'ready')
-                    AND NOT EXISTS (SELECT 1 FROM {STALE_TABLE} d
-                                     WHERE d.tenant_id = $1
-                                       AND d.resource_type = r.data->>'resource')"
-            ),
-            &[
-                &tenant_id,
-                &ids,
-                &keys,
-                &wait.as_secs_f64(),
-                &fhir_version.as_mime_param(),
-            ],
-        )
-        .await?;
-    let mut left: Option<Duration> = None;
-    for row in rows {
-        let key: String = row.get(0);
-        let stored: Value = row.get(1);
-        let age: f64 = row.get(2);
-        if view_definition_key(&stored) == key {
-            // `last_updated` is the writing node's clock; one that is ahead
-            // of the database's must not stretch the wait.
-            let remaining = wait.saturating_sub(Duration::from_secs_f64(age.max(0.0)));
-            left = left.max(Some(remaining));
-        }
-    }
-    Ok(left)
-}
-
-/// Waits until no copy of `candidates` is on its way any more, or `left` has
-/// passed. Holds no connection while it sleeps.
-async fn wait_for_builds(
-    pool: &Pool,
-    tenant_id: &str,
-    fhir_version: FhirVersion,
-    candidates: &[Candidate],
-    wait: Duration,
-    left: Duration,
-) {
-    let started = Instant::now();
-    while let Some(rest) = left.checked_sub(started.elapsed()).filter(|r| !r.is_zero()) {
-        tokio::time::sleep(BUILD_POLL.min(rest)).await;
-        let Ok(client) = pool.get().await else { break };
-        let pending = builds_to_wait_for(&client, tenant_id, fhir_version, candidates, wait).await;
-        match pending {
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(e) => {
-                warn!(runner = "postgres-indb", error = %e, "stored view wait ended early");
-                break;
-            }
-        }
-    }
-    debug!(
-        runner = "postgres-indb",
-        tenant = %tenant_id,
-        waited_ms = started.elapsed().as_millis() as u64,
-        "waited for the stored views of a SQL query"
-    );
-}
-
 /// Runs `query` for `tenant` as one read-only statement.
 ///
-/// When `state` is enabled, a ViewDefinition that has a complete stored copy
-/// is read from it. A query that needs the copy of a ViewDefinition written
-/// moments ago asks for a reconcile pass and waits for the copy (see
-/// [`builds_to_wait_for`]); one that is not there in time is compiled live.
-/// The wait comes before, and does not count against, the query's time limit.
-///
-/// The catalog lookup and the statement share one
+/// With `use_stored_views`, a ViewDefinition that has a complete stored copy
+/// is read from it. The catalog lookup and the statement share one
 /// `REPEATABLE READ` snapshot, so a copy found complete is complete for the
 /// statement too. If a table found there is gone by the time the statement
 /// is prepared (a rebuild replaced it), the query runs again with every view
@@ -213,7 +100,7 @@ pub(super) async fn run_sql_query(
     fhir_version: FhirVersion,
     tenant: &TenantContext,
     query: NativeSqlQuery,
-    state: &StoredViewsState,
+    use_stored_views: bool,
 ) -> Result<QueryResult, SqlQueryError> {
     let tenant_id = tenant.tenant_id().to_string();
     let stored_version = query.filters.fhir_version.map(|v| v.as_mime_param());
@@ -225,18 +112,15 @@ pub(super) async fn run_sql_query(
         .collect();
     // A run restricted to one stored FHIR version compiles its views in that
     // version; the copies are compiled in the runner's.
-    let mut try_stored = state.enabled()
+    let mut try_stored = use_stored_views
         && !keys.is_empty()
         && query.filters.fhir_version.is_none_or(|v| v == fhir_version);
 
-    let wait = state.wait();
-    let mut may_wait = !wait.is_zero();
-
     let secs = query.timeout.as_secs();
+    let mut client = pool.get().await.map_err(|e| {
+        SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
+    })?;
     loop {
-        let mut client = pool.get().await.map_err(|e| {
-            SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
-        })?;
         let mut builder = client.build_transaction().read_only(true);
         if try_stored {
             builder = builder.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead);
@@ -256,33 +140,6 @@ pub(super) async fn run_sql_query(
         } else {
             StoredViews::new()
         };
-        if try_stored && may_wait {
-            may_wait = false;
-            let missing: Vec<Candidate> = query
-                .relations
-                .iter()
-                .filter_map(|relation| candidate(relation, &stored))
-                .collect();
-            if !missing.is_empty() {
-                match builds_to_wait_for(&tx, &tenant_id, fhir_version, &missing, wait).await {
-                    Ok(None) => {}
-                    Ok(Some(left)) => {
-                        let _ = tx.rollback().await;
-                        drop(client);
-                        // The write has asked already, unless the listener
-                        // is down.
-                        state.wake();
-                        wait_for_builds(pool, &tenant_id, fhir_version, &missing, wait, left).await;
-                        continue;
-                    }
-                    Err(e) => {
-                        warn!(runner = "postgres-indb", error = %e, "looking for stored views being built failed; not waiting");
-                        let _ = tx.rollback().await;
-                        continue;
-                    }
-                }
-            }
-        }
         let composed =
             match compose(
                 SqlDialect::Postgres,
@@ -331,21 +188,6 @@ pub(super) async fn run_sql_query(
             Err(Failure::Query(e)) => Err(e),
         };
     }
-}
-
-/// The ViewDefinition of `relation`, when `stored` has no copy of it.
-fn candidate(relation: &NativeRelation, stored: &StoredViews) -> Option<Candidate> {
-    let key = relation.definition_key.as_ref()?;
-    let NativeRelationSource::View(view) = &relation.source else {
-        return None;
-    };
-    if stored.contains_key(key) {
-        return None;
-    }
-    Some(Candidate {
-        id: view.get("id")?.as_str()?.to_string(),
-        key: key.clone(),
-    })
 }
 
 enum Failure {

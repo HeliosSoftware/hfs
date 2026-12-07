@@ -2298,8 +2298,8 @@ pub struct ServerConfig {
 
     /// Seconds between passes that make the materialized views match the
     /// stored ViewDefinitions: build a new or changed view, rebuild after a
-    /// bulk load, retry a failed one, drop a deleted one. Writing a
-    /// ViewDefinition starts a pass at once, whatever the interval.
+    /// bulk load, retry a failed one, drop a deleted one. A new
+    /// ViewDefinition runs live until the next pass has built it.
     #[arg(
         long,
         env = "HFS_SOF_MATERIALIZED_VIEWS_INTERVAL_SECS",
@@ -2307,18 +2307,6 @@ pub struct ServerConfig {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub sof_materialized_views_interval_secs: u64,
-
-    /// How many seconds after a ViewDefinition was written a SQL Query that
-    /// reads it waits for its materialized view, instead of compiling it
-    /// over the JSON documents at once. A query that comes later, or whose
-    /// view is not built by then, compiles it. `0` never waits; at most half
-    /// of `HFS_REQUEST_TIMEOUT` is used.
-    #[arg(
-        long,
-        env = "HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS",
-        default_value = "15"
-    )]
-    pub sof_materialized_views_wait_secs: u64,
 
     /// Add an `X-HFS-Runner` response header naming the SQL-on-FHIR runner
     /// that served a `$sql-run` ViewDefinition request (e.g. `sqlite-indb`,
@@ -2459,7 +2447,6 @@ impl fmt::Debug for ServerConfig {
             sof_sqlquery_timeout_secs,
             sof_materialized_views,
             sof_materialized_views_interval_secs,
-            sof_materialized_views_wait_secs,
             sof_runner_header,
             terminology_server,
             multitenancy,
@@ -2598,10 +2585,6 @@ impl fmt::Debug for ServerConfig {
             .field(
                 "sof_materialized_views_interval_secs",
                 sof_materialized_views_interval_secs,
-            )
-            .field(
-                "sof_materialized_views_wait_secs",
-                sof_materialized_views_wait_secs,
             )
             .field("sof_runner_header", sof_runner_header)
             .field(
@@ -2813,7 +2796,6 @@ impl Default for ServerConfig {
             sof_sqlquery_timeout_secs: 30,
             sof_materialized_views: true,
             sof_materialized_views_interval_secs: 5,
-            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),
@@ -3209,7 +3191,6 @@ impl ServerConfig {
             sof_sqlquery_timeout_secs: 30,
             sof_materialized_views: true,
             sof_materialized_views_interval_secs: 5,
-            sof_materialized_views_wait_secs: 15,
             sof_runner_header: false,
             terminology_server: None,
             multitenancy: MultitenancyConfig::default(),

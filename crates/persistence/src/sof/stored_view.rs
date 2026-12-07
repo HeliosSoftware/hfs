@@ -24,9 +24,6 @@
 //! What creates the table and runs these statements is
 //! `backends::postgres::sof_views`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
-
 use helios_fhir::FhirVersion;
 use helios_sof::sqlquery::{ColumnFhirType, TableSchema};
 use serde_json::{Value, json};
@@ -68,52 +65,6 @@ pub(crate) const STALE_TABLE: &str = "sof_stored_view_stale";
 
 /// Transaction setting a bulk load turns `on` to skip view maintenance.
 pub(crate) const DEFER_SETTING: &str = "hfs.sof_views_defer";
-
-/// Channel the triggers notify when a transaction wrote a ViewDefinition.
-pub(crate) const NOTIFY_CHANNEL: &str = "hfs_sof_views";
-
-/// What a backend shares with its clones and its SQL-on-FHIR runners about
-/// stored views.
-#[derive(Debug, Default)]
-pub(crate) struct StoredViewsState {
-    /// Set once the catalog and triggers are installed; SQL Queries read
-    /// stored views only then.
-    enabled: AtomicBool,
-    /// How long after a ViewDefinition was written a SQL Query waits for its
-    /// table, in milliseconds; 0 never waits.
-    wait_ms: AtomicU64,
-    /// Signalled when a reconcile pass has work before its interval is up.
-    wake: tokio::sync::Notify,
-}
-
-impl StoredViewsState {
-    pub(crate) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
-    }
-
-    pub(crate) fn wait(&self) -> Duration {
-        Duration::from_millis(self.wait_ms.load(Ordering::Relaxed))
-    }
-
-    pub(crate) fn set_wait(&self, wait: Duration) {
-        let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
-        self.wait_ms.store(ms, Ordering::Relaxed);
-    }
-
-    /// Asks for a reconcile pass. Kept until one is asked for next, so a
-    /// request made during a pass starts another.
-    pub(crate) fn wake(&self) {
-        self.wake.notify_one();
-    }
-
-    pub(crate) async fn woken(&self) {
-        self.wake.notified().await;
-    }
-}
 
 /// The table of a stored view, schema-qualified and quoted.
 pub(crate) fn qualified_table(name: &str) -> String {

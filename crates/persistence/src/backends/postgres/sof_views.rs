@@ -62,32 +62,19 @@
 //! changed view (or one whose generated SQL changed with an upgrade),
 //! rebuilds after a bulk load, retries a failed view, and drops the table of
 //! a deleted one. One node reconciles at a time (a session advisory lock).
-//!
-//! ## When a pass runs
-//!
-//! Passes run on an interval, and at once when a ViewDefinition is written:
-//! the trigger function sends a `NOTIFY`, which
-//! [`PostgresBackend::listen_stored_views`] turns into a
-//! [`PostgresBackend::stored_views_changed`]. Every node gets it, so the one
-//! that holds the reconcile lock runs another pass after the current one and
-//! the write that came too late for that pass is not left to the interval.
-//!
-//! A SQL Query that needs a view written moments ago waits for its table
-//! ([`PostgresBackend::set_stored_views_wait`]); see `sof::postgres_native`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use futures::StreamExt as _;
 use serde_json::Value;
-use tokio_postgres::AsyncMessage;
 use tracing::{debug, info, warn};
 
 use crate::core::sof_runner::{SofError, view_definition_key};
 use crate::error::{BackendError, StorageError, StorageResult};
 use crate::sof::stored_view::{
-    CATALOG_TABLE, DEFER_SETTING, MAINTAIN_SUFFIX, NOTIFY_CHANNEL, PENDING_TABLE, RID, SCHEMA,
-    STALE_TABLE, StoredViewPlan, maintain_function, plan_stored_view, qualified_table,
+    CATALOG_TABLE, DEFER_SETTING, MAINTAIN_SUFFIX, PENDING_TABLE, RID, SCHEMA, STALE_TABLE,
+    StoredViewPlan, maintain_function, plan_stored_view, qualified_table,
 };
 
 use super::PostgresBackend;
@@ -117,8 +104,6 @@ const STALE_QUIET_SECS: f64 = 10.0;
 const FAILED_RETRY_SECS: f64 = 300.0;
 /// How long a build waits for the transactions running at a status change.
 const WRITER_WAIT: Duration = Duration::from_secs(300);
-/// Idle time before the listener's connection is probed.
-const LISTENER_KEEPALIVE: Duration = Duration::from_secs(60);
 /// Resource ids replayed per transaction.
 const REPLAY_BATCH: i64 = 2_000;
 
@@ -204,12 +189,6 @@ fn maintain_function_ddl() -> String {
              v record;
              ids text[];
          BEGIN
-             -- Delivered when the transaction commits, once however many
-             -- statements of it wrote one.
-             IF EXISTS (SELECT 1 FROM hfs_changed c
-                         WHERE c.resource_type = 'ViewDefinition') THEN
-                 PERFORM pg_notify('{NOTIFY_CHANNEL}', '');
-             END IF;
              IF NOT EXISTS (SELECT 1 FROM {CATALOG_TABLE}
                              WHERE status IN ('building', 'catchup', 'ready')) THEN
                  RETURN NULL;
@@ -309,64 +288,7 @@ impl PostgresBackend {
     /// Whether SQL Queries may read stored views (set by
     /// [`enable_stored_views`](Self::enable_stored_views)).
     pub fn stored_views_enabled(&self) -> bool {
-        self.stored_views.enabled()
-    }
-
-    /// Lets a SQL Query wait for the stored view of a ViewDefinition that was
-    /// written less than `wait` ago, instead of compiling it at once. Zero,
-    /// the default, never waits. For a process that reconciles; without one,
-    /// the wait is for nothing.
-    pub fn set_stored_views_wait(&self, wait: Duration) {
-        self.stored_views.set_wait(wait);
-    }
-
-    /// Returns when a reconcile pass should run before its interval is up. A
-    /// request made while nothing waited here is kept.
-    pub async fn stored_views_changed(&self) {
-        self.stored_views.woken().await;
-    }
-
-    /// Listens for written ViewDefinitions on a connection of its own (not
-    /// one of the pool's) and reports each through
-    /// [`stored_views_changed`](Self::stored_views_changed). Returns only
-    /// when the connection fails or ends; call it again then.
-    pub async fn listen_stored_views(&self) -> StorageResult<()> {
-        let (config, tls) = Self::connection_config(self.config())?;
-        let mut config = config
-            .get_pg_config()
-            .map_err(|e| pg_error(format!("stored views: listener configuration: {e}")))?;
-        // Nothing is ever sent on this connection, so only keepalives notice
-        // that its peer is gone.
-        config.keepalives_idle(LISTENER_KEEPALIVE);
-        let connect_timeout = Duration::from_secs(self.config().connect_timeout_secs);
-        let (client, mut connection) = tokio::time::timeout(connect_timeout, config.connect(tls))
-            .await
-            .map_err(|_| pg_error("stored views: listener connect timed out".to_string()))?
-            .map_err(db("listener connect"))?;
-        let mut messages = futures::stream::poll_fn(|cx| connection.poll_message(cx));
-        let listen_sql = format!("LISTEN {NOTIFY_CHANNEL}");
-        // The driver sends a statement only while the connection is polled.
-        let listen = client.batch_execute(&listen_sql);
-        tokio::pin!(listen);
-        let mut listening = false;
-        loop {
-            tokio::select! {
-                result = &mut listen, if !listening => {
-                    result.map_err(db("listen"))?;
-                    listening = true;
-                    // Whatever was written while nothing listened.
-                    self.stored_views.wake();
-                }
-                message = messages.next() => match message {
-                    Some(Ok(AsyncMessage::Notification(_))) => self.stored_views.wake(),
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => return Err(db("listener connection")(e)),
-                    None => {
-                        return Err(pg_error("stored views: listener connection closed".to_string()));
-                    }
-                },
-            }
-        }
+        self.stored_views_enabled.load(Ordering::Relaxed)
     }
 
     /// Creates the catalog, the trigger functions and the triggers on
@@ -423,7 +345,7 @@ impl PostgresBackend {
             .map_err(db("create truncate trigger"))?;
         }
         tx.commit().await.map_err(db("commit install"))?;
-        self.stored_views.set_enabled(true);
+        self.stored_views_enabled.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -435,7 +357,7 @@ impl PostgresBackend {
     /// triggers of an earlier run would keep maintaining tables no query
     /// reads.
     pub async fn disable_stored_views(&self) -> StorageResult<bool> {
-        self.stored_views.set_enabled(false);
+        self.stored_views_enabled.store(false, Ordering::Relaxed);
         let mut client = self.get_client().await?;
         let installed: bool = client
             .query_one(
