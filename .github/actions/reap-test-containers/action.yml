@@ -1,0 +1,70 @@
+name: Reap test containers
+description: >
+  Remove this run's testcontainers from the shared Docker host, and any
+  testcontainer old enough to be an orphan of a run that died.
+
+# Used at the end of a run: by `test-rust` itself on a pull request, where it
+# is the only job that starts containers, and by the `cleanup-test-containers`
+# job in ci.yml otherwise. Linux only (`date -d`).
+
+inputs:
+  max-container-age-min:
+    description: >
+      Orphan sweep only. Must comfortably exceed the longest CI job runtime so
+      a *concurrent* run's live containers on the shared docker host are never
+      killed mid-test. The extended beta/nightly legs run ~90 minutes, so 90
+      was not enough; 180 matches the docker-host-gc default.
+    required: false
+    default: "180"
+
+runs:
+  using: composite
+  steps:
+    - name: Reap this run's testcontainers
+      shell: bash
+      env:
+        RUN_ID: ${{ github.run_id }}
+      run: |
+        # testcontainers-rs removes a container only from `Drop for
+        # ContainerAsync`, and every suite parks its container in a `static
+        # OnceCell` — statics are never dropped, so even a fully green run
+        # leaks one container per test binary. The `watchdog` feature does not
+        # help: it fires on SIGTERM/SIGINT/SIGQUIT, not on normal exit or on
+        # the SIGKILL an OOM-kill delivers. Reaping here is the only cleanup.
+        #
+        # The test helpers stamp `github.run_id`, which is exactly what makes
+        # them reapable. No age guard: these are *this* run's containers, and
+        # by construction they are only minutes old.
+        #
+        # `-v` is load-bearing. The postgres/elasticsearch/mongo images all
+        # declare VOLUME in their Dockerfiles, so every testcontainer gets an
+        # anonymous volume — and plain `docker rm -f` leaves it behind
+        # forever. That is what filled the shared host's 200G ZFS quota until
+        # containerd could not even write meta.db and *every* container start
+        # failed with "disk quota exceeded". `-v` removes only anonymous
+        # volumes; named volumes are never touched.
+        docker ps -aq --filter "label=github.run_id=${RUN_ID}" \
+          | xargs -r docker rm -fv || true
+
+    - name: Sweep orphaned testcontainers from dead runs
+      shell: bash
+      env:
+        MAX_CONTAINER_AGE_MIN: ${{ inputs.max-container-age-min }}
+      run: |
+        # Backstop for containers the run_id filter cannot see: leaks from runs
+        # that died before reaching this step, and the few suites that don't
+        # stamp github.run_id. testcontainers-rs unconditionally applies
+        # `org.testcontainers.managed-by=testcontainers` to every container, so
+        # that label plus an age guard is a safe net.
+        now=$(date +%s)
+        reaped=0
+        for id in $(docker ps -q --filter "label=org.testcontainers.managed-by=testcontainers"); do
+          started=$(docker inspect -f '{{.State.StartedAt}}' "$id" 2>/dev/null) || continue
+          age_min=$(( (now - $(date -d "$started" +%s)) / 60 ))
+          if [ "$age_min" -ge "$MAX_CONTAINER_AGE_MIN" ]; then
+            echo "Reaping orphan $id (age ${age_min}m)"
+            docker rm -fv "$id" || true
+            reaped=$((reaped + 1))
+          fi
+        done
+        echo "Swept ${reaped} orphaned testcontainer(s)."
