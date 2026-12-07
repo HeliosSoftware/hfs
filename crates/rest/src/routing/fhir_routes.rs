@@ -84,6 +84,11 @@ where
         + Sync
         + 'static,
 {
+    state
+        .validation()
+        .attach_profile_source(std::sync::Arc::new(
+            crate::validation::StorageProfileSource::new(state.storage_arc()),
+        ));
     match state.config().multitenancy.routing_mode {
         TenantRoutingMode::HeaderOnly => create_standard_routes(state),
         TenantRoutingMode::UrlPath => create_url_tenant_routes(state),

@@ -249,6 +249,7 @@ mod sof_pg_runner_tests {
                             display: "observation_flat".to_string(),
                             labels: vec!["obs".to_string()],
                             source: NativeRelationSource::View(view.clone()),
+                            definition_key: None,
                         }],
                         sql: sql.to_string(),
                         bindings: Vec::new(),
