@@ -519,7 +519,11 @@ pub async fn run_prefix_peek(
     }
 
     let mut cursor = String::new();
+    let max_page = runner.max_slice_page(view_json).map(|n| n.max(1));
     let mut page_size = first_page_size.max(1);
+    if let Some(cap) = max_page {
+        page_size = page_size.min(cap);
+    }
     let mut resources_read: usize = 0;
     let mut rows: Vec<Value> = Vec::new();
     let mut first_page = true;
@@ -529,7 +533,10 @@ pub async fn run_prefix_peek(
             return Ok(finish(rows, StopReason::Time, false, resources_read));
         };
 
-        let want = page_size.min(max_resources.saturating_sub(resources_read));
+        let mut want = page_size.min(max_resources.saturating_sub(resources_read));
+        if let Some(cap) = max_page {
+            want = want.min(cap);
+        }
         let budgeted = runner.with_statement_timeout(remaining);
         let active = budgeted.as_deref().unwrap_or(runner);
 
@@ -1084,5 +1091,91 @@ mod tests {
         .unwrap();
         assert_eq!(req.mode, PeekMode::Prefix);
         assert_eq!(req.effective_wait_secs, 3);
+    }
+
+    #[tokio::test]
+    async fn prefix_peek_honors_runner_max_slice_page() {
+        use helios_persistence::core::sof_runner::{PageBound, RowStream, SofRunner};
+        use helios_persistence::tenant::{TenantId, TenantPermissions};
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        struct CappedRunner {
+            cap: usize,
+            requested_maxes: Arc<Mutex<Vec<usize>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SofRunner for CappedRunner {
+            fn runner_name(&self) -> &'static str {
+                "capped"
+            }
+
+            fn supports_slices(&self) -> bool {
+                true
+            }
+
+            fn max_slice_page(&self, _view_definition: &Value) -> Option<usize> {
+                Some(self.cap)
+            }
+
+            async fn peek_page_bound(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                after: &str,
+                max: usize,
+            ) -> Result<PageBound, SofError> {
+                let mut seen = self.requested_maxes.lock().unwrap();
+                seen.push(max);
+                let page_idx = seen.len();
+                let next_cursor = format!("c{page_idx:04}");
+                assert!(after.is_empty() || next_cursor.as_str() > after);
+                Ok(PageBound {
+                    count: max,
+                    through: Some(next_cursor),
+                    has_more: page_idx < 4,
+                })
+            }
+
+            async fn run_view(
+                &self,
+                _tenant: &TenantContext,
+                _view_definition: Value,
+                _filters: ViewFilters,
+            ) -> Result<RowStream, SofError> {
+                Ok(Box::pin(futures::stream::empty()))
+            }
+        }
+
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let runner = CappedRunner {
+            cap: 1024,
+            requested_maxes: Arc::clone(&requested),
+        };
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+
+        let outcome = run_prefix_peek(
+            &runner,
+            &tenant,
+            &view,
+            &ViewFilters::default(),
+            100,
+            Instant::now(),
+            5,
+            10_000,
+            256,
+        )
+        .await
+        .expect("peek ok");
+
+        assert_eq!(outcome.receipt.stop, StopReason::End);
+        assert_eq!(*requested.lock().unwrap(), vec![256, 1024, 1024, 1024]);
     }
 }

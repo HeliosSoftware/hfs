@@ -16,7 +16,12 @@
 use crate::SofError;
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::time::Instant;
+
+const STATE_RUNNING: u8 = 0;
+const STATE_CANCELLED: u8 = 1;
+const STATE_TIMED_OUT: u8 = 2;
 
 /// Most `repeat` nodes one run may collect across all of its resources and
 /// selects when it runs under [`RunLimits::default`].
@@ -24,11 +29,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// this bounds their sum.
 pub const MAX_REPEAT_NODES_PER_RUN: usize = 1_000_000;
 
-/// Cancellation flag and `repeat` node budget shared by every resource of one
-/// run.
+/// Cancellation flag, optional deadline, and `repeat` node budget shared by
+/// every resource of one run.
 #[derive(Debug)]
 pub struct RunLimits {
-    cancelled: AtomicBool,
+    state: AtomicU8,
+    deadline: Option<Instant>,
     repeat_nodes: AtomicUsize,
     max_repeat_nodes: usize,
 }
@@ -43,21 +49,68 @@ impl RunLimits {
     /// Limits with a `repeat` node budget of `max_repeat_nodes` for the run.
     pub fn with_max_repeat_nodes(max_repeat_nodes: usize) -> Self {
         Self {
-            cancelled: AtomicBool::new(false),
+            state: AtomicU8::new(STATE_RUNNING),
+            deadline: None,
             repeat_nodes: AtomicUsize::new(0),
             max_repeat_nodes,
         }
     }
 
+    /// Limits with the default `repeat` node budget and a wall-clock
+    /// `deadline`. Once `deadline` is reached, the engine returns
+    /// [`SofError::Cancelled`] at its next check and
+    /// [`is_timed_out`](Self::is_timed_out) reports `true`.
+    pub fn with_deadline(deadline: Instant) -> Self {
+        Self::with_max_repeat_nodes_and_deadline(MAX_REPEAT_NODES_PER_RUN, deadline)
+    }
+
+    /// Limits with both a `repeat` node budget and a wall-clock `deadline`.
+    pub fn with_max_repeat_nodes_and_deadline(max_repeat_nodes: usize, deadline: Instant) -> Self {
+        Self {
+            state: AtomicU8::new(STATE_RUNNING),
+            deadline: Some(deadline),
+            repeat_nodes: AtomicUsize::new(0),
+            max_repeat_nodes,
+        }
+    }
+
+    /// The configured deadline, if any.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     /// Asks the run to stop. The engine returns [`SofError::Cancelled`] at its
     /// next check.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        let _ = self.state.compare_exchange(
+            STATE_RUNNING,
+            STATE_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
-    /// Whether [`Self::cancel`] was called.
+    /// Marks the run as stopped because its deadline expired. Subsequent
+    /// engine checks return [`SofError::Cancelled`] and
+    /// [`is_timed_out`](Self::is_timed_out) returns `true` (unless the run had
+    /// already been cancelled explicitly).
+    pub fn mark_timed_out(&self) {
+        let _ = self.state.compare_exchange(
+            STATE_RUNNING,
+            STATE_TIMED_OUT,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Whether the run was stopped (by [`Self::cancel`] or deadline expiry).
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.state.load(Ordering::Acquire) != STATE_RUNNING
+    }
+
+    /// Whether the run was stopped specifically because its deadline expired.
+    pub fn is_timed_out(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STATE_TIMED_OUT
     }
 
     /// `repeat` nodes charged to the run so far.
@@ -66,11 +119,16 @@ impl RunLimits {
     }
 
     fn check_cancelled(&self) -> Result<(), SofError> {
-        if self.is_cancelled() {
-            Err(SofError::Cancelled)
-        } else {
-            Ok(())
+        if self.state.load(Ordering::Acquire) != STATE_RUNNING {
+            return Err(SofError::Cancelled);
         }
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            self.mark_timed_out();
+            return Err(SofError::Cancelled);
+        }
+        Ok(())
     }
 
     fn charge_repeat_node(&self) -> Result<(), SofError> {
@@ -275,5 +333,33 @@ mod tests {
         .expect("join");
         assert!(saw_cancel, "the run should observe the cancellation");
         assert!(limits.is_cancelled());
+        assert!(!limits.is_timed_out());
+    }
+
+    #[test]
+    fn expired_deadline_fails_checks_and_marks_timed_out() {
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        let limits = Arc::new(RunLimits::with_deadline(past));
+        with_run_limits(Arc::clone(&limits), || {
+            assert!(matches!(check_cancelled(), Err(SofError::Cancelled)));
+            assert!(matches!(charge_repeat_node(), Err(SofError::Cancelled)));
+        });
+        assert!(limits.is_cancelled());
+        assert!(limits.is_timed_out());
+        // A later drop-guard cancel() must not erase the timed-out reason.
+        limits.cancel();
+        assert!(limits.is_timed_out());
+    }
+
+    #[test]
+    fn explicit_cancel_before_deadline_stays_cancelled_not_timed_out() {
+        let future = Instant::now() + Duration::from_secs(60);
+        let limits = Arc::new(RunLimits::with_deadline(future));
+        limits.cancel();
+        limits.mark_timed_out();
+        assert!(limits.is_cancelled());
+        assert!(!limits.is_timed_out());
     }
 }

@@ -683,6 +683,15 @@ pub trait SofRunner: Send + Sync {
         false
     }
 
+    /// Optional per-page resource ceiling for slice peeks on `view_definition`.
+    ///
+    /// Defaults to `None` (no runner-specific cap beyond the caller's scan
+    /// cap). Backends with per-stage memory limits (for example MongoDB
+    /// `$facet` on `unionAll` views) override this to cap each page size.
+    fn max_slice_page(&self, _view_definition: &Value) -> Option<usize> {
+        None
+    }
+
     /// Returns the next page of up to `max` live resources of `resource_type`
     /// after cursor `after` (`""` starts from the beginning), in the backend's
     /// slice order.
