@@ -791,7 +791,7 @@ async fn a_tenant_bound_session_cannot_administer_whatever_its_scopes() {
         .oneshot(
             Request::builder()
                 .uri("/ui/tenants")
-                .header(header::COOKIE, "hfs_session=sess-test-1")
+                .header(header::COOKIE, "__Host-hfs_session=sess-test-1")
                 .body(Body::empty())
                 .unwrap(),
         )
