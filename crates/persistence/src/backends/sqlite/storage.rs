@@ -615,7 +615,6 @@ impl ResourceStorage for SqliteBackend {
     ) -> StorageResult<StoredResource> {
         tenant.check_permission(Operation::Create, resource_type)?;
 
-        let mut conn = self.get_connection()?;
         let tenant_id = tenant.tenant_id().as_str();
 
         // Extract or generate ID
@@ -639,10 +638,12 @@ impl ResourceStorage for SqliteBackend {
         let data = serde_json::to_vec(&resource)
             .map_err(|e| serialization_error(format!("Failed to serialize resource: {}", e)))?;
 
-        // Extract the search values before taking the write lock: it is pure
-        // CPU, and SQLite has one writer.
-        let prepared = (!self.is_search_offloaded())
-            .then(|| self.prepare_index(tenant_id, resource_type, &id, &resource));
+        // Extract the search values before taking a connection or the write
+        // lock: it is pure CPU, and SQLite has one writer.
+        let (resource, prepared) = self
+            .prepare_index_for_write(tenant_id, resource_type, &id, resource)
+            .await?;
+        let mut conn = self.get_connection()?;
 
         let version_id = "1";
         let fhir_version_str = fhir_version.as_mime_param();
@@ -781,6 +782,7 @@ impl ResourceStorage for SqliteBackend {
                 // version chain rather than being rejected with `Gone`.
                 Err(StorageError::Resource(ResourceError::Gone { .. })) => self
                     .restore_deleted(tenant, resource_type, id, body)
+                    .await
                     .map(|restored| (restored, true)),
                 Err(e) => Err(e),
             };
@@ -1616,7 +1618,6 @@ impl SqliteBackend {
         let resource_type = current.resource_type();
         tenant.check_permission(Operation::Update, resource_type)?;
 
-        let mut conn = self.get_connection()?;
         let tenant_id = tenant.tenant_id().as_str();
         let id = current.id();
 
@@ -1641,10 +1642,12 @@ impl SqliteBackend {
         let data = serde_json::to_vec(&resource)
             .map_err(|e| serialization_error(format!("Failed to serialize resource: {}", e)))?;
 
-        // Extract the search values before taking the write lock: it is pure
-        // CPU, and SQLite has one writer.
-        let prepared = (!self.is_search_offloaded())
-            .then(|| self.prepare_index(tenant_id, resource_type, id, &resource));
+        // Extract the search values before taking a connection or the write
+        // lock: it is pure CPU, and SQLite has one writer.
+        let (resource, prepared) = self
+            .prepare_index_for_write(tenant_id, resource_type, id, resource)
+            .await?;
+        let mut conn = self.get_connection()?;
 
         let now = Utc::now();
         let last_updated = now.to_rfc3339();
@@ -1909,7 +1912,7 @@ impl SqliteBackend {
     /// row and history version N+1 holding different bodies (#2111). Under the
     /// write lock the read is of the row the `UPDATE` then restores, so a racer
     /// that loses finds no tombstone and leaves nothing behind.
-    fn restore_deleted(
+    async fn restore_deleted(
         &self,
         tenant: &TenantContext,
         resource_type: &str,
@@ -1918,7 +1921,6 @@ impl SqliteBackend {
     ) -> StorageResult<StoredResource> {
         tenant.check_permission(Operation::Update, resource_type)?;
 
-        let mut conn = self.get_connection()?;
         let tenant_id = tenant.tenant_id().as_str();
 
         // Ensure the resource has correct type and id
@@ -1934,10 +1936,12 @@ impl SqliteBackend {
         let data = serde_json::to_vec(&resource)
             .map_err(|e| serialization_error(format!("Failed to serialize resource: {}", e)))?;
 
-        // Extract the search values before taking the write lock: it is pure
-        // CPU, and SQLite has one writer.
-        let prepared = (!self.is_search_offloaded())
-            .then(|| self.prepare_index(tenant_id, resource_type, id, &resource));
+        // Extract the search values before taking a connection or the write
+        // lock: it is pure CPU, and SQLite has one writer.
+        let (resource, prepared) = self
+            .prepare_index_for_write(tenant_id, resource_type, id, resource)
+            .await?;
+        let mut conn = self.get_connection()?;
 
         // One IMMEDIATE transaction, as update and delete: the restored row,
         // its history entry and its rebuilt search index land together or not
@@ -2061,6 +2065,47 @@ impl SqliteBackend {
             prepared,
         )
         .map(|_| ())
+    }
+
+    /// [`Self::prepare_index`] for one write, run on the blocking pool so the
+    /// calling task yields while the FHIRPath extraction runs: a slow
+    /// SearchParameter then holds a blocking thread, not a runtime worker, and
+    /// a request timeout or a disconnect can drop the write while it waits.
+    /// The extraction itself is not interrupted; it ends on its own, bounded
+    /// by the extractor's time budget between parameters.
+    ///
+    /// Takes the resource and hands it back with its index, `None` when
+    /// search is offloaded. Outside a Tokio runtime, and on the in-memory
+    /// database, the extraction runs on the calling thread. The in-memory
+    /// database uses a shared cache, which locks per table and fails a
+    /// conflicting statement at once with `SQLITE_LOCKED_SHAREDCACHE` instead
+    /// of waiting `busy_timeout`: yielding here would let another task's read
+    /// start and overlap this write.
+    async fn prepare_index_for_write(
+        &self,
+        tenant_id: &str,
+        resource_type: &str,
+        resource_id: &str,
+        resource: Value,
+    ) -> StorageResult<(Value, Option<PreparedIndex>)> {
+        if self.is_search_offloaded() {
+            return Ok((resource, None));
+        }
+        if self.is_memory() || tokio::runtime::Handle::try_current().is_err() {
+            let prepared = self.prepare_index(tenant_id, resource_type, resource_id, &resource);
+            return Ok((resource, Some(prepared)));
+        }
+        let backend = self.clone();
+        let tenant_id = tenant_id.to_owned();
+        let resource_type = resource_type.to_owned();
+        let resource_id = resource_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let prepared =
+                backend.prepare_index(&tenant_id, &resource_type, &resource_id, &resource);
+            (resource, Some(prepared))
+        })
+        .await
+        .map_err(|e| internal_error(format!("Search index extraction did not complete: {}", e)))
     }
 
     /// The database-free half of indexing one resource: FHIRPath extraction,
@@ -6794,11 +6839,20 @@ mod tests {
             .unwrap();
         // FTS5 reports its own internal statements (`-- …`), some of them while
         // the COMMIT runs, and r2d2_sqlite's checkout health check is a bare
-        // `SELECT 1;`; only the application's statements count here.
+        // `SELECT 1;`; only the application's statements count here. The search
+        // extraction runs before the transaction and may load the tenant's
+        // stored SearchParameters on this connection; that read is not part of
+        // the write either.
         let log: Vec<String> = STMTS
             .with(|s| s.borrow().clone())
             .into_iter()
-            .filter(|s| !s.starts_with("--") && s != "SELECT 1;")
+            .filter(|s| {
+                !s.starts_with("--")
+                    && s != "SELECT 1;"
+                    && !s.starts_with(
+                        "SELECT data FROM resources WHERE resource_type = 'SearchParameter'",
+                    )
+            })
             .collect();
         let begins = log.iter().filter(|s| s.starts_with("BEGIN")).count();
         let commits = log.iter().filter(|s| s.starts_with("COMMIT")).count();
@@ -6812,6 +6866,86 @@ mod tests {
         assert!(
             log.last().is_some_and(|s| s.starts_with("COMMIT")),
             "{log:?}"
+        );
+    }
+
+    /// A write hands its search extraction to the blocking pool and yields
+    /// until it is done. The extraction is held on the base registry's lock,
+    /// which it reads: the write is pending instead of blocking the thread
+    /// that polls it, and completes with its index once the lock is released.
+    #[tokio::test]
+    async fn create_yields_while_its_search_values_are_extracted() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let mut create = std::pin::pin!(backend.create(
+            &tenant,
+            "Patient",
+            json!({
+                "resourceType": "Patient",
+                "id": "yielding",
+                "name": [{"family": "Offworker"}]
+            }),
+            FhirVersion::default(),
+        ));
+        {
+            let _extraction_held = backend.base_registry().write();
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                create.as_mut().poll(&mut cx).is_pending(),
+                "the write must not finish while its extraction is held"
+            );
+        }
+        let created = create.await.unwrap();
+        assert_eq!(created.id(), "yielding");
+        assert!(search_index_rows(&backend) > 0);
+    }
+
+    /// On the in-memory database a write extracts its search values on the
+    /// calling thread and finishes on the first poll.
+    #[tokio::test]
+    async fn an_in_memory_create_does_not_yield_for_its_extraction() {
+        use futures::FutureExt;
+
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        let created = backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "inline", "name": [{"family": "Inline"}]}),
+                FhirVersion::default(),
+            )
+            .now_or_never()
+            .expect("the write finishes on the first poll")
+            .unwrap();
+        assert_eq!(created.id(), "inline");
+        assert!(search_index_rows(&backend) > 0);
+    }
+
+    /// A write dropped while its extraction runs stores nothing.
+    #[tokio::test]
+    async fn create_dropped_during_extraction_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        {
+            let _extraction_held = backend.base_registry().write();
+            let mut create = std::pin::pin!(backend.create(
+                &tenant,
+                "Patient",
+                json!({"resourceType": "Patient", "id": "abandoned"}),
+                FhirVersion::default(),
+            ));
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            assert!(create.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(
+            backend
+                .read(&tenant, "Patient", "abandoned")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 
