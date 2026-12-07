@@ -188,7 +188,10 @@ pub use history::{
     DifferentialHistoryProvider, HistoryEntry, HistoryMethod, HistoryPage, HistoryParams,
     InstanceHistoryProvider, SystemHistoryProvider, TypeHistoryProvider,
 };
-pub use patch::{PatchError, apply_patch, apply_patch_for_version, decode_bundle_patch_resource};
+pub use patch::{
+    PatchError, apply_patch, apply_patch_for_version, decode_bundle_patch_resource,
+    patch_tests_stored_content,
+};
 pub use preconditions::{
     EntityTag, EntityTagPrecondition, MalformedPrecondition, bundle_if_match_gate,
     bundle_if_none_exist_gate, bundle_read_result, conditional_if_match_gate,
@@ -203,8 +206,8 @@ pub use search::{
     resolve_includes_iterative,
 };
 pub use sof_runner::{
-    BatchStream, NativeRelation, NativeRelationSource, NativeSqlQuery, RowStream, SofError,
-    SofRunner, ViewFilters, ViewRow,
+    BatchStream, NativeRelation, NativeRelationSource, NativeSqlQuery, ResolveGrant, RowStream,
+    SofError, SofRunner, ViewFilters, ViewRow,
 };
 pub use storage::{
     ActivityCell, ConditionalCreateResult, ConditionalDeleteResult, ConditionalInteraction,

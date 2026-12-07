@@ -8357,6 +8357,44 @@ mod bulk_submit_worker {
         assert!(!fresh.iter().any(|e| e.id == id));
     }
 
+    #[tokio::test]
+    async fn the_all_tenant_active_count_spans_tenants() {
+        let backend = make_prefix_backend(Arc::new(MockS3Client::with_buckets(&["test-bucket"])));
+        let a = tenant("tenant-a");
+        let b = tenant("tenant-b");
+        let (id_a, _) = seed(&backend, &a).await;
+        seed(&backend, &b).await;
+        seed(&backend, &b).await;
+
+        assert_eq!(
+            backend
+                .count_active_submissions_all_tenants()
+                .await
+                .expect("count across tenants"),
+            3
+        );
+        assert_eq!(
+            backend
+                .count_active_submissions(&b)
+                .await
+                .expect("count active"),
+            2
+        );
+
+        backend
+            .complete_submission(&a, &id_a)
+            .await
+            .expect("complete submission");
+        assert_eq!(
+            backend
+                .count_active_submissions_all_tenants()
+                .await
+                .expect("count across tenants"),
+            2,
+            "a completed submission must free its place"
+        );
+    }
+
     /// Counts the objects that are not part of any submission, i.e. what a
     /// full purge must leave behind (nothing, for a bucket holding only
     /// submissions).
