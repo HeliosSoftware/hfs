@@ -166,6 +166,10 @@ pub struct PostgresBackend {
     /// Ensures at most one background cleanup retry loop runs per backend
     /// handle group.
     legacy_stored_view_cleanup_retry_running: Arc<AtomicBool>,
+    /// Liveness token shared across clones of this backend; the background
+    /// retry task holds a `Weak` and exits at its next tick once all backend
+    /// handles are dropped.
+    legacy_stored_view_cleanup_alive: Arc<()>,
     #[cfg(test)]
     pub(super) reindex_test_hook: Option<Arc<super::storage::ReindexTestHook>>,
     #[cfg(test)]
@@ -931,6 +935,7 @@ impl PostgresBackend {
             legacy_stored_view_cleanup_retry_interval:
                 super::schema::LEGACY_STORED_VIEW_RETRY_INTERVAL,
             legacy_stored_view_cleanup_retry_running: Arc::new(AtomicBool::new(false)),
+            legacy_stored_view_cleanup_alive: Arc::new(()),
             #[cfg(test)]
             reindex_test_hook: None,
             #[cfg(test)]
@@ -1311,16 +1316,41 @@ impl PostgresBackend {
     /// Builds the patient export candidate index even when search is
     /// offloaded: `$export` still reads compartments from PostgreSQL (#1663).
     pub async fn init_schema(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(true).await
+        self.init_schema_with_patient_export_index(true, true).await
     }
 
     /// Initialize the schema for an audit-only backend without the large
-    /// patient export acceleration index.
+    /// patient export acceleration index or legacy stored-view cleanup.
     pub async fn init_schema_without_patient_export_index(&self) -> StorageResult<()> {
-        self.init_schema_with_patient_export_index(false).await
+        self.init_schema_with_patient_export_index(false, false)
+            .await
     }
 
-    async fn init_schema_with_patient_export_index(&self, build_index: bool) -> StorageResult<()> {
+    /// Runs only the schema DDL/migration/cleanup step (without
+    /// `reload_stored_cache`, which reads `resources` with `ACCESS SHARE`).
+    /// `#[doc(hidden)] pub` only so `tests/postgres_tests.rs` can prove a
+    /// clean database takes no lock on `resources` at all under
+    /// `ACCESS EXCLUSIVE`.
+    #[doc(hidden)]
+    pub async fn init_schema_ddl_only_for_tests(&self) -> StorageResult<()> {
+        let mut client = self.get_client().await?;
+        let outcome = super::schema::initialize_schema_with_patient_export_index(
+            &mut client,
+            true,
+            true,
+            self.legacy_stored_view_cleanup_lock_timeout,
+        )
+        .await?;
+        self.patient_export_index_ready
+            .store(outcome.patient_export_index_ready, Ordering::Release);
+        Ok(())
+    }
+
+    async fn init_schema_with_patient_export_index(
+        &self,
+        build_index: bool,
+        cleanup_legacy_stored_views: bool,
+    ) -> StorageResult<()> {
         self.patient_export_index_ready
             .store(false, Ordering::Release);
         // A bulk index rebuild that died inside its window left value
@@ -1336,6 +1366,7 @@ impl PostgresBackend {
         let outcome = super::schema::initialize_schema_with_patient_export_index(
             &mut client,
             build_index,
+            cleanup_legacy_stored_views,
             self.legacy_stored_view_cleanup_lock_timeout,
         )
         .await?;
@@ -1347,7 +1378,7 @@ impl PostgresBackend {
         // Populate the per-tenant stored-param cache so the registries can build
         // each tenant's overlay lazily.
         self.reload_stored_cache().await?;
-        if !outcome.legacy_stored_views_cleaned
+        if outcome.legacy_stored_views_retry_needed
             && self
                 .legacy_stored_view_cleanup_retry_running
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1358,6 +1389,7 @@ impl PostgresBackend {
                 self.legacy_stored_view_cleanup_retry_interval,
                 self.legacy_stored_view_cleanup_lock_timeout,
                 Arc::clone(&self.legacy_stored_view_cleanup_retry_running),
+                Arc::downgrade(&self.legacy_stored_view_cleanup_alive),
             );
         }
         Ok(())

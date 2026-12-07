@@ -26,19 +26,24 @@ const POST_MIGRATION_ANALYZE_TIMEOUT: &str = "30s";
 /// Lock timeout when dropping legacy 0.2.12 stored ViewDefinition objects.
 pub(crate) const LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Interval between background retries when startup cleanup of legacy 0.2.12
-/// stored ViewDefinition objects fails (e.g. lock timeout).
+/// Initial interval between background retries when startup cleanup of legacy
+/// 0.2.12 stored ViewDefinition objects fails (e.g. lock timeout). Doubles on
+/// each retry up to [`LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL`].
 pub(crate) const LEGACY_STORED_VIEW_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum backoff interval between background retries of legacy 0.2.12 stored
+/// ViewDefinition cleanup.
+const LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// Outcome of [`initialize_schema_with_patient_export_index`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SchemaInitOutcome {
     /// True only for a verified usable patient export candidate index.
     pub(crate) patient_export_index_ready: bool,
-    /// True when the startup drop of legacy 0.2.12 stored ViewDefinition
-    /// objects succeeded (or found nothing to drop). False when an attempt
-    /// failed and the caller should retry in the background.
-    pub(crate) legacy_stored_views_cleaned: bool,
+    /// True when startup cleanup of legacy 0.2.12 stored ViewDefinition objects
+    /// failed with a retryable error and the caller should retry in the
+    /// background.
+    pub(crate) legacy_stored_views_retry_needed: bool,
 }
 
 #[cfg(test)]
@@ -151,23 +156,32 @@ async fn require_supported_schema_version(
 /// cancellation while waiting cannot strand a newly acquired session lock.
 #[cfg(test)]
 pub async fn initialize_schema(client: &mut deadpool_postgres::Client) -> StorageResult<()> {
-    initialize_schema_with_patient_export_index(client, true, LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT)
-        .await
-        .map(|_| ())
+    initialize_schema_with_patient_export_index(
+        client,
+        true,
+        true,
+        LEGACY_STORED_VIEW_DROP_LOCK_TIMEOUT,
+    )
+    .await
+    .map(|_| ())
 }
 
-/// Initializes the schema and optionally builds the patient export candidate index.
-/// Audit-only PostgreSQL instances do not need this large index; search-offloaded
-/// ones do, because `$export` still reads compartments from PostgreSQL (#1663).
-/// The returned capability is true only for a verified usable index. A server
-/// older than PostgreSQL 14 is refused first ([`MIN_SERVER_VERSION_NUM`]). A
-/// database that records a newer schema_version than [`SCHEMA_VERSION`] is
-/// refused next, under the migration lock and before anything is changed, so
-/// neither the migrations, the ensure steps, nor the legacy stored-view cleanup
-/// run on it (#2367).
+/// Initializes the schema, optionally builds the patient export candidate
+/// index, and optionally cleans up legacy 0.2.12 stored ViewDefinition objects.
+/// Audit-only PostgreSQL instances pass `false` for both flags: they do not
+/// need the large export index (#1663), and 0.2.12 never installed stored
+/// views on audit-only backends. Search-offloaded primaries still pass `true`
+/// because `$export` reads compartments from PostgreSQL. The returned
+/// capability is true only for a verified usable index. A server older than
+/// PostgreSQL 14 is refused first ([`MIN_SERVER_VERSION_NUM`]). A database
+/// that records a newer schema_version than [`SCHEMA_VERSION`] is refused
+/// next, under the migration lock and before anything is changed, so neither
+/// the migrations, the ensure steps, nor the legacy stored-view cleanup run on
+/// it (#2367).
 pub(crate) async fn initialize_schema_with_patient_export_index(
     client: &mut deadpool_postgres::Client,
     build_patient_export_index: bool,
+    cleanup_legacy_stored_views: bool,
     legacy_cleanup_lock_timeout: Duration,
 ) -> StorageResult<SchemaInitOutcome> {
     require_supported_server(client).await?;
@@ -181,11 +195,15 @@ pub(crate) async fn initialize_schema_with_patient_export_index(
         } else {
             false
         };
-        let legacy_stored_views_cleaned =
-            drop_legacy_stored_view_objects(client, legacy_cleanup_lock_timeout).await;
+        let legacy_stored_views_retry_needed = if cleanup_legacy_stored_views {
+            drop_legacy_stored_view_objects(client, legacy_cleanup_lock_timeout).await
+                == LegacyCleanupStatus::Retry
+        } else {
+            false
+        };
         Ok(SchemaInitOutcome {
             patient_export_index_ready,
-            legacy_stored_views_cleaned,
+            legacy_stored_views_retry_needed,
         })
     }
     .await;
@@ -201,103 +219,139 @@ pub(crate) async fn initialize_schema_with_patient_export_index(
     result
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LegacyStoredViewObjectKind {
-    Trigger,
-    Function,
-    Schema,
-    Table,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LegacyStoredViewObject {
-    kind: LegacyStoredViewObjectKind,
-    name: &'static str,
-}
-
-impl LegacyStoredViewObject {
-    fn kind_tag(self) -> &'static str {
-        match self.kind {
-            LegacyStoredViewObjectKind::Trigger => "trigger",
-            LegacyStoredViewObjectKind::Function => "function",
-            LegacyStoredViewObjectKind::Schema => "schema",
-            LegacyStoredViewObjectKind::Table => "table",
-        }
-    }
-
-    fn label(self) -> String {
-        match self.kind {
-            LegacyStoredViewObjectKind::Trigger => format!("trigger {}", self.name),
-            LegacyStoredViewObjectKind::Function => format!("function {}()", self.name),
-            LegacyStoredViewObjectKind::Schema => format!("schema {}", self.name),
-            LegacyStoredViewObjectKind::Table => format!("table {}", self.name),
-        }
-    }
-
-    fn drop_sql(self) -> String {
-        match self.kind {
-            LegacyStoredViewObjectKind::Trigger => {
-                format!("DROP TRIGGER IF EXISTS {} ON resources;", self.name)
-            }
-            LegacyStoredViewObjectKind::Function => {
-                format!("DROP FUNCTION IF EXISTS {}();", self.name)
-            }
-            LegacyStoredViewObjectKind::Schema => {
-                format!("DROP SCHEMA IF EXISTS {} CASCADE;", self.name)
-            }
-            LegacyStoredViewObjectKind::Table => {
-                format!("DROP TABLE IF EXISTS {};", self.name)
-            }
-        }
-    }
-}
-
-/// PostgreSQL objects installed by HFS 0.2.12's stored ViewDefinition tables,
-/// in drop order: triggers on `resources` first, then the two trigger
-/// functions, then the `hfs_sof_views` schema (`CASCADE`), then the catalog
-/// tables (`pending`, `stale`, `catalog`).
-const LEGACY_STORED_VIEW_OBJECTS: &[LegacyStoredViewObject] = &[
-    LegacyStoredViewObject {
-        kind: LegacyStoredViewObjectKind::Trigger,
-        name: "hfs_sof_views_insert",
-    },
-    LegacyStoredViewObject {
-        kind: LegacyStoredViewObjectKind::Trigger,
-        name: "hfs_sof_views_update",
-    },
-    LegacyStoredViewObject {
-        kind: LegacyStoredViewObjectKind::Trigger,
-        name: "hfs_sof_views_delete",
-    },
-    LegacyStoredViewObject {
-        kind: LegacyStoredViewObjectKind::Trigger,
-        name: "hfs_sof_views_truncate",
-    },
-    LegacyStoredViewObject {
-        kind: LegacyStoredViewObjectKind::Function,
-        name: "hfs_sof_views_maintain",
-    },
-    LegacyStoredViewObject {
-        kind: LegacyStoredViewObjectKind::Function,
-        name: "hfs_sof_views_truncated",
-    },
-    LegacyStoredViewObject {
-        kind: LegacyStoredViewObjectKind::Schema,
-        name: "hfs_sof_views",
-    },
-    LegacyStoredViewObject {
-        kind: LegacyStoredViewObjectKind::Table,
-        name: "sof_stored_view_pending",
-    },
-    LegacyStoredViewObject {
-        kind: LegacyStoredViewObjectKind::Table,
-        name: "sof_stored_view_stale",
-    },
-    LegacyStoredViewObject {
-        kind: LegacyStoredViewObjectKind::Table,
-        name: "sof_stored_views",
-    },
+/// Statement triggers on `resources` installed by HFS 0.2.12 stored views.
+const LEGACY_STORED_VIEW_TRIGGERS: &[&str] = &[
+    "hfs_sof_views_insert",
+    "hfs_sof_views_update",
+    "hfs_sof_views_delete",
+    "hfs_sof_views_truncate",
 ];
+
+/// Zero-argument trigger functions installed by HFS 0.2.12 stored views.
+const LEGACY_STORED_VIEW_FUNCTIONS: &[&str] =
+    &["hfs_sof_views_maintain", "hfs_sof_views_truncated"];
+
+/// Database-wide schema holding HFS 0.2.12 generated stored-view tables.
+const LEGACY_STORED_VIEW_SCHEMA: &str = "hfs_sof_views";
+
+/// Catalog tables installed by HFS 0.2.12 stored views, in drop order.
+const LEGACY_STORED_VIEW_TABLES: &[&str] = &[
+    "sof_stored_view_pending",
+    "sof_stored_view_stale",
+    "sof_stored_views",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyCleanupStatus {
+    /// Cleanup finished (nothing existed, every present object was dropped, or
+    /// a non-retryable error was logged and automatic retries were stopped).
+    Done,
+    /// A retryable error occurred (lock timeout, canceled query, or connection
+    /// failure); retry in the background with backoff.
+    Retry,
+}
+
+/// Present legacy 0.2.12 stored-view objects with their resolved namespaces.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PresentLegacyStoredViews {
+    /// `(resources_schema, trigger_name)` in drop order.
+    triggers: Vec<(String, String)>,
+    /// `(schema, function_name)` in drop order.
+    functions: Vec<(String, String)>,
+    /// Whether the database-wide `hfs_sof_views` schema exists.
+    schema: bool,
+    /// `(schema, table_name)` in drop order.
+    tables: Vec<(String, String)>,
+}
+
+impl PresentLegacyStoredViews {
+    fn tx1_is_empty(&self) -> bool {
+        self.triggers.is_empty() && self.functions.is_empty()
+    }
+
+    fn tx2_is_empty(&self) -> bool {
+        !self.schema && self.tables.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tx1_is_empty() && self.tx2_is_empty()
+    }
+
+    /// Transaction 1: triggers on `resources` and the two trigger functions,
+    /// keeping the `ACCESS EXCLUSIVE` lock on `resources` as brief as possible.
+    fn tx1_sql(&self) -> String {
+        let mut sql = String::new();
+        for (nsp, name) in &self.triggers {
+            sql.push_str(&format!(
+                "DROP TRIGGER IF EXISTS {} ON {};\n",
+                quote_pg_ident(name),
+                quote_pg_qualified(nsp, "resources"),
+            ));
+        }
+        for (nsp, name) in &self.functions {
+            sql.push_str(&format!(
+                "DROP FUNCTION IF EXISTS {}();\n",
+                quote_pg_qualified(nsp, name),
+            ));
+        }
+        sql
+    }
+
+    /// Transaction 2: the `hfs_sof_views` schema (`CASCADE`) and the three
+    /// catalog tables (`pending`, `stale`, `catalog`).
+    fn tx2_sql(&self) -> String {
+        let mut sql = String::new();
+        if self.schema {
+            sql.push_str(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE;\n",
+                quote_pg_ident(LEGACY_STORED_VIEW_SCHEMA),
+            ));
+        }
+        for (nsp, name) in &self.tables {
+            sql.push_str(&format!(
+                "DROP TABLE IF EXISTS {};\n",
+                quote_pg_qualified(nsp, name),
+            ));
+        }
+        sql
+    }
+
+    fn tx1_labels(&self) -> Vec<String> {
+        let mut labels = Vec::with_capacity(self.triggers.len() + self.functions.len());
+        for (nsp, name) in &self.triggers {
+            labels.push(format!("trigger {name} on {nsp}.resources"));
+        }
+        for (nsp, name) in &self.functions {
+            labels.push(format!("function {nsp}.{name}()"));
+        }
+        labels
+    }
+
+    fn tx2_labels(&self) -> Vec<String> {
+        let mut labels = Vec::with_capacity(usize::from(self.schema) + self.tables.len());
+        if self.schema {
+            labels.push(format!("schema {LEGACY_STORED_VIEW_SCHEMA}"));
+        }
+        for (nsp, name) in &self.tables {
+            labels.push(format!("table {nsp}.{name}"));
+        }
+        labels
+    }
+
+    fn all_labels(&self) -> Vec<String> {
+        let mut labels = self.tx1_labels();
+        labels.extend(self.tx2_labels());
+        labels
+    }
+}
+
+fn quote_pg_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn quote_pg_qualified(schema: &str, name: &str) -> String {
+    format!("{}.{}", quote_pg_ident(schema), quote_pg_ident(name))
+}
 
 fn format_pg_timeout(duration: Duration) -> String {
     let millis = duration.as_millis().max(1);
@@ -308,156 +362,238 @@ fn format_pg_timeout(duration: Duration) -> String {
     }
 }
 
-fn format_legacy_stored_view_objects(objects: &[LegacyStoredViewObject]) -> String {
-    objects
-        .iter()
-        .map(|obj| obj.label())
-        .collect::<Vec<_>>()
-        .join(", ")
+fn next_legacy_cleanup_backoff(current: Duration, max: Duration) -> Duration {
+    current.saturating_mul(2).min(max.max(current))
 }
 
-/// Probes the PostgreSQL catalogs for any surviving 0.2.12 stored
-/// ViewDefinition objects and drops only those that exist, in one transaction
-/// bounded by `lock_timeout`.
-///
-/// Probing per object avoids taking an `ACCESS EXCLUSIVE` lock on `resources`
-/// (which `DROP TRIGGER IF EXISTS ... ON resources` still acquires when the
-/// trigger is absent) on a clean database, while letting any partially cleaned
-/// database converge.
-///
-/// Returns `true` when cleanup is complete (nothing existed or every present
-/// object was dropped) and `false` on error so the caller can retry in the
-/// background without failing startup.
-async fn drop_legacy_stored_view_objects(
-    client: &mut deadpool_postgres::Client,
-    lock_timeout: Duration,
-) -> bool {
-    let triggers: Vec<&str> = LEGACY_STORED_VIEW_OBJECTS
-        .iter()
-        .filter(|o| o.kind == LegacyStoredViewObjectKind::Trigger)
-        .map(|o| o.name)
-        .collect();
-    let functions: Vec<&str> = LEGACY_STORED_VIEW_OBJECTS
-        .iter()
-        .filter(|o| o.kind == LegacyStoredViewObjectKind::Function)
-        .map(|o| o.name)
-        .collect();
-    let schemas: Vec<&str> = LEGACY_STORED_VIEW_OBJECTS
-        .iter()
-        .filter(|o| o.kind == LegacyStoredViewObjectKind::Schema)
-        .map(|o| o.name)
-        .collect();
-    let tables: Vec<&str> = LEGACY_STORED_VIEW_OBJECTS
-        .iter()
-        .filter(|o| o.kind == LegacyStoredViewObjectKind::Table)
-        .map(|o| o.name)
-        .collect();
+fn is_retryable_sqlstate(code: &tokio_postgres::error::SqlState) -> bool {
+    *code == tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE
+        || *code == tokio_postgres::error::SqlState::QUERY_CANCELED
+        || code.code().starts_with("08")
+        || *code == tokio_postgres::error::SqlState::ADMIN_SHUTDOWN
+        || *code == tokio_postgres::error::SqlState::CRASH_SHUTDOWN
+        || *code == tokio_postgres::error::SqlState::CANNOT_CONNECT_NOW
+}
 
-    let rows = match client
+fn is_retryable_pg_error(error: &tokio_postgres::Error) -> bool {
+    match error.code() {
+        Some(code) => is_retryable_sqlstate(code),
+        // No PostgreSQL SQLSTATE means a transport/connection/closed error.
+        None => true,
+    }
+}
+
+fn all_legacy_candidate_labels() -> String {
+    let mut labels = Vec::new();
+    for name in LEGACY_STORED_VIEW_TRIGGERS {
+        labels.push(format!("trigger {name}"));
+    }
+    for name in LEGACY_STORED_VIEW_FUNCTIONS {
+        labels.push(format!("function {name}()"));
+    }
+    labels.push(format!("schema {LEGACY_STORED_VIEW_SCHEMA}"));
+    for name in LEGACY_STORED_VIEW_TABLES {
+        labels.push(format!("table {name}"));
+    }
+    labels.join(", ")
+}
+
+async fn probe_legacy_stored_view_objects(
+    client: &deadpool_postgres::Client,
+) -> Result<PresentLegacyStoredViews, tokio_postgres::Error> {
+    let triggers = LEGACY_STORED_VIEW_TRIGGERS.to_vec();
+    let functions = LEGACY_STORED_VIEW_FUNCTIONS.to_vec();
+    let tables = LEGACY_STORED_VIEW_TABLES.to_vec();
+
+    let rows = client
         .query(
-            "SELECT 'trigger'::text AS kind, t.tgname::text AS name
+            "WITH target_resources AS (
+                 SELECT c.oid, n.nspname::text AS nspname
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.oid = to_regclass('resources')
+             ),
+             target_namespaces AS (
+                 SELECT DISTINCT nspname
+                 FROM (
+                     SELECT current_schema()::text AS nspname
+                     UNION
+                     SELECT nspname FROM target_resources
+                 ) s
+                 WHERE nspname IS NOT NULL
+             )
+             SELECT 'trigger'::text AS kind, r.nspname, t.tgname::text AS name
              FROM pg_trigger t
-             JOIN pg_class c ON c.oid = t.tgrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = current_schema()
-               AND c.relname = 'resources'
-               AND NOT t.tgisinternal
+             JOIN target_resources r ON r.oid = t.tgrelid
+             WHERE NOT t.tgisinternal
                AND t.tgname = ANY($1::text[])
              UNION ALL
-             SELECT 'function'::text, p.proname::text
+             SELECT 'function'::text, n.nspname::text, p.proname::text
              FROM pg_proc p
              JOIN pg_namespace n ON n.oid = p.pronamespace
-             WHERE n.nspname = current_schema()
+             WHERE n.nspname IN (SELECT nspname FROM target_namespaces)
                AND p.pronargs = 0
                AND p.proname = ANY($2::text[])
              UNION ALL
-             SELECT 'schema'::text, n.nspname::text
+             SELECT 'schema'::text, ''::text, n.nspname::text
              FROM pg_namespace n
-             WHERE n.nspname = ANY($3::text[])
+             WHERE n.nspname = $3
              UNION ALL
-             SELECT 'table'::text, tbl.name
-             FROM unnest($4::text[]) AS tbl(name)
-             WHERE to_regclass(format('%I.%I', current_schema(), tbl.name)) IS NOT NULL",
-            &[&triggers, &functions, &schemas, &tables],
+             SELECT 'table'::text, n.nspname::text, c.relname::text
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname IN (SELECT nspname FROM target_namespaces)
+               AND c.relname = ANY($4::text[])
+               AND c.relkind IN ('r', 'p')",
+            &[&triggers, &functions, &LEGACY_STORED_VIEW_SCHEMA, &tables],
         )
-        .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            let candidates = format_legacy_stored_view_objects(LEGACY_STORED_VIEW_OBJECTS);
-            tracing::error!(
-                "Failed to probe legacy 0.2.12 stored ViewDefinition objects ({e}); \
-                 objects that may remain: {candidates}; will retry in the background"
-            );
-            return false;
+        .await?;
+
+    let mut raw_triggers = Vec::new();
+    let mut raw_functions = Vec::new();
+    let mut schema = false;
+    let mut raw_tables = Vec::new();
+
+    for row in rows {
+        let kind: String = row.get(0);
+        let nsp: String = row.get(1);
+        let name: String = row.get(2);
+        match kind.as_str() {
+            "trigger" => raw_triggers.push((nsp, name)),
+            "function" => raw_functions.push((nsp, name)),
+            "schema" => schema = true,
+            "table" => raw_tables.push((nsp, name)),
+            _ => {}
         }
+    }
+
+    let order_by = |mut items: Vec<(String, String)>, order: &[&str]| {
+        items.sort_by(|(nsp_a, name_a), (nsp_b, name_b)| {
+            let pos_a = order.iter().position(|n| n == name_a).unwrap_or(usize::MAX);
+            let pos_b = order.iter().position(|n| n == name_b).unwrap_or(usize::MAX);
+            pos_a.cmp(&pos_b).then_with(|| nsp_a.cmp(nsp_b))
+        });
+        items
     };
 
-    let present_set: std::collections::HashSet<(String, String)> = rows
-        .into_iter()
-        .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
-        .collect();
+    Ok(PresentLegacyStoredViews {
+        triggers: order_by(raw_triggers, LEGACY_STORED_VIEW_TRIGGERS),
+        functions: order_by(raw_functions, LEGACY_STORED_VIEW_FUNCTIONS),
+        schema,
+        tables: order_by(raw_tables, LEGACY_STORED_VIEW_TABLES),
+    })
+}
 
-    let present: Vec<LegacyStoredViewObject> = LEGACY_STORED_VIEW_OBJECTS
-        .iter()
-        .copied()
-        .filter(|obj| present_set.contains(&(obj.kind_tag().to_string(), obj.name.to_string())))
-        .collect();
-
-    if present.is_empty() {
-        return true;
-    }
-
+async fn run_legacy_drop_tx(
+    client: &mut deadpool_postgres::Client,
+    lock_timeout: Duration,
+    sql: &str,
+) -> Result<(), tokio_postgres::Error> {
     let timeout_str = format_pg_timeout(lock_timeout);
-    let mut drop_sql = String::new();
-    for obj in &present {
-        drop_sql.push_str(&obj.drop_sql());
-        drop_sql.push('\n');
-    }
-
-    let drop_result: Result<(), tokio_postgres::Error> = async {
-        let tx = client.transaction().await?;
-        let exec_result = async {
-            tx.batch_execute(&format!("SET LOCAL lock_timeout = '{timeout_str}';"))
-                .await?;
-            tx.batch_execute(&drop_sql).await
-        }
-        .await;
-        if let Err(e) = exec_result {
-            let _ = tx.rollback().await;
-            return Err(e);
-        }
-        tx.commit().await
+    let tx = client.transaction().await?;
+    let exec_result = async {
+        tx.batch_execute(&format!(
+            "SET LOCAL statement_timeout = 0;\nSET LOCAL lock_timeout = '{timeout_str}';"
+        ))
+        .await?;
+        tx.batch_execute(sql).await
     }
     .await;
+    if let Err(e) = exec_result {
+        let _ = tx.rollback().await;
+        return Err(e);
+    }
+    tx.commit().await
+}
 
-    match drop_result {
-        Ok(()) => {
-            let removed = format_legacy_stored_view_objects(&present);
-            tracing::info!(
-                "Removed legacy 0.2.12 stored ViewDefinition objects from PostgreSQL: {removed}"
-            );
-            true
-        }
-        Err(e) => {
-            let remaining = format_legacy_stored_view_objects(&present);
-            tracing::error!(
-                "Failed to drop legacy 0.2.12 stored ViewDefinition objects ({e}); \
-                 remaining objects: {remaining}; will retry in the background"
-            );
-            false
-        }
+fn log_legacy_cleanup_error(error: &tokio_postgres::Error, remaining: &str) -> LegacyCleanupStatus {
+    if is_retryable_pg_error(error) {
+        tracing::error!(
+            "Failed to drop legacy 0.2.12 stored ViewDefinition objects ({error}); \
+             remaining objects: {remaining}; will retry in the background"
+        );
+        LegacyCleanupStatus::Retry
+    } else {
+        tracing::error!(
+            "Failed to drop legacy 0.2.12 stored ViewDefinition objects ({error}); \
+             remaining objects: {remaining}; stopping automatic retries — drop them \
+             manually or start HFS once with privileges to drop them"
+        );
+        LegacyCleanupStatus::Done
     }
 }
 
-/// Retries [`drop_legacy_stored_view_objects`] every `interval` until it
-/// succeeds (or the pool closes), taking [`MIGRATION_LOCK_KEY`] non-blockingly
-/// on each tick.
+/// Probes the PostgreSQL catalogs for any surviving 0.2.12 stored
+/// ViewDefinition objects and drops only those that exist, split across two
+/// transactions each bounded by `lock_timeout` with `statement_timeout = 0`:
+///
+/// 1. Triggers on `resources` and the two trigger functions (keeps the
+///    `ACCESS EXCLUSIVE` lock on `resources` brief).
+/// 2. The `hfs_sof_views` schema (`CASCADE`) and the three catalog tables.
+///
+/// Probing per object avoids taking any lock on `resources` on a clean
+/// database, while letting any partially cleaned database converge.
+async fn drop_legacy_stored_view_objects(
+    client: &mut deadpool_postgres::Client,
+    lock_timeout: Duration,
+) -> LegacyCleanupStatus {
+    let present = match probe_legacy_stored_view_objects(client).await {
+        Ok(present) => present,
+        Err(e) => {
+            let candidates = all_legacy_candidate_labels();
+            return log_legacy_cleanup_error(&e, &candidates);
+        }
+    };
+
+    if present.is_empty() {
+        return LegacyCleanupStatus::Done;
+    }
+
+    if !present.tx1_is_empty()
+        && let Err(e) = run_legacy_drop_tx(client, lock_timeout, &present.tx1_sql()).await
+    {
+        let remaining = present.all_labels().join(", ");
+        return log_legacy_cleanup_error(&e, &remaining);
+    }
+
+    if !present.tx2_is_empty()
+        && let Err(e) = run_legacy_drop_tx(client, lock_timeout, &present.tx2_sql()).await
+    {
+        let remaining = present.tx2_labels().join(", ");
+        return log_legacy_cleanup_error(&e, &remaining);
+    }
+
+    let removed = present.all_labels().join(", ");
+    tracing::info!(
+        "Removed legacy 0.2.12 stored ViewDefinition objects from PostgreSQL: {removed}"
+    );
+    LegacyCleanupStatus::Done
+}
+
+async fn unlock_migration_lock_or_discard(client: deadpool_postgres::Client) {
+    if let Err(e) = client
+        .execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK_KEY])
+        .await
+    {
+        tracing::warn!(
+            "Failed to release migration advisory lock after legacy stored-view cleanup ({e}); \
+             discarding connection so the lock-holding session is not returned to the pool"
+        );
+        drop(deadpool_postgres::Object::take(client));
+    }
+}
+
+/// Retries [`drop_legacy_stored_view_objects`] with exponential backoff
+/// (doubling from `initial_interval` up to 15 minutes) until cleanup finishes,
+/// a non-retryable error stops it, the database `schema_version` advances past
+/// [`SCHEMA_VERSION`], the pool closes, or all owning backend handles are
+/// dropped (`alive`).
 pub(crate) fn spawn_legacy_stored_view_cleanup_retry(
     pool: deadpool_postgres::Pool,
-    interval: Duration,
+    initial_interval: Duration,
     lock_timeout: Duration,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    alive: std::sync::Weak<()>,
 ) {
     struct ClearOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
     impl Drop for ClearOnDrop {
@@ -468,12 +604,12 @@ pub(crate) fn spawn_legacy_stored_view_cleanup_retry(
 
     tokio::spawn(async move {
         let _guard = ClearOnDrop(running);
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Startup just attempted cleanup; wait one full interval before the first retry.
-        ticker.tick().await;
+        let mut delay = initial_interval;
         loop {
-            ticker.tick().await;
+            tokio::time::sleep(delay).await;
+            if alive.upgrade().is_none() {
+                return;
+            }
             let mut client = match pool.get().await {
                 Ok(client) => client,
                 Err(deadpool_postgres::PoolError::Closed) => return,
@@ -482,6 +618,8 @@ pub(crate) fn spawn_legacy_stored_view_cleanup_retry(
                         "Background cleanup of legacy 0.2.12 stored ViewDefinition objects \
                          could not acquire a PostgreSQL connection ({e}); will retry"
                     );
+                    delay =
+                        next_legacy_cleanup_backoff(delay, LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL);
                     continue;
                 }
             };
@@ -491,28 +629,59 @@ pub(crate) fn spawn_legacy_stored_view_cleanup_retry(
             {
                 Ok(row) => row.get(0),
                 Err(e) => {
-                    tracing::error!(
-                        "Background cleanup of legacy 0.2.12 stored ViewDefinition objects \
-                         could not probe the migration advisory lock ({e}); will retry"
-                    );
+                    let candidates = all_legacy_candidate_labels();
+                    if log_legacy_cleanup_error(&e, &candidates) == LegacyCleanupStatus::Done {
+                        return;
+                    }
+                    delay =
+                        next_legacy_cleanup_backoff(delay, LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL);
                     continue;
                 }
             };
             if !acquired {
+                delay = next_legacy_cleanup_backoff(delay, LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL);
                 continue;
             }
-            let done = drop_legacy_stored_view_objects(&mut client, lock_timeout).await;
-            if let Err(e) = client
-                .execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK_KEY])
+
+            // Re-check schema_version under the advisory lock: another node may
+            // have upgraded the database since startup.
+            let recorded_version = client
+                .query_opt(
+                    "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1",
+                    &[],
+                )
                 .await
-            {
-                tracing::warn!(
-                    "Failed to release migration advisory lock after legacy stored-view cleanup: {e}"
-                );
+                .map(|row| row.map(|r| r.get::<_, i32>(0)));
+            match recorded_version {
+                Ok(Some(recorded)) if recorded > SCHEMA_VERSION => {
+                    tracing::warn!(
+                        "Stopping background cleanup of legacy 0.2.12 stored ViewDefinition \
+                         objects: database schema_version {recorded} is newer than \
+                         {SCHEMA_VERSION} supported by this HFS build"
+                    );
+                    unlock_migration_lock_or_discard(client).await;
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let candidates = all_legacy_candidate_labels();
+                    let status = log_legacy_cleanup_error(&e, &candidates);
+                    unlock_migration_lock_or_discard(client).await;
+                    if status == LegacyCleanupStatus::Done {
+                        return;
+                    }
+                    delay =
+                        next_legacy_cleanup_backoff(delay, LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL);
+                    continue;
+                }
             }
-            if done {
+
+            let status = drop_legacy_stored_view_objects(&mut client, lock_timeout).await;
+            unlock_migration_lock_or_discard(client).await;
+            if status == LegacyCleanupStatus::Done {
                 return;
             }
+            delay = next_legacy_cleanup_backoff(delay, LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL);
         }
     });
 }
@@ -10016,28 +10185,70 @@ mod postgres_integration_migrations {
 
     #[test]
     fn legacy_stored_view_drop_order_and_timeout_formatting() {
-        let statements: Vec<String> = LEGACY_STORED_VIEW_OBJECTS
-            .iter()
-            .map(|obj| obj.drop_sql())
-            .collect();
+        let present = PresentLegacyStoredViews {
+            triggers: LEGACY_STORED_VIEW_TRIGGERS
+                .iter()
+                .map(|n| ("my\"schema".to_string(), (*n).to_string()))
+                .collect(),
+            functions: LEGACY_STORED_VIEW_FUNCTIONS
+                .iter()
+                .map(|n| ("public".to_string(), (*n).to_string()))
+                .collect(),
+            schema: true,
+            tables: LEGACY_STORED_VIEW_TABLES
+                .iter()
+                .map(|n| ("public".to_string(), (*n).to_string()))
+                .collect(),
+        };
         assert_eq!(
-            statements,
-            vec![
-                "DROP TRIGGER IF EXISTS hfs_sof_views_insert ON resources;",
-                "DROP TRIGGER IF EXISTS hfs_sof_views_update ON resources;",
-                "DROP TRIGGER IF EXISTS hfs_sof_views_delete ON resources;",
-                "DROP TRIGGER IF EXISTS hfs_sof_views_truncate ON resources;",
-                "DROP FUNCTION IF EXISTS hfs_sof_views_maintain();",
-                "DROP FUNCTION IF EXISTS hfs_sof_views_truncated();",
-                "DROP SCHEMA IF EXISTS hfs_sof_views CASCADE;",
-                "DROP TABLE IF EXISTS sof_stored_view_pending;",
-                "DROP TABLE IF EXISTS sof_stored_view_stale;",
-                "DROP TABLE IF EXISTS sof_stored_views;",
-            ]
+            present.tx1_sql(),
+            concat!(
+                "DROP TRIGGER IF EXISTS \"hfs_sof_views_insert\" ON \"my\"\"schema\".\"resources\";\n",
+                "DROP TRIGGER IF EXISTS \"hfs_sof_views_update\" ON \"my\"\"schema\".\"resources\";\n",
+                "DROP TRIGGER IF EXISTS \"hfs_sof_views_delete\" ON \"my\"\"schema\".\"resources\";\n",
+                "DROP TRIGGER IF EXISTS \"hfs_sof_views_truncate\" ON \"my\"\"schema\".\"resources\";\n",
+                "DROP FUNCTION IF EXISTS \"public\".\"hfs_sof_views_maintain\"();\n",
+                "DROP FUNCTION IF EXISTS \"public\".\"hfs_sof_views_truncated\"();\n",
+            )
+        );
+        assert_eq!(
+            present.tx2_sql(),
+            concat!(
+                "DROP SCHEMA IF EXISTS \"hfs_sof_views\" CASCADE;\n",
+                "DROP TABLE IF EXISTS \"public\".\"sof_stored_view_pending\";\n",
+                "DROP TABLE IF EXISTS \"public\".\"sof_stored_view_stale\";\n",
+                "DROP TABLE IF EXISTS \"public\".\"sof_stored_views\";\n",
+            )
         );
         assert_eq!(format_pg_timeout(Duration::from_secs(10)), "10s");
         assert_eq!(format_pg_timeout(Duration::from_millis(200)), "200ms");
         assert_eq!(format_pg_timeout(Duration::ZERO), "1ms");
+
+        // Backoff doubles up to the 15-minute cap.
+        let cap = LEGACY_STORED_VIEW_RETRY_MAX_INTERVAL;
+        let mut delay = LEGACY_STORED_VIEW_RETRY_INTERVAL;
+        let expected = [60, 120, 240, 480, 900, 900];
+        for secs in expected {
+            delay = next_legacy_cleanup_backoff(delay, cap);
+            assert_eq!(delay, Duration::from_secs(secs));
+        }
+
+        // Only lock timeout, query canceled, and connection/shutdown states retry.
+        assert!(is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE
+        ));
+        assert!(is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::QUERY_CANCELED
+        ));
+        assert!(is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::CONNECTION_FAILURE
+        ));
+        assert!(!is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
+        ));
+        assert!(!is_retryable_sqlstate(
+            &tokio_postgres::error::SqlState::OUT_OF_MEMORY
+        ));
     }
 
     /// #1506: on a real PostgreSQL 13 startup fails with the version error
