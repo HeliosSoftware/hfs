@@ -495,6 +495,24 @@ where
         });
     }
 
+    // Server-wide concurrency cap for a caller without a principal, whose
+    // tenant is whatever it named.
+    if principal.is_none() {
+        let active = jobs
+            .count_active_exports_all_tenants()
+            .await
+            .map_err(map_storage_err)?;
+        if active >= cfg.max_concurrent_anonymous as u64 {
+            return Err(RestError::TooManyRequests {
+                message: format!(
+                    "too many concurrent exports across all tenants for requests without authentication (max {})",
+                    cfg.max_concurrent_anonymous
+                ),
+                retry_after_secs: None,
+            });
+        }
+    }
+
     let request = ExportRequest {
         level: level.clone(),
         resource_types,

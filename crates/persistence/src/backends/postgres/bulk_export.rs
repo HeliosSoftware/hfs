@@ -504,6 +504,20 @@ impl BulkExportStorage for PostgresBackend {
         Ok(count as u64)
     }
 
+    async fn count_active_exports_all_tenants(&self) -> StorageResult<u64> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_one(
+                "SELECT COUNT(*) FROM bulk_export_jobs
+                 WHERE status IN ('accepted', 'in-progress')",
+                &[],
+            )
+            .await
+            .map_err(|e| internal_error(format!("Failed to count active exports: {}", e)))?;
+        let count: i64 = row.get(0);
+        Ok(count as u64)
+    }
+
     async fn count_exports_by_status(
         &self,
         tenant: &TenantContext,
