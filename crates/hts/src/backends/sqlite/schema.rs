@@ -699,6 +699,65 @@ pub fn migrate_native_authority_rank(conn: &rusqlite::Connection) -> rusqlite::R
     Ok(())
 }
 
+/// One-time backfill: rank the association-refset ConceptMap rows the SNOMED
+/// CT RF2 importer wrote as
+/// [`AUTHORITY_OWNER`](crate::import::bundle_parser::AUTHORITY_OWNER).
+///
+/// The importer builds those maps from the publisher's own distribution, but
+/// it wrote them unranked or as `AUTHORITY_UNKNOWN`, like any other bundle,
+/// so the import check let an unattributed bundle replace them. The SNOMED CT
+/// archive keeps its ledger entry and is not re-imported to rank them, as for
+/// [`migrate_native_authority_rank`].
+///
+/// Only the importer's own row is promoted: its URL is the association-map
+/// prefix followed by a refset id, and its id is the importer's id for that
+/// refset. A map another source stored at such a URL under its own id keeps
+/// its rank. A sentinel ledger row records that the backfill ran.
+pub fn migrate_native_concept_map_authority_rank(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<()> {
+    use crate::import::bundle_parser::{AUTHORITY_OWNER, AUTHORITY_UNKNOWN};
+    use crate::import::snomed_rf2::{SNOMED_ASSOC_MAP_ID_PREFIX, SNOMED_ASSOC_MAP_URL_PREFIX};
+    use rusqlite::OptionalExtension;
+
+    const MARKER: &str = "#migration:native-concept-map-authority-rank-3158";
+
+    let already_ran: bool = conn
+        .query_row(
+            "SELECT 1 FROM bootstrap_imports WHERE path = ?1",
+            [MARKER],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if already_ran {
+        return Ok(());
+    }
+
+    let promoted = conn.execute(
+        &format!(
+            "UPDATE concept_maps SET authority_rank = {AUTHORITY_OWNER}
+             WHERE (authority_rank IS NULL OR authority_rank = {AUTHORITY_UNKNOWN})
+               AND substr(url, 1, length(?1)) = ?1
+               AND id = ?2 || substr(url, length(?1) + 1)"
+        ),
+        [SNOMED_ASSOC_MAP_URL_PREFIX, SNOMED_ASSOC_MAP_ID_PREFIX],
+    )?;
+    conn.execute(
+        "INSERT INTO bootstrap_imports (path, content_hash, size_bytes) VALUES (?1, '', 0)",
+        [MARKER],
+    )?;
+
+    if promoted > 0 {
+        tracing::info!(
+            promoted_concept_maps = promoted,
+            "Ranked SNOMED CT association-refset ConceptMaps as owned by their importer"
+        );
+    }
+
+    Ok(())
+}
+
 /// One-time backfill for issue #802: the ICD-9-CM importer previously
 /// required a pipe delimiter that the real bundled CMS file never has, so
 /// every code silently failed to parse and the file was still recorded as a
@@ -1288,6 +1347,67 @@ mod tests {
         .unwrap();
         migrate_native_authority_rank(&conn).unwrap();
         assert_eq!(rank_of(&conn, "rxnorm"), Some(1));
+    }
+
+    fn concept_map_rank_of(conn: &rusqlite::Connection, id: &str) -> Option<i32> {
+        conn.query_row(
+            "SELECT authority_rank FROM concept_maps WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn native_concept_map_backfill_ranks_snomed_association_maps_once() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO concept_maps (id, url, created_at, authority_rank) VALUES
+               ('snomed-assoc-900000000000526001', 'http://snomed.info/sct?fhir_cm=900000000000526001', 'x', NULL),
+               ('snomed-assoc-900000000000527005', 'http://snomed.info/sct?fhir_cm=900000000000527005', 'x', 1),
+               ('foreign', 'http://snomed.info/sct?fhir_cm=900000000000528000', 'x', 1),
+               ('snomed-assoc-900000000000523009', 'http://snomed.info/sctXfhirXcm=900000000000523009', 'x', 1),
+               ('snomed-assoc-1', 'http://example.org/ConceptMap/1', 'x', NULL),
+               ('other', 'http://example.org/ConceptMap/other', 'x', NULL);",
+        )
+        .unwrap();
+
+        migrate_native_concept_map_authority_rank(&conn).unwrap();
+
+        assert_eq!(
+            concept_map_rank_of(&conn, "snomed-assoc-900000000000526001"),
+            Some(0)
+        );
+        assert_eq!(
+            concept_map_rank_of(&conn, "snomed-assoc-900000000000527005"),
+            Some(0)
+        );
+        assert_eq!(
+            concept_map_rank_of(&conn, "foreign"),
+            Some(1),
+            "a map another source stored at an association URL keeps its rank"
+        );
+        assert_eq!(
+            concept_map_rank_of(&conn, "snomed-assoc-900000000000523009"),
+            Some(1),
+            "the URL prefix is matched literally"
+        );
+        assert_eq!(concept_map_rank_of(&conn, "snomed-assoc-1"), None);
+        assert_eq!(concept_map_rank_of(&conn, "other"), None);
+
+        conn.execute(
+            "UPDATE concept_maps SET authority_rank = 1
+              WHERE id = 'snomed-assoc-900000000000526001'",
+            [],
+        )
+        .unwrap();
+        migrate_native_concept_map_authority_rank(&conn).unwrap();
+        assert_eq!(
+            concept_map_rank_of(&conn, "snomed-assoc-900000000000526001"),
+            Some(1),
+            "the sentinel makes it a one-time backfill"
+        );
     }
 
     const ICD9CM_MARKER: &str = "#migration:icd9cm-space-delimited-802";

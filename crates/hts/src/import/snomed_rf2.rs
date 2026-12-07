@@ -43,6 +43,12 @@ use crate::import::bundle_builder::{
 
 pub(crate) const SNOMED_URL: &str = "http://snomed.info/sct";
 pub(crate) const SNOMED_ID: &str = "snomed-ct";
+/// Prefix of the canonical URL of an association-refset ConceptMap; the
+/// refset id follows it.
+pub(crate) const SNOMED_ASSOC_MAP_URL_PREFIX: &str = "http://snomed.info/sct?fhir_cm=";
+/// Prefix of the id of an association-refset ConceptMap; the refset id
+/// follows it.
+pub(crate) const SNOMED_ASSOC_MAP_ID_PREFIX: &str = "snomed-assoc-";
 const SNOMED_NAME: &str = "SNOMED_CT";
 const SNOMED_TITLE: &str = "SNOMED CT";
 
@@ -428,7 +434,7 @@ pub async fn import_snomed_rf2(
                 mappings,
                 &meta_version,
             );
-            let cm_stats = backend.import_bundle(ctx, &bytes).await?;
+            let cm_stats = backend.import_native_bundle(ctx, &bytes, false).await?;
             stats.concept_maps += cm_stats.concept_maps;
             stats.take_errors(cm_stats);
             eprintln!(
@@ -999,8 +1005,8 @@ fn build_assoc_refset_concept_map_bundle(
 ) -> Vec<u8> {
     use serde_json::json;
 
-    let url = format!("{SNOMED_URL}?fhir_cm={refset_id}");
-    let id = format!("snomed-assoc-{refset_id}");
+    let url = format!("{SNOMED_ASSOC_MAP_URL_PREFIX}{refset_id}");
+    let id = format!("{SNOMED_ASSOC_MAP_ID_PREFIX}{refset_id}");
 
     let elements: Vec<serde_json::Value> = mappings
         .iter()
@@ -1843,6 +1849,115 @@ id\teffectiveTime\tactive\tmoduleId\tsourceId\tdestinationId\trelationshipGroup\
 
         assert_eq!(stats.concepts, 2);
         assert_eq!(count_rows(&backend, "concepts"), 2);
+    }
+
+    const ASSOCIATION_REFSET_TSV: &str = "\
+id\teffectiveTime\tactive\tmoduleId\trefsetId\treferencedComponentId\ttargetComponentId\r\n\
+A1\t20240101\t1\t900000000000207008\t900000000000526001\t999999001\t123456001\r\n";
+
+    #[test]
+    fn association_map_prefixes_follow_the_snomed_url() {
+        assert_eq!(
+            SNOMED_ASSOC_MAP_URL_PREFIX,
+            format!("{SNOMED_URL}?fhir_cm=")
+        );
+    }
+
+    #[tokio::test]
+    async fn import_snomed_rf2_ranks_association_concept_maps_as_owner() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let ctx = TenantContext::system();
+        let zip_file = NamedTempFile::with_suffix(".zip").unwrap();
+        {
+            let mut zip = zip::ZipWriter::new(zip_file.reopen().unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, content) in [
+                (
+                    "Snapshot/Terminology/sct2_Concept_Snapshot_INT_20240101.txt",
+                    CONCEPT_TSV,
+                ),
+                (
+                    "Snapshot/Terminology/sct2_Description_Snapshot-en_INT_20240101.txt",
+                    DESCRIPTION_TSV,
+                ),
+                (
+                    "Snapshot/Terminology/sct2_Relationship_Snapshot_INT_20240101.txt",
+                    RELATIONSHIP_TSV,
+                ),
+                (
+                    "Snapshot/Refset/Content/der2_cRefset_AssociationSnapshot_INT_20240101.txt",
+                    ASSOCIATION_REFSET_TSV,
+                ),
+            ] {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(content.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+
+        let stats = import_snomed_rf2(
+            &backend,
+            &ctx,
+            zip_file.path(),
+            500,
+            false,
+            &LanguageFilter::default(),
+        )
+        .await
+        .expect("live import should succeed");
+        assert_eq!(stats.concept_maps, 1, "{:?}", stats.errors);
+
+        let map_url = format!("{SNOMED_ASSOC_MAP_URL_PREFIX}900000000000526001");
+        let stored = |backend: &SqliteTerminologyBackend| -> (String, Option<i32>, String) {
+            let conn = backend.pool().get().unwrap();
+            conn.query_row(
+                "SELECT m.id, m.authority_rank, e.target_code
+                   FROM concept_maps m JOIN concept_map_elements e ON e.map_id = m.id
+                  WHERE m.url = ?1",
+                [&map_url],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            stored(&backend),
+            (
+                format!("{SNOMED_ASSOC_MAP_ID_PREFIX}900000000000526001"),
+                Some(crate::import::bundle_parser::AUTHORITY_OWNER),
+                "123456001".to_string()
+            )
+        );
+
+        let replacement = serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [{"resource": {
+                "resourceType": "ConceptMap",
+                "id": "replacement",
+                "url": map_url,
+                "status": "active",
+                "group": [{
+                    "source": SNOMED_URL,
+                    "target": SNOMED_URL,
+                    "element": [{
+                        "code": "999999001",
+                        "target": [{"code": "789012001", "equivalence": "equivalent"}]
+                    }]
+                }]
+            }}]
+        });
+        let refused = backend
+            .import_bundle(&ctx, &serde_json::to_vec(&replacement).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(refused.concept_maps, 0);
+        assert_eq!(refused.errors.len(), 1, "{:?}", refused.errors);
+        assert!(
+            refused.errors[0].contains("authoritative source"),
+            "{:?}",
+            refused.errors
+        );
+        assert_eq!(stored(&backend).2, "123456001");
     }
 
     #[tokio::test]
