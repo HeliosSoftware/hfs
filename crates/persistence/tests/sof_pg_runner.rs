@@ -302,6 +302,17 @@ mod sof_pg_runner_tests {
         .await;
     }
 
+    /// CI stand-in for G1 on PostgreSQL: 2,048 flat resources, `_limit=100`
+    /// hits the row cap on page 1 (<= 256 resources).
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn postgres_peek_g1_flatness_standin() {
+        let backend = create_backend().await;
+        let runner = backend.sof_runner().expect("runner");
+        let prefix = format!("pg-peek-g1-{}", uuid::Uuid::new_v4());
+        super::sof_peek::run_g1_flatness_standin(backend.as_ref(), runner, &prefix, 2_048).await;
+    }
+
     #[cfg(all(feature = "R4", feature = "R5"))]
     #[tokio::test]
     async fn postgres_peek_slice_fhir_version_contract() {

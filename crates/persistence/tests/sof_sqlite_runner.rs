@@ -59,6 +59,15 @@ mod peek_slice_contract {
         .await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlite_peek_g1_flatness_standin() {
+        let backend = SqliteBackend::with_config(":memory:", Default::default())
+            .expect("failed to create SQLite backend");
+        backend.init_schema().expect("failed to init schema");
+        let runner = backend.sof_runner().expect("runner");
+        super::sof_peek::run_g1_flatness_standin(&backend, runner, "sqlite-peek", 2_048).await;
+    }
+
     #[cfg(feature = "R5")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sqlite_peek_slice_fhir_version_contract() {

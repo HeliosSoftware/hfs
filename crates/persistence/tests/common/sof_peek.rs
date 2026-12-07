@@ -181,6 +181,38 @@ fn union_patient_view() -> Value {
     })
 }
 
+fn wide_union_patient_view() -> Value {
+    json!({
+        "resourceType": "ViewDefinition",
+        "resource": "Patient",
+        "status": "active",
+        "select": [{
+            "unionAll": [
+                {"column": [
+                    {"name": "id", "path": "id", "type": "id"},
+                    {"name": "branch", "path": "'b0'", "type": "string"},
+                    {"name": "val", "path": "gender", "type": "string"}
+                ]},
+                {"forEach": "name", "column": [
+                    {"name": "id", "path": "id", "type": "id"},
+                    {"name": "branch", "path": "'b1'", "type": "string"},
+                    {"name": "val", "path": "family", "type": "string"}
+                ]},
+                {"column": [
+                    {"name": "id", "path": "id", "type": "id"},
+                    {"name": "branch", "path": "'b2'", "type": "string"},
+                    {"name": "val", "path": "id", "type": "string"}
+                ]},
+                {"forEachOrNull": "name", "column": [
+                    {"name": "id", "path": "id", "type": "id"},
+                    {"name": "branch", "path": "'b3'", "type": "string"},
+                    {"name": "val", "path": "family", "type": "string"}
+                ]}
+            ]
+        }]
+    })
+}
+
 fn repeat_qr_view() -> Value {
     json!({
         "resourceType": "ViewDefinition",
@@ -337,6 +369,28 @@ pub async fn run_suite<S: ResourceStorage + Sync>(
             .expect("seed live patient");
     }
 
+    // Create deep `_history` on Patient/a (5 updates -> 6 versions total) so
+    // backends with per-version objects (S3) or history tables prove history
+    // versions never inflate `peek_page_bound` counts or emit stale rows.
+    let mut current_a = storage
+        .read(&main_tenant, "Patient", "a")
+        .await
+        .expect("read Patient/a")
+        .expect("Patient/a exists");
+    for rev in 1..=5 {
+        let updated = json!({
+            "resourceType": "Patient",
+            "id": "a",
+            "gender": if rev == 5 { "male" } else { "other" },
+            "active": rev == 5,
+            "name": [{"family": format!("Fam-a-rev{rev}")}]
+        });
+        current_a = storage
+            .update(&main_tenant, &current_a, updated)
+            .await
+            .expect("update Patient/a for deep history");
+    }
+
     // Seed Observations referencing specific patients + a Group.
     for (obs_id, pat_id, code) in [
         ("obs-1", "a", "1001"),
@@ -427,16 +481,23 @@ pub async fn run_suite<S: ResourceStorage + Sync>(
         "max=0 with live resources has_more=true"
     );
 
-    for page_size in [1, 2, 3, 5, live_ids.len(), live_ids.len() + 10] {
+    let expected_bound_total = if opts.tombstones_counted_in_bounds {
+        live_ids.len() + tombstone_ids.len()
+    } else {
+        live_ids.len()
+    };
+
+    for page_size in [1, 2, 3, 5, expected_bound_total, expected_bound_total + 10] {
         let pages = walk_all_bounds(runner.as_ref(), &main_tenant, "Patient", page_size).await;
         let total: usize = pages.iter().map(|(_, b)| b.count).sum();
-        if !opts.tombstones_counted_in_bounds {
-            assert_eq!(
-                total,
-                live_ids.len(),
-                "page_size={page_size}: sum of page counts must equal live count"
-            );
-        }
+        assert_eq!(
+            total,
+            expected_bound_total,
+            "page_size={page_size}: sum of page counts must equal expected bound count (live={}, tombstones={}, counted={})",
+            live_ids.len(),
+            tombstone_ids.len(),
+            opts.tombstones_counted_in_bounds,
+        );
         assert!(
             !pages.last().unwrap().1.has_more,
             "last page must have has_more=false"
@@ -447,31 +508,27 @@ pub async fn run_suite<S: ResourceStorage + Sync>(
         }
     }
 
-    // Exact boundary: max == live_ids.len() => single page, has_more == false.
-    if !opts.tombstones_counted_in_bounds {
-        let exact = runner
-            .peek_page_bound(&main_tenant, "Patient", "", live_ids.len())
-            .await
-            .expect("exact bound");
-        assert_eq!(exact.count, live_ids.len());
-        assert!(
-            !exact.has_more,
-            "exactly S live resources => has_more=false"
-        );
+    // Exact boundary: max == expected_bound_total => single page, has_more == false.
+    let exact = runner
+        .peek_page_bound(&main_tenant, "Patient", "", expected_bound_total)
+        .await
+        .expect("exact bound");
+    assert_eq!(exact.count, expected_bound_total);
+    assert!(!exact.has_more, "exactly S resources => has_more=false");
 
-        let one_short = runner
-            .peek_page_bound(&main_tenant, "Patient", "", live_ids.len() - 1)
-            .await
-            .expect("one-short bound");
-        assert_eq!(one_short.count, live_ids.len() - 1);
-        assert!(one_short.has_more, "S-1 live resources => has_more=true");
-    }
+    let one_short = runner
+        .peek_page_bound(&main_tenant, "Patient", "", expected_bound_total - 1)
+        .await
+        .expect("one-short bound");
+    assert_eq!(one_short.count, expected_bound_total - 1);
+    assert!(one_short.has_more, "S-1 resources => has_more=true");
 
-    // 4. Slice multiset equivalence (G3) & determinism (G4) across all 4 view shapes.
+    // 4. Slice multiset equivalence (G3) & determinism (G4) across all view shapes.
     let shapes: Vec<(&str, &str, Value)> = vec![
         ("flat", "Patient", flat_patient_view()),
         ("forEachOrNull", "Patient", foreach_patient_view()),
         ("unionAll", "Patient", union_patient_view()),
+        ("wideUnionAll", "Patient", wide_union_patient_view()),
         ("repeat", "QuestionnaireResponse", repeat_qr_view()),
     ];
 
@@ -699,13 +756,31 @@ pub async fn run_suite<S: ResourceStorage + Sync>(
             ViewFilters {
                 slice: Some(ViewSlice::Range {
                     after: String::new(),
-                    through,
+                    through: through.clone(),
                 }),
                 ..Default::default()
             },
         )
         .await;
-        assert_eq!(rows.len(), 5);
+        if opts.tombstones_counted_in_bounds {
+            let unbudgeted = collect_rows(
+                runner.as_ref(),
+                &main_tenant,
+                flat_patient_view(),
+                ViewFilters {
+                    slice: Some(ViewSlice::Range {
+                        after: String::new(),
+                        through,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(rows, unbudgeted);
+            assert!(rows.len() <= 5);
+        } else {
+            assert_eq!(rows.len(), 5);
+        }
     }
 
     // 7. Best-effort statement timeout check: a tiny budget over a heavy
@@ -733,6 +808,11 @@ pub async fn run_suite<S: ResourceStorage + Sync>(
                 .await
                 .expect("seed heavy patient");
         }
+        let heavy_bound = runner
+            .peek_page_bound(&heavy_tenant, "Patient", "", 100)
+            .await
+            .expect("bound for heavy fixture");
+        let heavy_through = heavy_bound.through.expect("heavy fixture is non-empty");
         let heavy_view = json!({
             "resourceType": "ViewDefinition",
             "resource": "Patient",
@@ -745,7 +825,7 @@ pub async fn run_suite<S: ResourceStorage + Sync>(
         let filters = ViewFilters {
             slice: Some(ViewSlice::Range {
                 after: String::new(),
-                through: "heavy-999".to_string(),
+                through: heavy_through,
             }),
             ..Default::default()
         };
@@ -769,6 +849,77 @@ pub async fn run_suite<S: ResourceStorage + Sync>(
             }
         }
     }
+}
+
+/// CI stand-in for G1 (flatness / bounded first-page work): seeds
+/// `total_resources` (at least 2,000) flat Patients and verifies that a peek
+/// requesting `_limit = 100` (probing `101` rows) satisfies the row cap on the
+/// very first page of 256 resources (`resources <= 256`, `has_more == true`),
+/// never needing to read the rest of the corpus.
+pub async fn run_g1_flatness_standin<S: ResourceStorage + Sync>(
+    storage: &S,
+    runner: Arc<dyn SofRunner>,
+    tenant_prefix: &str,
+    total_resources: usize,
+) {
+    assert!(
+        total_resources >= 2_000,
+        "G1 stand-in requires at least 2,000 resources"
+    );
+    let t = tenant(&format!("{tenant_prefix}-g1"));
+    futures::stream::iter(0..total_resources)
+        .map(|i| {
+            let t = t.clone();
+            async move {
+                storage
+                    .create(
+                        &t,
+                        "Patient",
+                        json!({
+                            "resourceType": "Patient",
+                            "id": format!("g1-{i:05}"),
+                            "gender": if i % 2 == 0 { "female" } else { "male" },
+                            "active": true
+                        }),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .expect("seed g1 patient");
+            }
+        })
+        .buffer_unordered(8)
+        .collect::<Vec<()>>()
+        .await;
+
+    let first_page_size = 256usize;
+    let limit = 100usize;
+    let bound = runner
+        .peek_page_bound(&t, "Patient", "", first_page_size)
+        .await
+        .expect("first page bound");
+    assert_eq!(bound.count, first_page_size);
+    assert!(bound.has_more);
+    let through = bound.through.expect("first page cursor");
+
+    let rows = collect_rows(
+        runner.as_ref(),
+        &t,
+        flat_patient_view(),
+        ViewFilters {
+            limit: Some(limit + 1),
+            slice: Some(ViewSlice::Range {
+                after: String::new(),
+                through,
+            }),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        rows.len(),
+        limit + 1,
+        "flat view with limit=100 must hit row cap (stop=rows) within the first 256-resource page"
+    );
 }
 
 /// Verifies `fhirVersion` filtering composes with slices when both R4 and R5
@@ -802,6 +953,7 @@ pub async fn run_fhir_version_slice_suite<S: ResourceStorage + Sync>(
         ..Default::default()
     };
     let sliced = run_sliced_all_pages(runner.as_ref(), &t, &view, "Patient", &r5_filters, 2).await;
-    let ids: Vec<&str> = sliced.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    let mut ids: Vec<&str> = sliced.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    ids.sort();
     assert_eq!(ids, vec!["v-2", "v-4"]);
 }

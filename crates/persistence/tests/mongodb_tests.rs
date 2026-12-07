@@ -52,6 +52,10 @@ mod clear_interrupted;
 #[path = "common/sof_pr410_views.rs"]
 mod sof_pr410_views;
 
+#[cfg(feature = "R4")]
+#[path = "common/sof_peek.rs"]
+mod sof_peek;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -26541,4 +26545,75 @@ async fn mongodb_integration_offloaded_to_standalone_switch_rebuilds_and_reindex
         .await
         .unwrap();
     assert_eq!(ids(&missing), vec!["sw-nogender"]);
+}
+
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn mongodb_integration_sof_peek_slice_contract() {
+    let Some(backend) = create_backend("sof_peek_contract").await else {
+        eprintln!(
+            "Skipping mongodb_integration_sof_peek_slice_contract (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
+    let union_view = json!({
+        "resourceType": "ViewDefinition",
+        "resource": "Patient",
+        "status": "active",
+        "select": [{
+            "unionAll": [
+                {"column": [{"name": "id", "path": "id"}]}
+            ]
+        }]
+    });
+    assert_eq!(runner.max_slice_page(&union_view), Some(1024));
+
+    sof_peek::run_suite(
+        &backend,
+        runner.clone(),
+        "mongo-peek",
+        sof_peek::PeekSuiteOptions::default(),
+    )
+    .await;
+    sof_peek::run_g1_flatness_standin(&backend, runner, "mongo-peek", 2_048).await;
+}
+
+/// Runs the shared peek-by-slice contract suite against a MongoDB database
+/// initialised with `search_offloaded = true` (the mongo-es index layout,
+/// where `idx_resources_live_id` is absent and slice reads fall back to
+/// `idx_resources_identity`).
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn mongodb_integration_sof_peek_slice_contract_search_offloaded() {
+    let Some(backend) =
+        create_backend_with_search_offloaded("sof_peek_contract_offloaded", true).await
+    else {
+        eprintln!(
+            "Skipping mongodb_integration_sof_peek_slice_contract_search_offloaded (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
+    sof_peek::run_suite(
+        &backend,
+        runner.clone(),
+        "mongo-peek-offloaded",
+        sof_peek::PeekSuiteOptions::default(),
+    )
+    .await;
+    sof_peek::run_g1_flatness_standin(&backend, runner, "mongo-peek-offloaded", 2_048).await;
+}
+
+#[cfg(all(feature = "R4", feature = "R5"))]
+#[tokio::test]
+async fn mongodb_integration_sof_peek_slice_fhir_version_contract() {
+    let Some(backend) = create_backend("sof_peek_fhir_version").await else {
+        eprintln!(
+            "Skipping mongodb_integration_sof_peek_slice_fhir_version_contract (requires Docker or HFS_TEST_MONGODB_URL)"
+        );
+        return;
+    };
+    let runner = backend.sof_runner().expect("MongoDB provides a SOF runner");
+    sof_peek::run_fhir_version_slice_suite(&backend, runner, "mongo-peek-ver").await;
 }

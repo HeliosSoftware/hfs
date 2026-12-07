@@ -51,6 +51,10 @@ mod tenant_existence_suite;
 #[path = "common/sof_terminology_suite.rs"]
 mod sof_terminology_suite;
 
+#[cfg(feature = "R4")]
+#[path = "common/sof_peek.rs"]
+mod sof_peek;
+
 const DEFAULT_MINIO_IMAGE: &str = "ghcr.io/coollabsio/minio";
 const DEFAULT_MINIO_TAG: &str = "RELEASE.2025-10-15T17-29-55Z";
 const DEFAULT_MINIO_ROOT_USER: &str = "minioadmin";
@@ -3213,4 +3217,71 @@ async fn test_minio_perf_compare_v1_v2_sweep_and_write_cost() {
         o2 < o1,
         "v2 writes fewer objects per resource: {o1} vs {o2}"
     );
+}
+
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn test_minio_sof_peek_slice_contract_v1() {
+    if skip_if_disabled("test_minio_sof_peek_slice_contract_v1") {
+        return;
+    }
+    let harness = make_prefix_backend_with_layout("sof-peek-v1", KeyspaceLayout::V1).await;
+    let runner = harness
+        .backend
+        .sof_runner()
+        .expect("S3 backend provides a SOF runner");
+    sof_peek::run_suite(
+        &harness.backend,
+        runner.clone(),
+        "minio-peek-v1",
+        sof_peek::PeekSuiteOptions {
+            tombstones_counted_in_bounds: true,
+            supports_compartment_filter: true,
+        },
+    )
+    .await;
+    sof_peek::run_g1_flatness_standin(&harness.backend, runner, "minio-peek-v1", 2_048).await;
+}
+
+#[cfg(feature = "R4")]
+#[tokio::test]
+async fn test_minio_sof_peek_slice_contract_v2() {
+    if skip_if_disabled("test_minio_sof_peek_slice_contract_v2") {
+        return;
+    }
+    let harness = make_prefix_backend_with_layout("sof-peek-v2", KeyspaceLayout::V2).await;
+    let runner = harness
+        .backend
+        .sof_runner()
+        .expect("S3 backend provides a SOF runner");
+    sof_peek::run_suite(
+        &harness.backend,
+        runner.clone(),
+        "minio-peek-v2",
+        sof_peek::PeekSuiteOptions {
+            tombstones_counted_in_bounds: true,
+            supports_compartment_filter: true,
+        },
+    )
+    .await;
+    sof_peek::run_g1_flatness_standin(&harness.backend, runner, "minio-peek-v2", 2_048).await;
+}
+
+#[cfg(all(feature = "R4", feature = "R5"))]
+#[tokio::test]
+async fn test_minio_sof_peek_slice_fhir_version_contract() {
+    if skip_if_disabled("test_minio_sof_peek_slice_fhir_version_contract") {
+        return;
+    }
+    for (scope, layout) in [
+        ("sof-peek-ver-v1", KeyspaceLayout::V1),
+        ("sof-peek-ver-v2", KeyspaceLayout::V2),
+    ] {
+        let harness = make_prefix_backend_with_layout(scope, layout).await;
+        let runner = harness
+            .backend
+            .sof_runner()
+            .expect("S3 backend provides a SOF runner");
+        sof_peek::run_fhir_version_slice_suite(&harness.backend, runner, scope).await;
+    }
 }
