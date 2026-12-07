@@ -2392,12 +2392,26 @@ impl crate::sof::in_process::ResourceScan for MongoResourceScan {
         ids: &[String],
         version: Option<FhirVersion>,
     ) -> Result<Vec<Value>, crate::core::sof_runner::SofError> {
+        self.read_resources_of_version_budgeted(tenant, resource_type, ids, version, None)
+            .await
+    }
+
+    async fn read_resources_of_version_budgeted(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        ids: &[String],
+        version: Option<FhirVersion>,
+        budget: Option<std::time::Duration>,
+    ) -> Result<Vec<Value>, crate::core::sof_runner::SofError> {
         use crate::core::sof_runner::SofError;
+        use crate::sof::mongodb::{is_mongo_timeout_error, remaining_mongo_budget};
 
         if ids.is_empty() {
             return Ok(Vec::new());
         }
 
+        let deadline = budget.map(|b| std::time::Instant::now() + b);
         let client = self
             .client
             .get_or_try_init(|| {
@@ -2419,19 +2433,29 @@ impl crate::sof::in_process::ResourceScan for MongoResourceScan {
         if let Some(version) = version {
             filter.insert("fhir_version", version.as_mime_param());
         }
-        let mut cursor = client
+        let collection = client
             .database(&self.config.database_name)
-            .collection::<Document>(MongoBackend::RESOURCES_COLLECTION)
-            .find(filter)
-            .await
-            .map_err(|e| SofError::Storage(e.to_string()))?;
+            .collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
+        let mut find_op = collection.find(filter);
+        if let Some(rem) = remaining_mongo_budget(deadline, "read_resources")? {
+            find_op = find_op.max_time(rem);
+        }
+        let mut cursor = find_op.await.map_err(|e| {
+            if is_mongo_timeout_error(&e) {
+                SofError::Timeout(format!("read_resources: {e}"))
+            } else {
+                SofError::Storage(e.to_string())
+            }
+        })?;
 
         let mut out = Vec::with_capacity(ids.len());
-        while cursor
-            .advance()
-            .await
-            .map_err(|e| SofError::Storage(e.to_string()))?
-        {
+        while cursor.advance().await.map_err(|e| {
+            if is_mongo_timeout_error(&e) {
+                SofError::Timeout(format!("read_resources cursor: {e}"))
+            } else {
+                SofError::Storage(e.to_string())
+            }
+        })? {
             let doc = cursor
                 .deserialize_current()
                 .map_err(|e| SofError::Storage(e.to_string()))?;
@@ -2469,7 +2493,16 @@ impl crate::sof::in_process::ResourceScan for MongoResourceScan {
             .database(&self.config.database_name)
             .collection::<Document>(MongoBackend::RESOURCES_COLLECTION);
 
-        mongo_peek_page_bound(&collection, tenant, resource_type, after, max, budget).await
+        mongo_peek_page_bound(
+            &collection,
+            tenant,
+            resource_type,
+            after,
+            max,
+            budget,
+            self.config.search_offloaded,
+        )
+        .await
     }
 
     async fn scan_range(
@@ -2483,7 +2516,8 @@ impl crate::sof::in_process::ResourceScan for MongoResourceScan {
     ) -> Result<crate::sof::in_process::ResourceStream, crate::core::sof_runner::SofError> {
         use crate::core::sof_runner::SofError;
         use crate::sof::mongodb::{
-            is_mongo_hint_rejected, is_mongo_timeout_error, remaining_mongo_budget,
+            initial_slice_hint, is_mongo_hint_rejected, is_mongo_timeout_error,
+            remaining_mongo_budget,
         };
         use futures::stream;
         use mongodb::options::Hint;
@@ -2519,7 +2553,7 @@ impl crate::sof::in_process::ResourceScan for MongoResourceScan {
             filter.insert("fhir_version", version.as_mime_param());
         }
 
-        let mut hint_name = super::schema::RESOURCES_LIVENESS_INDEX;
+        let mut hint_name = initial_slice_hint(self.config.search_offloaded);
         let cursor = loop {
             let mut op = collection
                 .find(filter.clone())

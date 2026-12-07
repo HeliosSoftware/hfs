@@ -108,6 +108,10 @@ struct MockState {
     list_count: u64,
     /// Every LIST call received, in order.
     recorded_lists: Vec<RecordedList>,
+    /// `(prefix, start_after, continuation_token)` for every
+    /// `list_common_prefixes_page_resuming` call so tests can verify
+    /// `start_after` and `continuation_token` are never combined.
+    recorded_delimited_cursors: Vec<(String, Option<String>, Option<String>)>,
     /// LIST calls on exactly these prefixes fail with the given error, simulating
     /// a permission or transport failure on one listing.
     failing_list_prefixes: HashMap<String, S3ClientError>,
@@ -224,6 +228,14 @@ impl MockS3Client {
     /// Every LIST call received so far, in order.
     fn recorded_lists(&self) -> Vec<RecordedList> {
         self.state.lock().unwrap().recorded_lists.clone()
+    }
+
+    fn recorded_delimited_cursors(&self) -> Vec<(String, Option<String>, Option<String>)> {
+        self.state
+            .lock()
+            .unwrap()
+            .recorded_delimited_cursors
+            .clone()
     }
 
     /// Makes every subsequent LIST call on exactly `prefix` fail with `error`.
@@ -644,26 +656,111 @@ impl S3Api for MockS3Client {
         start_after: Option<&str>,
         max_keys: Option<i32>,
     ) -> Result<DelimitedListPage, S3ClientError> {
+        self.list_common_prefixes_page_resuming(
+            bucket,
+            prefix,
+            delimiter,
+            start_after.map(super::client::DelimitedListCursor::StartAfter),
+            max_keys,
+        )
+        .await
+    }
+
+    async fn list_common_prefixes_page_resuming(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        delimiter: &str,
+        cursor: Option<super::client::DelimitedListCursor<'_>>,
+        max_keys: Option<i32>,
+    ) -> Result<DelimitedListPage, S3ClientError> {
+        use super::client::DelimitedListCursor;
+
+        let (start_after_arg, token_arg) = match cursor {
+            None => (None, None),
+            Some(DelimitedListCursor::StartAfter(sa)) => (Some(sa), None),
+            Some(DelimitedListCursor::ContinuationToken(tok)) => (None, Some(tok)),
+        };
+
         let mut state = self.state.lock().unwrap();
+        state.recorded_delimited_cursors.push((
+            prefix.to_string(),
+            start_after_arg.map(str::to_string),
+            token_arg.map(str::to_string),
+        ));
         Self::record_list(
             &mut state,
             RecordedList {
                 prefix: prefix.to_string(),
                 delimiter: Some(delimiter.to_string()),
-                start_after: start_after.map(str::to_string),
+                start_after: start_after_arg.map(str::to_string),
                 max_keys,
             },
         )?;
         if !state.buckets.contains(bucket) {
             return Err(S3ClientError::BucketNotFound(bucket.to_string()));
         }
+
+        // Emulate leading empty-but-truncated pages (as S3 can return over a
+        // run of delete markers on a versioned bucket) before serving real
+        // entries.
+        let empty_pages = state
+            .empty_truncated_pages
+            .get(prefix)
+            .copied()
+            .unwrap_or(0);
+        let effective_start_after: Option<String> = match (start_after_arg, token_arg) {
+            (sa, None) => {
+                if empty_pages > 0 {
+                    return Ok(DelimitedListPage {
+                        common_prefixes: Vec::new(),
+                        items: Vec::new(),
+                        is_truncated: true,
+                        next_continuation_token: Some(format!("empty-1|{}", sa.unwrap_or(""))),
+                    });
+                }
+                sa.map(str::to_string)
+            }
+            (None, Some(tok)) => {
+                if let Some(rest) = tok.strip_prefix("empty-") {
+                    let (n_str, orig_sa) = rest.split_once('|').expect("mock empty token");
+                    let served: usize = n_str.parse().expect("mock empty page count");
+                    if served < empty_pages {
+                        return Ok(DelimitedListPage {
+                            common_prefixes: Vec::new(),
+                            items: Vec::new(),
+                            is_truncated: true,
+                            next_continuation_token: Some(format!(
+                                "empty-{}|{orig_sa}",
+                                served + 1
+                            )),
+                        });
+                    }
+                    (!orig_sa.is_empty()).then(|| orig_sa.to_string())
+                } else if let Some(after) = tok.strip_prefix("after|") {
+                    Some(after.to_string())
+                } else {
+                    return Err(S3ClientError::Internal(format!(
+                        "unexpected mock continuation token: {tok}"
+                    )));
+                }
+            }
+            (Some(_), Some(_)) => {
+                return Err(S3ClientError::Internal(
+                    "start_after and continuation_token must never be combined".to_string(),
+                ));
+            }
+        };
+
         let mut keys: Vec<(&String, &MockObject)> = state
             .objects
             .iter()
             .filter(|((b, key), _)| {
                 b == bucket
                     && key.starts_with(prefix)
-                    && start_after.is_none_or(|after| key.as_str() > after)
+                    && effective_start_after
+                        .as_deref()
+                        .is_none_or(|after| key.as_str() > after)
             })
             .map(|((_, key), object)| (key, object))
             .collect();
@@ -694,6 +791,20 @@ impl S3Api for MockS3Client {
                     last_modified: Some(object.last_modified),
                     size: object.body.len() as i64,
                 }),
+            }
+        }
+        if page.is_truncated {
+            let last_entry = page
+                .common_prefixes
+                .last()
+                .map(String::as_str)
+                .max(page.items.last().map(|i| i.key.as_str()));
+            if let Some(last) = last_entry {
+                let resume = match last.strip_suffix('/') {
+                    Some(group) => format!("{group}0"),
+                    None => last.to_string(),
+                };
+                page.next_continuation_token = Some(format!("after|{resume}"));
             }
         }
         Ok(page)
@@ -10294,6 +10405,18 @@ mod scan_read_limit {
                 .list_common_prefixes_page(bucket, prefix, delimiter, start_after, max_keys)
                 .await
         }
+        async fn list_common_prefixes_page_resuming(
+            &self,
+            bucket: &str,
+            prefix: &str,
+            delimiter: &str,
+            cursor: Option<crate::backends::s3::client::DelimitedListCursor<'_>>,
+            max_keys: Option<i32>,
+        ) -> Result<DelimitedListPage, S3ClientError> {
+            self.inner
+                .list_common_prefixes_page_resuming(bucket, prefix, delimiter, cursor, max_keys)
+                .await
+        }
         async fn presign_get(
             &self,
             bucket: &str,
@@ -11063,6 +11186,96 @@ mod sof_peek_slices {
                 .map(Result::unwrap)
                 .collect();
             assert_eq!(rows.len(), 101, "{layout:?}: page 1 must satisfy limit+1");
+        }
+    }
+
+    /// F2: an empty-but-truncated delimited page (e.g. a run of delete markers
+    /// on a versioned bucket) must advance via `next_continuation_token`
+    /// without ever treating the page as exhaustion or combining `start_after`
+    /// with `continuation_token` — across `page_bound`, `scan_range`, and V2
+    /// shard discovery.
+    #[tokio::test]
+    async fn empty_truncated_delimited_pages_resume_with_continuation_token_v1_and_v2() {
+        use crate::backends::s3::keyspace::shard_segment;
+
+        for layout in [KeyspaceLayout::V1, KeyspaceLayout::V2] {
+            let mock = Arc::new(MockS3Client::with_buckets(&["test-bucket"]));
+            let backend = make_backend_for_layout(mock.clone(), layout);
+            let tenant = tenant("empty-page-tenant");
+
+            let ids = ["p-1", "p-2", "p-3", "p-4", "p-5"];
+            for id in ids {
+                backend
+                    .create(
+                        &tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": id, "gender": "female"}),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let type_prefix = "hfs/empty-page-tenant/resources/Patient/";
+            // Inject empty-but-truncated pages at the type prefix (covers V1
+            // resource dir listing AND V2 shard discovery), and for V2 also on
+            // the first patient's shard prefix.
+            mock.empty_truncated_pages_at(type_prefix, 2);
+            if layout == KeyspaceLayout::V2 {
+                let shard = shard_segment("p-1");
+                mock.empty_truncated_pages_at(&format!("{type_prefix}{shard}/"), 2);
+            }
+
+            let cursors_before = mock.recorded_delimited_cursors().len();
+
+            // Walk all pages with page_size = 2 via page_bound + scan_range.
+            let mut cursor = String::new();
+            let mut seen = Vec::new();
+            let mut total_counted = 0usize;
+            loop {
+                let bound = backend
+                    .page_bound(&tenant, "Patient", &cursor, 2, None)
+                    .await
+                    .unwrap();
+                let Some(through) = bound.through.clone() else {
+                    assert_eq!(bound.count, 0);
+                    assert!(!bound.has_more);
+                    break;
+                };
+                total_counted += bound.count;
+                let mut stream = backend
+                    .scan_range(&tenant, "Patient", None, &cursor, &through, None)
+                    .await
+                    .unwrap();
+                while let Some(item) = stream.next().await {
+                    let res = item.unwrap();
+                    seen.push(res["id"].as_str().unwrap().to_string());
+                }
+                if !bound.has_more {
+                    break;
+                }
+                cursor = through;
+            }
+
+            assert_eq!(total_counted, ids.len(), "{layout:?}");
+            seen.sort();
+            let expected: Vec<String> = ids.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(seen, expected, "{layout:?}");
+
+            // Verify continuation tokens were actually exercised and never
+            // combined with `start_after`.
+            let cursors = mock.recorded_delimited_cursors();
+            let slice_cursors = &cursors[cursors_before..];
+            assert!(
+                slice_cursors.iter().any(|(_, _, tok)| tok.is_some()),
+                "{layout:?}: expected continuation-token resume after empty truncated pages"
+            );
+            assert!(
+                slice_cursors
+                    .iter()
+                    .all(|(_, sa, tok)| !(sa.is_some() && tok.is_some())),
+                "{layout:?}: start_after and continuation_token must never be sent together: {slice_cursors:?}"
+            );
         }
     }
 }

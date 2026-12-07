@@ -158,6 +158,21 @@ pub trait ResourceScan: Send + Sync {
         }
     }
 
+    /// Like [`read_resources_of_version`](Self::read_resources_of_version),
+    /// carrying an optional time budget so backends with server-side timeouts
+    /// (such as MongoDB `maxTimeMS`) bound supporting Patient/Group lookups.
+    async fn read_resources_of_version_budgeted(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        ids: &[String],
+        version: Option<FhirVersion>,
+        _budget: Option<Duration>,
+    ) -> Result<Vec<Value>, SofError> {
+        self.read_resources_of_version(tenant, resource_type, ids, version)
+            .await
+    }
+
     /// Whether this scan supports bounded slice peeks via
     /// [`page_bound`](Self::page_bound) and [`scan_range`](Self::scan_range).
     ///
@@ -361,6 +376,19 @@ impl ResourceScan for JobScanCache {
     ) -> Result<Vec<Value>, SofError> {
         self.inner
             .read_resources_of_version(tenant, resource_type, ids, version)
+            .await
+    }
+
+    async fn read_resources_of_version_budgeted(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        ids: &[String],
+        version: Option<FhirVersion>,
+        budget: Option<Duration>,
+    ) -> Result<Vec<Value>, SofError> {
+        self.inner
+            .read_resources_of_version_budgeted(tenant, resource_type, ids, version, budget)
             .await
     }
 
@@ -645,13 +673,15 @@ impl SofRunner for InProcessSofRunner {
                 {
                     let ids = compartment_reference_ids(refs, supporting_type);
                     if !ids.is_empty() {
-                        let read_fut = self.scan.read_resources_of_version(
+                        let rem = remaining_budget(deadline, self.runner_name)?;
+                        let read_fut = self.scan.read_resources_of_version_budgeted(
                             tenant,
                             supporting_type,
                             &ids,
                             read_version,
+                            rem,
                         );
-                        let fetched = match remaining_budget(deadline, self.runner_name)? {
+                        let fetched = match rem {
                             Some(rem) => {
                                 tokio::time::timeout(rem, read_fut).await.map_err(|_| {
                                     SofError::Timeout(format!(
@@ -718,9 +748,13 @@ impl SofRunner for InProcessSofRunner {
             }
         };
 
+        // Keep aggregate repeat-node accounting uncapped for in-process runs
+        // (both full and sliced) so large corpora never regress against the
+        // pre-peek runner; RunLimits is installed solely for cancellation and
+        // deadline enforcement.
         let limits = Arc::new(match deadline {
-            Some(d) => RunLimits::with_deadline(d),
-            None => RunLimits::default(),
+            Some(d) => RunLimits::with_max_repeat_nodes_and_deadline(usize::MAX, d),
+            None => RunLimits::with_max_repeat_nodes(usize::MAX),
         });
         let cancel_notify = Arc::new(Notify::new());
         let timer = deadline.map(|d| {
@@ -2415,5 +2449,86 @@ mod tests {
             count_after_drop < 5,
             "expected scan to stop early, got {count_after_drop} yielded items"
         );
+    }
+
+    /// Regression test (F1): `InProcessSofRunner` must NOT impose the default
+    /// `MAX_REPEAT_NODES_PER_RUN` (1,000,000) aggregate cap on non-sliced (or
+    /// sliced) runs; `RunLimits` is installed only for cancellation/deadline.
+    #[tokio::test]
+    async fn repeat_view_exceeding_default_run_limits_node_cap_succeeds() {
+        struct RepeatingTemplateScan {
+            template: Value,
+            copies: usize,
+        }
+
+        #[async_trait]
+        impl ResourceScan for RepeatingTemplateScan {
+            async fn scan_resources(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+            ) -> Result<ResourceStream, SofError> {
+                let template = self.template.clone();
+                let copies = self.copies;
+                Ok(Box::pin(futures::stream::iter(
+                    (0..copies).map(move |_| Ok(template.clone())),
+                )))
+            }
+
+            async fn read_resources(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _ids: &[String],
+            ) -> Result<Vec<Value>, SofError> {
+                Ok(Vec::new())
+            }
+        }
+
+        // 101 resources x 10,000 repeat nodes = 1,010,000 > MAX_REPEAT_NODES_PER_RUN (1,000,000).
+        // Each resource stays within the per-traversal MAX_REPEAT_NODES (10,000)
+        // limit, and only the last item carries an `answer` so output stays at
+        // 101 rows while every item still charges `charge_repeat_node()`.
+        let per_resource = helios_sof::MAX_REPEAT_NODES;
+        let copies = (helios_sof::MAX_REPEAT_NODES_PER_RUN / per_resource) + 1;
+        assert!(copies * per_resource > helios_sof::MAX_REPEAT_NODES_PER_RUN);
+
+        let mut items = Vec::with_capacity(per_resource);
+        for _ in 0..(per_resource - 1) {
+            items.push(json!({"linkId": "x"}));
+        }
+        items.push(json!({"linkId": "last", "answer": [{"valueString": "ok"}]}));
+        let template = json!({
+            "resourceType": "QuestionnaireResponse",
+            "id": "qr",
+            "status": "completed",
+            "item": items,
+        });
+
+        let scan = Arc::new(RepeatingTemplateScan { template, copies });
+        let runner = InProcessSofRunner::new(scan, FhirVersion::R4, "test");
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "QuestionnaireResponse",
+            "status": "active",
+            "select": [{
+                "repeat": ["item"],
+                "select": [{
+                    "forEach": "answer",
+                    "column": [{"name": "v", "path": "valueString"}]
+                }]
+            }]
+        });
+
+        let rows: Vec<Value> = runner
+            .run_view(&tenant(), view, ViewFilters::default())
+            .await
+            .expect("stream opened")
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.expect("repeat view over >1M aggregate nodes must succeed"))
+            .collect();
+        assert_eq!(rows.len(), copies);
     }
 }

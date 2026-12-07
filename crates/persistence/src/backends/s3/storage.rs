@@ -3120,7 +3120,7 @@ impl crate::sof::in_process::ResourceScan for S3Backend {
         let probe_target = max.saturating_add(1);
         let mut collected: Vec<String> = Vec::with_capacity(probe_target.min(1024));
 
-        for (parent_prefix, mut start_after) in parents {
+        for (parent_prefix, mut cursor) in parents {
             loop {
                 let need = probe_target.saturating_sub(collected.len());
                 if need == 0 {
@@ -3128,11 +3128,11 @@ impl crate::sof::in_process::ResourceScan for S3Backend {
                 }
                 let max_keys = i32::try_from(need.min(1000)).unwrap_or(1000);
                 let page = s3_await_budget(
-                    self.client.list_common_prefixes_page(
+                    self.client.list_common_prefixes_page_resuming(
                         &location.bucket,
                         &parent_prefix,
                         "/",
-                        start_after.as_deref(),
+                        cursor.as_ref().map(OwnedDelimitedCursor::as_cursor),
                         Some(max_keys),
                     ),
                     deadline,
@@ -3153,9 +3153,9 @@ impl crate::sof::in_process::ResourceScan for S3Backend {
                 if collected.len() >= probe_target {
                     break;
                 }
-                match last_page_entry(&page).map(start_after_entry) {
-                    Some(next) if page.is_truncated => start_after = Some(next),
-                    _ => break,
+                match next_delimited_cursor(&page) {
+                    Some(next) => cursor = Some(next),
+                    None => break,
                 }
             }
             if collected.len() >= probe_target {
@@ -3201,7 +3201,7 @@ impl crate::sof::in_process::ResourceScan for S3Backend {
             .map_err(SofError::from_storage)?;
 
         let type_prefix = location.keyspace.resource_type_prefix(resource_type);
-        let parents: VecDeque<(String, Option<String>)> = self
+        let parents: VecDeque<(String, Option<OwnedDelimitedCursor>)> = self
             .slice_parent_prefixes(
                 &location.bucket,
                 &type_prefix,
@@ -3229,13 +3229,13 @@ impl crate::sof::in_process::ResourceScan for S3Backend {
             let after = after_owned.clone();
             let through = through_owned.clone();
             async move {
-                let (parent_prefix, start_after) = queue.pop_front()?;
+                let (parent_prefix, cursor) = queue.pop_front()?;
                 let page_res = s3_await_budget(
-                    backend.client.list_common_prefixes_page(
+                    backend.client.list_common_prefixes_page_resuming(
                         &bucket,
                         &parent_prefix,
                         "/",
-                        start_after.as_deref(),
+                        cursor.as_ref().map(OwnedDelimitedCursor::as_cursor),
                         Some(1000),
                     ),
                     deadline,
@@ -3270,9 +3270,7 @@ impl crate::sof::in_process::ResourceScan for S3Backend {
 
                 if passed_through {
                     queue.clear();
-                } else if page.is_truncated
-                    && let Some(next) = last_page_entry(&page).map(start_after_entry)
-                {
+                } else if let Some(next) = next_delimited_cursor(&page) {
                     queue.push_front((parent_prefix, Some(next)));
                 }
 
@@ -3345,6 +3343,42 @@ where
         .map_err(|_| crate::core::sof_runner::SofError::Timeout(format!("s3 {context} timed out")))
 }
 
+/// Owned cursor for resuming a delimited S3 listing without ever combining
+/// `StartAfter` and `ContinuationToken`.
+#[derive(Debug, Clone)]
+enum OwnedDelimitedCursor {
+    StartAfter(String),
+    ContinuationToken(String),
+}
+
+impl OwnedDelimitedCursor {
+    fn as_cursor(&self) -> super::client::DelimitedListCursor<'_> {
+        match self {
+            Self::StartAfter(after) => super::client::DelimitedListCursor::StartAfter(after),
+            Self::ContinuationToken(token) => {
+                super::client::DelimitedListCursor::ContinuationToken(token)
+            }
+        }
+    }
+}
+
+/// Computes the cursor for the next page of a truncated delimited listing.
+///
+/// Prefers `next_continuation_token` when S3 supplied one (which handles
+/// empty-but-truncated pages over delete markers cleanly and never combines
+/// `start_after` with `continuation_token`), falling back to
+/// `StartAfter(start_after_entry(last))` only when a truncated non-empty page
+/// carried no token.
+fn next_delimited_cursor(page: &super::client::DelimitedListPage) -> Option<OwnedDelimitedCursor> {
+    if !page.is_truncated {
+        return None;
+    }
+    if let Some(token) = &page.next_continuation_token {
+        return Some(OwnedDelimitedCursor::ContinuationToken(token.clone()));
+    }
+    last_page_entry(page).map(|last| OwnedDelimitedCursor::StartAfter(start_after_entry(last)))
+}
+
 /// Extracts the V2 shard prefix (`"{type_prefix}{h2}/"`) containing `cursor`,
 /// or `None` when `cursor` does not lie under `type_prefix`.
 fn v2_shard_prefix_of(type_prefix: &str, cursor: &str) -> Option<String> {
@@ -3354,12 +3388,13 @@ fn v2_shard_prefix_of(type_prefix: &str, cursor: &str) -> Option<String> {
 }
 
 impl S3Backend {
-    /// Returns the ordered `(parent_prefix, initial_start_after)` list to walk
+    /// Returns the ordered `(parent_prefix, initial_cursor)` list to walk
     /// when enumerating resource directories for a slice `(after, through]`.
     ///
     /// - For V1, the single parent is `type_prefix`.
     /// - For V2, active shard prefixes (`{type_prefix}{h2}/`, at most 256) are
-    ///   discovered in one delimited LIST and filtered to shards overlapping
+    ///   discovered in one delimited LIST (following any continuation tokens
+    ///   across empty-but-truncated pages) and filtered to shards overlapping
     ///   `(after, through]`.
     #[allow(clippy::too_many_arguments)]
     async fn slice_parent_prefixes(
@@ -3371,31 +3406,32 @@ impl S3Backend {
         through: Option<&str>,
         deadline: Option<std::time::Instant>,
         context: &str,
-    ) -> Result<Vec<(String, Option<String>)>, crate::core::sof_runner::SofError> {
+    ) -> Result<Vec<(String, Option<OwnedDelimitedCursor>)>, crate::core::sof_runner::SofError>
+    {
         use crate::core::sof_runner::SofError;
 
         match layout {
             KeyspaceLayout::V1 => {
-                let start_after = if after.is_empty() {
+                let init = if after.is_empty() {
                     None
                 } else {
-                    Some(start_after_entry(after))
+                    Some(OwnedDelimitedCursor::StartAfter(start_after_entry(after)))
                 };
-                Ok(vec![(type_prefix.to_string(), start_after)])
+                Ok(vec![(type_prefix.to_string(), init)])
             }
             KeyspaceLayout::V2 => {
                 // Discover active shards under `type_prefix` via delimited LIST.
                 // There are at most 256 hex shards (`00`..`ff`), so this finishes
-                // in a single LIST call in practice.
+                // in a single LIST call unless S3 returns empty truncated pages.
                 let mut shards = Vec::new();
-                let mut list_start: Option<String> = None;
+                let mut list_cursor: Option<OwnedDelimitedCursor> = None;
                 loop {
                     let page = s3_await_budget(
-                        self.client.list_common_prefixes_page(
+                        self.client.list_common_prefixes_page_resuming(
                             bucket,
                             type_prefix,
                             "/",
-                            list_start.as_deref(),
+                            list_cursor.as_ref().map(OwnedDelimitedCursor::as_cursor),
                             Some(1000),
                         ),
                         deadline,
@@ -3405,9 +3441,9 @@ impl S3Backend {
                     .map_err(|e| SofError::from_storage(self.map_client_error(e)))?;
 
                     shards.extend(page.common_prefixes.iter().cloned());
-                    match last_page_entry(&page).map(start_after_entry) {
-                        Some(next) if page.is_truncated => list_start = Some(next),
-                        _ => break,
+                    match next_delimited_cursor(&page) {
+                        Some(next) => list_cursor = Some(next),
+                        None => break,
                     }
                 }
 
@@ -3447,12 +3483,12 @@ impl S3Backend {
                     {
                         break;
                     }
-                    let init_start = if after_shard.as_deref() == Some(shard.as_str()) {
-                        Some(start_after_entry(after))
+                    let init_cursor = if after_shard.as_deref() == Some(shard.as_str()) {
+                        Some(OwnedDelimitedCursor::StartAfter(start_after_entry(after)))
                     } else {
                         None
                     };
-                    parents.push((shard, init_start));
+                    parents.push((shard, init_cursor));
                 }
                 Ok(parents)
             }

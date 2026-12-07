@@ -133,6 +133,9 @@ impl RunLimits {
 
     fn charge_repeat_node(&self) -> Result<(), SofError> {
         self.check_cancelled()?;
+        if self.max_repeat_nodes == usize::MAX {
+            return Ok(());
+        }
         let used = self.repeat_nodes.fetch_add(1, Ordering::Relaxed) + 1;
         if used > self.max_repeat_nodes {
             return Err(SofError::InvalidViewDefinition(format!(

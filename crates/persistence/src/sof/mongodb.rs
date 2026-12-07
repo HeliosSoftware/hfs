@@ -205,10 +205,22 @@ pub(crate) fn build_mongo_pipeline(
     pipeline
 }
 
+/// Chooses the initial index hint for MongoDB slice queries: the identity
+/// index when `search_offloaded` is enabled (because `idx_resources_live_id`
+/// is not created in that mode), else the covering liveness index (with
+/// automatic fallback to the identity index if the server rejects the hint).
+pub(crate) fn initial_slice_hint(search_offloaded: bool) -> &'static str {
+    if search_offloaded {
+        RESOURCES_IDENTITY_INDEX
+    } else {
+        RESOURCES_LIVENESS_INDEX
+    }
+}
+
 /// Computes the next [`PageBound`] for `resource_type` after `after` on
-/// MongoDB, hinting [`RESOURCES_LIVENESS_INDEX`] and falling back to
-/// [`RESOURCES_IDENTITY_INDEX`] when the liveness index is absent
-/// (`search_offloaded = true`).
+/// MongoDB, choosing the initial index hint from `search_offloaded` and
+/// falling back from [`RESOURCES_LIVENESS_INDEX`] to
+/// [`RESOURCES_IDENTITY_INDEX`] when the liveness index is absent.
 pub(crate) async fn mongo_peek_page_bound(
     collection: &Collection<Document>,
     tenant: &TenantContext,
@@ -216,6 +228,7 @@ pub(crate) async fn mongo_peek_page_bound(
     after: &str,
     max: usize,
     budget: Option<Duration>,
+    search_offloaded: bool,
 ) -> Result<PageBound, SofError> {
     let deadline = budget.map(|b| Instant::now() + b);
     let mut filter = doc! {
@@ -229,7 +242,7 @@ pub(crate) async fn mongo_peek_page_bound(
 
     let probe_limit = i64::try_from(max.saturating_add(1)).unwrap_or(i64::MAX);
 
-    let mut hint_name = RESOURCES_LIVENESS_INDEX;
+    let mut hint_name = initial_slice_hint(search_offloaded);
     let mut cursor = loop {
         let mut op = collection
             .find(filter.clone())
@@ -389,6 +402,7 @@ impl SofRunner for MongoInDbRunner {
             after,
             max,
             self.statement_timeout,
+            self.config.search_offloaded,
         )
         .await
     }
@@ -447,10 +461,11 @@ impl SofRunner for MongoInDbRunner {
 
         let batch_size = self.config.sof_cursor_batch_size;
         let statement_timeout = self.statement_timeout;
+        let search_offloaded = self.config.search_offloaded;
         let producer = tokio::spawn(async move {
             let mut batcher = RowBatcher::new(tx);
             let deadline = statement_timeout.map(|b| Instant::now() + b);
-            let mut hint_name = is_sliced.then_some(RESOURCES_LIVENESS_INDEX);
+            let mut hint_name = is_sliced.then(|| initial_slice_hint(search_offloaded));
             let mut cursor = loop {
                 let mut op = collection
                     .aggregate(pipeline.clone())
@@ -759,5 +774,13 @@ mod tests {
         let hint_err: mongodb::error::Error = mongodb::error::ErrorKind::Command(hint_cmd).into();
         assert!(is_mongo_hint_rejected(&hint_err));
         assert!(!is_mongo_timeout_error(&hint_err));
+    }
+
+    #[test]
+    fn initial_slice_hint_depends_on_search_offloaded() {
+        use super::*;
+
+        assert_eq!(initial_slice_hint(false), RESOURCES_LIVENESS_INDEX);
+        assert_eq!(initial_slice_hint(true), RESOURCES_IDENTITY_INDEX);
     }
 }
