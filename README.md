@@ -263,6 +263,7 @@ removes trailing slashes at startup. HFS does not derive this value from
 | `HFS_ENABLE_VERSIONING` | `true` | Enable ETag versioning |
 | `HFS_RETURN_GONE` | `true` | Return `410 Gone` for deleted resources (vs `404`) |
 | `HFS_REQUIRE_IF_MATCH` | `false` | Require `If-Match` header for updates |
+| `HFS_UPDATE_CREATE` | `true` | Whether a `PUT` may create a resource under the id the client chose (update as create): `true` (every resource type), `false` (none), `only:Patient,Group` (the listed types) or `except:Patient,Group` (every type but those). Where it is off, a `PUT` that finds no current resource to update answers `405 Method Not Allowed`, a deleted resource is not restored by a `PUT`, `/metadata` reports `updateCreate: false` for the type, and `POST` is the way to create it. Applies to `PUT [type]/[id]`, to a conditional `PUT` whose body names an id, and to `PUT` entries of batch and transaction Bundles; `$bulk-submit` loads keep the ids of their source |
 
 Request bodies may be sent compressed (`Content-Encoding: gzip`, `deflate`,
 `br`, or `zstd`); unsupported encodings are rejected with `415`. Responses are

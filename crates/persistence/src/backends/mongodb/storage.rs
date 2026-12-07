@@ -7283,6 +7283,10 @@ impl MongoBackend {
                                 status: entry_result.status,
                                 outcome: entry_result.outcome.clone().unwrap_or_default(),
                             });
+                        } else if let Some(refusal) =
+                            crate::core::update_create_refusal(idx, entry, &entry_result)
+                        {
+                            patch_error = Some(refusal);
                         }
                         error_info = Some((
                             idx,
@@ -7603,6 +7607,11 @@ impl MongoBackend {
                             )
                             .await?,
                         ),
+                        // Nothing matched, so this would create: refused
+                        // when the entry may only update (#3611).
+                        None if entry.update_only => {
+                            crate::core::update_create_refused_entry(&entry.url)
+                        }
                         None => {
                             BundleEntryResult::created(self.create_resource_in_bundle_transaction(
                                 index,
@@ -7648,6 +7657,15 @@ impl MongoBackend {
                         if let Some(failure) = bundle_if_match_gate(entry.if_match.as_deref(), None)
                         {
                             return Ok(failure);
+                        }
+
+                        // No current resource, so this would create or
+                        // restore: refused when the entry may only update
+                        // (#3611).
+                        if entry.update_only {
+                            return Ok(crate::core::update_create_refused_entry(&format!(
+                                "{resource_type}/{id}"
+                            )));
                         }
 
                         let mut resource_with_id = resource;

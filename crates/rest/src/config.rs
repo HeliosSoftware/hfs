@@ -325,6 +325,133 @@ impl FromStr for TenantRoutingMode {
     }
 }
 
+/// For which resource types a `PUT` may create (`HFS_UPDATE_CREATE`, #3611).
+///
+/// FHIR lets a server accept `PUT [type]/[id]` for an id that does not exist
+/// and create the resource under it ("update as create"), and lets it refuse
+/// with `405 Method Not Allowed` when it "does not allow client defined ids"
+/// (<https://hl7.org/fhir/R5/http.html#update>). This is the choice, per
+/// resource type. Where a type is not allowed, only the server assigns its
+/// ids: `POST` is the one way to create it through the REST API.
+///
+/// | value | a `PUT` may create |
+/// |---|---|
+/// | `true` (default) | every resource type |
+/// | `false` | no resource type |
+/// | `only:Type,Type` | the listed types |
+/// | `except:Type,Type` | every type but the listed ones |
+///
+/// It governs the update interaction wherever it is reached: `PUT [type]/[id]`,
+/// a conditional `PUT [type]?[criteria]` whose body carries an id, and the
+/// `PUT` entries of a batch or transaction Bundle. It does not govern loads
+/// that are not updates and carry their ids by design (`$bulk-submit`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateCreatePolicy {
+    /// A `PUT` may create a resource of any type.
+    #[default]
+    All,
+    /// A `PUT` never creates.
+    None,
+    /// A `PUT` may create a resource of these types only.
+    Only(std::collections::BTreeSet<String>),
+    /// A `PUT` may create a resource of every type but these.
+    Except(std::collections::BTreeSet<String>),
+}
+
+impl UpdateCreatePolicy {
+    /// Whether a `PUT` may create a resource of `resource_type`.
+    pub fn allows(&self, resource_type: &str) -> bool {
+        match self {
+            UpdateCreatePolicy::All => true,
+            UpdateCreatePolicy::None => false,
+            UpdateCreatePolicy::Only(types) => types.contains(resource_type),
+            UpdateCreatePolicy::Except(types) => !types.contains(resource_type),
+        }
+    }
+
+    /// Parses the type list of an `only:` or `except:` value.
+    ///
+    /// A name that is not a resource type of an enabled FHIR version is an
+    /// error rather than an entry that never matches: resource type names are
+    /// case-sensitive, and `except:patient` silently protecting nothing is the
+    /// opposite of what the operator asked for.
+    fn parse_types(form: &str, list: &str) -> Result<std::collections::BTreeSet<String>, String> {
+        let mut types = std::collections::BTreeSet::new();
+        for name in list
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let known = FhirVersion::enabled_versions().iter().any(|version| {
+                crate::fhir_types::is_valid_resource_type_for_version(name, *version)
+            });
+            if !known {
+                return Err(format!(
+                    "Invalid update-create policy: '{name}' is not a resource type of an \
+                     enabled FHIR version (names are case-sensitive, e.g. 'Patient')"
+                ));
+            }
+            types.insert(name.to_string());
+        }
+        if types.is_empty() {
+            return Err(format!(
+                "Invalid update-create policy: '{form}:' needs at least one resource type, \
+                 e.g. '{form}:Patient,Practitioner'"
+            ));
+        }
+        Ok(types)
+    }
+}
+
+impl fmt::Display for UpdateCreatePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let join = |types: &std::collections::BTreeSet<String>| {
+            types
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        match self {
+            UpdateCreatePolicy::All => write!(f, "true"),
+            UpdateCreatePolicy::None => write!(f, "false"),
+            UpdateCreatePolicy::Only(types) => write!(f, "only:{}", join(types)),
+            UpdateCreatePolicy::Except(types) => write!(f, "except:{}", join(types)),
+        }
+    }
+}
+
+impl FromStr for UpdateCreatePolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let value = s.trim();
+        match value.to_ascii_lowercase().as_str() {
+            "true" | "all" => return Ok(UpdateCreatePolicy::All),
+            "false" | "none" => return Ok(UpdateCreatePolicy::None),
+            _ => {}
+        }
+        // The keyword is case-insensitive like `true`/`false`; the type names
+        // after it are not.
+        let (form, list) = value.split_once(':').ok_or_else(|| {
+            format!(
+                "Invalid update-create policy '{s}'. Valid values: true, false, \
+                 only:<Type,...>, except:<Type,...>"
+            )
+        })?;
+        match form.trim().to_ascii_lowercase().as_str() {
+            "only" => Ok(UpdateCreatePolicy::Only(Self::parse_types("only", list)?)),
+            "except" => Ok(UpdateCreatePolicy::Except(Self::parse_types(
+                "except", list,
+            )?)),
+            _ => Err(format!(
+                "Invalid update-create policy '{s}'. Valid values: true, false, \
+                 only:<Type,...>, except:<Type,...>"
+            )),
+        }
+    }
+}
+
 /// Configuration for multi-tenant behavior.
 #[derive(Debug, Clone)]
 pub struct MultitenancyConfig {
@@ -1769,6 +1896,17 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_REQUIRE_IF_MATCH", default_value = "false")]
     pub require_if_match: bool,
 
+    /// For which resource types a `PUT` may create a resource (update as
+    /// create): `true` (every type, the default), `false` (none),
+    /// `only:Type,Type` or `except:Type,Type`.
+    ///
+    /// Where it is not allowed, a `PUT` that finds no current resource to
+    /// update answers `405 Method Not Allowed` and `/metadata` reports
+    /// `updateCreate: false` for the type, so only the server assigns ids.
+    /// See [`UpdateCreatePolicy`].
+    #[arg(long, env = "HFS_UPDATE_CREATE", default_value = "true")]
+    pub update_create: UpdateCreatePolicy,
+
     /// Default FHIR version for operations that need it before request parsing
     /// (e.g., tenant resolution, resource type detection).
     ///
@@ -2396,6 +2534,7 @@ impl fmt::Debug for ServerConfig {
             return_gone,
             enable_versioning,
             require_if_match,
+            update_create,
             default_fhir_version,
             data_dir,
             search_param_cache_ttl,
@@ -2491,6 +2630,7 @@ impl fmt::Debug for ServerConfig {
             .field("return_gone", return_gone)
             .field("enable_versioning", enable_versioning)
             .field("require_if_match", require_if_match)
+            .field("update_create", update_create)
             .field("default_fhir_version", default_fhir_version)
             .field("data_dir", data_dir)
             .field("search_param_cache_ttl", search_param_cache_ttl)
@@ -2749,6 +2889,7 @@ impl Default for ServerConfig {
             return_gone: true,
             enable_versioning: true,
             require_if_match: false,
+            update_create: UpdateCreatePolicy::All,
             default_fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_param_cache_ttl: 3600,
@@ -3145,6 +3286,7 @@ impl ServerConfig {
             return_gone: true,
             enable_versioning: true,
             require_if_match: false,
+            update_create: UpdateCreatePolicy::All,
             default_fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_param_cache_ttl: 3600,
@@ -3603,6 +3745,69 @@ mod tests {
             TenantRoutingMode::HeaderOnly
         );
         assert!("invalid".parse::<TenantRoutingMode>().is_err());
+    }
+
+    #[test]
+    fn update_create_policy_parses_every_form() {
+        let set = |types: &[&str]| types.iter().map(|t| t.to_string()).collect();
+        for all in ["true", "TRUE", "all", " true "] {
+            assert_eq!(all.parse(), Ok(UpdateCreatePolicy::All), "{all}");
+        }
+        for none in ["false", "False", "none"] {
+            assert_eq!(none.parse(), Ok(UpdateCreatePolicy::None), "{none}");
+        }
+        assert_eq!(
+            "only:Patient, Organization".parse(),
+            Ok(UpdateCreatePolicy::Only(set(&["Organization", "Patient"])))
+        );
+        assert_eq!(
+            "Except:Patient".parse(),
+            Ok(UpdateCreatePolicy::Except(set(&["Patient"])))
+        );
+    }
+
+    #[test]
+    fn update_create_policy_rejects_what_it_cannot_honour() {
+        // A misspelt or mis-cased type would otherwise be an entry that never
+        // matches, leaving the type the operator named unprotected.
+        for bad in [
+            "",
+            "yes",
+            "Patient",
+            "only:",
+            "except: ,",
+            "except:patient",
+            "only:Patient,NotAResource",
+            "unless:Patient",
+        ] {
+            assert!(bad.parse::<UpdateCreatePolicy>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn update_create_policy_allows_by_resource_type() {
+        let policy = |s: &str| s.parse::<UpdateCreatePolicy>().unwrap();
+        assert!(policy("true").allows("Patient"));
+        assert!(!policy("false").allows("Patient"));
+        assert!(policy("only:Patient").allows("Patient"));
+        assert!(!policy("only:Patient").allows("Observation"));
+        assert!(!policy("except:Patient").allows("Patient"));
+        assert!(policy("except:Patient").allows("Observation"));
+        assert!(ServerConfig::default().update_create.allows("Patient"));
+    }
+
+    #[test]
+    fn update_create_policy_display_round_trips() {
+        for value in [
+            "true",
+            "false",
+            "only:Organization,Patient",
+            "except:Patient",
+        ] {
+            let policy: UpdateCreatePolicy = value.parse().unwrap();
+            assert_eq!(policy.to_string(), value);
+            assert_eq!(policy.to_string().parse(), Ok(policy));
+        }
     }
 
     #[test]
