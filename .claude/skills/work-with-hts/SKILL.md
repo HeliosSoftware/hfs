@@ -56,6 +56,8 @@ When `HTS_BOOTSTRAP_DIR` points at a directory, HTS synchronizes recognized file
 | import bundle | POST | `/import` |
 | CRUD | GET/POST/PUT/DELETE | `/CodeSystem/:id`, `/ValueSet/:id`, `/ConceptMap/:id` |
 
+`ConceptMap/$closure` limits (fixed, no env var): at most 1000 `concept` parameters per request and 50,000 `target` entries per answer, otherwise 422 `too-costly`; at most 8 answers are built at once on either backend, a request waiting up to 5 s for a slot and then getting 503 with `Retry-After: 5` and an OperationOutcome `throttled` (`ClosureSlots` in `crates/hts/src/operations/closure.rs`, `AppState::with_closure_slots`). The answer is a typed `ClosureConceptMap` (`crates/hts/src/types.rs`) serialized straight into the response buffer, not a `serde_json::Value` tree.
+
 ## Quick Examples
 
 ```bash
