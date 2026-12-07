@@ -13,10 +13,13 @@
 //! otherwise park the handler in `send` for as long as it keeps the socket
 //! open while its notification queue fills.
 //!
-//! A bound stream ends when the bearer token that authorized the upgrade
-//! expires: the connection is closed with code 1008 and the reason
-//! `credential-expired`, and the client binds again with a current token.
-//! Without authentication there is no token and no such deadline.
+//! A bound stream has a deadline, fixed when it is bound: the sooner of the
+//! expiry of the bearer token that authorized the upgrade and the longest
+//! lifetime a stream may have (`HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS`,
+//! #3556). At the deadline the connection is closed with code 1008 and the
+//! reason `credential-expired` or `stream-lifetime-exceeded`, and the client
+//! binds again. Without authentication there is no token, and the longest
+//! lifetime alone is the deadline.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,9 +52,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// buffer that much per connection.
 const MAX_INCOMING_MESSAGE_BYTES: usize = 4 * 1024;
 
-/// How long the close frame for an oversized message or an expired credential
-/// may take to send. The peer may be bound and not reading, so the send must
-/// not wait on it.
+/// How long the close frame for an oversized message or a stream past its
+/// deadline may take to send. The peer may be bound and not reading, so the
+/// send must not wait on it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// WebSocket binding handler.
@@ -59,8 +62,9 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The client connects to `/ws/subscriptions/bind` and then sends
 /// `bind-with-token <binding-token>` as the first message.
 ///
-/// The stream lives no longer than the bearer token of the upgrade request:
-/// it is closed when that token expires.
+/// The stream lives no longer than the bearer token of the upgrade request
+/// or the longest lifetime a stream may have: it is closed at the sooner of
+/// the two.
 pub async fn ws_bind_handler<S>(
     State(state): State<AppState<S>>,
     tenant: TenantExtractor,
@@ -123,8 +127,9 @@ fn validate_binding_token_for_request(
 ///
 /// Waits for a `bind-with-token` message, sends a handshake notification,
 /// then streams events from the subscription engine until disconnect or until
-/// `credential_expires_at`, the expiry of the token that authorized the
-/// upgrade.
+/// the stream's deadline: the sooner of `credential_expires_at`, the expiry
+/// of the token that authorized the upgrade, and the engine's longest stream
+/// lifetime counted from the bind.
 async fn handle_ws_connection(
     mut socket: WebSocket,
     engine: Arc<helios_subscriptions::SubscriptionEngine>,
@@ -173,21 +178,27 @@ async fn handle_ws_connection(
         }
     };
 
-    if credential_expires_at.is_some_and(|expires_at| expires_at <= Utc::now()) {
+    let bound_at = Utc::now();
+    if credential_expires_at.is_some_and(|expires_at| expires_at <= bound_at) {
         warn!(
             subscription_id = %subscription_id,
             "WebSocket bind refused: the token that authorized the upgrade has expired"
         );
-        close_with_credential_expired(&mut socket).await;
+        close_at_deadline(&mut socket, StreamEnd::CredentialExpired).await;
         return;
     }
+    let deadline = stream_deadline(
+        bound_at,
+        credential_expires_at,
+        engine.ws_max_stream_lifetime(),
+    );
 
     // Register this client with the WebSocket manager. A bind past a client
     // limit is closed with a reason naming the limit it reached.
     let (client_id, mut rx) = match engine.ws_manager().register_client_until(
         &tenant_id,
         &subscription_id,
-        credential_expires_at,
+        Some(deadline.at),
     ) {
         Ok(client) => client,
         Err(refused) => {
@@ -230,21 +241,23 @@ async fn handle_ws_connection(
         }
     }
 
-    let credential_expired = credential_expiry(credential_expires_at);
-    tokio::pin!(credential_expired);
+    let deadline_reached = tokio::time::sleep(time_until(deadline.at));
+    tokio::pin!(deadline_reached);
 
     // Stream notifications. WebSocket is unidirectional (server → client),
     // but we monitor the socket for close frames / disconnects.
     loop {
         tokio::select! {
-            // The token that authorized the upgrade expired.
-            () = &mut credential_expired => {
+            // The token that authorized the upgrade expired, or the stream
+            // has lived as long as one may.
+            () = &mut deadline_reached => {
                 warn!(
                     client_id = %client_id,
                     subscription_id = %subscription_id,
-                    "The token that bound this WebSocket client expired; closing"
+                    reason = deadline.end.close_reason(),
+                    "This WebSocket client reached the deadline of its stream; closing"
                 );
-                close_with_credential_expired(&mut socket).await;
+                close_at_deadline(&mut socket, deadline.end).await;
                 break;
             }
             // Notification from the subscription engine.
@@ -373,12 +386,53 @@ fn time_until(expires_at: DateTime<Utc>) -> Duration {
     (expires_at - Utc::now()).to_std().unwrap_or(Duration::ZERO)
 }
 
-/// Completes when the credential that authorized a bind expires. Never
-/// completes for a bind without one.
-async fn credential_expiry(expires_at: Option<DateTime<Utc>>) {
-    match expires_at {
-        Some(expires_at) => tokio::time::sleep(time_until(expires_at)).await,
-        None => std::future::pending().await,
+/// Why a bound stream ends at its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamEnd {
+    /// The token that authorized the upgrade expired.
+    CredentialExpired,
+    /// The stream lived as long as one may.
+    LifetimeExceeded,
+}
+
+impl StreamEnd {
+    /// The reason sent in the `1008` close frame that ends the stream.
+    fn close_reason(self) -> &'static str {
+        match self {
+            Self::CredentialExpired => "credential-expired",
+            Self::LifetimeExceeded => "stream-lifetime-exceeded",
+        }
+    }
+}
+
+/// When a bound stream ends, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamDeadline {
+    at: DateTime<Utc>,
+    end: StreamEnd,
+}
+
+/// The deadline of a stream bound at `bound_at`: the sooner of
+/// `credential_expires_at` and `bound_at + max_lifetime`. A bind without a
+/// credential has the lifetime alone.
+fn stream_deadline(
+    bound_at: DateTime<Utc>,
+    credential_expires_at: Option<DateTime<Utc>>,
+    max_lifetime: Duration,
+) -> StreamDeadline {
+    let lifetime_ends_at = chrono::Duration::from_std(max_lifetime)
+        .ok()
+        .and_then(|lifetime| bound_at.checked_add_signed(lifetime))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    match credential_expires_at {
+        Some(expires_at) if expires_at <= lifetime_ends_at => StreamDeadline {
+            at: expires_at,
+            end: StreamEnd::CredentialExpired,
+        },
+        _ => StreamDeadline {
+            at: lifetime_ends_at,
+            end: StreamEnd::LifetimeExceeded,
+        },
     }
 }
 
@@ -439,13 +493,13 @@ async fn close_with_policy_violation(socket: &mut WebSocket, reason: &str) {
         .await;
 }
 
-/// Tells the peer its stream ended because the token that authorized it
-/// expired (close code 1008). The peer may not be reading, so the send is
-/// bounded by [`CLOSE_TIMEOUT`].
-async fn close_with_credential_expired(socket: &mut WebSocket) {
+/// Tells the peer why its stream ended at its deadline (close code 1008 and
+/// the reason of `end`). The peer may not be reading, so the send is bounded
+/// by [`CLOSE_TIMEOUT`].
+async fn close_at_deadline(socket: &mut WebSocket, end: StreamEnd) {
     let close = Message::Close(Some(CloseFrame {
         code: 1008,
-        reason: "credential-expired".into(),
+        reason: end.close_reason().into(),
     }));
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(close)).await;
 }
@@ -476,8 +530,8 @@ mod tests {
     use chrono::Utc;
 
     use super::{
-        BindingTokenRejection, credential_expiry, parse_bind_with_token_message, time_until,
-        validate_binding_token_for_request,
+        BindingTokenRejection, StreamDeadline, StreamEnd, parse_bind_with_token_message,
+        stream_deadline, time_until, validate_binding_token_for_request,
     };
 
     #[test]
@@ -490,25 +544,95 @@ mod tests {
         assert!(remaining > Duration::from_secs(50) && remaining <= Duration::from_secs(60));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn credential_expiry_completes_at_the_expiry_and_never_without_one() {
-        let in_a_minute = Some(Utc::now() + chrono::Duration::seconds(60));
-        assert!(
-            tokio::time::timeout(Duration::from_secs(30), credential_expiry(in_a_minute))
-                .await
-                .is_err(),
-            "the stream is still authorized half way to the expiry"
+    #[test]
+    fn a_token_that_outlives_the_longest_lifetime_ends_the_stream_at_that_lifetime() {
+        let bound_at = Utc::now();
+        assert_eq!(
+            stream_deadline(
+                bound_at,
+                Some(bound_at + chrono::Duration::hours(48)),
+                Duration::from_secs(86_400),
+            ),
+            StreamDeadline {
+                at: bound_at + chrono::Duration::hours(24),
+                end: StreamEnd::LifetimeExceeded,
+            }
         );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(61), credential_expiry(in_a_minute))
-                .await
-                .is_ok()
+        assert_eq!(
+            stream_deadline(
+                bound_at,
+                Some(bound_at + chrono::Duration::seconds(1)),
+                Duration::from_millis(250),
+            ),
+            StreamDeadline {
+                at: bound_at + chrono::Duration::milliseconds(250),
+                end: StreamEnd::LifetimeExceeded,
+            }
         );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(86_400), credential_expiry(None))
-                .await
-                .is_err(),
-            "a bind without a credential has no deadline"
+    }
+
+    #[test]
+    fn a_token_that_expires_within_the_longest_lifetime_ends_the_stream_at_its_expiry() {
+        let bound_at = Utc::now();
+        let expires_at = bound_at + chrono::Duration::minutes(5);
+        assert_eq!(
+            stream_deadline(bound_at, Some(expires_at), Duration::from_secs(86_400)),
+            StreamDeadline {
+                at: expires_at,
+                end: StreamEnd::CredentialExpired,
+            }
+        );
+        let at_the_lifetime = bound_at + chrono::Duration::hours(24);
+        assert_eq!(
+            stream_deadline(bound_at, Some(at_the_lifetime), Duration::from_secs(86_400)),
+            StreamDeadline {
+                at: at_the_lifetime,
+                end: StreamEnd::CredentialExpired,
+            }
+        );
+    }
+
+    #[test]
+    fn a_bind_without_a_credential_ends_at_the_longest_lifetime() {
+        let bound_at = Utc::now();
+        assert_eq!(
+            stream_deadline(bound_at, None, Duration::from_secs(86_400)),
+            StreamDeadline {
+                at: bound_at + chrono::Duration::hours(24),
+                end: StreamEnd::LifetimeExceeded,
+            }
+        );
+    }
+
+    #[test]
+    fn a_lifetime_past_the_calendar_still_gives_a_deadline() {
+        let bound_at = Utc::now();
+        let expires_at = bound_at + chrono::Duration::hours(1);
+        assert_eq!(
+            stream_deadline(bound_at, None, Duration::MAX),
+            StreamDeadline {
+                at: chrono::DateTime::<Utc>::MAX_UTC,
+                end: StreamEnd::LifetimeExceeded,
+            }
+        );
+        assert_eq!(
+            stream_deadline(bound_at, Some(expires_at), Duration::MAX),
+            StreamDeadline {
+                at: expires_at,
+                end: StreamEnd::CredentialExpired,
+            }
+        );
+    }
+
+    #[test]
+    fn each_stream_end_has_a_close_reason_of_its_own() {
+        assert_eq!(
+            StreamEnd::CredentialExpired.close_reason(),
+            "credential-expired"
+        );
+        assert_eq!(
+            StreamEnd::LifetimeExceeded.close_reason(),
+            "stream-lifetime-exceeded"
         );
     }
 
