@@ -82,10 +82,12 @@ may soft-delete a Patient (`system/Patient.d`) must not thereby be able to
 obliterate it, and a token that may write resources must not be able to rebuild
 the search index.
 
-The auth middleware's `extract_operation` returns `None` for `$purge`,
-`$reindex`, and `$reindex-status` so their handlers can enforce the above — it
-would otherwise classify `POST /Patient/$purge` as a *Create* on Patient. That
-deferral list is a **narrow allowlist** (`HANDLER_AUTHORIZED_OPS` in
-`crates/rest/src/middleware/auth.rs`), not a blanket rule for `$`-paths:
+The `$purge`, `$reindex`, and `$reindex-status` routes are declared
+handler-authorized in `crates/rest/src/routing/requirements.rs`, so the auth
+middleware runs no scope check for them and their handlers enforce the above —
+`POST /Patient/$purge` would otherwise be checked as a *Create* on Patient.
+That table declares what every FHIR route requires, and the router refuses to
+register a route it does not declare. Handler-authorized is a **per-route
+declaration**, not a blanket rule for `$`-paths:
 SQL-on-FHIR operations have no handler-level scope check, so exempting every
 `$`-path from middleware classification would leave them entirely unauthorized.
