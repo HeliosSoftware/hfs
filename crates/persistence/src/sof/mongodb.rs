@@ -35,6 +35,15 @@ use crate::core::sof_runner::{
 use crate::tenant::TenantContext;
 
 use super::compiler::compile_view_definition_mongo;
+use super::emit::repeat_limit_refusal;
+
+/// A failure of the running pipeline under `context`: the
+/// [`SofError::InvalidViewDefinition`] of a `repeat` traversal refused at a
+/// limit, else a [`SofError::Backend`].
+fn pipeline_error(context: &str, e: mongodb::error::Error) -> SofError {
+    let text = e.to_string();
+    repeat_limit_refusal(&text).unwrap_or_else(|| SofError::Backend(format!("{context}: {text}")))
+}
 
 /// SQL-on-FHIR runner that compiles ViewDefinitions to MongoDB aggregation
 /// pipelines.
@@ -177,9 +186,7 @@ impl SofRunner for MongoInDbRunner {
             {
                 Ok(c) => c,
                 Err(e) => {
-                    batcher
-                        .error(SofError::Backend(format!("aggregate failed: {e}")))
-                        .await;
+                    batcher.error(pipeline_error("aggregate failed", e)).await;
                     return;
                 }
             };
@@ -209,9 +216,7 @@ impl SofRunner for MongoInDbRunner {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(e) => {
-                        batcher
-                            .error(SofError::Backend(format!("cursor advance: {e}")))
-                            .await;
+                        batcher.error(pipeline_error("cursor advance", e)).await;
                         return;
                     }
                 }

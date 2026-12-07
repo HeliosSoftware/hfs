@@ -1,0 +1,215 @@
+//! A flood of failed authentications from one peer writes a bounded number of
+//! AuditEvents (#2715): the first few are recorded in full, the rest are
+//! answered `401` without a sink write. Another peer keeps its own budget, and
+//! a successful request from the flooding peer is still audited.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum_test::TestServer;
+use helios_audit::{AuditSink, ExclusionFilter};
+use helios_auth::{AuthConfig, AuthError, AuthProvider, Principal, ScopeSet};
+use helios_fhir::r4::AuditEvent;
+use helios_persistence::backends::sqlite::SqliteBackend;
+use helios_rest::{AuthMiddlewareState, ServerConfig};
+
+const GOOD_TOKEN: &str = "good-token";
+
+/// Failures from one peer recorded in full per window; the middleware's
+/// `FAILED_AUTH_REPORTED_PER_WINDOW`.
+const REPORTED_PER_WINDOW: usize = 10;
+
+const AUTHORIZATION: HeaderName = HeaderName::from_static("authorization");
+
+#[derive(Clone, Default)]
+struct CollectorSink {
+    events: Arc<Mutex<Vec<AuditEvent>>>,
+}
+
+#[async_trait]
+impl AuditSink for CollectorSink {
+    async fn record(&self, event: AuditEvent) {
+        self.events.lock().expect("collector poisoned").push(event);
+    }
+    async fn flush(&self) {}
+    fn name(&self) -> &str {
+        "collector"
+    }
+}
+
+impl CollectorSink {
+    /// How many recorded events carry `outcome`.
+    fn with_outcome(&self, outcome: &str) -> usize {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .filter(|e| e["outcome"] == outcome)
+            .count()
+    }
+}
+
+/// Accepts one bearer and refuses every other.
+struct StubProvider;
+
+#[async_trait]
+impl AuthProvider for StubProvider {
+    async fn authenticate(&self, authorization_header: &str) -> Result<Principal, AuthError> {
+        if authorization_header != format!("Bearer {GOOD_TOKEN}") {
+            return Err(AuthError::InvalidSignature);
+        }
+        Ok(Principal {
+            subject: "demo-sub".to_string(),
+            issuer: "https://idp.example.com".to_string(),
+            scopes: ScopeSet::parse("user/*.cruds"),
+            expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            ..Default::default()
+        })
+    }
+
+    fn name(&self) -> &str {
+        "stub"
+    }
+}
+
+/// A server whose every request arrives from `peer`, and its collecting sink.
+fn server(peer: &str) -> (TestServer, CollectorSink) {
+    let backend = SqliteBackend::in_memory().expect("in-memory sqlite");
+    backend.init_schema().expect("init schema");
+    let sink = CollectorSink::default();
+    let auth = Arc::new(AuthMiddlewareState {
+        provider: Arc::new(StubProvider),
+        config: Arc::new(AuthConfig::default()),
+        audit_sink: Arc::new(sink.clone()),
+        audit_source_observer: "Device/test".to_string(),
+        audit_exclusion_filter: ExclusionFilter::new(vec![]),
+        tenant_url_routing: false,
+        sessions: None,
+        public_base_url: "http://localhost:8080".to_string(),
+    });
+    let peer: SocketAddr = peer.parse().expect("peer address");
+    let app = helios_rest::create_app_with_auth(
+        backend,
+        ServerConfig::for_testing(),
+        AuthConfig::default(),
+        Some(auth),
+        None,
+    )
+    .layer(axum::Extension(ConnectInfo(peer)));
+    (TestServer::new(app).expect("test server"), sink)
+}
+
+fn bearer(token: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!("Bearer {token}")).unwrap()
+}
+
+#[tokio::test]
+async fn a_flood_of_bad_bearers_writes_a_bounded_number_of_audit_events() {
+    let (server, sink) = server("203.0.113.10:40000");
+
+    for i in 0..300 {
+        let response = server
+            .get("/Patient")
+            .add_header(AUTHORIZATION, bearer(&format!("garbage-{i}")))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    assert_eq!(sink.with_outcome("8"), REPORTED_PER_WINDOW);
+}
+
+#[tokio::test]
+async fn a_flood_without_a_bearer_writes_a_bounded_number_of_audit_events() {
+    let (server, sink) = server("203.0.113.11:40000");
+
+    for _ in 0..300 {
+        let response = server.get("/Patient").await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    assert_eq!(sink.with_outcome("8"), REPORTED_PER_WINDOW);
+}
+
+#[tokio::test]
+async fn bad_and_missing_bearers_from_one_peer_share_a_budget() {
+    let (server, sink) = server("203.0.113.12:40000");
+
+    for i in 0..100 {
+        let request = server.get("/Patient");
+        let response = if i % 2 == 0 {
+            request.add_header(AUTHORIZATION, bearer("garbage")).await
+        } else {
+            request.await
+        };
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    assert_eq!(sink.with_outcome("8"), REPORTED_PER_WINDOW);
+}
+
+#[tokio::test]
+async fn a_few_failures_are_each_audited() {
+    let (server, sink) = server("203.0.113.13:40000");
+
+    for _ in 0..3 {
+        let response = server
+            .get("/Patient")
+            .add_header(AUTHORIZATION, bearer("garbage"))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    assert_eq!(sink.with_outcome("8"), 3);
+}
+
+#[tokio::test]
+async fn another_peer_keeps_its_own_budget() {
+    let (flooding, flooding_sink) = server("203.0.113.14:40000");
+    for _ in 0..100 {
+        let response = flooding
+            .get("/Patient")
+            .add_header(AUTHORIZATION, bearer("garbage"))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(flooding_sink.with_outcome("8"), REPORTED_PER_WINDOW);
+
+    let (other, other_sink) = server("203.0.113.15:40000");
+    let response = other
+        .get("/Patient")
+        .add_header(AUTHORIZATION, bearer("garbage"))
+        .await;
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    assert_eq!(other_sink.with_outcome("8"), 1);
+}
+
+#[tokio::test]
+async fn a_valid_bearer_from_a_flooding_peer_is_still_admitted_and_audited() {
+    let (server, sink) = server("203.0.113.16:40000");
+    for _ in 0..100 {
+        let response = server
+            .get("/Patient")
+            .add_header(AUTHORIZATION, bearer("garbage"))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(sink.with_outcome("8"), REPORTED_PER_WINDOW);
+    assert_eq!(sink.with_outcome("0"), 0);
+
+    let response = server
+        .get("/Patient")
+        .add_header(AUTHORIZATION, bearer(GOOD_TOKEN))
+        .await;
+    assert_eq!(
+        response.status_code(),
+        StatusCode::OK,
+        "{}",
+        response.text()
+    );
+    assert!(sink.with_outcome("0") >= 1);
+    assert_eq!(sink.with_outcome("8"), REPORTED_PER_WINDOW);
+}
