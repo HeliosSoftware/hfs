@@ -16948,8 +16948,22 @@ mod bulk_submit {
         backend.complete_submission(&tenant, &id).await.unwrap();
         assert_eq!(
             backend.count_active_submissions(&tenant).await.unwrap(),
+            1,
+            "a completed submission keeps its slot while its manifest is still queued"
+        );
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+            .await
+            .unwrap()
+            .expect("the seeded manifest is claimable");
+        backend
+            .fail_manifest(&lease, "worker gave up")
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.count_active_submissions(&tenant).await.unwrap(),
             0,
-            "a completed submission must free its slot"
+            "a completed submission with no manifest left to run must free its slot"
         );
 
         // A zero TTL expires every submission older than the scan instant; a

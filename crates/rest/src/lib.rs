@@ -763,6 +763,7 @@ where
             let max_concurrency = Some(config.export_max_concurrency);
             let shard_rows = Some(config.export_shard_rows);
             let max_jobs_per_tenant = config.export_max_jobs_per_tenant;
+            let max_jobs_anonymous = config.export_max_jobs_anonymous;
             let max_running_per_tenant = config.effective_export_max_running_jobs_per_tenant();
             let view_timeout = config.export_view_timeout();
             // Reaper that reclaims finished jobs' output after the TTL. The
@@ -823,6 +824,7 @@ where
                         cleanup,
                     )
                     .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_jobs_anonymous(max_jobs_anonymous)
                     .with_max_running_jobs_per_tenant(max_running_per_tenant)
                     .with_view_timeout(view_timeout),
                 )
@@ -838,6 +840,7 @@ where
                         cleanup,
                     )
                     .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_jobs_anonymous(max_jobs_anonymous)
                     .with_max_running_jobs_per_tenant(max_running_per_tenant)
                     .with_view_timeout(view_timeout),
                 )
@@ -862,11 +865,13 @@ where
                         cleanup,
                     )
                     .with_max_jobs_per_tenant(max_jobs_per_tenant)
+                    .with_max_jobs_anonymous(max_jobs_anonymous)
                     .with_max_running_jobs_per_tenant(max_running_per_tenant)
                     .with_view_timeout(view_timeout),
                 )
             }
         };
+        crate::export::register_tenant_purge_controller(&controller);
         state = state.with_export_controller(controller);
     }
 
@@ -899,9 +904,27 @@ where
                     .map(|(settings, is_explicit)| (Some(settings), !is_explicit))
                     .unwrap_or((None, false));
             let mut supported = vec!["rest-hook".to_string(), "websocket".to_string()];
-            if smtp.is_some() {
+            if let Some(settings) = &smtp {
                 supported.push("email".to_string());
                 info!("Email subscription channel ENABLED");
+                let domains = &settings.allowed_recipient_domains;
+                if domains.is_empty() {
+                    warn!(
+                        "HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS names no domain, so every email Subscription is refused; list the domains the email channel may send to"
+                    );
+                } else if domains
+                    .iter()
+                    .any(|d| d == helios_subscriptions::config::ANY_RECIPIENT_DOMAIN)
+                {
+                    warn!(
+                        "HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS contains *: whoever may write a Subscription can have this server's SMTP relay mail any address"
+                    );
+                } else {
+                    info!(
+                        domains = ?domains,
+                        "Email subscription recipients are limited to these domains"
+                    );
+                }
             }
             // A credential for messaging receivers alone, so they need not be
             // handed the one the server's own self-calls use.
@@ -1510,6 +1533,15 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
         env_value::EXPECTED_U64,
     )
     .unwrap_or(30);
+    let allowed_recipient_domains =
+        std::env::var("HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS")
+            .map(|v| {
+                v.split(',')
+                    .map(|domain| domain.trim().to_ascii_lowercase())
+                    .filter(|domain| !domain.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
     Some(SmtpSettings {
         host,
@@ -1521,6 +1553,7 @@ fn build_smtp_settings_from_env() -> Option<helios_subscriptions::config::SmtpSe
         allow_from_override,
         default_subject,
         timeout_secs,
+        allowed_recipient_domains,
     })
 }
 

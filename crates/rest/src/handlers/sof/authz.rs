@@ -26,6 +26,7 @@
 use std::borrow::Cow;
 
 use helios_audit::{AuditAction, AuditEventBuilder};
+use helios_auth::scope::{ResourceTypeSpec, ScopeContext, SmartPermissions};
 use helios_auth::{AccessScope, FhirOperation, Principal, SmartScopePolicy};
 use helios_persistence::core::sof_runner::ResolveGrant;
 use helios_persistence::tenant::TenantContext;
@@ -36,6 +37,7 @@ use super::graph::{DependencyOrigin, GraphPlan, PlanNode};
 use super::subject::{ResolvedSubject, SubjectSource};
 use crate::audit::AttributeToPrincipal;
 use crate::error::RestError;
+use crate::export::controller::ExportWork;
 use crate::state::AppState;
 
 /// The resource type a ViewDefinition reads, when it names one.
@@ -52,6 +54,64 @@ pub(super) fn plan_resource_types(plan: &GraphPlan) -> impl Iterator<Item = &str
         PlanNode::Terminology { relation, .. } => Some(relation.kind.as_str()),
         PlanNode::SqlView { .. } => None,
     })
+}
+
+impl ExportWork {
+    /// The resource types this job's subjects read, sorted and without
+    /// repeats: the `resource` of every ViewDefinition subject, and what
+    /// [`plan_resource_types`] names for every Library subject's plan.
+    pub(crate) fn read_resource_types(&self) -> Vec<String> {
+        let mut types: Vec<String> = self
+            .views
+            .iter()
+            .filter_map(|named| view_resource_type(&named.view))
+            .chain(
+                self.queries
+                    .iter()
+                    .flat_map(|query| plan_resource_types(&query.plan)),
+            )
+            .map(str::to_string)
+            .collect();
+        types.sort_unstable();
+        types.dedup();
+        types
+    }
+}
+
+/// Requires, of whoever reads the output of a finished `$sql-export` job,
+/// the grant its kick-off required: an unrestricted Search grant on every
+/// resource type in `read_types`, the types the job's subjects read. A job
+/// that recorded no types (`None`) is readable only with a wildcard-type
+/// Search scope outside `patient/`. With authentication disabled there is no
+/// principal and nothing to check.
+pub(super) fn check_job_output_scopes(
+    principal: Option<&Principal>,
+    read_types: Option<&[String]>,
+) -> Result<(), RestError> {
+    let Some(principal) = principal else {
+        return Ok(());
+    };
+    let Some(read_types) = read_types else {
+        let reads_every_type = principal.scopes.scopes().iter().any(|s| {
+            s.resource_type == ResourceTypeSpec::Wildcard
+                && s.context != ScopeContext::Patient
+                && s.permissions.contains(SmartPermissions::SEARCH)
+        });
+        return if reads_every_type {
+            Ok(())
+        } else {
+            Err(RestError::Forbidden {
+                message: "this $sql-export job did not record the resource types it read; \
+                          its output needs a wildcard-type search scope outside patient/"
+                    .to_string(),
+            })
+        };
+    };
+    check_read_scopes(
+        Some(principal),
+        "$sql-export",
+        read_types.iter().map(String::as_str),
+    )
 }
 
 /// The resource types a terminology dependency may turn out to be.
@@ -349,6 +409,68 @@ mod tests {
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn job_output_needs_the_grant_the_kick_off_needed() {
+        let types = vec!["Observation".to_string(), "Patient".to_string()];
+        let types = Some(types.as_slice());
+        assert!(check_job_output_scopes(None, types).is_ok());
+        assert!(check_job_output_scopes(None, None).is_ok());
+        for scopes in ["user/Observation.rs user/Patient.rs", "system/*.rs"] {
+            assert!(
+                check_job_output_scopes(Some(&principal(scopes)), types).is_ok(),
+                "{scopes}"
+            );
+        }
+        for scopes in [
+            "user/Patient.rs",
+            "user/Observation.rs",
+            "patient/*.rs",
+            "user/Observation.c user/Patient.rs",
+            "openid",
+        ] {
+            let err = check_job_output_scopes(Some(&principal(scopes)), types).unwrap_err();
+            assert!(matches!(err, RestError::Forbidden { .. }), "{scopes}");
+        }
+    }
+
+    #[test]
+    fn job_output_without_recorded_types_needs_a_wildcard_search_scope() {
+        for scopes in ["user/*.rs", "system/*.s"] {
+            assert!(
+                check_job_output_scopes(Some(&principal(scopes)), None).is_ok(),
+                "{scopes}"
+            );
+        }
+        for scopes in ["user/Observation.rs", "patient/*.rs", "user/*.c", "openid"] {
+            assert!(
+                check_job_output_scopes(Some(&principal(scopes)), None).is_err(),
+                "{scopes}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_export_job_reads_the_types_of_its_views() {
+        let work = ExportWork {
+            views: vec![
+                crate::export::controller::NamedView {
+                    name: "b".to_string(),
+                    view: json!({"resourceType": "ViewDefinition", "resource": "Patient"}),
+                },
+                crate::export::controller::NamedView {
+                    name: "a".to_string(),
+                    view: json!({"resourceType": "ViewDefinition", "resource": "Observation"}),
+                },
+                crate::export::controller::NamedView {
+                    name: "c".to_string(),
+                    view: json!({"resourceType": "ViewDefinition", "resource": "Patient"}),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(work.read_resource_types(), ["Observation", "Patient"]);
     }
 
     #[test]

@@ -1817,6 +1817,11 @@ fn mount_ui(
         moving_secs: u32::try_from(config.dashboard_refresh_secs).unwrap_or(u32::MAX),
         settled_secs: u32::try_from(config.dashboard_idle_refresh_secs).unwrap_or(u32::MAX),
     });
+    // A tenant purge from the web UI also removes the tenant's SQL-on-FHIR
+    // export jobs and their output, held by the controller the app built.
+    helios_ui::register_tenant_purge_hook(Arc::new(|tenant: &str| {
+        helios_rest::export::purge_tenant_export_jobs(tenant).map_err(|e| e.to_string())
+    }));
     helios_ui::set_request_timeout(std::time::Duration::from_secs(config.request_timeout));
     helios_ui::mount_with_body_limit_and_tenant_routing(
         app,
@@ -1923,6 +1928,7 @@ async fn init_auth_with_audit(
         issuer = ?auth_config.expected_issuer,
         audience = ?auth_config.expected_audience,
         tenant_claim = %auth_config.tenant_claim,
+        require_tenant_claim = auth_config.require_tenant_claim,
         "Authentication ENABLED"
     );
 
@@ -3658,9 +3664,14 @@ async fn build_bulk_submit(
         .with_read_timeout(std::time::Duration::from_secs(cfg.fetch_read_timeout_secs))
         .with_decryption_keys(decryption_keys)
         .with_body_limits(cfg.max_manifest_bytes, cfg.max_encrypted_file_bytes)
+        .with_encrypted_memory_budget(cfg.effective_encrypted_memory_budget_bytes())
         .with_encrypted_file_fetch_timeout(std::time::Duration::from_secs(
             cfg.encrypted_file_fetch_timeout_secs,
         ))
+        .with_min_stream_rate(
+            cfg.min_stream_bytes_per_sec,
+            std::time::Duration::from_secs(cfg.min_stream_window_secs),
+        )
         .with_trusted_providers(trusted_providers),
     );
 
@@ -3743,6 +3754,7 @@ fn spawn_submit_workers(
     let manifest_fetch_timeout = std::time::Duration::from_secs(cfg.manifest_fetch_timeout_secs);
     let sizing_timeout = std::time::Duration::from_secs(cfg.sizing_timeout_secs);
     let max_attempts = cfg.max_attempts;
+    let failed_fetch_budget = std::time::Duration::from_secs(cfg.failed_fetch_budget_secs);
     let max_line_bytes = cfg.max_line_bytes;
     // Batches of one file written concurrently; the engine caps it (SQLite
     // keeps one, PostgreSQL half its pool), and the stream driver keeps the
@@ -3830,6 +3842,7 @@ fn spawn_submit_workers(
                     .with_manifest_fetch_timeout(manifest_fetch_timeout)
                     .with_sizing_timeout(sizing_timeout)
                     .with_max_attempts(max_attempts)
+                    .with_failed_fetch_budget(failed_fetch_budget)
                     .with_batch_writers(batch_writers)
                     .with_max_line_bytes(max_line_bytes)
                     .with_skip_unchanged(skip_unchanged)
