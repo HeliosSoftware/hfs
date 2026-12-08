@@ -347,6 +347,45 @@ async fn assert_barrier_plan_guarantees(tag: &str) {
     let stmt = client.prepare(&wrapped).await.expect("prepare SELECT *");
     let col_names: Vec<&str> = stmt.columns().iter().map(|c| c.name()).collect();
     assert_eq!(col_names, vec!["id", "subject_ref", "category_code"]);
+
+    // 5. Top-level `forEach` over `r.data` must not wrap `jsonb_array_elements`
+    //    in a 0%-hit-rate `Memoize` keyed on the detoasted resource JSONB.
+    let foreach_view = json!({
+        "resourceType": "ViewDefinition",
+        "status": "active",
+        "resource": "Observation",
+        "select": [{
+            "column": [
+                { "name": "id", "path": "id", "type": "string" },
+                { "name": "subject_ref", "path": "subject.reference", "type": "string" }
+            ],
+            "select": [{
+                "forEach": "category",
+                "column": [
+                    { "name": "cat_code", "path": "coding.first().code", "type": "code" }
+                ]
+            }]
+        }]
+    });
+    let foreach_plan = explain_composed(
+        &mut client,
+        vec![NativeRelation {
+            name: "__sof_node_0".to_string(),
+            display: "obs_cats".to_string(),
+            labels: vec!["obs_cats".to_string()],
+            source: NativeRelationSource::View(foreach_view),
+            slice: None,
+        }],
+        "SELECT count(*), count(cat_code) FROM obs_cats",
+    )
+    .await;
+    let memoize = find_node(&foreach_plan, &|n| {
+        n.get("Node Type").and_then(Value::as_str) == Some("Memoize")
+    });
+    assert!(
+        memoize.is_none(),
+        "PG {tag}: unexpected Memoize on root forEach over r.data\n{foreach_plan}"
+    );
 }
 
 #[tokio::test]

@@ -1744,7 +1744,7 @@ fn push_lateral_unnest(
     } else {
         // PostgreSQL — `jsonb_array_elements(<json_value>)` over the
         // JSON-valued navigation (note: must use `->`, not `->>`).
-        let source_sql = emit_pg_unnest_source_with_id(source, frame.resource_id_col)?;
+        let source_sql = emit_pg_unnest_source_with_id_pin(source, frame.resource_id_col, true)?;
         let unnest = dialect.unnest_array(&source_sql);
         let on = match &extra_on {
             Some(f) => format!("TRUE AND {f}"),
@@ -2909,6 +2909,14 @@ fn emit_pg_unnest_source_with_id(
     source: &SqlExpr,
     resource_id_col: &'static str,
 ) -> Result<String, SofError> {
+    emit_pg_unnest_source_with_id_pin(source, resource_id_col, false)
+}
+
+fn emit_pg_unnest_source_with_id_pin(
+    source: &SqlExpr,
+    resource_id_col: &'static str,
+    pin_root_id: bool,
+) -> Result<String, SofError> {
     let id_fallback;
     let source = match source {
         SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
@@ -2949,8 +2957,22 @@ fn emit_pg_unnest_source_with_id(
         let inner = lower_expr(source, &mut ctx)?;
         format!("({inner})::jsonb")
     };
+    let memoize_guard = if pin_root_id && resource_id_col == "res.id" && raw.contains("r.data") {
+        // PostgreSQL estimates ndistinct=200 for `r.data` emitted by
+        // `Function Scan on jsonb_extract_path` (no pg_statistic entry), so
+        // it wraps `LATERAL jsonb_array_elements(...)` in a `Memoize` node
+        // keyed on the full resource JSONB. Every FHIR resource is unique, so
+        // that cache gets 0% hits while hashing and evicting megabytes of
+        // JSONB (especially on wide/TOASTed resources). Referencing `res.id`
+        // (unique per `(tenant_id, resource_type)`) adds a known-unique column
+        // to the lateral parameter set so the planner's own cost model rejects
+        // `Memoize` without disabling `enable_memoize` globally.
+        format!("{resource_id_col} IS NOT DISTINCT FROM {resource_id_col} AND ")
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "(CASE WHEN jsonb_typeof({raw}) = 'array' THEN {raw} \
+        "(CASE WHEN {memoize_guard}jsonb_typeof({raw}) = 'array' THEN {raw} \
          WHEN jsonb_typeof({raw}) IS NOT NULL THEN jsonb_build_array({raw}) \
          ELSE '[]'::jsonb END)"
     ))
