@@ -424,8 +424,9 @@ the database reads only N source rows.
 
 ### Peek (`Prefer: peek`)
 
-To preview a ViewDefinition over a large stored dataset in bounded time without
-risking a `408`/`504` timeout, send an RFC 7240 `Prefer` header on `$sql-run`:
+To preview a ViewDefinition or SQL Query / SQL View Library over a large stored
+dataset in bounded time without risking a `408`/`504` timeout, send an RFC 7240
+`Prefer` header on `$sql-run`:
 
 ```http
 POST /$sql-run?_format=json&_limit=100
@@ -434,35 +435,77 @@ Prefer: peek, wait=5
 
 - **Opt-in modes**: `Prefer: peek` or `peek=auto`, `peek=prefix`, or
   `peek=cohort` (with optional `; patients=K`, `1..=HFS_SOF_PEEK_MAX_PATIENTS`).
-  Currently single ViewDefinitions run in prefix mode and echo `peek=prefix` in
-  `Preference-Applied`; `peek=cohort` with `Prefer: handling=strict` returns
-  `422`.
-- **Adaptive slice scan**: instead of sorting the entire type by
-  `(last_updated, id)`, peek walks resources in backend slice order in growing
-  pages (`256`, `1024`, `4096`, … ×4; MongoDB caps `unionAll` pages at `1024`)
-  until it collects `_limit + 1` rows, reads `HFS_SOF_PEEK_MAX_RESOURCES`
-  resources, exhausts the type, or reaches the wall-clock deadline
-  (`min(wait, HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT − 1 s)` minus a
-  250 ms format reserve). Because pages are separate statements, a peek is not
-  a point-in-time snapshot; writes behind the cursor while the peek runs may
-  not appear.
+  Currently ViewDefinitions and Library subjects run in prefix mode and echo
+  `peek=prefix` in `Preference-Applied`; `peek=cohort` with
+  `Prefer: handling=strict` returns `422`.
+- **Adaptive slice scan (ViewDefinitions)**: instead of sorting the entire type
+  by `(last_updated, id)`, peek walks resources in backend slice order in
+  growing pages (`256`, `1024`, `4096`, … ×4; MongoDB caps `unionAll` pages at
+  `1024`) until it collects `_limit + 1` rows, reads
+  `HFS_SOF_PEEK_MAX_RESOURCES` resources, exhausts the type, or reaches the
+  wall-clock deadline (`min(wait, HFS_SOF_PEEK_MAX_WAIT_SECS,
+  HFS_REQUEST_TIMEOUT − 1 s)` minus a 250 ms format reserve). Because pages are
+  separate statements, a peek is not a point-in-time snapshot; writes behind
+  the cursor while the peek runs may not appear.
+- **SQL Query and SQL View Libraries**: both stored and inline
+  (`subjectResource`) Libraries support prefix peek under one shared wall-clock
+  deadline. Peek runs an empty-slice validation pass first so SQL and compile
+  errors still surface as `4xx` and output column names are known even when no
+  rows return. It then selects one of two modes using a positive-allowlist SQL
+  classifier over the subject and every interior SQL View:
+  - **RowWise**: a single plain `SELECT` over one leaf ViewDefinition with no
+    SQL Views, joins, CTEs, set operations, aggregates, windows, `DISTINCT`,
+    `ORDER BY`, `LIMIT`/`OFFSET`/`FETCH`, subqueries, or volatile calls walks
+    the leaf in adaptive id pages just like a ViewDefinition peek (so
+    `SELECT * FROM v` and `_limit=1` reads inspect only the needed prefix
+    pages).
+  - **OneShot growth ladder**: every other Library query (joins, aggregates,
+    `GROUP BY`, `DISTINCT`, `ORDER BY`, `UNION`, CTEs, SQL Views, semi-joins)
+    runs the whole plan on growing per-leaf prefix slices (`256`, `1024`,
+    `4096`, … ×4 up to `min(HFS_SOF_PEEK_MAX_RESOURCES, max_slice_page)` per
+    leaf) while rows remain below `_limit + 1`, any leaf is not exhausted, and
+    budget remains. If a later rung times out, peek returns the last completed
+    rung's rows with `stop=time` (or `0` rows with the validation columns if no
+    rung finished). Reaching `HFS_SOF_SQLQUERY_MAX_ROWS` reports `stop=rows`,
+    never `end`; on embedded backends (MongoDB, S3), a leaf exceeding
+    `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` under peek reports `stop=scan`
+    instead of `422`.
 - **Slice order by backend**:
   - **SQLite, PostgreSQL, and MongoDB** walk live resources in bytewise
     resource `id` order; soft-deleted tombstones are excluded from `resources`.
   - **S3** walks resource directories in object-key order (flat key order in V1
     keyspace layout, hash-sharded key order in V2); soft-deleted tombstones
     count toward `resources` in `X-HFS-Peek` while yielding no rows.
-- **Row order**: flat and `forEach` views emit rows in slice order plus
-  occurrence ordinals; `unionAll` and `repeat` views emit rows in a
-  deterministic per-page order. `_limit` defaults to `100` (`1..=1000`).
-- **Views using `resolve()`**: on in-process runners, FHIRPath `resolve()`
-  operates over per-page resolution pools, so slicing across page boundaries
-  can change emitted rows. Whenever a ViewDefinition uses `resolve()` in any
-  expression (`path`, `forEach`, `forEachOrNull`, `repeat`, or `where.path`),
-  `X-HFS-Peek` still reports `basis` per reach (`all` or `prefix`) but always
-  sets `fidelity=subset` and `complete=?0`.
+- **Row order and determinism**: flat and `forEach` ViewDefinitions emit rows
+  in slice order plus occurrence ordinals; `unionAll` and `repeat`
+  ViewDefinitions emit rows in a deterministic per-page order. For Library
+  subjects without a top-level `ORDER BY`, peek wraps the statement in a
+  canonical sort (`ORDER BY peek_q::text COLLATE "C"` with
+  `SET LOCAL max_parallel_workers_per_gather = 0` on PostgreSQL; `ORDER BY
+  1..n` on SQLite), so peek row order may differ from a non-peek run while
+  `complete=?1` remains a multiset claim. When the subject carries its own
+  top-level `ORDER BY`, peek preserves it. Repeatable output across identical
+  peek requests (excluding `stop=time`) holds when the query's own full result
+  is deterministic: no volatile calls (`random()`, `now()`, `current_*`,
+  `datetime('now')`, session functions), no ties under its `ORDER BY`, no inner
+  `LIMIT` without a total order, and no order-sensitive aggregate without an
+  `ORDER BY`. `_limit` defaults to `100` (`1..=1000`).
+- **Semi-joins, volatile calls, and `resolve()`**:
+  - Semi-joins (`EXISTS`, `IN (SELECT ...)`, `ANY`/`ALL`), outer joins,
+    `EXCEPT`/`INTERSECT`, aggregates, windows, `LIMIT`/`OFFSET`, and
+    unrecognised constructs are classified as non-monotone and report
+    `fidelity=estimate` whenever `basis != all`.
+  - Any volatile call forces `fidelity=estimate` and `complete=?0` in every
+    mode, even when every leaf is exhausted.
+  - On in-process runners, FHIRPath `resolve()` operates over per-page
+    resolution pools, so slicing across page boundaries can change emitted
+    rows. Whenever a ViewDefinition (or any leaf ViewDefinition of a Library)
+    uses `resolve()` in any expression (`path`, `forEach`, `forEachOrNull`,
+    `repeat`, or `where.path`), `X-HFS-Peek` keeps `basis` per reach (`all` or
+    `prefix`) and sets `complete=?0` (`fidelity=subset` for single
+    ViewDefinitions, `fidelity=estimate` for Libraries).
 - **Buffered response and receipt**: every peek returns a buffered `200 OK`
-  (unless the request or ViewDefinition is invalid) with `Cache-Control:
+  (unless the request, ViewDefinition, or SQL is invalid) with `Cache-Control:
   no-store`, `Vary: Prefer`, `Preference-Applied: peek=prefix, wait=N`, and an
   RFC 8941 `X-HFS-Peek` dictionary:
 
@@ -473,18 +516,20 @@ X-HFS-Peek: complete=?0, stop=rows, basis=prefix, fidelity=subset, rows=100, res
 
 | Key | Values | Meaning |
 |-----|--------|---------|
-| `complete` | `?1` / `?0` | `?1` only when the whole type was read, no row was cut (`basis=all` and `stop=end`), and `fidelity=exact`. |
-| `stop` | `end`, `rows`, `scan`, `time` | Input exhausted, `_limit` reached, resource cap reached, or time budget elapsed. |
-| `basis` | `all`, `prefix` | `all` when the end-of-type page finished (`stop=end`) or was cut by `stop=rows`; else `prefix`. |
-| `fidelity` | `exact`, `subset` | `exact` when `basis=all` and the view does not use `resolve()`; else `subset` (every returned row is real, others may be unread or differ across page boundaries). |
-| `rows`, `resources`, `elapsed-ms` | integers | Rows returned, resources covered by completed pages (live resources on SQLite/PostgreSQL/MongoDB; live + tombstone directories on S3), and server time in milliseconds. |
+| `complete` | `?1` / `?0` | `?1` only when every leaf was read in full, no row was cut (`basis=all` and `stop=end`), and `fidelity=exact`. |
+| `stop` | `end`, `rows`, `scan`, `time` | Input exhausted, `_limit` (or `HFS_SOF_SQLQUERY_MAX_ROWS`) reached, resource/materialization cap reached, or time budget elapsed. |
+| `basis` | `all`, `prefix` | `all` when every leaf finished (`stop=end`) or was cut by `stop=rows`; else `prefix`. |
+| `fidelity` | `exact`, `subset`, `estimate` | `exact` when `basis=all`, not volatile, and no `resolve()` leaf; else `subset` when monotone, not volatile, and no `resolve()` leaf; else `estimate`. |
+| `joins` | `unaligned` *(optional)* | Emitted on multi-relation Library peeks (including self-joins and multi-use SQL Views) whenever `basis != all`. |
+| `rows`, `resources`, `elapsed-ms` | integers | Rows returned, resources covered by completed leaf slices (live resources on SQLite/PostgreSQL/MongoDB; live + tombstone directories on S3), and server time in milliseconds. |
 
-Empty results preserve the view's declared columns (CSV header, Parquet and
-Arrow schemas). `_format=fhir` adds `Parameters.meta.tag` `SUBSETTED` whenever
-`complete=?0`; the `Binary` envelope carries the same response headers. Inline
-`resource` inputs and Library subjects ignore `Prefer: peek`; `$sql-export`
-rejects `Prefer: peek` with `400` while peek is enabled. Capability discovery
-is advertised via an extension
+Empty results preserve columns in CSV headers and Parquet/Arrow schemas (for
+Library subjects, ndjson/json/fhir carry no column names on zero rows, so
+clients inspecting schema on empty types use `csv`, `parquet`, or `arrow`).
+`_format=fhir` adds `Parameters.meta.tag` `SUBSETTED` whenever `complete=?0`;
+the `Binary` envelope carries the same response headers. Inline `resource`
+inputs ignore `Prefer: peek`; `$sql-export` rejects `Prefer: peek` with `400`
+while peek is enabled. Capability discovery is advertised via an extension
 (`http://helios.software/fhir/StructureDefinition/sof-peek`) on the `sql-run`
 operation entry in `/metadata` when enabled on a slice-capable backend.
 

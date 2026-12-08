@@ -16,6 +16,9 @@
 #[path = "common/container_cleanup.rs"]
 mod container_cleanup;
 
+#[path = "common/sof_peek_library.rs"]
+mod sof_peek_library;
+
 mod sof_peek_postgres_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -400,6 +403,156 @@ mod sof_peek_postgres_tests {
         assert!(
             active_peek_queries.is_empty(),
             "expected no active peek statements in pg_stat_activity after timeout, found: {active_peek_queries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_rest_library_row_wise_and_oneshot_g4_repeat_and_explain() {
+        let backend = create_backend(5).await;
+        let tid = format!("pg-peek-lib-{}", Uuid::new_v4().simple());
+        super::sof_peek_library::seed_patients_and_observations(backend.as_ref(), &tid, 15).await;
+
+        let mut config = ServerConfig::for_testing();
+        config.request_timeout = 30;
+        let server = create_test_server(Arc::clone(&backend), config);
+
+        // Shared inline Library peek assertions.
+        super::sof_peek_library::assert_inline_library_peek_contract(&server, &tid, 15, 15).await;
+
+        let tenant_hdr = HeaderValue::from_str(&tid).unwrap();
+        let pt_vd =
+            super::sof_peek_library::patient_view("http://example.org/ViewDefinition/pg-lib-pts");
+        let obs_vd = super::sof_peek_library::observation_view(
+            "http://example.org/ViewDefinition/pg-lib-obs",
+        );
+
+        // 1. RowWise G4 repeat at stop=rows (_limit=5 over 15 patients, multi-page via first_page_size=3).
+        let mut rw_config = ServerConfig::for_testing();
+        rw_config.request_timeout = 30;
+        rw_config.sof_peek_first_page_size = Some(3);
+        let rw_server = create_test_server(Arc::clone(&backend), rw_config);
+        let rw_body = super::sof_peek_library::inline_library_parameters(
+            "SELECT patient_id, gender FROM pts",
+            &[("pts", pt_vd.clone())],
+            "json",
+            Some(5),
+        );
+        let rw_first = rw_server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, tenant_hdr.clone())
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+            .json(&rw_body)
+            .await;
+        rw_first.assert_status(StatusCode::OK);
+        let rw_second = rw_server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, tenant_hdr.clone())
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+            .json(&rw_body)
+            .await;
+        rw_second.assert_status(StatusCode::OK);
+        let rw_peek = rw_first
+            .headers()
+            .get(&X_HFS_PEEK)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(parse_receipt_field(rw_peek, "stop"), Some("rows"));
+        assert_eq!(parse_receipt_field(rw_peek, "rows"), Some("5"));
+        assert_eq!(parse_receipt_field(rw_peek, "complete"), Some("?0"));
+        assert_eq!(
+            rw_first.text(),
+            rw_second.text(),
+            "G4: repeated RowWise Library peek at stop=rows must return identical rows and order"
+        );
+
+        // 2. OneShot join G4 repeat at stop=rows (_limit=5 over 15x15 join, capped at 6 resources -> joins=unaligned).
+        let mut os_config = ServerConfig::for_testing();
+        os_config.request_timeout = 30;
+        os_config.sof_peek_first_page_size = Some(6);
+        os_config.sof_peek_max_resources = 6;
+        let os_server = create_test_server(Arc::clone(&backend), os_config);
+        let os_body = super::sof_peek_library::inline_library_parameters(
+            "SELECT p.patient_id, o.obs_id FROM pts p INNER JOIN obs o ON p.patient_id = o.patient_id",
+            &[("pts", pt_vd), ("obs", obs_vd)],
+            "json",
+            Some(5),
+        );
+        let os_first = os_server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, tenant_hdr.clone())
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+            .json(&os_body)
+            .await;
+        os_first.assert_status(StatusCode::OK);
+        let os_second = os_server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, tenant_hdr)
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+            .json(&os_body)
+            .await;
+        os_second.assert_status(StatusCode::OK);
+        let os_peek = os_first
+            .headers()
+            .get(&X_HFS_PEEK)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(parse_receipt_field(os_peek, "stop"), Some("rows"));
+        assert_eq!(parse_receipt_field(os_peek, "basis"), Some("prefix"));
+        assert_eq!(parse_receipt_field(os_peek, "fidelity"), Some("subset"));
+        assert_eq!(parse_receipt_field(os_peek, "joins"), Some("unaligned"));
+        assert_eq!(parse_receipt_field(os_peek, "rows"), Some("5"));
+        assert_eq!(
+            os_first.text(),
+            os_second.text(),
+            "G4: repeated OneShot Library peek at stop=rows must return identical rows and order"
+        );
+
+        // 3. EXPLAIN assertion: sliced CTE uses an index scan on `resources`.
+        let client = backend.get_client().await.expect("pg client");
+        // Seed enough filler rows across another tenant or same tenant so the
+        // planner prefers the index over a tiny-table Seq Scan, and ANALYZE.
+        let explain_tid = format!("pg-peek-explain-{}", Uuid::new_v4().simple());
+        let explain_ctx = tenant(&explain_tid);
+        for i in 0..400 {
+            backend
+                .create(
+                    &explain_ctx,
+                    "Patient",
+                    json!({"resourceType": "Patient", "id": format!("ep-{i:04}")}),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed explain patient");
+        }
+        client
+            .batch_execute("ANALYZE resources")
+            .await
+            .expect("analyze resources");
+
+        let plan_row = client
+            .query_one(
+                "EXPLAIN (FORMAT JSON) \
+                 SELECT * FROM ( \
+                   WITH \"__sof_raw_0\"(\"c0\") AS ( \
+                     SELECT r.id FROM resources r \
+                     WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.is_deleted = FALSE \
+                       AND r.id COLLATE \"C\" > $3 AND r.id COLLATE \"C\" <= $4 \
+                   ) \
+                   SELECT \"c0\" AS \"id\" FROM \"__sof_raw_0\" \
+                 ) AS peek_q ORDER BY peek_q::text COLLATE \"C\" LIMIT 101",
+                &[&explain_tid, &"Patient", &"", &"ep-0010"],
+            )
+            .await
+            .expect("explain sliced cte");
+        let plan_json: Value = plan_row.get(0);
+        let plan_text = plan_json.to_string();
+        assert!(
+            plan_text.contains("Index Scan")
+                || plan_text.contains("Index Only Scan")
+                || plan_text.contains("Bitmap Index Scan"),
+            "expected PostgreSQL EXPLAIN on sliced CTE to use an index scan, got:\n{plan_text}"
         );
     }
 }

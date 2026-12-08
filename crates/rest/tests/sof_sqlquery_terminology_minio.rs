@@ -15,6 +15,9 @@ mod container_cleanup;
 #[path = "common/sof_terminology_e2e.rs"]
 mod sof_terminology_e2e;
 
+#[path = "common/sof_peek_library.rs"]
+mod sof_peek_library;
+
 use std::sync::{Arc, Once};
 
 use aws_config::{BehaviorVersion, Region};
@@ -150,3 +153,14 @@ async fn s3(terminology: Option<String>) -> Option<Harness> {
 }
 
 sof_terminology_e2e_suite!(s3);
+
+#[tokio::test]
+async fn s3_minio_inline_library_prefix_peek() {
+    let Some(harness) = s3(None).await else {
+        return;
+    };
+    sof_peek_library::seed_patients_and_observations(harness.storage.as_ref(), &harness.tenant, 8)
+        .await;
+    sof_peek_library::assert_inline_library_peek_contract(&harness.server, &harness.tenant, 8, 8)
+        .await;
+}

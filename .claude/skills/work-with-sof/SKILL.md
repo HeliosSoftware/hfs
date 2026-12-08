@@ -51,6 +51,14 @@ A Library `depends-on` may name a `ValueSet` or `ConceptMap` (#1824; every SOF-c
 When changing HFS stored-data SQL row order, collection cells or preview
 limits, read the
 [stored-data ordering contract](../../../book/src/ch06-sql-on-fhir.md#hfs-stored-data-ordering).
+For `$sql-run` `Prefer: peek` on ViewDefinitions and SQL Query / SQL View
+Libraries — RowWise vs OneShot ladder modes, positive-allowlist shape
+classification (`crates/sof/src/sqlquery/shape.rs`, semi-joins → `estimate`,
+volatile and `resolve()` caveats), receipt fields (`complete`, `stop`, `basis`,
+`fidelity`, `joins=unaligned`), canonical peek ordering (`peek_q::text COLLATE "C"`
+with `SET LOCAL max_parallel_workers_per_gather = 0` on PostgreSQL; `ORDER BY 1..n`
+on SQLite) and G4 determinism conditions — see the
+[Peek subsection](../../../book/src/ch06-sql-on-fhir.md#peek-prefer-peek).
 
 Parameter precedence is request body, then query params, then Accept header.
 
@@ -145,7 +153,7 @@ in-process fallback.
 | `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` | `1000000` | MongoDB and S3 only: maximum rows materialized per SQL Query dependency (a `depends-on` ViewDefinition or SQL View). There each dependency is materialized before the query's `WHERE` runs; one that produces more fails the request with a `422` naming it (narrow the view with its own `where`, or raise this limit). Not used on SQLite and PostgreSQL, which run the query inside the primary database and materialize nothing |
 | `HFS_SOF_SQLQUERY_MAX_VDS` | `16` | Maximum nodes in a SQL Query's resolved dependency graph: every ViewDefinition and SQL View reached, not just the direct `depends-on` entries |
 | `HFS_SOF_SQLQUERY_TIMEOUT_SECS` | `30` | Timeout, seconds, for a SQL Query. On SQLite and PostgreSQL the query is one statement in the primary database and this bounds it (on PostgreSQL as `SET LOCAL statement_timeout`, so `HFS_PG_STATEMENT_TIMEOUT_MS` does not cut it short). On MongoDB and S3 it bounds each step: the query's own SQL, each SQL View's, and the materialization of each ViewDefinition it depends on; a `$sql-export` job there bounds each statement but not the read of a dependency as a whole. Exceeding it answers `504` with code `timeout` |
-| `HFS_SOF_PEEK_ENABLED` | `true` | Master switch for `$sql-run` `Prefer: peek` bounded preview mode (adaptive id-ordered slices returning `Preference-Applied`, `X-HFS-Peek`, `Cache-Control: no-store`, and `Vary: Prefer`; `$sql-export` rejects `Prefer: peek` with `400` when enabled) |
+| `HFS_SOF_PEEK_ENABLED` | `true` | Master switch for `$sql-run` `Prefer: peek` bounded preview mode for ViewDefinitions and SQL Query / SQL View Libraries (adaptive id-ordered slices: RowWise loop for plain single-leaf `SELECT`s, OneShot growth ladder for joins/aggregates/CTEs/SQL Views; returns `Preference-Applied`, `X-HFS-Peek`, `Cache-Control: no-store`, and `Vary: Prefer`; `$sql-export` rejects `Prefer: peek` with `400` when enabled) |
 | `HFS_SOF_PEEK_DEFAULT_WAIT_SECS` | `5` | Default wall-clock budget (seconds) for `$sql-run` `Prefer: peek` when `wait=N` is omitted (≥ 1 and ≤ `HFS_SOF_PEEK_MAX_WAIT_SECS`) |
 | `HFS_SOF_PEEK_MAX_WAIT_SECS` | `30` | Maximum wall-clock budget (seconds) for `$sql-run` `Prefer: peek, wait=N` (clamped to `min(max, HFS_REQUEST_TIMEOUT − 1)`) |
 | `HFS_SOF_PEEK_MAX_RESOURCES` | `50000` | Maximum live resources read per relation during a `$sql-run` peek before `stop=scan` |

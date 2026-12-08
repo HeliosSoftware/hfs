@@ -13,6 +13,9 @@ mod container_cleanup;
 #[path = "common/sof_terminology_e2e.rs"]
 mod sof_terminology_e2e;
 
+#[path = "common/sof_peek_library.rs"]
+mod sof_peek_library;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -151,3 +154,14 @@ async fn mongodb(terminology: Option<String>) -> Option<Harness> {
 }
 
 sof_terminology_e2e_suite!(mongodb);
+
+#[tokio::test]
+async fn mongodb_inline_library_prefix_peek() {
+    let Some(harness) = mongodb(None).await else {
+        return;
+    };
+    sof_peek_library::seed_patients_and_observations(harness.storage.as_ref(), &harness.tenant, 8)
+        .await;
+    sof_peek_library::assert_inline_library_peek_contract(&harness.server, &harness.tenant, 8, 8)
+        .await;
+}

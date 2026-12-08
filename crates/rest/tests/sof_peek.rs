@@ -777,7 +777,7 @@ mod sof_peek_tests {
         assert!(resp.maybe_header("preference-applied").is_none());
         assert!(resp.maybe_header("x-hfs-peek").is_none());
 
-        // Library subject ignores peek in H3.
+        // Library subject applies peek in H4-A.
         let tenant = test_tenant();
         let mut vd = patient_view();
         vd["id"] = json!("vd-lib-dep");
@@ -788,8 +788,8 @@ mod sof_peek_tests {
             .unwrap();
         let lib = json!({
             "resourceType": "Library",
-            "id": "lib-peek-ignore",
-            "url": "http://example.org/Library/peek-ignore",
+            "id": "lib-peek-stored",
+            "url": "http://example.org/Library/peek-stored",
             "status": "active",
             "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
             "relatedArtifact": [{
@@ -808,13 +808,21 @@ mod sof_peek_tests {
             .unwrap();
 
         let lib_resp = server
-            .get("/$sql-run?subjectReference=Library/lib-peek-ignore&_format=json")
+            .get("/$sql-run?subjectReference=Library/lib-peek-stored&_format=json")
             .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
             .add_header(PREFER, HeaderValue::from_static("peek"))
             .await;
         lib_resp.assert_status(StatusCode::OK);
-        assert!(lib_resp.maybe_header("preference-applied").is_none());
-        assert!(lib_resp.maybe_header("x-hfs-peek").is_none());
+        assert_eq!(
+            lib_resp.header("preference-applied").to_str().unwrap(),
+            "peek=prefix, wait=5"
+        );
+        let dict = parse_rfc8941_dict(lib_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(dict.get("complete").map(String::as_str), Some("?1"));
+        assert_eq!(dict.get("stop").map(String::as_str), Some("end"));
+        assert_eq!(dict.get("basis").map(String::as_str), Some("all"));
+        assert_eq!(dict.get("fidelity").map(String::as_str), Some("exact"));
+        assert_eq!(dict.get("rows").map(String::as_str), Some("3"));
     }
 
     #[tokio::test]
@@ -1166,5 +1174,644 @@ mod sof_peek_tests {
             resources <= 256,
             "expected at most 256 resources read, got {resources}"
         );
+    }
+
+    // =========================================================================
+    // 9. H4-A: SQL Query (Library) prefix peek (RowWise & OneShot)
+    // =========================================================================
+
+    fn inline_lib_body(
+        sql: &str,
+        deps: &[(&str, Value)],
+        format: &str,
+        limit: Option<usize>,
+    ) -> Value {
+        let related: Vec<Value> = deps
+            .iter()
+            .map(|(label, vd)| {
+                json!({
+                    "type": "depends-on",
+                    "label": label,
+                    "resource": vd["url"].as_str().unwrap()
+                })
+            })
+            .collect();
+        let lib = json!({
+            "resourceType": "Library",
+            "status": "active",
+            "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+            "relatedArtifact": related,
+            "content": [{
+                "contentType": "application/sql",
+                "data": B64.encode(sql.as_bytes())
+            }]
+        });
+        let mut params = vec![
+            json!({"name": "subjectResource", "resource": lib}),
+            json!({"name": "_format", "valueCode": format}),
+        ];
+        if let Some(lim) = limit {
+            params.push(json!({"name": "_limit", "valueInteger": lim}));
+        }
+        for (_, vd) in deps {
+            params.push(json!({"name": "context", "resource": vd}));
+        }
+        json!({
+            "resourceType": "Parameters",
+            "parameter": params
+        })
+    }
+
+    fn titled_patient_view() -> Value {
+        json!({
+            "resourceType": "ViewDefinition",
+            "url": "http://example.org/ViewDefinition/h4a-pts",
+            "name": "patients_flat",
+            "status": "active",
+            "resource": "Patient",
+            "select": [{
+                "column": [
+                    {"name": "patient_id", "path": "id", "type": "id"},
+                    {"name": "family", "path": "name.first().family", "type": "string"},
+                    {"name": "gender", "path": "gender", "type": "code"}
+                ]
+            }]
+        })
+    }
+
+    fn titled_obs_view() -> Value {
+        json!({
+            "resourceType": "ViewDefinition",
+            "url": "http://example.org/ViewDefinition/h4a-obs",
+            "name": "obs_flat",
+            "status": "active",
+            "resource": "Observation",
+            "select": [{
+                "column": [
+                    {"name": "obs_id", "path": "id", "type": "id"},
+                    {"name": "patient_id", "path": "subject.getReferenceKey(Patient)", "type": "string"},
+                    {"name": "code", "path": "code.coding.first().code", "type": "code"}
+                ]
+            }]
+        })
+    }
+
+    async fn seed_patients_and_obs(backend: &SqliteBackend, n: usize) {
+        let tenant = test_tenant();
+        for i in 0..n {
+            backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({
+                        "resourceType": "Patient",
+                        "id": format!("p-{i:04}"),
+                        "gender": if i % 2 == 0 { "female" } else { "male" },
+                        "name": [{"family": format!("Fam{i:04}")}]
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed patient");
+            backend
+                .create(
+                    &tenant,
+                    "Observation",
+                    json!({
+                        "resourceType": "Observation",
+                        "id": format!("o-{i:04}"),
+                        "status": "final",
+                        "subject": {"reference": format!("Patient/p-{i:04}")},
+                        "code": {"coding": [{"system": "http://loinc.org", "code": "8302-2"}]}
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed obs");
+        }
+    }
+
+    #[tokio::test]
+    async fn library_inline_select_star_and_limit_one_across_sparse_pages() {
+        let (server, backend) = create_server_with(|c| {
+            c.sof_peek_first_page_size = Some(2);
+            c.sof_peek_max_resources = 50;
+        })
+        .await;
+        seed_patients_and_obs(&backend, 10).await;
+        let pt_vd = titled_patient_view();
+
+        // 1. `SELECT * FROM pts` with _limit=100 -> reads all 10, complete=?1, exact.
+        let body = inline_lib_body(
+            "SELECT * FROM pts",
+            &[("pts", pt_vd.clone())],
+            "json",
+            Some(100),
+        );
+        let resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+            .json(&body)
+            .await;
+        resp.assert_status(StatusCode::OK);
+        let dict = parse_rfc8941_dict(resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(dict.get("complete").map(String::as_str), Some("?1"));
+        assert_eq!(dict.get("stop").map(String::as_str), Some("end"));
+        assert_eq!(dict.get("basis").map(String::as_str), Some("all"));
+        assert_eq!(dict.get("fidelity").map(String::as_str), Some("exact"));
+        assert_eq!(dict.get("rows").map(String::as_str), Some("10"));
+        assert_eq!(dict.get("resources").map(String::as_str), Some("10"));
+        assert!(dict.get("joins").is_none());
+
+        // 2. `_limit=1` where page 1 (p-0000, p-0001) yields 0 rows and page 2
+        // yields matching rows (p-0004, p-0005...) so RowWise walks multiple pages.
+        let sparse_body = inline_lib_body(
+            "SELECT patient_id, family FROM pts WHERE patient_id >= 'p-0004'",
+            &[("pts", pt_vd.clone())],
+            "csv",
+            Some(1),
+        );
+        let sparse = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&sparse_body)
+            .await;
+        sparse.assert_status(StatusCode::OK);
+        let sparse_dict = parse_rfc8941_dict(sparse.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(sparse_dict.get("rows").map(String::as_str), Some("1"));
+        assert_eq!(sparse_dict.get("stop").map(String::as_str), Some("rows"));
+        assert_eq!(sparse_dict.get("complete").map(String::as_str), Some("?0"));
+        let csv_text = sparse.text();
+        let csv_lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(csv_lines.len(), 2);
+        assert_eq!(csv_lines[0], "patient_id,family");
+        assert!(csv_lines[1].starts_with("p-0004,"));
+
+        // 3. `_limit=1` on an empty resource type preserves CSV column names.
+        let empty_vd = json!({
+            "resourceType": "ViewDefinition",
+            "url": "http://example.org/ViewDefinition/h4a-empty-cond",
+            "status": "active",
+            "resource": "Condition",
+            "select": [{"column": [
+                {"name": "cond_id", "path": "id", "type": "id"},
+                {"name": "status", "path": "clinicalStatus.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let empty_body = inline_lib_body(
+            "SELECT * FROM conds",
+            &[("conds", empty_vd)],
+            "csv",
+            Some(1),
+        );
+        let empty_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&empty_body)
+            .await;
+        empty_resp.assert_status(StatusCode::OK);
+        assert_eq!(empty_resp.text().trim(), "cond_id,status");
+        let ed = parse_rfc8941_dict(empty_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(ed.get("complete").map(String::as_str), Some("?1"));
+        assert_eq!(ed.get("stop").map(String::as_str), Some("end"));
+        assert_eq!(ed.get("rows").map(String::as_str), Some("0"));
+    }
+
+    #[tokio::test]
+    async fn library_row_wise_multi_page_multiset_equals_non_peek() {
+        let (server, backend) = create_server_with(|c| {
+            c.sof_peek_first_page_size = Some(2);
+            c.sof_peek_max_resources = 50;
+        })
+        .await;
+        seed_patients_and_obs(&backend, 11).await;
+        let pt_vd = titled_patient_view();
+
+        let sql = "SELECT patient_id, lower(family) AS fam FROM pts \
+                   WHERE gender = 'female' AND length(patient_id) > 0";
+        let body = inline_lib_body(sql, &[("pts", pt_vd)], "json", Some(100));
+
+        let peek_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&body)
+            .await;
+        peek_resp.assert_status(StatusCode::OK);
+        let dict = parse_rfc8941_dict(peek_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(dict.get("complete").map(String::as_str), Some("?1"));
+        assert_eq!(dict.get("basis").map(String::as_str), Some("all"));
+        assert_eq!(dict.get("fidelity").map(String::as_str), Some("exact"));
+
+        let plain_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .json(&body)
+            .await;
+        plain_resp.assert_status(StatusCode::OK);
+
+        let mut peek_rows: Vec<Value> = serde_json::from_str(&peek_resp.text()).unwrap();
+        let mut plain_rows: Vec<Value> = serde_json::from_str(&plain_resp.text()).unwrap();
+        peek_rows.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+        plain_rows.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+        assert_eq!(peek_rows, plain_rows);
+        assert_eq!(peek_rows.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn library_oneshot_join_self_join_aggregate_volatile_and_resolve() {
+        let (server, backend) = create_server_with(|c| {
+            c.sof_peek_first_page_size = Some(2);
+            c.sof_peek_max_resources = 4;
+        })
+        .await;
+        seed_patients_and_obs(&backend, 10).await;
+        let pt_vd = titled_patient_view();
+        let obs_vd = titled_obs_view();
+
+        // 1. Join capped at max_resources=4 -> basis=prefix, stop=scan, fidelity=subset, joins=unaligned.
+        let join_body = inline_lib_body(
+            "SELECT p.patient_id, o.obs_id FROM pts p INNER JOIN obs o ON p.patient_id = o.patient_id",
+            &[("pts", pt_vd.clone()), ("obs", obs_vd.clone())],
+            "json",
+            Some(100),
+        );
+        let join_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&join_body)
+            .await;
+        join_resp.assert_status(StatusCode::OK);
+        let jd = parse_rfc8941_dict(join_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(jd.get("basis").map(String::as_str), Some("prefix"));
+        assert_eq!(jd.get("stop").map(String::as_str), Some("scan"));
+        assert_eq!(jd.get("fidelity").map(String::as_str), Some("subset"));
+        assert_eq!(jd.get("joins").map(String::as_str), Some("unaligned"));
+        assert_eq!(jd.get("complete").map(String::as_str), Some("?0"));
+        assert_eq!(jd.get("resources").map(String::as_str), Some("8"));
+
+        // 2. Self-join over 1 graph node -> still joins=unaligned when prefix!
+        let self_join_body = inline_lib_body(
+            "SELECT a.patient_id, b.patient_id FROM pts a INNER JOIN pts b ON a.patient_id = b.patient_id",
+            &[("pts", pt_vd.clone())],
+            "json",
+            Some(100),
+        );
+        let sj_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&self_join_body)
+            .await;
+        sj_resp.assert_status(StatusCode::OK);
+        let sjd = parse_rfc8941_dict(sj_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(sjd.get("basis").map(String::as_str), Some("prefix"));
+        assert_eq!(sjd.get("joins").map(String::as_str), Some("unaligned"));
+        assert_eq!(sjd.get("fidelity").map(String::as_str), Some("subset"));
+
+        // 3. Aggregate capped at max_resources=4 -> fidelity=estimate, stop=scan.
+        let agg_body = inline_lib_body(
+            "SELECT count(*) AS n FROM pts",
+            &[("pts", pt_vd.clone())],
+            "json",
+            Some(100),
+        );
+        let agg_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&agg_body)
+            .await;
+        agg_resp.assert_status(StatusCode::OK);
+        let ad = parse_rfc8941_dict(agg_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(ad.get("basis").map(String::as_str), Some("prefix"));
+        assert_eq!(ad.get("stop").map(String::as_str), Some("scan"));
+        assert_eq!(ad.get("fidelity").map(String::as_str), Some("estimate"));
+        assert_eq!(ad.get("complete").map(String::as_str), Some("?0"));
+        assert!(ad.get("joins").is_none());
+        let agg_rows: Vec<Value> = serde_json::from_str(&agg_resp.text()).unwrap();
+        assert_eq!(agg_rows, vec![json!({"n": 4})]);
+
+        // 4. Volatile function on a whole dataset -> basis=all, stop=end, fidelity=estimate, complete=?0.
+        let (whole_server, whole_backend) = create_server_with(|_| {}).await;
+        seed_patients_and_obs(&whole_backend, 3).await;
+        let vol_body = inline_lib_body(
+            "SELECT patient_id, random() AS rnd FROM pts",
+            &[("pts", pt_vd.clone())],
+            "json",
+            Some(100),
+        );
+        let vol_resp = whole_server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&vol_body)
+            .await;
+        vol_resp.assert_status(StatusCode::OK);
+        let vd = parse_rfc8941_dict(vol_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(vd.get("basis").map(String::as_str), Some("all"));
+        assert_eq!(vd.get("stop").map(String::as_str), Some("end"));
+        assert_eq!(vd.get("fidelity").map(String::as_str), Some("estimate"));
+        assert_eq!(vd.get("complete").map(String::as_str), Some("?0"));
+
+        // 5. Leaf ViewDefinition with `resolve()` -> basis=all, stop=end, fidelity=estimate, complete=?0.
+        // SQLite's in-DB SQL compiler does not compile `resolve()` (in-process
+        // runners like S3/embedded do), so wire a slice-capable embedded runner
+        // into the full HTTP router to verify the Library `resolve()` receipt.
+        struct ResolveLeafRunner;
+        #[async_trait]
+        impl SofRunner for ResolveLeafRunner {
+            fn runner_name(&self) -> &'static str {
+                "resolve-leaf-mock"
+            }
+            fn supports_slices(&self) -> bool {
+                true
+            }
+            async fn peek_page_bound(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _after: &str,
+                _max: usize,
+            ) -> Result<helios_persistence::core::sof_runner::PageBound, SofError> {
+                Ok(helios_persistence::core::sof_runner::PageBound {
+                    count: 2,
+                    through: Some("o-0001".to_string()),
+                    has_more: false,
+                })
+            }
+            async fn run_view(
+                &self,
+                _tenant: &TenantContext,
+                _view_definition: Value,
+                filters: ViewFilters,
+            ) -> Result<RowStream, SofError> {
+                if let Some(helios_persistence::core::sof_runner::ViewSlice::Range {
+                    after,
+                    through,
+                }) = &filters.slice
+                    && after == through
+                {
+                    return Ok(Box::pin(futures::stream::empty()));
+                }
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(json!({"obs_id": "o-0000", "pat_gender": "female"})),
+                    Ok(json!({"obs_id": "o-0001", "pat_gender": "male"})),
+                ])))
+            }
+        }
+        let resolve_backend = SqliteBackend::with_config(":memory:", Default::default()).unwrap();
+        resolve_backend.init_schema().unwrap();
+        let resolve_state =
+            helios_rest::AppState::new(Arc::new(resolve_backend), ServerConfig::for_testing())
+                .with_sof_runner(Arc::new(ResolveLeafRunner));
+        let resolve_server = TestServer::new(helios_rest::routing::fhir_routes::create_routes(
+            resolve_state,
+        ))
+        .unwrap();
+
+        let resolve_vd = json!({
+            "resourceType": "ViewDefinition",
+            "url": "http://example.org/ViewDefinition/h4a-resolve",
+            "status": "active",
+            "resource": "Observation",
+            "select": [{"column": [
+                {"name": "obs_id", "path": "id", "type": "id"},
+                {"name": "pat_gender", "path": "subject.resolve().ofType(Patient).gender", "type": "code"}
+            ]}]
+        });
+        let res_body = inline_lib_body(
+            "SELECT * FROM robs",
+            &[("robs", resolve_vd)],
+            "json",
+            Some(100),
+        );
+        let res_resp = resolve_server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&res_body)
+            .await;
+        res_resp.assert_status(StatusCode::OK);
+        let rd = parse_rfc8941_dict(res_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(rd.get("basis").map(String::as_str), Some("all"));
+        assert_eq!(rd.get("stop").map(String::as_str), Some("end"));
+        assert_eq!(rd.get("fidelity").map(String::as_str), Some("estimate"));
+        assert_eq!(rd.get("complete").map(String::as_str), Some("?0"));
+    }
+
+    #[tokio::test]
+    async fn library_config_cap_stop_rows_cohort_fallback_non_peek_and_fhir_subsetted() {
+        // Config cap HFS_SOF_SQLQUERY_MAX_ROWS=3 with _limit=10 -> stop=rows (never end).
+        let (cap_server, cap_backend) = create_server_with(|c| {
+            c.sof_sqlquery_max_rows = 3;
+        })
+        .await;
+        seed_patients_and_obs(&cap_backend, 6).await;
+        let pt_vd = titled_patient_view();
+
+        let cap_body = inline_lib_body(
+            "SELECT DISTINCT patient_id FROM pts",
+            &[("pts", pt_vd.clone())],
+            "json",
+            Some(10),
+        );
+        let cap_resp = cap_server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&cap_body)
+            .await;
+        cap_resp.assert_status(StatusCode::OK);
+        let cd = parse_rfc8941_dict(cap_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(cd.get("stop").map(String::as_str), Some("rows"));
+        assert_eq!(cd.get("rows").map(String::as_str), Some("3"));
+        assert_eq!(cd.get("complete").map(String::as_str), Some("?0"));
+
+        // Standard server for cohort fallback, non-peek byte-identity, and _format=fhir SUBSETTED.
+        let (server, backend) = create_server_with(|_| {}).await;
+        seed_patients_and_obs(&backend, 5).await;
+
+        // `peek=cohort` without strict -> runs as prefix in H4-A.
+        let body = inline_lib_body(
+            "SELECT * FROM pts",
+            &[("pts", pt_vd.clone())],
+            "json",
+            Some(5),
+        );
+        let cohort_lenient = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek=cohort"))
+            .json(&body)
+            .await;
+        cohort_lenient.assert_status(StatusCode::OK);
+        assert_eq!(
+            cohort_lenient
+                .header("preference-applied")
+                .to_str()
+                .unwrap(),
+            "peek=prefix, wait=5"
+        );
+
+        // `peek=cohort` with `handling=strict` -> 422.
+        let cohort_strict = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                PREFER,
+                HeaderValue::from_static("peek=cohort, handling=strict"),
+            )
+            .json(&body)
+            .await;
+        cohort_strict.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Non-peek Library: no X-HFS-Peek, no Preference-Applied, _limit > 1000 still accepted.
+        let large_limit_body = inline_lib_body(
+            "SELECT * FROM pts",
+            &[("pts", pt_vd.clone())],
+            "json",
+            Some(2000),
+        );
+        let non_peek = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .json(&large_limit_body)
+            .await;
+        non_peek.assert_status(StatusCode::OK);
+        assert!(non_peek.maybe_header("x-hfs-peek").is_none());
+        assert!(non_peek.maybe_header("preference-applied").is_none());
+        let np_rows: Vec<Value> = serde_json::from_str(&non_peek.text()).unwrap();
+        assert_eq!(np_rows.len(), 5);
+
+        // `_format=fhir` incomplete -> SUBSETTED tag present; complete -> absent.
+        let fhir_partial_body = inline_lib_body(
+            "SELECT * FROM pts",
+            &[("pts", pt_vd.clone())],
+            "fhir",
+            Some(2),
+        );
+        let fhir_partial = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&fhir_partial_body)
+            .await;
+        fhir_partial.assert_status(StatusCode::OK);
+        let fp_val: Value = serde_json::from_str(&fhir_partial.text()).unwrap();
+        assert!(
+            fp_val["meta"]["tag"]
+                .as_array()
+                .expect("SUBSETTED meta.tag on incomplete fhir peek")
+                .iter()
+                .any(|t| t["code"] == "SUBSETTED")
+        );
+
+        let fhir_complete_body =
+            inline_lib_body("SELECT * FROM pts", &[("pts", pt_vd)], "fhir", Some(10));
+        let fhir_complete = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&fhir_complete_body)
+            .await;
+        fhir_complete.assert_status(StatusCode::OK);
+        let fc_val: Value = serde_json::from_str(&fhir_complete.text()).unwrap();
+        assert!(
+            fc_val.get("meta").is_none(),
+            "complete fhir peek must omit SUBSETTED tag: {fc_val}"
+        );
+    }
+
+    #[tokio::test]
+    async fn library_audit_event_records_peek_details_and_audits_malformed_peek_before_400() {
+        let backend = SqliteBackend::in_memory().unwrap();
+        backend.init_schema().unwrap();
+        let sink = CollectorSink::default();
+        let auth = Arc::new(AuthMiddlewareState {
+            provider: Arc::new(StubProvider),
+            config: Arc::new(AuthConfig::default()),
+            audit_sink: Arc::new(sink.clone()),
+            audit_source_observer: "Device/test".to_string(),
+            audit_exclusion_filter: ExclusionFilter::new(vec![]),
+            tenant_url_routing: false,
+            sessions: None,
+            public_base_url: "http://localhost:8080".to_string(),
+        });
+        let audit = Arc::new(AuditMiddlewareState {
+            sink: Arc::new(sink.clone()),
+            config: AuditConfig::default(),
+            exclusion_filter: ExclusionFilter::new(Vec::new()),
+        });
+        let mut config = ServerConfig::for_testing();
+        config.request_timeout = 30;
+        let app = helios_rest::create_app_with_auth(
+            backend,
+            config,
+            AuthConfig::default(),
+            Some(auth),
+            Some(audit),
+        );
+        let server = TestServer::new(app).unwrap();
+        let pt_vd = titled_patient_view();
+        let body = inline_lib_body("SELECT * FROM pts", &[("pts", pt_vd)], "json", Some(10));
+
+        // Valid peek -> records peek-requested, peek-basis-requested, peek-wait.
+        let ok = server
+            .post("/$sql-run")
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer system/Patient.rs"),
+            )
+            .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=6"))
+            .json(&body)
+            .await;
+        ok.assert_status(StatusCode::OK);
+        let ok_events: Vec<Value> = sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .filter(|e| event_details(e, "audit-operation") == ["sql-run"])
+            .collect();
+        assert_eq!(ok_events.len(), 1);
+        assert_eq!(event_details(&ok_events[0], "peek-requested"), ["true"]);
+        assert_eq!(
+            event_details(&ok_events[0], "peek-basis-requested"),
+            ["prefix"]
+        );
+        assert_eq!(event_details(&ok_events[0], "peek-wait"), ["6"]);
+
+        // Malformed Prefer: peek on Library -> audited first, THEN 400 Bad Request.
+        sink.events.lock().unwrap().clear();
+        let bad = server
+            .post("/$sql-run")
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer system/Patient.rs"),
+            )
+            .add_header(PREFER, HeaderValue::from_static("peek=bogus"))
+            .json(&body)
+            .await;
+        bad.assert_status(StatusCode::BAD_REQUEST);
+        let bad_events: Vec<Value> = sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .filter(|e| event_details(e, "audit-operation") == ["sql-run"])
+            .collect();
+        assert_eq!(
+            bad_events.len(),
+            1,
+            "malformed Prefer: peek on Library must write a sql-run AuditEvent before 400"
+        );
+        assert!(event_details(&bad_events[0], "peek-requested").is_empty());
     }
 }
