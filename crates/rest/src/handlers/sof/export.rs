@@ -540,6 +540,7 @@ fn subject_output_name(explicit: Option<&str>, resource: &Value, index: usize) -
 /// The plan carried on the returned [`NamedSqlQuery`] is fully resolved —
 /// every artifact fetched, every structural check passed — so the background
 /// export job (Phase 2) needs no storage access to materialize it.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_named_sqlquery<S>(
     state: &AppState<S>,
     tenant: &TenantExtractor,
