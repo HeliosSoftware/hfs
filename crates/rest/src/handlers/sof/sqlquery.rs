@@ -54,9 +54,9 @@ use axum::{
 };
 use helios_auth::Principal;
 use helios_persistence::core::search::SearchProvider;
-use helios_persistence::core::sof_runner::ViewFilters;
-use helios_sof::sqlquery::SqlQueryError;
+use helios_persistence::core::sof_runner::{PeekOrder, ViewFilters};
 use helios_sof::sqlquery::engine::DeclaredColumn;
+use helios_sof::sqlquery::{SqlQueryError, TableSchema};
 use helios_sof::{
     AnsiType, ColumnFhirType, ContentType, NativeDialect, QueryResult, TableRef,
     bind_supplied_params, default_for_fhir_type, extract_sqlquery_params_from_json,
@@ -110,6 +110,9 @@ pub(super) async fn run_library_subject<S>(
     subject: super::subject::ResolvedSubject,
     filters: ViewFilters,
     principal: Option<&Principal>,
+    peek_result: Result<Option<super::peek::PeekRequest>, RestError>,
+    peek_settings: super::peek::PeekSettings,
+    request_entry: std::time::Instant,
 ) -> Result<Response, RestError>
 where
     S: SearchProvider + Send + Sync + 'static,
@@ -214,6 +217,11 @@ where
 
     // Every leaf ViewDefinition in the plan reads the resource type it names,
     // and every terminology dependency its kind.
+    let peek_audit = peek_result
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(super::peek::PeekRequest::audit_details);
     super::authz::authorize_reads(
         &state,
         tenant.context(),
@@ -222,34 +230,118 @@ where
         super::authz::AuditedSubject::from(&subject),
         &plan.dependencies,
         super::authz::plan_resource_types(&plan),
-        None,
+        peek_audit.as_ref(),
     )
     .await?;
+
+    // Raise malformed `Prefer: peek` 400 only after `authorize_reads` so the
+    // request is audited just like ViewDefinition subjects.
+    let peek_request = peek_result?;
 
     // Bind Library.parameter values from the supplied `parameters` Parameters.
     let bindings = bind_supplied_params(&library.parameters, params.parameters.as_ref())
         .map_err(sqlquery_err_to_rest)?;
 
-    // Phase 2: materialize the plan and run the subject's own SQL, with the
-    // same row caps and timeout the pre-graph single-level code enforced.
-    let limits = super::graph::ExecLimits {
-        max_source_rows_per_vd: state.config().sof_sqlquery_max_source_rows_per_vd,
-        max_rows: state.config().sof_sqlquery_max_rows,
-        timeout_secs: state.config().sof_sqlquery_timeout_secs,
-        bound_materialization: true,
-    };
+    // Format output. `header` precedence mirrors `_format`: body > query.
+    let include_header = params
+        .header
+        .or_else(|| parse_header_str(query.header.as_deref()))
+        .unwrap_or(true);
+
     let materialized = std::sync::atomic::AtomicUsize::new(0);
-    let executed = super::graph::execute_plan_counting(
-        &runner,
-        tenant.context(),
-        &filters,
-        &plan,
-        &library.sql,
-        &bindings,
-        limits,
-        &materialized,
-    )
-    .await;
+    let executed: Result<
+        (
+            QueryResult,
+            Vec<TableSchema>,
+            Option<super::peek::PeekReceipt>,
+        ),
+        RestError,
+    > = if let Some(peek) = peek_request {
+        if peek.mode == super::peek::PeekMode::Cohort && peek.strict {
+            return Err(RestError::UnprocessableEntity {
+                message: "Prefer: peek=cohort is not supported on this server with handling=strict"
+                    .to_string(),
+            });
+        }
+        if !matches!(format.as_str(), "fhir" | "application/fhir+json")
+            && parse_content_type(&format, include_header).is_none()
+        {
+            return Err(RestError::BadRequest {
+                message: format!(
+                    "unsupported _format value '{format}'; supported: csv, json, ndjson, parquet, arrow, fhir"
+                ),
+            });
+        }
+        let caller_limit = params.limit.or(query.limit).map(|n| n as usize);
+        let peek_limit = super::peek::validate_peek_limit(caller_limit)?;
+        let config = super::peek::LibraryPeekConfig {
+            limit: peek_limit,
+            config_max_rows: state.config().sof_sqlquery_max_rows,
+            max_source_rows_per_vd: state.config().sof_sqlquery_max_source_rows_per_vd,
+            entry: request_entry,
+            effective_wait_secs: peek.effective_wait_secs,
+            max_resources: peek_settings.max_resources,
+            first_page_size: peek_settings.first_page_size,
+        };
+        super::peek::run_library_prefix_peek(
+            &runner,
+            tenant.context(),
+            &filters,
+            &plan,
+            &library.sql,
+            &bindings,
+            config,
+            &materialized,
+        )
+        .await
+        .map(|outcome| {
+            outcome.receipt.log();
+            (
+                outcome.result,
+                outcome.schemas_in_order,
+                Some(outcome.receipt),
+            )
+        })
+        .map_err(sqlquery_err_to_rest)
+    } else {
+        // Phase 2: materialize the plan and run the subject's own SQL, with the
+        // same row caps and timeout the pre-graph single-level code enforced.
+        let limits = super::graph::ExecLimits {
+            max_source_rows_per_vd: state.config().sof_sqlquery_max_source_rows_per_vd,
+            max_rows: state.config().sof_sqlquery_max_rows,
+            timeout_secs: state.config().sof_sqlquery_timeout_secs,
+            bound_materialization: true,
+            deadline: None,
+            peek: false,
+            peek_order: PeekOrder::Preserve,
+        };
+        super::graph::execute_plan_counting(
+            &runner,
+            tenant.context(),
+            &filters,
+            &plan,
+            &library.sql,
+            &bindings,
+            limits,
+            super::graph::LeafSlices::Unbounded,
+            &materialized,
+        )
+        .await
+        .map(|(mut result, schemas_in_order)| {
+            // SoF v2 PR #353: apply caller-supplied `_limit` as a soft cap on the
+            // final result set, AFTER SQL evaluation (including any in-query LIMIT).
+            // Body wins over URL on conflict. Truncating to fewer rows than the cap
+            // is not an error per the PR's wording.
+            if let Some(user_limit) = params.limit.or(query.limit) {
+                let cap = user_limit as usize;
+                if result.rows.len() > cap {
+                    result.rows.truncate(cap);
+                }
+            }
+            (result, schemas_in_order, None)
+        })
+        .map_err(sqlquery_err_to_rest)
+    };
     // `execute_plan_counting` took the engine by value, so its tables are
     // freed by now, success or not. Once the result and the rendered body
     // below are built too (this guard is dropped after them, on every return
@@ -258,19 +350,8 @@ where
     let mut trim = crate::memory_trim::TrimOnDrop::new(
         materialized.load(std::sync::atomic::Ordering::Relaxed),
     );
-    let (mut result, schemas_in_order) = executed.map_err(sqlquery_err_to_rest)?;
+    let (mut result, schemas_in_order, peek_receipt) = executed?;
     trim.add_rows(result.rows.len());
-
-    // SoF v2 PR #353: apply caller-supplied `_limit` as a soft cap on the
-    // final result set, AFTER SQL evaluation (including any in-query LIMIT).
-    // Body wins over URL on conflict. Truncating to fewer rows than the cap
-    // is not an error per the PR's wording.
-    if let Some(user_limit) = params.limit.or(query.limit) {
-        let cap = user_limit as usize;
-        if result.rows.len() > cap {
-            result.rows.truncate(cap);
-        }
-    }
 
     // Refine output column types: when a result column name matches a column
     // we materialized from a leaf ViewDefinition anywhere in the dependency
@@ -309,15 +390,21 @@ where
         })
         .collect();
 
-    // Format output. `header` precedence mirrors `_format`: body > query.
-    let include_header = params
-        .header
-        .or_else(|| parse_header_str(query.header.as_deref()))
-        .unwrap_or(true);
     let wrap_in_binary = wants_fhir_binary(&format, headers);
-    let (content_type, body) =
-        render_output(&format, include_header, &result, wrap_in_binary, &declared)?;
-    Ok(build_response(content_type, body))
+    let add_subsetted = peek_receipt.as_ref().is_some_and(|r| !r.complete);
+    let (content_type, body) = render_output(
+        &format,
+        include_header,
+        &result,
+        wrap_in_binary,
+        &declared,
+        add_subsetted,
+    )?;
+    let mut response = build_response(content_type, body);
+    if let Some(receipt) = peek_receipt {
+        receipt.apply_headers(response.headers_mut());
+    }
+    Ok(response)
 }
 
 /// Resolves the output format. Precedence (SoF v2 PR #353): body `_format` >
@@ -459,10 +546,21 @@ fn render_output(
     result: &QueryResult,
     wrap_in_binary: bool,
     declared: &[helios_sof::sqlquery::engine::DeclaredColumn],
+    add_subsetted: bool,
 ) -> Result<(&'static str, Vec<u8>), RestError> {
     match format {
         "fhir" | "application/fhir+json" => {
-            let bytes = format_fhir_parameters(result).map_err(sqlquery_err_to_rest)?;
+            let mut bytes = format_fhir_parameters(result).map_err(sqlquery_err_to_rest)?;
+            if add_subsetted {
+                let mut val: Value =
+                    serde_json::from_slice(&bytes).map_err(|e| RestError::InternalError {
+                        message: format!("failed to parse formatted FHIR Parameters: {e}"),
+                    })?;
+                crate::responses::subsetting::add_subsetted_tag(&mut val);
+                bytes = serde_json::to_vec(&val).map_err(|e| RestError::InternalError {
+                    message: format!("failed to serialize FHIR Parameters: {e}"),
+                })?;
+            }
             Ok(("application/fhir+json", bytes))
         }
         _ => {

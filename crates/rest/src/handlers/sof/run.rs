@@ -216,14 +216,13 @@ where
         lint_inline_view_definition(&subject.resource)?;
     }
 
-    // Parse `Prefer: peek` for stored ViewDefinition runs on a slice-capable
-    // runner before authz so valid requests carry pre-run peek audit details,
-    // while malformed peek preferences still pass through `authorize_reads`
-    // (auditing the request like other parameter errors) before returning 400.
-    // Inline `resource` runs and Library subjects ignore peek in H3.
+    // Parse `Prefer: peek` for stored ViewDefinition and Library runs on a
+    // slice-capable runner before authz so valid requests carry pre-run peek
+    // audit details, while malformed peek preferences still pass through
+    // `authorize_reads` (auditing the request like other parameter errors)
+    // before returning 400. Inline `resource` runs ignore peek.
     let peek_settings = super::peek::PeekSettings::from_config(state.config());
-    let peek_result = if subject.kind == SubjectKind::ViewDefinition
-        && body_params.inline_resources.is_empty()
+    let peek_result = if body_params.inline_resources.is_empty()
         && state.sof_runner().is_some_and(|r| r.supports_slices())
     {
         super::peek::PeekRequest::from_headers(
@@ -258,8 +257,6 @@ where
         )
         .await?;
     }
-
-    let peek_request = peek_result?;
 
     // `resource` carries inline FHIR resources to transform instead of using
     // server data, and requires a ViewDefinition subject: how inline resources
@@ -296,9 +293,10 @@ where
         get_content_type_fhir_version(&headers).or_else(|| get_accept_fhir_version(&headers));
 
     let peek_enabled = state.config().sof_peek_enabled;
-    let is_peek = peek_request.is_some();
     let mut response = match subject.kind {
         SubjectKind::ViewDefinition => {
+            let peek_request = peek_result?;
+            let is_peek = peek_request.is_some();
             let params = merge_params(query_params, &body_params);
             let reader_idle_limit = std::time::Duration::from_secs(state.config().request_timeout);
             let resp = execute_view(
@@ -349,6 +347,9 @@ where
                 subject,
                 filters,
                 principal.as_ref(),
+                peek_result,
+                peek_settings,
+                request_entry,
             )
             .await?
         }
