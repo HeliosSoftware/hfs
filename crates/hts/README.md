@@ -358,6 +358,8 @@ Usage: hts run [OPTIONS]
 Options:
       --port <PORT>                Server port [env: HTS_SERVER_PORT=] [default: 8090]
       --host <HOST>                Host to bind [env: HTS_SERVER_HOST=] [default: 127.0.0.1]
+      --allowed-hosts <HOSTS>      Host names requests may be addressed to (comma-separated,
+                                   or * for any) [env: HTS_ALLOWED_HOSTS=] [default: ]
       --log-level <LOG_LEVEL>      Log level (error, warn, info, debug, trace)
                                    [env: HTS_LOG_LEVEL=] [default: info]
       --database-url <URL>         Database URL [env: HTS_DATABASE_URL=] [default: ./data/hts.db]
@@ -379,6 +381,7 @@ Options:
 |----------|---------|-------------|
 | `HTS_SERVER_PORT` | 8090 | Server port |
 | `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind |
+| `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `HTS_SERVER_HOST` is a loopback address, and then only `localhost` and loopback addresses are allowed; any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HTS, list the public name here. |
 | `HTS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HTS_DATABASE_URL` | ./data/hts.db | SQLite database file path |
 | `HTS_STORAGE_BACKEND` | sqlite | Storage backend (`sqlite` or `postgres`) |

@@ -13,6 +13,7 @@ const HARNESS_PREFIXES: [&str; 3] = ["HFS_TEST_", "HFS_E2E_", "HFS_BENCH_"];
 /// quoted `"HFS_…"` literals under `crates/*/src` and in `crates/*/build.rs`,
 /// harness variables aside.
 const KNOWN: &[&str] = &[
+    "HFS_ALLOWED_HOSTS",
     "HFS_AUDIT_BACKEND",
     "HFS_AUDIT_CLOUDWATCH_LOG_GROUP",
     "HFS_AUDIT_CLOUDWATCH_LOG_STREAM",
