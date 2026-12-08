@@ -186,6 +186,12 @@ pub fn create_app_with_config(config: &ServerConfig) -> Router {
                 .into_inner(),
         );
 
+    // A panic in a handler is answered with 500 and an OperationOutcome
+    // instead of a closed connection; the layers below see that 500.
+    app = app.layer(axum::middleware::from_fn(
+        helios_observability::panics::catch_panic,
+    ));
+
     // Add CORS if enabled
     if config.enable_cors {
         app = app.layer(build_cors_layer(config));

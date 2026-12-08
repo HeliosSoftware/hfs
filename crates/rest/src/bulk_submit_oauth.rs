@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use helios_persistence::core::bulk_submit_input::redact_url;
+use helios_persistence::core::bulk_submit_input::{error_chain, redact_url};
 use helios_persistence::core::{FileTokenError, FileTokenProvider};
 use helios_persistence::tenant::TenantId;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
@@ -549,17 +549,19 @@ pub(crate) fn origin_of(url: &str) -> Option<String> {
     origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
-/// Why a request the OAuth client sent failed: the refusal when its host
-/// resolved only to private addresses, the transport error otherwise.
+/// Why a request the OAuth client sent failed. A host that resolved only to
+/// private addresses reads like any other transport failure, so the text
+/// does not say which names exist; that refusal is logged at `warn`.
 fn send_failure(what: &str, shown: &str, error: &reqwest::Error) -> String {
     if crate::bulk_submit_egress::is_blocked_resolution(error) {
-        format!(
-            "{what} {shown} refused: the host {}",
-            crate::bulk_submit_egress::REFUSED_DESTINATION
-        )
-    } else {
-        format!("{what} {shown} failed: {error}")
+        tracing::warn!(
+            request = what,
+            url = %shown,
+            error = %error_chain(error),
+            "bulk-submit OAuth request refused: the host resolved only to addresses that are not permitted destinations"
+        );
     }
+    format!("{what} {shown} failed: {error}")
 }
 
 /// Where a response redirects the request to: its `Location`, resolved
@@ -1269,18 +1271,16 @@ gMMPIjEueYREkCGj6cILnLaP5hAey+Q7JjRgVO6Xqf0u2uCO6yn8UTU=\n\
             ProviderTenants::parse([
                 format!("{}=t", server.uri()),
                 format!("http://localhost:{}=t", server.address().port()),
+                format!("http://no-such-host.invalid:{}=t", server.address().port()),
             ])
             .unwrap(),
             ClientTimeouts::default(),
         )
         .unwrap();
-        for metadata in [
-            format!("{}/.well-known/smart-configuration", server.uri()),
-            format!(
-                "http://localhost:{}/.well-known/smart-configuration",
-                server.address().port()
-            ),
-        ] {
+        async fn reason_for(
+            provider: &JwtClientCredentialsTokenProvider,
+            metadata: String,
+        ) -> String {
             let err = provider
                 .token(
                     &TenantId::new("t"),
@@ -1290,11 +1290,38 @@ gMMPIjEueYREkCGj6cILnLaP5hAey+Q7JjRgVO6Xqf0u2uCO6yn8UTU=\n\
                 )
                 .await
                 .expect_err("no private address is reached");
-            assert!(
-                matches!(&err, FileTokenError::Unavailable(reason) if reason.contains("not a permitted destination")),
-                "{metadata}: {err}"
-            );
+            match err {
+                FileTokenError::Unavailable(reason) => reason,
+                other => panic!("{metadata}: {other}"),
+            }
         }
+
+        // The submitter wrote the address, so the refusal says why.
+        let literal = reason_for(
+            &provider,
+            format!("{}/.well-known/smart-configuration", server.uri()),
+        )
+        .await;
+        assert!(literal.contains("not a permitted destination"), "{literal}");
+
+        // A name that resolves inward reads like a name that does not resolve.
+        let port = server.address().port();
+        let inward = reason_for(
+            &provider,
+            format!("http://localhost:{port}/.well-known/smart-configuration"),
+        )
+        .await;
+        let unresolvable = reason_for(
+            &provider,
+            format!("http://no-such-host.invalid:{port}/.well-known/smart-configuration"),
+        )
+        .await;
+        assert!(!inward.contains("permitted destination"), "{inward}");
+        assert!(inward.starts_with("metadata GET "), "{inward}");
+        assert_eq!(
+            inward.replace("localhost", "HOST"),
+            unresolvable.replace("no-such-host.invalid", "HOST")
+        );
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
