@@ -314,13 +314,17 @@ impl SqliteBackend {
         let path_str = path.as_ref().to_string_lossy();
         let is_memory = path_str == ":memory:";
 
-        // For in-memory databases with connection pools, we need to use a shared-cache
-        // URI so all connections access the same database. Otherwise, each connection
-        // gets its own isolated in-memory database. Each backend instance gets a unique
-        // database name to ensure test isolation.
+        // An in-memory database is opened by name on the `memdb` VFS so every
+        // pooled connection reaches the same database; a plain `:memory:` gives
+        // each connection its own. `memdb` locks the database as a file does, so
+        // a conflicting statement waits `busy_timeout`. A shared-cache URI
+        // (`cache=shared`) locks per table and fails such a statement at once
+        // with `SQLITE_LOCKED`, which `busy_timeout` never retries (#3516,
+        // #3224). The name starts with `/`, which is what makes `memdb` share
+        // it, and is unique per backend instance.
         let manager = if is_memory {
             let db_id = MEMORY_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let uri = format!("file:hfs_mem_{}?mode=memory&cache=shared", db_id);
+            let uri = format!("file:/hfs_mem_{}?vfs=memdb", db_id);
             SqliteConnectionManager::file(uri)
         } else {
             SqliteConnectionManager::file(path.as_ref())
