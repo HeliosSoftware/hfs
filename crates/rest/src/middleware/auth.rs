@@ -334,7 +334,8 @@ async fn session_bearer(
     let Some(sessions) = auth_state.sessions.as_ref() else {
         return SessionBearer::NoSession;
     };
-    let Some(session_id) = helios_auth::cookie_value(headers, helios_auth::SESSION_COOKIE) else {
+    let Some(session_id) = helios_auth::cookie_value(headers, sessions.config().session_cookie())
+    else {
         return SessionBearer::NoSession;
     };
     if helios_auth::is_cross_site(headers)

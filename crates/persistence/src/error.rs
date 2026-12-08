@@ -1323,6 +1323,26 @@ fn postgres_unavailable(context: &str, detail: &dyn std::fmt::Display) -> Backen
     }
 }
 
+/// A [`BackendError::Unavailable`] for a `health_check` whose probe query
+/// failed. The driver text goes to the log and the message is the operation
+/// and the fixed client text, because every layer serves an `Unavailable`
+/// message to the client.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn health_check_unavailable(
+    backend_name: &str,
+    detail: &dyn std::fmt::Display,
+) -> BackendError {
+    tracing::warn!(
+        backend = backend_name,
+        error = %detail,
+        "backend health check failed"
+    );
+    BackendError::Unavailable {
+        backend_name: backend_name.to_string(),
+        message: with_context("Health check failed", CONNECTION_FAILED_TEXT),
+    }
+}
+
 /// Client text for an object store that could not be reached.
 #[cfg(feature = "s3")]
 pub(crate) const OBJECT_STORE_UNAVAILABLE_TEXT: &str =
@@ -2054,6 +2074,32 @@ mod tests {
             }
             other => panic!("expected ConnectionFailed, got {other:?}"),
         }
+    }
+
+    /// A failed health-check probe carries the driver's text, which can name
+    /// the database file or the server address; the message is the operation
+    /// and the fixed client text, and the detail is logged once.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_health_check_unavailable_leaves_the_detail_to_the_log() {
+        let detail = "unable to open database file: /srv/hfs/secret.db";
+        match health_check_unavailable("sqlite", &detail) {
+            BackendError::Unavailable {
+                backend_name,
+                message,
+            } => {
+                assert_eq!(backend_name, "sqlite");
+                assert_eq!(
+                    message,
+                    "Health check failed: the database could not be reached; retry the request"
+                );
+                assert!(!message.contains("secret"));
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        assert!(logs_contain("backend health check failed"));
+        assert!(logs_contain("/srv/hfs/secret.db"));
     }
 
     #[cfg(feature = "postgres")]

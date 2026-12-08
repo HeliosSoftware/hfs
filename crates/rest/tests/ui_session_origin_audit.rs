@@ -28,9 +28,10 @@ const ISSUER: &str = "https://idp.example.com";
 
 const COOKIE: HeaderName = HeaderName::from_static("cookie");
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
-/// The cookie naming the seeded session.
+/// The cookie naming the seeded session: the store marks its cookie `Secure`,
+/// so it carries the `__Host-` prefix (#3181).
 fn session_cookie() -> HeaderValue {
-    HeaderValue::from_static("hfs_session=sess-1")
+    HeaderValue::from_static("__Host-hfs_session=sess-1")
 }
 
 #[derive(Clone, Default)]
@@ -217,7 +218,7 @@ async fn a_refused_request_with_an_unknown_session_cookie_names_no_user() {
     let (server, sink) = server(ExclusionFilter::new(vec![]));
     let response = server
         .get("/Patient")
-        .add_header(COOKIE, HeaderValue::from_static("hfs_session=nope"))
+        .add_header(COOKIE, HeaderValue::from_static("__Host-hfs_session=nope"))
         .add_header(SEC_FETCH_SITE, HeaderValue::from_static("cross-site"))
         .await;
     response.assert_status(StatusCode::UNAUTHORIZED);

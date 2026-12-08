@@ -44,7 +44,10 @@ async fn a_cross_site_import_is_refused() {
     );
     assert_eq!(
         import(
-            app(HtsConfig::default()),
+            app(HtsConfig {
+                host: "0.0.0.0".to_string(),
+                ..HtsConfig::default()
+            }),
             &[("origin", "https://evil.example"), ("host", "hts.internal")]
         )
         .await,

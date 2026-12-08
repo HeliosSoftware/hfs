@@ -243,6 +243,24 @@ pub struct ImportStats {
     /// again is refused the same way.
     #[serde(skip_serializing_if = "is_zero", default)]
     pub conflicts: u32,
+    /// The resources counted in `conflicts`. A chunked import lists a
+    /// resource once per chunk that was refused.
+    #[serde(skip)]
+    pub refused: Vec<RefusedResource>,
+}
+
+/// A resource an import left out because a REST resource holds its canonical
+/// or id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedResource {
+    /// `CodeSystem`, `ValueSet` or `ConceptMap`.
+    pub resource_type: String,
+    /// The id the resource carries in its source file.
+    pub id: String,
+    /// Canonical URL.
+    pub url: String,
+    /// Business version, if the source states one.
+    pub version: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -266,14 +284,28 @@ impl ImportStats {
         self.concepts = self.concepts.saturating_add(other.concepts);
         self.errors.extend(other.errors);
         self.conflicts = self.conflicts.saturating_add(other.conflicts);
+        self.refused.extend(other.refused);
     }
 
-    /// Count a refusal by `check_import_owner` as a conflict. Only these are
-    /// counted; a refusal by the authority check inside the writers is listed
-    /// in `errors` only.
-    pub(crate) fn count_owner_refusal(&mut self, error: &crate::error::HtsError) {
+    /// Count a refusal by `check_import_owner` as a conflict and remember
+    /// which resource it was. Only these are counted; a refusal by the
+    /// authority check inside the writers is listed in `errors` only.
+    pub(crate) fn count_owner_refusal(
+        &mut self,
+        error: &crate::error::HtsError,
+        resource_type: &str,
+        id: &str,
+        url: &str,
+        version: Option<&str>,
+    ) {
         if matches!(error, crate::error::HtsError::Conflict(_)) {
             self.conflicts = self.conflicts.saturating_add(1);
+            self.refused.push(RefusedResource {
+                resource_type: resource_type.to_owned(),
+                id: id.to_owned(),
+                url: url.to_owned(),
+                version: version.map(str::to_owned),
+            });
         }
     }
 
@@ -284,6 +316,7 @@ impl ImportStats {
     pub fn take_errors(&mut self, chunk: ImportStats) {
         self.errors.extend(chunk.errors);
         self.conflicts = self.conflicts.saturating_add(chunk.conflicts);
+        self.refused.extend(chunk.refused);
     }
 }
 
@@ -454,7 +487,42 @@ pub trait BundleImportBackend: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::LanguageFilter;
+    use super::{ImportStats, LanguageFilter};
+    use crate::error::HtsError;
+
+    #[test]
+    fn owner_refusals_are_listed_and_carried_by_merge_and_take_errors() {
+        let mut chunk = ImportStats::default();
+        chunk.count_owner_refusal(
+            &HtsError::Conflict("held".into()),
+            "ValueSet",
+            "vs",
+            "http://example.org/vs",
+            Some("1"),
+        );
+        chunk.count_owner_refusal(
+            &HtsError::StorageError("unrelated".into()),
+            "ValueSet",
+            "other",
+            "http://example.org/other",
+            None,
+        );
+        assert_eq!(chunk.conflicts, 1);
+        assert_eq!(chunk.refused.len(), 1);
+        assert_eq!(chunk.refused[0].resource_type, "ValueSet");
+        assert_eq!(chunk.refused[0].id, "vs");
+        assert_eq!(chunk.refused[0].url, "http://example.org/vs");
+        assert_eq!(chunk.refused[0].version.as_deref(), Some("1"));
+
+        let mut taken = ImportStats::default();
+        taken.take_errors(chunk.clone());
+        assert_eq!((taken.conflicts, taken.refused.len()), (1, 1));
+
+        let mut merged = ImportStats::default();
+        merged.merge(chunk);
+        merged.merge(taken);
+        assert_eq!((merged.conflicts, merged.refused.len()), (2, 2));
+    }
 
     #[test]
     fn empty_spec_allows_everything() {

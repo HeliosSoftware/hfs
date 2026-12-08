@@ -23,7 +23,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use helios_auth::{RequestOrigin, SESSION_COOKIE, SessionPrincipal, SessionStore};
+use helios_auth::{RequestOrigin, SessionPrincipal, SessionStore};
 
 use crate::WebState;
 
@@ -79,7 +79,7 @@ fn describe_refusal(
     sessions: Option<&SessionStore>,
 ) -> CrossSiteRefusal {
     let user = sessions.and_then(|sessions| {
-        let id = helios_auth::cookie_value(headers, SESSION_COOKIE)?;
+        let id = helios_auth::cookie_value(headers, sessions.config().session_cookie())?;
         sessions.get(&id).map(|session| session.principal)
     });
     CrossSiteRefusal {
@@ -201,7 +201,7 @@ mod tests {
         let request = headers(&[
             ("origin", "https://evil.example"),
             ("sec-fetch-site", "cross-site"),
-            ("cookie", "hfs_lang=es; hfs_session=sess-1"),
+            ("cookie", "hfs_lang=es; __Host-hfs_session=sess-1"),
         ]);
         let refusal = describe_refusal(&Method::POST, "/ui/tenants", &request, Some(&store));
         assert_eq!(refusal.method, "POST");
@@ -221,7 +221,7 @@ mod tests {
         let store = store_with_session("sess-1");
         let unknown = headers(&[
             ("origin", "https://evil.example"),
-            ("cookie", "hfs_session=nope"),
+            ("cookie", "__Host-hfs_session=nope"),
         ]);
         let refusal = describe_refusal(&Method::POST, "/ui/tenants", &unknown, Some(&store));
         assert!(refusal.user.is_none());
@@ -235,7 +235,7 @@ mod tests {
         let refusal = describe_refusal(&Method::DELETE, "/ui/tenants/a", &no_cookie, Some(&store));
         assert!(refusal.user.is_none());
 
-        let known = headers(&[("cookie", "hfs_session=sess-1")]);
+        let known = headers(&[("cookie", "__Host-hfs_session=sess-1")]);
         let refusal = describe_refusal(&Method::POST, "/ui/tenants", &known, None);
         assert!(refusal.user.is_none(), "no login installed: no user");
     }
