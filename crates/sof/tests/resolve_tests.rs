@@ -381,3 +381,41 @@ fn a_typed_reference_never_resolves_to_another_records_contained_resource() {
     assert_eq!(rows.len(), 1, "{rows:#?}");
     assert_eq!(rows[0]["family"], serde_json::json!("Real"), "{rows:#?}");
 }
+
+/// A reference that is neither `#id`, a bare id nor `Type/id` does not resolve
+/// locally: a resource of any type whose id equals the reference's last path
+/// segment must not stand in for it.
+#[test]
+fn an_untyped_reference_never_resolves_by_its_trailing_segment() {
+    let bundle = create_test_bundle(&[
+        serde_json::json!({
+            "resourceType": "Organization", "id": "abc", "name": "PlantedByIdOnly"
+        }),
+        serde_json::json!({
+            "resourceType": "Observation", "id": "obs", "status": "final",
+            "code": { "text": "x" },
+            "subject": { "reference": "https://elsewhere.example/records/abc" }
+        }),
+        serde_json::json!({
+            "resourceType": "Observation", "id": "obs-canonical", "status": "final",
+            "code": { "text": "x" },
+            "subject": { "reference": "http://loinc.org/vs/abc" }
+        }),
+    ])
+    .expect("bundle");
+    let view = serde_json::json!({
+        "resource": "Observation",
+        "select": [{ "column": [
+            { "name": "id", "path": "id" },
+            { "name": "name", "path": "subject.resolve().name" },
+            { "name": "resolved", "path": "subject.resolve().exists()" }
+        ] }]
+    });
+
+    let rows = run(&view, bundle);
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    for row in &rows {
+        assert_eq!(row["name"], serde_json::Value::Null, "{rows:#?}");
+        assert_eq!(row["resolved"], serde_json::json!(false), "{rows:#?}");
+    }
+}

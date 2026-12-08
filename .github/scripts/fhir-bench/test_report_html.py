@@ -355,7 +355,7 @@ class Timing(unittest.TestCase):
 
 
 class LegacyTrend(unittest.TestCase):
-    """Pure-Python side of the trend: index mode, failed rebuild, --trend-max, legacy-point.json."""
+    """Pure-Python side of the trend: index mode, failed rebuild, --trend-max."""
     @classmethod
     def setUpClass(cls):
         sys.path.insert(0, HERE)
@@ -502,17 +502,12 @@ class LegacyTrend(unittest.TestCase):
             p["source"] = source
         return p
 
-    def test_load_history_reads_legacy_only_when_no_report_data(self):
+    def test_load_history_reads_only_report_data(self):
         with tempfile.TemporaryDirectory() as t:
-            self.hist(t, "10", "legacy-point.json", self.pt("10", "comparison.md", False))
+            self.hist(t, "10", "legacy-point.json", self.pt("10", None, False))  # ignored
             self.hist(t, "11", "report-data.json", self.pt("11", None, True))
-            self.hist(t, "12", "legacy-point.json", self.pt("12", "comparison.md", False))
-            with open(os.path.join(t, "12", "report-data.json"), "w", encoding="utf-8") as fh:
-                json.dump({"run": "12", "legs": {"sqlite": {"point": self.pt("12", None, True)}}}, fh)
             h = dict(self.R.load_history(t))
-            self.assertEqual(sorted(h), ["10", "11", "12"])
-            self.assertEqual(h["10"]["legs"]["sqlite"]["point"]["source"], "comparison.md")
-            self.assertNotIn("source", h["12"]["legs"]["sqlite"]["point"])
+            self.assertEqual(sorted(h), ["11"])
 
     def test_trend_max_limits_points(self):
         hist = [(str(i), {"legs": {"sqlite": {"point": self.pt(str(i))}}}) for i in range(20, 30)]
