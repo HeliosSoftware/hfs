@@ -168,11 +168,13 @@ async fn login_redirects_to_the_idp_with_pkce_and_sets_the_pending_cookie() {
     let cookies = set_cookies(&response);
     let pending = cookies
         .iter()
-        .find(|c| c.starts_with("hfs_login="))
+        .find(|c| c.starts_with("__Host-hfs_login="))
         .expect("pending-login cookie");
     assert!(pending.contains("HttpOnly"), "{pending}");
     assert!(pending.contains("SameSite=Lax"), "{pending}");
     assert!(pending.contains("Secure"), "{pending}");
+    assert!(pending.contains("Path=/;"), "{pending}");
+    assert!(!pending.contains("Domain"), "{pending}");
 }
 
 #[tokio::test]
@@ -222,7 +224,7 @@ async fn a_valid_session_cookie_passes_the_gate() {
     let response = app
         .oneshot(
             Request::get("/ui/status")
-                .header(header::COOKIE, format!("hfs_session={}", session.id))
+                .header(header::COOKIE, format!("__Host-hfs_session={}", session.id))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -232,13 +234,81 @@ async fn a_valid_session_cookie_passes_the_gate() {
 }
 
 #[tokio::test]
+async fn the_unprefixed_session_cookie_does_not_pass_the_gate() {
+    let _serial = SERIAL.lock().await;
+    let (app, sessions) = app();
+    let session = seeded_session(&sessions);
+    let response = app
+        .oneshot(
+            Request::get("/ui/status")
+                .header(header::COOKIE, format!("hfs_session={}", session.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/ui/login?next=%2Fui%2Fstatus"
+    );
+}
+
+#[tokio::test]
+async fn two_session_cookies_are_treated_as_signed_out() {
+    let _serial = SERIAL.lock().await;
+    let (app, sessions) = app();
+    let session = seeded_session(&sessions);
+    let response = app
+        .oneshot(
+            Request::get("/ui/status")
+                .header(
+                    header::COOKIE,
+                    format!(
+                        "__Host-hfs_session={id}; __Host-hfs_session={id}",
+                        id = session.id
+                    ),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/ui/login?next=%2Fui%2Fstatus"
+    );
+}
+
+#[tokio::test]
+async fn a_callback_carrying_two_pending_cookies_is_rejected() {
+    let _serial = SERIAL.lock().await;
+    let (app, sessions) = app();
+    let (pending_id, _) = sessions.begin("/ui").await;
+    let response = app
+        .oneshot(
+            Request::get("/ui/callback?code=abc&state=whatever")
+                .header(
+                    header::COOKIE,
+                    format!("__Host-hfs_login=planted; __Host-hfs_login={pending_id}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn an_unknown_session_cookie_is_treated_as_signed_out() {
     let _serial = SERIAL.lock().await;
     let (app, _) = app();
     let response = app
         .oneshot(
             Request::get("/ui/status")
-                .header(header::COOKIE, "hfs_session=not-a-session")
+                .header(header::COOKIE, "__Host-hfs_session=not-a-session")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -273,7 +343,7 @@ async fn callback_with_a_state_mismatch_is_rejected_and_the_pending_login_is_con
     let (pending_id, _) = sessions.begin("/ui").await;
     let request = || {
         Request::get("/ui/callback?code=abc&state=wrong")
-            .header(header::COOKIE, format!("hfs_login={pending_id}"))
+            .header(header::COOKIE, format!("__Host-hfs_login={pending_id}"))
             .body(Body::empty())
             .unwrap()
     };
@@ -283,7 +353,7 @@ async fn callback_with_a_state_mismatch_is_rejected_and_the_pending_login_is_con
     assert!(
         set_cookies(&response)
             .iter()
-            .any(|c| c.starts_with("hfs_login=;") && c.contains("Max-Age=0")),
+            .any(|c| c.starts_with("__Host-hfs_login=;") && c.contains("Max-Age=0")),
         "{:?}",
         set_cookies(&response)
     );
@@ -317,7 +387,7 @@ async fn a_ui_write_from_a_sibling_site_is_refused() {
     let response = app
         .oneshot(
             Request::post("/ui/logout")
-                .header(header::COOKIE, format!("hfs_session={}", session.id))
+                .header(header::COOKIE, format!("__Host-hfs_session={}", session.id))
                 .header("sec-fetch-site", "same-site")
                 .body(Body::empty())
                 .unwrap(),
@@ -339,7 +409,7 @@ async fn a_ui_write_from_the_public_origin_passes_behind_a_host_rewriting_proxy(
     let response = app
         .oneshot(
             Request::post("/ui/logout")
-                .header(header::COOKIE, format!("hfs_session={}", session.id))
+                .header(header::COOKIE, format!("__Host-hfs_session={}", session.id))
                 .header(header::ORIGIN, "http://localhost:8080")
                 .header(header::HOST, "10.0.0.5:9000")
                 .body(Body::empty())
@@ -359,7 +429,7 @@ async fn logout_clears_the_session_and_sends_the_browser_to_the_idp_end_session(
     let response = app
         .oneshot(
             Request::post("/ui/logout")
-                .header(header::COOKIE, format!("hfs_session={}", session.id))
+                .header(header::COOKIE, format!("__Host-hfs_session={}", session.id))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -382,7 +452,7 @@ async fn logout_clears_the_session_and_sends_the_browser_to_the_idp_end_session(
     assert!(
         set_cookies(&response)
             .iter()
-            .any(|c| c.starts_with("hfs_session=;") && c.contains("Max-Age=0"))
+            .any(|c| c.starts_with("__Host-hfs_session=;") && c.contains("Max-Age=0"))
     );
     assert!(sessions.get(&session.id).is_none(), "session is gone");
 }
@@ -440,7 +510,7 @@ async fn a_session_whose_token_is_dead_is_dropped_at_the_gate_not_after_a_stale_
     let response = app
         .oneshot(
             Request::get("/ui/status")
-                .header(header::COOKIE, "hfs_session=sess-dead")
+                .header(header::COOKIE, "__Host-hfs_session=sess-dead")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -465,7 +535,7 @@ async fn a_signed_in_page_shows_the_user_in_the_account_menu_with_sign_out() {
     let response = app
         .oneshot(
             Request::get("/ui")
-                .header(header::COOKIE, format!("hfs_session={}", session.id))
+                .header(header::COOKIE, format!("__Host-hfs_session={}", session.id))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -547,7 +617,7 @@ async fn a_signed_in_page_self_calls_with_the_session_bearer_not_the_service_tok
     let response = app
         .oneshot(
             Request::get("/ui/sql/view-definitions")
-                .header(header::COOKIE, format!("hfs_session={}", session.id))
+                .header(header::COOKIE, format!("__Host-hfs_session={}", session.id))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -573,8 +643,16 @@ async fn a_signed_in_page_self_calls_with_the_session_bearer_not_the_service_tok
 /// A login whose provider grants `scopes` to the seeded session, mounted over
 /// an in-memory registry holding tenant `beta`.
 async fn admin_app(scopes: &str) -> (Router, Arc<SessionStore>, Arc<dyn ResourceStorage>) {
+    admin_app_for(scopes, None).await
+}
+
+/// [`admin_app`] with the seeded session's token bound to `tenant`.
+async fn admin_app_for(
+    scopes: &str,
+    tenant: Option<&str>,
+) -> (Router, Arc<SessionStore>, Arc<dyn ResourceStorage>) {
     let sessions = Arc::new(SessionStore::new(login_config()));
-    helios_ui::set_interactive_login(runtime(&sessions, scopes));
+    helios_ui::set_interactive_login(runtime_for(&sessions, scopes, tenant));
     let backend = SqliteBackend::in_memory().expect("in-memory sqlite");
     backend.init_schema().expect("init schema");
     let store: Arc<dyn ResourceStorage> = Arc::new(backend);
@@ -603,7 +681,7 @@ async fn signed_in(router: &Router, method: &str, uri: &str, body: &str) -> Stat
             Request::builder()
                 .method(method)
                 .uri(uri)
-                .header(header::COOKIE, "hfs_session=sess-test-1")
+                .header(header::COOKIE, "__Host-hfs_session=sess-test-1")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -671,6 +749,75 @@ async fn a_session_with_a_system_scope_still_administers() {
 }
 
 #[tokio::test]
+async fn a_tenant_bound_session_cannot_administer_whatever_its_scopes() {
+    let _serial = SERIAL.lock().await;
+    let (router, sessions, store) = admin_app_for("system/*.cruds", Some("acme")).await;
+    seeded_session(&sessions);
+
+    assert_eq!(
+        signed_in(&router, "GET", "/ui/tenants/rows", "").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        signed_in(
+            &router,
+            "POST",
+            "/ui/tenants",
+            "id=newco&display_name=NewCo"
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(store.get_tenant("newco").await.unwrap().is_none());
+    assert_eq!(
+        signed_in(&router, "DELETE", "/ui/tenants/beta?purge=true", "").await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        store.get_tenant("beta").await.unwrap().is_some(),
+        "the refused purge must leave the tenant intact"
+    );
+    assert_eq!(
+        signed_in(&router, "GET", "/ui/bulk-import", "").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_ne!(
+        signed_in(&router, "GET", "/ui/settings", "").await,
+        StatusCode::FORBIDDEN
+    );
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/tenants")
+                .header(header::COOKIE, "__Host-hfs_session=sess-test-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.contains("bound to one tenant"), "{text}");
+}
+
+#[tokio::test]
+async fn an_empty_tenant_claim_is_no_claim_for_administration() {
+    let _serial = SERIAL.lock().await;
+    let (router, sessions, _store) = admin_app_for("system/*.cruds", Some("")).await;
+    seeded_session(&sessions);
+
+    assert_eq!(
+        signed_in(&router, "GET", "/ui/tenants/rows", "").await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn the_method_bit_is_checked_not_just_the_system_context() {
     let _serial = SERIAL.lock().await;
     let (router, sessions, store) = admin_app("system/*.r").await;
@@ -728,7 +875,7 @@ async fn signed_in_body(
             Request::builder()
                 .method(method)
                 .uri(uri)
-                .header(header::COOKIE, "hfs_session=sess-test-1")
+                .header(header::COOKIE, "__Host-hfs_session=sess-test-1")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from(body.to_string()))
                 .unwrap(),

@@ -99,6 +99,8 @@ fn tenant_context(tenant: &str) -> TenantContext {
 fn limits() -> SubscriptionConfig {
     SubscriptionConfig {
         event_queue_capacity: 32,
+        // These tests drive one tenant against the whole ingress queue.
+        event_queue_capacity_per_tenant: Some(32),
         max_pending_notifications: 32,
         per_subscription_queue_capacity: 8,
         dispatch_concurrency: 4,

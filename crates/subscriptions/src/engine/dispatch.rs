@@ -24,6 +24,7 @@ fn key(snapshot: &SubscriptionSnapshot) -> Key {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchSnapshot {
     pub event_queue_capacity: usize,
+    pub event_queue_capacity_per_tenant: usize,
     pub max_pending_notifications: usize,
     pub per_subscription_queue_capacity: usize,
     pub max_pending_notifications_per_tenant: usize,
@@ -41,6 +42,9 @@ pub struct DispatchSnapshot {
     pub pending_activations: usize,
     pub active_activations: usize,
     pub dropped_ingress_full: u64,
+    /// Resource events refused because their tenant already held its share
+    /// of the ingress queue.
+    pub dropped_ingress_tenant_full: u64,
     pub dropped_ingress_closed: u64,
     pub dropped_global_full: u64,
     pub dropped_tenant_full: u64,
@@ -98,12 +102,14 @@ struct EventWork {
 struct IngressGuard {
     state: Weak<SchedulerState>,
     permit: Option<OwnedSemaphorePermit>,
+    tenant: String,
 }
 impl IngressGuard {
     fn begin_evaluation(mut self, state: &Arc<SchedulerState>) -> EvaluationGuard {
         {
             let mut inner = state.lock();
             inner.stats.ingress_queued -= 1;
+            inner.release_tenant_ingress(&self.tenant);
             inner.stats.evaluating_events += 1;
         }
         // recv() already returned mpsc capacity. Retain our ingress slot until
@@ -118,7 +124,9 @@ impl IngressGuard {
 impl Drop for IngressGuard {
     fn drop(&mut self) {
         if let Some(state) = self.state.upgrade() {
-            state.lock().stats.ingress_queued -= 1;
+            let mut inner = state.lock();
+            inner.stats.ingress_queued -= 1;
+            inner.release_tenant_ingress(&self.tenant);
         }
     }
 }
@@ -205,12 +213,25 @@ struct Inner {
     /// Attempt slots per tenant, against `dispatch_concurrency_per_tenant`.
     /// An entry lives while an attempt of that tenant runs or waits.
     tenant_attempts: HashMap<String, TenantAttempts>,
+    /// Resource events waiting for evaluation per tenant, against
+    /// `event_queue_capacity_per_tenant`.
+    tenant_ingress: HashMap<String, usize>,
     activations: HashMap<Key, Activation>,
     closed: bool,
 }
 struct TenantAttempts {
     users: usize,
     slots: Arc<Semaphore>,
+}
+impl Inner {
+    fn release_tenant_ingress(&mut self, tenant: &str) {
+        if let Some(count) = self.tenant_ingress.get_mut(tenant) {
+            *count -= 1;
+            if *count == 0 {
+                self.tenant_ingress.remove(tenant);
+            }
+        }
+    }
 }
 
 pub(super) struct SchedulerState {
@@ -684,6 +705,9 @@ impl SchedulerOwner {
                 inner: Mutex::new(Inner {
                     stats: DispatchSnapshot {
                         event_queue_capacity: config.event_queue_capacity,
+                        event_queue_capacity_per_tenant: config
+                            .event_queue_capacity_per_tenant
+                            .unwrap_or(config.event_queue_capacity),
                         max_pending_notifications: config.max_pending_notifications,
                         per_subscription_queue_capacity: config.per_subscription_queue_capacity,
                         max_pending_notifications_per_tenant: config
@@ -704,6 +728,7 @@ impl SchedulerOwner {
                         pending_activations: 0,
                         active_activations: 0,
                         dropped_ingress_full: 0,
+                        dropped_ingress_tenant_full: 0,
                         dropped_ingress_closed: 0,
                         dropped_global_full: 0,
                         dropped_tenant_full: 0,
@@ -715,6 +740,7 @@ impl SchedulerOwner {
                     queues: HashMap::new(),
                     tenant_resident: HashMap::new(),
                     tenant_attempts: HashMap::new(),
+                    tenant_ingress: HashMap::new(),
                     activations: HashMap::new(),
                     closed: false,
                 }),
@@ -828,8 +854,11 @@ impl SchedulerOwner {
         *started = true;
         true
     }
+    /// Admits one resource event of `tenant`, or sheds it without calling
+    /// `build` when the ingress queue, or the tenant's share of it, is full.
     pub(super) fn enqueue(
         &self,
+        tenant: &str,
         build: impl FnOnce() -> ResourceEvent,
         receipt: bool,
     ) -> Option<oneshot::Receiver<()>> {
@@ -839,12 +868,12 @@ impl SchedulerOwner {
             Ok(permit) => permit,
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 self.state.lock().stats.dropped_ingress_full += 1;
-                warn!("Subscription resource event shed: ingress queue full (drop-new)");
+                warn!(tenant_id = %tenant, "Subscription resource event shed: ingress queue full (drop-new)");
                 return None;
             }
             Err(tokio::sync::TryAcquireError::Closed) => {
                 self.state.lock().stats.dropped_ingress_closed += 1;
-                warn!("Subscription resource event shed: ingress closed");
+                warn!(tenant_id = %tenant, "Subscription resource event shed: ingress closed");
                 return None;
             }
         };
@@ -852,12 +881,12 @@ impl SchedulerOwner {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.state.lock().stats.dropped_ingress_full += 1;
-                warn!("Subscription resource event shed: ingress queue full (drop-new)");
+                warn!(tenant_id = %tenant, "Subscription resource event shed: ingress queue full (drop-new)");
                 return None;
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.state.lock().stats.dropped_ingress_closed += 1;
-                warn!("Subscription resource event shed: ingress closed");
+                warn!(tenant_id = %tenant, "Subscription resource event shed: ingress closed");
                 return None;
             }
         };
@@ -867,11 +896,20 @@ impl SchedulerOwner {
                 inner.stats.dropped_ingress_closed += 1;
                 return None;
             }
+            if inner.tenant_ingress.get(tenant).copied().unwrap_or(0)
+                >= inner.stats.event_queue_capacity_per_tenant
+            {
+                inner.stats.dropped_ingress_tenant_full += 1;
+                warn!(tenant_id = %tenant, "Subscription resource event shed: tenant share of the ingress queue full (drop-new)");
+                return None;
+            }
+            *inner.tenant_ingress.entry(tenant.to_string()).or_default() += 1;
             inner.stats.ingress_queued += 1;
         }
         let ingress = IngressGuard {
             state: Arc::downgrade(&self.state),
             permit: Some(ingress_permit),
+            tenant: tenant.to_string(),
         };
         let (completion, receiver) = if receipt {
             let (ticket, receiver) = CompletionTicket::new();
@@ -982,10 +1020,14 @@ mod tests {
     async fn ingress_reserves_before_build_and_close_resolves_buffered_receipts() {
         let engine = engine(2);
         let owner = &engine.scheduler;
-        let receipt = owner.enqueue(event, true).unwrap();
+        let receipt = owner.enqueue("tenant", event, true).unwrap();
         assert!(
             owner
-                .enqueue(|| panic!("full admission must not clone/build"), false)
+                .enqueue(
+                    "tenant",
+                    || panic!("full admission must not clone/build"),
+                    false
+                )
                 .is_none()
         );
         assert_eq!(owner.state.snapshot().dropped_ingress_full, 1);
@@ -995,7 +1037,11 @@ mod tests {
         assert_eq!(owner.state.snapshot().ingress_queued, 0);
         assert!(
             owner
-                .enqueue(|| panic!("closed admission must not build"), false)
+                .enqueue(
+                    "tenant",
+                    || panic!("closed admission must not build"),
+                    false
+                )
                 .is_none()
         );
         assert_eq!(owner.state.snapshot().dropped_ingress_closed, 1);
@@ -1004,7 +1050,7 @@ mod tests {
     async fn received_event_holds_ingress_budget_until_atomic_evaluation_handoff() {
         let engine = engine(2);
         let owner = &engine.scheduler;
-        let receipt = owner.enqueue(event, true).unwrap();
+        let receipt = owner.enqueue("tenant", event, true).unwrap();
         let mut receiver = owner.receiver.lock().unwrap().take().unwrap();
         let work = receiver.try_recv().unwrap(); // mpsc has released its slot
         assert_eq!(owner.sender.capacity(), 1);
@@ -1018,6 +1064,7 @@ mod tests {
         assert!(
             owner
                 .enqueue(
+                    "tenant",
                     || panic!("received but not evaluating still owns the ingress slot"),
                     false
                 )
@@ -1037,6 +1084,7 @@ mod tests {
         );
         let second = owner
             .enqueue(
+                "tenant",
                 || {
                     let snapshot = owner.state.snapshot();
                     assert_eq!(
@@ -1063,9 +1111,91 @@ mod tests {
         assert!(owner.state.ingress_slots.is_closed());
         assert!(
             owner
-                .enqueue(|| panic!("closed ingress must not build"), false)
+                .enqueue("tenant", || panic!("closed ingress must not build"), false)
                 .is_none()
         );
+    }
+
+    fn event_of(tenant: &str) -> ResourceEvent {
+        ResourceEvent {
+            tenant_id: TenantId::new(tenant),
+            ..event()
+        }
+    }
+    fn queued_for(owner: &SchedulerOwner, tenant: &str) -> usize {
+        owner
+            .state
+            .lock()
+            .tenant_ingress
+            .get(tenant)
+            .copied()
+            .unwrap_or(0)
+    }
+    #[tokio::test]
+    async fn one_tenant_holds_at_most_its_share_of_the_ingress_queue() {
+        let engine = SubscriptionEngine::new(
+            SubscriptionConfig {
+                event_queue_capacity: 4,
+                event_queue_capacity_per_tenant: Some(2),
+                ..Default::default()
+            },
+            "http://localhost".into(),
+        );
+        let owner = &engine.scheduler;
+        assert_eq!(owner.state.snapshot().event_queue_capacity_per_tenant, 2);
+        for _ in 0..2 {
+            owner.enqueue("busy", || event_of("busy"), false);
+        }
+        for _ in 0..3 {
+            owner.enqueue(
+                "busy",
+                || panic!("a tenant at its share must not clone/build"),
+                false,
+            );
+        }
+        let snapshot = owner.state.snapshot();
+        assert_eq!(snapshot.ingress_queued, 2);
+        assert_eq!(snapshot.dropped_ingress_tenant_full, 3);
+        assert_eq!(snapshot.dropped_ingress_full, 0);
+
+        for _ in 0..2 {
+            owner.enqueue("quiet", || event_of("quiet"), false);
+        }
+        let snapshot = owner.state.snapshot();
+        assert_eq!(
+            snapshot.ingress_queued, 4,
+            "another tenant keeps the rest of the queue"
+        );
+        assert_eq!(queued_for(owner, "busy"), 2);
+        assert_eq!(queued_for(owner, "quiet"), 2);
+
+        owner.enqueue("quiet", || panic!("a full queue must not build"), false);
+        let snapshot = owner.state.snapshot();
+        assert_eq!(snapshot.dropped_ingress_full, 1);
+        assert_eq!(snapshot.dropped_ingress_tenant_full, 3);
+
+        let mut receiver = owner.receiver.lock().unwrap().take().unwrap();
+        let EventWork {
+            event: first,
+            completion: _,
+            ingress,
+        } = receiver.try_recv().unwrap();
+        assert_eq!(first.tenant_id.as_str(), "busy");
+        let evaluating = ingress.begin_evaluation(&owner.state);
+        assert_eq!(
+            queued_for(owner, "busy"),
+            1,
+            "an event under evaluation no longer counts against its tenant"
+        );
+        owner.enqueue("busy", || event_of("busy"), false);
+        assert_eq!(queued_for(owner, "busy"), 2);
+        assert_eq!(owner.state.snapshot().ingress_queued, 4);
+        assert_eq!(owner.state.snapshot().dropped_ingress_tenant_full, 3);
+
+        drop(evaluating);
+        drop(receiver);
+        assert_eq!(owner.state.snapshot().ingress_queued, 0);
+        assert!(owner.state.lock().tenant_ingress.is_empty());
     }
 
     #[test]
