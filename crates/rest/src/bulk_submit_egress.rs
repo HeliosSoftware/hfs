@@ -14,16 +14,146 @@
 //!    such address, so the connection can only go to an address that passed
 //!    the check: there is no second lookup for a rebinding name to win.
 //!
+//! With `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` set, the client hands a DNS
+//! name to the proxy and never resolves it, so rule 2 does not see it. While
+//! a proxy is set ([`ProxyHosts`]):
+//!
+//! - a name is resolved here before the request is sent and before a redirect
+//!   to another host is followed, and refused when it resolves only to such
+//!   addresses ([`name_resolves_inward`]). The proxy resolves the name again,
+//!   so a name only the proxy can resolve, or one that answers differently
+//!   the second time, is the proxy's to refuse;
+//! - the proxy's own host is the operator's choice and is resolved without
+//!   the filter.
+//!
 //! A listed provider is the operator's own choice, and the list already
 //! confines every request to it, so with a list configured these rules do not
 //! apply.
 
 use std::error::Error as StdError;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::{Host, Url};
+
+/// How long a check made ahead of a proxied request waits for the system
+/// resolver before leaving the name to the proxy.
+const NAME_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The variables the HTTP client reads a proxy from, in the order it reads
+/// each pair.
+const PROXY_VARIABLES: [[&str; 2]; 3] = [
+    ["HTTP_PROXY", "http_proxy"],
+    ["HTTPS_PROXY", "https_proxy"],
+    ["ALL_PROXY", "all_proxy"],
+];
+
+/// The hosts of the proxies named in the process environment. Empty when no
+/// proxy is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProxyHosts(Vec<String>);
+
+impl ProxyHosts {
+    /// Reads `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (and their lowercase
+    /// forms) from the process environment.
+    pub(crate) fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// [`Self::from_env`] over any source of variables.
+    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let mut hosts = Vec::new();
+        for names in PROXY_VARIABLES {
+            let host = names
+                .iter()
+                .find_map(|name| lookup(name))
+                .and_then(|value| proxy_host(&value));
+            if let Some(host) = host.filter(|host| !hosts.contains(host)) {
+                hosts.push(host);
+            }
+        }
+        Self(hosts)
+    }
+
+    /// `true` when no proxy is set.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `host` is the host of a proxy.
+    fn contains(&self, host: &str) -> bool {
+        self.0.iter().any(|proxy| proxy.eq_ignore_ascii_case(host))
+    }
+}
+
+/// The host of a proxy setting, which may omit the scheme (`proxy:3128`).
+fn proxy_host(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let url = if value.contains("://") {
+        Url::parse(value)
+    } else {
+        Url::parse(&format!("http://{value}"))
+    }
+    .ok()?;
+    match url.host()? {
+        Host::Domain(name) => Some(name.to_ascii_lowercase()),
+        Host::Ipv4(v4) => Some(v4.to_string()),
+        Host::Ipv6(v6) => Some(v6.to_string()),
+    }
+}
+
+/// The DNS name `url` is addressed to, when its host is one.
+pub(crate) fn dns_name(url: &Url) -> Option<&str> {
+    match url.host() {
+        Some(Host::Domain(name)) => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether there is at least one address and every one is blocked.
+fn only_blocked(addrs: impl Iterator<Item = SocketAddr>) -> bool {
+    let mut any = false;
+    for addr in addrs {
+        if !is_blocked_ip(addr.ip()) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Whether `host` resolves here, and only to blocked addresses. A name that
+/// does not resolve, or not within [`NAME_CHECK_TIMEOUT`], is not refused: a
+/// proxy may be the only resolver that knows it.
+pub(crate) async fn name_resolves_inward(host: &str) -> bool {
+    match tokio::time::timeout(NAME_CHECK_TIMEOUT, tokio::net::lookup_host((host, 0))).await {
+        Ok(Ok(addrs)) => only_blocked(addrs),
+        _ => false,
+    }
+}
+
+/// [`name_resolves_inward`] for a caller that cannot await, the redirect
+/// policy. The lookup runs on its own thread; the caller waits for it at
+/// most [`NAME_CHECK_TIMEOUT`].
+pub(crate) fn name_resolves_inward_blocking(host: &str) -> bool {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let name = host.to_string();
+    std::thread::spawn(move || {
+        let resolved = (name.as_str(), 0)
+            .to_socket_addrs()
+            .map(|addrs| addrs.collect::<Vec<SocketAddr>>());
+        let _ = sender.send(resolved);
+    });
+    match receiver.recv_timeout(NAME_CHECK_TIMEOUT) {
+        Ok(Ok(addrs)) => only_blocked(addrs.into_iter()),
+        _ => false,
+    }
+}
 
 /// Why a URL was refused, after the URL itself.
 pub(crate) const REFUSED_DESTINATION: &str = "is not a permitted destination: loopback, private and link-local addresses are refused unless HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS=true or the origin is listed in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS";
@@ -99,11 +229,23 @@ pub(crate) fn is_blocked_resolution(error: &reqwest::Error) -> bool {
     false
 }
 
-/// Resolves through the system resolver and drops every blocked address.
-pub(crate) struct PublicOnlyResolver;
+/// Resolves through the system resolver and drops every blocked address,
+/// except for the host of a proxy: with a proxy set that is the only name the
+/// client resolves, and where it lives is the operator's choice.
+pub(crate) struct PublicOnlyResolver {
+    proxies: ProxyHosts,
+}
+
+impl PublicOnlyResolver {
+    /// A resolver that leaves the addresses of `proxies` unfiltered.
+    pub(crate) fn new(proxies: ProxyHosts) -> Self {
+        Self { proxies }
+    }
+}
 
 impl Resolve for PublicOnlyResolver {
     fn resolve(&self, name: Name) -> Resolving {
+        let is_proxy = self.proxies.contains(name.as_str());
         Box::pin(async move {
             let host = name.as_str().to_string();
             let resolved: Vec<SocketAddr> =
@@ -111,7 +253,7 @@ impl Resolve for PublicOnlyResolver {
             let allowed: Vec<SocketAddr> = resolved
                 .iter()
                 .copied()
-                .filter(|addr| !is_blocked_ip(addr.ip()))
+                .filter(|addr| is_proxy || !is_blocked_ip(addr.ip()))
                 .collect();
             if allowed.is_empty() && !resolved.is_empty() {
                 return Err(Box::new(BlockedResolution { host }) as Box<dyn StdError + Send + Sync>);
@@ -191,7 +333,10 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let url = format!("http://localhost:{}/x", server.address().port());
         let client = reqwest::Client::builder()
-            .dns_resolver(std::sync::Arc::new(PublicOnlyResolver))
+            .dns_resolver(std::sync::Arc::new(PublicOnlyResolver::new(
+                ProxyHosts::default(),
+            )))
+            .no_proxy()
             .build()
             .unwrap();
 
@@ -202,5 +347,100 @@ mod tests {
             .expect_err("localhost must not be reachable");
         assert!(is_blocked_resolution(&error), "{error:?}");
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    fn proxies(variables: &[(&str, &str)]) -> ProxyHosts {
+        ProxyHosts::from_lookup(|name| {
+            variables
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn proxy_hosts_are_read_from_every_proxy_variable() {
+        assert!(proxies(&[]).is_empty());
+        assert!(proxies(&[("HTTP_PROXY", "  ")]).is_empty());
+        assert!(proxies(&[("NO_PROXY", "internal.example")]).is_empty());
+
+        let set = proxies(&[
+            ("HTTP_PROXY", "http://Proxy-Int:3128"),
+            ("https_proxy", "user:secret@secure-proxy.example:8443"),
+            ("ALL_PROXY", "socks5://10.99.0.20:1080"),
+        ]);
+        assert!(!set.is_empty());
+        for host in [
+            "proxy-int",
+            "PROXY-INT",
+            "secure-proxy.example",
+            "10.99.0.20",
+        ] {
+            assert!(set.contains(host), "{host}");
+        }
+        assert!(!set.contains("internal-fhir"));
+
+        // The uppercase form of a pair is the one the client reads.
+        let both = proxies(&[
+            ("HTTP_PROXY", "http://upper:1"),
+            ("http_proxy", "http://lower:1"),
+        ]);
+        assert!(both.contains("upper"));
+        assert!(!both.contains("lower"));
+    }
+
+    #[tokio::test]
+    async fn a_name_is_judged_by_what_it_resolves_to_before_a_proxied_request() {
+        assert!(name_resolves_inward("localhost").await);
+        assert!(name_resolves_inward_blocking("localhost"));
+        // A name this host cannot resolve is left to the proxy.
+        assert!(!name_resolves_inward("provider.invalid").await);
+        assert!(!name_resolves_inward_blocking("provider.invalid"));
+
+        assert_eq!(
+            dns_name(&Url::parse("http://internal-fhir:8000/x").unwrap()),
+            Some("internal-fhir")
+        );
+        assert_eq!(
+            dns_name(&Url::parse("http://10.99.0.10:8000/x").unwrap()),
+            None
+        );
+        assert_eq!(dns_name(&Url::parse("http://[::1]/x").unwrap()), None);
+    }
+
+    /// The proxy is reached although its name resolves to loopback, and it is
+    /// handed the target name unresolved: what the check ahead of the request
+    /// exists for.
+    #[tokio::test]
+    async fn the_proxy_host_is_resolved_without_the_filter() {
+        let proxy = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&proxy)
+            .await;
+        let proxy_url = format!("http://localhost:{}", proxy.address().port());
+        let client = |hosts: ProxyHosts| {
+            reqwest::Client::builder()
+                .dns_resolver(std::sync::Arc::new(PublicOnlyResolver::new(hosts)))
+                .proxy(reqwest::Proxy::all(proxy_url.as_str()).unwrap())
+                .build()
+                .unwrap()
+        };
+
+        let error = client(ProxyHosts::default())
+            .get("http://provider.invalid/file.ndjson")
+            .send()
+            .await
+            .expect_err("an unexempted proxy on loopback is not reachable");
+        assert!(is_blocked_resolution(&error), "{error:?}");
+        assert!(proxy.received_requests().await.unwrap().is_empty());
+
+        let response = client(proxies(&[("HTTP_PROXY", proxy_url.as_str())]))
+            .get("http://provider.invalid/file.ndjson")
+            .send()
+            .await
+            .expect("the proxy is reached");
+        assert!(response.status().is_success());
+        assert_eq!(proxy.received_requests().await.unwrap().len(), 1);
     }
 }
