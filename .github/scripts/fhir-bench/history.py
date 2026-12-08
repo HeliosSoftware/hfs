@@ -269,45 +269,14 @@ def fetch_comparison(repo, run, artifact_name):
         return None
 
 
-_EXPIRY_WARNED = False
-
-
-def fetch_data(repo, run, data_dir, artifact_name="fhir-bench-comparison", legacy=True):
-    """Best effort: report-data.json artifact of a run into data_dir/<run id>.
-
-    TEMPORARY fallback (see legacy_points.py): a run from before that artifact
-    existed gets <run id>/legacy-point.json derived from its comparison.md."""
+def fetch_data(repo, run, data_dir):
+    """Best effort: report-data.json artifact of a run into data_dir/<run id>."""
     dest = os.path.join(data_dir, str(run["id"]))
-    ok = False
     try:
-        r = _gh(["run", "download", str(run["id"]), "-R", repo,
-                 "-n", f"fhir-bench-report-data-{run['id']}", "-D", dest])
-        ok = r.returncode == 0
+        _gh(["run", "download", str(run["id"]), "-R", repo,
+             "-n", f"fhir-bench-report-data-{run['id']}", "-D", dest])
     except Exception as e:  # noqa: BLE001
         print(f"history: data download failed for {run.get('id')}: {e}", file=sys.stderr)
-    if ok or not legacy:
-        return
-    try:
-        import legacy_points  # TEMPORARY: delete with the module
-        if datetime.date.today().isoformat() > legacy_points.EXPIRES:
-            global _EXPIRY_WARNED
-            if not _EXPIRY_WARNED:  # once per history.py run, not once per legacy run
-                _EXPIRY_WARNED = True
-                print(f"::warning::history: --legacy-trend expired on {legacy_points.EXPIRES}; "
-                      "remove legacy_points.py (see README, Removal)")
-            return
-        text = fetch_comparison(repo, run, artifact_name)
-        if not text:
-            return
-        doc = legacy_points.point_doc(text, str(run["id"]), run.get("date") or "",
-                                      run.get("branch") or "",
-                                      partial_run=run.get("conclusion") == "failure")
-        if doc:
-            os.makedirs(dest, exist_ok=True)
-            with open(os.path.join(dest, "legacy-point.json"), "w", encoding="utf-8") as f:
-                json.dump(doc, f)
-    except Exception as e:  # noqa: BLE001
-        print(f"history: legacy point failed for {run.get('id')}: {e}", file=sys.stderr)
 
 
 # ---- version trend: earlier release tags (--version-dir) ----
@@ -362,7 +331,7 @@ def fetch_versions(repo, workflow, cur_tag, exclude_id, max_versions, version_di
     """Best effort: report-data.json of the earlier versions into version_dir/<run id>/.
     Returns the number of runs fetched; a run that is not a release tag fetches nothing."""
     list_fn = list_fn or fetch_version_runs
-    data_fn = data_fn or (lambda r, run, d: fetch_data(r, run, d, legacy=False))
+    data_fn = data_fn or fetch_data
     try:
         runs = list_fn(repo, workflow, cur_tag, exclude_id, max_versions)
     except Exception as e:  # noqa: BLE001
@@ -667,8 +636,6 @@ def main(argv=None):
     ap.add_argument("--data-dir", default=None)
     # timestamp of the current run (defaults to now); decides if a host change is in the span
     ap.add_argument("--created-at", default=None)
-    # TEMPORARY: derive trend points from comparison.md of runs without report-data
-    ap.add_argument("--legacy-trend", action=argparse.BooleanOptionalAction, default=True)
     # On a release-tag run (vX.Y.Z): report-data.json of the newest run of each earlier version,
     # for the version trend of the HTML report. Nothing is fetched for a branch run.
     ap.add_argument("--version-dir", default=None)
@@ -692,9 +659,7 @@ def main(argv=None):
             cur = None
         text = build(args, lambda *a: fetch_runs(*a),
                      lambda repo, run, name: fetch_comparison(repo, run, name), cur,
-                     (lambda repo, run, d: fetch_data(repo, run, d, args.artifact_name,
-                                                      args.legacy_trend))
-                     if args.data_dir else None)
+                     fetch_data if args.data_dir else None)
         with open(args.out, "w", encoding="utf-8") as f:
             f.write(text)
     except Exception as e:  # noqa: BLE001
