@@ -76,6 +76,7 @@ pub(crate) async fn process_translate<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
+    super::params::ensure_scalar_params_within_limit(&params)?;
     // R4 names: `code`, `system`. R5 names: `sourceCode`, `sourceSystem`,
     // `targetCode`, `targetSystem`. Accept either form.
     let mut source_code =

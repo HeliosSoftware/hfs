@@ -140,12 +140,28 @@ pub struct Present {
 /// The core pack is snapshot-derived and therefore already flat, so this
 /// usually returns on the first layer. It matters for tenant profiles, which
 /// are differential and sparse.
+///
+/// A chain of layers longer than
+/// [`MAX_SCHEMA_CHAIN_DEPTH`](crate::engine::MAX_SCHEMA_CHAIN_DEPTH) is not
+/// followed further, as in validation.
 fn merged_elements(
     resolver: &dyn SchemaResolver,
     schema: &FhirSchema,
     seen: &mut HashSet<String>,
 ) -> IndexMap<String, Arc<FhirSchema>> {
+    merged_elements_at(resolver, schema, seen, 0)
+}
+
+fn merged_elements_at(
+    resolver: &dyn SchemaResolver,
+    schema: &FhirSchema,
+    seen: &mut HashSet<String>,
+    depth: usize,
+) -> IndexMap<String, Arc<FhirSchema>> {
     let mut out = IndexMap::new();
+    if depth > crate::engine::MAX_SCHEMA_CHAIN_DEPTH {
+        return out;
+    }
 
     // Guard against a schema whose `type_` names itself (Patient.type_ ==
     // "Patient"), which would otherwise recurse forever.
@@ -161,7 +177,7 @@ fn merged_elements(
     if let Some(base) = &schema.base
         && let Some(base_schema) = resolver.resolve(base)
     {
-        out.extend(merged_elements(resolver, &base_schema, seen));
+        out.extend(merged_elements_at(resolver, &base_schema, seen, depth + 1));
     }
 
     // A named type (`name: { type: HumanName }`) contributes that type's
@@ -170,13 +186,13 @@ fn merged_elements(
         && let Some(type_schema) = resolver.resolve(type_name)
         && !type_schema.is_primitive()
     {
-        out.extend(merged_elements(resolver, &type_schema, seen));
+        out.extend(merged_elements_at(resolver, &type_schema, seen, depth + 1));
     }
 
     // A recursive element (`Questionnaire.item.item`, ViewDefinition's nested
     // `select`) takes the elements of the element it references.
     if let Some(target) = referenced_element(resolver, schema, seen) {
-        out.extend(merged_elements(resolver, &target, seen));
+        out.extend(merged_elements_at(resolver, &target, seen, depth + 1));
     }
 
     if let Some(elements) = &schema.elements {
@@ -208,7 +224,19 @@ fn merged_required(
     schema: &FhirSchema,
     seen: &mut HashSet<String>,
 ) -> HashSet<String> {
+    merged_required_at(resolver, schema, seen, 0)
+}
+
+fn merged_required_at(
+    resolver: &dyn SchemaResolver,
+    schema: &FhirSchema,
+    seen: &mut HashSet<String>,
+    depth: usize,
+) -> HashSet<String> {
     let mut out = HashSet::new();
+    if depth > crate::engine::MAX_SCHEMA_CHAIN_DEPTH {
+        return out;
+    }
 
     let identity = schema
         .url
@@ -222,16 +250,16 @@ fn merged_required(
     if let Some(base) = &schema.base
         && let Some(base_schema) = resolver.resolve(base)
     {
-        out.extend(merged_required(resolver, &base_schema, seen));
+        out.extend(merged_required_at(resolver, &base_schema, seen, depth + 1));
     }
     if let Some(type_name) = &schema.type_
         && let Some(type_schema) = resolver.resolve(type_name)
         && !type_schema.is_primitive()
     {
-        out.extend(merged_required(resolver, &type_schema, seen));
+        out.extend(merged_required_at(resolver, &type_schema, seen, depth + 1));
     }
     if let Some(target) = referenced_element(resolver, schema, seen) {
-        out.extend(merged_required(resolver, &target, seen));
+        out.extend(merged_required_at(resolver, &target, seen, depth + 1));
     }
     if let Some(required) = &schema.required {
         out.extend(required.iter().cloned());
@@ -1038,6 +1066,28 @@ mod tests {
 
     fn registry() -> Arc<crate::SchemaRegistry> {
         core_registry(FhirVersion::R4)
+    }
+
+    #[test]
+    fn vital_signs_slice_add_seeds_repeating_coding() {
+        let registry = registry();
+        let mut document = json!({ "resourceType": "Observation" });
+        add_slice_element(
+            registry.as_ref(),
+            "http://hl7.org/fhir/StructureDefinition/vitalsigns",
+            &mut document,
+            &[],
+            "category",
+            "VSCat",
+        )
+        .expect("added VSCat slice");
+        assert_eq!(
+            document["category"][0]["coding"],
+            json!([{
+                "code": "vital-signs",
+                "system": "http://terminology.hl7.org/CodeSystem/observation-category"
+            }])
+        );
     }
 
     /// #606: an extension item whose url names a known profile is governed by
