@@ -1086,6 +1086,12 @@ where
     // Build the router with all FHIR routes
     let router = routing::fhir_routes::create_routes(state);
 
+    // A panic in a handler becomes a 500 OperationOutcome here, inside the
+    // audit and auth layers, so they see it as any other failed request.
+    let router = router.layer(axum::middleware::from_fn(
+        middleware::panics::catch_handler_panic,
+    ));
+
     // Apply audit middleware if enabled (inner layer = runs after auth)
     let router = if let Some(audit) = audit_state {
         router.layer(axum::middleware::from_fn_with_state(
@@ -1241,6 +1247,13 @@ where
     // > 2 MiB with 413 "length limit exceeded" before the handler is called.
     // Mirrors the pattern already used in `crates/sof/src/server.rs`.
     let router = router.layer(DefaultBodyLimit::max(config.max_body_size));
+
+    // A panic outside the FHIR handlers (console and admin routes, the auth
+    // and audit middleware) is answered with 500 too. Inside the trace and
+    // timeout layers below, so the trace records the 500.
+    let router = router.layer(axum::middleware::from_fn(
+        helios_observability::panics::catch_panic,
+    ));
 
     // Apply remaining middleware
     router.layer(service_builder)

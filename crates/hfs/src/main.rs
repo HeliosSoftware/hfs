@@ -1637,6 +1637,11 @@ async fn serve(
         app.merge(helios_observability::metrics::router()),
         allowed_hosts,
     )
+    // The FHIR app answers its own panics; this covers the routes merged
+    // around it (web UI, `/metrics`).
+    .layer(axum::middleware::from_fn(
+        helios_observability::panics::catch_panic,
+    ))
     .layer(axum::middleware::from_fn(
         helios_observability::middleware::track,
     ));

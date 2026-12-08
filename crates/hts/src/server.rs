@@ -340,6 +340,11 @@ where
         .layer(axum::middleware::from_fn(move |request, next| {
             crate::allowed_hosts::refuse_unknown_hosts(allowed_hosts.clone(), request, next)
         }))
+        // A panic in a handler is answered with 500 and an OperationOutcome
+        // instead of a closed connection; the layers below see that 500.
+        .layer(axum::middleware::from_fn(
+            helios_observability::panics::catch_panic,
+        ))
         .layer(axum::middleware::from_fn(
             helios_observability::middleware::track,
         ))
