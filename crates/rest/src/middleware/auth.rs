@@ -234,6 +234,15 @@ impl FailedAuthThrottle {
 static FAILED_AUTH: LazyLock<Mutex<FailedAuthThrottle>> =
     LazyLock::new(|| Mutex::new(FailedAuthThrottle::new()));
 
+/// What a request refused for its origin adds to its failure report (#3183).
+struct OriginRefusal<'a> {
+    /// The `Origin` and `Sec-Fetch-Site` the request declared.
+    origin: &'a helios_auth::RequestOrigin,
+    /// The owner of the session the request's cookie names, when this node
+    /// holds such a session.
+    user: Option<&'a helios_auth::SessionPrincipal>,
+}
+
 /// Logs and audits one failed authentication, within the peer's budget.
 ///
 /// The first [`FAILED_AUTH_REPORTED_PER_WINDOW`] failures from a peer in a
@@ -242,12 +251,18 @@ static FAILED_AUTH: LazyLock<Mutex<FailedAuthThrottle>> =
 /// header, a `warn!` line. Later ones in the window are counted, logged at
 /// `debug!`, and reported as one summary line and one summary AuditEvent
 /// once the window has closed.
+///
+/// A session cookie refused for the request's origin (`refusal`) is a failure
+/// like any other and draws on the same budget: a request needs no credential
+/// to be refused that way. When it is reported, its line and its event carry
+/// the declared origin and the session's user.
 async fn report_auth_failure(
     auth_state: &AuthMiddlewareState,
     peer: Option<IpAddr>,
     path: &str,
     method: &str,
     err: &AuthError,
+    refusal: Option<&OriginRefusal<'_>>,
 ) {
     let report = FAILED_AUTH
         .lock()
@@ -276,6 +291,27 @@ async fn report_auth_failure(
             );
         }
         debug!(error = %err, path = %path, peer = %report.source, "Authentication failed");
+        return;
+    }
+
+    if let Some(refusal) = refusal {
+        warn!(
+            path = %path,
+            method = %method,
+            origin = refusal.origin.origin.as_deref().unwrap_or(""),
+            sec_fetch_site = refusal.origin.sec_fetch_site.as_deref().unwrap_or(""),
+            sub = refusal.user.map(|u| u.subject.as_str()).unwrap_or(""),
+            "Session cookie refused: cross-origin request"
+        );
+        if !auth_state.audit_exclusion_filter.is_excluded(path, method) {
+            crate::audit::record_cross_origin_refusal(
+                auth_state.audit_sink.as_ref(),
+                &auth_state.audit_source_observer,
+                refusal.origin,
+                refusal.user,
+            )
+            .await;
+        }
         return;
     }
 
@@ -310,25 +346,46 @@ async fn record_suppressed_failures(auth_state: &AuthMiddlewareState, count: u64
     auth_state.audit_sink.record(event).await;
 }
 
-/// The bearer a web-UI session stands for, when this request carries a valid
-/// session cookie, sessions are configured, and the request is not cross-site
-/// (issue #1449). `None` otherwise — including when the session's access
-/// token has expired and could not be refreshed, which drops the session.
+/// What a request's web-UI session cookie amounts to (issue #1449).
+enum SessionBearer {
+    /// The bearer the session stands for.
+    Bearer(String),
+    /// No usable session: none is configured, the request carries no session
+    /// cookie, or the session's access token has expired and could not be
+    /// refreshed, which drops the session.
+    NoSession,
+    /// The request carries a session cookie but is cross-site, or a write
+    /// from another origin, so the cookie was not looked at as a credential.
+    /// Holds the owner of the session the cookie names, when this node holds
+    /// such a session.
+    RefusedForOrigin(Option<helios_auth::SessionPrincipal>),
+}
+
+/// Resolves the session cookie of a request that sent no `Authorization`.
 async fn session_bearer(
     auth_state: &AuthMiddlewareState,
     method: &axum::http::Method,
     headers: &axum::http::HeaderMap,
-) -> Option<String> {
-    let sessions = auth_state.sessions.as_ref()?;
+) -> SessionBearer {
+    let Some(sessions) = auth_state.sessions.as_ref() else {
+        return SessionBearer::NoSession;
+    };
+    let Some(session_id) = helios_auth::cookie_value(headers, sessions.config().session_cookie())
+    else {
+        return SessionBearer::NoSession;
+    };
     if helios_auth::is_cross_site(headers)
         || helios_auth::is_foreign_write(method, headers, &auth_state.public_base_url)
     {
-        return None;
+        return SessionBearer::RefusedForOrigin(
+            sessions.get(&session_id).map(|session| session.principal),
+        );
     }
-    let session_id = helios_auth::cookie_value(headers, sessions.config().session_cookie())?;
     match sessions.access_token(&session_id).await {
-        helios_auth::AccessOutcome::Token(token) => Some(format!("Bearer {token}")),
-        helios_auth::AccessOutcome::NoSession => None,
+        helios_auth::AccessOutcome::Token(token) => {
+            SessionBearer::Bearer(format!("Bearer {token}"))
+        }
+        helios_auth::AccessOutcome::NoSession => SessionBearer::NoSession,
     }
 }
 
@@ -372,20 +429,44 @@ pub async fn auth_middleware(
     let auth_header = match auth_header {
         Some(h) => Some(h),
         None => match session_bearer(&auth_state, request.method(), request.headers()).await {
-            Some(bearer) => {
+            SessionBearer::Bearer(bearer) => {
                 if let Ok(value) = bearer.parse() {
                     request.headers_mut().insert(header::AUTHORIZATION, value);
                 }
                 Some(bearer)
             }
-            None => None,
+            SessionBearer::NoSession => None,
+            SessionBearer::RefusedForOrigin(user) => {
+                let origin = helios_auth::RequestOrigin::from_headers(request.headers());
+                report_auth_failure(
+                    &auth_state,
+                    peer,
+                    &path,
+                    &method,
+                    &AuthError::CrossOriginRefused,
+                    Some(&OriginRefusal {
+                        origin: &origin,
+                        user: user.as_ref(),
+                    }),
+                )
+                .await;
+                return unauthorized_response(&AuthError::CrossOriginRefused.to_string());
+            }
         },
     };
 
     let auth_header = match auth_header {
         Some(h) => h,
         None => {
-            report_auth_failure(&auth_state, peer, &path, &method, &AuthError::MissingToken).await;
+            report_auth_failure(
+                &auth_state,
+                peer,
+                &path,
+                &method,
+                &AuthError::MissingToken,
+                None,
+            )
+            .await;
             return unauthorized_response("Missing Authorization header");
         }
     };
@@ -416,7 +497,7 @@ pub async fn auth_middleware(
             next.run(request).await
         }
         Err(err) => {
-            report_auth_failure(&auth_state, peer, &path, &method, &err).await;
+            report_auth_failure(&auth_state, peer, &path, &method, &err, None).await;
             unauthorized_response(&err.to_string())
         }
     }

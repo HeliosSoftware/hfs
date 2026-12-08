@@ -75,6 +75,7 @@ mod tenants;
 mod vd_complete;
 
 pub use bulk_import::set_bulk_submit_trusted_providers;
+pub use cross_site::{CrossSiteRefusal, set_cross_site_refusal_recorder};
 pub use framing::set_frame_ancestors;
 pub use helios_ui_chrome::framing::{FrameAncestors, InvalidFrameAncestor};
 pub use login::{LoginRuntime, SignedIn, set_interactive_login};
