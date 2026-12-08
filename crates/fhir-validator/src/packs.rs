@@ -76,6 +76,9 @@ fn load_pack(bytes: &[u8]) -> SchemaRegistry {
         .into_iter()
         .partition(|s| s.derivation.as_deref() == Some("constraint"));
     for schema in profiles.into_iter().chain(core) {
+        if let Some(pattern) = &schema.regex {
+            crate::engine::pin_core_pattern(pattern);
+        }
         registry.insert(schema);
     }
     registry
