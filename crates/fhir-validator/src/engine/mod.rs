@@ -13,6 +13,7 @@ mod primitives;
 pub(crate) mod slicing;
 mod walk;
 
+pub(crate) use primitives::pin_core_pattern;
 pub(crate) use walk::{MAX_SCHEMA_CHAIN_DEPTH, resolve_element_reference};
 
 pub use errors::{ErrorKind, Severity, ValidationError};
