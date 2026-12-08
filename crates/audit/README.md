@@ -65,7 +65,7 @@ Persists `AuditEvent` resources through HFS storage backends (SQLite, PostgreSQL
 | `HFS_AUDIT_S3_BUCKET` | No | Dedicated S3 bucket (S3 family) |
 | `HFS_AUDIT_S3_PREFIX` | No | Dedicated S3 key prefix (S3 family) |
 | `HFS_AUDIT_S3_REGION` | No | Dedicated S3 region override (S3 family) |
-| `HFS_AUDIT_S3_VALIDATE_BUCKETS` | No | Dedicated S3 bucket validation toggle (`true`/`false`, default inherited from primary) |
+| `HFS_AUDIT_S3_VALIDATE_BUCKETS` | No | Dedicated S3 bucket validation toggle (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; default inherited from primary) |
 
 `DatabaseSink` writes with `TenantContext::system()` (tenant ID `__system__`) to keep audit records isolated from tenant-scoped clinical writes. A tenant cannot read, rewrite or delete its own trail: `__system__` is reserved and refused (`403`) as a request tenant on every route, whether it arrives by header, URL prefix, JWT claim or default (#317).
 
@@ -229,6 +229,7 @@ The middleware uses interaction-aware detection (`detect_interaction`) instead o
 | `GET`/`HEAD` type search or history (`/Patient`, `/Patient/_history`) | `Query` (`E`) |
 | `GET`/`HEAD` system history (`/_history`) | `Query` (`E`) |
 | `GET`/`HEAD` instance history (`/Patient/123/_history`) | `Query` (`E`) |
+| `GET`/`HEAD` compartment search (`/Patient/123/Observation`, `/Patient/123/*`) | `Query` (`E`), no resource entity; a `Patient` compartment names the patient entity |
 | `GET`/`HEAD` instance read (`/Patient/123`) | `Read` (`R`) |
 | `POST` with `/_search` | `Query` (`E`) |
 | `POST /[type]` create | `Create` (`C`) |
@@ -300,7 +301,7 @@ These functions live in their respective persistence modules (e.g., `helios_pers
 
 | Operation | Event Type | Action | Key Details |
 |-----------|-----------|--------|-------------|
-| `$sql-run`, `$sql-export` | `rest` | `E` | `audit-operation=sql-run` / `sql-export`, one `resource-type` per type read, `subject`; outcome `0` or `8` |
+| `$sql-run`, `$sql-export` | `rest` | `E` | `audit-operation=sql-run` / `sql-export`, one `resource-type` per type read, `subject`, `subject-source` (`inline`, `canonical` or `reference`), and `subject-version` (`type/id/_history/versionId`, a stored subject) or `subject-digest` (`sha256:…`, an inline one); for a Library subject, one `dependency-version` per stored ViewDefinition or Library it depends on and one `dependency-digest` per dependency taken from the request's `context`; outcome `0` or `8` |
 
 ### Batch and Transaction Correlation
 
@@ -380,13 +381,15 @@ All configuration is via `HFS_AUDIT_*` environment variables. Backend-specific v
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_AUDIT_BACKEND` | `none` | Active backend: `none`, `file`, `database`, or `cloudwatch` |
+| `HFS_AUDIT_BACKEND` | `none` | Active backend: `none`, `file`, `database`, or `cloudwatch`. `hfs` refuses to start on any other value |
 | `HFS_AUDIT_SOURCE_OBSERVER` | `Device/hfs` | Value used for `AuditEvent.source.observer.reference` |
 | `HFS_AUDIT_EXCLUDE_PATHS` | *(none)* | Comma-separated request paths to exclude |
 | `HFS_AUDIT_QUEUE_CAPACITY` | `10000` | Events the write queue holds before `HFS_AUDIT_OVERFLOW` applies |
 | `HFS_AUDIT_WRITERS` | 4 × cores (4–64) | Writer tasks draining the queue: the most concurrent audit writes the sink sees |
 | `HFS_AUDIT_OVERFLOW` | `block` | Full queue: `block` holds the response until the event is queued; `drop` discards the event and counts it |
 | `HFS_AUDIT_WRITE_RETRIES` | `5` | Database sink: retries of a transient write failure (pool exhausted, connection refused, server unavailable), backoff 100 ms doubling to 2 s |
+
+`hfs` refuses to start, naming the variable and its value, when `HFS_AUDIT_BACKEND`, `HFS_AUDIT_S3_VALIDATE_BUCKETS`, `HFS_AUDIT_QUEUE_CAPACITY`, `HFS_AUDIT_WRITERS`, `HFS_AUDIT_OVERFLOW` or `HFS_AUDIT_WRITE_RETRIES` is set to a value it cannot read. A blank value keeps the default. `HFS_AUDIT_S3_VALIDATE_BUCKETS` accepts `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off` in any case. `AuditConfig::from_env()` alone falls back to the default; `AuditConfig::env_value_errors()` returns the messages.
 
 ### Write Queue and Loss Accounting
 
@@ -398,7 +401,7 @@ An event is lost only when a policy or a failure says so, and each loss is count
 
 | Series | Labels | Meaning |
 |--------|--------|---------|
-| `audit_events_dropped_total` | `sink`, `reason` | Events never persisted. `reason`: `queue_full` (`drop` policy), `queue_closed`, `serialize_failed`, `write_failed` (non-transient error), `retries_exhausted` |
+| `audit_events_dropped_total` | `sink`, `reason` | Events never persisted. `reason`: `queue_full` (`drop` policy), `queue_closed`, `writer_panicked` (the sink panicked while writing a batch; the writer continues), `serialize_failed`, `write_failed` (non-transient error), `retries_exhausted` |
 | `audit_write_retries_total` | `sink` | Transient database write failures that were retried |
 | `audit_queue_depth` | `sink` | Events accepted and not yet written |
 

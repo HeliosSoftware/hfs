@@ -52,6 +52,7 @@ mod chart;
 mod code_systems;
 mod concept_maps;
 mod concepts;
+mod framing;
 mod home;
 mod i18n;
 mod import;
@@ -71,6 +72,7 @@ use axum_htmx::AutoVaryLayer;
 use rust_embed::RustEmbed;
 use std::sync::Arc;
 
+pub use helios_ui_chrome::framing::{FrameAncestors, InvalidFrameAncestor};
 // `I18n` is re-exported for `tests/chrome_parity.rs`, which rebuilds the shared
 // account menu from the real Fluent catalogs and asserts the page contains it
 // (#799). `crates/ui` exports it for the same reason.
@@ -168,7 +170,24 @@ pub struct HtsUiState {
 ///
 /// Mount this at `/ui` in the HTS binary so the routes below become
 /// `/ui/hts`, `/ui/hts/assets/*`, etc.
+///
+/// No page may frame the UI: every response carries
+/// `Content-Security-Policy: frame-ancestors 'none'` and
+/// `X-Frame-Options: DENY`. Use [`router_with_frame_ancestors`] to let
+/// listed origins embed it.
 pub fn router(state: Arc<HtsUiState>) -> Router {
+    router_with_frame_ancestors(state, &FrameAncestors::none())
+}
+
+/// Build the HTS UI router, letting the pages `frame_ancestors` names show
+/// it inside a frame. Every response, htmx fragments and assets included,
+/// carries the matching `Content-Security-Policy: frame-ancestors …` and,
+/// where the policy has an equivalent, `X-Frame-Options`.
+pub fn router_with_frame_ancestors(
+    state: Arc<HtsUiState>,
+    frame_ancestors: &FrameAncestors,
+) -> Router {
+    let framing_headers = framing::FramingHeaders::new(frame_ancestors);
     Router::new()
         .merge(home::routes())
         .merge(code_systems::routes())
@@ -179,10 +198,39 @@ pub fn router(state: Arc<HtsUiState>) -> Router {
         .merge(capability::routes())
         .merge(raw_json_fragment::concept_fragment_routes())
         .merge(raw_json_fragment::workbench_fragment_routes())
+        // Applied before the assets are nested, so it covers the pages and
+        // fragments and leaves the embedded assets cacheable.
+        .layer(axum::middleware::from_fn(no_store_pages))
         .nest_service("/hts/assets", ServeEmbed::<Assets>::new())
         .with_state(state)
         .layer(axum::middleware::from_fn(i18n::negotiate_locale))
         .layer(AutoVaryLayer)
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                framing::restrict_framing(framing_headers.clone(), request, next)
+            },
+        ))
+}
+
+/// Adds `Cache-Control: no-store` to every page and htmx fragment response
+/// that does not set its own, so the browser neither writes it to its HTTP
+/// cache nor keeps it in its back/forward cache: a Back navigation asks the
+/// server again.
+async fn no_store_pages(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    if !response
+        .headers()
+        .contains_key(axum::http::header::CACHE_CONTROL)
+    {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 
 // ── Page context ────────────────────────────────────────────────────────────

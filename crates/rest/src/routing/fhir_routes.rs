@@ -84,6 +84,11 @@ where
         + Sync
         + 'static,
 {
+    state
+        .validation()
+        .attach_profile_source(std::sync::Arc::new(
+            crate::validation::StorageProfileSource::new(state.storage_arc()),
+        ));
     match state.config().multitenancy.routing_mode {
         TenantRoutingMode::HeaderOnly => create_standard_routes(state),
         TenantRoutingMode::UrlPath => create_url_tenant_routes(state),
@@ -501,19 +506,21 @@ where
             delete(handlers::delete_version_handler::<S>),
         );
 
-    // Subscription operations (feature-gated, before compartment search)
+    // Subscription operations (feature-gated, before compartment search).
+    // They exist on `Subscription` only, so the type segment is static: the
+    // same operation name under another type is not routed to these handlers.
     #[cfg(feature = "subscriptions")]
     let router = router
         .route(
-            "/{resource_type}/{id}/$status",
+            "/Subscription/{id}/$status",
             get(handlers::subscriptions::subscription_status_handler::<S>),
         )
         .route(
-            "/{resource_type}/{id}/$events",
+            "/Subscription/{id}/$events",
             get(handlers::subscriptions::subscription_events_handler::<S>),
         )
         .route(
-            "/{resource_type}/{id}/$get-ws-binding-token",
+            "/Subscription/{id}/$get-ws-binding-token",
             get(handlers::subscriptions::get_ws_binding_token_handler::<S>),
         )
         .route(
