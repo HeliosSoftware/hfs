@@ -4,7 +4,10 @@
 //! `READ ONLY` transaction with `statement_timeout` set to the query's time
 //! limit, the layer below the SQL check of `helios_sof::sqlquery::native`:
 //! whatever the statement contains, PostgreSQL refuses a write and stops it
-//! at the limit.
+//! at the limit. Unless a `patient` or `group` filter narrows the views,
+//! nested-loop joins are disabled for the statement as well
+//! (`apply_planner_guard`): the planner's distinct-value estimates for view
+//! columns are too low for it to choose them safely.
 //!
 //! At most `max_rows` rows are returned: the statement runs as
 //! `SELECT * FROM (<statement>) AS hfs_query_result LIMIT <max_rows>`, so the
@@ -27,7 +30,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tracing::{debug, trace};
 
-use crate::core::sof_runner::{NativeSqlQuery, PeekOrder, SofError};
+use crate::core::sof_runner::{NativeSqlQuery, PeekOrder, SofError, ViewFilters};
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
@@ -124,6 +127,12 @@ pub(super) async fn run_sql_query(
         .start()
         .await
         .map_err(|e| query_error(&e, secs))?;
+    if !peek {
+        if let Err(e) = apply_planner_guard(&tx, &query.filters, peek).await {
+            let _ = tx.rollback().await;
+            return Err(query_error(&e, secs));
+        }
+    }
     let result = execute(
         &tx,
         &composed.sql,
@@ -187,6 +196,8 @@ pub(crate) async fn explain_sql_query(
         if query.peek {
             tx.batch_execute("SET LOCAL max_parallel_workers_per_gather = 0")
                 .await?;
+        } else {
+            apply_planner_guard(&tx, &query.filters, false).await?;
         }
         let statement = tx.prepare(&explain_sql).await?;
         let boxed = bind(composed.params);
@@ -200,6 +211,58 @@ pub(crate) async fn explain_sql_query(
     .await;
     let _ = tx.rollback().await;
     result.map_err(|e| query_error(&e, secs))
+}
+
+/// Planner settings for a SQL Query statement, scoped to its transaction:
+/// nested-loop joins disfavoured, and before PostgreSQL 18 JIT off as well.
+const PLANNER_GUARD: &str = "SET LOCAL enable_nestloop = off; \
+     SELECT set_config('jit', 'off', true) \
+     WHERE current_setting('server_version_num')::int < 180000";
+
+/// The planner settings [`apply_planner_guard`] sends for a statement with
+/// these filters, or `None` when it is better planned as it is.
+///
+/// Peek statements slice every view to a bounded id window and never apply the
+/// guard. A `patient` or `group` filter compiles to an `EXISTS` over
+/// `search_index` that PostgreSQL runs best as index lookups in a nested loop,
+/// and it keeps every view small, so such a statement keeps the default
+/// planner.
+fn planner_guard(filters: &ViewFilters, peek: bool) -> Option<&'static str> {
+    if !peek && filters.patient.is_empty() && filters.group.is_empty() {
+        Some(PLANNER_GUARD)
+    } else {
+        None
+    }
+}
+
+/// Steers the planner away from nested-loop joins for the composed statement.
+///
+/// Flat and `forEach` views read each resource through the detoast-once
+/// `LATERAL (… OFFSET 0)` subquery `r` of the compiled view SQL, which the
+/// planner sizes at one row. Its count of distinct values for an expression
+/// over `r` is then one: a `GROUP BY` on such a view column is estimated at
+/// one group, and an equality join on them at up to the product of both
+/// sides. On those numbers it may run a join against the "one-row" aggregate
+/// as a nested loop that compares every row of one side with every row of
+/// the other; measured with about 200 thousand rows per resource type, that
+/// took minutes where a hash join takes seconds. With nested loops disabled
+/// the planner picks a hash or merge join wherever one applies; a node only
+/// a loop can run (a `LATERAL` subquery, a join on an inequality) is still
+/// planned.
+///
+/// Before PostgreSQL 18 a disabled node is planned at an added cost of
+/// 10^10, which puts every statement past the JIT cost thresholds, so on
+/// those versions JIT is switched off with it. Both settings end with the
+/// transaction; the pooled connection keeps its own.
+async fn apply_planner_guard(
+    tx: &tokio_postgres::Transaction<'_>,
+    filters: &ViewFilters,
+    peek: bool,
+) -> Result<(), tokio_postgres::Error> {
+    match planner_guard(filters, peek) {
+        Some(settings) => tx.batch_execute(settings).await,
+        None => Ok(()),
+    }
 }
 
 enum Failure {
@@ -532,4 +595,31 @@ mod tests {
         );
         assert!(numeric_text(&[0, 1]).is_err());
     }
+
+    #[test]
+    fn the_planner_guard_is_left_out_when_a_patient_or_group_filter_narrows_the_views() {
+        assert_eq!(
+            planner_guard(&ViewFilters::default(), false),
+            Some(PLANNER_GUARD)
+        );
+        let patient = ViewFilters {
+            patient: vec!["Patient/1".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(planner_guard(&patient, false), None);
+        let group = ViewFilters {
+            group: vec!["Group/1".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(planner_guard(&group, false), None);
+    }
+
+    #[test]
+    fn the_planner_guard_is_left_out_for_peek_statements() {
+        assert_eq!(planner_guard(&ViewFilters::default(), true), None);
+    }
 }
+
+/// The planner guard against a real PostgreSQL (starts a container).
+#[cfg(test)]
+mod planner_guard_tests;
