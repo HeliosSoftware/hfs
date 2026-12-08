@@ -1744,7 +1744,7 @@ impl PostgresBackend {
                             "issue": [{
                                 "severity": "error",
                                 "code": "exception",
-                                "diagnostics": error.to_string()
+                                "diagnostics": error.client_text()
                             }]
                         }),
                     ),

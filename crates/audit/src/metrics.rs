@@ -29,6 +29,8 @@ pub const QUEUE_DEPTH: &str = "audit_queue_depth";
 pub const REASON_QUEUE_FULL: &str = "queue_full";
 /// The queue's writers are gone (the sink is shutting down).
 pub const REASON_QUEUE_CLOSED: &str = "queue_closed";
+/// The inner sink panicked while a queue writer was writing the batch.
+pub const REASON_WRITER_PANICKED: &str = "writer_panicked";
 /// The event could not be serialized.
 pub const REASON_SERIALIZE: &str = "serialize_failed";
 /// The store refused the write with a non-transient error.

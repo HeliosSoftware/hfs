@@ -599,8 +599,13 @@ fn spawn_secondary_sync_repair(
     let interval = std::time::Duration::from_secs(interval);
     tokio::spawn(async move {
         loop {
-            match composite.repair_secondary_sync_failures(batch).await {
-                Ok(report) if report.examined > 0 => info!(
+            match helios_observability::background::guard(
+                "composite_sync_repair",
+                composite.repair_secondary_sync_failures(batch),
+            )
+            .await
+            {
+                Some(Ok(report)) if report.examined > 0 => info!(
                     examined = report.examined,
                     repaired = report.repaired,
                     still_failing = report.still_failing,
@@ -608,8 +613,10 @@ fn spawn_secondary_sync_repair(
                     remaining = report.remaining,
                     "Secondary sync repair pass finished"
                 ),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("Repair of failed secondary syncs could not run: {e}"),
+                Some(Ok(_)) | None => {}
+                Some(Err(e)) => {
+                    tracing::warn!("Repair of failed secondary syncs could not run: {e}")
+                }
             }
             tokio::time::sleep(interval).await;
         }
@@ -1637,6 +1644,11 @@ async fn serve(
         app.merge(helios_observability::metrics::router()),
         allowed_hosts,
     )
+    // The FHIR app answers its own panics; this covers the routes merged
+    // around it (web UI, `/metrics`).
+    .layer(axum::middleware::from_fn(
+        helios_observability::panics::catch_panic,
+    ))
     .layer(axum::middleware::from_fn(
         helios_observability::middleware::track,
     ));
@@ -1785,6 +1797,24 @@ fn ui_absent_routes(app: axum::Router) -> axum::Router {
         .route("/ui/", axum::routing::any(not_found))
 }
 
+/// The pages allowed to show the UI inside a frame, from the value of
+/// `HFS_UI_FRAME_ANCESTORS`: nobody when it is unset or empty, otherwise
+/// `self` and the exact origins it lists. A list with an entry that is
+/// neither is refused as a whole, with a warning, and nobody may frame the UI.
+#[cfg(feature = "ui")]
+fn ui_frame_ancestors(setting: Option<&str>) -> helios_ui::FrameAncestors {
+    match helios_ui::FrameAncestors::parse(setting.unwrap_or_default()) {
+        Ok(policy) => policy,
+        Err(err) => {
+            warn!(
+                error = %err,
+                "HFS_UI_FRAME_ANCESTORS is not a list of origins; no page may frame the UI"
+            );
+            helios_ui::FrameAncestors::none()
+        }
+    }
+}
+
 /// Builds the UI router and merges it onto the FHIR app.
 #[cfg(feature = "ui")]
 fn mount_ui(
@@ -1833,6 +1863,9 @@ fn mount_ui(
         helios_rest::export::purge_tenant_export_jobs(tenant).map_err(|e| e.to_string())
     }));
     helios_ui::set_request_timeout(std::time::Duration::from_secs(config.request_timeout));
+    helios_ui::set_frame_ancestors(ui_frame_ancestors(
+        std::env::var("HFS_UI_FRAME_ANCESTORS").ok().as_deref(),
+    ));
     helios_ui::mount_with_body_limit_and_tenant_routing(
         app,
         env!("CARGO_PKG_VERSION"),
@@ -2419,7 +2452,12 @@ fn spawn_sqlite_wal_maintenance(backend: Arc<SqliteBackend>) {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            if let Err(e) = backend.maintain_wal().await {
+            if let Some(Err(e)) = helios_observability::background::guard(
+                "sqlite_wal_maintenance",
+                backend.maintain_wal(),
+            )
+            .await
+            {
                 tracing::warn!("SQLite WAL maintenance failed; the next pass retries: {e}");
             }
         }
@@ -2458,7 +2496,15 @@ fn spawn_sqlite_search_param_refresh(backend: Arc<SqliteBackend>, config: &Serve
                 Ok(Err(e)) => tracing::warn!(
                     "SearchParameter registry refresh failed; serving the stale cache: {e}"
                 ),
-                Err(e) => tracing::warn!("SearchParameter registry refresh task failed: {e}"),
+                Err(e) => {
+                    if e.is_panic() {
+                        helios_observability::background::record_panic(
+                            "search_param_refresh",
+                            &e.to_string(),
+                        );
+                    }
+                    tracing::warn!("SearchParameter registry refresh task failed: {e}")
+                }
             }
         }
     });
@@ -2478,13 +2524,19 @@ fn spawn_postgres_search_param_refresh(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            match backend.refresh_stored_search_parameters().await {
-                Ok(stored) => {
+            match helios_observability::background::guard(
+                "search_param_refresh",
+                backend.refresh_stored_search_parameters(),
+            )
+            .await
+            {
+                Some(Ok(stored)) => {
                     tracing::debug!(stored, "SearchParameter registry refreshed from storage")
                 }
-                Err(e) => tracing::warn!(
+                Some(Err(e)) => tracing::warn!(
                     "SearchParameter registry refresh failed; serving the stale cache: {e}"
                 ),
+                None => {}
             }
         }
     });
@@ -2580,13 +2632,19 @@ fn spawn_mongodb_search_param_refresh(backend: Arc<MongoBackend>, config: &Serve
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            match backend.refresh_stored_search_parameters().await {
-                Ok(stored) => {
+            match helios_observability::background::guard(
+                "search_param_refresh",
+                backend.refresh_stored_search_parameters(),
+            )
+            .await
+            {
+                Some(Ok(stored)) => {
                     tracing::debug!(stored, "SearchParameter registry refreshed from storage")
                 }
-                Err(e) => tracing::warn!(
+                Some(Err(e)) => tracing::warn!(
                     "SearchParameter registry refresh failed; serving the stale cache: {e}"
                 ),
+                None => {}
             }
         }
     });
@@ -2670,8 +2728,8 @@ fn deferred_index_repair_interval(raw: Option<&str>) -> Option<std::time::Durati
 }
 
 /// Runs `pass` right away and then once per `interval`, for ever: each wait
-/// starts when the previous pass ends, and a pass that fails is logged and
-/// does not end the loop. The first pass is the one that may say the ledger
+/// starts when the previous pass ends, and a pass that fails or panics is
+/// logged and does not end the loop. The first pass is the one that may say the ledger
 /// holds only young chunks ([`log_deferred_index_repair_pass`]).
 #[cfg(feature = "mongodb")]
 async fn run_deferred_index_repair<F, Fut>(
@@ -2689,8 +2747,18 @@ where
     let mut first_pass = true;
     loop {
         let started = std::time::Instant::now();
-        let outcome = pass().await;
-        log_deferred_index_repair_pass(&outcome, first_pass, started.elapsed().as_millis() as u64);
+        let outcome =
+            helios_observability::background::guard("mongodb_deferred_index_repair", async {
+                pass().await
+            })
+            .await;
+        if let Some(outcome) = outcome {
+            log_deferred_index_repair_pass(
+                &outcome,
+                first_pass,
+                started.elapsed().as_millis() as u64,
+            );
+        }
         first_pass = false;
         tokio::time::sleep(interval).await;
     }
@@ -2787,13 +2855,19 @@ fn spawn_s3_search_param_refresh(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            match backend.refresh_stored_search_parameters().await {
-                Ok(stored) => {
+            match helios_observability::background::guard(
+                "search_param_refresh",
+                backend.refresh_stored_search_parameters(),
+            )
+            .await
+            {
+                Some(Ok(stored)) => {
                     tracing::debug!(stored, "SearchParameter registry refreshed from storage")
                 }
-                Err(e) => tracing::warn!(
+                Some(Err(e)) => tracing::warn!(
                     "SearchParameter registry refresh failed; serving the stale cache: {e}"
                 ),
+                None => {}
             }
         }
     });
@@ -3410,20 +3484,23 @@ fn spawn_export_workers<Dp>(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            match cleanup_jobs
-                .list_expired_exports(chrono::Utc::now(), output_ttl, 100)
-                .await
-            {
-                Ok(expired) => {
-                    for job in expired {
-                        let _ = cleanup_output
-                            .delete_job_outputs(&job.tenant, &job.job_id)
-                            .await;
-                        let _ = cleanup_jobs.delete_export(&job.tenant, &job.job_id).await;
+            helios_observability::background::guard("bulk_export_cleanup", async {
+                match cleanup_jobs
+                    .list_expired_exports(chrono::Utc::now(), output_ttl, 100)
+                    .await
+                {
+                    Ok(expired) => {
+                        for job in expired {
+                            let _ = cleanup_output
+                                .delete_job_outputs(&job.tenant, &job.job_id)
+                                .await;
+                            let _ = cleanup_jobs.delete_export(&job.tenant, &job.job_id).await;
+                        }
                     }
+                    Err(e) => tracing::error!("export cleanup scan failed: {e}"),
                 }
-                Err(e) => tracing::error!("export cleanup scan failed: {e}"),
-            }
+            })
+            .await;
         }
     });
     info!(
@@ -3947,15 +4024,20 @@ fn spawn_submit_workers(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            let report = helios_persistence::core::bulk_submit_worker::sweep_expired_submissions(
-                cleanup_jobs.as_ref(),
-                cleanup_output.as_ref(),
-                chrono::Utc::now(),
-                output_ttl,
-                100,
+            let report = helios_observability::background::guard(
+                "bulk_submit_cleanup",
+                helios_persistence::core::bulk_submit_worker::sweep_expired_submissions(
+                    cleanup_jobs.as_ref(),
+                    cleanup_output.as_ref(),
+                    chrono::Utc::now(),
+                    output_ttl,
+                    100,
+                ),
             )
             .await;
-            tracing::debug!(?report, "submit cleanup pass finished");
+            if let Some(report) = report {
+                tracing::debug!(?report, "submit cleanup pass finished");
+            }
         }
     });
 
@@ -6623,6 +6705,36 @@ mod tests {
                 "{logged:?}"
             );
         }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_pass_that_panics_does_not_end_the_loop() {
+            let interval = Duration::from_secs(30);
+            let passes = Arc::new(Mutex::new(0_u32));
+            let task = tokio::spawn(run_deferred_index_repair(interval, {
+                let passes = passes.clone();
+                move || {
+                    let passes = passes.clone();
+                    async move {
+                        let pass = {
+                            let mut passes = passes.lock().unwrap();
+                            *passes += 1;
+                            *passes
+                        };
+                        assert!(pass != 2, "the second pass panics");
+                        Ok::<_, StorageError>(DeferredIndexRepairReport::default())
+                    }
+                }
+            }));
+
+            for _ in 0..3 {
+                settle().await;
+                tokio::time::advance(interval).await;
+            }
+            settle().await;
+            assert!(!task.is_finished(), "the loop outlives a panicking pass");
+            assert_eq!(*passes.lock().unwrap(), 4, "passes after the panic");
+            task.abort();
+        }
     }
 
     #[cfg(feature = "mongodb")]
@@ -6932,6 +7044,18 @@ mod tests {
         assert_eq!(postgres_reindex_selection(&config, 8).2, 1);
         config.storage_backend = "invalid".to_string();
         assert_eq!(postgres_reindex_selection(&config, 8).2, 1);
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_frame_ancestors_lets_nobody_frame_the_ui_unless_an_origin_is_listed() {
+        assert!(ui_frame_ancestors(None).is_none());
+        assert!(ui_frame_ancestors(Some("")).is_none());
+        assert_eq!(
+            ui_frame_ancestors(Some("self, https://portal.example.org")).content_security_policy(),
+            "frame-ancestors 'self' https://portal.example.org"
+        );
+        assert!(ui_frame_ancestors(Some("self, *")).is_none());
     }
 
     #[cfg(feature = "ui")]
