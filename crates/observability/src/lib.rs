@@ -35,6 +35,9 @@
 //! - [`background`] — panic containment for periodic background loops: a
 //!   panicking iteration is logged and counted in
 //!   `hfs_background_task_panics_total{task}` and the loop continues (#3065).
+//! - [`auth_metrics`] — a counter of authenticated requests served from the
+//!   default tenant because the token carried no tenant claim (#2704). No
+//!   labels.
 //! - [`shutdown`] — the SIGINT/SIGTERM future every server drains on.
 //! - [`redact`] — strips credentials from URLs before they reach logs or
 //!   responses (#2149).
@@ -67,7 +70,9 @@
 //! - OTLP *metrics* are expected to be produced by an OpenTelemetry Collector
 //!   scraping `/metrics`; the app itself only pushes OTLP *traces*.
 
+pub mod auth_metrics;
 pub mod background;
+pub mod bootstrap_metrics;
 pub mod composite_metrics;
 pub mod dashboard;
 pub mod dashboard_counters;

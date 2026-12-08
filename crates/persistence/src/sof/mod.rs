@@ -54,6 +54,10 @@ mod sqlite_native;
 #[cfg(feature = "postgres")]
 mod postgres_native;
 
+#[cfg(any(feature = "sqlite", feature = "postgres", test))]
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) mod stored_view;
+
 #[cfg(feature = "postgres")]
 pub mod postgres;
 

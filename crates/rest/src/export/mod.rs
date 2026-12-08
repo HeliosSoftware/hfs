@@ -12,12 +12,14 @@
 //! ## Output lifecycle
 //!
 //! Output shards are created by the controller's background job and removed in
-//! one of three ways:
+//! one of four ways:
 //! - (a) a `DELETE` on a still-running job (cancellation cleanup);
 //! - (b) the job's own task when it ends without completing (failed, cancelled,
 //!   or already removed by the reaper), which deletes anything it wrote;
 //! - (c) the [`CleanupConfig`]-driven reaper once a finished job ages past its
-//!   TTL.
+//!   TTL;
+//! - (d) a tenant purge ([`ExportJobController::purge_tenant`]), which cancels
+//!   the tenant's unfinished jobs and deletes the output of all of them.
 //!
 //! A cancelled job's task stops at its next checkpoint. The reaper drops a job's
 //! status entry only once its delete succeeds, retrying a failed delete on the
@@ -39,7 +41,8 @@ pub mod sink;
 
 pub use controller::{
     CompletedFile, ExportError, ExportJobController, ExportTask, ExportWork, JobStatus,
-    NamedSqlQuery, SqlExportLimits, SubmitError,
+    NamedSqlQuery, SqlExportLimits, SubmitError, purge_tenant_export_jobs,
+    register_tenant_purge_controller,
 };
 pub use in_memory::{CleanupConfig, InMemoryController};
 pub use planner::DEFAULT_SHARD_ROWS;
