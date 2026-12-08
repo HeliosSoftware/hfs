@@ -6,7 +6,12 @@ use persistence::core::bulk_submit::{BulkSubmitProvider, SubmissionId};
 use persistence::core::bulk_submit_worker::{
     ManifestLease, PendingReindex, SubmitClaimStrategy, SubmitWorkerStorage,
 };
+use persistence::core::{DeferredReindexScoping, fire_deferred_reindex};
+use persistence::search::{
+    ReindexOnFinish, ReindexOperation, ReindexableStorage, TenantSearchRegistries,
+};
 use persistence::tenant::{TenantContext, TenantId, TenantPermissions};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Claims until `worker` holds `manifest_id` of `submission`. Other suites may
@@ -140,4 +145,70 @@ pub async fn marked_manifest_is_listed_until_cleared<B>(
         .clear_manifest_index_pending(tenant, &manifest_id)
         .await
         .expect("clearing twice is a no-op");
+}
+
+/// A rebuild that finishes clears the marker of the manifest that owed it,
+/// when the job store is the hook's ledger, so the next startup re-fires
+/// nothing (#3271). This is the startup resume in miniature: list what is
+/// owed, fire it through the hook, and the listing is empty afterwards.
+///
+/// The fixture ingests nothing, so the rebuild has no resource to walk and
+/// finishes at once; what is under test is that finishing reaches the store.
+pub async fn finished_rebuild_clears_the_marker<B>(
+    backend: Arc<B>,
+    registries: Arc<TenantSearchRegistries>,
+    tenant: &TenantContext,
+) where
+    B: BulkSubmitProvider + SubmitClaimStrategy + SubmitWorkerStorage + ReindexableStorage + 'static,
+{
+    let submission = SubmissionId::generate("index-pending-ledger");
+    backend
+        .create_submission(tenant, &submission, None)
+        .await
+        .unwrap();
+    let manifest_id = backend
+        .add_manifest(
+            tenant,
+            &submission,
+            Some("http://provider/index-pending-ledger.json"),
+            None,
+        )
+        .await
+        .unwrap()
+        .manifest_id;
+    let worker = WorkerId::new(format!("index-pending-ledger-{}", uuid::Uuid::new_v4()));
+    let lease = claim_manifest(backend.as_ref(), &worker, &submission, &manifest_id).await;
+    backend
+        .mark_manifest_index_pending(&lease, &["Patient".to_string()])
+        .await
+        .unwrap();
+    backend.release(lease).await.unwrap();
+    let pending = pending_for(backend.as_ref(), &manifest_id)
+        .await
+        .expect("a marked manifest is listed for the next startup");
+
+    let operation = Arc::new(ReindexOperation::new(backend.clone(), registries));
+    let hook = ReindexOnFinish::new(operation).with_ledger(backend.clone());
+    fire_deferred_reindex(
+        backend.as_ref(),
+        &hook,
+        &pending.tenant,
+        &pending.submission,
+        &pending.manifest_id,
+        vec!["Patient".to_string()],
+        pending.added_at,
+        DeferredReindexScoping {
+            since_margin: Duration::from_secs(60),
+            ids_max: 0,
+        },
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while pending_for(backend.as_ref(), &manifest_id).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a finished rebuild clears the marker it owed");
 }

@@ -115,6 +115,21 @@ impl ScopeSet {
                 .all(|scope| scope.context == ScopeContext::Patient)
     }
 
+    /// True when the token carries at least one `system/` scope and no
+    /// `user/` or `patient/` scope.
+    ///
+    /// Read from the raw scope tokens, so an operation scope such as
+    /// `system/bulk-submit` counts. Scopes in no SMART context (`openid`,
+    /// `offline_access`) are ignored. Such a token is a backend-service
+    /// credential rather than one issued on behalf of a user.
+    pub fn is_system_only(&self) -> bool {
+        self.raw.iter().any(|s| s.starts_with("system/"))
+            && !self
+                .raw
+                .iter()
+                .any(|s| s.starts_with("user/") || s.starts_with("patient/"))
+    }
+
     /// Returns the parsed scopes.
     pub fn scopes(&self) -> &[SmartScope] {
         &self.scopes
@@ -145,6 +160,29 @@ impl ScopeSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_system_only_needs_a_system_scope_and_no_user_or_patient_scope() {
+        for scopes in [
+            "system/*.cruds",
+            "system/SearchParameter.rs system/CompartmentDefinition.rs",
+            "system/bulk-submit",
+            "openid system/Patient.r offline_access",
+        ] {
+            assert!(ScopeSet::parse(scopes).is_system_only(), "{scopes}");
+        }
+        for scopes in [
+            "",
+            "openid profile",
+            "user/*.cruds",
+            "patient/*.rs",
+            "system/*.cruds user/Patient.r",
+            "system/*.cruds patient/Observation.rs",
+            "systems/*.cruds",
+        ] {
+            assert!(!ScopeSet::parse(scopes).is_system_only(), "{scopes:?}");
+        }
+    }
 
     #[test]
     fn test_parse_space_delimited() {
