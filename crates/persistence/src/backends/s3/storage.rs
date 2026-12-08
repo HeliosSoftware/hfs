@@ -3382,7 +3382,7 @@ impl OwnedDelimitedCursor {
 /// `complete=?1` while objects remain.
 fn next_delimited_cursor(
     page: &super::client::DelimitedListPage,
-) -> Result<Option<OwnedDelimitedCursor>, SofError> {
+) -> Result<Option<OwnedDelimitedCursor>, crate::core::sof_runner::SofError> {
     if !page.is_truncated {
         return Ok(None);
     }
@@ -3393,7 +3393,7 @@ fn next_delimited_cursor(
         Some(last) => Ok(Some(OwnedDelimitedCursor::StartAfter(start_after_entry(
             last,
         )))),
-        None => Err(SofError::Storage(
+        None => Err(crate::core::sof_runner::SofError::Storage(
             "S3 returned a truncated, empty listing page without a continuation token".into(),
         )),
     }
