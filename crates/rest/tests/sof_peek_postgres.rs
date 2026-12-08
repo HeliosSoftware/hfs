@@ -705,6 +705,16 @@ mod sof_peek_postgres_tests {
             .await
             .expect("explain cohort_resource_ids");
 
+        fn index_cond_has_value_reference_eq(cond: &str) -> bool {
+            cond.contains("value_reference = ") || cond.contains("value_reference = ANY")
+        }
+        assert!(index_cond_has_value_reference_eq(
+            "((tenant_id = $1) AND (resource_type = $2) AND (param_name = ANY ($3::text[])) AND (value_reference = ANY ($4::text[])))"
+        ));
+        assert!(!index_cond_has_value_reference_eq(
+            "((tenant_id = $1) AND (resource_type = $2) AND (value_reference IS NOT NULL))"
+        ));
+
         fn has_reference_index_scan(node: &Value) -> bool {
             let is_index_scan = node
                 .get("Node Type")
@@ -712,15 +722,11 @@ mod sof_peek_postgres_tests {
                 .is_some_and(|t| {
                     matches!(t, "Index Scan" | "Index Only Scan" | "Bitmap Index Scan")
                 });
-            let uses_ref_idx = node
-                .get("Index Name")
+            let uses_ref_eq = node
+                .get("Index Cond")
                 .and_then(Value::as_str)
-                .is_some_and(|name| name.contains("reference"))
-                || node
-                    .get("Index Cond")
-                    .and_then(Value::as_str)
-                    .is_some_and(|cond| cond.contains("value_reference"));
-            if is_index_scan && uses_ref_idx {
+                .is_some_and(index_cond_has_value_reference_eq);
+            if is_index_scan && uses_ref_eq {
                 return true;
             }
             if let Some(plan) = node.get("Plan")
@@ -743,7 +749,63 @@ mod sof_peek_postgres_tests {
 
         assert!(
             has_reference_index_scan(&cohort_explain),
-            "expected PostgreSQL EXPLAIN on cohort_resource_ids to use the reference index on search_index, got:\n{cohort_explain}"
+            "expected PostgreSQL EXPLAIN on cohort_resource_ids to use an index scan with a value_reference equality Index Cond, got:\n{cohort_explain}"
+        );
+
+        // B11: High-fan-out patient (>= 200 Observations) with EXPLAIN
+        // (ANALYZE, BUFFERS) on the production cohort compartment ID query.
+        backend
+            .create(
+                &explain_ctx,
+                "Patient",
+                json!({
+                    "resourceType": "Patient",
+                    "id": "ep-fanout",
+                    "gender": "female"
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed high-fan-out patient");
+        for i in 0..220 {
+            backend
+                .create(
+                    &explain_ctx,
+                    "Observation",
+                    json!({
+                        "resourceType": "Observation",
+                        "id": format!("eof-{i:04}"),
+                        "status": "final",
+                        "subject": {"reference": "Patient/ep-fanout"},
+                        "code": {"coding": [{"system": "http://loinc.org", "code": "8302-2"}]}
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed high-fan-out observation");
+        }
+        client
+            .batch_execute("ANALYZE search_index; ANALYZE resources")
+            .await
+            .expect("analyze search_index and resources after fanout seed");
+
+        let fanout_explain = backend
+            .explain_cohort_resource_ids_analyze(
+                FhirVersion::R4,
+                &explain_ctx,
+                "Observation",
+                &["ep-fanout".to_string()],
+                500,
+            )
+            .await
+            .expect("explain analyze high-fan-out cohort_resource_ids");
+        println!(
+            "HIGH_FANOUT_COHORT_EXPLAIN_ANALYZE:\n{}",
+            serde_json::to_string_pretty(&fanout_explain).unwrap()
+        );
+        assert!(
+            has_reference_index_scan(&fanout_explain),
+            "expected EXPLAIN (ANALYZE, BUFFERS) on high-fan-out cohort_resource_ids to seek value_reference via Index Cond, got:\n{fanout_explain}"
         );
 
         let ids_explain_query = helios_persistence::core::sof_runner::NativeSqlQuery {

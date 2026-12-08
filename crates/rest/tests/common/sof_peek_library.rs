@@ -479,5 +479,9 @@ pub async fn assert_inline_library_cohort_contract(
         assert_eq!(caller_dict.get("basis").map(String::as_str), Some("cohort"));
         assert_eq!(caller_dict.get("patients").map(String::as_str), Some("1"));
         assert_eq!(caller_dict.get("complete").map(String::as_str), Some("?1"));
+        assert_eq!(
+            caller_dict.get("fidelity").map(String::as_str),
+            Some("exact")
+        );
     }
 }

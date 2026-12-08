@@ -1039,11 +1039,22 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
         runner.runner_name()
     );
     let t = tenant(&format!("{tenant_prefix}-cohort"));
+    let t_other = tenant(&format!("{tenant_prefix}-cohort-other"));
 
     if !expect_cohort {
         assert_eq!(
             runner
-                .cohort_resource_ids(&t, FhirVersion::R4, "Patient", CohortSource::FirstK(5), 5)
+                .cohort_resource_ids(
+                    &t,
+                    FhirVersion::R4,
+                    "Patient",
+                    CohortSource::FirstK {
+                        k: 5,
+                        stored_version: None,
+                        since: None,
+                    },
+                    5,
+                )
                 .await
                 .expect("cohort_resource_ids must not error when unsupported"),
             None
@@ -1076,8 +1087,14 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
     }
 
     // Seed 8 live Patients (`cp-00`..`cp-07`) + 1 deleted Patient (`cp-del`).
+    // Pause briefly before `cp-06` so `last_updated` cleanly separates the
+    // late patients for B6 (`FirstK` with `_since`), even at ms precision.
+    let mut since_cutoff: Option<chrono::DateTime<chrono::Utc>> = None;
     for i in 0..8 {
-        storage
+        if i == 6 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let created = storage
             .create(
                 &t,
                 "Patient",
@@ -1095,6 +1112,73 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
             )
             .await
             .expect("seed cohort patient");
+        if i == 6 {
+            since_cutoff = Some(created.last_modified());
+        }
+    }
+    let since_cutoff = since_cutoff.expect("cp-06 seeded");
+
+    // B11: Cross-tenant isolation — seed a second tenant with matching IDs
+    // (different payloads) plus extra IDs that sort earlier than `cp-01`/`co-01`.
+    for (pid, gender) in [
+        ("cp-00", "other"),
+        ("cp-00-foreign", "other"),
+        ("cp-01", "other"),
+        ("cp-03", "other"),
+        ("cp-05", "other"),
+    ] {
+        storage
+            .create(
+                &t_other,
+                "Patient",
+                json!({
+                    "resourceType": "Patient",
+                    "id": pid,
+                    "gender": gender,
+                    "active": false,
+                    "name": [{"family": "ForeignTenant"}]
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed foreign tenant patient");
+    }
+    for (oid, pid) in [
+        ("co-00", "cp-00"),
+        ("co-00-foreign", "cp-00"),
+        ("co-01", "cp-00"),
+    ] {
+        storage
+            .create(
+                &t_other,
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": oid,
+                    "status": "final",
+                    "subject": {"reference": format!("Patient/{pid}")},
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "9999-9"}]}
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed foreign tenant observation");
+    }
+    for qid in ["q-00", "q-02"] {
+        storage
+            .create(
+                &t_other,
+                "Questionnaire",
+                json!({
+                    "resourceType": "Questionnaire",
+                    "id": qid,
+                    "status": "active",
+                    "item": [{"linkId": format!("foreign-{qid}-root"), "type": "string"}]
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed foreign tenant questionnaire");
     }
     storage
         .create(
@@ -1198,9 +1282,20 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
             .expect("seed questionnaire");
     }
 
-    // 1. `FirstK` bytewise order, deleted excluded, `capped` flag accurate.
+    // 1. `FirstK` bytewise order, deleted excluded, `capped` flag accurate,
+    //    and foreign tenant IDs (`cp-00-foreign`) never leak.
     let (first_3, capped_3) = runner
-        .cohort_resource_ids(&t, FhirVersion::R4, "Patient", CohortSource::FirstK(3), 3)
+        .cohort_resource_ids(
+            &t,
+            FhirVersion::R4,
+            "Patient",
+            CohortSource::FirstK {
+                k: 3,
+                stored_version: None,
+                since: None,
+            },
+            3,
+        )
         .await
         .expect("FirstK(3)")
         .expect("FirstK(3) Some");
@@ -1208,7 +1303,17 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
     assert!(capped_3, "8 live patients > k=3 must report capped=true");
 
     let (first_all, capped_all) = runner
-        .cohort_resource_ids(&t, FhirVersion::R4, "Patient", CohortSource::FirstK(20), 20)
+        .cohort_resource_ids(
+            &t,
+            FhirVersion::R4,
+            "Patient",
+            CohortSource::FirstK {
+                k: 20,
+                stored_version: Some(FhirVersion::R4),
+                since: None,
+            },
+            20,
+        )
         .await
         .expect("FirstK(20)")
         .expect("FirstK(20) Some");
@@ -1220,7 +1325,51 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
     );
     assert!(!capped_all);
 
-    // 2. `Patients` on Patient type (filters to live IDs in bytewise order).
+    // B6: `FirstK` honours `_since` and `stored_version` BEFORE `LIMIT`.
+    let (since_ids, since_capped) = runner
+        .cohort_resource_ids(
+            &t,
+            FhirVersion::R4,
+            "Patient",
+            CohortSource::FirstK {
+                k: 5,
+                stored_version: Some(FhirVersion::R4),
+                since: Some(since_cutoff),
+            },
+            5,
+        )
+        .await
+        .expect("FirstK with since")
+        .expect("FirstK with since Some");
+    assert_eq!(since_ids, vec!["cp-06", "cp-07"]);
+    assert!(!since_capped);
+
+    #[cfg(feature = "R5")]
+    {
+        let (r5_ids, r5_capped) = runner
+            .cohort_resource_ids(
+                &t,
+                FhirVersion::R4,
+                "Patient",
+                CohortSource::FirstK {
+                    k: 5,
+                    stored_version: Some(FhirVersion::R5),
+                    since: None,
+                },
+                5,
+            )
+            .await
+            .expect("FirstK R5 pin")
+            .expect("FirstK R5 pin Some");
+        assert!(
+            r5_ids.is_empty(),
+            "R5 stored_version pin must exclude R4 patients: {r5_ids:?}"
+        );
+        assert!(!r5_capped);
+    }
+
+    // 2. `Patients` on Patient type (filters to live IDs in bytewise order,
+    //    tenant-isolated against `cp-00-foreign`).
     let (pat_ids, pat_capped) = runner
         .cohort_resource_ids(
             &t,
@@ -1229,6 +1378,7 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
             CohortSource::Patients(&[
                 "cp-05".to_string(),
                 "cp-00".to_string(),
+                "cp-00-foreign".to_string(),
                 "cp-del".to_string(),
                 "cp-missing".to_string(),
             ]),
@@ -1347,10 +1497,31 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
             },
         )
         .await;
+        let sliced_repeat = collect_rows(
+            runner.as_ref(),
+            &t,
+            view.clone(),
+            ViewFilters {
+                slice: Some(ViewSlice::Ids(Arc::clone(&target_ids))),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            sliced, sliced_repeat,
+            "{label}: ViewSlice::Ids row order must be identical across two runs"
+        );
         assert_eq!(
             canonical_multiset(sliced.clone()),
             canonical_multiset(full),
             "{label}: ViewSlice::Ids multiset must equal full run filtered to target IDs"
+        );
+        assert!(
+            sliced
+                .iter()
+                .all(|r| !r.to_string().contains("ForeignTenant")
+                    && r.get("gender") != Some(&json!("other"))),
+            "{label}: foreign tenant rows must never leak into ViewSlice::Ids"
         );
         if check_id_order {
             let emitted_ids: Vec<&str> = sliced
@@ -1381,8 +1552,10 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
         );
     }
 
-    // `repeat` view over Questionnaire.
+    // B11: `repeat` view over Questionnaire with several IDs: assert multiset
+    // equality, tenant isolation, and repeatable order across two runs.
     let rep_view = repeat_questionnaire_view();
+    let rep_targets: Arc<[String]> = Arc::from(["q-02".to_string(), "q-00".to_string()]);
     let rep_full: Vec<Value> = collect_rows(
         runner.as_ref(),
         &t,
@@ -1391,27 +1564,47 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
     )
     .await
     .into_iter()
-    .filter(|r| r.get("id").and_then(Value::as_str) == Some("q-01"))
+    .filter(|r| matches!(r.get("id").and_then(Value::as_str), Some("q-00" | "q-02")))
     .collect();
     assert_eq!(
         rep_full.len(),
-        2,
-        "repeat view must produce root + child item"
+        4,
+        "repeat view must produce root + child item for each of the 2 Questionnaires"
     );
     let rep_sliced = collect_rows(
         runner.as_ref(),
         &t,
         rep_view.clone(),
         ViewFilters {
-            slice: Some(ViewSlice::Ids(Arc::from(["q-01".to_string()]))),
+            slice: Some(ViewSlice::Ids(Arc::clone(&rep_targets))),
+            ..Default::default()
+        },
+    )
+    .await;
+    let rep_sliced_repeat = collect_rows(
+        runner.as_ref(),
+        &t,
+        rep_view.clone(),
+        ViewFilters {
+            slice: Some(ViewSlice::Ids(rep_targets)),
             ..Default::default()
         },
     )
     .await;
     assert_eq!(
-        canonical_multiset(rep_sliced),
+        rep_sliced, rep_sliced_repeat,
+        "repeat: ViewSlice::Ids row order must be identical across two runs"
+    );
+    assert_eq!(
+        canonical_multiset(rep_sliced.clone()),
         canonical_multiset(rep_full),
         "repeat: ViewSlice::Ids multiset must equal full run filtered to target IDs"
+    );
+    assert!(
+        rep_sliced
+            .iter()
+            .all(|r| !r.to_string().contains("foreign-")),
+        "repeat: foreign tenant Questionnaire rows must never leak"
     );
     let rep_empty = collect_rows(
         runner.as_ref(),

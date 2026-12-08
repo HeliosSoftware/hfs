@@ -440,7 +440,13 @@ Prefer: peek, wait=5
   Query and SQL View Library subjects support both prefix and cohort modes:
   - `peek=prefix` always runs prefix mode.
   - `peek=cohort` runs cohort mode when available; otherwise it falls back to
-    prefix, or returns `422` when `Prefer: handling=strict` is also sent.
+    prefix, or returns `422` when `Prefer: handling=strict` is also sent. If
+    graph resolution times out before the plan exists, `handling=strict` still
+    returns `422` for plan-independent reasons (unsupported runner, caller
+    filters on a runner without caller-cohort support, or missing `Patient`
+    grant), whereas plan-dependent availability (such as whether any leaf is in
+    the `Patient` compartment) cannot be enforced before the plan exists and
+    returns `200 OK` with `stop=time`.
   - Bare `peek` / `peek=auto` runs RowWise prefix when the query is a plain
     single-leaf `SELECT`, otherwise cohort mode when available, otherwise
     OneShot prefix.
@@ -477,30 +483,49 @@ Prefer: peek, wait=5
     refusal). On MongoDB, requests carrying caller `patient` or `group` filters
     also fall back to prefix so in-process filter semantics stay unchanged.
     - **Cohort choice**: when the caller supplies `patient` and/or `group`,
-      HFS resolves the Group members under the shared deadline (version-pinned),
-      unions them with explicit `patient` references, sorts bytewise, and caps
-      the cohort at `HFS_SOF_PEEK_MAX_PATIENTS` (truncation sets `stop=scan`
-      and `complete=?0`). Otherwise HFS picks the first `K` live `Patient` IDs
-      in bytewise order (`patients=K`, default `50`), adds `Patient` to the
-      audited `resource-type` list, and records `peek-patients-requested` on
-      the `AuditEvent`.
+      HFS resolves live, tenant-scoped, version-pinned `Group` members under
+      the shared deadline (deleted or absent Groups yield no members), unions
+      them with explicit `patient` references (normalizing each reference once
+      with the same rule as ordinary runs), sorts bytewise, and caps the
+      cohort at `HFS_SOF_PEEK_MAX_PATIENTS` (truncation sets `stop=scan` and
+      `complete=?0`). Otherwise HFS picks the first `K` live `Patient` IDs in
+      bytewise order (`patients=K`, default `50`, respecting the run's stored
+      FHIR version pin and `_since` before `LIMIT`), adds `Patient` to the
+      audited `resource-type` list, and records the clamped applied `K` as
+      `peek-patients-requested` on the `AuditEvent`.
     - **Per-leaf slicing**: `Patient` leaves receive the cohort IDs;
       `Patient`-compartment leaves look up their matching resource IDs from the
-      local reference index (capped at `min(HFS_SOF_PEEK_MAX_RESOURCES,
-      max_slice_page)` per leaf); non-compartment leaves use a prefix slice
-      under a server-picked cohort (marking `joins=unaligned` on multi-relation
-      queries) or an empty slice under a caller-picked cohort. An empty caller
-      `Group` runs with empty slices on every compartment leaf so aggregates
-      still emit their empty-input row.
+      local reference index (`idx_search_reference_pattern` on PostgreSQL,
+      `idx_search_reference_v2` on MongoDB, local `search_index` on SQLite),
+      capped at `min(HFS_SOF_PEEK_MAX_RESOURCES, max_slice_page)` per leaf (and
+      an 8 MiB BSON `$in` byte budget on MongoDB); non-compartment leaves use a
+      prefix slice under a server-picked cohort (marking `joins=unaligned` on
+      multi-relation queries) or an empty slice under a caller-picked cohort.
+      An empty or deleted caller `Group` (with no `patient`) runs with empty
+      slices so aggregates still emit their empty-input row.
     - **Execution and fallback**: cohort runs once (`max_rows = min(_limit + 1,
-      HFS_SOF_SQLQUERY_MAX_ROWS)`) with no growth ladder. If any cohort ID or
-      Group lookup times out, peek falls back to OneShot prefix with whatever
-      budget remains (`basis=prefix`, or `stop=time, rows=0` if expired).
+      HFS_SOF_SQLQUERY_MAX_ROWS)`) with no growth ladder. When a caller-picked
+      cohort is neither truncated nor capped on any leaf, HFS executes the
+      ordinary filtered statement (caller `patient`/`group` filters alone, with
+      no `Ids` slices) under the peek deadline, `max_rows`, and canonical
+      wrapper, so the result is the full run itself (`complete=?1,
+      fidelity=exact` when `stop=end`, not volatile, and no `resolve()` leaf).
+      When a caller-picked cohort is truncated or capped on any leaf, the
+      sliced execution keeps the caller's `patient`/`group` predicate alongside
+      the ID slices (`complete=?0`) so a resource whose membership changed
+      between the probe and execution can never appear; a resource moved into
+      the cohort during that window may be missed (the same exposure as any
+      two-statement read). If any cohort ID or Group lookup times out, peek
+      falls back to OneShot prefix with whatever budget remains (`basis=prefix`,
+      `basis=all`, or `stop=time, rows=0` if expired).
     - **Index lag and versioned references**: cohort ID lookups are not gated
       on deferred search-index rebuilds; a cohort peek during an active
-      deferred rebuild may miss not-yet-indexed resources. Versioned references
-      stored as `Patient/x/_history/n` are missed by compartment lookups,
-      matching today's `patient` filter behavior.
+      deferred rebuild may miss not-yet-indexed resources. For versioned
+      references (`Patient/x/_history/n`), PostgreSQL and MongoDB strip the
+      `/_history/<vid>` suffix when writing `search_index.value_reference` (so
+      cohort index probes match them), whereas SQLite stores `value_reference`
+      verbatim and MongoDB's in-process caller filter compares the original
+      reference.
   - **OneShot prefix growth ladder**: every other Library query (or when cohort
     is unavailable or explicitly bypassed with `peek=prefix`) runs the whole
     plan on growing per-leaf prefix slices (`256`, `1024`, `4096`, … ×4 up to
@@ -536,10 +561,16 @@ Prefer: peek, wait=5
   - Semi-joins (`EXISTS`, `IN (SELECT ...)`, `ANY`/`ALL`), outer joins,
     `DISTINCT`, deduplicating `UNION` (without `ALL`), `EXCEPT`/`INTERSECT`,
     aggregates, windows, `LIMIT`/`OFFSET`, and unrecognised constructs are
-    classified as non-monotone and report `fidelity=estimate` whenever
-    `basis != all` (`UNION ALL` stays monotone). On embedded backends
-    (MongoDB, S3), a plan containing a SQL View also reports
-    `fidelity=estimate` whenever `basis != all` (or on a partial cohort slice).
+    classified as non-monotone and report `fidelity=estimate` whenever the read
+    is partial (`UNION ALL` stays monotone). On embedded backends (MongoDB,
+    S3), a plan containing a SQL View also reports `fidelity=estimate` whenever
+    the read is partial.
+  - **Completeness invariant**: `complete=?1 ⇒ fidelity=exact` holds for every
+    basis (`all`, `prefix`, and `cohort`). `complete=?1` means the returned
+    rows equal the full run's rows as a multiset for the same request and
+    filters; `fidelity` is classified as `subset` or `estimate` only when the
+    read was partial (or when volatile calls or `resolve()` prevent claiming
+    completeness).
   - Any volatile call forces `fidelity=estimate` and `complete=?0` in every
     mode, even when every leaf is exhausted.
   - On in-process runners, FHIRPath `resolve()` operates over per-page
@@ -569,7 +600,7 @@ X-HFS-Peek: complete=?0, stop=end, basis=cohort, fidelity=subset, patients=50, r
 | `complete` | `?1` / `?0` | Under prefix, `?1` only when `basis=all`, `stop=end`, not volatile, and no `resolve()` leaf. Under cohort, `?1` only for a caller-picked cohort that was not truncated, with no leaf capped, not volatile, no `resolve()` leaf, and `stop=end`; server-picked cohorts always report `?0`. |
 | `stop` | `end`, `rows`, `scan`, `time` | Input exhausted, `_limit` (or `HFS_SOF_SQLQUERY_MAX_ROWS`) reached, resource/cohort/materialization cap reached, or time budget elapsed. |
 | `basis` | `all`, `prefix`, `cohort` | `all` when every leaf finished (`stop=end`) or was cut by `stop=rows` in prefix mode; `cohort` when cohort-sliced; else `prefix`. |
-| `fidelity` | `exact`, `subset`, `estimate` | `exact` only in prefix mode when `basis=all`, not volatile, and no `resolve()` leaf (cohort is never `exact`); `subset` when monotone, not volatile, no `resolve()` leaf, no capped cohort leaf, and not an embedded SQL View under a partial slice; else `estimate`. |
+| `fidelity` | `exact`, `subset`, `estimate` | `exact` whenever the full read for the request ran without partial slicing (`basis=all` in prefix mode, or an untruncated/uncapped caller cohort with `stop ∈ {end, rows}`), not volatile, and no `resolve()` leaf (`complete=?1 ⇒ fidelity=exact` always holds); `subset` when partial, monotone, not volatile, no `resolve()` leaf, no capped cohort leaf, and not an embedded SQL View under a partial slice; else `estimate`. |
 | `joins` | `unaligned` *(optional)* | Emitted on multi-relation Library peeks (including self-joins and multi-use SQL Views) when `basis=prefix`, or under `basis=cohort` when any leaf was capped or a non-compartment leaf was prefix-sliced. |
 | `patients` | integer *(optional)* | Actual patient cohort size `K'` used; present iff `basis=cohort`. |
 | `rows`, `resources`, `elapsed-ms` | integers | Rows returned, resources covered by completed leaf slices (live resources on SQLite/PostgreSQL/MongoDB; live + tombstone directories on S3), and server time in milliseconds. |
