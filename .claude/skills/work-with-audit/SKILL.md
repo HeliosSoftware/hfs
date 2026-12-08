@@ -40,7 +40,7 @@ to the batch handler.
 
 | `audit-operation` | Emitted at | Outcome codes | Other details |
 |---|---|---|---|
-| `sql-run`, `sql-export` | the handler's scope check, on a grant **and** on a refusal | `0` / `8` | `resource-type` (one per type the subject reads), `subject` (its canonical, else `type/id`), each cut to 256 characters since both come from the request body; `outcomeDesc` is `Granted: $sql-run reading Observation` or `Forbidden: …` |
+| `sql-run`, `sql-export` | the handler's scope check, on a grant **and** on a refusal | `0` / `8` | `resource-type` (one per type the subject reads), `subject` (its canonical, else `type/id`), each cut to 256 characters since both come from the request body; `subject-source` (`inline`, `canonical` or `reference`: an inline subject's `subject` is only what the request claims); `subject-version` (`type/id/_history/versionId`) for a stored subject, or `subject-digest` (`sha256:` and the hex SHA-256 of the resource as compact JSON) for an inline one; for a Library subject, one `dependency-version` per stored ViewDefinition or Library in its dependency graph and one `dependency-digest` per dependency that came from the request's inline `context` (no `dependency-digest` means every dependency was stored; at most 64 are listed, those from `context` first, and `dependencies-omitted` counts the rest; terminology dependencies are not listed); `outcomeDesc` is `Granted: $sql-run reading Observation` or `Forbidden: …` |
 
 Note the phase detail is keyed `bulk-export-operation` for export but `phase`
 for reindex — the former predates the shared helper and is kept for consumers
