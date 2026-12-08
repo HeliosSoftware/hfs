@@ -26,6 +26,7 @@
 //! | `HFS_NL_SEARCH_RATE_LIMIT` | 10 | NL search requests allowed per window, per user/tenant (or per IP) |
 //! | `HFS_NL_SEARCH_RATE_WINDOW_SECS` | 60 | Rate-limit window size (seconds) |
 //! | `HFS_NL_SEARCH_DAILY_LIMIT` | 200 | NL search requests per key per UTC day (slow-drip backstop) |
+//! | `HFS_NL_SEARCH_GLOBAL_DAILY_LIMIT` | 10000 | LLM calls NL search may make per UTC day, server-wide, across all keys (`0` disables the ceiling) |
 //! | `HFS_NL_SEARCH_MAX_CHARS` | 500 | Maximum accepted input length (characters) |
 //! | `HFS_RATE_LIMIT_IPV6_PREFIX` | 64 | Prefix length an unauthenticated IPv6 client is rate limited by (`$nl-search`, bulk-submit status polls); IPv4 clients are limited per address |
 //! | `HFS_DEFAULT_FHIR_VERSION` | R4 (a build without R4 uses its only enabled version, and refuses to start without this setting if it enables more than one) | Default FHIR version (R4, R4B, R5, R6) |
@@ -2211,6 +2212,17 @@ pub struct ServerConfig {
     #[arg(long, env = "HFS_NL_SEARCH_DAILY_LIMIT", default_value = "200")]
     pub nl_search_daily_limit: u32,
 
+    /// LLM calls natural-language search may make per UTC day for the whole
+    /// server, whatever key each request is counted under. Every call to the
+    /// provider counts, including the one retry after an unusable translation.
+    /// `0` disables the ceiling.
+    #[arg(
+        long,
+        env = "HFS_NL_SEARCH_GLOBAL_DAILY_LIMIT",
+        default_value = "10000"
+    )]
+    pub nl_search_global_daily_limit: u32,
+
     /// Maximum accepted natural-language input length, in characters.
     #[arg(long, env = "HFS_NL_SEARCH_MAX_CHARS", default_value = "500")]
     pub nl_search_max_chars: usize,
@@ -2532,6 +2544,7 @@ impl fmt::Debug for ServerConfig {
             nl_search_rate_limit,
             nl_search_rate_window_secs,
             nl_search_daily_limit,
+            nl_search_global_daily_limit,
             nl_search_max_chars,
             rate_limit_ipv6_prefix,
             seed_conformance,
@@ -2661,6 +2674,7 @@ impl fmt::Debug for ServerConfig {
             .field("nl_search_rate_limit", nl_search_rate_limit)
             .field("nl_search_rate_window_secs", nl_search_rate_window_secs)
             .field("nl_search_daily_limit", nl_search_daily_limit)
+            .field("nl_search_global_daily_limit", nl_search_global_daily_limit)
             .field("nl_search_max_chars", nl_search_max_chars)
             .field("rate_limit_ipv6_prefix", rate_limit_ipv6_prefix)
             .field("seed_conformance", seed_conformance)
@@ -2887,6 +2901,7 @@ impl Default for ServerConfig {
             nl_search_rate_limit: 10,
             nl_search_rate_window_secs: 60,
             nl_search_daily_limit: 200,
+            nl_search_global_daily_limit: 10_000,
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
             seed_conformance: true,
@@ -3284,6 +3299,7 @@ impl ServerConfig {
             nl_search_rate_limit: 10,
             nl_search_rate_window_secs: 60,
             nl_search_daily_limit: 200,
+            nl_search_global_daily_limit: 10_000,
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
             seed_conformance: true,
