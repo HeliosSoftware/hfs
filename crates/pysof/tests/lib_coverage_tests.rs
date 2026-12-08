@@ -45,6 +45,7 @@ fn test_rust_sof_error_to_py_err_coverage() {
             RustSofError::ParquetConversionError(_) => {}
             RustSofError::ArrowConversionError(_) => {}
             RustSofError::ReferencedResourceNotFound(_) => {}
+            RustSofError::Cancelled => {}
         }
     }
 }

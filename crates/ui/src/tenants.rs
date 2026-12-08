@@ -1177,6 +1177,41 @@ async fn purge_export_jobs(id: &str) -> StorageResult<()> {
     Ok(())
 }
 
+/// A step a tenant purge from this page runs before it deletes the tenant's
+/// data. It receives the tenant id; an `Err` carries the reason shown to the
+/// operator and stops the purge.
+pub type TenantPurgeHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// Purge steps owned by subsystems this crate cannot name, such as the
+/// SQL-on-FHIR export controller.
+static PURGE_HOOKS: RwLock<Vec<TenantPurgeHook>> = RwLock::new(Vec::new());
+
+/// Registers a step that a tenant purge from this page runs before it deletes
+/// the tenant's data. Process-wide, as [`register_tenant_purge_output`] is. A
+/// failing step fails the purge, so a retry reaches it again.
+pub fn register_tenant_purge_hook(hook: TenantPurgeHook) {
+    match PURGE_HOOKS.write() {
+        Ok(mut guard) => guard.push(hook),
+        Err(poisoned) => poisoned.into_inner().push(hook),
+    }
+}
+
+/// Runs every registered purge hook for `id`. Every hook is attempted; the
+/// first error is returned.
+fn run_purge_hooks(id: &str) -> Result<(), String> {
+    let hooks = match PURGE_HOOKS.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    let mut first_error = None;
+    for hook in hooks {
+        if let Err(e) = hook(id) {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 /// The registered output stores, cloned out so no lock is held across an await.
 fn purge_output_stores() -> Vec<Arc<dyn ExportOutputStore>> {
     match PURGE_OUTPUT_STORES.read() {
@@ -1267,10 +1302,19 @@ pub async fn delete(
         // Output files before rows (#2279): with the job rows gone nothing can
         // find the files again, so a failure here stops before the purge and a
         // retry still reaches both.
-        let purged = match delete_tenant_outputs_everywhere(&purge_output_stores(), &id).await {
+        let outputs_deleted = match run_purge_hooks(&id) {
+            Ok(()) => delete_tenant_outputs_everywhere(&purge_output_stores(), &id)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        let purged = match outputs_deleted {
             Ok(()) => match storage.purge_tenant_data(&id).await {
-                Ok(removed) => purge_export_jobs(&id).await.map(|()| removed),
-                Err(e) => Err(e),
+                Ok(removed) => purge_export_jobs(&id)
+                    .await
+                    .map(|()| removed)
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
             },
             Err(e) => Err(e),
         };

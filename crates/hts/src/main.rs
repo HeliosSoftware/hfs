@@ -77,6 +77,7 @@ async fn run_server(config: HtsConfig) -> anyhow::Result<()> {
     let backend = SqliteTerminologyBackend::new_without_fts_prebuild(&config.database_url)?;
 
     bootstrap_sync_sqlite(&backend, &config).await?;
+    warn_about_unranked_content(backend.unranked_content());
 
     // Rebuild closures invalidated by bootstrap re-import and materialize the
     // FTS index on the final data, matching the post-import steps the CLI
@@ -96,7 +97,8 @@ async fn run_server(config: HtsConfig) -> anyhow::Result<()> {
     let state = AppState::new(backend)
         .with_resource_store(resource_store)
         .with_max_expansion_size(config.max_expansion_size)
-        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling);
+        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling)
+        .with_max_search_page_bytes(config.max_search_page_bytes);
 
     let app = helios_hts::server::create_app(&config, state);
 
@@ -142,6 +144,7 @@ async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
     // import or its closure rebuild: run them without the statement timeout.
     let maintenance = backend.begin_maintenance();
     bootstrap_sync_postgres(&backend, &config).await?;
+    warn_about_unranked_content(backend.unranked_content().await);
 
     // Rebuild any concept closures invalidated by bootstrap re-import, matching
     // the post-import step the CLI `hts import` path performs. Without this a
@@ -173,7 +176,8 @@ async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
     let state = helios_hts::state::AppState::new(backend)
         .with_resource_store_pg(resource_store)
         .with_max_expansion_size(config.max_expansion_size)
-        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling);
+        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling)
+        .with_max_search_page_bytes(config.max_search_page_bytes);
 
     let app = helios_hts::server::create_app(&config, state);
 
@@ -193,6 +197,21 @@ async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
 }
 
 // ── Bootstrap ─────────────────────────────────────────────────────────────────
+
+/// Warn about stored content that no import has ranked. Runs after the
+/// bootstrap sync, which ranks whatever the bootstrap directory re-imports. A
+/// failed check is logged and does not stop the server.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn warn_about_unranked_content(
+    unranked: Result<helios_hts::backends::UnrankedContent, helios_hts::error::HtsError>,
+) {
+    match unranked {
+        Ok(unranked) => {
+            unranked.warn_if_any();
+        }
+        Err(e) => tracing::warn!(error = %e, "could not check for unranked terminology content"),
+    }
+}
 
 /// If `bootstrap_dir` is non-empty and points at an existing directory,
 /// synchronize its contents into the connected database: every recognized file
@@ -283,6 +302,34 @@ async fn bootstrap_sync(
         for e in stats.errors.iter().take(10) {
             tracing::warn!(error = %e, "bootstrap import error");
         }
+    }
+    match tracker.refusal_totals().await {
+        Ok(totals) => {
+            let held: Vec<(String, i64)> = totals
+                .into_iter()
+                .filter(|(path, _)| dir.join(path).exists())
+                .collect();
+            let resources: u64 = held.iter().map(|(_, n)| (*n).max(0) as u64).sum();
+            helios_observability::bootstrap_metrics::set_bootstrap_refusals(
+                held.len() as u64,
+                resources,
+            );
+            if !held.is_empty() {
+                let files: Vec<&str> = held.iter().map(|(path, _)| path.as_str()).collect();
+                tracing::warn!(
+                    refused_files = held.len(),
+                    refused_resources = resources,
+                    files = ?files,
+                    "bootstrap files have resources left out because REST resources hold \
+                     their canonical or id; they are imported at the first startup after \
+                     those REST resources are deleted"
+                );
+            }
+        }
+        Err(e) => tracing::warn!(
+            error = %e,
+            "could not read the bootstrap refusal ledger"
+        ),
     }
     Ok(())
 }
@@ -438,6 +485,244 @@ impl BootstrapTracker<'_> {
             }
         }
     }
+
+    /// The resources the last import of `path` left out because a REST
+    /// resource held their canonical or id.
+    async fn refusals(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<Vec<helios_hts::import::RefusedResource>> {
+        use helios_hts::import::RefusedResource;
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(backend) => {
+                let pool = backend.pool().clone();
+                let key = path.to_string();
+                let refused =
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<RefusedResource>> {
+                        let conn = pool.get()?;
+                        let mut statement = conn.prepare(
+                            "SELECT resource_type, source_id, url, version \
+                             FROM bootstrap_refusals WHERE path = ?1 \
+                             ORDER BY resource_type, source_id, url, version",
+                        )?;
+                        let refused = statement
+                            .query_map([&key], |r| {
+                                let version: String = r.get(3)?;
+                                Ok(RefusedResource {
+                                    resource_type: r.get(0)?,
+                                    id: r.get(1)?,
+                                    url: r.get(2)?,
+                                    version: (!version.is_empty()).then_some(version),
+                                })
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(refused)
+                    })
+                    .await??;
+                Ok(refused)
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(backend) => {
+                let client = backend.pool().get().await?;
+                let rows = client
+                    .query(
+                        "SELECT resource_type, source_id, url, version \
+                         FROM bootstrap_refusals WHERE path = $1 \
+                         ORDER BY resource_type, source_id, url, version",
+                        &[&path],
+                    )
+                    .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| {
+                        let version: String = r.get(3);
+                        RefusedResource {
+                            resource_type: r.get(0),
+                            id: r.get(1),
+                            url: r.get(2),
+                            version: (!version.is_empty()).then_some(version),
+                        }
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    /// Replace the resources recorded as left out of `path` with `refused`.
+    async fn set_refusals(
+        &self,
+        path: &str,
+        refused: &[helios_hts::import::RefusedResource],
+    ) -> anyhow::Result<()> {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(backend) => {
+                let pool = backend.pool().clone();
+                let key = path.to_string();
+                let refused = refused.to_vec();
+                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    let mut conn = pool.get()?;
+                    let tx = conn.transaction()?;
+                    tx.execute("DELETE FROM bootstrap_refusals WHERE path = ?1", [&key])?;
+                    for resource in &refused {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO bootstrap_refusals \
+                                 (path, resource_type, source_id, url, version) \
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            rusqlite::params![
+                                key,
+                                resource.resource_type,
+                                resource.id,
+                                resource.url,
+                                resource.version.as_deref().unwrap_or(""),
+                            ],
+                        )?;
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await??;
+                Ok(())
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(backend) => {
+                let mut client = backend.pool().get().await?;
+                let tx = client.transaction().await?;
+                tx.execute("DELETE FROM bootstrap_refusals WHERE path = $1", &[&path])
+                    .await?;
+                if !refused.is_empty() {
+                    let types: Vec<&str> =
+                        refused.iter().map(|r| r.resource_type.as_str()).collect();
+                    let ids: Vec<&str> = refused.iter().map(|r| r.id.as_str()).collect();
+                    let urls: Vec<&str> = refused.iter().map(|r| r.url.as_str()).collect();
+                    let versions: Vec<&str> = refused
+                        .iter()
+                        .map(|r| r.version.as_deref().unwrap_or(""))
+                        .collect();
+                    tx.execute(
+                        "INSERT INTO bootstrap_refusals \
+                             (path, resource_type, source_id, url, version) \
+                         SELECT $1::text, r.resource_type, r.source_id, r.url, r.version \
+                         FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) \
+                             AS r(resource_type, source_id, url, version) \
+                         ON CONFLICT DO NOTHING",
+                        &[&path, &types, &ids, &urls, &versions],
+                    )
+                    .await?;
+                }
+                tx.commit().await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether every resource in `refused` is still held by a REST resource.
+    async fn refusals_stand(
+        &self,
+        refused: &[helios_hts::import::RefusedResource],
+    ) -> anyhow::Result<bool> {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(backend) => {
+                let backend = (*backend).clone();
+                let refused = refused.to_vec();
+                let stand = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                    backend
+                        .import_refusals_stand(&refused)
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                })
+                .await??;
+                Ok(stand)
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(backend) => backend
+                .import_refusals_stand(refused)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}")),
+        }
+    }
+
+    /// Every bootstrap file with resources recorded as left out, with how many.
+    async fn refusal_totals(&self) -> anyhow::Result<Vec<(String, i64)>> {
+        const SQL: &str =
+            "SELECT path, COUNT(*) FROM bootstrap_refusals GROUP BY path ORDER BY path";
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(backend) => {
+                let pool = backend.pool().clone();
+                let totals =
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, i64)>> {
+                        let conn = pool.get()?;
+                        let mut statement = conn.prepare(SQL)?;
+                        let totals = statement
+                            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(totals)
+                    })
+                    .await??;
+                Ok(totals)
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(backend) => {
+                let client = backend.pool().get().await?;
+                let rows = client.query(SQL, &[]).await?;
+                Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+            }
+        }
+    }
+}
+
+/// How many resources of an unchanged bootstrap file are still left out
+/// because a REST resource holds their canonical or id; `Some(0)` when none
+/// were left out. `None` when one of them is free again, or when that cannot
+/// be established: the file is then imported again.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+async fn standing_refusals(tracker: &BootstrapTracker<'_>, fname: &str) -> Option<usize> {
+    let refused = match tracker.refusals(fname).await {
+        Ok(refused) => refused,
+        Err(e) => {
+            tracing::warn!(
+                file = fname,
+                error = %e,
+                "bootstrap refusal ledger lookup failed; importing the file again"
+            );
+            return None;
+        }
+    };
+    if refused.is_empty() {
+        return Some(0);
+    }
+    match tracker.refusals_stand(&refused).await {
+        Ok(true) => Some(refused.len()),
+        Ok(false) => None,
+        Err(e) => {
+            tracing::warn!(
+                file = fname,
+                error = %e,
+                "could not check the resources left out of a bootstrap file; \
+                 importing the file again"
+            );
+            None
+        }
+    }
+}
+
+/// Count the resources a skipped bootstrap file still has left out.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn count_standing_refusals(stats: &mut ImportStats, fname: &str, standing: usize) {
+    if standing == 0 {
+        return;
+    }
+    tracing::warn!(
+        file = fname,
+        refused = standing,
+        "bootstrap file is unchanged and REST resources still hold the canonical or id \
+         of resources it carries; skipping it"
+    );
+    stats.conflicts = stats
+        .conflicts
+        .saturating_add(u32::try_from(standing).unwrap_or(u32::MAX));
 }
 
 /// Cheaply stat a regular file for its `(size, mtime as unix nanoseconds)`
@@ -735,6 +1020,11 @@ async fn import_directory(
 /// are skipped (counted as skipped), and successfully imported files have their
 /// signature recorded. When `tracker` is `None` (CLI `hts import <dir>`), every
 /// recognized file is imported unconditionally.
+///
+/// A file that left resources out because REST resources hold their canonical
+/// or id is recorded together with those resources. While it is unchanged it
+/// is skipped as long as every one of them is still held, with the resources
+/// counted in `conflicts`, and imported again once one of them is free.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 async fn import_directory_files(
     backend: &dyn BundleImportBackend,
@@ -837,47 +1127,64 @@ async fn import_directory_files(
                         if sz == rec.size_bytes && mt == rmt)
                         && rec.languages == applied_langs;
                     if fast_match {
-                        eprintln!(
-                            "[skip] {}/{total} {fname}{suffix}: unchanged since last bootstrap (size+mtime)",
-                            idx + 1
-                        );
-                        skipped_count += 1;
-                        continue;
-                    }
-                    // Stat disagreed (or legacy row without mtime): hash to see
-                    // whether the contents actually changed.
-                    match compute_signature(entry) {
-                        Ok((hash, size)) => {
-                            let mtime = stat.map(|(_, m)| m);
-                            if hash == rec.content_hash && rec.languages == applied_langs {
-                                // Content identical — only the mtime was touched.
-                                // Refresh the ledger so the next boot fast-paths,
-                                // then skip.
-                                if !dry_run
-                                    && let Err(e) = tracker
-                                        .record(fname, &hash, size, mtime, &applied_langs)
-                                        .await
-                                {
-                                    tracing::warn!(
-                                        file = fname,
-                                        error = %e,
-                                        "failed to refresh bootstrap ledger mtime"
-                                    );
-                                }
-                                eprintln!(
-                                    "[skip] {}/{total} {fname}{suffix}: unchanged since last bootstrap (content hash)",
-                                    idx + 1
-                                );
-                                skipped_count += 1;
-                                continue;
-                            }
-                            pending_signature = Some((hash, size, mtime, applied_langs));
+                        if let Some(standing) = standing_refusals(tracker, fname).await {
+                            count_standing_refusals(&mut stats, fname, standing);
+                            eprintln!(
+                                "[skip] {}/{total} {fname}{suffix}: unchanged since last bootstrap (size+mtime)",
+                                idx + 1
+                            );
+                            skipped_count += 1;
+                            continue;
                         }
-                        Err(e) => tracing::warn!(
-                            file = fname,
-                            error = %e,
-                            "could not hash bootstrap file; importing unconditionally"
-                        ),
+                        // A resource left out last time is free again: the
+                        // unchanged file is imported under its recorded
+                        // signature.
+                        pending_signature = Some((
+                            rec.content_hash,
+                            rec.size_bytes,
+                            rec.mtime_unix,
+                            applied_langs,
+                        ));
+                    } else {
+                        // Stat disagreed (or legacy row without mtime): hash to
+                        // see whether the contents actually changed.
+                        match compute_signature(entry) {
+                            Ok((hash, size)) => {
+                                let mtime = stat.map(|(_, m)| m);
+                                if hash == rec.content_hash
+                                    && rec.languages == applied_langs
+                                    && let Some(standing) = standing_refusals(tracker, fname).await
+                                {
+                                    count_standing_refusals(&mut stats, fname, standing);
+                                    // Content identical — only the mtime was
+                                    // touched. Refresh the ledger so the next
+                                    // boot fast-paths, then skip.
+                                    if !dry_run
+                                        && let Err(e) = tracker
+                                            .record(fname, &hash, size, mtime, &applied_langs)
+                                            .await
+                                    {
+                                        tracing::warn!(
+                                            file = fname,
+                                            error = %e,
+                                            "failed to refresh bootstrap ledger mtime"
+                                        );
+                                    }
+                                    eprintln!(
+                                        "[skip] {}/{total} {fname}{suffix}: unchanged since last bootstrap (content hash)",
+                                        idx + 1
+                                    );
+                                    skipped_count += 1;
+                                    continue;
+                                }
+                                pending_signature = Some((hash, size, mtime, applied_langs));
+                            }
+                            Err(e) => tracing::warn!(
+                                file = fname,
+                                error = %e,
+                                "could not hash bootstrap file; importing unconditionally"
+                            ),
+                        }
                     }
                 }
                 Ok(None) => match compute_signature(entry) {
@@ -906,26 +1213,40 @@ async fn import_directory_files(
         match dispatch_import(format, backend, ctx, entry, batch_size, dry_run, languages).await {
             Ok(file_stats) => {
                 let conflicts = file_stats.conflicts;
+                let refused = file_stats.refused.clone();
                 stats.merge(file_stats);
                 imported_count += 1;
                 if conflicts > 0 {
                     tracing::error!(
                         file = fname,
                         conflicts,
-                        "bootstrap import left resources out because another owner holds \
-                         their canonical or id; the file is not recorded as imported and \
-                         will be attempted again at the next startup"
+                        "import left resources out because another owner holds their \
+                         canonical or id; a bootstrap file is imported again at the first \
+                         startup after one of them is free"
                     );
-                } else if let (Some(tracker), Some((hash, size, mtime, langs))) =
+                }
+                // The file is recorded together with the resources it left
+                // out. Without that list it stays unrecorded, so the next
+                // startup imports it again.
+                if let (Some(tracker), Some((hash, size, mtime, langs))) =
                     (tracker, pending_signature.as_ref())
                     && !dry_run
-                    && let Err(e) = tracker.record(fname, hash, *size, *mtime, langs).await
+                    && (conflicts == 0 || !refused.is_empty())
                 {
-                    tracing::warn!(
-                        file = fname,
-                        error = %e,
-                        "failed to record bootstrap import; file will be re-imported next startup"
-                    );
+                    if let Err(e) = tracker.set_refusals(fname, &refused).await {
+                        tracing::warn!(
+                            file = fname,
+                            error = %e,
+                            "failed to record the resources left out of a bootstrap file; \
+                             file will be re-imported next startup"
+                        );
+                    } else if let Err(e) = tracker.record(fname, hash, *size, *mtime, langs).await {
+                        tracing::warn!(
+                            file = fname,
+                            error = %e,
+                            "failed to record bootstrap import; file will be re-imported next startup"
+                        );
+                    }
                 }
             }
             Err(e) => {
@@ -1182,8 +1503,8 @@ mod tests {
     }
 
     /// A file whose resource was refused because a REST row owns its canonical
-    /// is not recorded in the ledger: the next sync attempts it again, and once
-    /// the REST row is gone the import lands and the file is recorded.
+    /// is recorded with that refusal: the next sync skips it while the REST row
+    /// stands, and once the row is gone the import lands.
     #[tokio::test]
     async fn bootstrap_sync_retries_a_file_whose_resource_was_refused() {
         use axum::{body::Body, http::Request};
@@ -1225,7 +1546,7 @@ mod tests {
         let boot = tempfile::tempdir().unwrap();
         write_bundle(boot.path(), "cs.json", "http://example.org/cs", "1.0.0");
 
-        for _ in 0..2 {
+        for expected in [(1, 0), (0, 1)] {
             let (stats, imported, skipped) = import_directory_files(
                 &backend,
                 &ctx,
@@ -1239,8 +1560,8 @@ mod tests {
             .unwrap();
             assert_eq!(
                 (imported, skipped),
-                (1, 0),
-                "a refused file is attempted again"
+                expected,
+                "a file with a standing refusal is imported once"
             );
             assert_eq!(
                 (stats.conflicts, stats.code_systems),
@@ -1300,9 +1621,155 @@ mod tests {
         );
     }
 
+    /// A file with one refused resource does not import its other resources
+    /// again while the refusal stands, and the refusal is in the ledger for
+    /// the startup report. Once the REST row is gone the whole file is
+    /// imported once more and the refusal is cleared.
+    #[tokio::test]
+    async fn bootstrap_sync_skips_a_file_while_its_refusal_stands() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let path = db.path().to_str().unwrap();
+        let store = helios_persistence::backends::sqlite::SqliteBackend::open(db.path()).unwrap();
+        store.init_schema().unwrap();
+        let backend = SqliteTerminologyBackend::new(path).unwrap();
+        let state = helios_hts::state::AppState::new(backend.clone()).with_resource_store(store);
+        let router = helios_hts::server::create_app(&HtsConfig::default(), state);
+        let ctx = TenantContext::system();
+        let tracker = BootstrapTracker::Sqlite(&backend);
+
+        let rest = serde_json::json!({
+            "resourceType": "CodeSystem",
+            "id": "cs-rest",
+            "url": "http://example.org/held",
+            "version": "1.0.0",
+            "status": "active",
+            "content": "complete",
+            "concept": [{ "code": "R", "display": "Rest" }]
+        });
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/CodeSystem/cs-rest")
+                    .header("content-type", "application/fhir+json")
+                    .body(Body::from(rest.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+
+        let code_system = |id: &str, url: &str| {
+            serde_json::json!({
+                "resource": {
+                    "resourceType": "CodeSystem",
+                    "id": id,
+                    "url": url,
+                    "version": "1.0.0",
+                    "status": "active",
+                    "content": "complete",
+                    "concept": [{ "code": "A", "display": "Alpha" }]
+                }
+            })
+        };
+        let bundle = serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [
+                code_system("held", "http://example.org/held"),
+                code_system("free", "http://example.org/free"),
+            ]
+        });
+        let boot = tempfile::tempdir().unwrap();
+        std::fs::write(
+            boot.path().join("two.json"),
+            serde_json::to_vec(&bundle).unwrap(),
+        )
+        .unwrap();
+        let languages = LanguageFilter::default();
+        let sync = || {
+            import_directory_files(
+                &backend,
+                &ctx,
+                boot.path(),
+                500,
+                false,
+                &languages,
+                Some(&tracker),
+            )
+        };
+
+        let (stats, imported, skipped) = sync().await.unwrap();
+        assert_eq!((imported, skipped), (1, 0));
+        assert_eq!(
+            (stats.conflicts, stats.code_systems),
+            (1, 1),
+            "{:?}",
+            stats.errors
+        );
+        assert_eq!(
+            tracker.refusal_totals().await.unwrap(),
+            vec![("two.json".to_string(), 1)]
+        );
+        let refused = tracker.refusals("two.json").await.unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].resource_type, "CodeSystem");
+        assert_eq!(refused[0].url, "http://example.org/held");
+        assert_eq!(refused[0].version.as_deref(), Some("1.0.0"));
+
+        for _ in 0..2 {
+            let (stats, imported, skipped) = sync().await.unwrap();
+            assert_eq!(
+                (imported, skipped),
+                (0, 1),
+                "the file is not imported again while the REST row stands"
+            );
+            assert_eq!(
+                (stats.conflicts, stats.code_systems),
+                (1, 0),
+                "the standing refusal is still counted"
+            );
+        }
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/CodeSystem/cs-rest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+
+        let (stats, imported, skipped) = sync().await.unwrap();
+        assert_eq!(
+            (imported, skipped),
+            (1, 0),
+            "the file is imported again once the refused resource is free"
+        );
+        assert_eq!(
+            (stats.conflicts, stats.code_systems),
+            (0, 2),
+            "{:?}",
+            stats.errors
+        );
+        assert!(tracker.refusal_totals().await.unwrap().is_empty());
+
+        let (stats, imported, skipped) = sync().await.unwrap();
+        assert_eq!((imported, skipped), (0, 1));
+        assert_eq!(stats.conflicts, 0);
+    }
+
     /// Native importers write through the same ownership check, so a REST row
-    /// that holds a native terminology's canonical keeps the file out of the
-    /// ledger the same way as for a bundle.
+    /// that holds a native terminology's canonical is recorded as a refusal the
+    /// same way as for a bundle.
     #[tokio::test]
     async fn bootstrap_sync_retries_a_native_file_whose_code_system_was_refused() {
         use axum::{body::Body, http::Request};
@@ -1362,12 +1829,12 @@ mod tests {
             )
         };
 
-        for _ in 0..2 {
+        for expected in [(1, 0), (0, 1)] {
             let (stats, imported, skipped) = sync().await.unwrap();
             assert_eq!(
                 (imported, skipped),
-                (1, 0),
-                "a refused file is attempted again"
+                expected,
+                "a file with a standing refusal is imported once"
             );
             assert_eq!(
                 (stats.conflicts, stats.code_systems),
