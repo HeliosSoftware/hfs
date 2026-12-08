@@ -1070,6 +1070,7 @@ pub fn evaluate(
 ) -> Result<EvaluationResult, EvaluationError> {
     let _step = crate::work_budget::enter()?;
     let result = evaluate_unbudgeted(expr, context, current_item)?;
+    refuse_oversized_collection(operation_name(expr), collection_item_count(&result))?;
     crate::work_budget::charge_result(&result)?;
     Ok(result)
 }
@@ -1301,8 +1302,7 @@ fn evaluate_unbudgeted(
         Expression::Union(left, right) => {
             let left_result = evaluate(left, context, current_item)?;
             let right_result = evaluate(right, context, current_item)?;
-            // Union itself doesn't typically error, just returns combined set
-            Ok(union_collections(&left_result, &right_result))
+            union_collections(&left_result, &right_result)
         }
         Expression::Inequality(left, op, right) => {
             let left_result = evaluate(left, context, current_item)?;
@@ -2439,6 +2439,7 @@ fn evaluate_invocation(
                     // Propagate the undefined order status of the base collection to the results,
                     // unless the member access itself defines a new order (e.g. specific functions)
                     let mut result_is_unordered = *base_was_unordered;
+                    let mut result_count = 0usize;
 
                     for item in items {
                         // Pass current_item_for_args down for consistency
@@ -2457,6 +2458,8 @@ fn evaluate_invocation(
                             result_is_unordered = true;
                         }
                         if res != EvaluationResult::Empty {
+                            result_count = result_count.saturating_add(collection_item_count(&res));
+                            refuse_oversized_collection(name, result_count)?;
                             results.push(res);
                         }
                     }
@@ -3351,6 +3354,7 @@ fn evaluate_select(
     };
 
     let mut projected_items = Vec::new();
+    let mut projected_count = 0usize;
     let mut result_is_unordered = input_was_unordered; // Start with input's order status
 
     // Create a child context for the select scope
@@ -3380,6 +3384,9 @@ fn evaluate_select(
             {
                 result_is_unordered = true;
             }
+            projected_count =
+                projected_count.saturating_add(collection_item_count(&projection_result));
+            refuse_oversized_collection("select", projected_count)?;
             projected_items.push(projection_result);
         }
     }
@@ -3427,6 +3434,7 @@ fn evaluate_select_with_context(
     };
 
     let mut projected_items = Vec::new();
+    let mut projected_count = 0usize;
     let mut result_is_unordered = input_was_unordered;
 
     // Create a child context for the select scope
@@ -3455,6 +3463,9 @@ fn evaluate_select_with_context(
             {
                 result_is_unordered = true;
             }
+            projected_count =
+                projected_count.saturating_add(collection_item_count(&projection_result));
+            refuse_oversized_collection("select", projected_count)?;
             projected_items.push(projection_result);
         }
     }
@@ -3766,6 +3777,63 @@ fn refuse_oversized_string(
         return Err(string_too_large(operation));
     }
     Ok(())
+}
+
+/// Most items a collection may hold.
+///
+/// `combine()` inside `aggregate()` doubles a collection at each step and
+/// chained `select()` calls multiply it, so without a bound a short
+/// expression asks for gigabytes and the failed allocation aborts the
+/// process (#3494). Unlike [`MAX_STRING_BYTES`] this applies to every
+/// collection, one read from the data included: navigating a collection that
+/// an expression has grown multiplies it by what each item holds in the data.
+pub(crate) const MAX_COLLECTION_ITEMS: usize = 1_000_000;
+
+fn collection_too_large(operation: &str) -> EvaluationError {
+    EvaluationError::InvalidOperation(format!(
+        "'{operation}' would build a collection of more than {MAX_COLLECTION_ITEMS} items"
+    ))
+}
+
+/// The number of items `value` holds as a collection. A collection nested in
+/// it counts as the items it holds, at any depth, and not as one item.
+pub(crate) fn collection_item_count(value: &EvaluationResult) -> usize {
+    match value {
+        EvaluationResult::Empty => 0,
+        EvaluationResult::Collection { items, .. } => items.iter().fold(0usize, |count, item| {
+            count.saturating_add(match item {
+                EvaluationResult::Collection { .. } => collection_item_count(item),
+                _ => 1,
+            })
+        }),
+        _ => 1,
+    }
+}
+
+/// Refuses a collection of `items` items when that is above
+/// [`MAX_COLLECTION_ITEMS`]. Called with the size a collection is about to
+/// reach, so that it is refused before it is allocated.
+pub(crate) fn refuse_oversized_collection(
+    operation: &str,
+    items: usize,
+) -> Result<(), EvaluationError> {
+    if items > MAX_COLLECTION_ITEMS {
+        Err(collection_too_large(operation))
+    } else {
+        Ok(())
+    }
+}
+
+/// The function, member or operator `expr` applies last, for an error message.
+fn operation_name(expr: &Expression) -> &str {
+    match expr {
+        Expression::Invocation(_, Invocation::Function(name, _) | Invocation::Member(name))
+        | Expression::Term(Term::Invocation(
+            Invocation::Function(name, _) | Invocation::Member(name),
+        )) => name.as_str(),
+        Expression::Union(_, _) => "|",
+        _ => "expression",
+    }
 }
 
 /// Calls a standard FHIRPath function (that doesn't take a lambda), and
@@ -5508,6 +5576,13 @@ fn call_function_unchecked(
 
             Ok(match (invocation_base, &args[0]) {
                 (EvaluationResult::String(s, _, _), EvaluationResult::String(separator, _, _)) => {
+                    let part_count = if separator.is_empty() {
+                        s.chars().count()
+                    } else {
+                        s.matches(separator.as_str()).count().saturating_add(1)
+                    };
+                    refuse_oversized_collection("split", part_count)?;
+
                     // Split the string by the separator
                     let parts: Vec<String> = if separator.is_empty() {
                         // If separator is empty, split into individual characters
@@ -6724,6 +6799,7 @@ fn call_function_unchecked(
                     if s.is_empty() {
                         EvaluationResult::Empty
                     } else {
+                        refuse_oversized_collection("toChars", s.chars().count())?;
                         let chars: Vec<EvaluationResult> = s
                             .chars()
                             .map(|c| EvaluationResult::string(c.to_string()))
@@ -6810,12 +6886,24 @@ fn call_function_unchecked(
                                 has_undefined_order,
                                 ..
                             } => {
+                                refuse_oversized_collection(
+                                    "children",
+                                    all_children_items
+                                        .len()
+                                        .saturating_add(children_items.len()),
+                                )?;
                                 all_children_items.extend(children_items);
                                 if has_undefined_order {
                                     result_is_unordered = true;
                                 }
                             }
-                            child => all_children_items.push(child),
+                            child => {
+                                refuse_oversized_collection(
+                                    "children",
+                                    all_children_items.len().saturating_add(1),
+                                )?;
+                                all_children_items.push(child);
+                            }
                         }
                     }
                     if all_children_items.is_empty() {
@@ -6852,11 +6940,19 @@ fn call_function_unchecked(
                             items: children_items,
                             ..
                         } => {
+                            refuse_oversized_collection(
+                                "descendants",
+                                all_descendants.len().saturating_add(children_items.len()),
+                            )?;
                             all_descendants.extend(children_items.clone());
                             next_level.extend(children_items);
                             // overall_descendants_unordered = true; // Not needed
                         }
                         child => {
+                            refuse_oversized_collection(
+                                "descendants",
+                                all_descendants.len().saturating_add(1),
+                            )?;
                             all_descendants.push(child.clone());
                             next_level.push(child);
                         }
@@ -8697,8 +8793,10 @@ fn apply_type_operation(
 }
 
 /// Combines two collections into a union
-fn union_collections(left: &EvaluationResult, right: &EvaluationResult) -> EvaluationResult {
-    // Returns EvaluationResult, not Result
+fn union_collections(
+    left: &EvaluationResult,
+    right: &EvaluationResult,
+) -> Result<EvaluationResult, EvaluationError> {
     let left_items = match left {
         EvaluationResult::Collection { items, .. } => items.clone(),
         EvaluationResult::Empty => vec![],
@@ -8720,6 +8818,7 @@ fn union_collections(left: &EvaluationResult, right: &EvaluationResult) -> Evalu
     // Now iterates over `left_items` directly, which hasn't been moved
     for item in left_items {
         if added_items_set.insert(item.clone()) {
+            refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
             union_items.push(item); // Push the original item, not a clone from `result`
         }
     }
@@ -8727,20 +8826,21 @@ fn union_collections(left: &EvaluationResult, right: &EvaluationResult) -> Evalu
     // Add items from the right collection if they haven't been added
     for item in right_items {
         if added_items_set.insert(item.clone()) {
+            refuse_oversized_collection("|", union_items.len().saturating_add(1))?;
             union_items.push(item);
         }
     }
 
     // Return Empty or Collection
     if union_items.is_empty() {
-        EvaluationResult::Empty
+        Ok(EvaluationResult::Empty)
     } else {
         // Union output order is undefined
-        EvaluationResult::Collection {
+        Ok(EvaluationResult::Collection {
             items: union_items,
             has_undefined_order: true,
             type_info: None,
-        }
+        })
     }
 }
 
@@ -10397,5 +10497,58 @@ mod root_record_tests {
             EvaluationContext::new(vec![patient("a")]).resolution_root(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod collection_limit_tests {
+    use super::*;
+
+    fn integers(count: usize) -> EvaluationResult {
+        EvaluationResult::collection(vec![EvaluationResult::integer(1); count])
+    }
+
+    #[test]
+    fn a_nested_collection_counts_as_its_items() {
+        assert_eq!(collection_item_count(&EvaluationResult::Empty), 0);
+        assert_eq!(collection_item_count(&EvaluationResult::integer(7)), 1);
+        assert_eq!(collection_item_count(&integers(5)), 5);
+
+        let typed = EvaluationResult::Collection {
+            items: vec![integers(3), EvaluationResult::integer(1)],
+            has_undefined_order: false,
+            type_info: Some(TypeInfoResult::new("System", "Integer")),
+        };
+        let nested = EvaluationResult::collection(vec![
+            integers(4),
+            typed,
+            EvaluationResult::integer(1),
+            EvaluationResult::collection(vec![]),
+        ]);
+        assert_eq!(collection_item_count(&nested), 9);
+    }
+
+    #[test]
+    fn the_limit_itself_is_allowed() {
+        refuse_oversized_collection("combine", MAX_COLLECTION_ITEMS).expect("at the limit");
+        let error = refuse_oversized_collection("combine", MAX_COLLECTION_ITEMS + 1)
+            .expect_err("above the limit");
+        assert_eq!(
+            error.to_string(),
+            "Invalid Operation: 'combine' would build a collection of more than 1000000 items"
+        );
+    }
+
+    #[test]
+    fn the_operation_named_in_the_error_is_the_last_one_applied() {
+        let name = |expression: &str| {
+            let parsed = crate::parse_expression(expression).expect("parses");
+            operation_name(&parsed).to_string()
+        };
+        assert_eq!(name("a.b"), "b");
+        assert_eq!(name("a.select(b)"), "select");
+        assert_eq!(name("descendants()"), "descendants");
+        assert_eq!(name("a | b"), "|");
+        assert_eq!(name("1 + 2"), "expression");
     }
 }
