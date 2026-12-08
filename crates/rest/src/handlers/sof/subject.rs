@@ -41,7 +41,7 @@ use helios_persistence::core::search::SearchProvider;
 use helios_persistence::tenant::TenantContext;
 use serde_json::Value;
 
-use super::references::resolve_resource_canonical_or_relative;
+use super::references::{StoredArtifact, resolve_stored_artifact};
 use crate::error::RestError;
 use crate::state::AppState;
 
@@ -97,6 +97,30 @@ impl SubjectKind {
     }
 }
 
+/// Where a subject's definition came from: the request itself, or storage
+/// by one of the two lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubjectSource {
+    /// `subjectResource`, or a bare ViewDefinition body: the caller supplied
+    /// the definition, so its `url` and `id` are only what the request claims.
+    Inline,
+    /// `subjectCanonical`: read from storage by canonical URL.
+    Canonical,
+    /// `subjectReference`: read from storage by location.
+    Reference,
+}
+
+impl SubjectSource {
+    /// The value an audit event records for this source.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubjectSource::Inline => "inline",
+            SubjectSource::Canonical => "canonical",
+            SubjectSource::Reference => "reference",
+        }
+    }
+}
+
 /// A subject that has been named, fetched, and classified.
 #[derive(Debug, Clone)]
 pub struct ResolvedSubject {
@@ -104,6 +128,11 @@ pub struct ResolvedSubject {
     pub kind: SubjectKind,
     /// The artifact itself.
     pub resource: Value,
+    /// How the caller supplied it.
+    pub source: SubjectSource,
+    /// The `versionId` of the stored version that was read. `None` for an
+    /// inline subject, and for a backend that reports no version.
+    pub version_id: Option<String>,
 }
 
 /// How the caller named the subject. Built from a `Parameters` body or a query
@@ -222,18 +251,28 @@ where
         return Ok(ResolvedSubject {
             kind,
             resource: inline.clone(),
+            source: SubjectSource::Inline,
+            version_id: None,
         });
     }
 
-    let (url, param) = match (&subject.canonical, &subject.reference) {
-        (Some(c), _) => (c.as_str(), "subjectCanonical"),
-        (_, Some(r)) => (r.as_str(), "subjectReference"),
+    let (url, param, source) = match (&subject.canonical, &subject.reference) {
+        (Some(c), _) => (c.as_str(), "subjectCanonical", SubjectSource::Canonical),
+        (_, Some(r)) => (r.as_str(), "subjectReference", SubjectSource::Reference),
         _ => unreachable!("validate() guarantees one naming parameter is present"),
     };
 
-    let resource = resolve_subject_url(state, tenant, url, param).await?;
+    let StoredArtifact {
+        content: resource,
+        version_id,
+    } = resolve_subject_url(state, tenant, url, param).await?;
     let kind = classify_subject(&resource)?;
-    Ok(ResolvedSubject { kind, resource })
+    Ok(ResolvedSubject {
+        kind,
+        resource,
+        source,
+        version_id,
+    })
 }
 
 /// Looks a subject up by URL, trying whichever resource types the URL could
@@ -247,7 +286,7 @@ async fn resolve_subject_url<S>(
     tenant: &TenantContext,
     url: &str,
     param: &str,
-) -> Result<Value, RestError>
+) -> Result<StoredArtifact, RestError>
 where
     S: SearchProvider + Send + Sync + 'static,
 {
@@ -262,8 +301,8 @@ where
 
     let mut last_internal: Option<RestError> = None;
     for resource_type in candidate_types {
-        match resolve_resource_canonical_or_relative(state, tenant, resource_type, trimmed).await {
-            Ok(resource) => return Ok(resource),
+        match resolve_stored_artifact(state, tenant, resource_type, trimmed).await {
+            Ok(artifact) => return Ok(artifact),
             // Not this type — keep trying the others.
             Err(RestError::NotFound { .. }) => continue,
             // A malformed reference or a storage failure is the same whichever
@@ -369,6 +408,13 @@ mod tests {
         assert!(!SubjectKind::ViewDefinition.accepts_parameters());
         assert!(SubjectKind::SqlQuery.accepts_parameters());
         assert!(!SubjectKind::SqlView.accepts_parameters());
+    }
+
+    #[test]
+    fn each_subject_source_has_its_own_audit_value() {
+        assert_eq!(SubjectSource::Inline.as_str(), "inline");
+        assert_eq!(SubjectSource::Canonical.as_str(), "canonical");
+        assert_eq!(SubjectSource::Reference.as_str(), "reference");
     }
 
     #[test]

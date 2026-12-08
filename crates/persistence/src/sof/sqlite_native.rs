@@ -1,22 +1,27 @@
 //! Running a SQL Query Library inside the primary SQLite database (#2902).
 //!
 //! The statement comes from [`super::native_query::compose`]. It runs on a
-//! pooled connection of the primary database under two per-statement hooks,
-//! both removed before the connection goes back to the pool:
+//! pooled connection of the primary database under two per-statement hooks
+//! and a per-statement value size limit, all removed before the connection
+//! goes back to the pool:
 //!
 //! - an authorizer that allows only reads (the layer below the SQL check of
 //!   `helios_sof::sqlquery::native`): no write, DDL, `PRAGMA`, `ATTACH`, no
 //!   read of the `sqlite_*` schema tables, no `load_extension`;
-//! - a progress handler that interrupts the statement at its time limit.
+//! - a progress handler that interrupts the statement at its time limit;
+//! - `SQLITE_LIMIT_LENGTH` lowered to
+//!   [`MAX_SQL_VALUE_BYTES`], so a value past it fails the statement instead
+//!   of being allocated.
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use helios_fhir::FhirVersion;
-use helios_sof::sqlquery::{QueryResult, SqlQueryError, read_query_result};
+use helios_sof::sqlquery::{MAX_SQL_VALUE_BYTES, QueryResult, SqlQueryError, read_query_result};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
 use tracing::{debug, trace};
 
 use crate::core::sof_runner::NativeSqlQuery;
@@ -58,9 +63,10 @@ pub(super) async fn run_sql_query(
         .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?
 }
 
-/// Removes the statement's hooks when the statement is done, however it ends,
-/// so the pooled connection is returned as it was taken.
-struct Hooks<'c>(&'c mut rusqlite::Connection);
+/// Removes the statement's hooks and puts back the connection's value size
+/// limit (the second field) when the statement is done, however it ends, so
+/// the pooled connection is returned as it was taken.
+struct Hooks<'c>(&'c mut rusqlite::Connection, i32);
 
 impl Drop for Hooks<'_> {
     fn drop(&mut self) {
@@ -68,6 +74,7 @@ impl Drop for Hooks<'_> {
             .0
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         let _ = self.0.progress_handler(0, None::<fn() -> bool>);
+        let _ = self.0.set_limit(Limit::SQLITE_LIMIT_LENGTH, self.1);
     }
 }
 
@@ -98,7 +105,11 @@ fn execute(
             Authorization::Deny
         }
     };
-    let hooks = Hooks(&mut conn);
+    let stored_limit = conn.limit(Limit::SQLITE_LIMIT_LENGTH)?;
+    let hooks = Hooks(&mut conn, stored_limit);
+    hooks
+        .0
+        .set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE_BYTES)?;
     // Fail closed: if the authorizer cannot be installed, run nothing.
     hooks.0.authorizer(Some(read_only))?;
     let deadline = Instant::now() + timeout;
@@ -172,4 +183,86 @@ fn refusal(action: &AuthAction<'_>) -> String {
         _ => "non-SELECT",
     };
     format!("only SELECT queries are allowed; {what} statements are not permitted")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool() -> Pool<SqliteConnectionManager> {
+        Pool::builder()
+            .max_size(1)
+            .build(SqliteConnectionManager::memory())
+            .expect("pool")
+    }
+
+    fn select(
+        pool: &Pool<SqliteConnectionManager>,
+        sql: &str,
+    ) -> Result<QueryResult, SqlQueryError> {
+        execute(
+            pool,
+            ComposedQuery {
+                sql: sql.to_string(),
+                params: Vec::new(),
+                used_stored: false,
+            },
+            10,
+            Duration::from_secs(30),
+        )
+    }
+
+    fn length_limit(pool: &Pool<SqliteConnectionManager>) -> i32 {
+        pool.get()
+            .expect("connection")
+            .limit(Limit::SQLITE_LIMIT_LENGTH)
+            .expect("limit")
+    }
+
+    #[test]
+    fn a_value_past_the_length_limit_fails_the_statement() {
+        let pool = pool();
+        let over = i64::from(MAX_SQL_VALUE_BYTES) + 1;
+        for sql in [
+            "SELECT length(zeroblob(900000000)) AS n".to_string(),
+            "SELECT length(randomblob(200000000)) AS n".to_string(),
+            format!("SELECT length(zeroblob({over})) AS n"),
+        ] {
+            let err = match select(&pool, &sql) {
+                Ok(result) => panic!("{sql}: expected a refusal, got {:?}", result.rows),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(
+                    &err,
+                    SqlQueryError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                        if e.code == rusqlite::ErrorCode::TooBig
+                ),
+                "{sql}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_under_the_length_limit_is_returned() {
+        let pool = pool();
+        let result = select(&pool, "SELECT length(randomblob(1000000)) AS n").expect("query");
+        assert_eq!(result.rows, vec![vec![Some(serde_json::json!(1_000_000))]]);
+    }
+
+    #[test]
+    fn the_pooled_connection_gets_its_own_limit_back() {
+        let pool = pool();
+        let before = length_limit(&pool);
+        assert!(before > MAX_SQL_VALUE_BYTES);
+
+        select(&pool, "SELECT 1 AS n").expect("query");
+        assert_eq!(length_limit(&pool), before);
+
+        assert!(select(&pool, "SELECT length(zeroblob(900000000)) AS n").is_err());
+        assert_eq!(length_limit(&pool), before);
+
+        assert!(select(&pool, "DELETE FROM sqlite_master").is_err());
+        assert_eq!(length_limit(&pool), before);
+    }
 }

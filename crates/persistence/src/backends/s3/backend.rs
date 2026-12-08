@@ -703,6 +703,12 @@ impl S3Backend {
     /// trait layer. Keeping the translation here ensures all storage operations
     /// return consistent error variants regardless of the underlying transport.
     pub(crate) fn map_client_error(&self, error: S3ClientError) -> StorageError {
+        Self::map_s3_client_error(error)
+    }
+
+    /// [`Self::map_client_error`] for callers that hold an S3 client but no
+    /// backend, such as the export output store.
+    pub(crate) fn map_s3_client_error(error: S3ClientError) -> StorageError {
         match error {
             S3ClientError::NotFound => StorageError::Backend(BackendError::Unavailable {
                 backend_name: "s3".to_string(),

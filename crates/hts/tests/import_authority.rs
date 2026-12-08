@@ -245,6 +245,80 @@ async fn postgres_unattributed_import_cannot_replace_a_native_import() {
     native_import_contract(backend).await;
 }
 
+/// A ConceptMap a native importer built is owned too: an unattributed bundle
+/// with the same canonical URL cannot replace it, and the importer can still
+/// update it.
+async fn native_concept_map_contract<B>(backend: B)
+where
+    B: TerminologyBackend + BundleImportBackend + Clone + 'static,
+{
+    let importer: Arc<dyn BundleImportBackend> = Arc::new(backend.clone());
+    let id = "snomed-assoc-900000000000526001";
+    let url = "http://snomed.info/sct?fhir_cm=900000000000526001";
+    let stored_title = |backend: &B| {
+        backend
+            .resource_by_id("ConceptMap", id)
+            .unwrap()
+            .expect("the native map is still stored")["title"]
+            .clone()
+    };
+
+    let stats = importer
+        .import_native_bundle(
+            &TenantContext::system(),
+            &bundle(&[concept_map(id, url, "Native title", "x")]),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert_eq!(stats.concept_maps, 1);
+
+    let errors = import_as(&importer, &[concept_map(id, url, "Replaced", "y")], None).await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("authoritative source"), "{errors:?}");
+    assert_eq!(stored_title(&backend), "Native title");
+
+    let errors = import_as(
+        &importer,
+        &[concept_map("other-id", url, "Replaced", "y")],
+        None,
+    )
+    .await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(stored_title(&backend), "Native title");
+
+    let stats = importer
+        .import_native_bundle(
+            &TenantContext::system(),
+            &bundle(&[concept_map(id, url, "Native update", "z")]),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert_eq!(stored_title(&backend), "Native update");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_unattributed_import_cannot_replace_a_native_concept_map() {
+    native_concept_map_contract(
+        helios_hts::backends::SqliteTerminologyBackend::in_memory().unwrap(),
+    )
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_unattributed_import_cannot_replace_a_native_concept_map() {
+    let url = common::pg_http_url().await;
+    let backend = helios_hts::backends::PostgresTerminologyBackend::new(url)
+        .await
+        .unwrap();
+    native_concept_map_contract(backend).await;
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_unattributed_import_cannot_replace_owned_content() {
