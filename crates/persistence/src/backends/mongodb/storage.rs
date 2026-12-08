@@ -17799,6 +17799,46 @@ mod single_write_topology_tests {
         }
     }
 
+    /// #2308: `replay_aborted_writes` stops after the first attempt when the
+    /// attempt fails with no usable server, independent of wall-clock timing.
+    #[tokio::test]
+    async fn replay_aborted_writes_does_not_replay_no_usable_server() {
+        let options = mongodb::options::ClientOptions::parse(
+            "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=200&connectTimeoutMS=200",
+        )
+        .await
+        .expect("client options");
+        let client = mongodb::Client::with_options(options).expect("lazy client");
+        let selection = client
+            .database("x")
+            .run_command(doc! { "ping": 1_i32 })
+            .await
+            .expect_err("nothing listens on port 1");
+        assert!(
+            matches!(
+                selection.kind.as_ref(),
+                MongoErrorKind::ServerSelection { .. }
+            ),
+            "{selection:?}"
+        );
+
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let result: StorageResult<()> = replay_aborted_writes("create", || {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let err =
+                internal_driver_error("Failed to check existence (session)", selection.clone());
+            async move { Err(err) }
+        })
+        .await;
+
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a server-selection failure must end replay_aborted_writes on the first attempt"
+        );
+        assert!(no_usable_server(&result.expect_err("selection error surfaces")).is_some());
+    }
+
     /// A failed single-resource write attempt has its open transaction aborted
     /// before anything runs next (#2307), except after a failure with no usable
     /// server (the abort would wait out a second server-selection timeout) and
