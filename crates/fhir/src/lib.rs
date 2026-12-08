@@ -96,6 +96,14 @@ where
 /// - Support high-precision arithmetic without floating-point errors
 /// - Handle edge cases like very large or very small numbers
 ///
+/// # Exponents
+///
+/// A JSON number written with an exponent keeps its digits, trailing zeros
+/// included, but not the spelling of the exponent: `serde_json` reads it into
+/// a lower-case `e` followed by an explicit sign, so `1E-22` is kept as
+/// `1e-22` and `1.50e3` as `1.50e+3`. A number without an exponent, and a
+/// decimal given as a JSON string, are kept character for character.
+///
 /// # Examples
 ///
 /// ```rust
@@ -405,7 +413,7 @@ impl Serialize for PreciseDecimal {
 ///
 /// - Direct numbers: `12.340`
 /// - String numbers: `"12.340"`
-/// - Scientific notation: `1.234e2` or `1.234E2`
+/// - Scientific notation: `1.234e2` or `1.234E2` (both kept as `1.234e+2`)
 /// - Nested objects: `{"value": 12.340}` (for macro-generated structures)
 ///
 /// # Examples
