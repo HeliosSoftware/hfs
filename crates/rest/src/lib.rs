@@ -1475,6 +1475,12 @@ fn subscription_dispatch_config(
             fallback.max(1),
         ));
     }
+    const TENANT_SUBSCRIPTIONS: &str = "HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT";
+    config.max_subscriptions_per_tenant = subscription_dispatch_limit(
+        TENANT_SUBSCRIPTIONS,
+        lookup(TENANT_SUBSCRIPTIONS).as_deref(),
+        config.max_subscriptions_per_tenant,
+    );
     // Unlike the limits above, 0 is valid here: it disables the `$events` history.
     if let Some(raw) = lookup("HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE") {
         match raw.trim().parse::<usize>() {
@@ -1879,6 +1885,28 @@ mod subscription_dispatch_config_tests {
     }
 
     #[test]
+    fn max_subscriptions_per_tenant_env_rejects_zero_and_garbage() {
+        let limit = |raw: Option<&str>| {
+            subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| {
+                    (name == "HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT")
+                        .then(|| raw.map(str::to_string))
+                        .flatten()
+                },
+            )
+            .max_subscriptions_per_tenant
+        };
+        let default =
+            helios_subscriptions::SubscriptionConfig::default().max_subscriptions_per_tenant;
+        assert_eq!(limit(None), default);
+        assert_eq!(limit(Some(" 25 ")), 25);
+        assert_eq!(limit(Some("0")), default);
+        assert_eq!(limit(Some("many")), default);
+        assert_eq!(limit(Some("-1")), default);
+    }
+
+    #[test]
     fn dispatch_env_wires_all_five_limits_and_engine_normalization() {
         let config = subscription_dispatch_config(
             helios_subscriptions::SubscriptionConfig::default(),
@@ -1895,6 +1923,7 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE" => "0",
                         "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => "4096",
+                        "HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT" => "5",
                         _ => panic!("unknown dispatch setting: {name}"),
                     }
                     .to_string(),
@@ -1918,6 +1947,7 @@ mod subscription_dispatch_config_tests {
         assert_eq!(actual.dispatch_concurrency, 2);
         assert_eq!(actual.dispatch_concurrency_per_tenant, 2);
         assert_eq!(actual.handshake_concurrency, 1);
+        assert_eq!(engine.manager().max_subscriptions_per_tenant(), 5);
     }
 
     #[test]
