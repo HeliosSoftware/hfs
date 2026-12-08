@@ -36,13 +36,17 @@ use crate::core::sof_runner::{
     RowStream, SofError, SofRunner, ViewFilters, ViewRow, row_batch_channel, row_stream,
     watch_row_producer,
 };
+use crate::search::TenantSearchRegistries;
 use crate::tenant::TenantContext;
 
 use super::decode::{ColumnDecode, decode_text};
 use super::emit::repeat_limit_refusal;
 
 use super::compiler::SqlDialect;
-use super::runtime::{RuntimeParam, prepare_sql_export_page, prepare_sql_run};
+use super::prefilter::{
+    PrefilterContext, PrefilterOutcome, TokenPrefilterCandidate, resolve_pg_prefilter,
+};
+use super::runtime::{RuntimeParam, SqlRunPlan, prepare_sql_export_page, prepare_sql_run_plan};
 
 /// Channel buffer depth for the columnar path (batches, not rows).
 const BATCH_CHANNEL_BUFFER: usize = 2;
@@ -64,6 +68,9 @@ pub struct PgInDbRunner {
     /// True when search indexing is offloaded to an external backend (e.g.
     /// `postgres-elasticsearch` composite), disabling cohort peeks.
     search_offloaded: bool,
+    /// Per-tenant SearchParameter registries used to verify `search_index`
+    /// parameter coverage before applying selective token prefiltering.
+    registries: Option<Arc<TenantSearchRegistries>>,
 }
 
 impl PgInDbRunner {
@@ -77,6 +84,7 @@ impl PgInDbRunner {
             export_page_size: None,
             statement_timeout: None,
             search_offloaded: false,
+            registries: None,
         }
     }
 
@@ -110,6 +118,22 @@ impl PgInDbRunner {
         self.search_offloaded = offloaded;
         self
     }
+
+    /// Attaches the backend's SearchParameter registries so selective clinical
+    /// code filters can prefilter via `search_index` when index completeness
+    /// is verified.
+    pub fn with_search_registries(mut self, registries: Arc<TenantSearchRegistries>) -> Self {
+        self.registries = Some(registries);
+        self
+    }
+
+    fn prefilter_context(&self) -> PrefilterContext {
+        PrefilterContext {
+            runner_fhir_version: self.fhir_version,
+            search_offloaded: self.search_offloaded,
+            registries: self.registries.clone(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -129,6 +153,7 @@ impl SofRunner for PgInDbRunner {
             export_page_size: Some(self.export_page_size.unwrap_or(EXPORT_PAGE_RESOURCES)),
             statement_timeout: self.statement_timeout,
             search_offloaded: self.search_offloaded,
+            registries: self.registries.clone(),
         }))
     }
 
@@ -141,6 +166,7 @@ impl SofRunner for PgInDbRunner {
             export_page_size: self.export_page_size,
             statement_timeout: Some(budget),
             search_offloaded: self.search_offloaded,
+            registries: self.registries.clone(),
         }))
     }
 
@@ -365,7 +391,14 @@ impl SofRunner for PgInDbRunner {
         tenant: &TenantContext,
         query: NativeSqlQuery,
     ) -> Result<QueryResult, SqlQueryError> {
-        super::postgres_native::run_sql_query(&self.pool, self.fhir_version, tenant, query).await
+        super::postgres_native::run_sql_query(
+            &self.pool,
+            self.fhir_version,
+            tenant,
+            query,
+            self.prefilter_context(),
+        )
+        .await
     }
 
     async fn run_view(
@@ -395,33 +428,82 @@ impl SofRunner for PgInDbRunner {
             )
             .await
         };
-        let prepared = match self.export_page_size {
-            Some(_) => {
-                prepare_sql_export_page(
-                    &view_definition,
-                    SqlDialect::Postgres,
-                    self.fhir_version,
-                    &tenant_id,
-                    filters,
-                    load_groups,
+        if let Some(page_size) = self.export_page_size {
+            let Some(prepared) = prepare_sql_export_page(
+                &view_definition,
+                SqlDialect::Postgres,
+                self.fhir_version,
+                &tenant_id,
+                filters,
+                load_groups,
+            )
+            .await?
+            else {
+                return Ok(Box::pin(futures::stream::empty()));
+            };
+            let compiled = prepared.query;
+            debug!(runner = "postgres-indb", tenant = %tenant_id, "executing compiled ViewDefinition");
+            trace!(
+                runner = "postgres-indb", sql = %compiled.sql, columns = ?compiled.columns,
+                constants = compiled.constants.len(), "compiled ViewDefinition SQL"
+            );
+            let params = prepared
+                .params
+                .into_iter()
+                .map(PgParam::from_runtime)
+                .collect();
+            let pool = self.pool.clone();
+            let (tx, rx) = row_batch_channel();
+            let guard_tx = tx.clone();
+            let budget = self.statement_timeout;
+            let producer = tokio::spawn(async move {
+                stream_pg_pages(
+                    pool,
+                    budget,
+                    compiled.sql,
+                    params,
+                    compiled.columns,
+                    compiled.column_decodes,
+                    prepared.client_limit,
+                    page_size,
+                    tx,
                 )
-                .await?
-            }
-            None => {
-                prepare_sql_run(
-                    &view_definition,
-                    SqlDialect::Postgres,
-                    self.fhir_version,
-                    &tenant_id,
-                    filters,
-                    load_groups,
-                )
-                .await?
-            }
-        };
-        let Some(prepared) = prepared else {
+                .await;
+            });
+            watch_row_producer(self.runner_name(), guard_tx, producer);
+            return Ok(row_stream(rx));
+        }
+
+        let Some((plan, filters)) = prepare_sql_run_plan(
+            &view_definition,
+            SqlDialect::Postgres,
+            self.fhir_version,
+            filters,
+            load_groups,
+        )
+        .await?
+        else {
             return Ok(Box::pin(futures::stream::empty()));
         };
+        let candidate = (!is_slice)
+            .then(|| plan.token_prefilter_candidate())
+            .flatten();
+        let pool = self.pool.clone();
+        let (tx, rx) = row_batch_channel();
+        let guard_tx = tx.clone();
+        let budget = self.statement_timeout;
+        if let Some(candidate) = candidate {
+            let prefilter = self.prefilter_context();
+            let producer = tokio::spawn(async move {
+                stream_pg_rows_prefiltered(
+                    pool, budget, plan, tenant_id, filters, prefilter, candidate, tx,
+                )
+                .await;
+            });
+            watch_row_producer(self.runner_name(), guard_tx, producer);
+            return Ok(row_stream(rx));
+        }
+        let prepared = plan.finish(&tenant_id, &filters)?;
         let compiled = prepared.query;
         debug!(runner = "postgres-indb", tenant = %tenant_id, "executing compiled ViewDefinition");
         trace!(
@@ -433,42 +515,19 @@ impl SofRunner for PgInDbRunner {
             .into_iter()
             .map(PgParam::from_runtime)
             .collect();
-        let pool = self.pool.clone();
-        let (tx, rx) = row_batch_channel();
-        let guard_tx = tx.clone();
-        let page_size = self.export_page_size;
-        let budget = self.statement_timeout;
         let producer = tokio::spawn(async move {
-            match page_size {
-                Some(page_size) => {
-                    stream_pg_pages(
-                        pool,
-                        budget,
-                        compiled.sql,
-                        params,
-                        compiled.columns,
-                        compiled.column_decodes,
-                        prepared.client_limit,
-                        page_size,
-                        tx,
-                    )
-                    .await;
-                }
-                None => {
-                    stream_pg_rows(
-                        pool,
-                        budget,
-                        is_slice,
-                        compiled.sql,
-                        params,
-                        compiled.columns,
-                        compiled.column_decodes,
-                        prepared.client_limit,
-                        tx,
-                    )
-                    .await;
-                }
-            }
+            stream_pg_rows(
+                pool,
+                budget,
+                is_slice,
+                compiled.sql,
+                params,
+                compiled.columns,
+                compiled.column_decodes,
+                prepared.client_limit,
+                tx,
+            )
+            .await;
         });
         watch_row_producer(self.runner_name(), guard_tx, producer);
         Ok(row_stream(rx))
@@ -498,11 +557,10 @@ impl SofRunner for PgInDbRunner {
         let group_tenant = tenant_id.clone();
         let group_version = filters.fhir_version.map(|v| v.as_mime_param());
         let group_budget = self.statement_timeout;
-        let Some(prepared) = prepare_sql_run(
+        let Some((plan, filters)) = prepare_sql_run_plan(
             &view_definition,
             SqlDialect::Postgres,
             self.fhir_version,
-            &tenant_id,
             filters,
             move |refs| async move {
                 load_group_documents(
@@ -519,12 +577,32 @@ impl SofRunner for PgInDbRunner {
         else {
             return Ok(Some(Box::pin(futures::stream::empty())));
         };
-        let compiled = prepared.query;
         let mut seen = std::collections::HashSet::new();
-        if !compiled.columns.iter().all(|c| seen.insert(c.as_str())) {
+        if !plan.columns().iter().all(|c| seen.insert(c.as_str())) {
             return Ok(None);
         }
         let declared = declared_columns(&view_definition);
+        let candidate = (self.export_page_size.is_none() && !is_slice)
+            .then(|| plan.token_prefilter_candidate())
+            .flatten();
+        let pool = self.pool.clone();
+        let budget = self.statement_timeout;
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<Result<RecordBatch, SofError>>(BATCH_CHANNEL_BUFFER);
+        let guard_tx = tx.clone();
+        if let Some(candidate) = candidate {
+            let prefilter = self.prefilter_context();
+            let producer = tokio::spawn(async move {
+                stream_pg_batches_prefiltered(
+                    pool, budget, plan, tenant_id, filters, prefilter, candidate, declared, tx,
+                )
+                .await;
+            });
+            watch_row_producer(self.runner_name(), guard_tx, producer);
+            return Ok(Some(Box::pin(ReceiverStream::new(rx))));
+        }
+        let prepared = plan.finish(&tenant_id, &filters)?;
+        let compiled = prepared.query;
         debug!(runner = "postgres-indb", tenant = %tenant_id, "executing compiled ViewDefinition (columnar)");
         trace!(
             runner = "postgres-indb", sql = %compiled.sql, columns = ?compiled.columns,
@@ -535,11 +613,6 @@ impl SofRunner for PgInDbRunner {
             .into_iter()
             .map(PgParam::from_runtime)
             .collect();
-        let pool = self.pool.clone();
-        let budget = self.statement_timeout;
-        let (tx, rx) =
-            tokio::sync::mpsc::channel::<Result<RecordBatch, SofError>>(BATCH_CHANNEL_BUFFER);
-        let guard_tx = tx.clone();
         let producer = tokio::spawn(async move {
             stream_pg_batches(
                 pool,
@@ -702,6 +775,31 @@ pub(crate) async fn explain_cohort_resource_ids(
     result
 }
 
+/// Loads Group documents directly on an already-open client or transaction so
+/// native SQL queries running inside a `REPEATABLE READ` snapshot share that
+/// snapshot with group resolution.
+pub(super) async fn load_group_documents_on_client<C: GenericClient>(
+    exec: &C,
+    tenant_id: &str,
+    stored_version: Option<&'static str>,
+    group_refs: &[String],
+) -> Result<Vec<Value>, SofError> {
+    if group_refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let version_clause = stored_version
+        .map(|v| format!(" AND fhir_version = '{v}'"))
+        .unwrap_or_default();
+    let sql = format!(
+        "SELECT data FROM resources \
+         WHERE tenant_id = $1 \
+           AND resource_type = 'Group' \
+           AND id = $2 \
+           AND is_deleted = false{version_clause}",
+    );
+    query_group_documents(exec, &sql, tenant_id, group_refs).await
+}
+
 /// Backend-only tenant-scoped Group document loading. Shared runtime
 /// preparation interprets and merges the membership of these documents. A
 /// run restricted to one stored FHIR version (#2254) reads only Groups stored
@@ -720,24 +818,17 @@ pub(super) async fn load_group_documents(
         .get()
         .await
         .map_err(|e| SofError::Storage(format!("failed to get pg connection: {e}")))?;
-    let version_clause = stored_version
-        .map(|v| format!(" AND fhir_version = '{v}'"))
-        .unwrap_or_default();
-    let sql = format!(
-        "SELECT data FROM resources \
-         WHERE tenant_id = $1 \
-           AND resource_type = 'Group' \
-           AND id = $2 \
-           AND is_deleted = false{version_clause}",
-    );
     match budget {
         Some(budget) => {
             let tx = begin_read_only_tx(&mut client, Some(budget)).await?;
-            let result = query_group_documents(&tx, &sql, tenant_id, group_refs).await;
+            let result =
+                load_group_documents_on_client(&tx, tenant_id, stored_version, group_refs).await;
             let _ = tx.rollback().await;
             result
         }
-        None => query_group_documents(&**client, &sql, tenant_id, group_refs).await,
+        None => {
+            load_group_documents_on_client(&**client, tenant_id, stored_version, group_refs).await
+        }
     }
 }
 
@@ -878,6 +969,115 @@ async fn begin_read_only_tx(
             .map_err(|e| pg_statement_error("failed to set statement budget", &e, e.to_string()))?;
     }
     Ok(tx)
+}
+
+/// Opens a `REPEATABLE READ READ ONLY` transaction so selective `search_index`
+/// completeness checks, candidate probing, and the subsequent view scan share
+/// one atomic MVCC snapshot.
+async fn begin_repeatable_read_only_tx(
+    client: &mut tokio_postgres::Client,
+    budget: Option<Duration>,
+) -> Result<tokio_postgres::Transaction<'_>, SofError> {
+    let tx = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await
+        .map_err(|e| pg_statement_error("failed to begin view transaction", &e, e.to_string()))?;
+    if let Some(budget) = budget {
+        let ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX).max(1);
+        tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
+            .await
+            .map_err(|e| pg_statement_error("failed to set statement budget", &e, e.to_string()))?;
+    }
+    Ok(tx)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_pg_rows_prefiltered(
+    pool: Pool,
+    budget: Option<Duration>,
+    plan: SqlRunPlan,
+    tenant_id: String,
+    filters: ViewFilters,
+    prefilter: PrefilterContext,
+    candidate: TokenPrefilterCandidate,
+    tx: RowBatchSender,
+) {
+    let mut batcher = RowBatcher::new(tx);
+    match stream_pg_rows_prefiltered_inner(
+        pool,
+        budget,
+        plan,
+        tenant_id,
+        filters,
+        prefilter,
+        candidate,
+        &mut batcher,
+    )
+    .await
+    {
+        Ok(()) => batcher.finish().await,
+        Err(e) => batcher.error(e).await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_pg_rows_prefiltered_inner(
+    pool: Pool,
+    budget: Option<Duration>,
+    plan: SqlRunPlan,
+    tenant_id: String,
+    filters: ViewFilters,
+    prefilter: PrefilterContext,
+    candidate: TokenPrefilterCandidate,
+    batcher: &mut RowBatcher,
+) -> Result<(), SofError> {
+    let mut client = acquire(&pool).await?;
+    let pg_tx = begin_repeatable_read_only_tx(&mut client, budget).await?;
+    let prefilter_ids = match resolve_pg_prefilter(
+        &pg_tx,
+        &prefilter,
+        &tenant_id,
+        filters.fhir_version,
+        &candidate,
+    )
+    .await
+    {
+        PrefilterOutcome::Applied { ids } => Some(ids),
+        PrefilterOutcome::Fallback { .. } => None,
+    };
+    let prepared = match plan.finish_with_prefilter(&tenant_id, &filters, prefilter_ids) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = pg_tx.rollback().await;
+            return Err(e);
+        }
+    };
+    let compiled = prepared.query;
+    debug!(runner = "postgres-indb", tenant = %tenant_id, "executing compiled ViewDefinition");
+    trace!(
+        runner = "postgres-indb", sql = %compiled.sql, columns = ?compiled.columns,
+        constants = compiled.constants.len(), "compiled ViewDefinition SQL"
+    );
+    let params = prepared
+        .params
+        .into_iter()
+        .map(PgParam::from_runtime)
+        .collect();
+    let result = fetch_rows(
+        &pg_tx,
+        &compiled.sql,
+        params,
+        &compiled.columns,
+        &compiled.column_decodes,
+        prepared.client_limit,
+        batcher,
+    )
+    .await;
+    let _ = pg_tx.rollback().await;
+    result
 }
 
 /// Classifies a driver error from a view statement under `context`: a
@@ -1301,6 +1501,86 @@ async fn fetch_pages<C: GenericClient>(
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
+async fn stream_pg_batches_prefiltered(
+    pool: Pool,
+    budget: Option<Duration>,
+    plan: SqlRunPlan,
+    tenant_id: String,
+    filters: ViewFilters,
+    prefilter: PrefilterContext,
+    candidate: TokenPrefilterCandidate,
+    declared: Vec<DeclaredColumn>,
+    tx: BatchSender,
+) {
+    if let Err(e) = stream_pg_batches_prefiltered_inner(
+        pool, budget, plan, tenant_id, filters, prefilter, candidate, &declared, &tx,
+    )
+    .await
+    {
+        let _ = tx.send(Err(e)).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_pg_batches_prefiltered_inner(
+    pool: Pool,
+    budget: Option<Duration>,
+    plan: SqlRunPlan,
+    tenant_id: String,
+    filters: ViewFilters,
+    prefilter: PrefilterContext,
+    candidate: TokenPrefilterCandidate,
+    declared: &[DeclaredColumn],
+    tx: &BatchSender,
+) -> Result<(), SofError> {
+    let mut client = acquire(&pool).await?;
+    let pg_tx = begin_repeatable_read_only_tx(&mut client, budget).await?;
+    let prefilter_ids = match resolve_pg_prefilter(
+        &pg_tx,
+        &prefilter,
+        &tenant_id,
+        filters.fhir_version,
+        &candidate,
+    )
+    .await
+    {
+        PrefilterOutcome::Applied { ids } => Some(ids),
+        PrefilterOutcome::Fallback { .. } => None,
+    };
+    let prepared = match plan.finish_with_prefilter(&tenant_id, &filters, prefilter_ids) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = pg_tx.rollback().await;
+            return Err(e);
+        }
+    };
+    let compiled = prepared.query;
+    debug!(runner = "postgres-indb", tenant = %tenant_id, "executing compiled ViewDefinition (columnar)");
+    trace!(
+        runner = "postgres-indb", sql = %compiled.sql, columns = ?compiled.columns,
+        constants = compiled.constants.len(), "compiled ViewDefinition SQL"
+    );
+    let params = prepared
+        .params
+        .into_iter()
+        .map(PgParam::from_runtime)
+        .collect();
+    let result = fetch_batches(
+        &pg_tx,
+        compiled.sql,
+        params,
+        compiled.columns,
+        compiled.column_decodes,
+        declared,
+        prepared.client_limit,
+        tx,
+    )
+    .await;
+    let _ = pg_tx.rollback().await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn stream_pg_batches(
     pool: Pool,
     budget: Option<Duration>,
@@ -1636,10 +1916,7 @@ mod tests {
         let (unlimited, bindings) = runtime_sql(&view, &filters);
         assert!(unlimited.contains("$3"), "{unlimited}");
         assert!(unlimited.contains("r.last_updated >= $4"), "{unlimited}");
-        assert!(
-            unlimited.contains("r.id = ANY($5::text[])"),
-            "{unlimited}"
-        );
+        assert!(unlimited.contains("r.id = ANY($5::text[])"), "{unlimited}");
         assert_eq!(bindings[2], "text:male");
         assert_eq!(bindings.last().unwrap(), "text[]:p-eligible");
         filters.limit = Some(50);

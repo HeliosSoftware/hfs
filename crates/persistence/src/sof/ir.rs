@@ -466,6 +466,10 @@ pub struct ResourceFilter {
     /// Slot holding an explicit list of resource IDs to include (cohort peek
     /// slices), kept separate from `compartment`.
     pub ids: Option<usize>,
+    /// Slot holding a sound superset of candidate resource IDs obtained from
+    /// `search_index` for selective clinical code filters (kept separate from
+    /// `ids` and `compartment`; the full FHIRPath WHERE recheck always runs).
+    pub prefilter_ids: Option<usize>,
 }
 
 /// Structural compartment predicate with preallocated parameter slots.

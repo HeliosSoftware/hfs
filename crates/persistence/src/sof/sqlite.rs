@@ -34,12 +34,16 @@ use crate::core::sof_runner::{
     BatchStream, CohortSource, NativeSqlQuery, PageBound, RowBatchSender, RowBatcher, RowStream,
     SofError, SofRunner, ViewFilters, row_batch_channel, row_stream, watch_row_producer,
 };
+use crate::search::TenantSearchRegistries;
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
 use super::emit::repeat_limit_refusal;
-use super::runtime::{RuntimeParam, prepare_sql_run};
+use super::prefilter::{
+    PrefilterContext, PrefilterOutcome, TokenPrefilterCandidate, resolve_sqlite_prefilter,
+};
+use super::runtime::{RuntimeParam, SqlRunPlan, prepare_sql_run_plan};
 
 /// Channel buffer depth of the columnar path, in batches. A batch holds up to
 /// [`COLUMNAR_BATCH_ROWS`] rows, so a couple of them is plenty of read-ahead.
@@ -65,6 +69,7 @@ const ABANDON_CHECK_OPS: std::ffi::c_int = 10_000;
 struct WatchedConnection {
     conn: r2d2::PooledConnection<SqliteConnectionManager>,
     deadline: Option<Instant>,
+    in_read_tx: bool,
 }
 
 impl WatchedConnection {
@@ -85,7 +90,21 @@ impl WatchedConnection {
         if let Err(e) = conn.progress_handler(ABANDON_CHECK_OPS, Some(stop)) {
             tracing::warn!(error = %e, "could not watch a SQL-on-FHIR statement for abandonment");
         }
-        Self { conn, deadline }
+        Self {
+            conn,
+            deadline,
+            in_read_tx: false,
+        }
+    }
+
+    /// Starts a `BEGIN DEFERRED` read transaction that is automatically rolled
+    /// back in [`Drop`] after removing the progress handler.
+    fn begin_read_tx(&mut self) -> Result<(), SofError> {
+        self.conn
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(|e| self.statement_error("failed to begin read transaction", e))?;
+        self.in_read_tx = true;
+        Ok(())
     }
 
     /// An error of the running statement under `context`: the
@@ -108,6 +127,9 @@ impl WatchedConnection {
 impl Drop for WatchedConnection {
     fn drop(&mut self) {
         let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+        if self.in_read_tx {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
     }
 }
 
@@ -130,6 +152,9 @@ pub struct SqliteInDbRunner {
     /// `sqlite-elasticsearch` composite), so local `search_index` is empty
     /// and cohort peeks must not run.
     search_offloaded: bool,
+    /// Per-tenant SearchParameter registries used to verify `search_index`
+    /// parameter coverage before applying selective token prefiltering.
+    registries: Option<Arc<TenantSearchRegistries>>,
 }
 
 impl SqliteInDbRunner {
@@ -142,6 +167,7 @@ impl SqliteInDbRunner {
             fhir_version: FhirVersion::default_enabled(),
             statement_timeout: None,
             search_offloaded: false,
+            registries: None,
         }
     }
 
@@ -157,6 +183,22 @@ impl SqliteInDbRunner {
     pub fn with_search_offloaded(mut self, offloaded: bool) -> Self {
         self.search_offloaded = offloaded;
         self
+    }
+
+    /// Attaches the backend's SearchParameter registries so selective clinical
+    /// code filters can prefilter via `search_index` when index completeness
+    /// is verified.
+    pub fn with_search_registries(mut self, registries: Arc<TenantSearchRegistries>) -> Self {
+        self.registries = Some(registries);
+        self
+    }
+
+    fn prefilter_context(&self) -> PrefilterContext {
+        PrefilterContext {
+            runner_fhir_version: self.fhir_version,
+            search_offloaded: self.search_offloaded,
+            registries: self.registries.clone(),
+        }
     }
 }
 
@@ -174,6 +216,7 @@ impl SofRunner for SqliteInDbRunner {
             fhir_version: self.fhir_version,
             statement_timeout: Some(budget),
             search_offloaded: self.search_offloaded,
+            registries: self.registries.clone(),
         }))
     }
 
@@ -406,16 +449,16 @@ impl SofRunner for SqliteInDbRunner {
         view_definition: Value,
         filters: ViewFilters,
     ) -> Result<RowStream, SofError> {
+        let is_slice = filters.slice.is_some();
         let tenant_id = tenant.tenant_id().to_string();
         let group_pool = self.pool.clone();
         let group_tenant = tenant_id.clone();
         let group_version = filters.fhir_version.map(|v| v.as_mime_param());
         let group_budget = self.statement_timeout;
-        let Some(prepared) = prepare_sql_run(
+        let Some((plan, filters)) = prepare_sql_run_plan(
             &view_definition,
             SqlDialect::Sqlite,
             self.fhir_version,
-            &tenant_id,
             filters,
             move |refs| {
                 load_group_documents(group_pool, group_tenant, group_version, group_budget, refs)
@@ -425,6 +468,24 @@ impl SofRunner for SqliteInDbRunner {
         else {
             return Ok(Box::pin(futures::stream::empty()));
         };
+        let candidate = (!is_slice)
+            .then(|| plan.token_prefilter_candidate())
+            .flatten();
+        let pool = self.pool.clone();
+        let budget = self.statement_timeout;
+        let (tx, rx) = row_batch_channel();
+        let guard_tx = tx.clone();
+        if let Some(candidate) = candidate {
+            let prefilter = self.prefilter_context();
+            let producer = tokio::task::spawn_blocking(move || {
+                stream_sqlite_rows_prefiltered(
+                    &pool, plan, tenant_id, filters, prefilter, candidate, budget, tx,
+                );
+            });
+            watch_row_producer(self.runner_name(), guard_tx, producer);
+            return Ok(row_stream(rx));
+        }
+        let prepared = plan.finish(&tenant_id, &filters)?;
         let compiled = prepared.query;
         debug!(runner = "sqlite-indb", tenant = %tenant_id, "executing compiled ViewDefinition");
         trace!(
@@ -436,10 +497,6 @@ impl SofRunner for SqliteInDbRunner {
             .into_iter()
             .map(SqliteParam::from_runtime)
             .collect();
-        let pool = self.pool.clone();
-        let budget = self.statement_timeout;
-        let (tx, rx) = row_batch_channel();
-        let guard_tx = tx.clone();
         let producer = tokio::task::spawn_blocking(move || {
             stream_sqlite_rows(
                 &pool,
@@ -465,7 +522,14 @@ impl SofRunner for SqliteInDbRunner {
         tenant: &TenantContext,
         query: NativeSqlQuery,
     ) -> Result<QueryResult, SqlQueryError> {
-        super::sqlite_native::run_sql_query(&self.pool, self.fhir_version, tenant, query).await
+        super::sqlite_native::run_sql_query(
+            &self.pool,
+            self.fhir_version,
+            tenant,
+            query,
+            self.prefilter_context(),
+        )
+        .await
     }
 
     async fn run_view_columnar(
@@ -474,16 +538,16 @@ impl SofRunner for SqliteInDbRunner {
         view_definition: Value,
         filters: ViewFilters,
     ) -> Result<Option<BatchStream>, SofError> {
+        let is_slice = filters.slice.is_some();
         let tenant_id = tenant.tenant_id().to_string();
         let group_pool = self.pool.clone();
         let group_tenant = tenant_id.clone();
         let group_version = filters.fhir_version.map(|v| v.as_mime_param());
         let group_budget = self.statement_timeout;
-        let Some(prepared) = prepare_sql_run(
+        let Some((plan, filters)) = prepare_sql_run_plan(
             &view_definition,
             SqlDialect::Sqlite,
             self.fhir_version,
-            &tenant_id,
             filters,
             move |refs| {
                 load_group_documents(group_pool, group_tenant, group_version, group_budget, refs)
@@ -493,35 +557,49 @@ impl SofRunner for SqliteInDbRunner {
         else {
             return Ok(Some(Box::pin(futures::stream::empty())));
         };
-        let compiled = prepared.query;
         // The row path collapses duplicate column names into one JSON key;
         // positional builders would keep both, so leave those views to it.
         let mut seen = std::collections::HashSet::new();
-        if !compiled.columns.iter().all(|c| seen.insert(c.as_str())) {
+        if !plan.columns().iter().all(|c| seen.insert(c.as_str())) {
             return Ok(None);
         }
-        let kinds = compiled
-            .column_decodes
+        let kinds = plan
+            .column_decodes()
             .iter()
             .map(|d| d.column_kind())
             .collect();
         let mut builder =
-            ColumnarBatchBuilder::new(compiled.columns.clone(), kinds, COLUMNAR_BATCH_ROWS)
+            ColumnarBatchBuilder::new(plan.columns().to_vec(), kinds, COLUMNAR_BATCH_ROWS)
                 .map_err(|e| SofError::Backend(format!("columnar builder: {e}")))?;
         builder
             .pin_declared_types(&declared_columns(&view_definition))
             .map_err(|e| SofError::Backend(format!("columnar builder: {e}")))?;
+        let candidate = (!is_slice)
+            .then(|| plan.token_prefilter_candidate())
+            .flatten();
+        let pool = self.pool.clone();
+        let budget = self.statement_timeout;
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<Result<RecordBatch, SofError>>(BATCH_CHANNEL_BUFFER);
+        let guard_tx = tx.clone();
+        if let Some(candidate) = candidate {
+            let prefilter = self.prefilter_context();
+            let producer = tokio::task::spawn_blocking(move || {
+                stream_sqlite_batches_prefiltered(
+                    &pool, plan, tenant_id, filters, prefilter, candidate, budget, builder, tx,
+                );
+            });
+            watch_row_producer(self.runner_name(), guard_tx, producer);
+            return Ok(Some(Box::pin(ReceiverStream::new(rx))));
+        }
+        let prepared = plan.finish(&tenant_id, &filters)?;
+        let compiled = prepared.query;
         debug!(runner = "sqlite-indb", tenant = %tenant_id, "executing compiled ViewDefinition (columnar)");
         let params = prepared
             .params
             .into_iter()
             .map(SqliteParam::from_runtime)
             .collect();
-        let pool = self.pool.clone();
-        let budget = self.statement_timeout;
-        let (tx, rx) =
-            tokio::sync::mpsc::channel::<Result<RecordBatch, SofError>>(BATCH_CHANNEL_BUFFER);
-        let guard_tx = tx.clone();
         let producer = tokio::task::spawn_blocking(move || {
             stream_sqlite_batches(
                 &pool,
@@ -679,6 +757,61 @@ pub(super) async fn load_group_documents_with_deadline(
     .map_err(|e| SofError::Storage(format!("sqlite group lookup task failed: {e}")))?
 }
 
+/// Loads Group documents directly on an already-open SQLite connection so
+/// native SQL queries running inside a `BEGIN DEFERRED` read transaction share
+/// one snapshot with group resolution.
+pub(super) fn query_group_documents_on_conn(
+    conn: &rusqlite::Connection,
+    tenant_id: &str,
+    stored_version: Option<&'static str>,
+    deadline: Option<Instant>,
+    group_refs: &[String],
+) -> Result<Vec<Value>, SofError> {
+    if group_refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let version_clause = stored_version
+        .map(|v| format!(" AND fhir_version = '{v}'"))
+        .unwrap_or_default();
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT data FROM resources \
+             WHERE tenant_id = ?1 \
+               AND resource_type = 'Group' \
+               AND id = ?2 \
+               AND is_deleted = 0{version_clause}",
+        ))
+        .map_err(|e| SofError::Backend(format!("prepare failed: {e}")))?;
+    let mut groups = Vec::with_capacity(group_refs.len());
+    for reference in group_refs {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(SofError::Timeout(
+                "sqlite group lookup time budget expired".to_string(),
+            ));
+        }
+        let id = reference.strip_prefix("Group/").unwrap_or(reference);
+        let res: rusqlite::Result<Vec<u8>> = stmt.query_row([tenant_id, id], |row| row.get(0));
+        match res {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => groups.push(value),
+                Err(_) => continue,
+            },
+            Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+            Err(e) => {
+                if deadline.is_some_and(|at| Instant::now() >= at) {
+                    return Err(SofError::Timeout(
+                        "sqlite group lookup time budget expired".to_string(),
+                    ));
+                }
+                return Err(SofError::Backend(format!(
+                    "group lookup failed for {reference}: {e}"
+                )));
+            }
+        }
+    }
+    Ok(groups)
+}
+
 fn query_group_documents(
     conn: &WatchedConnection,
     tenant_id: &str,
@@ -783,6 +916,71 @@ impl rusqlite::ToSql for SqliteParam {
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
+fn stream_sqlite_rows_prefiltered(
+    pool: &Pool<SqliteConnectionManager>,
+    plan: SqlRunPlan,
+    tenant_id: String,
+    filters: ViewFilters,
+    prefilter: PrefilterContext,
+    candidate: TokenPrefilterCandidate,
+    budget: Option<Duration>,
+    tx: RowBatchSender,
+) {
+    let conn = match pool.get() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.blocking_send(Err(SofError::Storage(format!(
+                "failed to acquire SQLite connection: {e}"
+            ))));
+            return;
+        }
+    };
+    let watch = tx.clone();
+    let mut conn = WatchedConnection::new(conn, move || watch.is_closed(), budget);
+    if let Err(e) = conn.begin_read_tx() {
+        let _ = tx.blocking_send(Err(e));
+        return;
+    }
+    let prefilter_ids = match resolve_sqlite_prefilter(
+        &conn,
+        &prefilter,
+        &tenant_id,
+        filters.fhir_version,
+        &candidate,
+    ) {
+        PrefilterOutcome::Applied { ids } => Some(ids),
+        PrefilterOutcome::Fallback { .. } => None,
+    };
+    let prepared = match plan.finish_with_prefilter(&tenant_id, &filters, prefilter_ids) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tx.blocking_send(Err(e));
+            return;
+        }
+    };
+    let compiled = prepared.query;
+    debug!(runner = "sqlite-indb", tenant = %tenant_id, "executing compiled ViewDefinition");
+    trace!(
+        runner = "sqlite-indb", sql = %compiled.sql, columns = ?compiled.columns,
+        constants = compiled.constants.len(), "compiled ViewDefinition SQL"
+    );
+    let params = prepared
+        .params
+        .into_iter()
+        .map(SqliteParam::from_runtime)
+        .collect();
+    stream_sqlite_rows_on_conn(
+        &conn,
+        &compiled.sql,
+        params,
+        &compiled.columns,
+        &compiled.column_decodes,
+        prepared.client_limit,
+        tx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stream_sqlite_rows(
     pool: &Pool<SqliteConnectionManager>,
     sql: &str,
@@ -804,7 +1002,19 @@ fn stream_sqlite_rows(
     };
     let watch = tx.clone();
     let conn = WatchedConnection::new(conn, move || watch.is_closed(), budget);
+    stream_sqlite_rows_on_conn(&conn, sql, params, columns, decodes, limit, tx);
+}
 
+#[allow(clippy::too_many_arguments)]
+fn stream_sqlite_rows_on_conn(
+    conn: &WatchedConnection,
+    sql: &str,
+    params: Vec<SqliteParam>,
+    columns: &[String],
+    decodes: &[ColumnDecode],
+    limit: Option<usize>,
+    tx: RowBatchSender,
+) {
     let mut stmt = match conn.prepare(sql) {
         Ok(s) => s,
         Err(e) => {
@@ -910,6 +1120,68 @@ fn map_sqlite_row(
 /// handling (0/1 as boolean in boolean columns, NaN/Inf REAL as 0, lossy
 /// UTF-8). A row error ends the stream after reporting it.
 #[allow(clippy::too_many_arguments)]
+fn stream_sqlite_batches_prefiltered(
+    pool: &Pool<SqliteConnectionManager>,
+    plan: SqlRunPlan,
+    tenant_id: String,
+    filters: ViewFilters,
+    prefilter: PrefilterContext,
+    candidate: TokenPrefilterCandidate,
+    budget: Option<Duration>,
+    builder: ColumnarBatchBuilder,
+    tx: tokio::sync::mpsc::Sender<Result<RecordBatch, SofError>>,
+) {
+    let conn = match pool.get() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.blocking_send(Err(SofError::Storage(format!(
+                "failed to acquire SQLite connection: {e}"
+            ))));
+            return;
+        }
+    };
+    let watch = tx.clone();
+    let mut conn = WatchedConnection::new(conn, move || watch.is_closed(), budget);
+    if let Err(e) = conn.begin_read_tx() {
+        let _ = tx.blocking_send(Err(e));
+        return;
+    }
+    let prefilter_ids = match resolve_sqlite_prefilter(
+        &conn,
+        &prefilter,
+        &tenant_id,
+        filters.fhir_version,
+        &candidate,
+    ) {
+        PrefilterOutcome::Applied { ids } => Some(ids),
+        PrefilterOutcome::Fallback { .. } => None,
+    };
+    let prepared = match plan.finish_with_prefilter(&tenant_id, &filters, prefilter_ids) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tx.blocking_send(Err(e));
+            return;
+        }
+    };
+    let compiled = prepared.query;
+    debug!(runner = "sqlite-indb", tenant = %tenant_id, "executing compiled ViewDefinition (columnar)");
+    let params = prepared
+        .params
+        .into_iter()
+        .map(SqliteParam::from_runtime)
+        .collect();
+    stream_sqlite_batches_on_conn(
+        &conn,
+        &compiled.sql,
+        params,
+        &compiled.column_decodes,
+        prepared.client_limit,
+        builder,
+        tx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stream_sqlite_batches(
     pool: &Pool<SqliteConnectionManager>,
     sql: &str,
@@ -917,7 +1189,7 @@ fn stream_sqlite_batches(
     decodes: &[ColumnDecode],
     limit: Option<usize>,
     budget: Option<Duration>,
-    mut builder: ColumnarBatchBuilder,
+    builder: ColumnarBatchBuilder,
     tx: tokio::sync::mpsc::Sender<Result<RecordBatch, SofError>>,
 ) {
     let conn = match pool.get() {
@@ -931,6 +1203,19 @@ fn stream_sqlite_batches(
     };
     let watch = tx.clone();
     let conn = WatchedConnection::new(conn, move || watch.is_closed(), budget);
+    stream_sqlite_batches_on_conn(&conn, sql, params, decodes, limit, builder, tx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_sqlite_batches_on_conn(
+    conn: &WatchedConnection,
+    sql: &str,
+    params: Vec<SqliteParam>,
+    decodes: &[ColumnDecode],
+    limit: Option<usize>,
+    mut builder: ColumnarBatchBuilder,
+    tx: tokio::sync::mpsc::Sender<Result<RecordBatch, SofError>>,
+) {
     let mut stmt = match conn.prepare(sql) {
         Ok(s) => s,
         Err(e) => {

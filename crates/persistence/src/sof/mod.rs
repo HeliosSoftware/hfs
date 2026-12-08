@@ -32,6 +32,8 @@ pub mod emit;
 pub mod in_process;
 pub mod ir;
 pub mod normalize_union;
+#[cfg(any(feature = "sqlite", feature = "postgres", test))]
+pub(crate) mod prefilter;
 pub mod reference_resolver;
 #[cfg(any(feature = "sqlite", feature = "postgres", test))]
 mod runtime;

@@ -604,7 +604,8 @@ impl ResourceStorage for SqliteBackend {
         Some(std::sync::Arc::new(
             SqliteInDbRunner::new(self.pool())
                 .with_fhir_version(fhir_version)
-                .with_search_offloaded(self.is_search_offloaded()),
+                .with_search_offloaded(self.is_search_offloaded())
+                .with_search_registries(std::sync::Arc::clone(self.tenant_registries())),
         ))
     }
 
@@ -636,7 +637,8 @@ impl ResourceStorage for SqliteBackend {
             obj.insert("id".to_string(), Value::String(id.clone()));
         }
         debug_assert!(
-            !resource.is_object() || resource.get("id").and_then(Value::as_str) == Some(id.as_str()),
+            !resource.is_object()
+                || resource.get("id").and_then(Value::as_str) == Some(id.as_str()),
             "resources.data.id must match resources.id on sqlite create"
         );
 

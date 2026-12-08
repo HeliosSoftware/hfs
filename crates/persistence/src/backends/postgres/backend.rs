@@ -1964,8 +1964,19 @@ impl PostgresBackend {
         tenant: &crate::tenant::TenantContext,
         query: crate::core::sof_runner::NativeSqlQuery,
     ) -> Result<serde_json::Value, helios_sof::sqlquery::SqlQueryError> {
-        crate::sof::postgres_native::explain_sql_query(&self.pool, fhir_version, tenant, query)
-            .await
+        let prefilter = crate::sof::prefilter::PrefilterContext {
+            runner_fhir_version: fhir_version,
+            search_offloaded: self.is_search_offloaded(),
+            registries: Some(Arc::clone(self.tenant_registries())),
+        };
+        crate::sof::postgres_native::explain_sql_query(
+            &self.pool,
+            fhir_version,
+            tenant,
+            query,
+            prefilter,
+        )
+        .await
     }
 
     /// Runs `EXPLAIN (FORMAT JSON)` on the production cohort compartment ID

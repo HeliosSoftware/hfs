@@ -25,13 +25,15 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use tracing::{debug, trace};
 
-use crate::core::sof_runner::{NativeSqlQuery, PeekOrder, SofError};
+use crate::core::sof_runner::{NativeRelationSource, NativeSqlQuery, PeekOrder, SofError};
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
-use super::native_query::{ComposedQuery, NativeParam, compose};
+use super::native_query::{ComposedQuery, NativeParam, compose, compose_with_prefilter};
+use super::prefilter::{PrefilterContext, PrefilterOutcome, resolve_sqlite_prefilter};
 use super::sqlite::{
     SqliteParam, acquire_sqlite_conn, load_group_documents, load_group_documents_with_deadline,
+    query_group_documents_on_conn,
 };
 
 /// SQLite virtual-machine steps between two checks of the time limit.
@@ -47,19 +49,131 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Returns true when `query` has at least one non-sliced ViewDefinition with a
+/// non-empty `where` array (the only shape that can yield a selective token
+/// prefilter candidate).
+fn has_non_sliced_view_where(query: &NativeSqlQuery) -> bool {
+    query.relations.iter().any(|rel| {
+        rel.slice.is_none()
+            && matches!(
+                &rel.source,
+                NativeRelationSource::View(v)
+                    if v.get("where")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|w| !w.is_empty())
+            )
+    })
+}
+
+/// RAII guard for a `BEGIN DEFERRED` SQLite read transaction. Dereferences to
+/// `&mut Connection` so callers can compose/prefilter before installing
+/// [`Hooks`], then install/drop [`Hooks`] while the snapshot stays open, and
+/// finally roll back cleanly on drop after the authorizer is removed.
+struct SqliteReadTx<'c>(&'c mut rusqlite::Connection);
+
+impl<'c> SqliteReadTx<'c> {
+    fn begin(conn: &'c mut rusqlite::Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self(conn))
+    }
+}
+
+impl std::ops::Deref for SqliteReadTx<'_> {
+    type Target = rusqlite::Connection;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for SqliteReadTx<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+impl Drop for SqliteReadTx<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("ROLLBACK");
+    }
+}
+
 /// Runs `query` for `tenant` as one read-only statement.
 pub(super) async fn run_sql_query(
     pool: &Pool<SqliteConnectionManager>,
     fhir_version: FhirVersion,
     tenant: &TenantContext,
     query: NativeSqlQuery,
+    prefilter: PrefilterContext,
 ) -> Result<QueryResult, SqlQueryError> {
     let peek = query.peek;
     let timeout = query.timeout;
     let peek_deadline = peek.then(|| Instant::now() + timeout);
     let timeout_secs = timeout.as_secs();
     let tenant_id = tenant.tenant_id().to_string();
-    let stored_version = query.filters.fhir_version.map(|v| v.as_mime_param());
+    let requested_version = query.filters.fhir_version;
+    let stored_version = requested_version.map(|v| v.as_mime_param());
+
+    if !peek && has_non_sliced_view_where(&query) {
+        let pool = pool.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+        return tokio::task::spawn_blocking(move || {
+            let mut conn = pool.get().map_err(|e| {
+                SqlQueryError::SourceUnavailable(format!(
+                    "failed to acquire SQLite connection: {e}"
+                ))
+            })?;
+            let deadline = Instant::now() + timeout;
+            let mut tx = SqliteReadTx::begin(&mut conn)?;
+            let composed = futures::executor::block_on(compose_with_prefilter(
+                SqlDialect::Sqlite,
+                fhir_version,
+                &tenant_id,
+                &query,
+                |refs| {
+                    std::future::ready(query_group_documents_on_conn(
+                        &tx,
+                        &tenant_id,
+                        stored_version,
+                        Some(deadline),
+                        &refs,
+                    ))
+                },
+                |cand| {
+                    std::future::ready(
+                        match resolve_sqlite_prefilter(
+                            &tx,
+                            &prefilter,
+                            &tenant_id,
+                            requested_version,
+                            &cand,
+                        ) {
+                            PrefilterOutcome::Applied { ids } => Some(ids),
+                            PrefilterOutcome::Fallback { .. } => None,
+                        },
+                    )
+                },
+            ))?;
+            let max_rows = query.max_rows;
+            let composed = ComposedQuery {
+                sql: wrap_peek_order(composed.sql, query.peek_order, max_rows),
+                params: composed.params,
+            };
+            debug!(runner = "sqlite-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
+            trace!(runner = "sqlite-indb", sql = %composed.sql, "composed SQL query");
+            execute_on_conn(
+                &mut tx,
+                composed,
+                max_rows,
+                deadline,
+                timeout_secs,
+                cancelled,
+            )
+        })
+        .await
+        .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?;
+    }
+
     let composed = compose(
         SqlDialect::Sqlite,
         fhir_version,
@@ -187,6 +301,24 @@ fn execute(
         }
     };
 
+    execute_on_conn(
+        &mut conn,
+        composed,
+        max_rows,
+        deadline,
+        timeout_secs,
+        cancelled,
+    )
+}
+
+fn execute_on_conn(
+    conn: &mut rusqlite::Connection,
+    composed: ComposedQuery,
+    max_rows: usize,
+    deadline: Instant,
+    timeout_secs: u64,
+    cancelled: Arc<AtomicBool>,
+) -> Result<QueryResult, SqlQueryError> {
     let refused: Arc<OnceLock<String>> = Arc::default();
     let record = Arc::clone(&refused);
     let read_only = move |ctx: AuthContext<'_>| match ctx.action {
@@ -205,7 +337,7 @@ fn execute(
         }
     };
     let stored_limit = conn.limit(Limit::SQLITE_LIMIT_LENGTH)?;
-    let hooks = Hooks(&mut conn, stored_limit);
+    let hooks = Hooks(conn, stored_limit);
     hooks
         .0
         .set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE_BYTES)?;

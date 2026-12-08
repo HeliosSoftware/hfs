@@ -30,13 +30,14 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tracing::{debug, trace};
 
-use crate::core::sof_runner::{NativeSqlQuery, PeekOrder, SofError};
+use crate::core::sof_runner::{NativeRelationSource, NativeSqlQuery, PeekOrder, SofError};
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
-use super::native_query::{NativeParam, compose};
-use super::postgres::{PgParam, box_params, load_group_documents};
+use super::native_query::{NativeParam, compose, compose_with_prefilter};
+use super::postgres::{PgParam, box_params, load_group_documents, load_group_documents_on_client};
+use super::prefilter::{PrefilterContext, PrefilterOutcome, resolve_pg_prefilter};
 
 /// Remaining whole milliseconds until `deadline`, or [`SqlQueryError::Timeout`]
 /// once the deadline has passed (or fewer than 1 ms remain, since PostgreSQL
@@ -77,20 +78,121 @@ pub(super) fn wrap_peek_order(sql: &str, peek_order: PeekOrder, max_rows: usize)
     }
 }
 
+/// Returns true when `query` has at least one non-sliced ViewDefinition with a
+/// non-empty `where` array (the only shape that can yield a selective token
+/// prefilter candidate).
+fn has_non_sliced_view_where(query: &NativeSqlQuery) -> bool {
+    query.relations.iter().any(|rel| {
+        rel.slice.is_none()
+            && matches!(
+                &rel.source,
+                NativeRelationSource::View(v)
+                    if v.get("where")
+                        .and_then(Value::as_array)
+                        .is_some_and(|w| !w.is_empty())
+            )
+    })
+}
+
 /// Runs `query` for `tenant` as one read-only statement.
 pub(super) async fn run_sql_query(
     pool: &Pool,
     fhir_version: FhirVersion,
     tenant: &TenantContext,
     query: NativeSqlQuery,
+    prefilter: PrefilterContext,
 ) -> Result<QueryResult, SqlQueryError> {
     let peek = query.peek;
     let timeout = query.timeout;
     let peek_deadline = peek.then(|| Instant::now() + timeout);
     let secs = timeout.as_secs();
     let tenant_id = tenant.tenant_id().to_string();
-    let stored_version = query.filters.fhir_version.map(|v| v.as_mime_param());
+    let requested_version = query.filters.fhir_version;
+    let stored_version = requested_version.map(|v| v.as_mime_param());
     let group_tenant = tenant_id.as_str();
+
+    if !peek && has_non_sliced_view_where(&query) {
+        let mut client = pool.get().await.map_err(|e| {
+            SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
+        })?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|e| query_error(&e, secs))?;
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if let Err(e) = async {
+            apply_jit_guard(&tx).await?;
+            tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
+                .await
+        }
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(query_error(&e, secs));
+        }
+        let composed = match compose_with_prefilter(
+            SqlDialect::Postgres,
+            fhir_version,
+            &tenant_id,
+            &query,
+            |refs| {
+                let tx: &tokio_postgres::Transaction<'_> = &tx;
+                async move {
+                    load_group_documents_on_client(tx, group_tenant, stored_version, &refs).await
+                }
+            },
+            |cand| {
+                let tx: &tokio_postgres::Transaction<'_> = &tx;
+                let prefilter = &prefilter;
+                async move {
+                    match resolve_pg_prefilter(
+                        tx,
+                        prefilter,
+                        group_tenant,
+                        requested_version,
+                        &cand,
+                    )
+                    .await
+                    {
+                        PrefilterOutcome::Applied { ids } => Some(ids),
+                        PrefilterOutcome::Fallback { .. } => None,
+                    }
+                }
+            },
+        )
+        .await
+        {
+            Ok(composed) => composed,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
+        debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
+        trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
+        let result = execute(
+            &tx,
+            &composed.sql,
+            composed.params,
+            query.max_rows,
+            timeout,
+            None,
+            secs,
+            query.peek_order,
+        )
+        .await;
+        let _ = tx.rollback().await;
+        return result.map_err(|e| match e {
+            Failure::Postgres(e) => query_error(&e, secs),
+            Failure::Query(e) => e,
+        });
+    }
+
     let composed = compose(
         SqlDialect::Postgres,
         fhir_version,
@@ -157,11 +259,81 @@ pub(crate) async fn explain_sql_query(
     fhir_version: FhirVersion,
     tenant: &TenantContext,
     query: NativeSqlQuery,
+    prefilter: PrefilterContext,
 ) -> Result<Value, SqlQueryError> {
     let secs = query.timeout.as_secs();
     let tenant_id = tenant.tenant_id().to_string();
-    let stored_version = query.filters.fhir_version.map(|v| v.as_mime_param());
+    let requested_version = query.filters.fhir_version;
+    let stored_version = requested_version.map(|v| v.as_mime_param());
     let group_tenant = tenant_id.as_str();
+
+    if !query.peek && has_non_sliced_view_where(&query) {
+        let mut client = pool.get().await.map_err(|e| {
+            SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
+        })?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|e| query_error(&e, secs))?;
+        let composed = match compose_with_prefilter(
+            SqlDialect::Postgres,
+            fhir_version,
+            &tenant_id,
+            &query,
+            |refs| {
+                let tx: &tokio_postgres::Transaction<'_> = &tx;
+                async move {
+                    load_group_documents_on_client(tx, group_tenant, stored_version, &refs).await
+                }
+            },
+            |cand| {
+                let tx: &tokio_postgres::Transaction<'_> = &tx;
+                let prefilter = &prefilter;
+                async move {
+                    match resolve_pg_prefilter(
+                        tx,
+                        prefilter,
+                        group_tenant,
+                        requested_version,
+                        &cand,
+                    )
+                    .await
+                    {
+                        PrefilterOutcome::Applied { ids } => Some(ids),
+                        PrefilterOutcome::Fallback { .. } => None,
+                    }
+                }
+            },
+        )
+        .await
+        {
+            Ok(composed) => composed,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        };
+        let wrapped = wrap_peek_order(&composed.sql, query.peek_order, query.max_rows);
+        let explain_sql = format!("EXPLAIN (FORMAT JSON)\n{wrapped}");
+        let result: Result<Value, tokio_postgres::Error> = async {
+            apply_jit_guard(&tx).await?;
+            let statement = tx.prepare(&explain_sql).await?;
+            let boxed = bind(composed.params);
+            let refs: Vec<&(dyn ToSql + Sync)> = boxed
+                .iter()
+                .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+                .collect();
+            let row = tx.query_one(&statement, &refs).await?;
+            row.try_get::<_, Value>(0)
+        }
+        .await;
+        let _ = tx.rollback().await;
+        return result.map_err(|e| query_error(&e, secs));
+    }
+
     let composed = compose(
         SqlDialect::Postgres,
         fhir_version,

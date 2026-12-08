@@ -3218,4 +3218,329 @@ mod columnar_parity {
         super::sof_id_invariant::run_id_invariant_suite(backend.as_ref(), runner.as_ref(), &tenant)
             .await;
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlite_search_index_prefilter_and_pending_index_fallback() {
+        use futures::StreamExt;
+        use helios_persistence::backends::sqlite::SqliteBackendConfig;
+        use helios_persistence::core::WorkerId;
+        use helios_persistence::core::bulk_submit::{BulkSubmitProvider, SubmissionId};
+        use helios_persistence::core::bulk_submit_worker::{
+            SubmitClaimStrategy, SubmitWorkerStorage,
+        };
+        use helios_persistence::core::sof_runner::{
+            NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder,
+        };
+        use helios_persistence::core::transaction::{
+            Transaction, TransactionOptions, TransactionProvider,
+        };
+        use serde_json::Value;
+        use std::sync::Once;
+        use std::time::Duration;
+
+        static LOG_INIT: Once = Once::new();
+        LOG_INIT.call_once(|| {
+            let writer =
+                tracing_test::internal::MockWriter::new(tracing_test::internal::global_buf());
+            let dispatch = tracing_test::internal::get_subscriber(
+                writer,
+                "helios_persistence::sof::prefilter=debug",
+            );
+            let _ = tracing::dispatcher::set_global_default(dispatch);
+        });
+        let logged = |tenant: &str, needle: &str| -> bool {
+            let buf = tracing_test::internal::global_buf().lock().unwrap();
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .any(|l| l.contains(tenant) && l.contains(needle))
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("prefilter.db");
+        let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let backend = SqliteBackend::with_config(
+            db_path.to_str().unwrap(),
+            SqliteBackendConfig {
+                data_dir: Some(data_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("create sqlite backend");
+        backend.init_schema().expect("init schema");
+
+        let tenant_name = format!("sqlite-prefilter-{}", uuid::Uuid::new_v4());
+        let tenant = TenantContext::new(
+            TenantId::new(&tenant_name),
+            TenantPermissions::full_access(),
+        );
+        let runner = backend.sof_runner().expect("sqlite sof runner");
+
+        for (id, codings) in [
+            (
+                "obs-rare-1",
+                json!([{"system": "http://loinc.org", "code": "5905-5"}]),
+            ),
+            (
+                "obs-rare-2",
+                json!([{"system": "http://loinc.org", "code": "5905-5"}]),
+            ),
+            (
+                "obs-second-coding",
+                json!([
+                    {"system": "http://loinc.org", "code": "8867-4"},
+                    {"system": "http://loinc.org", "code": "5905-5"}
+                ]),
+            ),
+        ] {
+            backend
+                .create(
+                    &tenant,
+                    "Observation",
+                    json!({
+                        "resourceType": "Observation",
+                        "id": id,
+                        "status": "final",
+                        "code": {"coding": codings}
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed target obs");
+        }
+        for i in 0..20 {
+            backend
+                .create(
+                    &tenant,
+                    "Observation",
+                    json!({
+                        "resourceType": "Observation",
+                        "id": format!("obs-noise-{i:02}"),
+                        "status": "final",
+                        "code": {"coding": [{"system": "http://loinc.org", "code": "718-7"}]}
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed noise obs");
+        }
+
+        let w3_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "code.coding.where(code = '5905-5').exists()"}],
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "code_code", "path": "code.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let w5_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "(code.coding.first().code) = '5905-5'"}],
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "code_code", "path": "code.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let make_w5_query = |view: Value, sql: &str| NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "obs".to_string(),
+                labels: vec!["obs".to_string()],
+                source: NativeRelationSource::View(view),
+                slice: None,
+            }],
+            sql: sql.to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: Duration::from_secs(30),
+            peek: false,
+            peek_order: PeekOrder::Preserve,
+        };
+        let collect_ids = |runner: Arc<dyn SofRunner>, tenant: TenantContext, view: Value| async move {
+            let mut stream = runner
+                .run_view(&tenant, view, ViewFilters::default())
+                .await
+                .expect("run_view");
+            let mut ids = Vec::new();
+            while let Some(row) = stream.next().await {
+                ids.push(row.expect("row")["id"].as_str().unwrap().to_string());
+            }
+            ids.sort();
+            ids
+        };
+
+        // 1. Complete index: prefilter applies on both view and native SQL paths;
+        //    columnar parity holds; exact FHIRPath recheck drops obs-second-coding for W5.
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec!["obs-rare-1", "obs-rare-2", "obs-second-coding"]
+        );
+        assert!(
+            logged(
+                &tenant_name,
+                "sof_prefilter_path=\"search_index_prefilter\""
+            ),
+            "expected search_index_prefilter diagnostic log"
+        );
+        assert_columnar_parity(
+            runner.as_ref(),
+            &tenant,
+            &w3_view,
+            &ViewFilters::default(),
+            "sqlite prefiltered columnar",
+        )
+        .await;
+        let w5_res = runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(
+                    w5_view.clone(),
+                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
+                ),
+            )
+            .await
+            .expect("w5 query");
+        assert_eq!(
+            w5_res.rows,
+            vec![
+                vec![Some(json!("obs-rare-1"))],
+                vec![Some(json!("obs-rare-2"))],
+            ]
+        );
+
+        // 2. Write an unindexed Observation with defer_search_indexing = true,
+        //    and mark a completed bulk_manifest index_pending = 1.
+        {
+            let mut tx = backend
+                .begin_transaction(
+                    &tenant,
+                    TransactionOptions::new().defer_search_indexing(true),
+                )
+                .await
+                .expect("begin deferred tx");
+            tx.create(
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-unindexed",
+                    "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "5905-5"}]}
+                }),
+            )
+            .await
+            .expect("create deferred obs");
+            Box::new(tx).commit().await.expect("commit deferred tx");
+        }
+        let submission = SubmissionId::generate("sqlite-prefilter-pending");
+        backend
+            .create_submission(&tenant, &submission, None)
+            .await
+            .expect("create submission");
+        let manifest_id = backend
+            .add_manifest(&tenant, &submission, Some("http://provider/m.json"), None)
+            .await
+            .expect("add manifest")
+            .manifest_id;
+        let worker = WorkerId::new("sqlite-prefilter-worker");
+        let lease = backend
+            .claim_next_manifest(&worker, Duration::from_secs(60))
+            .await
+            .expect("claim manifest")
+            .expect("manifest claimable");
+        assert_eq!(lease.manifest_id, manifest_id);
+        backend
+            .finish_manifest(&lease)
+            .await
+            .expect("finish manifest");
+        backend
+            .mark_manifest_index_pending(&lease, &["Observation".to_string()])
+            .await
+            .expect("mark index_pending");
+
+        // Under index_pending, BOTH W3 and W5 MUST return obs-unindexed via full-scan fallback.
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"index_pending\""),
+            "expected index_pending fallback log"
+        );
+        let w5_pending = runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(
+                    w5_view.clone(),
+                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
+                ),
+            )
+            .await
+            .expect("w5 under index_pending");
+        assert_eq!(
+            w5_pending.rows,
+            vec![
+                vec![Some(json!("obs-rare-1"))],
+                vec![Some(json!("obs-rare-2"))],
+                vec![Some(json!("obs-unindexed"))],
+            ]
+        );
+
+        // 3. Clear index_pending and drop idx_search_token (active SQLite bulk rebuild).
+        backend
+            .clear_manifest_index_pending(&tenant, &manifest_id)
+            .await
+            .expect("clear index_pending");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("sqlite conn");
+            conn.execute("DROP INDEX idx_search_token", [])
+                .expect("drop idx_search_token");
+        }
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"reindex_active\""),
+            "expected reindex_active fallback log"
+        );
+
+        // 4. search_offloaded = true falls back to full scan and logs search_offloaded.
+        let offloaded = SqliteBackend::with_config(
+            db_path.to_str().unwrap(),
+            SqliteBackendConfig {
+                data_dir: Some(data_dir),
+                search_offloaded: true,
+                ..Default::default()
+            },
+        )
+        .expect("create offloaded sqlite backend");
+        let offloaded_runner = offloaded.sof_runner().expect("offloaded runner");
+        assert_eq!(
+            collect_ids(offloaded_runner, tenant.clone(), w3_view).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"search_offloaded\""),
+            "expected search_offloaded fallback log"
+        );
+    }
 }

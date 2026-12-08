@@ -45,7 +45,8 @@ use crate::core::sof_runner::{
 use super::compiler::SqlDialect;
 use super::decode::ColumnDecode;
 use super::emit::strip_trailing_order_by;
-use super::runtime::{RuntimeParam, prepare_sql_run};
+use super::prefilter::TokenPrefilterCandidate;
+use super::runtime::{RuntimeParam, prepare_sql_run_with_prefilter};
 
 /// Stored tables the compiled view SQL reads. A label or a CTE of the same
 /// name, defined beside the view in one `WITH` list, would be read in the
@@ -289,16 +290,19 @@ struct Composer<'a> {
 }
 
 impl Composer<'_> {
-    async fn add_view<F, Fut>(
+    async fn add_view<F, Fut, P, PFut>(
         &mut self,
         index: usize,
         relation: &NativeRelation,
         view: &Value,
         load_groups: &F,
+        resolve_prefilter: &P,
     ) -> Result<(), SqlQueryError>
     where
         F: Fn(Vec<String>) -> Fut,
         Fut: Future<Output = Result<Vec<Value>, SofError>>,
+        P: Fn(TokenPrefilterCandidate) -> PFut,
+        PFut: Future<Output = Option<Vec<String>>>,
     {
         let display = relation.display.as_str();
         let schema = TableSchema::try_from_view_definition(view).map_err(|e| {
@@ -309,13 +313,21 @@ impl Composer<'_> {
             slice: relation.slice.clone(),
             ..self.filters.clone()
         };
-        let prepared = prepare_sql_run(
+        let allow_prefilter = !self.peek && relation.slice.is_none();
+        let prepared = prepare_sql_run_with_prefilter(
             view,
             self.dialect,
             self.fhir_version,
             self.tenant_id,
             filters,
             load_groups,
+            |cand| async move {
+                if allow_prefilter {
+                    resolve_prefilter(cand).await
+                } else {
+                    None
+                }
+            },
         )
         .await
         .map_err(|e| view_error(display, e, self.peek, self.timeout_secs))?;
@@ -540,6 +552,34 @@ where
     F: Fn(Vec<String>) -> Fut,
     Fut: Future<Output = Result<Vec<Value>, SofError>>,
 {
+    compose_with_prefilter(
+        dialect,
+        fhir_version,
+        tenant_id,
+        query,
+        load_groups,
+        |_| async { None },
+    )
+    .await
+}
+
+/// Like [`compose`], invoking `resolve_prefilter` for each non-peek,
+/// non-sliced dependency ViewDefinition that carries a selective clinical token
+/// equality candidate.
+pub(super) async fn compose_with_prefilter<F, Fut, P, PFut>(
+    dialect: SqlDialect,
+    fhir_version: FhirVersion,
+    tenant_id: &str,
+    query: &NativeSqlQuery,
+    load_groups: F,
+    resolve_prefilter: P,
+) -> Result<ComposedQuery, SqlQueryError>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<Vec<Value>, SofError>>,
+    P: Fn(TokenPrefilterCandidate) -> PFut,
+    PFut: Future<Output = Option<Vec<String>>>,
+{
     if query.filters.slice.is_some() {
         return Err(SqlQueryError::Internal(
             "slice filters are not supported on NativeSqlQuery.filters".to_string(),
@@ -580,7 +620,7 @@ where
         match &relation.source {
             NativeRelationSource::View(view) => {
                 composer
-                    .add_view(index, relation, view, &load_groups)
+                    .add_view(index, relation, view, &load_groups, &resolve_prefilter)
                     .await?
             }
             NativeRelationSource::Sql(sql) => {

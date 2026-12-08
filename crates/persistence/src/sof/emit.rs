@@ -296,9 +296,9 @@ fn count_root_data_reads(expr: &SqlExpr) -> usize {
             }
             total
         }
-        SqlExpr::Coalesce(parts) => parts
-            .iter()
-            .fold(0usize, |acc, p| acc.saturating_add(count_root_data_reads(p))),
+        SqlExpr::Coalesce(parts) => parts.iter().fold(0usize, |acc, p| {
+            acc.saturating_add(count_root_data_reads(p))
+        }),
         SqlExpr::NullIf(a, b) => count_root_data_reads(a).saturating_add(count_root_data_reads(b)),
         SqlExpr::ReferenceKey {
             reference,
@@ -439,6 +439,15 @@ fn resource_scan_predicate(filter: &ResourceFilter, dialect: &dyn Dialect, r: &s
         };
         predicate.push_str(&format!("\n  AND {id_match}"));
     }
+    if let Some(slot) = filter.prefilter_ids {
+        let placeholder = dialect.placeholder(slot);
+        let id_match = if dialect.name() == "postgres" {
+            format!("{r}.id = ANY({placeholder}::text[])")
+        } else {
+            format!("{r}.id IN (SELECT value FROM json_each({placeholder}))")
+        };
+        predicate.push_str(&format!("\n  AND {id_match}"));
+    }
     if let Some(compartment) = &filter.compartment {
         let list_match = |expr: &str, slot| {
             let placeholder = dialect.placeholder(slot);
@@ -535,8 +544,7 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
         }
     };
 
-    let detoast_fence =
-        dialect.name() == "postgres" && needs_pg_detoast_fence(project_cols, body);
+    let detoast_fence = dialect.name() == "postgres" && needs_pg_detoast_fence(project_cols, body);
     let resource_id_col = if detoast_fence {
         PG_RESOURCE_ID_COLUMN
     } else {

@@ -40,7 +40,7 @@ use sqlparser::ast::{
     BinaryOperator, Expr, Ident, ObjectName, Query, SetExpr, Statement, TableFactor,
     Value as SqlValue,
 };
-use sqlparser::dialect::SQLiteDialect;
+use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
 
 /// A literal a predicate compares a column with.
@@ -81,7 +81,9 @@ impl Predicate {
 /// Column names are lower-cased; the SQL engine resolves them without regard
 /// to case, as the ViewDefinition's column names are matched here.
 pub fn pushable_predicates(sql: &str, table: &str) -> Option<Vec<Predicate>> {
-    let statements = Parser::parse_sql(&SQLiteDialect {}, sql).ok()?;
+    let statements = Parser::parse_sql(&SQLiteDialect {}, sql)
+        .or_else(|_| Parser::parse_sql(&PostgreSqlDialect {}, sql))
+        .ok()?;
     let [Statement::Query(query)] = statements.as_slice() else {
         return None;
     };
@@ -446,6 +448,54 @@ pub fn push_down_view_definition(view: &Value, predicates: &[Predicate]) -> Opti
     Some(out)
 }
 
+/// Returns true when `path` directly extracts a selective clinical token code
+/// (`code` or `vaccineCode`) eligible for `search_index` prefiltering on native
+/// SQL backends.
+fn is_selective_code_path(path: &str) -> bool {
+    matches!(
+        path,
+        "code.coding.code"
+            | "code.coding.first().code"
+            | "code.code"
+            | "vaccineCode.coding.code"
+            | "vaccineCode.coding.first().code"
+            | "vaccineCode.code"
+    )
+}
+
+/// Like [`push_down_view_definition`], but pushes **only** non-empty string
+/// equality predicates (`=`) targeting selective clinical concept code columns
+/// (`code` / `vaccineCode`).
+///
+/// Used by native SQL backends (PostgreSQL, SQLite) so a single-view SQL
+/// `WHERE code_code = '...'` exposes the selective token equality to the
+/// backend's `search_index` prefilter while leaving non-code predicates in the
+/// outer SQL (avoiding unnecessary detoast fencing on unfenced flat views).
+pub fn push_down_selective_code_predicates(
+    view: &Value,
+    predicates: &[Predicate],
+) -> Option<Value> {
+    let columns = top_level_columns(view);
+    let selective: Vec<Predicate> = predicates
+        .iter()
+        .filter(|pred| match pred {
+            Predicate::Eq {
+                column,
+                literal: Literal::Str(s),
+            } if !s.is_empty() => columns
+                .iter()
+                .find(|(name, _)| name == column)
+                .is_some_and(|(_, col)| is_selective_code_path(&col.path)),
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    if selective.is_empty() {
+        return None;
+    }
+    push_down_view_definition(view, &selective)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,5 +730,72 @@ mod tests {
         let out = push_down_view_definition(&v, &[eq("status", Literal::Str("final".into()))])
             .expect("pushed");
         assert_eq!(pushed_paths(&out), vec!["(status) = 'final'"]);
+    }
+
+    #[test]
+    fn selective_code_pushdown_only_pushes_non_empty_code_and_vaccine_code_equalities() {
+        let preds = vec![
+            eq("status", Literal::Str("final".into())),
+            eq("code", Literal::Str("5905-5".into())),
+            Predicate::Ne {
+                column: "code".into(),
+                literal: Literal::Str("9999-9".into()),
+            },
+            eq("code", Literal::Str(String::new())),
+            Predicate::IsNotNull {
+                column: "code".into(),
+            },
+            eq("comp", Literal::Str("5905-5".into())),
+        ];
+        let out = push_down_selective_code_predicates(&view(), &preds)
+            .expect("code equality should be pushed");
+        assert_eq!(
+            pushed_paths(&out),
+            vec!["status.exists()", "(code.coding.first().code) = '5905-5'"]
+        );
+
+        // Low-cardinality / non-equality / empty-string predicates push nothing.
+        assert!(
+            push_down_selective_code_predicates(
+                &view(),
+                &[
+                    eq("status", Literal::Str("final".into())),
+                    eq("code", Literal::Str(String::new())),
+                    Predicate::Ne {
+                        column: "code".into(),
+                        literal: Literal::Str("5905-5".into()),
+                    },
+                ]
+            )
+            .is_none()
+        );
+
+        // vaccineCode is eligible too.
+        let imm = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Immunization",
+            "select": [{"column": [
+                {"name": "vax_code", "path": "vaccineCode.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let pushed_imm = push_down_selective_code_predicates(
+            &imm,
+            &[eq("vax_code", Literal::Str("140".into()))],
+        )
+        .expect("vaccineCode equality should be pushed");
+        assert_eq!(
+            pushed_paths(&pushed_imm),
+            vec!["(vaccineCode.coding.first().code) = '140'"]
+        );
+    }
+
+    #[test]
+    fn pushable_predicates_falls_back_to_postgres_dialect() {
+        let preds = pushable_predicates(
+            "SELECT DISTINCT ON (id) id::text, code_code FROM obs WHERE code_code = '5905-5'",
+            "obs",
+        )
+        .expect("PostgreSQL syntax should parse via fallback dialect");
+        assert_eq!(preds, vec![eq("code_code", Literal::Str("5905-5".into()))]);
     }
 }
