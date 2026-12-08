@@ -49,6 +49,8 @@ Job-state storage reuses the same backend and connection pool that holds FHIR re
 
 Bulk export is currently available on `sqlite`, `postgres`, `sqlite-elasticsearch`, `postgres-elasticsearch`, `mongodb`, and `s3-elasticsearch` — the last two through a SQLite sidecar job store. The composite `mongo-elasticsearch` and standalone `s3` return `501` until job-state implementations exist there.
 
+The sidecar is `bulk_export.db` in `HFS_BULK_EXPORT_OUTPUT_DIR`, else in `HFS_DATA_DIR`, else in `./data/exports`, so job state survives a restart. On Unix the file is created `0600`, and an existing one is tightened to `0600` at startup. It is never placed in the temp directory; `hfs-bulk-export-*.db*` files left there by older versions can be deleted.
+
 ## Single-instance Recipe
 
 ```bash
