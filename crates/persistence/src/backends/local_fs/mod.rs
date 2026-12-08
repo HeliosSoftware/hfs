@@ -5,6 +5,10 @@
 //! token is set at construction (`true` when auth is enabled, `false` when it is
 //! not) rather than assumed, so the manifest's `requiresAccessToken` matches
 //! what the file endpoint actually enforces (#1269).
+//!
+//! On Unix, directories the store creates are `0700` and files `0600` (the
+//! output holds patient data); an existing root directory is left as the
+//! operator made it.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -92,16 +96,37 @@ fn io_err(message: String) -> StorageError {
     })
 }
 
+/// Creates `dir` and any missing parents owner-only (`0700`) on Unix.
+/// Elsewhere it behaves as `create_dir_all`. An existing directory is left
+/// untouched.
+async fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir).await
+}
+
+/// Opens `path` for writing, truncating it if it exists and creating it
+/// owner-only (`0600`) on Unix if it does not.
+async fn create_private_file(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).await
+}
+
 #[async_trait]
 impl ExportOutputStore for LocalFsOutputStore {
     async fn open_writer(&self, key: &ExportPartKey) -> StorageResult<ExportPartWriter> {
         key.check_components()?;
         let dir = self.job_dir(&key.tenant_id, &key.job_id);
-        tokio::fs::create_dir_all(&dir)
+        create_private_dir_all(&dir)
             .await
             .map_err(|e| io_err(format!("create_dir_all {}: {e}", dir.display())))?;
         let tmp = self.tmp_path(key);
-        let file = tokio::fs::File::create(&tmp)
+        let file = create_private_file(&tmp)
             .await
             .map_err(|e| io_err(format!("create {}: {e}", tmp.display())))?;
         let boxed: std::pin::Pin<Box<dyn AsyncWrite + Send>> =
@@ -429,6 +454,58 @@ mod tests {
         // Idempotent: deleting again is fine.
         store.delete_job_outputs(&tenant, &job).await.unwrap();
         assert!(store.open_reader(&key).await.is_err());
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A part, in flight and published, is owner-only, and so is every
+    /// directory the store creates for it, the missing root included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn written_parts_and_created_directories_are_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("export");
+        let store = LocalFsOutputStore::new(&root, "http://localhost:8080");
+        let job = ExportJobId::new();
+        let key = test_key(&job);
+
+        let mut writer = store.open_writer(&key).await.unwrap();
+        assert_eq!(mode_of(&store.tmp_path(&key)), 0o600);
+        writer.write_line("{}").await.unwrap();
+        store.finalize_part(&key, writer).await.unwrap();
+
+        assert_eq!(mode_of(&store.part_path(&key)), 0o600);
+        assert_eq!(mode_of(&store.job_dir("t1", &job)), 0o700);
+        assert_eq!(mode_of(&store.tenant_dir("t1")), 0o700);
+        assert_eq!(mode_of(&root), 0o700);
+    }
+
+    /// A root the operator created keeps its mode; what the store adds under
+    /// it is still owner-only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_existing_root_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("export");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let store = LocalFsOutputStore::new(&root, "http://localhost:8080");
+        let job = ExportJobId::new();
+        let key = test_key(&job);
+
+        let writer = store.open_writer(&key).await.unwrap();
+        store.finalize_part(&key, writer).await.unwrap();
+
+        assert_eq!(mode_of(&root), 0o750);
+        assert_eq!(mode_of(&store.tenant_dir("t1")), 0o700);
+        assert_eq!(mode_of(&store.job_dir("t1", &job)), 0o700);
+        assert_eq!(mode_of(&store.part_path(&key)), 0o600);
     }
 
     #[tokio::test]
