@@ -418,6 +418,8 @@ mod sof_peek_postgres_tests {
 
         // Shared inline Library peek assertions.
         super::sof_peek_library::assert_inline_library_peek_contract(&server, &tid, 15, 15).await;
+        super::sof_peek_library::assert_inline_library_cohort_contract(&server, &tid, true, false)
+            .await;
         let mut capped_config = ServerConfig::for_testing();
         capped_config.request_timeout = 30;
         capped_config.sof_peek_first_page_size = Some(2);
@@ -488,14 +490,14 @@ mod sof_peek_postgres_tests {
         let os_first = os_server
             .post("/$sql-run")
             .add_header(X_TENANT_ID, tenant_hdr.clone())
-            .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+            .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=5"))
             .json(&os_body)
             .await;
         os_first.assert_status(StatusCode::OK);
         let os_second = os_server
             .post("/$sql-run")
             .add_header(X_TENANT_ID, tenant_hdr)
-            .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+            .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=5"))
             .json(&os_body)
             .await;
         os_second.assert_status(StatusCode::OK);
@@ -637,6 +639,111 @@ mod sof_peek_postgres_tests {
         assert!(
             has_id_index_scan(&plan_json),
             "expected PostgreSQL EXPLAIN on composed+wrapped sliced query to use an index scan with an Index Cond on `id`, got:\n{plan_json}"
+        );
+
+        // 4. H4-B: EXPLAIN on the production cohort compartment ID query
+        // (`search_index` reference lookup) and a `ViewSlice::Ids` CTE.
+        for i in 0..400 {
+            backend
+                .create(
+                    &explain_ctx,
+                    "Observation",
+                    json!({
+                        "resourceType": "Observation",
+                        "id": format!("eo-{i:04}"),
+                        "status": "final",
+                        "subject": {"reference": format!("Patient/ep-{:04}", i % 400)},
+                        "code": {"coding": [{"system": "http://loinc.org", "code": "8302-2"}]}
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed explain observation");
+        }
+        client
+            .batch_execute("ANALYZE search_index; ANALYZE resources")
+            .await
+            .expect("analyze search_index and resources");
+
+        let cohort_explain = backend
+            .explain_cohort_resource_ids(
+                FhirVersion::R4,
+                &explain_ctx,
+                "Observation",
+                &["ep-0001".to_string(), "ep-0002".to_string()],
+                100,
+            )
+            .await
+            .expect("explain cohort_resource_ids");
+
+        fn has_reference_index_scan(node: &Value) -> bool {
+            let is_index_scan = node
+                .get("Node Type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| {
+                    matches!(t, "Index Scan" | "Index Only Scan" | "Bitmap Index Scan")
+                });
+            let uses_ref_idx = node
+                .get("Index Name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.contains("reference"))
+                || node
+                    .get("Index Cond")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cond| cond.contains("value_reference"));
+            if is_index_scan && uses_ref_idx {
+                return true;
+            }
+            if let Some(plan) = node.get("Plan")
+                && has_reference_index_scan(plan)
+            {
+                return true;
+            }
+            if let Some(plans) = node.get("Plans").and_then(Value::as_array)
+                && plans.iter().any(has_reference_index_scan)
+            {
+                return true;
+            }
+            if let Some(arr) = node.as_array()
+                && arr.iter().any(has_reference_index_scan)
+            {
+                return true;
+            }
+            false
+        }
+
+        assert!(
+            has_reference_index_scan(&cohort_explain),
+            "expected PostgreSQL EXPLAIN on cohort_resource_ids to use the reference index on search_index, got:\n{cohort_explain}"
+        );
+
+        let ids_explain_query = helios_persistence::core::sof_runner::NativeSqlQuery {
+            relations: vec![helios_persistence::core::sof_runner::NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "pts".to_string(),
+                labels: vec!["pts".to_string()],
+                source: helios_persistence::core::sof_runner::NativeRelationSource::View(
+                    flat_patient_view(),
+                ),
+                slice: Some(helios_persistence::core::sof_runner::ViewSlice::Ids(
+                    std::sync::Arc::from(["ep-0001".to_string(), "ep-0002".to_string()]),
+                )),
+            }],
+            sql: "SELECT id, gender FROM pts".to_string(),
+            bindings: Vec::new(),
+            filters: helios_persistence::core::sof_runner::ViewFilters::default(),
+            max_rows: 101,
+            timeout: Duration::from_secs(5),
+            peek: true,
+            peek_order: helios_persistence::core::sof_runner::PeekOrder::Canonical { columns: 2 },
+        };
+        let ids_plan_json = backend
+            .explain_sql_query(FhirVersion::R4, &explain_ctx, ids_explain_query)
+            .await
+            .expect("explain composed ViewSlice::Ids query");
+        assert!(
+            has_id_index_scan(&ids_plan_json),
+            "expected PostgreSQL EXPLAIN on ViewSlice::Ids CTE to use an index scan with an Index Cond on `id`, got:\n{ids_plan_json}"
         );
     }
 }

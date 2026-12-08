@@ -26576,6 +26576,7 @@ async fn mongodb_integration_sof_peek_slice_contract() {
         sof_peek::PeekSuiteOptions::default(),
     )
     .await;
+    sof_peek::run_cohort_suite(&backend, runner.clone(), "mongo-peek", true).await;
     sof_peek::run_g1_flatness_standin(&backend, runner, "mongo-peek", 2_048).await;
 }
 
@@ -26602,6 +26603,7 @@ async fn mongodb_integration_sof_peek_slice_contract_search_offloaded() {
         sof_peek::PeekSuiteOptions::default(),
     )
     .await;
+    sof_peek::run_cohort_suite(&backend, runner.clone(), "mongo-peek-offloaded", false).await;
     sof_peek::run_g1_flatness_standin(&backend, runner, "mongo-peek-offloaded", 2_048).await;
 }
 

@@ -205,6 +205,7 @@ async fn sof_peek_composite_sqlite_es_wiremock() {
         },
     )
     .await;
+    sof_peek::run_cohort_suite(&composite, runner.clone(), "composite-wiremock", false).await;
     sof_peek::run_g1_flatness_standin(&composite, runner, "composite-wiremock", 2_048).await;
 }
 
@@ -266,6 +267,7 @@ async fn es_integration_sof_peek_composite_sqlite_es() {
         },
     )
     .await;
+    sof_peek::run_cohort_suite(&composite, runner.clone(), "composite-es", false).await;
     sof_peek::run_g1_flatness_standin(&composite, runner, "composite-es", 2_048).await;
 
     drop(container);

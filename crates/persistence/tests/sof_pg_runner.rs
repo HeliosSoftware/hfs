@@ -298,11 +298,12 @@ mod sof_pg_runner_tests {
         let prefix = format!("pg-peek-{}", uuid::Uuid::new_v4());
         super::sof_peek::run_suite(
             backend.as_ref(),
-            runner,
+            runner.clone(),
             &prefix,
             super::sof_peek::PeekSuiteOptions::default(),
         )
         .await;
+        super::sof_peek::run_cohort_suite(backend.as_ref(), runner, &prefix, true).await;
     }
 
     /// CI stand-in for G1 on PostgreSQL: 2,048 flat resources, `_limit=100`

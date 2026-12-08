@@ -52,11 +52,28 @@ mod peek_slice_contract {
         let runner = backend.sof_runner().expect("runner");
         super::sof_peek::run_suite(
             &backend,
-            runner,
+            runner.clone(),
             "sqlite-peek",
             super::sof_peek::PeekSuiteOptions::default(),
         )
         .await;
+        super::sof_peek::run_cohort_suite(&backend, runner, "sqlite-peek", true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlite_search_offloaded_disables_cohort() {
+        let backend = SqliteBackend::with_config(
+            ":memory:",
+            SqliteBackendConfig {
+                search_offloaded: true,
+                ..Default::default()
+            },
+        )
+        .expect("failed to create search-offloaded SQLite backend");
+        backend.init_schema().expect("failed to init schema");
+        let runner = backend.sof_runner().expect("runner");
+        assert!(runner.supports_slices());
+        super::sof_peek::run_cohort_suite(&backend, runner, "sqlite-offloaded", false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

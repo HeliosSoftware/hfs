@@ -3241,6 +3241,7 @@ async fn test_minio_sof_peek_slice_contract_v1() {
         },
     )
     .await;
+    sof_peek::run_cohort_suite(&harness.backend, runner.clone(), "minio-peek-v1", false).await;
     sof_peek::run_g1_flatness_standin(&harness.backend, runner, "minio-peek-v1", 2_048).await;
 }
 
@@ -3266,6 +3267,7 @@ async fn test_minio_sof_peek_slice_contract_v2() {
         },
     )
     .await;
+    sof_peek::run_cohort_suite(&harness.backend, runner.clone(), "minio-peek-v2", false).await;
     sof_peek::run_g1_flatness_standin(&harness.backend, runner, "minio-peek-v2", 2_048).await;
 }
 

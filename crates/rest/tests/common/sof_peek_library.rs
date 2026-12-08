@@ -222,7 +222,7 @@ pub async fn assert_inline_library_peek_contract(
     assert!(csv_lines[0].contains("patient_id"));
     assert!(csv_lines[0].contains("gender"));
 
-    // 3. OneShot aggregate `SELECT count(*) AS n FROM pts`.
+    // 3. OneShot prefix aggregate `SELECT count(*) AS n FROM pts`.
     let body_agg = inline_library_parameters(
         "SELECT count(*) AS n FROM pts",
         &[("pts", pt_vd.clone())],
@@ -232,7 +232,7 @@ pub async fn assert_inline_library_peek_contract(
     let resp_agg = server
         .post("/$sql-run")
         .add_header(X_TENANT_ID, tid.clone())
-        .add_header(PREFER, HeaderValue::from_static("peek"))
+        .add_header(PREFER, HeaderValue::from_static("peek=prefix"))
         .json(&body_agg)
         .await;
     resp_agg.assert_status(StatusCode::OK);
@@ -244,7 +244,7 @@ pub async fn assert_inline_library_peek_contract(
     assert_eq!(agg_rows.len(), 1);
     assert_eq!(agg_rows[0]["n"], json!(seeded_patients));
 
-    // 4. OneShot join over pts and obs.
+    // 4. OneShot prefix join over pts and obs.
     if seeded_observations > 0 {
         let body_join = inline_library_parameters(
             "SELECT p.patient_id, o.obs_id FROM pts p INNER JOIN obs o ON p.patient_id = o.patient_id",
@@ -255,7 +255,7 @@ pub async fn assert_inline_library_peek_contract(
         let resp_join = server
             .post("/$sql-run")
             .add_header(X_TENANT_ID, tid.clone())
-            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .add_header(PREFER, HeaderValue::from_static("peek=prefix"))
             .json(&body_join)
             .await;
         resp_join.assert_status(StatusCode::OK);
@@ -298,7 +298,7 @@ pub async fn assert_inline_library_peek_capped_join(
     let resp = server
         .post("/$sql-run")
         .add_header(X_TENANT_ID, tid)
-        .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+        .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=5"))
         .json(&body_join)
         .await;
     resp.assert_status(StatusCode::OK);
@@ -314,4 +314,170 @@ pub async fn assert_inline_library_peek_capped_join(
     );
     let rows: Vec<Value> = serde_json::from_str(&resp.text()).unwrap();
     assert_eq!(rows.len(), max_resources);
+}
+
+/// Runs the shared inline Library cohort-peek contract against `server`.
+///
+/// - Checks `/metadata` advertises `sof-peek` `"cohort"` iff `supports_cohort`.
+/// - When `supports_cohort == true`: checks `Prefer: peek=cohort; patients=3`
+///   and bare `Prefer: peek` on a Patient-Observation join produce
+///   `basis=cohort`, `Preference-Applied: peek=cohort`, aligned rows with no
+///   `joins` key; and checks caller `patient=Patient/p-0000` either runs cohort
+///   with `complete=?1` (SQLite/PG) or falls back cleanly to prefix
+///   (`caller_filter_uses_prefix == true`, MongoDB).
+/// - When `supports_cohort == false` (S3, search-offloaded composites): checks
+///   `Prefer: peek=cohort` falls back to `peek=prefix`, and
+///   `Prefer: peek=cohort, handling=strict` returns `422`.
+pub async fn assert_inline_library_cohort_contract(
+    server: &TestServer,
+    tenant_id: &str,
+    supports_cohort: bool,
+    caller_filter_uses_prefix: bool,
+) {
+    let tid = HeaderValue::from_str(tenant_id).expect("tenant header");
+    let pt_vd = patient_view("http://example.org/ViewDefinition/shared-cohort-pts");
+    let obs_vd = observation_view("http://example.org/ViewDefinition/shared-cohort-obs");
+
+    // 1. `/metadata` advertises `cohort` iff `supports_cohort`.
+    let meta = server
+        .get("/metadata")
+        .add_header(X_TENANT_ID, tid.clone())
+        .await;
+    meta.assert_status(StatusCode::OK);
+    let cs: Value = serde_json::from_str(&meta.text()).unwrap();
+    let peek_codes: Vec<&str> = cs["rest"][0]["operation"]
+        .as_array()
+        .expect("system operations")
+        .iter()
+        .find(|op| op["name"] == "sql-run")
+        .expect("sql-run operation")
+        .get("extension")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|ext| {
+            ext.get("url").and_then(Value::as_str)
+                == Some(helios_rest::handlers::sof::peek::SOF_PEEK_EXTENSION_URL)
+        })
+        .filter_map(|ext| ext.get("valueCode").and_then(Value::as_str))
+        .collect();
+    assert!(
+        peek_codes.contains(&"prefix"),
+        "sof-peek extension must list prefix: {peek_codes:?}"
+    );
+    assert_eq!(
+        peek_codes.contains(&"cohort"),
+        supports_cohort,
+        "sof-peek extension cohort presence mismatch: {peek_codes:?}"
+    );
+
+    let join_body = inline_library_parameters(
+        "SELECT p.patient_id, o.obs_id FROM pts p INNER JOIN obs o ON p.patient_id = o.patient_id",
+        &[("pts", pt_vd.clone()), ("obs", obs_vd.clone())],
+        "json",
+        Some(100),
+    );
+
+    if !supports_cohort {
+        let lenient = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, tid.clone())
+            .add_header(PREFER, HeaderValue::from_static("peek=cohort, wait=5"))
+            .json(&join_body)
+            .await;
+        lenient.assert_status(StatusCode::OK);
+        assert_eq!(
+            lenient.header("preference-applied").to_str().unwrap(),
+            "peek=prefix, wait=5"
+        );
+
+        let strict = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, tid)
+            .add_header(
+                PREFER,
+                HeaderValue::from_static("peek=cohort, handling=strict, wait=5"),
+            )
+            .json(&join_body)
+            .await;
+        strict.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+        return;
+    }
+
+    // 2. Cohort join with `patients=3` -> basis=cohort, patients=3, no joins=unaligned, aligned 3 rows.
+    let resp = server
+        .post("/$sql-run")
+        .add_header(X_TENANT_ID, tid.clone())
+        .add_header(
+            PREFER,
+            HeaderValue::from_static("peek=cohort; patients=3, wait=5"),
+        )
+        .json(&join_body)
+        .await;
+    resp.assert_status(StatusCode::OK);
+    assert_eq!(
+        resp.header("preference-applied").to_str().unwrap(),
+        "peek=cohort, wait=5"
+    );
+    let dict = parse_rfc8941_dict(resp.header("x-hfs-peek").to_str().unwrap());
+    assert_eq!(dict.get("basis").map(String::as_str), Some("cohort"));
+    assert_eq!(dict.get("patients").map(String::as_str), Some("3"));
+    assert_eq!(dict.get("fidelity").map(String::as_str), Some("subset"));
+    assert_eq!(dict.get("complete").map(String::as_str), Some("?0"));
+    assert_eq!(dict.get("stop").map(String::as_str), Some("end"));
+    assert!(!dict.contains_key("joins"));
+    let rows: Vec<Value> = serde_json::from_str(&resp.text()).unwrap();
+    assert_eq!(rows.len(), 3);
+
+    // 3. Bare `Prefer: peek` on non-RowWise join automatically picks cohort.
+    let auto_resp = server
+        .post("/$sql-run")
+        .add_header(X_TENANT_ID, tid.clone())
+        .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+        .json(&join_body)
+        .await;
+    auto_resp.assert_status(StatusCode::OK);
+    assert_eq!(
+        auto_resp.header("preference-applied").to_str().unwrap(),
+        "peek=cohort, wait=5"
+    );
+    let auto_dict = parse_rfc8941_dict(auto_resp.header("x-hfs-peek").to_str().unwrap());
+    assert_eq!(auto_dict.get("basis").map(String::as_str), Some("cohort"));
+
+    // 4. Caller `patient=Patient/p-0000` filter.
+    let mut caller_body = join_body;
+    caller_body["parameter"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "patient", "valueReference": {"reference": "Patient/p-0000"}}));
+    let caller_resp = server
+        .post("/$sql-run")
+        .add_header(X_TENANT_ID, tid)
+        .add_header(PREFER, HeaderValue::from_static("peek=cohort, wait=5"))
+        .json(&caller_body)
+        .await;
+    caller_resp.assert_status(StatusCode::OK);
+    let caller_dict = parse_rfc8941_dict(caller_resp.header("x-hfs-peek").to_str().unwrap());
+    let caller_rows: Vec<Value> = serde_json::from_str(&caller_resp.text()).unwrap();
+    assert_eq!(caller_rows.len(), 1);
+    assert_eq!(caller_rows[0]["patient_id"], json!("p-0000"));
+    if caller_filter_uses_prefix {
+        assert_eq!(
+            caller_resp.header("preference-applied").to_str().unwrap(),
+            "peek=prefix, wait=5"
+        );
+        assert_ne!(
+            caller_dict.get("basis").map(String::as_str),
+            Some("cohort"),
+            "MongoDB caller patient filter must fall back to prefix"
+        );
+    } else {
+        assert_eq!(
+            caller_resp.header("preference-applied").to_str().unwrap(),
+            "peek=cohort, wait=5"
+        );
+        assert_eq!(caller_dict.get("basis").map(String::as_str), Some("cohort"));
+        assert_eq!(caller_dict.get("patients").map(String::as_str), Some("1"));
+        assert_eq!(caller_dict.get("complete").map(String::as_str), Some("?1"));
+    }
 }

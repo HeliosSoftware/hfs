@@ -15,7 +15,7 @@ use futures::StreamExt;
 use helios_fhir::FhirVersion;
 use helios_persistence::core::ResourceStorage;
 use helios_persistence::core::sof_runner::{
-    PageBound, SofError, SofRunner, ViewFilters, ViewSlice,
+    CohortSource, PageBound, SofError, SofRunner, ViewFilters, ViewSlice,
 };
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 use serde_json::{Value, json};
@@ -997,4 +997,434 @@ pub async fn run_fhir_version_slice_suite<S: ResourceStorage + Sync>(
     let mut ids: Vec<&str> = sliced.iter().map(|r| r["id"].as_str().unwrap()).collect();
     ids.sort();
     assert_eq!(ids, vec!["v-2", "v-4"]);
+}
+
+fn repeat_questionnaire_view() -> Value {
+    json!({
+        "resourceType": "ViewDefinition",
+        "resource": "Questionnaire",
+        "status": "active",
+        "select": [
+            {"column": [{"name": "id", "path": "id", "type": "id"}]},
+            {
+                "repeat": ["item"],
+                "column": [{"name": "link_id", "path": "linkId", "type": "string"}]
+            }
+        ]
+    })
+}
+
+/// Shared cohort-peek persistence contract (`SofRunner::supports_cohort`,
+/// `SofRunner::cohort_resource_ids`, and `ViewSlice::Ids`).
+///
+/// - When `expect_cohort == false` (search-offloaded composites, S3 / in-process):
+///   asserts `supports_cohort() == false`, `cohort_resource_ids(...) == Ok(None)`,
+///   and (on in-process/S3 runners) that `ViewSlice::Ids` is rejected with
+///   `SofError::Uncompilable`.
+/// - When `expect_cohort == true` (SQLite, PostgreSQL, standalone MongoDB):
+///   exercises `FirstK`, `Patients` (Patient + Observation), cap truncation,
+///   non-compartment `Organization -> None`, empty patient list, and
+///   `ViewSlice::Ids` (including `Ids([])`, bytewise id ordering, flat,
+///   `forEach`, `unionAll`, and `repeat` views).
+pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
+    storage: &S,
+    runner: Arc<dyn SofRunner>,
+    tenant_prefix: &str,
+    expect_cohort: bool,
+) {
+    assert_eq!(
+        runner.supports_cohort(),
+        expect_cohort,
+        "runner {} supports_cohort() mismatch",
+        runner.runner_name()
+    );
+    let t = tenant(&format!("{tenant_prefix}-cohort"));
+
+    if !expect_cohort {
+        assert_eq!(
+            runner
+                .cohort_resource_ids(&t, FhirVersion::R4, "Patient", CohortSource::FirstK(5), 5)
+                .await
+                .expect("cohort_resource_ids must not error when unsupported"),
+            None
+        );
+        assert_eq!(
+            runner
+                .cohort_resource_ids(
+                    &t,
+                    FhirVersion::R4,
+                    "Observation",
+                    CohortSource::Patients(&["cp-00".to_string()]),
+                    5,
+                )
+                .await
+                .expect("cohort_resource_ids must not error when unsupported"),
+            None
+        );
+        if runner.runner_name().contains("in-process") || runner.runner_name().contains("s3") {
+            let filters = ViewFilters {
+                slice: Some(ViewSlice::Ids(Arc::from(["cp-00".to_string()]))),
+                ..Default::default()
+            };
+            match runner.run_view(&t, flat_patient_view(), filters).await {
+                Err(SofError::Uncompilable { .. }) => {}
+                Err(other) => panic!("expected SofError::Uncompilable for Ids, got {other:?}"),
+                Ok(_) => panic!("in-process/S3 runner must reject ViewSlice::Ids"),
+            }
+        }
+        return;
+    }
+
+    // Seed 8 live Patients (`cp-00`..`cp-07`) + 1 deleted Patient (`cp-del`).
+    for i in 0..8 {
+        storage
+            .create(
+                &t,
+                "Patient",
+                json!({
+                    "resourceType": "Patient",
+                    "id": format!("cp-{i:02}"),
+                    "gender": if i % 2 == 0 { "female" } else { "male" },
+                    "active": true,
+                    "name": [
+                        {"family": format!("Fam{i}A")},
+                        {"family": format!("Fam{i}B")}
+                    ]
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed cohort patient");
+    }
+    storage
+        .create(
+            &t,
+            "Patient",
+            json!({"resourceType": "Patient", "id": "cp-del", "active": false}),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("seed deleted patient");
+    storage
+        .delete(&t, "Patient", "cp-del")
+        .await
+        .expect("delete patient");
+
+    // Seed Observations: 3 for cp-00, 2 for cp-01, 1 each for cp-02..cp-07,
+    // plus 1 deleted Observation referencing cp-00.
+    let obs_specs = [
+        ("co-00", "cp-00"),
+        ("co-01", "cp-00"),
+        ("co-02", "cp-00"),
+        ("co-03", "cp-01"),
+        ("co-04", "cp-01"),
+        ("co-05", "cp-02"),
+        ("co-06", "cp-03"),
+        ("co-07", "cp-04"),
+        ("co-08", "cp-05"),
+        ("co-09", "cp-06"),
+        ("co-10", "cp-07"),
+    ];
+    for (oid, pid) in obs_specs {
+        storage
+            .create(
+                &t,
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": oid,
+                    "status": "final",
+                    "subject": {"reference": format!("Patient/{pid}")},
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "8302-2"}]}
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed cohort observation");
+    }
+    storage
+        .create(
+            &t,
+            "Observation",
+            json!({
+                "resourceType": "Observation",
+                "id": "co-del",
+                "status": "final",
+                "subject": {"reference": "Patient/cp-00"},
+                "code": {"coding": [{"system": "http://loinc.org", "code": "8302-2"}]}
+            }),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("seed deleted observation");
+    storage
+        .delete(&t, "Observation", "co-del")
+        .await
+        .expect("delete observation");
+
+    // Non-compartment Organization.
+    storage
+        .create(
+            &t,
+            "Organization",
+            json!({"resourceType": "Organization", "id": "org-00", "name": "Acme"}),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("seed org");
+
+    // Questionnaires with nested items for `repeat` view testing.
+    for qid in ["q-00", "q-01", "q-02"] {
+        storage
+            .create(
+                &t,
+                "Questionnaire",
+                json!({
+                    "resourceType": "Questionnaire",
+                    "id": qid,
+                    "status": "active",
+                    "item": [{
+                        "linkId": format!("{qid}-root"),
+                        "type": "group",
+                        "item": [{
+                            "linkId": format!("{qid}-child"),
+                            "type": "string"
+                        }]
+                    }]
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed questionnaire");
+    }
+
+    // 1. `FirstK` bytewise order, deleted excluded, `capped` flag accurate.
+    let (first_3, capped_3) = runner
+        .cohort_resource_ids(&t, FhirVersion::R4, "Patient", CohortSource::FirstK(3), 3)
+        .await
+        .expect("FirstK(3)")
+        .expect("FirstK(3) Some");
+    assert_eq!(first_3, vec!["cp-00", "cp-01", "cp-02"]);
+    assert!(capped_3, "8 live patients > k=3 must report capped=true");
+
+    let (first_all, capped_all) = runner
+        .cohort_resource_ids(&t, FhirVersion::R4, "Patient", CohortSource::FirstK(20), 20)
+        .await
+        .expect("FirstK(20)")
+        .expect("FirstK(20) Some");
+    assert_eq!(
+        first_all,
+        vec![
+            "cp-00", "cp-01", "cp-02", "cp-03", "cp-04", "cp-05", "cp-06", "cp-07"
+        ]
+    );
+    assert!(!capped_all);
+
+    // 2. `Patients` on Patient type (filters to live IDs in bytewise order).
+    let (pat_ids, pat_capped) = runner
+        .cohort_resource_ids(
+            &t,
+            FhirVersion::R4,
+            "Patient",
+            CohortSource::Patients(&[
+                "cp-05".to_string(),
+                "cp-00".to_string(),
+                "cp-del".to_string(),
+                "cp-missing".to_string(),
+            ]),
+            10,
+        )
+        .await
+        .expect("Patients on Patient")
+        .expect("Some");
+    assert_eq!(pat_ids, vec!["cp-00", "cp-05"]);
+    assert!(!pat_capped);
+
+    // 3. `Patients` on Observation (compartment) uncapped and capped.
+    let two_pats = vec!["cp-01".to_string(), "cp-00".to_string()];
+    let (obs_all, obs_capped_false) = runner
+        .cohort_resource_ids(
+            &t,
+            FhirVersion::R4,
+            "Observation",
+            CohortSource::Patients(&two_pats),
+            10,
+        )
+        .await
+        .expect("Patients on Observation uncapped")
+        .expect("Some");
+    assert_eq!(obs_all, vec!["co-00", "co-01", "co-02", "co-03", "co-04"]);
+    assert!(!obs_capped_false);
+
+    let (obs_cap, obs_capped_true) = runner
+        .cohort_resource_ids(
+            &t,
+            FhirVersion::R4,
+            "Observation",
+            CohortSource::Patients(&two_pats),
+            3,
+        )
+        .await
+        .expect("Patients on Observation capped")
+        .expect("Some");
+    assert_eq!(obs_cap, vec!["co-00", "co-01", "co-02"]);
+    assert!(obs_capped_true);
+
+    // 4. Empty patient list -> empty vec, uncapped.
+    let (empty_obs, empty_capped) = runner
+        .cohort_resource_ids(
+            &t,
+            FhirVersion::R4,
+            "Observation",
+            CohortSource::Patients(&[]),
+            10,
+        )
+        .await
+        .expect("empty patients")
+        .expect("Some");
+    assert!(empty_obs.is_empty());
+    assert!(!empty_capped);
+
+    // 5. Non-compartment type -> None.
+    assert_eq!(
+        runner
+            .cohort_resource_ids(
+                &t,
+                FhirVersion::R4,
+                "Organization",
+                CohortSource::Patients(&two_pats),
+                10,
+            )
+            .await
+            .expect("non-compartment must not error"),
+        None
+    );
+
+    // 6. `ViewSlice::Ids` across flat, forEach, unionAll, repeat, and Ids([]).
+    let target_ids: Arc<[String]> = Arc::from([
+        "cp-05".to_string(),
+        "cp-01".to_string(),
+        "cp-03".to_string(),
+    ]);
+    let target_set: std::collections::HashSet<&str> =
+        ["cp-01", "cp-03", "cp-05"].into_iter().collect();
+    let cohort_union_view = json!({
+        "resourceType": "ViewDefinition",
+        "resource": "Patient",
+        "status": "active",
+        "select": [
+            {"column": [{"name": "id", "path": "id", "type": "id"}]},
+            {"unionAll": [
+                {"column": [{"name": "label", "path": "gender", "type": "string"}]},
+                {"forEach": "name", "column": [{"name": "label", "path": "family", "type": "string"}]}
+            ]}
+        ]
+    });
+
+    for (label, view, check_id_order) in [
+        ("flat", flat_patient_view(), true),
+        ("foreach", foreach_patient_view(), true),
+        ("union", cohort_union_view, false),
+    ] {
+        let full: Vec<Value> =
+            collect_rows(runner.as_ref(), &t, view.clone(), ViewFilters::default())
+                .await
+                .into_iter()
+                .filter(|row| {
+                    row.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| target_set.contains(id))
+                })
+                .collect();
+
+        let sliced = collect_rows(
+            runner.as_ref(),
+            &t,
+            view.clone(),
+            ViewFilters {
+                slice: Some(ViewSlice::Ids(Arc::clone(&target_ids))),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            canonical_multiset(sliced.clone()),
+            canonical_multiset(full),
+            "{label}: ViewSlice::Ids multiset must equal full run filtered to target IDs"
+        );
+        if check_id_order {
+            let emitted_ids: Vec<&str> = sliced
+                .iter()
+                .map(|r| r["id"].as_str().expect("id col"))
+                .collect();
+            let mut sorted_ids = emitted_ids.clone();
+            sorted_ids.sort();
+            assert_eq!(
+                emitted_ids, sorted_ids,
+                "{label}: ViewSlice::Ids rows must be in bytewise id order"
+            );
+        }
+
+        let empty_sliced = collect_rows(
+            runner.as_ref(),
+            &t,
+            view,
+            ViewFilters {
+                slice: Some(ViewSlice::Ids(Arc::from([]))),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            empty_sliced.is_empty(),
+            "{label}: ViewSlice::Ids([]) must return zero rows"
+        );
+    }
+
+    // `repeat` view over Questionnaire.
+    let rep_view = repeat_questionnaire_view();
+    let rep_full: Vec<Value> = collect_rows(
+        runner.as_ref(),
+        &t,
+        rep_view.clone(),
+        ViewFilters::default(),
+    )
+    .await
+    .into_iter()
+    .filter(|r| r.get("id").and_then(Value::as_str) == Some("q-01"))
+    .collect();
+    assert_eq!(
+        rep_full.len(),
+        2,
+        "repeat view must produce root + child item"
+    );
+    let rep_sliced = collect_rows(
+        runner.as_ref(),
+        &t,
+        rep_view.clone(),
+        ViewFilters {
+            slice: Some(ViewSlice::Ids(Arc::from(["q-01".to_string()]))),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        canonical_multiset(rep_sliced),
+        canonical_multiset(rep_full),
+        "repeat: ViewSlice::Ids multiset must equal full run filtered to target IDs"
+    );
+    let rep_empty = collect_rows(
+        runner.as_ref(),
+        &t,
+        rep_view,
+        ViewFilters {
+            slice: Some(ViewSlice::Ids(Arc::from([]))),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        rep_empty.is_empty(),
+        "repeat: ViewSlice::Ids([]) must return zero rows"
+    );
 }

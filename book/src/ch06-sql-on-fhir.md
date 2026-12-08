@@ -434,10 +434,16 @@ Prefer: peek, wait=5
 ```
 
 - **Opt-in modes**: `Prefer: peek` or `peek=auto`, `peek=prefix`, or
-  `peek=cohort` (with optional `; patients=K`, `1..=HFS_SOF_PEEK_MAX_PATIENTS`).
-  Currently ViewDefinitions and Library subjects run in prefix mode and echo
-  `peek=prefix` in `Preference-Applied`; `peek=cohort` with
-  `Prefer: handling=strict` returns `422`.
+  `peek=cohort` (with optional `; patients=K`, `1..=HFS_SOF_PEEK_MAX_PATIENTS`,
+  default `50`). ViewDefinition subjects run in prefix mode (`peek=cohort`
+  falls back to prefix, or returns `422` with `Prefer: handling=strict`). SQL
+  Query and SQL View Library subjects support both prefix and cohort modes:
+  - `peek=prefix` always runs prefix mode.
+  - `peek=cohort` runs cohort mode when available; otherwise it falls back to
+    prefix, or returns `422` when `Prefer: handling=strict` is also sent.
+  - Bare `peek` / `peek=auto` runs RowWise prefix when the query is a plain
+    single-leaf `SELECT`, otherwise cohort mode when available, otherwise
+    OneShot prefix.
 - **Adaptive slice scan (ViewDefinitions)**: instead of sorting the entire type
   by `(last_updated, id)`, peek walks resources in backend slice order in
   growing pages (`256`, `1024`, `4096`, … ×4; MongoDB caps `unionAll` pages at
@@ -448,26 +454,59 @@ Prefer: peek, wait=5
   separate statements, a peek is not a point-in-time snapshot; writes behind
   the cursor while the peek runs may not appear.
 - **SQL Query and SQL View Libraries**: both stored and inline
-  (`subjectResource`) Libraries support prefix peek under one shared wall-clock
+  (`subjectResource`) Libraries support peek under one shared wall-clock
   deadline. Peek runs an empty-slice validation pass first so SQL and compile
   errors still surface as `4xx` and output column names are known even when no
-  rows return. It then selects one of two modes using a positive-allowlist SQL
-  classifier over the subject and every interior SQL View:
-  - **RowWise**: a single plain `SELECT` over one leaf ViewDefinition with no
-    SQL Views, joins, CTEs, set operations, aggregates, windows, `DISTINCT`,
-    `ORDER BY`, `LIMIT`/`OFFSET`/`FETCH`, subqueries, or volatile calls walks
-    the leaf in adaptive id pages just like a ViewDefinition peek (so
-    `SELECT * FROM v` and `_limit=1` reads inspect only the needed prefix
+  rows return. It then selects one of three execution paths using a
+  positive-allowlist SQL classifier over the subject and every interior SQL
+  View:
+  - **RowWise prefix**: a single plain `SELECT` over one leaf ViewDefinition
+    with no SQL Views, joins, CTEs, set operations, aggregates, windows,
+    `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`/`FETCH`, subqueries, or volatile
+    calls walks the leaf in adaptive id pages just like a ViewDefinition peek
+    (so `SELECT * FROM v` and `_limit=1` reads inspect only the needed prefix
     pages).
-  - **OneShot growth ladder**: every other Library query (joins, aggregates,
-    `GROUP BY`, `DISTINCT`, `ORDER BY`, `UNION`, CTEs, SQL Views, semi-joins)
-    runs the whole plan on growing per-leaf prefix slices (`256`, `1024`,
-    `4096`, … ×4 up to `min(HFS_SOF_PEEK_MAX_RESOURCES, max_slice_page)` per
-    leaf) while rows remain below `_limit + 1`, any leaf is not exhausted, and
-    budget remains. If a later rung times out, peek returns the last completed
-    rung's rows with `stop=time` (or `0` rows with the validation columns if no
-    rung finished). Reaching `HFS_SOF_SQLQUERY_MAX_ROWS` reports `stop=rows`,
-    never `end`; on embedded backends (MongoDB, S3), a leaf exceeding
+  - **OneShot cohort**: available on SQLite, PostgreSQL, and standalone MongoDB
+    (not S3 or search-offloaded composites) when at least one leaf reads
+    `Patient` or a `Patient`-compartment resource type, and — for server-picked
+    cohorts — the caller holds an unrestricted `Patient` read/search grant
+    (otherwise the request falls back to prefix without auditing a `Patient`
+    refusal). On MongoDB, requests carrying caller `patient` or `group` filters
+    also fall back to prefix so in-process filter semantics stay unchanged.
+    - **Cohort choice**: when the caller supplies `patient` and/or `group`,
+      HFS resolves the Group members under the shared deadline (version-pinned),
+      unions them with explicit `patient` references, sorts bytewise, and caps
+      the cohort at `HFS_SOF_PEEK_MAX_PATIENTS` (truncation sets `stop=scan`
+      and `complete=?0`). Otherwise HFS picks the first `K` live `Patient` IDs
+      in bytewise order (`patients=K`, default `50`), adds `Patient` to the
+      audited `resource-type` list, and records `peek-patients-requested` on
+      the `AuditEvent`.
+    - **Per-leaf slicing**: `Patient` leaves receive the cohort IDs;
+      `Patient`-compartment leaves look up their matching resource IDs from the
+      local reference index (capped at `min(HFS_SOF_PEEK_MAX_RESOURCES,
+      max_slice_page)` per leaf); non-compartment leaves use a prefix slice
+      under a server-picked cohort (marking `joins=unaligned` on multi-relation
+      queries) or an empty slice under a caller-picked cohort. An empty caller
+      `Group` runs with empty slices on every compartment leaf so aggregates
+      still emit their empty-input row.
+    - **Execution and fallback**: cohort runs once (`max_rows = min(_limit + 1,
+      HFS_SOF_SQLQUERY_MAX_ROWS)`) with no growth ladder. If any cohort ID or
+      Group lookup times out, peek falls back to OneShot prefix with whatever
+      budget remains (`basis=prefix`, or `stop=time, rows=0` if expired).
+    - **Index lag and versioned references**: cohort ID lookups are not gated
+      on deferred search-index rebuilds; a cohort peek during an active
+      deferred rebuild may miss not-yet-indexed resources. Versioned references
+      stored as `Patient/x/_history/n` are missed by compartment lookups,
+      matching today's `patient` filter behavior.
+  - **OneShot prefix growth ladder**: every other Library query (or when cohort
+    is unavailable or explicitly bypassed with `peek=prefix`) runs the whole
+    plan on growing per-leaf prefix slices (`256`, `1024`, `4096`, … ×4 up to
+    `min(HFS_SOF_PEEK_MAX_RESOURCES, max_slice_page)` per leaf) while rows
+    remain below `_limit + 1`, any leaf is not exhausted, and budget remains.
+    If a later rung times out, peek returns the last completed rung's rows with
+    `stop=time` (or `0` rows with the validation columns if no rung finished).
+    Reaching `HFS_SOF_SQLQUERY_MAX_ROWS` reports `stop=rows`, never `end`; on
+    embedded backends (MongoDB, S3), a leaf exceeding
     `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` under peek reports `stop=scan`
     instead of `422`.
 - **Slice order by backend**:
@@ -497,33 +536,39 @@ Prefer: peek, wait=5
     classified as non-monotone and report `fidelity=estimate` whenever
     `basis != all` (`UNION ALL` stays monotone). On embedded backends
     (MongoDB, S3), a plan containing a SQL View also reports
-    `fidelity=estimate` whenever `basis != all`.
+    `fidelity=estimate` whenever `basis != all` (or on a partial cohort slice).
   - Any volatile call forces `fidelity=estimate` and `complete=?0` in every
     mode, even when every leaf is exhausted.
   - On in-process runners, FHIRPath `resolve()` operates over per-page
     resolution pools, so slicing across page boundaries can change emitted
     rows. Whenever a ViewDefinition (or any leaf ViewDefinition of a Library)
     uses `resolve()` in any expression (`path`, `forEach`, `forEachOrNull`,
-    `repeat`, or `where.path`), `X-HFS-Peek` keeps `basis` per reach (`all` or
-    `prefix`) and sets `complete=?0` (`fidelity=subset` for single
+    `repeat`, or `where.path`), `X-HFS-Peek` keeps `basis` per reach (`all`,
+    `prefix`, or `cohort`) and sets `complete=?0` (`fidelity=subset` for single
     ViewDefinitions, `fidelity=estimate` for Libraries).
 - **Buffered response and receipt**: every peek returns a buffered `200 OK`
   (unless the request, ViewDefinition, or SQL is invalid) with `Cache-Control:
-  no-store`, `Vary: Prefer`, `Preference-Applied: peek=prefix, wait=N`, and an
-  RFC 8941 `X-HFS-Peek` dictionary:
+  no-store`, `Vary: Prefer`, `Preference-Applied: peek=prefix|cohort, wait=N`,
+  and an RFC 8941 `X-HFS-Peek` dictionary:
 
 ```text
 Preference-Applied: peek=prefix, wait=5
 X-HFS-Peek: complete=?0, stop=rows, basis=prefix, fidelity=subset, rows=100, resources=256, elapsed-ms=41
 ```
 
+```text
+Preference-Applied: peek=cohort, wait=5
+X-HFS-Peek: complete=?0, stop=end, basis=cohort, fidelity=subset, patients=50, rows=84, resources=134, elapsed-ms=29
+```
+
 | Key | Values | Meaning |
 |-----|--------|---------|
-| `complete` | `?1` / `?0` | `?1` only when every leaf was read in full, no row was cut (`basis=all` and `stop=end`), and `fidelity=exact`. |
-| `stop` | `end`, `rows`, `scan`, `time` | Input exhausted, `_limit` (or `HFS_SOF_SQLQUERY_MAX_ROWS`) reached, resource/materialization cap reached, or time budget elapsed. |
-| `basis` | `all`, `prefix` | `all` when every leaf finished (`stop=end`) or was cut by `stop=rows`; else `prefix`. |
-| `fidelity` | `exact`, `subset`, `estimate` | `exact` when `basis=all`, not volatile, and no `resolve()` leaf; else `subset` when monotone, not volatile, and no `resolve()` leaf; else `estimate`. |
-| `joins` | `unaligned` *(optional)* | Emitted on multi-relation Library peeks (including self-joins and multi-use SQL Views) whenever `basis != all`. |
+| `complete` | `?1` / `?0` | Under prefix, `?1` only when `basis=all`, `stop=end`, not volatile, and no `resolve()` leaf. Under cohort, `?1` only for a caller-picked cohort that was not truncated, with no leaf capped, not volatile, no `resolve()` leaf, and `stop=end`; server-picked cohorts always report `?0`. |
+| `stop` | `end`, `rows`, `scan`, `time` | Input exhausted, `_limit` (or `HFS_SOF_SQLQUERY_MAX_ROWS`) reached, resource/cohort/materialization cap reached, or time budget elapsed. |
+| `basis` | `all`, `prefix`, `cohort` | `all` when every leaf finished (`stop=end`) or was cut by `stop=rows` in prefix mode; `cohort` when cohort-sliced; else `prefix`. |
+| `fidelity` | `exact`, `subset`, `estimate` | `exact` only in prefix mode when `basis=all`, not volatile, and no `resolve()` leaf (cohort is never `exact`); `subset` when monotone, not volatile, no `resolve()` leaf, no capped cohort leaf, and not an embedded SQL View under a partial slice; else `estimate`. |
+| `joins` | `unaligned` *(optional)* | Emitted on multi-relation Library peeks (including self-joins and multi-use SQL Views) when `basis=prefix`, or under `basis=cohort` when any leaf was capped or a non-compartment leaf was prefix-sliced. |
+| `patients` | integer *(optional)* | Actual patient cohort size `K'` used; present iff `basis=cohort`. |
 | `rows`, `resources`, `elapsed-ms` | integers | Rows returned, resources covered by completed leaf slices (live resources on SQLite/PostgreSQL/MongoDB; live + tombstone directories on S3), and server time in milliseconds. |
 
 Empty results preserve columns in CSV headers and Parquet/Arrow schemas (for
@@ -532,9 +577,11 @@ clients inspecting schema on empty types use `csv`, `parquet`, or `arrow`).
 `_format=fhir` adds `Parameters.meta.tag` `SUBSETTED` whenever `complete=?0`;
 the `Binary` envelope carries the same response headers. Inline `resource`
 inputs ignore `Prefer: peek`; `$sql-export` rejects `Prefer: peek` with `400`
-while peek is enabled. Capability discovery is advertised via an extension
-(`http://helios.software/fhir/StructureDefinition/sof-peek`) on the `sql-run`
-operation entry in `/metadata` when enabled on a slice-capable backend.
+while peek is enabled. Capability discovery is advertised via `valueCode`
+extensions (`http://helios.software/fhir/StructureDefinition/sof-peek`) on the
+`sql-run` operation entry in `/metadata`: `prefix` on every slice-capable
+backend, plus `cohort` when the backend supports cohort peeks (SQLite,
+PostgreSQL, and standalone MongoDB without offloaded search).
 
 ---
 
