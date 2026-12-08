@@ -52,7 +52,7 @@ pub mod sqlite_udfs;
 mod sqlite_native;
 
 #[cfg(feature = "postgres")]
-mod postgres_native;
+pub(crate) mod postgres_native;
 
 #[cfg(feature = "postgres")]
 pub mod postgres;

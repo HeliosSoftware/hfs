@@ -14,6 +14,7 @@ use rusqlite::{Connection, ToSql, params_from_iter};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::{BoundParam, SqlQueryError};
@@ -340,9 +341,17 @@ pub struct QueryResult {
 /// or blob too big" error instead of allocating the value.
 pub const MAX_SQL_VALUE_BYTES: i32 = 128 * 1024 * 1024;
 
+/// SQLite virtual-machine steps between two checks of the embedded engine's
+/// persistent cancellation flag.
+const PROGRESS_STEPS: i32 = 10_000;
+
 /// The in-memory SQLite engine.
 pub struct InMemorySqlEngine {
     conn: Connection,
+    /// Persistent cancellation flag checked at blocking-worker start, before
+    /// each statement/insert row, and from the SQLite progress handler so
+    /// queued or idle work stops immediately when a caller times out or drops.
+    cancelled: Arc<AtomicBool>,
 }
 
 impl InMemorySqlEngine {
@@ -356,7 +365,10 @@ impl InMemorySqlEngine {
              PRAGMA foreign_keys = OFF;",
         )?;
         conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE_BYTES)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     /// Returns an interrupt handle that can cancel a running statement from
@@ -365,8 +377,31 @@ impl InMemorySqlEngine {
         self.conn.get_interrupt_handle()
     }
 
+    /// Returns the persistent cancellation flag shared with this engine's
+    /// blocking workers and SQLite progress handler. Setting it to `true`
+    /// causes queued, idle, and in-flight operations to abort with an
+    /// interrupted error.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn check_cancelled(&self) -> Result<(), SqlQueryError> {
+        if self.is_cancelled() {
+            return Err(SqlQueryError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                Some("interrupted".to_string()),
+            )));
+        }
+        Ok(())
+    }
+
     /// Create a table with the given label and schema.
     pub fn create_table(&self, label: &str, schema: &TableSchema) -> Result<(), SqlQueryError> {
+        self.check_cancelled()?;
         validate_identifier(label)?;
         let mut columns_ddl = Vec::with_capacity(schema.columns.len());
         for col in &schema.columns {
@@ -394,12 +429,14 @@ impl InMemorySqlEngine {
     /// The view lives in this request's in-memory database and disappears
     /// with it.
     pub fn create_view(&self, label: &str, source: &str) -> Result<(), SqlQueryError> {
+        self.check_cancelled()?;
         validate_identifier(label)?;
         validate_identifier(source)?;
         self.conn.execute(
             &format!("CREATE VIEW \"{label}\" AS SELECT * FROM \"{source}\""),
             [],
         )?;
+        self.check_cancelled()?;
         // SQLite defers a view's column/table resolution to first use (the
         // same forward-reference allowance it grants triggers), so a missing
         // `source` would otherwise go unnoticed until a caller later queries
@@ -450,6 +487,7 @@ impl InMemorySqlEngine {
         tokio::task::spawn_blocking(move || {
             let handle = tokio::runtime::Handle::current();
             let mut engine = self;
+            engine.check_cancelled()?;
             let inserted = engine.insert_rows_blocking(&label, &schema, rows, max_rows, &handle)?;
             Ok((engine, inserted))
         })
@@ -472,6 +510,7 @@ impl InMemorySqlEngine {
     where
         S: Stream<Item = Result<Value, String>> + Send + ?Sized,
     {
+        self.check_cancelled()?;
         validate_identifier(label)?;
         for col in &schema.columns {
             validate_identifier(&col.name)?;
@@ -479,7 +518,11 @@ impl InMemorySqlEngine {
         if schema.columns.is_empty() {
             // Drain the stream without inserting; nothing to persist.
             let mut n = 0usize;
-            while let Some(item) = handle.block_on(rows.next()) {
+            while let Some(item) = {
+                self.check_cancelled()?;
+                handle.block_on(rows.next())
+            } {
+                self.check_cancelled()?;
                 item.map_err(SqlQueryError::SourceStream)?;
                 n += 1;
                 if n > max_rows {
@@ -500,11 +543,22 @@ impl InMemorySqlEngine {
             .join(", ");
         let insert_sql = format!("INSERT INTO \"{label}\" ({cols_quoted}) VALUES ({placeholders})");
 
+        let cancel_flag = Arc::clone(&self.cancelled);
+        self.conn.progress_handler(
+            PROGRESS_STEPS,
+            Some(move || cancel_flag.load(Ordering::Relaxed)),
+        )?;
+
         self.conn.execute("BEGIN", [])?;
         let mut inserted = 0usize;
         let result: Result<usize, SqlQueryError> = (|| {
+            self.check_cancelled()?;
             let mut stmt = self.conn.prepare(&insert_sql)?;
-            while let Some(item) = handle.block_on(rows.next()) {
+            while let Some(item) = {
+                self.check_cancelled()?;
+                handle.block_on(rows.next())
+            } {
+                self.check_cancelled()?;
                 let row = item.map_err(SqlQueryError::SourceStream)?;
                 inserted += 1;
                 if inserted > max_rows {
@@ -518,9 +572,10 @@ impl InMemorySqlEngine {
                 let param_refs: Vec<&dyn ToSql> = params.iter().map(|v| v as &dyn ToSql).collect();
                 stmt.execute(params_from_iter(param_refs))?;
             }
+            self.check_cancelled()?;
             Ok(inserted)
         })();
-        match result {
+        let outcome = match result {
             Ok(n) => {
                 self.conn.execute("COMMIT", [])?;
                 Ok(n)
@@ -529,7 +584,9 @@ impl InMemorySqlEngine {
                 let _ = self.conn.execute("ROLLBACK", []);
                 Err(e)
             }
-        }
+        };
+        let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+        outcome
     }
 
     /// Run a SELECT with named bindings and a row cap.
@@ -549,6 +606,7 @@ impl InMemorySqlEngine {
         bindings: &[BoundParam],
         max_rows: usize,
     ) -> Result<QueryResult, SqlQueryError> {
+        self.check_cancelled()?;
         let refused: Arc<OnceLock<Refusal>> = Arc::default();
         let record = Arc::clone(&refused);
         let read_only = move |ctx: AuthContext<'_>| match ctx.action {
@@ -565,12 +623,21 @@ impl InMemorySqlEngine {
                 Authorization::Deny
             }
         };
+        let cancel_flag = Arc::clone(&self.cancelled);
+        self.conn.progress_handler(
+            PROGRESS_STEPS,
+            Some(move || cancel_flag.load(Ordering::Relaxed)),
+        )?;
         // Fail closed: if the authorizer cannot be installed, run nothing.
-        self.conn.authorizer(Some(read_only))?;
+        if let Err(e) = self.conn.authorizer(Some(read_only)) {
+            let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+            return Err(e.into());
+        }
         let result = self.run_select(sql, bindings, max_rows);
         let removed = self
             .conn
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
         match refused.get() {
             Some(Refusal::Statement(keyword)) => Err(not_select(keyword)),
             Some(Refusal::Function(name)) => Err(SqlQueryError::NotSelect(format!(

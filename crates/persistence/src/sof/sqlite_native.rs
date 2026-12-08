@@ -52,8 +52,10 @@ pub(super) async fn run_sql_query(
     tenant: &TenantContext,
     query: NativeSqlQuery,
 ) -> Result<QueryResult, SqlQueryError> {
-    let deadline = Instant::now() + query.timeout;
-    let timeout_secs = query.timeout.as_secs();
+    let peek = query.peek;
+    let timeout = query.timeout;
+    let peek_deadline = peek.then(|| Instant::now() + timeout);
+    let timeout_secs = timeout.as_secs();
     let tenant_id = tenant.tenant_id().to_string();
     let stored_version = query.filters.fhir_version.map(|v| v.as_mime_param());
     let composed = compose(
@@ -65,22 +67,35 @@ pub(super) async fn run_sql_query(
             let pool = pool.clone();
             let tenant_id = tenant_id.clone();
             async move {
-                let remaining = deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|d| !d.is_zero())
-                    .ok_or_else(|| SofError::Timeout("SQL query group load timed out".into()))?;
-                load_group_documents(pool, tenant_id, stored_version, Some(remaining), refs).await
+                let group_budget = match peek_deadline {
+                    Some(deadline) => Some(
+                        deadline
+                            .checked_duration_since(Instant::now())
+                            .filter(|d| !d.is_zero())
+                            .ok_or_else(|| {
+                                SofError::Timeout("SQL query group load timed out".into())
+                            })?,
+                    ),
+                    None => Some(timeout),
+                };
+                load_group_documents(pool, tenant_id, stored_version, group_budget, refs).await
             }
         },
     )
     .await?;
-    if deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .is_none()
-    {
-        return Err(SqlQueryError::Timeout { secs: timeout_secs });
-    }
+    let exec_deadline = match peek_deadline {
+        Some(deadline) => {
+            if deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .is_none()
+            {
+                return Err(SqlQueryError::Timeout { secs: timeout_secs });
+            }
+            deadline
+        }
+        None => Instant::now() + timeout,
+    };
     let max_rows = query.max_rows;
     let composed = ComposedQuery {
         sql: wrap_peek_order(composed.sql, query.peek_order, max_rows),
@@ -92,7 +107,14 @@ pub(super) async fn run_sql_query(
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
     tokio::task::spawn_blocking(move || {
-        execute(&pool, composed, max_rows, deadline, timeout_secs, cancelled)
+        execute(
+            &pool,
+            composed,
+            max_rows,
+            exec_deadline,
+            timeout_secs,
+            cancelled,
+        )
     })
     .await
     .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?
@@ -106,7 +128,7 @@ fn wrap_peek_order(sql: String, peek_order: PeekOrder, max_rows: usize) -> Strin
                 .collect::<Vec<_>>()
                 .join(", ");
             let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
-            format!("SELECT * FROM (\n{sql}\n) AS peek_q ORDER BY {ordinals} LIMIT {limit}")
+            format!("SELECT * FROM (\n{sql}\n) AS __hfs_peek_q ORDER BY {ordinals} LIMIT {limit}")
         }
         _ => sql,
     }
@@ -404,10 +426,11 @@ mod tests {
         }
         let joined = details.join("\n");
         assert!(
-            details
-                .iter()
-                .any(|d| d.contains("SEARCH") && (d.contains("PRIMARY KEY") || d.contains("INDEX"))),
-            "expected SQLite EXPLAIN QUERY PLAN to use an index/PRIMARY KEY on resources:\n{joined}"
+            details.iter().any(|d| d.contains("SEARCH")
+                && (d.contains("PRIMARY KEY") || d.contains("sqlite_autoindex_resources_1"))
+                && d.contains("id>?")
+                && (d.contains("id<?") || d.contains("id<=?"))),
+            "expected SQLite EXPLAIN QUERY PLAN to range-scan id via the resources primary key:\n{joined}"
         );
         assert!(
             !details.iter().any(|d| d.starts_with("SCAN r")),

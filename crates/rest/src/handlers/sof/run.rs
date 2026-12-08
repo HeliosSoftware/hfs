@@ -297,12 +297,15 @@ where
         SubjectKind::ViewDefinition => {
             let peek_request = peek_result?;
             let is_peek = peek_request.is_some();
+            let raw_query_limit = query_params.limit;
             let params = merge_params(query_params, &body_params);
             let reader_idle_limit = std::time::Duration::from_secs(state.config().request_timeout);
             let resp = execute_view(
                 state,
                 params,
                 body_params,
+                body_value.as_ref(),
+                raw_query_limit,
                 tenant,
                 subject.resource,
                 &headers,
@@ -324,7 +327,7 @@ where
             let library_query = SqlQueryRunQuery {
                 format: query_params.format.clone(),
                 header: query_params.header.clone(),
-                limit: query_params.limit.map(|n| n as u32),
+                limit: query_params.limit,
             };
             // `patient`, `group` and `_since` narrow every dependency view
             // (#1701); `_limit` caps the subject's final rows, never a
@@ -468,6 +471,8 @@ async fn execute_view<S>(
     state: AppState<S>,
     params: RunQueryParams,
     body_params: ExtractedRunParams,
+    raw_body: Option<&Value>,
+    raw_query_limit: Option<usize>,
     tenant: TenantExtractor,
     view_json: Value,
     headers: &HeaderMap,
@@ -564,7 +569,12 @@ where
                     .to_string(),
             });
         }
-        let peek_limit = super::peek::validate_peek_limit(params.limit)?;
+        let raw_limit = raw_body
+            .map(super::peek::extract_raw_body_limit)
+            .transpose()?
+            .flatten()
+            .or_else(|| raw_query_limit.map(|n| n as i128));
+        let peek_limit = super::peek::validate_peek_limit_raw(raw_limit)?;
         let runner = state
             .sof_runner()
             .ok_or_else(|| RestError::NotImplemented {

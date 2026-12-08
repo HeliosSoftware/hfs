@@ -14,10 +14,10 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem,
-    SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, TableWithJoins, UnaryOperator,
-    Value, Visit, Visitor, WildcardAdditionalOptions,
+    BinaryOperator, DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query, Select,
+    SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, TableWithJoins,
+    UnaryOperator, Value, Visit, Visitor, WildcardAdditionalOptions,
 };
 use sqlparser::parser::Parser;
 
@@ -89,9 +89,13 @@ pub fn classify_query_shape_with_weights(
         return QueryShape::fallback();
     };
 
-    let volatile = has_volatile_call(query);
+    let volatile = has_volatile_call(query, dialect);
     let has_top_level_order_by = query_has_top_level_order_by(query);
-    let row_wise_label = extract_row_wise_label(query, dialect);
+    let row_wise_label = if volatile {
+        None
+    } else {
+        extract_row_wise_label(query, dialect)
+    };
     let row_wise = row_wise_label.is_some();
     let monotone = !volatile && is_monotone_query(query, dialect);
     let relation_uses = count_query_relation_uses(query, dialect, label_weights, &[]);
@@ -174,11 +178,16 @@ fn extract_row_wise_label(query: &Query, dialect: NativeDialect) -> Option<Strin
     }
     let ident = single_part_ident(name)?;
 
-    if select.projection.is_empty() || !select.projection.iter().all(is_allowlisted_select_item) {
+    if select.projection.is_empty()
+        || !select
+            .projection
+            .iter()
+            .all(|item| is_allowlisted_select_item(item, dialect))
+    {
         return None;
     }
     if let Some(selection) = &select.selection
-        && !is_allowlisted_expr(selection)
+        && !is_allowlisted_expr(selection, dialect)
     {
         return None;
     }
@@ -226,7 +235,7 @@ fn is_monotone_query(query: &Query, dialect: NativeDialect) -> bool {
         if !order_by
             .exprs
             .iter()
-            .all(|ob| is_allowlisted_expr(&ob.expr))
+            .all(|ob| is_allowlisted_expr(&ob.expr, dialect))
         {
             return false;
         }
@@ -248,23 +257,20 @@ fn is_monotone_set_expr(body: &SetExpr, dialect: NativeDialect) -> bool {
     match body {
         SetExpr::Select(select) => is_monotone_select(select, dialect),
         SetExpr::Query(inner) => is_monotone_query(inner, dialect),
+        // Only `UNION ALL` preserves the multiset strictly; deduplicating
+        // `UNION` / `UNION DISTINCT` can change which representative row wins
+        // under collations or numeric equality (e.g. 1 vs 1.0) as the slice grows.
         SetExpr::SetOperation {
             op: SetOperator::Union,
-            set_quantifier,
+            set_quantifier: SetQuantifier::All,
             left,
             right,
-        } => {
-            matches!(
-                set_quantifier,
-                SetQuantifier::None | SetQuantifier::All | SetQuantifier::Distinct
-            ) && is_monotone_set_expr(left, dialect)
-                && is_monotone_set_expr(right, dialect)
-        }
+        } => is_monotone_set_expr(left, dialect) && is_monotone_set_expr(right, dialect),
         SetExpr::Values(values) => values
             .rows
             .iter()
-            .all(|row| row.iter().all(is_allowlisted_expr)),
-        // EXCEPT, INTERSECT, INSERT, UPDATE, TABLE are not monotone.
+            .all(|row| row.iter().all(|e| is_allowlisted_expr(e, dialect))),
+        // Deduplicating UNION, EXCEPT, INTERSECT, INSERT, UPDATE, TABLE are not monotone.
         _ => false,
     }
 }
@@ -273,17 +279,21 @@ fn is_monotone_select(select: &Select, dialect: NativeDialect) -> bool {
     if !select_has_no_clauses_forbidden_in_monotone(select) {
         return false;
     }
-    // `DISTINCT` is monotone; `DISTINCT ON (...)` is not (depends on which
-    // representative row appears first).
-    match &select.distinct {
-        None | Some(Distinct::Distinct) => {}
-        Some(Distinct::On(_)) => return false,
+    // `DISTINCT` and `DISTINCT ON (...)` are deduplicating: equality can merge
+    // observably different values as the slice grows, so they report `estimate`.
+    if select.distinct.is_some() {
+        return false;
     }
-    if select.projection.is_empty() || !select.projection.iter().all(is_allowlisted_select_item) {
+    if select.projection.is_empty()
+        || !select
+            .projection
+            .iter()
+            .all(|item| is_allowlisted_select_item(item, dialect))
+    {
         return false;
     }
     if let Some(selection) = &select.selection
-        && !is_allowlisted_expr(selection)
+        && !is_allowlisted_expr(selection, dialect)
     {
         return false;
     }
@@ -305,7 +315,7 @@ fn is_monotone_table_with_joins(twj: &TableWithJoins, dialect: NativeDialect) ->
             return false;
         }
         let ok_op = match &join.join_operator {
-            JoinOperator::Inner(constraint) => is_monotone_join_constraint(constraint),
+            JoinOperator::Inner(constraint) => is_monotone_join_constraint(constraint, dialect),
             JoinOperator::CrossJoin => true,
             _ => false,
         };
@@ -316,9 +326,9 @@ fn is_monotone_table_with_joins(twj: &TableWithJoins, dialect: NativeDialect) ->
     true
 }
 
-fn is_monotone_join_constraint(constraint: &JoinConstraint) -> bool {
+fn is_monotone_join_constraint(constraint: &JoinConstraint, dialect: NativeDialect) -> bool {
     match constraint {
-        JoinConstraint::On(expr) => is_allowlisted_expr(expr),
+        JoinConstraint::On(expr) => is_allowlisted_expr(expr, dialect),
         JoinConstraint::Using(_) | JoinConstraint::Natural | JoinConstraint::None => true,
     }
 }
@@ -349,10 +359,10 @@ fn is_monotone_table_factor(factor: &TableFactor, dialect: NativeDialect) -> boo
     }
 }
 
-fn is_allowlisted_select_item(item: &SelectItem) -> bool {
+fn is_allowlisted_select_item(item: &SelectItem, dialect: NativeDialect) -> bool {
     match item {
         SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
-            is_allowlisted_expr(expr)
+            is_allowlisted_expr(expr, dialect)
         }
         SelectItem::Wildcard(opts) | SelectItem::QualifiedWildcard(_, opts) => {
             is_plain_wildcard(opts)
@@ -376,14 +386,18 @@ fn is_plain_wildcard(opts: &WildcardAdditionalOptions) -> bool {
 /// extraction operators, and explicit pure scalar functions. Rejects every
 /// subquery (`Subquery`, `Exists`, `InSubquery`, `AnyOp`, `AllOp`), aggregate,
 /// window (`OVER`), `FILTER`, `WITHIN GROUP`, `DISTINCT` function argument,
-/// volatile function, and any unrecognised AST node.
-fn is_allowlisted_expr(expr: &Expr) -> bool {
+/// volatile function/cast/typed-string, and any unrecognised AST node.
+fn is_allowlisted_expr(expr: &Expr, dialect: NativeDialect) -> bool {
     match expr {
         Expr::Identifier(ident) => !is_bare_volatile_keyword(ident),
         Expr::CompoundIdentifier(_) => true,
         Expr::Value(_) => true,
-        Expr::TypedString { .. } => true,
-        Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => is_allowlisted_expr(inner),
+        Expr::TypedString { data_type, value } => {
+            !(dialect == NativeDialect::Postgres && is_volatile_pg_typed_string(data_type, value))
+        }
+        Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => {
+            is_allowlisted_expr(inner, dialect)
+        }
         Expr::UnaryOp { op, expr } => {
             matches!(
                 op,
@@ -391,10 +405,12 @@ fn is_allowlisted_expr(expr: &Expr) -> bool {
                     | UnaryOperator::Minus
                     | UnaryOperator::Not
                     | UnaryOperator::PGBitwiseNot
-            ) && is_allowlisted_expr(expr)
+            ) && is_allowlisted_expr(expr, dialect)
         }
         Expr::BinaryOp { left, op, right } => {
-            is_allowlisted_binary_op(op) && is_allowlisted_expr(left) && is_allowlisted_expr(right)
+            is_allowlisted_binary_op(op)
+                && is_allowlisted_expr(left, dialect)
+                && is_allowlisted_expr(right, dialect)
         }
         Expr::IsNull(e)
         | Expr::IsNotNull(e)
@@ -403,20 +419,25 @@ fn is_allowlisted_expr(expr: &Expr) -> bool {
         | Expr::IsFalse(e)
         | Expr::IsNotFalse(e)
         | Expr::IsUnknown(e)
-        | Expr::IsNotUnknown(e) => is_allowlisted_expr(e),
+        | Expr::IsNotUnknown(e) => is_allowlisted_expr(e, dialect),
         Expr::IsDistinctFrom(l, r) | Expr::IsNotDistinctFrom(l, r) => {
-            is_allowlisted_expr(l) && is_allowlisted_expr(r)
+            is_allowlisted_expr(l, dialect) && is_allowlisted_expr(r, dialect)
         }
         Expr::Between {
             expr, low, high, ..
-        } => is_allowlisted_expr(expr) && is_allowlisted_expr(low) && is_allowlisted_expr(high),
+        } => {
+            is_allowlisted_expr(expr, dialect)
+                && is_allowlisted_expr(low, dialect)
+                && is_allowlisted_expr(high, dialect)
+        }
         Expr::InList { expr, list, .. } => {
-            is_allowlisted_expr(expr) && list.iter().all(is_allowlisted_expr)
+            is_allowlisted_expr(expr, dialect)
+                && list.iter().all(|e| is_allowlisted_expr(e, dialect))
         }
         Expr::Like { expr, pattern, .. }
         | Expr::ILike { expr, pattern, .. }
         | Expr::SimilarTo { expr, pattern, .. } => {
-            is_allowlisted_expr(expr) && is_allowlisted_expr(pattern)
+            is_allowlisted_expr(expr, dialect) && is_allowlisted_expr(pattern, dialect)
         }
         Expr::Case {
             operand,
@@ -424,23 +445,38 @@ fn is_allowlisted_expr(expr: &Expr) -> bool {
             results,
             else_result,
         } => {
-            operand.as_deref().is_none_or(is_allowlisted_expr)
-                && conditions.iter().all(is_allowlisted_expr)
-                && results.iter().all(is_allowlisted_expr)
-                && else_result.as_deref().is_none_or(is_allowlisted_expr)
+            operand
+                .as_deref()
+                .is_none_or(|e| is_allowlisted_expr(e, dialect))
+                && conditions.iter().all(|e| is_allowlisted_expr(e, dialect))
+                && results.iter().all(|e| is_allowlisted_expr(e, dialect))
+                && else_result
+                    .as_deref()
+                    .is_none_or(|e| is_allowlisted_expr(e, dialect))
         }
-        Expr::Cast { expr, .. } => is_allowlisted_expr(expr),
-        Expr::Extract { expr, .. } => is_allowlisted_expr(expr),
-        Expr::Position { expr, r#in } => is_allowlisted_expr(expr) && is_allowlisted_expr(r#in),
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
+            !(dialect == NativeDialect::Postgres && is_volatile_pg_datetime_cast(data_type, expr))
+                && is_allowlisted_expr(expr, dialect)
+        }
+        Expr::Extract { expr, .. } => is_allowlisted_expr(expr, dialect),
+        Expr::Position { expr, r#in } => {
+            is_allowlisted_expr(expr, dialect) && is_allowlisted_expr(r#in, dialect)
+        }
         Expr::Substring {
             expr,
             substring_from,
             substring_for,
             ..
         } => {
-            is_allowlisted_expr(expr)
-                && substring_from.as_deref().is_none_or(is_allowlisted_expr)
-                && substring_for.as_deref().is_none_or(is_allowlisted_expr)
+            is_allowlisted_expr(expr, dialect)
+                && substring_from
+                    .as_deref()
+                    .is_none_or(|e| is_allowlisted_expr(e, dialect))
+                && substring_for
+                    .as_deref()
+                    .is_none_or(|e| is_allowlisted_expr(e, dialect))
         }
         Expr::Trim {
             expr,
@@ -448,11 +484,13 @@ fn is_allowlisted_expr(expr: &Expr) -> bool {
             trim_characters,
             ..
         } => {
-            is_allowlisted_expr(expr)
-                && trim_what.as_deref().is_none_or(is_allowlisted_expr)
+            is_allowlisted_expr(expr, dialect)
+                && trim_what
+                    .as_deref()
+                    .is_none_or(|e| is_allowlisted_expr(e, dialect))
                 && trim_characters
                     .as_ref()
-                    .is_none_or(|chars| chars.iter().all(is_allowlisted_expr))
+                    .is_none_or(|chars| chars.iter().all(|e| is_allowlisted_expr(e, dialect)))
         }
         Expr::Overlay {
             expr,
@@ -460,15 +498,17 @@ fn is_allowlisted_expr(expr: &Expr) -> bool {
             overlay_from,
             overlay_for,
         } => {
-            is_allowlisted_expr(expr)
-                && is_allowlisted_expr(overlay_what)
-                && is_allowlisted_expr(overlay_from)
-                && overlay_for.as_deref().is_none_or(is_allowlisted_expr)
+            is_allowlisted_expr(expr, dialect)
+                && is_allowlisted_expr(overlay_what, dialect)
+                && is_allowlisted_expr(overlay_from, dialect)
+                && overlay_for
+                    .as_deref()
+                    .is_none_or(|e| is_allowlisted_expr(e, dialect))
         }
-        Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => is_allowlisted_expr(expr),
-        Expr::Interval(interval) => is_allowlisted_expr(&interval.value),
-        Expr::Tuple(exprs) => exprs.iter().all(is_allowlisted_expr),
-        Expr::Function(func) => is_allowlisted_pure_function(func),
+        Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => is_allowlisted_expr(expr, dialect),
+        Expr::Interval(interval) => is_allowlisted_expr(&interval.value, dialect),
+        Expr::Tuple(exprs) => exprs.iter().all(|e| is_allowlisted_expr(e, dialect)),
+        Expr::Function(func) => is_allowlisted_pure_function(func, dialect),
         // Subquery, Exists, InSubquery, AnyOp, AllOp, ArraySubquery, and any
         // other construct are rejected.
         _ => false,
@@ -516,7 +556,7 @@ fn is_allowlisted_binary_op(op: &BinaryOperator) -> bool {
     )
 }
 
-fn is_allowlisted_pure_function(func: &Function) -> bool {
+fn is_allowlisted_pure_function(func: &Function, dialect: NativeDialect) -> bool {
     if func.over.is_some()
         || func.filter.is_some()
         || !func.within_group.is_empty()
@@ -547,7 +587,7 @@ fn is_allowlisted_pure_function(func: &Function) -> bool {
                 return false;
             }
             arg_list.args.iter().all(|arg| match arg {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => is_allowlisted_expr(e),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => is_allowlisted_expr(e, dialect),
                 _ => false,
             })
         }
@@ -563,9 +603,12 @@ fn single_part_ident(name: &ObjectName) -> Option<&Ident> {
 }
 
 /// Scans the entire AST (including CTEs, subqueries, ORDER BY, HAVING, etc.)
-/// for any volatile function or bare SQL time keyword.
-fn has_volatile_call(query: &Query) -> bool {
-    struct VolatileVisitor;
+/// for any volatile function, bare SQL time keyword, or PostgreSQL volatile
+/// date/time cast or typed string.
+fn has_volatile_call(query: &Query, dialect: NativeDialect) -> bool {
+    struct VolatileVisitor {
+        dialect: NativeDialect,
+    }
     impl Visitor for VolatileVisitor {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
@@ -574,11 +617,24 @@ fn has_volatile_call(query: &Query) -> bool {
                 Expr::Identifier(ident) if is_bare_volatile_keyword(ident) => {
                     ControlFlow::Break(())
                 }
+                Expr::TypedString { data_type, value }
+                    if self.dialect == NativeDialect::Postgres
+                        && is_volatile_pg_typed_string(data_type, value) =>
+                {
+                    ControlFlow::Break(())
+                }
+                Expr::Cast {
+                    data_type, expr, ..
+                } if self.dialect == NativeDialect::Postgres
+                    && is_volatile_pg_datetime_cast(data_type, expr) =>
+                {
+                    ControlFlow::Break(())
+                }
                 _ => ControlFlow::Continue(()),
             }
         }
     }
-    query.visit(&mut VolatileVisitor).is_break()
+    query.visit(&mut VolatileVisitor { dialect }).is_break()
 }
 
 fn is_bare_volatile_keyword(ident: &Ident) -> bool {
@@ -615,11 +671,12 @@ fn is_volatile_function(func: &Function) -> bool {
         };
         return arg_count < 2;
     }
-    // SQLite date/time functions with `'now'` or missing timestring default to
-    // the current clock.
+    // SQLite date/time functions are pure only when every argument is a column
+    // reference or a non-'now' literal (no expressions, concatenations,
+    // placeholders, or missing arguments).
     if matches!(
         lower.as_str(),
-        "date" | "time" | "datetime" | "julianday" | "strftime" | "unixepoch"
+        "date" | "time" | "datetime" | "julianday" | "strftime" | "unixepoch" | "timediff"
     ) {
         return sqlite_datetime_is_volatile(&lower, &func.args);
     }
@@ -630,20 +687,77 @@ fn sqlite_datetime_is_volatile(lower: &str, args: &FunctionArguments) -> bool {
     let FunctionArguments::List(list) = args else {
         return true;
     };
-    let min_args = if lower == "strftime" { 2 } else { 1 };
+    let min_args = match lower {
+        "strftime" | "timediff" => 2,
+        _ => 1,
+    };
     if list.args.len() < min_args {
         return true;
     }
-    list.args.iter().any(|arg| match arg {
-        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => expr_is_now_literal(e),
+    !list.args.iter().all(|arg| match arg {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
+            expr_is_pure_column_or_safe_literal(e, |s| !s.trim().eq_ignore_ascii_case("now"))
+        }
         _ => false,
     })
 }
 
-fn expr_is_now_literal(expr: &Expr) -> bool {
+fn is_datetime_data_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Date
+        | DataType::Date32
+        | DataType::Time(_, _)
+        | DataType::Datetime(_)
+        | DataType::Datetime64(_, _)
+        | DataType::Timestamp(_, _) => true,
+        DataType::Custom(name, _) => name.0.last().is_some_and(|ident| {
+            matches!(
+                ident.value.to_ascii_lowercase().as_str(),
+                "date" | "time" | "timetz" | "timestamp" | "timestamptz" | "datetime" | "abstime"
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn is_pg_volatile_datetime_word(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "now" | "today" | "tomorrow" | "yesterday"
+    )
+}
+
+fn is_volatile_pg_typed_string(data_type: &DataType, value: &str) -> bool {
+    is_datetime_data_type(data_type) && is_pg_volatile_datetime_word(value)
+}
+
+fn is_volatile_pg_datetime_cast(data_type: &DataType, expr: &Expr) -> bool {
+    is_datetime_data_type(data_type)
+        && !expr_is_pure_column_or_safe_literal(expr, |s| !is_pg_volatile_datetime_word(s))
+}
+
+/// True iff `expr` (after unwrapping parentheses) is a non-volatile column
+/// reference or a literal whose string value satisfies `allow_string`.
+/// Placeholders, concatenations, function calls, and other computed expressions
+/// return `false`.
+fn expr_is_pure_column_or_safe_literal(expr: &Expr, allow_string: impl Fn(&str) -> bool) -> bool {
     match expr {
-        Expr::Nested(inner) => expr_is_now_literal(inner),
-        Expr::Value(Value::SingleQuotedString(s)) => s.trim().eq_ignore_ascii_case("now"),
+        Expr::Nested(inner) => expr_is_pure_column_or_safe_literal(inner, allow_string),
+        Expr::Identifier(ident) => !is_bare_volatile_keyword(ident),
+        Expr::CompoundIdentifier(_) => true,
+        Expr::Value(val) => match val {
+            Value::Number(_, _) | Value::Boolean(_) | Value::Null => true,
+            Value::SingleQuotedString(s)
+            | Value::DoubleQuotedString(s)
+            | Value::EscapedStringLiteral(s)
+            | Value::UnicodeStringLiteral(s)
+            | Value::NationalStringLiteral(s)
+            | Value::SingleQuotedRawStringLiteral(s)
+            | Value::DoubleQuotedRawStringLiteral(s) => allow_string(s),
+            Value::DollarQuotedString(dq) => allow_string(&dq.value),
+            // Placeholders (`:when`), byte/hex literals, etc. cannot be proven static.
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -672,7 +786,52 @@ fn count_query_relation_uses(
         }
         frames.push(frame);
     }
-    count_set_expr_relation_uses(&query.body, dialect, label_weights, &frames)
+    let mut total = count_set_expr_relation_uses(&query.body, dialect, label_weights, &frames);
+    if let Some(order_by) = &query.order_by {
+        for ob in &order_by.exprs {
+            total = total.saturating_add(count_expr_subquery_uses(
+                &ob.expr,
+                dialect,
+                label_weights,
+                &frames,
+            ));
+        }
+    }
+    if let Some(limit) = &query.limit {
+        total = total.saturating_add(count_expr_subquery_uses(
+            limit,
+            dialect,
+            label_weights,
+            &frames,
+        ));
+    }
+    for expr in &query.limit_by {
+        total = total.saturating_add(count_expr_subquery_uses(
+            expr,
+            dialect,
+            label_weights,
+            &frames,
+        ));
+    }
+    if let Some(offset) = &query.offset {
+        total = total.saturating_add(count_expr_subquery_uses(
+            &offset.value,
+            dialect,
+            label_weights,
+            &frames,
+        ));
+    }
+    if let Some(fetch) = &query.fetch
+        && let Some(quantity) = &fetch.quantity
+    {
+        total = total.saturating_add(count_expr_subquery_uses(
+            quantity,
+            dialect,
+            label_weights,
+            &frames,
+        ));
+    }
+    total
 }
 
 fn count_set_expr_relation_uses(
@@ -692,9 +851,16 @@ fn count_set_expr_relation_uses(
                     frames,
                 ));
             }
-            // Also count external relations referenced inside subqueries in
-            // projection / WHERE / HAVING so semi-joins / scalar subqueries
-            // over another relation count as multi-relation too.
+            if let Some(Distinct::On(exprs)) = &select.distinct {
+                for expr in exprs {
+                    total = total.saturating_add(count_expr_subquery_uses(
+                        expr,
+                        dialect,
+                        label_weights,
+                        frames,
+                    ));
+                }
+            }
             for item in &select.projection {
                 match item {
                     SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
@@ -716,9 +882,35 @@ fn count_set_expr_relation_uses(
                     frames,
                 ));
             }
+            if let Some(pre) = &select.prewhere {
+                total = total.saturating_add(count_expr_subquery_uses(
+                    pre,
+                    dialect,
+                    label_weights,
+                    frames,
+                ));
+            }
+            if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
+                for expr in exprs {
+                    total = total.saturating_add(count_expr_subquery_uses(
+                        expr,
+                        dialect,
+                        label_weights,
+                        frames,
+                    ));
+                }
+            }
             if let Some(hav) = &select.having {
                 total = total.saturating_add(count_expr_subquery_uses(
                     hav,
+                    dialect,
+                    label_weights,
+                    frames,
+                ));
+            }
+            if let Some(qual) = &select.qualify {
+                total = total.saturating_add(count_expr_subquery_uses(
+                    qual,
                     dialect,
                     label_weights,
                     frames,
@@ -732,6 +924,16 @@ fn count_set_expr_relation_uses(
                 count_set_expr_relation_uses(right, dialect, label_weights, frames),
             )
         }
+        SetExpr::Values(values) => values.rows.iter().fold(0usize, |acc, row| {
+            row.iter().fold(acc, |acc, expr| {
+                acc.saturating_add(count_expr_subquery_uses(
+                    expr,
+                    dialect,
+                    label_weights,
+                    frames,
+                ))
+            })
+        }),
         _ => 0,
     }
 }
@@ -750,14 +952,60 @@ fn count_twj_relation_uses(
             label_weights,
             frames,
         ));
-        if let JoinOperator::Inner(JoinConstraint::On(e))
-        | JoinOperator::LeftOuter(JoinConstraint::On(e))
-        | JoinOperator::RightOuter(JoinConstraint::On(e))
-        | JoinOperator::FullOuter(JoinConstraint::On(e)) = &join.join_operator
-        {
+        let constraint = match &join.join_operator {
+            JoinOperator::Inner(c)
+            | JoinOperator::LeftOuter(c)
+            | JoinOperator::RightOuter(c)
+            | JoinOperator::FullOuter(c)
+            | JoinOperator::Semi(c)
+            | JoinOperator::LeftSemi(c)
+            | JoinOperator::RightSemi(c)
+            | JoinOperator::Anti(c)
+            | JoinOperator::LeftAnti(c)
+            | JoinOperator::RightAnti(c) => Some(c),
+            JoinOperator::AsOf {
+                match_condition,
+                constraint,
+            } => {
+                total = total.saturating_add(count_expr_subquery_uses(
+                    match_condition,
+                    dialect,
+                    label_weights,
+                    frames,
+                ));
+                Some(constraint)
+            }
+            JoinOperator::CrossJoin | JoinOperator::CrossApply | JoinOperator::OuterApply => None,
+        };
+        if let Some(JoinConstraint::On(e)) = constraint {
             total =
                 total.saturating_add(count_expr_subquery_uses(e, dialect, label_weights, frames));
         }
+    }
+    total
+}
+
+fn count_function_arg_uses(
+    arg: &FunctionArg,
+    dialect: NativeDialect,
+    label_weights: &HashMap<String, usize>,
+    frames: &[HashMap<String, usize>],
+) -> usize {
+    let mut total = 0usize;
+    let arg_expr = match arg {
+        FunctionArg::Unnamed(ae) | FunctionArg::Named { arg: ae, .. } => ae,
+        FunctionArg::ExprNamed { name, arg: ae, .. } => {
+            total = total.saturating_add(count_expr_subquery_uses(
+                name,
+                dialect,
+                label_weights,
+                frames,
+            ));
+            ae
+        }
+    };
+    if let FunctionArgExpr::Expr(e) = arg_expr {
+        total = total.saturating_add(count_expr_subquery_uses(e, dialect, label_weights, frames));
     }
     total
 }
@@ -783,12 +1031,35 @@ fn count_table_factor_uses(
             }
             label_weights.get(&key).copied().unwrap_or(1)
         }
+        TableFactor::Table {
+            args: Some(tf_args),
+            ..
+        } => tf_args.args.iter().fold(0usize, |acc, arg| {
+            acc.saturating_add(count_function_arg_uses(arg, dialect, label_weights, frames))
+        }),
         TableFactor::Derived { subquery, .. } => {
             count_query_relation_uses(subquery, dialect, label_weights, frames)
         }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => count_twj_relation_uses(table_with_joins, dialect, label_weights, frames),
+        TableFactor::TableFunction { expr, .. } => {
+            count_expr_subquery_uses(expr, dialect, label_weights, frames)
+        }
+        TableFactor::Function { args, .. } => args.iter().fold(0usize, |acc, arg| {
+            acc.saturating_add(count_function_arg_uses(arg, dialect, label_weights, frames))
+        }),
+        TableFactor::UNNEST { array_exprs, .. } => array_exprs.iter().fold(0usize, |acc, expr| {
+            acc.saturating_add(count_expr_subquery_uses(
+                expr,
+                dialect,
+                label_weights,
+                frames,
+            ))
+        }),
+        TableFactor::JsonTable { json_expr, .. } => {
+            count_expr_subquery_uses(json_expr, dialect, label_weights, frames)
+        }
         _ => 0,
     }
 }
@@ -1236,9 +1507,7 @@ mod tests {
                 false,
             ),
             ("SELECT * FROM pts CROSS JOIN obs", 2, false),
-            ("SELECT DISTINCT gender FROM pts", 1, false),
             ("SELECT id FROM pts UNION ALL SELECT id FROM obs", 2, false),
-            ("SELECT id FROM pts UNION SELECT id FROM obs", 2, false),
             (
                 "WITH f AS (SELECT id FROM pts WHERE gender = 'female') SELECT * FROM f",
                 1,
@@ -1304,7 +1573,10 @@ mod tests {
             "SELECT gender FROM pts GROUP BY gender HAVING count(*) > 1",
         ];
         let other_non_monotone = [
+            "SELECT DISTINCT gender FROM pts",
             "SELECT DISTINCT ON (gender) id, gender FROM pts",
+            "SELECT id FROM pts UNION SELECT id FROM obs",
+            "SELECT id FROM pts UNION DISTINCT SELECT id FROM obs",
             "SELECT * FROM pts WHERE NOT (id IN (SELECT subject_id FROM obs))",
             "SELECT * FROM pts WHERE id IN (SELECT subject_id FROM obs)",
             "SELECT * FROM pts WHERE EXISTS (SELECT 1 FROM obs WHERE obs.subject_id = pts.id)",
@@ -1348,6 +1620,10 @@ mod tests {
             "SELECT id, changes() FROM pts",
             "SELECT id, last_insert_rowid() FROM pts",
             "SELECT id, datetime('now') FROM pts",
+            "SELECT id, datetime('n'||'ow') FROM pts",
+            "SELECT id, datetime(:when) FROM pts",
+            "SELECT id, timediff('now', birth_date) FROM pts",
+            "SELECT id, timediff(birth_date) FROM pts",
             "SELECT id, date('now', '-1 day') FROM pts",
             "SELECT id, date() FROM pts",
             "SELECT id, time() FROM pts",
@@ -1382,6 +1658,34 @@ mod tests {
                 assert!(s.volatile, "{dialect:?} `{sql}` must be volatile");
             }
         }
+
+        // PostgreSQL volatile date/time casts and typed strings (R2).
+        for sql in [
+            "SELECT id, 'now'::timestamptz FROM pts",
+            "SELECT id, TIMESTAMP 'now' FROM pts",
+            "SELECT id, DATE 'today' FROM pts",
+            "SELECT id, CAST('tomorrow' AS date) FROM pts",
+            "SELECT id, CAST('yesterday' AS timestamptz) FROM pts",
+            "SELECT id, ('n'||'ow')::timestamptz FROM pts",
+            "SELECT id, CAST(:when AS date) FROM pts",
+        ] {
+            let s = classify_query_shape(sql, NativeDialect::Postgres);
+            assert!(!s.row_wise, "PG `{sql}` must not be row_wise");
+            assert!(!s.monotone, "PG `{sql}` must not be monotone");
+            assert!(s.volatile, "PG `{sql}` must be volatile");
+        }
+
+        // Positive controls: static PG date/time casts and column casts stay pure.
+        for sql in [
+            "SELECT id, DATE '2020-01-01' FROM pts",
+            "SELECT id, CAST(birth_date AS date) FROM pts",
+            "SELECT id, birth_date::date FROM pts",
+        ] {
+            let s = classify_query_shape(sql, NativeDialect::Postgres);
+            assert!(s.row_wise, "PG `{sql}` should stay row_wise");
+            assert!(s.monotone, "PG `{sql}` should stay monotone");
+            assert!(!s.volatile, "PG `{sql}` should not be volatile");
+        }
     }
 
     #[test]
@@ -1407,7 +1711,7 @@ mod tests {
     fn weighted_relation_uses_handles_self_joins_terminology_and_sql_views() {
         let mut weights = HashMap::new();
         weights.insert("pts".to_string(), 1);
-        weights.insert("vs".to_string(), 0); // terminology table
+        weights.insert("vs".to_string(), 1); // terminology table counts as 1 use (R9)
         weights.insert("sv_one".to_string(), 1); // SQL View over 1 leaf
         weights.insert("sv_two".to_string(), 2); // SQL View over 2 leaves
 
@@ -1423,7 +1727,7 @@ mod tests {
             NativeDialect::Sqlite,
             &weights,
         );
-        assert_eq!(with_term.relation_uses, 1);
+        assert_eq!(with_term.relation_uses, 2);
 
         let sv_plus_leaf = classify_query_shape_with_weights(
             "SELECT * FROM sv_one JOIN pts ON sv_one.id = pts.id",
@@ -1438,5 +1742,72 @@ mod tests {
             &weights,
         );
         assert_eq!(sv_two_only.relation_uses, 2);
+
+        // R9: subqueries in ORDER BY, GROUP BY, HAVING, QUALIFY, LIMIT, OFFSET,
+        // FETCH, JOIN ON, and table-function args.
+        for (sql, dialect) in [
+            (
+                "SELECT id FROM pts ORDER BY (SELECT count(*) FROM obs)",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT id FROM pts GROUP BY id, (SELECT count(*) FROM obs)",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT id FROM pts GROUP BY id HAVING count(*) > (SELECT count(*) FROM obs)",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT id FROM pts QUALIFY row_number() OVER () <= (SELECT count(*) FROM obs)",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT id FROM pts LIMIT (SELECT count(*) FROM obs)",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT id FROM pts OFFSET (SELECT count(*) FROM obs)",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT p.id FROM pts p INNER JOIN pts q ON p.id = q.id AND EXISTS (SELECT 1 FROM obs)",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM pts, json_each((SELECT max(code) FROM obs))",
+                NativeDialect::Sqlite,
+            ),
+        ] {
+            let s = classify_query_shape_with_weights(sql, dialect, &weights);
+            assert!(
+                s.relation_uses >= 2,
+                "expected >= 2 relation uses for `{sql}` ({dialect:?}), got {}",
+                s.relation_uses
+            );
+        }
+
+        // Also verify `Query.fetch.quantity` subquery counting directly on the AST
+        // (sqlparser 0.54 restricts `FETCH` syntax to literal values, while the AST
+        // field holds an arbitrary `Expr`).
+        let mut parsed = Parser::parse_sql(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            "SELECT id FROM pts FETCH FIRST 1 ROWS ONLY",
+        )
+        .expect("parse fetch");
+        let sub = Parser::parse_sql(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            "SELECT count(*) FROM obs",
+        )
+        .expect("parse subquery");
+        if let (Statement::Query(q), Statement::Query(sq)) = (&mut parsed[0], &sub[0]) {
+            q.fetch.as_mut().expect("fetch").quantity = Some(Expr::Subquery(sq.clone()));
+            assert_eq!(
+                count_query_relation_uses(q, NativeDialect::Postgres, &weights, &[]),
+                2
+            );
+        } else {
+            panic!("expected Query statements");
+        }
     }
 }

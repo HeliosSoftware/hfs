@@ -87,7 +87,7 @@ pub struct SqlQueryRunQuery {
     /// Per SoF v2 PR #353 this is a soft cap on the final result set; rows
     /// past the limit are dropped silently (not an error).
     #[serde(rename = "_limit")]
-    pub limit: Option<u32>,
+    pub limit: Option<usize>,
 }
 
 /// Executes a `$sql-run` whose subject is a SQLQuery or SQLView Library.
@@ -209,9 +209,102 @@ where
         max_depends_on: super::input_limits::max_depends_on(max_vds),
         max_nodes: max_vds,
     };
-    let plan = super::graph::build_plan(&fetcher, &inline_views, subject_node)
-        .await
-        .map_err(super::graph::errors_to_rest_error)?;
+    let peek_deadline = peek_result.as_ref().ok().and_then(Option::as_ref).map(|p| {
+        request_entry
+            + std::time::Duration::from_secs(p.effective_wait_secs)
+                .saturating_sub(super::peek::FORMAT_RESERVE)
+    });
+
+    // Under peek, bound Phase 1 graph build (dependency resolution,
+    // terminology/ValueSet fetches) by the shared request-entry deadline.
+    let plan_opt = if let Some(deadline) = peek_deadline {
+        if let Some(rem) = super::peek::remaining_until(deadline) {
+            match tokio::time::timeout(
+                rem,
+                super::graph::build_plan(&fetcher, &inline_views, subject_node),
+            )
+            .await
+            {
+                Ok(res) => Some(res.map_err(super::graph::errors_to_rest_error)?),
+                Err(_elapsed) => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        Some(
+            super::graph::build_plan(&fetcher, &inline_views, subject_node)
+                .await
+                .map_err(super::graph::errors_to_rest_error)?,
+        )
+    };
+
+    let Some(plan) = plan_opt else {
+        let peek = peek_result
+            .expect("peek_result is Ok when peek_deadline is Some")
+            .expect("peek_result is Some when peek_deadline is Some");
+        let peek_audit = peek.audit_details();
+        super::authz::authorize_reads(
+            &state,
+            tenant.context(),
+            principal,
+            "$sql-run",
+            super::authz::AuditedSubject::from(&subject),
+            &[],
+            std::iter::empty::<&str>(),
+            Some(&peek_audit),
+        )
+        .await?;
+        if peek.mode == super::peek::PeekMode::Cohort && peek.strict {
+            return Err(RestError::UnprocessableEntity {
+                message: "Prefer: peek=cohort is not supported on this server with handling=strict"
+                    .to_string(),
+            });
+        }
+        let include_header = params
+            .header
+            .or_else(|| parse_header_str(query.header.as_deref()))
+            .unwrap_or(true);
+        if !matches!(format.as_str(), "fhir" | "application/fhir+json")
+            && parse_content_type(&format, include_header).is_none()
+        {
+            return Err(RestError::BadRequest {
+                message: format!(
+                    "unsupported _format value '{format}'; supported: csv, json, ndjson, parquet, arrow, fhir"
+                ),
+            });
+        }
+        let raw_limit =
+            super::peek::extract_raw_body_limit(&body)?.or_else(|| query.limit.map(|n| n as i128));
+        let _ = super::peek::validate_peek_limit_raw(raw_limit)?;
+        let elapsed_ms = u64::try_from(request_entry.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let receipt = super::peek::PeekReceipt::compute_library(super::peek::LibraryReceiptInput {
+            all_leaves_whole: false,
+            stop: super::peek::StopReason::Time,
+            monotone: false,
+            volatile: false,
+            uses_resolve: false,
+            embedded_sql_view: false,
+            multi_relation: false,
+            applied_mode: super::peek::AppliedPeekMode::Prefix,
+            rows: 0,
+            resources: 0,
+            elapsed_ms,
+            effective_wait_secs: peek.effective_wait_secs,
+        });
+        receipt.log();
+        let empty = QueryResult {
+            columns: Vec::new(),
+            column_types: Vec::new(),
+            rows: Vec::new(),
+        };
+        let wrap_in_binary = wants_fhir_binary(&format, headers);
+        let (content_type, rendered) =
+            render_output(&format, include_header, &empty, wrap_in_binary, &[], true)?;
+        let mut response = build_response(content_type, rendered);
+        receipt.apply_headers(response.headers_mut());
+        return Ok(response);
+    };
 
     super::graph::check_max_nodes(&plan, max_vds)?;
 
@@ -272,8 +365,9 @@ where
                 ),
             });
         }
-        let caller_limit = params.limit.or(query.limit).map(|n| n as usize);
-        let peek_limit = super::peek::validate_peek_limit(caller_limit)?;
+        let raw_limit =
+            super::peek::extract_raw_body_limit(&body)?.or_else(|| query.limit.map(|n| n as i128));
+        let peek_limit = super::peek::validate_peek_limit_raw(raw_limit)?;
         let config = super::peek::LibraryPeekConfig {
             limit: peek_limit,
             config_max_rows: state.config().sof_sqlquery_max_rows,
@@ -332,8 +426,7 @@ where
             // final result set, AFTER SQL evaluation (including any in-query LIMIT).
             // Body wins over URL on conflict. Truncating to fewer rows than the cap
             // is not an error per the PR's wording.
-            if let Some(user_limit) = params.limit.or(query.limit) {
-                let cap = user_limit as usize;
+            if let Some(cap) = params.limit.map(|n| n as usize).or(query.limit) {
                 if result.rows.len() > cap {
                     result.rows.truncate(cap);
                 }

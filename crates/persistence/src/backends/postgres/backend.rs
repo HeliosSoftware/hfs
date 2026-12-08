@@ -1954,6 +1954,19 @@ impl PostgresBackend {
         self.pool.clone()
     }
 
+    /// Runs `EXPLAIN (FORMAT JSON)` on the composed and peek-wrapped native
+    /// SQL query statement with its bound parameters.
+    #[doc(hidden)]
+    pub async fn explain_sql_query(
+        &self,
+        fhir_version: FhirVersion,
+        tenant: &crate::tenant::TenantContext,
+        query: crate::core::sof_runner::NativeSqlQuery,
+    ) -> Result<serde_json::Value, helios_sof::sqlquery::SqlQueryError> {
+        crate::sof::postgres_native::explain_sql_query(&self.pool, fhir_version, tenant, query)
+            .await
+    }
+
     /// A point-in-time snapshot of the connection pool: the configured ceiling
     /// (`max_size`), the connections currently open (`size`), the open ones
     /// that are idle (`available`) and the callers parked waiting for one

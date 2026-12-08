@@ -91,13 +91,13 @@ fn quoted(name: &str) -> Result<String, SqlQueryError> {
 /// How a failure to compile or prepare a dependency view is reported: a view
 /// the backend cannot run is the Library's problem (`422`), not a server
 /// fault.
-fn view_error(display: &str, error: SofError, timeout_secs: u64) -> SqlQueryError {
+fn view_error(display: &str, error: SofError, peek: bool, timeout_secs: u64) -> SqlQueryError {
     match error {
         SofError::Uncompilable { .. } | SofError::InvalidViewDefinition(_) => {
             SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {error}"))
         }
         SofError::Unavailable(message) => SqlQueryError::SourceUnavailable(message),
-        SofError::Timeout(_) => SqlQueryError::Timeout { secs: timeout_secs },
+        SofError::Timeout(_) if peek => SqlQueryError::Timeout { secs: timeout_secs },
         other => SqlQueryError::SourceStream(format!("dependency view '{display}': {other}")),
     }
 }
@@ -279,6 +279,7 @@ struct Composer<'a> {
     fhir_version: FhirVersion,
     tenant_id: &'a str,
     filters: ViewFilters,
+    peek: bool,
     timeout_secs: u64,
     ctes: Vec<String>,
     params: Vec<NativeParam>,
@@ -317,7 +318,7 @@ impl Composer<'_> {
             load_groups,
         )
         .await
-        .map_err(|e| view_error(display, e, self.timeout_secs))?;
+        .map_err(|e| view_error(display, e, self.peek, self.timeout_secs))?;
         let Some(prepared) = prepared else {
             self.ctes.push(format!(
                 "{node} AS ({})",
@@ -511,6 +512,7 @@ where
             limit: None,
             ..query.filters.clone()
         },
+        peek: query.peek,
         timeout_secs: query.timeout.as_secs(),
         ctes: Vec::new(),
         params: Vec::new(),

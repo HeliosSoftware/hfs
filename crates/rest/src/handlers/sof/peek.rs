@@ -271,9 +271,55 @@ pub fn has_peek_preference(headers: &HeaderMap) -> bool {
 
 /// Validates and defaults `_limit` under `Prefer: peek` (`1..=1000`, default `100`).
 pub fn validate_peek_limit(limit: Option<usize>) -> Result<usize, RestError> {
+    validate_peek_limit_raw(limit.map(|n| n as i128))
+}
+
+/// Extracts the raw `_limit` value from a FHIR `Parameters` body (if any)
+/// before any integer narrowing or defaulting, for strict peek validation.
+pub fn extract_raw_body_limit(body: &Value) -> Result<Option<i128>, RestError> {
+    if body.get("resourceType").and_then(Value::as_str) != Some("Parameters") {
+        return Ok(None);
+    }
+    let Some(entries) = body.get("parameter").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    for p in entries {
+        if p.get("name").and_then(Value::as_str) != Some("_limit") {
+            continue;
+        }
+        let val = p
+            .get("valueInteger")
+            .or_else(|| p.get("valuePositiveInt"))
+            .or_else(|| p.get("valueUnsignedInt"));
+        let Some(val) = val else {
+            return Err(RestError::BadRequest {
+                message: format!(
+                    "_limit must be an integer between 1 and {PEEK_MAX_LIMIT} under Prefer: peek"
+                ),
+            });
+        };
+        if let Some(n) = val.as_i64() {
+            return Ok(Some(i128::from(n)));
+        }
+        if let Some(n) = val.as_u64() {
+            return Ok(Some(i128::from(n)));
+        }
+        return Err(RestError::BadRequest {
+            message: format!(
+                "_limit value {val} is out of range under Prefer: peek; must be between 1 and {PEEK_MAX_LIMIT}"
+            ),
+        });
+    }
+    Ok(None)
+}
+
+/// Validates and defaults a raw caller `_limit` under `Prefer: peek`
+/// (`1..=1000`, default `100`), rejecting negative, zero, and out-of-range
+/// values (including values exceeding `u32::MAX`) before any integer narrowing.
+pub fn validate_peek_limit_raw(limit: Option<i128>) -> Result<usize, RestError> {
     match limit {
         None => Ok(PEEK_DEFAULT_LIMIT),
-        Some(n) if (1..=PEEK_MAX_LIMIT).contains(&n) => Ok(n),
+        Some(n) if (1..=PEEK_MAX_LIMIT as i128).contains(&n) => Ok(n as usize),
         Some(n) => Err(RestError::BadRequest {
             message: format!(
                 "_limit value {n} is out of range under Prefer: peek; must be between 1 and {PEEK_MAX_LIMIT}"
@@ -398,6 +444,10 @@ pub struct LibraryReceiptInput {
     pub volatile: bool,
     /// True iff any leaf ViewDefinition uses `resolve()`.
     pub uses_resolve: bool,
+    /// True iff the plan contains a `SqlView` node running on the embedded
+    /// SQLite engine, where materialized SQL View column types depend on the
+    /// slice (forces `fidelity=estimate` whenever `basis != all`).
+    pub embedded_sql_view: bool,
     /// True iff the plan's SQL reads two or more relation uses.
     pub multi_relation: bool,
     /// Applied peek strategy for `Preference-Applied`.
@@ -478,7 +528,8 @@ impl PeekReceipt {
     /// Computes the receipt for a SQL Query / SQL View Library peek:
     /// - `basis=all` iff every leaf is whole AND `stop ∈ {End, Rows}`; else `prefix`.
     /// - `fidelity=exact` iff `basis=all`, `!volatile`, and `!uses_resolve`;
-    ///   else `subset` iff `monotone`, `!volatile`, and `!uses_resolve`;
+    ///   else `subset` iff `monotone`, `!volatile`, `!uses_resolve`, and not an
+    ///   embedded `SqlView` under a partial slice;
     ///   else `estimate`.
     /// - `complete=?1` iff `basis=all`, `stop=end`, `!volatile`, and `!uses_resolve`.
     /// - `joins=unaligned` whenever `basis != all` and `multi_relation`.
@@ -489,7 +540,11 @@ impl PeekReceipt {
         };
         let fidelity = if basis == PeekBasis::All && !input.volatile && !input.uses_resolve {
             PeekFidelity::Exact
-        } else if input.monotone && !input.volatile && !input.uses_resolve {
+        } else if input.monotone
+            && !input.volatile
+            && !input.uses_resolve
+            && !(basis != PeekBasis::All && input.embedded_sql_view)
+        {
             PeekFidelity::Subset
         } else {
             PeekFidelity::Estimate
@@ -527,29 +582,20 @@ impl PeekReceipt {
     /// Serializes this receipt as an RFC 8941 Structured Fields Dictionary for
     /// the `X-HFS-Peek` response header.
     pub fn to_rfc8941(&self) -> String {
-        match self.joins {
-            Some(joins) => format!(
-                "complete={}, stop={}, basis={}, fidelity={}, joins={}, rows={}, resources={}, elapsed-ms={}",
-                if self.complete { "?1" } else { "?0" },
-                self.stop.as_str(),
-                self.basis.as_str(),
-                self.fidelity.as_str(),
-                joins.as_str(),
-                self.rows,
-                self.resources,
-                self.elapsed_ms,
-            ),
-            None => format!(
-                "complete={}, stop={}, basis={}, fidelity={}, rows={}, resources={}, elapsed-ms={}",
-                if self.complete { "?1" } else { "?0" },
-                self.stop.as_str(),
-                self.basis.as_str(),
-                self.fidelity.as_str(),
-                self.rows,
-                self.resources,
-                self.elapsed_ms,
-            ),
-        }
+        let joins = self
+            .joins
+            .map(|j| format!(", joins={}", j.as_str()))
+            .unwrap_or_default();
+        format!(
+            "complete={}, stop={}, basis={}, fidelity={}{joins}, rows={}, resources={}, elapsed-ms={}",
+            if self.complete { "?1" } else { "?0" },
+            self.stop.as_str(),
+            self.basis.as_str(),
+            self.fidelity.as_str(),
+            self.rows,
+            self.resources,
+            self.elapsed_ms,
+        )
     }
 
     /// Value for the `Preference-Applied` response header.
@@ -609,11 +655,14 @@ const VALIDATION_MIN_BUDGET: Duration = Duration::from_millis(250);
 /// views using `resolve()` therefore keep `basis` per reach while reporting
 /// `complete=?0` and `fidelity=subset`.
 pub fn view_uses_resolve(view: &Value) -> bool {
-    /// `resolve` followed by optional whitespace and `(`: FHIRPath allows
-    /// whitespace between a function name and its argument list.
+    /// `resolve` (with optional FHIRPath backtick quoting) followed by optional
+    /// whitespace and `(`: FHIRPath allows whitespace between a function name
+    /// and its argument list, and backticks around identifiers.
     fn calls_resolve(s: &str) -> bool {
-        s.match_indices("resolve")
-            .any(|(i, m)| s[i + m.len()..].trim_start().starts_with('('))
+        let stripped = s.replace('`', "");
+        stripped
+            .match_indices("resolve")
+            .any(|(i, m)| stripped[i + m.len()..].trim_start().starts_with('('))
     }
 
     fn value_contains_resolve(v: &Value) -> bool {
@@ -859,7 +908,7 @@ pub async fn run_prefix_peek(
     }
 }
 
-fn remaining_until(deadline: Instant) -> Option<Duration> {
+pub(super) fn remaining_until(deadline: Instant) -> Option<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
@@ -877,6 +926,7 @@ pub(crate) struct LibraryPlanShape {
     pub monotone: bool,
     pub volatile: bool,
     pub uses_resolve: bool,
+    pub has_sql_view: bool,
     pub multi_relation: bool,
     pub has_top_level_order_by: bool,
 }
@@ -926,7 +976,7 @@ pub(crate) fn classify_library_plan(
                 }
             }
             PlanNode::Terminology { internal_name, .. } => {
-                node_weights.insert(internal_name.clone(), 0);
+                node_weights.insert(internal_name.clone(), 1);
             }
             PlanNode::SqlView {
                 internal_name,
@@ -981,6 +1031,7 @@ pub(crate) fn classify_library_plan(
         monotone: all_monotone,
         volatile: any_volatile,
         uses_resolve,
+        has_sql_view,
         multi_relation: subject.relation_uses >= 2,
         has_top_level_order_by: subject.has_top_level_order_by,
     }
@@ -1079,6 +1130,8 @@ pub(crate) async fn run_library_prefix_peek(
         })
         .collect();
 
+    let embedded_sql_view = shape.has_sql_view && runner.native_sql_dialect().is_none();
+
     let finish = |result: QueryResult,
                   schemas_in_order: Vec<TableSchema>,
                   stop: StopReason,
@@ -1091,6 +1144,7 @@ pub(crate) async fn run_library_prefix_peek(
             monotone: shape.monotone,
             volatile: shape.volatile,
             uses_resolve: shape.uses_resolve,
+            embedded_sql_view,
             multi_relation: shape.multi_relation,
             applied_mode: AppliedPeekMode::Prefix,
             rows: result.rows.len(),
@@ -1198,12 +1252,10 @@ pub(crate) async fn run_library_prefix_peek(
     if shape.row_wise && leaves.len() == 1 {
         let leaf = &leaves[0];
         if leaf.resource_type.is_empty() {
-            let empty = QueryResult {
-                columns: val_columns,
-                column_types: val_column_types,
-                rows: Vec::new(),
-            };
-            return Ok(finish(empty, leaf_schemas, StopReason::End, true, 0));
+            return Err(SqlQueryError::Internal(format!(
+                "leaf dependency '{}' is missing resource type",
+                leaf.internal_name
+            )));
         }
 
         let mut cursor = String::new();
@@ -1300,7 +1352,7 @@ pub(crate) async fn run_library_prefix_peek(
                     make_result(val_columns, column_types, rows),
                     leaf_schemas,
                     StopReason::Rows,
-                    !bound.has_more,
+                    false,
                     resources_read,
                 ));
             }
@@ -1410,86 +1462,33 @@ pub(crate) async fn run_library_prefix_peek(
         }
     }
 
-    // OneShot mode: no leaves (e.g. terminology-only or constant SELECT).
-    if leaves.is_empty() {
-        let Some(rem) = remaining_until(deadline) else {
-            let empty = QueryResult {
-                columns: val_columns,
-                column_types: val_column_types,
-                rows: Vec::new(),
-            };
-            return Ok(finish(empty, leaf_schemas, StopReason::Time, false, 0));
+    // OneShot growth ladder (also handles zero-leaf plans in a single rung):
+    // start at `first_page_size`, multiply by 4 up to `min(S, max_slice_page)`
+    // per leaf, keeping the last completed rung on timeout.
+    for leaf in &leaves {
+        if leaf.resource_type.is_empty() {
+            return Err(SqlQueryError::Internal(format!(
+                "leaf dependency '{}' is missing resource type",
+                leaf.internal_name
+            )));
+        }
+    }
+    if !leaves.is_empty() && config.max_resources == 0 {
+        let empty = QueryResult {
+            columns: val_columns,
+            column_types: val_column_types,
+            rows: Vec::new(),
         };
-        let limits = ExecLimits {
-            max_source_rows_per_vd: config.max_source_rows_per_vd,
-            max_rows: fetch_limit,
-            timeout_secs: config.effective_wait_secs,
-            bound_materialization: true,
-            deadline: Some(deadline),
-            peek: true,
-            peek_order,
-        };
-        return match tokio::time::timeout(
-            rem,
-            execute_plan_counting(
-                runner,
-                tenant,
-                base_filters,
-                plan,
-                subject_sql,
-                subject_bindings,
-                limits,
-                LeafSlices::Bounded(&empty_slices),
-                materialized,
-            ),
-        )
-        .await
-        {
-            Ok(Ok((mut res, _))) => {
-                if res.columns.len() == val_columns.len() {
-                    res.columns = val_columns;
-                }
-                let hit = hit_row_cap(res.rows.len(), config.limit, config.config_max_rows);
-                if res.rows.len() > final_cap {
-                    res.rows.truncate(final_cap);
-                }
-                let stop = if hit {
-                    StopReason::Rows
-                } else {
-                    StopReason::End
-                };
-                Ok(finish(res, leaf_schemas, stop, true, 0))
-            }
-            Ok(Err(SqlQueryError::Timeout { .. })) | Err(_) => {
-                let empty = QueryResult {
-                    columns: val_columns,
-                    column_types: val_column_types,
-                    rows: Vec::new(),
-                };
-                Ok(finish(empty, leaf_schemas, StopReason::Time, false, 0))
-            }
-            Ok(Err(SqlQueryError::DependencyRowCapExceeded { .. })) => {
-                let empty = QueryResult {
-                    columns: val_columns,
-                    column_types: val_column_types,
-                    rows: Vec::new(),
-                };
-                Ok(finish(empty, leaf_schemas, StopReason::Scan, false, 0))
-            }
-            Ok(Err(e)) => Err(e),
-        };
+        return Ok(finish(empty, leaf_schemas, StopReason::Scan, false, 0));
     }
 
-    // OneShot growth ladder: start at `first_page_size`, multiply by 4 up to
-    // `min(S, max_slice_page)` per leaf. Keep the last completed rung on timeout.
     struct CompletedRung {
         result: QueryResult,
         resources: usize,
     }
 
-    // Per-request bound cache keyed by resource type.
+    // Per-request cache of already-exhausted resource types (`!has_more`).
     let mut exhausted_bounds: HashMap<String, PageBound> = HashMap::new();
-    let mut cached_bounds: HashMap<(String, usize), PageBound> = HashMap::new();
 
     let mut rung_s = config.first_page_size.max(1);
     let mut last_completed: Option<CompletedRung> = None;
@@ -1506,21 +1505,10 @@ pub(crate) async fn run_library_prefix_peek(
         let mut bound_timed_out = false;
 
         for leaf in &leaves {
-            if leaf.resource_type.is_empty() {
-                slices.insert(
-                    leaf.internal_name.clone(),
-                    ViewSlice::Range {
-                        after: String::new(),
-                        through: String::new(),
-                    },
-                );
-                continue;
-            }
             let leaf_cap = match leaf.max_slice_page {
                 Some(cap) => config.max_resources.min(cap),
                 None => config.max_resources,
-            }
-            .max(1);
+            };
             let want = rung_s.min(leaf_cap);
 
             let bound = if let Some(ex) = exhausted_bounds
@@ -1528,8 +1516,6 @@ pub(crate) async fn run_library_prefix_peek(
                 .filter(|b| b.count <= want)
             {
                 ex.clone()
-            } else if let Some(b) = cached_bounds.get(&(leaf.resource_type.clone(), want)) {
-                b.clone()
             } else {
                 let Some(rem) = remaining_until(deadline) else {
                     bound_timed_out = true;
@@ -1553,7 +1539,6 @@ pub(crate) async fn run_library_prefix_peek(
                 if !fetched.has_more {
                     exhausted_bounds.insert(leaf.resource_type.clone(), fetched.clone());
                 }
-                cached_bounds.insert((leaf.resource_type.clone(), want), fetched.clone());
                 fetched
             };
 
@@ -2439,6 +2424,8 @@ mod tests {
             json!({"select": [{"column": [{"name": "p", "path": "subject.resolve().id"}]}]}),
             json!({"select": [{"column": [{"name": "p", "path": "subject.resolve ().id"}]}]}),
             json!({"select": [{"column": [{"name": "p", "path": "subject.resolve\t(\n).id"}]}]}),
+            json!({"select": [{"column": [{"name": "p", "path": "subject.`resolve`().id"}]}]}),
+            json!({"select": [{"column": [{"name": "p", "path": "subject.`resolve` ( ).id"}]}]}),
             json!({"select": [{"forEach": "subject.resolve()", "column": [{"name": "id", "path": "id"}]}]}),
             json!({"select": [{"forEachOrNull": "subject.resolve()", "column": [{"name": "id", "path": "id"}]}]}),
             json!({"select": [{"repeat": ["item.resolve()"], "column": [{"name": "id", "path": "id"}]}]}),
@@ -2539,6 +2526,7 @@ mod tests {
             monotone: true,
             volatile: false,
             uses_resolve: false,
+            embedded_sql_view: false,
             multi_relation: false,
             applied_mode: AppliedPeekMode::Prefix,
             rows: 5,
@@ -2601,6 +2589,22 @@ mod tests {
             ..base
         });
         assert_eq!(r_cohort.preference_applied_value(), "peek=cohort, wait=5");
+
+        // R4: Embedded SQL View under partial slice reports estimate, while whole+end stays exact.
+        let r_esv_partial = PeekReceipt::compute_library(LibraryReceiptInput {
+            all_leaves_whole: false,
+            stop: StopReason::Scan,
+            embedded_sql_view: true,
+            ..base
+        });
+        assert_eq!(r_esv_partial.basis, PeekBasis::Prefix);
+        assert_eq!(r_esv_partial.fidelity, PeekFidelity::Estimate);
+        let r_esv_whole = PeekReceipt::compute_library(LibraryReceiptInput {
+            embedded_sql_view: true,
+            ..base
+        });
+        assert_eq!(r_esv_whole.basis, PeekBasis::All);
+        assert_eq!(r_esv_whole.fidelity, PeekFidelity::Exact);
     }
 
     #[test]
@@ -3045,5 +3049,321 @@ mod tests {
         assert!(!outcome.receipt.complete);
         assert_eq!(outcome.receipt.resources, 2);
         assert_eq!(outcome.result.rows, vec![vec![Some(json!(2))]]);
+    }
+
+    /// R9 & R12: `PlanNode::SqlView` forces OneShot, propagates non-monotone /
+    /// volatile flags and relation-use weights, and `PlanNode::Terminology`
+    /// counts as 1 relation use.
+    #[test]
+    fn sql_view_and_terminology_classification_propagates_flags_and_weights() {
+        use super::super::graph::Edge;
+        use helios_sof::sqlquery::{TerminologyKind, TerminologyRelation};
+
+        let plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: simple_leaf_view("Patient", "pts"),
+                },
+                PlanNode::SqlView {
+                    internal_name: "__sof_node_1".to_string(),
+                    sql: "SELECT id FROM pts".to_string(),
+                    edges: vec![Edge {
+                        label: "pts".to_string(),
+                        target_internal_name: "__sof_node_0".to_string(),
+                    }],
+                    name: "v_pts".to_string(),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![Edge {
+                label: "v_pts".to_string(),
+                target_internal_name: "__sof_node_1".to_string(),
+            }],
+        };
+
+        // Pure SqlView still forces row_wise = false (OneShot), has_sql_view = true.
+        let pure = classify_library_plan(&plan, "SELECT id FROM v_pts", NativeDialect::Sqlite);
+        assert!(!pure.row_wise);
+        assert!(pure.has_sql_view);
+        assert!(pure.monotone);
+        assert!(!pure.volatile);
+        assert!(!pure.multi_relation);
+
+        // Self-joining a SqlView propagates its weight (1 + 1 = 2 -> multi_relation).
+        let self_join = classify_library_plan(
+            &plan,
+            "SELECT a.id FROM v_pts a INNER JOIN v_pts b ON a.id = b.id",
+            NativeDialect::Sqlite,
+        );
+        assert!(self_join.multi_relation);
+
+        // Non-monotone + volatile interior SqlView propagates to the plan shape.
+        let agg_vol_plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: simple_leaf_view("Patient", "pts"),
+                },
+                PlanNode::SqlView {
+                    internal_name: "__sof_node_1".to_string(),
+                    sql: "SELECT id, count(*) AS n, datetime('now') AS ts FROM pts GROUP BY id"
+                        .to_string(),
+                    edges: vec![Edge {
+                        label: "pts".to_string(),
+                        target_internal_name: "__sof_node_0".to_string(),
+                    }],
+                    name: "v_agg".to_string(),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![Edge {
+                label: "v_agg".to_string(),
+                target_internal_name: "__sof_node_1".to_string(),
+            }],
+        };
+        let agg_vol = classify_library_plan(
+            &agg_vol_plan,
+            "SELECT id, n FROM v_agg",
+            NativeDialect::Sqlite,
+        );
+        assert!(!agg_vol.row_wise);
+        assert!(agg_vol.has_sql_view);
+        assert!(!agg_vol.monotone);
+        assert!(agg_vol.volatile);
+
+        // R9: Terminology relation counts as 1 use, so Leaf + Terminology join is multi_relation.
+        let term_join_plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: simple_leaf_view("Patient", "pts"),
+                },
+                PlanNode::Terminology {
+                    internal_name: "__sof_node_1".to_string(),
+                    relation: TerminologyRelation {
+                        kind: TerminologyKind::ValueSet,
+                        rows: Vec::new(),
+                    },
+                    name: "http://example.org/ValueSet/test".to_string(),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![
+                Edge {
+                    label: "pts".to_string(),
+                    target_internal_name: "__sof_node_0".to_string(),
+                },
+                Edge {
+                    label: "vs".to_string(),
+                    target_internal_name: "__sof_node_1".to_string(),
+                },
+            ],
+        };
+        let term_join = classify_library_plan(
+            &term_join_plan,
+            "SELECT p.id FROM pts p INNER JOIN vs ON p.id = vs.code",
+            NativeDialect::Sqlite,
+        );
+        assert!(term_join.multi_relation);
+    }
+
+    /// R4 & R11: Embedded SQL View under a partial slice reports `fidelity=estimate`,
+    /// `max_resources=0` in OneShot fails closed as `stop=scan, rows=0`, and an
+    /// empty-type leaf fails closed with `SqlQueryError::Internal`.
+    #[tokio::test]
+    async fn embedded_sql_view_partial_slice_and_fail_closed_edges() {
+        use super::super::graph::Edge;
+        use helios_persistence::core::sof_runner::RowStream;
+        use helios_persistence::tenant::{TenantId, TenantPermissions};
+        use serde_json::json;
+
+        struct PartialEmbeddedRunner;
+
+        #[async_trait::async_trait]
+        impl SofRunner for PartialEmbeddedRunner {
+            fn runner_name(&self) -> &'static str {
+                "partial-embedded-mock"
+            }
+            fn supports_slices(&self) -> bool {
+                true
+            }
+            async fn peek_page_bound(
+                &self,
+                _tenant: &TenantContext,
+                _resource_type: &str,
+                _after: &str,
+                max: usize,
+            ) -> Result<PageBound, SofError> {
+                Ok(PageBound {
+                    count: max.min(10),
+                    through: Some(format!("p-{:02}", max.min(10))),
+                    has_more: max < 10,
+                })
+            }
+            async fn run_view(
+                &self,
+                _tenant: &TenantContext,
+                _view_definition: Value,
+                filters: ViewFilters,
+            ) -> Result<RowStream, SofError> {
+                if let Some(ViewSlice::Range { after, through }) = &filters.slice
+                    && after == through
+                {
+                    return Ok(Box::pin(futures::stream::empty()));
+                }
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(json!({"id": "p-01"})),
+                    Ok(json!({"id": "p-02"})),
+                ])))
+            }
+        }
+
+        let runner: Arc<dyn SofRunner> = Arc::new(PartialEmbeddedRunner);
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let sql_view_plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: simple_leaf_view("Patient", "pts"),
+                },
+                PlanNode::SqlView {
+                    internal_name: "__sof_node_1".to_string(),
+                    sql: "SELECT id FROM pts".to_string(),
+                    edges: vec![Edge {
+                        label: "pts".to_string(),
+                        target_internal_name: "__sof_node_0".to_string(),
+                    }],
+                    name: "v_pts".to_string(),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![Edge {
+                label: "v_pts".to_string(),
+                target_internal_name: "__sof_node_1".to_string(),
+            }],
+        };
+
+        // R4: Embedded SqlView with partial slice (max_resources=2 < 10) -> fidelity=estimate.
+        let materialized = AtomicUsize::new(0);
+        let partial = run_library_prefix_peek(
+            &runner,
+            &tenant,
+            &ViewFilters::default(),
+            &sql_view_plan,
+            "SELECT id FROM v_pts",
+            &[],
+            LibraryPeekConfig {
+                limit: 100,
+                config_max_rows: 100_000,
+                max_source_rows_per_vd: 1_000_000,
+                entry: Instant::now(),
+                effective_wait_secs: 5,
+                max_resources: 2,
+                first_page_size: 2,
+            },
+            &materialized,
+        )
+        .await
+        .expect("partial embedded sql view peek ok");
+        assert_eq!(partial.receipt.stop, StopReason::Scan);
+        assert_eq!(partial.receipt.basis, PeekBasis::Prefix);
+        assert_eq!(partial.receipt.fidelity, PeekFidelity::Estimate);
+        assert!(!partial.receipt.complete);
+
+        // R11: OneShot with max_resources=0 -> stop=scan, rows=0, not whole.
+        let zero_cap = run_library_prefix_peek(
+            &runner,
+            &tenant,
+            &ViewFilters::default(),
+            &sql_view_plan,
+            "SELECT id FROM v_pts",
+            &[],
+            LibraryPeekConfig {
+                limit: 100,
+                config_max_rows: 100_000,
+                max_source_rows_per_vd: 1_000_000,
+                entry: Instant::now(),
+                effective_wait_secs: 5,
+                max_resources: 0,
+                first_page_size: 2,
+            },
+            &materialized,
+        )
+        .await
+        .expect("max_resources=0 oneshot peek ok");
+        assert_eq!(zero_cap.receipt.stop, StopReason::Scan);
+        assert_eq!(zero_cap.receipt.basis, PeekBasis::Prefix);
+        assert!(!zero_cap.receipt.complete);
+        assert_eq!(zero_cap.receipt.rows, 0);
+        assert_eq!(zero_cap.receipt.resources, 0);
+
+        // R11: Empty-type leaf fails closed with SqlQueryError::Internal.
+        let empty_type_plan = GraphPlan {
+            nodes: vec![PlanNode::Leaf {
+                internal_name: "__sof_node_0".to_string(),
+                view: simple_leaf_view("", "empty_type"),
+            }],
+            dependencies: Vec::new(),
+            subject_edges: vec![Edge {
+                label: "pts".to_string(),
+                target_internal_name: "__sof_node_0".to_string(),
+            }],
+        };
+        let err = run_library_prefix_peek(
+            &runner,
+            &tenant,
+            &ViewFilters::default(),
+            &empty_type_plan,
+            "SELECT id FROM pts",
+            &[],
+            LibraryPeekConfig {
+                limit: 100,
+                config_max_rows: 100_000,
+                max_source_rows_per_vd: 1_000_000,
+                entry: Instant::now(),
+                effective_wait_secs: 5,
+                max_resources: 10,
+                first_page_size: 2,
+            },
+            &materialized,
+        )
+        .await
+        .err()
+        .expect("empty-type leaf must fail closed");
+        assert!(matches!(err, SqlQueryError::Internal(_)), "{err:?}");
+    }
+
+    /// R10: Raw body `_limit` extraction and validation reject negative, zero,
+    /// and > 1000 values (including `4294967297` on 64-bit) before narrowing.
+    #[test]
+    fn raw_peek_limit_validation_rejects_out_of_range_before_narrowing() {
+        use serde_json::json;
+
+        assert_eq!(validate_peek_limit_raw(None).unwrap(), 100);
+        assert_eq!(validate_peek_limit_raw(Some(1)).unwrap(), 1);
+        assert_eq!(validate_peek_limit_raw(Some(1000)).unwrap(), 1000);
+        for bad in [-1_i128, 0, 1001, 4_294_967_297] {
+            assert!(
+                matches!(
+                    validate_peek_limit_raw(Some(bad)),
+                    Err(RestError::BadRequest { .. })
+                ),
+                "expected 400 for _limit={bad}"
+            );
+        }
+
+        for bad_json in [
+            json!({"resourceType": "Parameters", "parameter": [{"name": "_limit", "valueInteger": -1}]}),
+            json!({"resourceType": "Parameters", "parameter": [{"name": "_limit", "valueInteger": 0}]}),
+            json!({"resourceType": "Parameters", "parameter": [{"name": "_limit", "valueInteger": 1001}]}),
+            json!({"resourceType": "Parameters", "parameter": [{"name": "_limit", "valueInteger": 4_294_967_297_i64}]}),
+        ] {
+            let res = extract_raw_body_limit(&bad_json).and_then(validate_peek_limit_raw);
+            assert!(
+                matches!(res, Err(RestError::BadRequest { .. })),
+                "expected 400 for body {bad_json}"
+            );
+        }
     }
 }

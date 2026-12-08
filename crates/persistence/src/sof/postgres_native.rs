@@ -35,6 +35,45 @@ use super::decode::{ColumnDecode, decode_text};
 use super::native_query::{NativeParam, compose};
 use super::postgres::{PgParam, box_params, load_group_documents};
 
+/// Remaining whole milliseconds until `deadline`, or [`SqlQueryError::Timeout`]
+/// once the deadline has passed (or fewer than 1 ms remain, since PostgreSQL
+/// `statement_timeout = 0` disables the limit and we never run a 1 ms
+/// statement past the budget).
+fn remaining_ms(deadline: Instant, secs: u64) -> Result<u64, SqlQueryError> {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(SqlQueryError::Timeout { secs });
+    };
+    let ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+    if ms == 0 {
+        return Err(SqlQueryError::Timeout { secs });
+    }
+    Ok(ms)
+}
+
+/// Wraps the composed statement with the row limit and, when requested, the
+/// canonical peek row order.
+///
+/// The canonical branch uses `ORDER BY ROW(__hfs_peek_q.*)::text COLLATE "C"`:
+/// - `__hfs_peek_q.*` is a range-table-qualified star expansion, so PostgreSQL
+///   always resolves `__hfs_peek_q` to the subquery alias in `FROM`, never to
+///   an output column of the subject query (even if the subject projects a
+///   column named `__hfs_peek_q` or duplicate column names).
+/// - `ROW(...)::text` converts the full tuple (including columns whose own
+///   PostgreSQL type such as `json` has no btree ordering operator) to a
+///   single bytewise-ordered text key without changing the returned column
+///   names or types.
+pub(super) fn wrap_peek_order(sql: &str, peek_order: PeekOrder, max_rows: usize) -> String {
+    let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
+    match peek_order {
+        PeekOrder::Canonical { .. } => format!(
+            "SELECT * FROM (\n{sql}\n) AS __hfs_peek_q ORDER BY ROW(__hfs_peek_q.*)::text COLLATE \"C\" LIMIT {limit}"
+        ),
+        PeekOrder::Preserve => {
+            format!("SELECT * FROM (\n{sql}\n) AS hfs_query_result LIMIT {limit}")
+        }
+    }
+}
+
 /// Runs `query` for `tenant` as one read-only statement.
 pub(super) async fn run_sql_query(
     pool: &Pool,
@@ -42,8 +81,10 @@ pub(super) async fn run_sql_query(
     tenant: &TenantContext,
     query: NativeSqlQuery,
 ) -> Result<QueryResult, SqlQueryError> {
-    let deadline = Instant::now() + query.timeout;
-    let secs = query.timeout.as_secs();
+    let peek = query.peek;
+    let timeout = query.timeout;
+    let peek_deadline = peek.then(|| Instant::now() + timeout);
+    let secs = timeout.as_secs();
     let tenant_id = tenant.tenant_id().to_string();
     let stored_version = query.filters.fhir_version.map(|v| v.as_mime_param());
     let group_tenant = tenant_id.as_str();
@@ -53,20 +94,23 @@ pub(super) async fn run_sql_query(
         &tenant_id,
         &query,
         |refs| async move {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or_else(|| SofError::Timeout("SQL query group load timed out".into()))?;
-            load_group_documents(pool, group_tenant, stored_version, Some(remaining), &refs).await
+            let group_budget = match peek_deadline {
+                Some(deadline) => Some(
+                    deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                        .ok_or_else(|| {
+                            SofError::Timeout("SQL query group load timed out".into())
+                        })?,
+                ),
+                None => Some(timeout),
+            };
+            load_group_documents(pool, group_tenant, stored_version, group_budget, &refs).await
         },
     )
     .await?;
-    if deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .is_none()
-    {
-        return Err(SqlQueryError::Timeout { secs });
+    if let Some(deadline) = peek_deadline {
+        let _ = remaining_ms(deadline, secs)?;
     }
     debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
     trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
@@ -80,17 +124,14 @@ pub(super) async fn run_sql_query(
         .start()
         .await
         .map_err(|e| query_error(&e, secs))?;
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .unwrap_or(Duration::from_millis(1));
     let result = execute(
         &tx,
         &composed.sql,
         composed.params,
         query.max_rows,
-        remaining,
-        query.peek,
+        timeout,
+        peek_deadline,
+        secs,
         query.peek_order,
     )
     .await;
@@ -99,6 +140,65 @@ pub(super) async fn run_sql_query(
         Failure::Postgres(e) => query_error(&e, secs),
         Failure::Query(e) => e,
     })
+}
+
+/// Runs `EXPLAIN (FORMAT JSON)` on the composed and peek-wrapped production
+/// statement for `query` with its bound parameters.
+pub(crate) async fn explain_sql_query(
+    pool: &Pool,
+    fhir_version: FhirVersion,
+    tenant: &TenantContext,
+    query: NativeSqlQuery,
+) -> Result<Value, SqlQueryError> {
+    let secs = query.timeout.as_secs();
+    let tenant_id = tenant.tenant_id().to_string();
+    let stored_version = query.filters.fhir_version.map(|v| v.as_mime_param());
+    let group_tenant = tenant_id.as_str();
+    let composed = compose(
+        SqlDialect::Postgres,
+        fhir_version,
+        &tenant_id,
+        &query,
+        |refs| async move {
+            load_group_documents(
+                pool,
+                group_tenant,
+                stored_version,
+                Some(query.timeout),
+                &refs,
+            )
+            .await
+        },
+    )
+    .await?;
+    let wrapped = wrap_peek_order(&composed.sql, query.peek_order, query.max_rows);
+    let explain_sql = format!("EXPLAIN (FORMAT JSON)\n{wrapped}");
+    let mut client = pool.get().await.map_err(|e| {
+        SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
+    })?;
+    let tx = client
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .map_err(|e| query_error(&e, secs))?;
+    let result: Result<Value, tokio_postgres::Error> = async {
+        if query.peek {
+            tx.batch_execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                .await?;
+        }
+        let statement = tx.prepare(&explain_sql).await?;
+        let boxed = bind(composed.params);
+        let refs: Vec<&(dyn ToSql + Sync)> = boxed
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
+        let row = tx.query_one(&statement, &refs).await?;
+        row.try_get::<_, Value>(0)
+    }
+    .await;
+    let _ = tx.rollback().await;
+    result.map_err(|e| query_error(&e, secs))
 }
 
 enum Failure {
@@ -112,38 +212,33 @@ impl From<tokio_postgres::Error> for Failure {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     tx: &tokio_postgres::Transaction<'_>,
     sql: &str,
     params: Vec<NativeParam>,
     max_rows: usize,
     timeout: Duration,
-    peek: bool,
+    peek_deadline: Option<Instant>,
+    timeout_secs: u64,
     peek_order: PeekOrder,
 ) -> Result<QueryResult, Failure> {
-    // At least 1 ms: `0` would lift the limit.
-    let ms = u64::try_from(timeout.as_millis())
-        .unwrap_or(u64::MAX)
-        .max(1);
-    if peek {
+    if let Some(deadline) = peek_deadline {
+        let prep_ms = remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?;
         tx.batch_execute(&format!(
-            "SET LOCAL statement_timeout = {ms}; SET LOCAL max_parallel_workers_per_gather = 0"
+            "SET LOCAL statement_timeout = {prep_ms}; SET LOCAL max_parallel_workers_per_gather = 0"
         ))
         .await?;
     } else {
+        // Non-peek: at least 1 ms (`0` would lift the limit).
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
             .await?;
     }
 
-    let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
-    let sql = match peek_order {
-        PeekOrder::Canonical { .. } => format!(
-            "SELECT * FROM (\n{sql}\n) AS peek_q ORDER BY peek_q::text COLLATE \"C\" LIMIT {limit}"
-        ),
-        PeekOrder::Preserve => {
-            format!("SELECT * FROM (\n{sql}\n) AS hfs_query_result LIMIT {limit}")
-        }
-    };
+    let sql = wrap_peek_order(sql, peek_order, max_rows);
     let statement = tx.prepare(&sql).await?;
     let mut columns = Vec::with_capacity(statement.columns().len());
     let mut column_types = Vec::with_capacity(statement.columns().len());
@@ -158,6 +253,12 @@ async fn execute(
         };
         columns.push(column.name().to_string());
         column_types.push(fhir_type);
+    }
+
+    if let Some(deadline) = peek_deadline {
+        let exec_ms = remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?;
+        tx.batch_execute(&format!("SET LOCAL statement_timeout = {exec_ms}"))
+            .await?;
     }
 
     let boxed = bind(params);
