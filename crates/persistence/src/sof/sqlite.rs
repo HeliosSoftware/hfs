@@ -197,6 +197,7 @@ impl SqliteInDbRunner {
         PrefilterContext {
             runner_fhir_version: self.fhir_version,
             search_offloaded: self.search_offloaded,
+            export_mode: false,
             registries: self.registries.clone(),
         }
     }
@@ -948,8 +949,16 @@ fn stream_sqlite_rows_prefiltered(
         filters.fhir_version,
         &candidate,
     ) {
-        PrefilterOutcome::Applied { ids } => Some(ids),
-        PrefilterOutcome::Fallback { .. } => None,
+        Ok(PrefilterOutcome::Applied { ids }) => Some(ids),
+        Ok(PrefilterOutcome::Fallback { .. }) => None,
+        Err(e) => {
+            if !tx.is_closed() {
+                let _ = tx.blocking_send(Err(
+                    conn.statement_error("SOF search_index prefilter failed", e)
+                ));
+            }
+            return;
+        }
     };
     let prepared = match plan.finish_with_prefilter(&tenant_id, &filters, prefilter_ids) {
         Ok(p) => p,
@@ -1153,8 +1162,16 @@ fn stream_sqlite_batches_prefiltered(
         filters.fhir_version,
         &candidate,
     ) {
-        PrefilterOutcome::Applied { ids } => Some(ids),
-        PrefilterOutcome::Fallback { .. } => None,
+        Ok(PrefilterOutcome::Applied { ids }) => Some(ids),
+        Ok(PrefilterOutcome::Fallback { .. }) => None,
+        Err(e) => {
+            if !tx.is_closed() {
+                let _ = tx.blocking_send(Err(
+                    conn.statement_error("SOF search_index prefilter failed", e)
+                ));
+            }
+            return;
+        }
     };
     let prepared = match plan.finish_with_prefilter(&tenant_id, &filters, prefilter_ids) {
         Ok(p) => p,

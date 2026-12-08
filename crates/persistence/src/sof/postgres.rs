@@ -16,7 +16,7 @@
 //! of a silent end of stream.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deadpool_postgres::Pool;
 use futures::{FutureExt as _, StreamExt as _};
@@ -131,6 +131,7 @@ impl PgInDbRunner {
         PrefilterContext {
             runner_fhir_version: self.fhir_version,
             search_offloaded: self.search_offloaded,
+            export_mode: self.export_page_size.is_some(),
             registries: self.registries.clone(),
         }
     }
@@ -1034,6 +1035,7 @@ async fn stream_pg_rows_prefiltered_inner(
     candidate: TokenPrefilterCandidate,
     batcher: &mut RowBatcher,
 ) -> Result<(), SofError> {
+    let deadline = budget.map(|b| Instant::now() + b);
     let mut client = acquire(&pool).await?;
     let pg_tx = begin_repeatable_read_only_tx(&mut client, budget).await?;
     let prefilter_ids = match resolve_pg_prefilter(
@@ -1045,9 +1047,39 @@ async fn stream_pg_rows_prefiltered_inner(
     )
     .await
     {
-        PrefilterOutcome::Applied { ids } => Some(ids),
-        PrefilterOutcome::Fallback { .. } => None,
+        Ok(PrefilterOutcome::Applied { ids }) => Some(ids),
+        Ok(PrefilterOutcome::Fallback { .. }) => None,
+        Err(e) => {
+            let _ = pg_tx.rollback().await;
+            return Err(pg_statement_error(
+                "SOF search_index prefilter failed",
+                &e,
+                e.to_string(),
+            ));
+        }
     };
+    if let Some(deadline) = deadline {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let _ = pg_tx.rollback().await;
+            return Err(SofError::Timeout(
+                "ViewDefinition statement exceeded its time budget".to_string(),
+            ));
+        };
+        let rem_ms = u64::try_from(remaining.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if let Err(e) = pg_tx
+            .batch_execute(&format!("SET LOCAL statement_timeout = {rem_ms}"))
+            .await
+        {
+            let _ = pg_tx.rollback().await;
+            return Err(pg_statement_error(
+                "failed to refresh statement budget",
+                &e,
+                e.to_string(),
+            ));
+        }
+    }
     let prepared = match plan.finish_with_prefilter(&tenant_id, &filters, prefilter_ids) {
         Ok(p) => p,
         Err(e) => {
@@ -1533,6 +1565,7 @@ async fn stream_pg_batches_prefiltered_inner(
     declared: &[DeclaredColumn],
     tx: &BatchSender,
 ) -> Result<(), SofError> {
+    let deadline = budget.map(|b| Instant::now() + b);
     let mut client = acquire(&pool).await?;
     let pg_tx = begin_repeatable_read_only_tx(&mut client, budget).await?;
     let prefilter_ids = match resolve_pg_prefilter(
@@ -1544,9 +1577,39 @@ async fn stream_pg_batches_prefiltered_inner(
     )
     .await
     {
-        PrefilterOutcome::Applied { ids } => Some(ids),
-        PrefilterOutcome::Fallback { .. } => None,
+        Ok(PrefilterOutcome::Applied { ids }) => Some(ids),
+        Ok(PrefilterOutcome::Fallback { .. }) => None,
+        Err(e) => {
+            let _ = pg_tx.rollback().await;
+            return Err(pg_statement_error(
+                "SOF search_index prefilter failed",
+                &e,
+                e.to_string(),
+            ));
+        }
     };
+    if let Some(deadline) = deadline {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let _ = pg_tx.rollback().await;
+            return Err(SofError::Timeout(
+                "ViewDefinition statement exceeded its time budget".to_string(),
+            ));
+        };
+        let rem_ms = u64::try_from(remaining.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if let Err(e) = pg_tx
+            .batch_execute(&format!("SET LOCAL statement_timeout = {rem_ms}"))
+            .await
+        {
+            let _ = pg_tx.rollback().await;
+            return Err(pg_statement_error(
+                "failed to refresh statement budget",
+                &e,
+                e.to_string(),
+            ));
+        }
+    }
     let prepared = match plan.finish_with_prefilter(&tenant_id, &filters, prefilter_ids) {
         Ok(p) => p,
         Err(e) => {

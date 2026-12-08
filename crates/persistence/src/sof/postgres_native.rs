@@ -122,6 +122,7 @@ pub(super) async fn run_sql_query(
             .start()
             .await
             .map_err(|e| query_error(&e, secs))?;
+        let deadline = Instant::now() + timeout;
         let ms = u64::try_from(timeout.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
@@ -159,8 +160,9 @@ pub(super) async fn run_sql_query(
                     )
                     .await
                     {
-                        PrefilterOutcome::Applied { ids } => Some(ids),
-                        PrefilterOutcome::Fallback { .. } => None,
+                        Ok(PrefilterOutcome::Applied { ids }) => Ok(Some(ids)),
+                        Ok(PrefilterOutcome::Fallback { .. }) => Ok(None),
+                        Err(e) => Err(query_error(&e, secs)),
                     }
                 }
             },
@@ -181,7 +183,7 @@ pub(super) async fn run_sql_query(
             composed.params,
             query.max_rows,
             timeout,
-            None,
+            Some(deadline),
             secs,
             query.peek_order,
         )
@@ -302,8 +304,9 @@ pub(crate) async fn explain_sql_query(
                     )
                     .await
                     {
-                        PrefilterOutcome::Applied { ids } => Some(ids),
-                        PrefilterOutcome::Fallback { .. } => None,
+                        Ok(PrefilterOutcome::Applied { ids }) => Ok(Some(ids)),
+                        Ok(PrefilterOutcome::Fallback { .. }) => Ok(None),
+                        Err(e) => Err(query_error(&e, secs)),
                     }
                 }
             },

@@ -38,9 +38,16 @@
 
 use std::sync::Arc;
 
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+use parking_lot::RwLock;
+
 use helios_fhir::FhirVersion;
 use helios_fhir::search::types::SearchParamType;
 
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+use crate::search::{
+    SearchParameterDefinition, SearchParameterLoader, SearchParameterSource, SearchParameterStatus,
+};
 use crate::search::{SearchParameterRegistry, TenantSearchRegistries};
 
 use super::ir::{BinOp, LitValue, PathStep, PlanNode, SqlExpr};
@@ -85,6 +92,7 @@ pub(super) enum PrefilterOutcome {
 pub(crate) struct PrefilterContext {
     pub(crate) runner_fhir_version: FhirVersion,
     pub(crate) search_offloaded: bool,
+    pub(crate) export_mode: bool,
     pub(crate) registries: Option<Arc<TenantSearchRegistries>>,
 }
 
@@ -94,6 +102,7 @@ impl PrefilterContext {
         Self {
             runner_fhir_version,
             search_offloaded: false,
+            export_mode: false,
             registries: None,
         }
     }
@@ -123,7 +132,7 @@ pub(super) fn log_prefilter_outcome(
         PrefilterOutcome::Fallback { reason } => {
             if matches!(
                 *reason,
-                "index_pending" | "reindex_active" | "search_offloaded"
+                "index_incomplete" | "index_pending" | "reindex_active" | "search_offloaded"
             ) {
                 tracing::info!(
                     target: "helios_persistence::sof::prefilter",
@@ -339,8 +348,11 @@ fn match_conjunct(
             })
         }
 
-        // Form 2: `(code.coding.first().code) = 'X'`, `code.coding.code = 'X'`,
-        // or `code.code = 'X'` (including predicates pushed down from SQL WHERE).
+        // Form 2: `(code.coding.first().code) = 'X'` or `code.code = 'X'`
+        // (including predicates pushed down from SQL WHERE). Multi-valued
+        // `code.coding.code = 'X'` is intentionally excluded because scalar
+        // SQL equality does not match FHIRPath collection equality when
+        // `coding` has multiple elements.
         SqlExpr::BinOp {
             op: BinOp::Eq,
             lhs,
@@ -361,11 +373,6 @@ fn match_conjunct(
                 return None;
             }
             let (field_name, param_name) = match path.0.as_slice() {
-                [
-                    PathStep::Field(f),
-                    PathStep::Field(c),
-                    PathStep::Field(leaf),
-                ] if c == "coding" && leaf == "code" => selective_code_param(f)?,
                 [
                     PathStep::Field(f),
                     PathStep::Field(c),
@@ -432,7 +439,8 @@ fn single_registry_covers(
 
 /// Returns true when `expression` contains `<resource_type>.<field_name>` as a
 /// top-level `|`-separated FHIRPath union branch (with optional surrounding
-/// whitespace).
+/// whitespace), ignoring parentheses and `|` inside single-quoted string
+/// literals.
 pub(super) fn expression_covers_field(
     expression: &str,
     resource_type: &str,
@@ -440,9 +448,22 @@ pub(super) fn expression_covers_field(
 ) -> bool {
     let target = format!("{resource_type}.{field_name}");
     let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
     let mut start = 0usize;
     for (idx, ch) in expression.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_string = false;
+            }
+            continue;
+        }
         match ch {
+            '\'' => in_string = true,
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             '|' if depth == 0 => {
@@ -454,19 +475,26 @@ pub(super) fn expression_covers_field(
             _ => {}
         }
     }
-    expression[start..].trim() == target
+    !in_string && depth == 0 && expression[start..].trim() == target
 }
 
-/// Verifies pre-DB static gates (`search_offloaded`, FHIR version match, and
-/// both base + tenant `SearchParameterRegistry` coverage). Returns `Ok(())` if
-/// the DB-level completeness check and bounded probe may run, or `Err(reason)`
-/// for immediate full-scan fallback.
+/// Verifies pre-DB static gates (`export_mode`, `search_offloaded`, FHIR
+/// version match, and base `SearchParameterRegistry` coverage).
+///
+/// Per-tenant stored `SearchParameter` overlays are deliberately verified
+/// **inside** the backend's active read snapshot (`verify_pg_tenant_overlay` /
+/// `verify_sqlite_tenant_overlay`), never via `TenantSearchRegistries::for_tenant`
+/// here, so SQLite never checks out a second pooled connection while already
+/// holding one and PostgreSQL always inspects the exact `REPEATABLE READ`
+/// snapshot rather than a process-local cache.
 pub(super) fn check_static_gates(
     ctx: &PrefilterContext,
-    tenant_id: &str,
     requested_fhir_version: Option<FhirVersion>,
     candidate: &TokenPrefilterCandidate,
 ) -> Result<(), &'static str> {
+    if ctx.export_mode {
+        return Err("export_mode");
+    }
     if ctx.search_offloaded {
         return Err("search_offloaded");
     }
@@ -488,25 +516,128 @@ pub(super) fn check_static_gates(
     if !base_ok {
         return Err("param_not_indexed");
     }
-    let tenant_reg = registries.for_tenant(tenant_id);
-    let tenant_ok = {
-        let guard = tenant_reg.read();
-        single_registry_covers(
-            &guard,
-            &candidate.resource_type,
-            candidate.param_name,
-            candidate.field_name,
-        )
-    };
-    if !tenant_ok {
-        return Err("param_not_indexed");
-    }
     Ok(())
 }
 
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+fn overlay_registry_from_defs(
+    registries: &TenantSearchRegistries,
+    defs: &[SearchParameterDefinition],
+) -> Arc<RwLock<SearchParameterRegistry>> {
+    let base = registries.base();
+    if defs.is_empty() {
+        return Arc::clone(base);
+    }
+    let mut reg = base.read().clone();
+    for def in defs {
+        // Match TenantSearchRegistries::build_and_cache: a stored duplicate
+        // canonical URL cannot override the base entry.
+        let _ = reg.register(def.clone());
+    }
+    Arc::new(RwLock::new(reg))
+}
+
+#[cfg(feature = "postgres")]
+fn is_pg_canceled(err: &tokio_postgres::Error) -> bool {
+    err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED)
+}
+
+#[cfg(feature = "postgres")]
+const PG_STORED_SP_FINGERPRINT_SQL: &str = "\
+    SELECT count(*)::bigint, \
+           md5(string_agg(id || '@' || version_id || '@' \
+                          || extract(epoch FROM last_updated)::text, \
+                          ',' ORDER BY id)) \
+    FROM resources \
+    WHERE tenant_id = $1 AND resource_type = 'SearchParameter' AND is_deleted = FALSE";
+
+#[cfg(feature = "postgres")]
+async fn verify_pg_tenant_overlay(
+    tx: &tokio_postgres::Transaction<'_>,
+    ctx: &PrefilterContext,
+    tenant_id: &str,
+    candidate: &TokenPrefilterCandidate,
+) -> Result<Result<bool, &'static str>, tokio_postgres::Error> {
+    let Some(registries) = ctx.registries.as_ref() else {
+        return Ok(Err("registry_unavailable"));
+    };
+    let fp_row = match tx
+        .query_one(PG_STORED_SP_FINGERPRINT_SQL, &[&tenant_id])
+        .await
+    {
+        Ok(row) => row,
+        Err(e) if is_pg_canceled(&e) => return Err(e),
+        Err(_) => return Ok(Err("overlay_check_failed")),
+    };
+    let count: i64 = fp_row.get(0);
+    if count == 0 {
+        // No stored SearchParameters in this snapshot; base registry was
+        // already verified in `check_static_gates`.
+        return Ok(Ok(true));
+    }
+    let digest: Option<String> = fp_row.get(1);
+    let fingerprint = format!("{count}:{}", digest.unwrap_or_default());
+    let registry = if let Some(cached) = registries.authoritative_cached(tenant_id, &fingerprint) {
+        cached
+    } else {
+        let rows = match tx
+            .query(
+                "SELECT data FROM resources \
+                 WHERE tenant_id = $1 AND resource_type = 'SearchParameter' \
+                   AND is_deleted = FALSE \
+                 ORDER BY id",
+                &[&tenant_id],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) if is_pg_canceled(&e) => return Err(e),
+            Err(_) => return Ok(Err("overlay_check_failed")),
+        };
+        let overlays: Vec<serde_json::Value> = {
+            let base = registries.base().read();
+            rows.into_iter()
+                .filter_map(|row| {
+                    let data: serde_json::Value = row.get(0);
+                    let duplicate = data
+                        .get("url")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|url| base.get_by_url(url).is_some());
+                    (!duplicate).then_some(data)
+                })
+                .collect()
+        };
+        let loader = SearchParameterLoader::new(ctx.runner_fhir_version);
+        let defs: Vec<SearchParameterDefinition> = overlays
+            .iter()
+            .filter_map(|data| loader.parse_resource(data).ok())
+            .filter(|def| def.status == SearchParameterStatus::Active)
+            .map(|mut def| {
+                def.source = SearchParameterSource::Stored;
+                def
+            })
+            .collect();
+        let built = overlay_registry_from_defs(registries, &defs);
+        registries.cache_authoritative(tenant_id, fingerprint, Arc::clone(&built));
+        built
+    };
+    let guard = registry.read();
+    Ok(Ok(single_registry_covers(
+        &guard,
+        &candidate.resource_type,
+        candidate.param_name,
+        candidate.field_name,
+    )))
+}
+
 /// Resolves `candidate` on PostgreSQL inside an already-open read-only
-/// `REPEATABLE READ` transaction so the completeness check, bounded
-/// `search_index` probe, and subsequent resource query share one MVCC snapshot.
+/// `REPEATABLE READ` transaction so the completeness check, tenant overlay
+/// check, bounded `search_index` probe, and subsequent resource query share
+/// one MVCC snapshot.
+///
+/// Propagates `Err(e)` on statement cancellation (`QUERY_CANCELED`) or
+/// savepoint lifecycle failure so the caller cancels/aborts the transaction
+/// instead of multiplying statement budgets or running on an aborted tx.
 #[cfg(feature = "postgres")]
 pub(super) async fn resolve_pg_prefilter(
     tx: &tokio_postgres::Transaction<'_>,
@@ -514,11 +645,11 @@ pub(super) async fn resolve_pg_prefilter(
     tenant_id: &str,
     requested_fhir_version: Option<FhirVersion>,
     candidate: &TokenPrefilterCandidate,
-) -> PrefilterOutcome {
+) -> Result<PrefilterOutcome, tokio_postgres::Error> {
     let outcome =
-        resolve_pg_prefilter_inner(tx, ctx, tenant_id, requested_fhir_version, candidate).await;
+        resolve_pg_prefilter_inner(tx, ctx, tenant_id, requested_fhir_version, candidate).await?;
     log_prefilter_outcome("postgres", tenant_id, candidate, &outcome);
-    outcome
+    Ok(outcome)
 }
 
 #[cfg(feature = "postgres")]
@@ -528,76 +659,101 @@ async fn resolve_pg_prefilter_inner(
     tenant_id: &str,
     requested_fhir_version: Option<FhirVersion>,
     candidate: &TokenPrefilterCandidate,
-) -> PrefilterOutcome {
-    if let Err(reason) = check_static_gates(ctx, tenant_id, requested_fhir_version, candidate) {
-        return PrefilterOutcome::Fallback { reason };
+) -> Result<PrefilterOutcome, tokio_postgres::Error> {
+    if let Err(reason) = check_static_gates(ctx, requested_fhir_version, candidate) {
+        return Ok(PrefilterOutcome::Fallback { reason });
     }
 
     // Wrap the catalog/index checks in a savepoint so an unexpected schema or
     // query error can never leave the outer READ ONLY transaction in an
     // aborted state. Uses raw SAVEPOINT SQL so callers can pass `&Transaction`
     // alongside other read-only helpers in the same snapshot.
-    if tx.batch_execute("SAVEPOINT __sof_prefilter").await.is_err() {
-        return PrefilterOutcome::Fallback {
-            reason: "savepoint_failed",
-        };
-    }
+    tx.batch_execute("SAVEPOINT __sof_prefilter").await?;
 
-    let outcome = resolve_pg_prefilter_in_savepoint(tx, tenant_id, candidate).await;
-    if matches!(outcome, PrefilterOutcome::Applied { .. }) {
-        if tx
-            .batch_execute("RELEASE SAVEPOINT __sof_prefilter")
-            .await
-            .is_err()
-        {
+    let outcome = match resolve_pg_prefilter_in_savepoint(tx, ctx, tenant_id, candidate).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
             let _ = tx
                 .batch_execute(
                     "ROLLBACK TO SAVEPOINT __sof_prefilter; RELEASE SAVEPOINT __sof_prefilter",
                 )
                 .await;
-            return PrefilterOutcome::Fallback {
-                reason: "savepoint_commit_failed",
-            };
+            return Err(err);
         }
+    };
+    if matches!(outcome, PrefilterOutcome::Applied { .. }) {
+        tx.batch_execute("RELEASE SAVEPOINT __sof_prefilter")
+            .await?;
     } else {
-        let _ = tx
-            .batch_execute(
-                "ROLLBACK TO SAVEPOINT __sof_prefilter; RELEASE SAVEPOINT __sof_prefilter",
-            )
-            .await;
+        tx.batch_execute(
+            "ROLLBACK TO SAVEPOINT __sof_prefilter; RELEASE SAVEPOINT __sof_prefilter",
+        )
+        .await?;
     }
-    outcome
+    Ok(outcome)
 }
 
 #[cfg(feature = "postgres")]
 async fn resolve_pg_prefilter_in_savepoint(
     tx: &tokio_postgres::Transaction<'_>,
+    ctx: &PrefilterContext,
     tenant_id: &str,
     candidate: &TokenPrefilterCandidate,
-) -> PrefilterOutcome {
-    // 1. Check for any in-flight bulk ingestion or pending deferred index
-    //    rebuild covering this tenant and resource type.
+) -> Result<PrefilterOutcome, tokio_postgres::Error> {
+    // 1. Verify required tables exist (including the atomic `search_index_dirty`
+    //    completeness ledger — fail closed if absent on an un-upgraded DB).
     let has_tables = match tx
         .query_one(
             "SELECT to_regclass('bulk_manifests') IS NOT NULL \
-                AND to_regclass('search_index') IS NOT NULL",
+                AND to_regclass('search_index') IS NOT NULL \
+                AND to_regclass('search_index_dirty') IS NOT NULL",
             &[],
         )
         .await
     {
         Ok(row) => row.get::<_, bool>(0),
+        Err(e) if is_pg_canceled(&e) => return Err(e),
         Err(_) => {
-            return PrefilterOutcome::Fallback {
-                reason: "bulk_manifests_check_failed",
-            };
+            return Ok(PrefilterOutcome::Fallback {
+                reason: "index_ledger_check_failed",
+            });
         }
     };
     if !has_tables {
-        return PrefilterOutcome::Fallback {
-            reason: "bulk_manifests_unavailable",
-        };
+        return Ok(PrefilterOutcome::Fallback {
+            reason: "index_ledger_unavailable",
+        });
     }
 
+    // 2. Check the atomic `search_index_dirty` ledger for any unindexed write,
+    //    `clearOnly` wipe, offloaded write, historical `SearchParameter` churn,
+    //    or incomplete extraction covering this tenant and resource type.
+    let dirty: bool = match tx
+        .query_one(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM search_index_dirty \
+               WHERE tenant_id = $1 AND resource_type IN ($2, '*') \
+             )",
+            &[&tenant_id, &candidate.resource_type],
+        )
+        .await
+    {
+        Ok(row) => row.get(0),
+        Err(e) if is_pg_canceled(&e) => return Err(e),
+        Err(_) => {
+            return Ok(PrefilterOutcome::Fallback {
+                reason: "index_ledger_check_failed",
+            });
+        }
+    };
+    if dirty {
+        return Ok(PrefilterOutcome::Fallback {
+            reason: "index_incomplete",
+        });
+    }
+
+    // 3. Check for any in-flight bulk ingestion or pending deferred index
+    //    rebuild covering this tenant and resource type.
     let pending: bool = match tx
         .query_one(
             "SELECT EXISTS ( \
@@ -613,19 +769,20 @@ async fn resolve_pg_prefilter_in_savepoint(
         .await
     {
         Ok(row) => row.get(0),
+        Err(e) if is_pg_canceled(&e) => return Err(e),
         Err(_) => {
-            return PrefilterOutcome::Fallback {
+            return Ok(PrefilterOutcome::Fallback {
                 reason: "bulk_manifests_check_failed",
-            };
+            });
         }
     };
     if pending {
-        return PrefilterOutcome::Fallback {
+        return Ok(PrefilterOutcome::Fallback {
             reason: "index_pending",
-        };
+        });
     }
 
-    // 2. Check for an active or incomplete PostgreSQL bulk index rebuild.
+    // 4. Check for an active or incomplete PostgreSQL bulk index rebuild.
     let has_deferred_table = match tx
         .query_one(
             "SELECT to_regclass('search_index_deferred_indexes') IS NOT NULL",
@@ -634,10 +791,11 @@ async fn resolve_pg_prefilter_in_savepoint(
         .await
     {
         Ok(row) => row.get::<_, bool>(0),
+        Err(e) if is_pg_canceled(&e) => return Err(e),
         Err(_) => {
-            return PrefilterOutcome::Fallback {
+            return Ok(PrefilterOutcome::Fallback {
                 reason: "reindex_check_failed",
-            };
+            });
         }
     };
     if has_deferred_table {
@@ -649,20 +807,35 @@ async fn resolve_pg_prefilter_in_savepoint(
             .await
         {
             Ok(row) => row.get(0),
+            Err(e) if is_pg_canceled(&e) => return Err(e),
             Err(_) => {
-                return PrefilterOutcome::Fallback {
+                return Ok(PrefilterOutcome::Fallback {
                     reason: "reindex_check_failed",
-                };
+                });
             }
         };
         if reindexing {
-            return PrefilterOutcome::Fallback {
+            return Ok(PrefilterOutcome::Fallback {
                 reason: "reindex_active",
-            };
+            });
         }
     }
 
-    // 3. Bounded Index-Only probe on `idx_search_token_code`.
+    // 5. Verify tenant stored `SearchParameter` overlay directly inside this
+    //    REPEATABLE READ snapshot (safe across multi-node deployments).
+    match verify_pg_tenant_overlay(tx, ctx, tenant_id, candidate).await? {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(PrefilterOutcome::Fallback {
+                reason: "param_not_indexed",
+            });
+        }
+        Err(reason) => {
+            return Ok(PrefilterOutcome::Fallback { reason });
+        }
+    }
+
+    // 6. Bounded Index-Only probe on `idx_search_token_code`.
     let limit = (PREFILTER_MAX_IDS + 1) as i64;
     let rows = match candidate.system.as_deref() {
         Some(system) => {
@@ -709,26 +882,140 @@ async fn resolve_pg_prefilter_in_savepoint(
 
     let rows = match rows {
         Ok(rows) => rows,
+        Err(e) if is_pg_canceled(&e) => return Err(e),
         Err(_) => {
-            return PrefilterOutcome::Fallback {
+            return Ok(PrefilterOutcome::Fallback {
                 reason: "probe_failed",
-            };
+            });
         }
     };
     if rows.len() > PREFILTER_MAX_IDS {
-        return PrefilterOutcome::Fallback {
+        return Ok(PrefilterOutcome::Fallback {
             reason: "exceeded_cap",
-        };
+        });
     }
     let mut ids: Vec<String> = rows.into_iter().map(|r| r.get::<_, String>(0)).collect();
     ids.sort();
     ids.dedup();
-    PrefilterOutcome::Applied { ids }
+    Ok(PrefilterOutcome::Applied { ids })
+}
+
+#[cfg(feature = "sqlite")]
+fn is_sqlite_interrupted(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::OperationInterrupted
+    )
+}
+
+#[cfg(feature = "sqlite")]
+fn verify_sqlite_tenant_overlay(
+    conn: &rusqlite::Connection,
+    ctx: &PrefilterContext,
+    tenant_id: &str,
+    candidate: &TokenPrefilterCandidate,
+) -> Result<Result<bool, &'static str>, rusqlite::Error> {
+    use sha2::{Digest, Sha256};
+
+    let Some(registries) = ctx.registries.as_ref() else {
+        return Ok(Err("registry_unavailable"));
+    };
+    let fp_res: rusqlite::Result<(i64, Option<String>)> = conn.query_row(
+        "SELECT count(*), \
+                group_concat(id || '@' || version_id || '@' || last_updated, ',') \
+         FROM ( \
+             SELECT id, version_id, last_updated \
+             FROM resources \
+             WHERE tenant_id = ?1 AND resource_type = 'SearchParameter' AND is_deleted = 0 \
+             ORDER BY id \
+         )",
+        rusqlite::params![tenant_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    );
+    let (count, concat) = match fp_res {
+        Ok(pair) => pair,
+        Err(e) if is_sqlite_interrupted(&e) => return Err(e),
+        Err(_) => return Ok(Err("overlay_check_failed")),
+    };
+    if count == 0 {
+        return Ok(Ok(true));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(count.to_le_bytes());
+    if let Some(s) = &concat {
+        hasher.update(s.as_bytes());
+    }
+    let digest = format!("sqlite:{count}:{:x}", hasher.finalize());
+    let registry = if let Some(cached) = registries.authoritative_cached(tenant_id, &digest) {
+        cached
+    } else {
+        // Read directly on the already-held read-transaction connection so we
+        // never check out a second pooled connection (avoiding self-deadlock on
+        // `max_connections = 1`) and propagate interruption/read errors instead
+        // of silently failing open to `base`.
+        let raw_rows: rusqlite::Result<Vec<Vec<u8>>> = conn
+            .prepare(
+                "SELECT data FROM resources \
+                 WHERE tenant_id = ?1 AND resource_type = 'SearchParameter' \
+                   AND is_deleted = 0 \
+                 ORDER BY id",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(rusqlite::params![tenant_id], |row| row.get::<_, Vec<u8>>(0))?
+                    .collect()
+            });
+        let raw_rows = match raw_rows {
+            Ok(rows) => rows,
+            Err(e) if is_sqlite_interrupted(&e) => return Err(e),
+            Err(_) => return Ok(Err("overlay_check_failed")),
+        };
+        let overlays: Vec<serde_json::Value> = {
+            let base = registries.base().read();
+            let mut out = Vec::new();
+            for bytes in raw_rows {
+                let Ok(data) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    // Fail closed if a stored SearchParameter cannot be decoded.
+                    return Ok(Err("overlay_check_failed"));
+                };
+                let duplicate = data
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|url| base.get_by_url(url).is_some());
+                if !duplicate {
+                    out.push(data);
+                }
+            }
+            out
+        };
+        let loader = SearchParameterLoader::new(ctx.runner_fhir_version);
+        let defs: Vec<SearchParameterDefinition> = overlays
+            .iter()
+            .filter_map(|data| loader.parse_resource(data).ok())
+            .filter(|def| def.status == SearchParameterStatus::Active)
+            .map(|mut def| {
+                def.source = SearchParameterSource::Stored;
+                def
+            })
+            .collect();
+        let built = overlay_registry_from_defs(registries, &defs);
+        registries.cache_authoritative(tenant_id, digest, Arc::clone(&built));
+        built
+    };
+    let guard = registry.read();
+    Ok(Ok(single_registry_covers(
+        &guard,
+        &candidate.resource_type,
+        candidate.param_name,
+        candidate.field_name,
+    )))
 }
 
 /// Resolves `candidate` on SQLite inside an already-open read transaction
-/// (`BEGIN DEFERRED`) so the completeness check, bounded `search_index` probe,
-/// and subsequent resource query share one snapshot.
+/// (`BEGIN DEFERRED`) so the completeness check, tenant overlay check, bounded
+/// `search_index` probe, and subsequent resource query share one snapshot.
+///
+/// Propagates `Err(e)` on `OperationInterrupted` so caller deadline/cancel
+/// handling reports a timeout or abandonment immediately.
 #[cfg(feature = "sqlite")]
 pub(super) fn resolve_sqlite_prefilter(
     conn: &rusqlite::Connection,
@@ -736,11 +1023,11 @@ pub(super) fn resolve_sqlite_prefilter(
     tenant_id: &str,
     requested_fhir_version: Option<FhirVersion>,
     candidate: &TokenPrefilterCandidate,
-) -> PrefilterOutcome {
+) -> Result<PrefilterOutcome, rusqlite::Error> {
     let outcome =
-        resolve_sqlite_prefilter_inner(conn, ctx, tenant_id, requested_fhir_version, candidate);
+        resolve_sqlite_prefilter_inner(conn, ctx, tenant_id, requested_fhir_version, candidate)?;
     log_prefilter_outcome("sqlite", tenant_id, candidate, &outcome);
-    outcome
+    Ok(outcome)
 }
 
 #[cfg(feature = "sqlite")]
@@ -750,25 +1037,57 @@ fn resolve_sqlite_prefilter_inner(
     tenant_id: &str,
     requested_fhir_version: Option<FhirVersion>,
     candidate: &TokenPrefilterCandidate,
-) -> PrefilterOutcome {
-    if let Err(reason) = check_static_gates(ctx, tenant_id, requested_fhir_version, candidate) {
-        return PrefilterOutcome::Fallback { reason };
+) -> Result<PrefilterOutcome, rusqlite::Error> {
+    if let Err(reason) = check_static_gates(ctx, requested_fhir_version, candidate) {
+        return Ok(PrefilterOutcome::Fallback { reason });
     }
 
-    // 1. Verify `bulk_manifests` exists and has no pending/in-flight manifest.
-    let has_bulk_manifests: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bulk_manifests')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    if !has_bulk_manifests {
-        return PrefilterOutcome::Fallback {
-            reason: "bulk_manifests_unavailable",
-        };
+    // 1. Verify required tables exist (`bulk_manifests`, `search_index`, and
+    //    the atomic `search_index_dirty` ledger — fail closed if absent).
+    let table_count: i64 = match conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'table' AND name IN ('bulk_manifests', 'search_index', 'search_index_dirty')",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(v) => v,
+        Err(e) if is_sqlite_interrupted(&e) => return Err(e),
+        Err(_) => {
+            return Ok(PrefilterOutcome::Fallback {
+                reason: "index_ledger_check_failed",
+            });
+        }
+    };
+    if table_count < 3 {
+        return Ok(PrefilterOutcome::Fallback {
+            reason: "index_ledger_unavailable",
+        });
     }
 
+    // 2. Check the atomic `search_index_dirty` ledger.
+    let dirty: bool = match conn.query_row(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM search_index_dirty \
+           WHERE tenant_id = ?1 AND resource_type IN (?2, '*') \
+         )",
+        rusqlite::params![tenant_id, candidate.resource_type],
+        |r| r.get(0),
+    ) {
+        Ok(v) => v,
+        Err(e) if is_sqlite_interrupted(&e) => return Err(e),
+        Err(_) => {
+            return Ok(PrefilterOutcome::Fallback {
+                reason: "index_ledger_check_failed",
+            });
+        }
+    };
+    if dirty {
+        return Ok(PrefilterOutcome::Fallback {
+            reason: "index_incomplete",
+        });
+    }
+
+    // 3. Check `bulk_manifests` for any in-flight or pending manifest.
     let pending: bool = match conn.query_row(
         "SELECT EXISTS ( \
            SELECT 1 FROM bulk_manifests \
@@ -779,34 +1098,55 @@ fn resolve_sqlite_prefilter_inner(
         |r| r.get(0),
     ) {
         Ok(v) => v,
+        Err(e) if is_sqlite_interrupted(&e) => return Err(e),
         Err(_) => {
-            return PrefilterOutcome::Fallback {
+            return Ok(PrefilterOutcome::Fallback {
                 reason: "bulk_manifests_check_failed",
-            };
+            });
         }
     };
     if pending {
-        return PrefilterOutcome::Fallback {
+        return Ok(PrefilterOutcome::Fallback {
             reason: "index_pending",
-        };
+        });
     }
 
-    // 2. Verify `idx_search_token` is present (dropped during SQLite bulk
+    // 4. Verify `idx_search_token` is present (dropped during SQLite bulk
     //    index rebuild windows).
-    let has_token_index: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_search_token')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
+    let has_token_index: bool = match conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_search_token')",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(v) => v,
+        Err(e) if is_sqlite_interrupted(&e) => return Err(e),
+        Err(_) => {
+            return Ok(PrefilterOutcome::Fallback {
+                reason: "reindex_check_failed",
+            });
+        }
+    };
     if !has_token_index {
-        return PrefilterOutcome::Fallback {
+        return Ok(PrefilterOutcome::Fallback {
             reason: "reindex_active",
-        };
+        });
     }
 
-    // 3. Bounded probe on `idx_search_token`.
+    // 5. Verify tenant stored `SearchParameter` overlay directly on this
+    //    connection (never checking out a second connection from the pool).
+    match verify_sqlite_tenant_overlay(conn, ctx, tenant_id, candidate)? {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(PrefilterOutcome::Fallback {
+                reason: "param_not_indexed",
+            });
+        }
+        Err(reason) => {
+            return Ok(PrefilterOutcome::Fallback { reason });
+        }
+    }
+
+    // 6. Bounded probe on `idx_search_token`.
     let limit = (PREFILTER_MAX_IDS + 1) as i64;
     let probe_result: rusqlite::Result<Vec<String>> = match candidate.system.as_deref() {
         Some(system) => conn
@@ -861,20 +1201,21 @@ fn resolve_sqlite_prefilter_inner(
 
     let mut ids = match probe_result {
         Ok(ids) => ids,
+        Err(e) if is_sqlite_interrupted(&e) => return Err(e),
         Err(_) => {
-            return PrefilterOutcome::Fallback {
+            return Ok(PrefilterOutcome::Fallback {
                 reason: "probe_failed",
-            };
+            });
         }
     };
     if ids.len() > PREFILTER_MAX_IDS {
-        return PrefilterOutcome::Fallback {
+        return Ok(PrefilterOutcome::Fallback {
             reason: "exceeded_cap",
-        };
+        });
     }
     ids.sort();
     ids.dedup();
-    PrefilterOutcome::Applied { ids }
+    Ok(PrefilterOutcome::Applied { ids })
 }
 
 #[cfg(test)]
@@ -940,6 +1281,7 @@ mod tests {
             "code.coding.where(code = '').exists()",
             "code.coding.where(code = 'a' or code = 'b').exists()",
             "(code.coding.first().code) != '5905-5'",
+            "code.coding.code = '5905-5'",
         ] {
             let cand = extract(json!({
                 "resourceType": "ViewDefinition",
@@ -965,6 +1307,17 @@ mod tests {
             "Observation",
             "code"
         ));
+        // Pipe / parens inside single-quoted string literals must be ignored.
+        assert!(!expression_covers_field(
+            "Observation.code.where(text = 'a | Observation.code')",
+            "Observation",
+            "code"
+        ));
+        assert!(expression_covers_field(
+            "Condition.code.where(text = 'x\\'|()') | Observation.code",
+            "Observation",
+            "code"
+        ));
     }
 
     #[test]
@@ -986,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn static_gates_enforce_offload_version_and_base_plus_tenant_registry() {
+    fn static_gates_enforce_export_offload_version_and_base_registry() {
         use crate::search::{
             SearchParameterDefinition, SearchParameterSource, SearchParameterStatus,
         };
@@ -999,25 +1352,39 @@ mod tests {
             system: None,
         };
 
-        // 1. search_offloaded -> fallback
-        let offloaded = PrefilterContext {
+        // 1. export_mode -> fallback
+        let exporting = PrefilterContext {
             runner_fhir_version: FhirVersion::default_enabled(),
-            search_offloaded: true,
+            search_offloaded: false,
+            export_mode: true,
             registries: None,
         };
         assert_eq!(
-            check_static_gates(&offloaded, "t1", None, &cand),
+            check_static_gates(&exporting, None, &cand),
+            Err("export_mode")
+        );
+
+        // 2. search_offloaded -> fallback
+        let offloaded = PrefilterContext {
+            runner_fhir_version: FhirVersion::default_enabled(),
+            search_offloaded: true,
+            export_mode: false,
+            registries: None,
+        };
+        assert_eq!(
+            check_static_gates(&offloaded, None, &cand),
             Err("search_offloaded")
         );
 
-        // 2. missing registry -> fallback
+        // 3. missing registry -> fallback
         let no_reg = PrefilterContext::disabled(FhirVersion::default_enabled());
         assert_eq!(
-            check_static_gates(&no_reg, "t1", None, &cand),
+            check_static_gates(&no_reg, None, &cand),
             Err("registry_unavailable")
         );
 
-        // 3. Base covers Observation.code, tenant does not shadow -> Ok
+        // 4. Base covers Observation.code -> static gates pass (tenant overlay
+        //    is checked in-snapshot by the backend resolver, never via pool).
         let registries = Arc::new(TenantSearchRegistries::new(Arc::new(|_| Some(Vec::new()))));
         {
             let mut base = registries.base().write();
@@ -1035,52 +1402,9 @@ mod tests {
         let ok_ctx = PrefilterContext {
             runner_fhir_version: FhirVersion::default_enabled(),
             search_offloaded: false,
+            export_mode: false,
             registries: Some(Arc::clone(&registries)),
         };
-        assert_eq!(check_static_gates(&ok_ctx, "t1", None, &cand), Ok(()));
-
-        // 4. Tenant shadows Observation.code with a narrower expression -> fallback
-        let shadowed = Arc::new(TenantSearchRegistries::new(Arc::new(|tenant| {
-            if tenant == "t-shadow" {
-                let mut def = SearchParameterDefinition::new(
-                    "http://example.org/SearchParameter/custom-obs-code",
-                    "code",
-                    SearchParamType::Token,
-                    "Observation.code.coding.where(system='http://custom')",
-                );
-                def.base = vec!["Observation".to_string()];
-                def.status = SearchParameterStatus::Active;
-                def.source = SearchParameterSource::Stored;
-                Some(vec![def])
-            } else {
-                Some(Vec::new())
-            }
-        })));
-        {
-            let mut base = shadowed.base().write();
-            let mut def = SearchParameterDefinition::new(
-                "http://hl7.org/fhir/SearchParameter/clinical-code",
-                "code",
-                SearchParamType::Token,
-                "Observation.code",
-            );
-            def.base = vec!["Observation".to_string()];
-            def.status = SearchParameterStatus::Active;
-            def.source = SearchParameterSource::Embedded;
-            base.register(def).unwrap();
-        }
-        let shadow_ctx = PrefilterContext {
-            runner_fhir_version: FhirVersion::default_enabled(),
-            search_offloaded: false,
-            registries: Some(shadowed),
-        };
-        assert_eq!(
-            check_static_gates(&shadow_ctx, "t-shadow", None, &cand),
-            Err("param_not_indexed")
-        );
-        assert_eq!(
-            check_static_gates(&shadow_ctx, "t-normal", None, &cand),
-            Ok(())
-        );
+        assert_eq!(check_static_gates(&ok_ctx, None, &cand), Ok(()));
     }
 }

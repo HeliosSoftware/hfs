@@ -3412,8 +3412,9 @@ mod columnar_parity {
             ]
         );
 
-        // 2. Write an unindexed Observation with defer_search_indexing = true,
-        //    and mark a completed bulk_manifest index_pending = 1.
+        // 2. Write an unindexed Observation with defer_search_indexing = true
+        //    WITHOUT any bulk_manifests row. The atomic `search_index_dirty`
+        //    ledger must immediately fall back with `reason="index_incomplete"`.
         {
             let mut tx = backend
                 .begin_transaction(
@@ -3435,6 +3436,78 @@ mod columnar_parity {
             .expect("create deferred obs");
             Box::new(tx).commit().await.expect("commit deferred tx");
         }
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"index_incomplete\""),
+            "deferred tx without bulk_manifests must log index_incomplete fallback"
+        );
+        let w5_deferred = runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(
+                    w5_view.clone(),
+                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
+                ),
+            )
+            .await
+            .expect("w5 under deferred index_incomplete");
+        assert_eq!(
+            w5_deferred.rows,
+            vec![
+                vec![Some(json!("obs-rare-1"))],
+                vec![Some(json!("obs-rare-2"))],
+                vec![Some(json!("obs-unindexed"))],
+            ]
+        );
+
+        // 2b. Clean `$reindex` restores `search_index_prefilter` with candidate_ids=4.
+        {
+            use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+            let reindex = ReindexOperation::new(
+                Arc::new(backend.clone()),
+                backend.tenant_registries().clone(),
+            );
+            let job_id = reindex
+                .start(
+                    tenant.clone(),
+                    ReindexRequest::for_types(vec!["Observation"]),
+                    None,
+                )
+                .await
+                .expect("start sqlite reindex");
+            for _ in 0..200 {
+                let progress = reindex.get_progress(&job_id).await.expect("progress");
+                if progress.status == ReindexStatus::Completed {
+                    assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
+                    break;
+                }
+                assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "candidate_ids=4"),
+            "clean sqlite reindex must restore prefilter with candidate_ids=4"
+        );
+
+        // 3. Mark a completed bulk_manifest index_pending = 1 -> index_pending fallback.
         let submission = SubmissionId::generate("sqlite-prefilter-pending");
         backend
             .create_submission(&tenant, &submission, None)
@@ -3461,7 +3534,6 @@ mod columnar_parity {
             .await
             .expect("mark index_pending");
 
-        // Under index_pending, BOTH W3 and W5 MUST return obs-unindexed via full-scan fallback.
         assert_eq!(
             collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
             vec![
@@ -3475,26 +3547,8 @@ mod columnar_parity {
             logged(&tenant_name, "reason=\"index_pending\""),
             "expected index_pending fallback log"
         );
-        let w5_pending = runner
-            .run_sql_query(
-                &tenant,
-                make_w5_query(
-                    w5_view.clone(),
-                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
-                ),
-            )
-            .await
-            .expect("w5 under index_pending");
-        assert_eq!(
-            w5_pending.rows,
-            vec![
-                vec![Some(json!("obs-rare-1"))],
-                vec![Some(json!("obs-rare-2"))],
-                vec![Some(json!("obs-unindexed"))],
-            ]
-        );
 
-        // 3. Clear index_pending and drop idx_search_token (active SQLite bulk rebuild).
+        // 4. Clear index_pending and drop idx_search_token (active SQLite bulk rebuild).
         backend
             .clear_manifest_index_pending(&tenant, &manifest_id)
             .await
@@ -3518,7 +3572,7 @@ mod columnar_parity {
             "expected reindex_active fallback log"
         );
 
-        // 4. search_offloaded = true falls back to full scan and logs search_offloaded.
+        // 5. search_offloaded = true falls back to full scan and logs search_offloaded.
         let offloaded = SqliteBackend::with_config(
             db_path.to_str().unwrap(),
             SqliteBackendConfig {
@@ -3541,6 +3595,231 @@ mod columnar_parity {
         assert!(
             logged(&tenant_name, "reason=\"search_offloaded\""),
             "expected search_offloaded fallback log"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_prefilter_clear_only_sp_churn_and_single_conn_pool_no_deadlock() {
+        use futures::StreamExt;
+        use helios_persistence::backends::sqlite::SqliteBackendConfig;
+        use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+        use serde_json::Value;
+        use std::sync::Once;
+        use std::time::Duration;
+
+        static LOG_INIT: Once = Once::new();
+        LOG_INIT.call_once(|| {
+            let writer =
+                tracing_test::internal::MockWriter::new(tracing_test::internal::global_buf());
+            let dispatch = tracing_test::internal::get_subscriber(
+                writer,
+                "helios_persistence::sof::prefilter=debug",
+            );
+            let _ = tracing::dispatcher::set_global_default(dispatch);
+        });
+        let logged = |tenant: &str, needle: &str| -> bool {
+            let buf = tracing_test::internal::global_buf().lock().unwrap();
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .any(|l| l.contains(tenant) && l.contains(needle))
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("prefilter-hardening.db");
+        let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        // Single-connection pool: proves in-snapshot overlay verification never
+        // checks out a second pooled connection (would previously deadlock 30s).
+        let backend = SqliteBackend::with_config(
+            db_path.to_str().unwrap(),
+            SqliteBackendConfig {
+                data_dir: Some(data_dir),
+                max_connections: 1,
+                ..Default::default()
+            },
+        )
+        .expect("create single-conn sqlite backend");
+        backend.init_schema().expect("init schema");
+
+        let tenant_name = format!("sqlite-hardening-{}", uuid::Uuid::new_v4());
+        let tenant = TenantContext::new(
+            TenantId::new(&tenant_name),
+            TenantPermissions::full_access(),
+        );
+        let runner = backend.sof_runner().expect("sqlite sof runner");
+
+        backend
+            .create(
+                &tenant,
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-1",
+                    "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "5905-5"}]}
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed obs-1");
+
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "code.coding.where(code = '5905-5').exists()"}],
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let run_ids = |runner: Arc<dyn SofRunner>, tenant: TenantContext, view: Value| async move {
+            let mut stream = runner
+                .run_view(&tenant, view, ViewFilters::default())
+                .await
+                .expect("run_view");
+            let mut ids = Vec::new();
+            while let Some(row) = stream.next().await {
+                ids.push(row.expect("row")["id"].as_str().unwrap().to_string());
+            }
+            ids.sort();
+            ids
+        };
+        let run_reindex = |backend: &SqliteBackend, tenant: &TenantContext, req: ReindexRequest| {
+            let backend = backend.clone();
+            let tenant = tenant.clone();
+            async move {
+                let reindex = ReindexOperation::new(
+                    Arc::new(backend.clone()),
+                    backend.tenant_registries().clone(),
+                );
+                let job_id = reindex
+                    .start(tenant, req, None)
+                    .await
+                    .expect("start sqlite reindex");
+                for _ in 0..200 {
+                    let progress = reindex.get_progress(&job_id).await.expect("progress");
+                    if progress.status == ReindexStatus::Completed {
+                        assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
+                        return;
+                    }
+                    assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                panic!("sqlite reindex did not complete in time");
+            }
+        };
+
+        // A. `clearOnly = true` marks dirty and keeps returning obs-1.
+        run_reindex(
+            &backend,
+            &tenant,
+            ReindexRequest::for_types(vec!["Observation"]).clear_only(),
+        )
+        .await;
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view.clone()).await,
+            vec!["obs-1"],
+            "clearOnly must fall back to full scan"
+        );
+        assert!(logged(&tenant_name, "reason=\"index_incomplete\""));
+        run_reindex(
+            &backend,
+            &tenant,
+            ReindexRequest::for_types(vec!["Observation"]),
+        )
+        .await;
+        assert!(
+            logged(&tenant_name, "candidate_ids=1") || {
+                assert_eq!(
+                    run_ids(runner.clone(), tenant.clone(), view.clone()).await,
+                    vec!["obs-1"]
+                );
+                logged(&tenant_name, "candidate_ids=1")
+            }
+        );
+
+        // B. Single-connection pool + cold tenant cache + active shadowing
+        //    SearchParameter: even if `search_index_dirty` is cleared (e.g.
+        //    after a reindex under the shadowing SP), reading the overlay on
+        //    the already-held connection MUST NOT deadlock and MUST fall back
+        //    with `reason="param_not_indexed"`.
+        backend
+            .create(
+                &tenant,
+                "SearchParameter",
+                json!({
+                    "resourceType": "SearchParameter",
+                    "id": "shadow-obs-code",
+                    "url": "http://example.org/SearchParameter/shadow-obs-code",
+                    "name": "shadow-obs-code",
+                    "status": "active",
+                    "code": "code",
+                    "base": ["Observation"],
+                    "type": "token",
+                    "expression": "Observation.code.coding.where(system='http://only-custom')"
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("create shadowing SP");
+        backend
+            .create(
+                &tenant,
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-shadowed",
+                    "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "5905-5"}]}
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("create obs while shadowed");
+        // Reindex while shadowed clears search_index_dirty, leaving the live
+        // shadowing SP as the sole guard against prefiltering.
+        run_reindex(
+            &backend,
+            &tenant,
+            ReindexRequest::for_types(vec!["Observation"]),
+        )
+        .await;
+        // Evict tenant cache so overlay resolution MUST read from SQLite on
+        // the already-held single pooled connection.
+        backend.tenant_registries().invalidate(&tenant_name);
+        let ids_under_shadow = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_ids(runner.clone(), tenant.clone(), view.clone()),
+        )
+        .await
+        .expect("single-connection pool must NOT deadlock while verifying tenant overlay");
+        assert_eq!(ids_under_shadow, vec!["obs-1", "obs-shadowed"]);
+        assert!(
+            logged(&tenant_name, "reason=\"param_not_indexed\""),
+            "shadowing SP on cold single-conn pool must fall back with param_not_indexed"
+        );
+
+        // C. Delete shadowing SP: live registry now covers Observation.code again,
+        //    but historical obs-shadowed is STILL unindexed, so `search_index_dirty`
+        //    MUST keep falling back until a full reindex runs.
+        backend
+            .delete(&tenant, "SearchParameter", "shadow-obs-code")
+            .await
+            .expect("delete shadowing SP");
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view.clone()).await,
+            vec!["obs-1", "obs-shadowed"]
+        );
+        run_reindex(
+            &backend,
+            &tenant,
+            ReindexRequest::for_types(vec!["Observation"]),
+        )
+        .await;
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view).await,
+            vec!["obs-1", "obs-shadowed"]
+        );
+        assert!(
+            logged(&tenant_name, "candidate_ids=2"),
+            "full reindex after SP delete must restore prefilter with candidate_ids=2"
         );
     }
 }

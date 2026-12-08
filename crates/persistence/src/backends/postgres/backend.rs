@@ -1967,6 +1967,7 @@ impl PostgresBackend {
         let prefilter = crate::sof::prefilter::PrefilterContext {
             runner_fhir_version: fhir_version,
             search_offloaded: self.is_search_offloaded(),
+            export_mode: false,
             registries: Some(Arc::clone(self.tenant_registries())),
         };
         crate::sof::postgres_native::explain_sql_query(

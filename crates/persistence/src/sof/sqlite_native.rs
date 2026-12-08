@@ -125,35 +125,80 @@ pub(super) async fn run_sql_query(
             })?;
             let deadline = Instant::now() + timeout;
             let mut tx = SqliteReadTx::begin(&mut conn)?;
-            let composed = futures::executor::block_on(compose_with_prefilter(
-                SqlDialect::Sqlite,
-                fhir_version,
-                &tenant_id,
-                &query,
-                |refs| {
-                    std::future::ready(query_group_documents_on_conn(
-                        &tx,
-                        &tenant_id,
-                        stored_version,
-                        Some(deadline),
-                        &refs,
-                    ))
-                },
-                |cand| {
-                    std::future::ready(
-                        match resolve_sqlite_prefilter(
-                            &tx,
-                            &prefilter,
-                            &tenant_id,
-                            requested_version,
-                            &cand,
-                        ) {
-                            PrefilterOutcome::Applied { ids } => Some(ids),
-                            PrefilterOutcome::Fallback { .. } => None,
-                        },
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let composed = {
+                struct ProgressGuard<'c>(&'c mut rusqlite::Connection);
+                impl Drop for ProgressGuard<'_> {
+                    fn drop(&mut self) {
+                        let _ = self.0.progress_handler(0, None::<fn() -> bool>);
+                    }
+                }
+                let guard = ProgressGuard(&mut tx);
+                let flag = Arc::clone(&timed_out);
+                let cancel_flag = Arc::clone(&cancelled);
+                guard
+                    .0
+                    .progress_handler(
+                        PROGRESS_STEPS,
+                        Some(move || {
+                            let over = Instant::now() >= deadline;
+                            if over {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                            over || cancel_flag.load(Ordering::Relaxed)
+                        }),
                     )
-                },
-            ))?;
+                    .map_err(|e| {
+                        SqlQueryError::SourceUnavailable(format!(
+                            "failed to install SQLite progress handler: {e}"
+                        ))
+                    })?;
+                let conn_ref: &rusqlite::Connection = guard.0;
+                futures::executor::block_on(compose_with_prefilter(
+                    SqlDialect::Sqlite,
+                    fhir_version,
+                    &tenant_id,
+                    &query,
+                    |refs| {
+                        std::future::ready(query_group_documents_on_conn(
+                            conn_ref,
+                            &tenant_id,
+                            stored_version,
+                            Some(deadline),
+                            &refs,
+                        ))
+                    },
+                    |cand| {
+                        let timed_out = &timed_out;
+                        std::future::ready(
+                            match resolve_sqlite_prefilter(
+                                conn_ref,
+                                &prefilter,
+                                &tenant_id,
+                                requested_version,
+                                &cand,
+                            ) {
+                                Ok(PrefilterOutcome::Applied { ids }) => Ok(Some(ids)),
+                                Ok(PrefilterOutcome::Fallback { .. }) => Ok(None),
+                                Err(e) => {
+                                    if timed_out.load(Ordering::Relaxed)
+                                        || Instant::now() >= deadline
+                                    {
+                                        Err(SqlQueryError::Timeout { secs: timeout_secs })
+                                    } else {
+                                        Err(SqlQueryError::SourceUnavailable(format!(
+                                            "SQLite prefilter interrupted: {e}"
+                                        )))
+                                    }
+                                }
+                            },
+                        )
+                    },
+                ))?
+            };
+            if timed_out.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return Err(SqlQueryError::Timeout { secs: timeout_secs });
+            }
             let max_rows = query.max_rows;
             let composed = ComposedQuery {
                 sql: wrap_peek_order(composed.sql, query.peek_order, max_rows),

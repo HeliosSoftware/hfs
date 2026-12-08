@@ -46,7 +46,7 @@ use super::compiler::SqlDialect;
 use super::decode::ColumnDecode;
 use super::emit::strip_trailing_order_by;
 use super::prefilter::TokenPrefilterCandidate;
-use super::runtime::{RuntimeParam, prepare_sql_run_with_prefilter};
+use super::runtime::{RuntimeParam, prepare_sql_run_plan};
 
 /// Stored tables the compiled view SQL reads. A label or a CTE of the same
 /// name, defined beside the view in one `WITH` list, would be read in the
@@ -302,7 +302,7 @@ impl Composer<'_> {
         F: Fn(Vec<String>) -> Fut,
         Fut: Future<Output = Result<Vec<Value>, SofError>>,
         P: Fn(TokenPrefilterCandidate) -> PFut,
-        PFut: Future<Output = Option<Vec<String>>>,
+        PFut: Future<Output = Result<Option<Vec<String>>, SqlQueryError>>,
     {
         let display = relation.display.as_str();
         let schema = TableSchema::try_from_view_definition(view).map_err(|e| {
@@ -314,30 +314,28 @@ impl Composer<'_> {
             ..self.filters.clone()
         };
         let allow_prefilter = !self.peek && relation.slice.is_none();
-        let prepared = prepare_sql_run_with_prefilter(
-            view,
-            self.dialect,
-            self.fhir_version,
-            self.tenant_id,
-            filters,
-            load_groups,
-            |cand| async move {
-                if allow_prefilter {
-                    resolve_prefilter(cand).await
-                } else {
-                    None
-                }
-            },
-        )
-        .await
-        .map_err(|e| view_error(display, e, self.peek, self.timeout_secs))?;
-        let Some(prepared) = prepared else {
+        let Some((plan, resolved_filters)) =
+            prepare_sql_run_plan(view, self.dialect, self.fhir_version, filters, load_groups)
+                .await
+                .map_err(|e| view_error(display, e, self.peek, self.timeout_secs))?
+        else {
             self.ctes.push(format!(
                 "{node} AS ({})",
                 empty_view(self.dialect, &schema)?
             ));
             return Ok(());
         };
+        let prefilter_ids = if allow_prefilter && resolved_filters.slice.is_none() {
+            match plan.token_prefilter_candidate() {
+                Some(cand) => resolve_prefilter(cand).await?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let prepared = plan
+            .finish_with_prefilter(self.tenant_id, &resolved_filters, prefilter_ids)
+            .map_err(|e| view_error(display, e, self.peek, self.timeout_secs))?;
         let compiled = prepared.query;
         if compiled.columns.is_empty() {
             return Err(SqlQueryError::MalformedLibrary(format!(
@@ -558,7 +556,7 @@ where
         tenant_id,
         query,
         load_groups,
-        |_| async { None },
+        |_| async { Ok(None) },
     )
     .await
 }
@@ -578,7 +576,7 @@ where
     F: Fn(Vec<String>) -> Fut,
     Fut: Future<Output = Result<Vec<Value>, SofError>>,
     P: Fn(TokenPrefilterCandidate) -> PFut,
-    PFut: Future<Output = Option<Vec<String>>>,
+    PFut: Future<Output = Result<Option<Vec<String>>, SqlQueryError>>,
 {
     if query.filters.slice.is_some() {
         return Err(SqlQueryError::Internal(

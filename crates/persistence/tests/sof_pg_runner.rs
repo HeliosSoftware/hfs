@@ -4115,9 +4115,10 @@ mod total_order_acceptance {
             "expected 0 candidate IDs for missing code"
         );
 
-        // 2. Write an unindexed Observation with defer_search_indexing = true,
-        //    and start a real bulk-submit manifest (status = 'processing', then
-        //    completed + index_pending = TRUE for Observation).
+        // 2. Write an unindexed Observation with defer_search_indexing = true
+        //    WITHOUT creating any bulk_manifests row. The atomic
+        //    `search_index_dirty` ledger must immediately force a full-scan
+        //    fallback (`reason="index_incomplete"`) so obs-unindexed is visible.
         {
             let mut tx = backend
                 .begin_transaction(
@@ -4139,6 +4140,81 @@ mod total_order_acceptance {
             .expect("create deferred obs");
             Box::new(tx).commit().await.expect("commit deferred tx");
         }
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"index_incomplete\""),
+            "deferred tx without bulk_manifests must log index_incomplete fallback"
+        );
+        let w5_deferred = runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(
+                    w5_view.clone(),
+                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
+                ),
+            )
+            .await
+            .expect("w5 under deferred index_incomplete");
+        assert_eq!(
+            w5_deferred.rows,
+            vec![
+                vec![Some(json!("obs-rare-1"))],
+                vec![Some(json!("obs-rare-2"))],
+                vec![Some(json!("obs-unindexed"))],
+            ]
+        );
+
+        // 2b. A clean `$reindex` rebuilds Observation and clears the pre-captured
+        //     `search_index_dirty` snapshot, restoring `search_index_prefilter`
+        //     with all 4 matching candidate IDs.
+        {
+            use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+            let reindex = ReindexOperation::new(
+                Arc::new(backend.clone()),
+                backend.tenant_registries().clone(),
+            );
+            let job_id = reindex
+                .start(
+                    tenant.clone(),
+                    ReindexRequest::for_types(vec!["Observation"]),
+                    None,
+                )
+                .await
+                .expect("start Observation reindex");
+            for _ in 0..200 {
+                let progress = reindex.get_progress(&job_id).await.expect("progress");
+                if progress.status == ReindexStatus::Completed {
+                    assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
+                    break;
+                }
+                assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        assert_eq!(
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
+            vec![
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "candidate_ids=4"),
+            "clean reindex must restore search_index_prefilter with candidate_ids=4"
+        );
+
+        // 3. Real bulk-submit manifest (status = 'processing', then completed +
+        //    index_pending = TRUE for Observation) must fall back with index_pending.
         let submission = SubmissionId::generate("sof-prefilter-pending");
         backend
             .create_submission(&tenant, &submission, None)
@@ -4157,8 +4233,6 @@ mod total_order_acceptance {
             .expect("manifest claimable");
         assert_eq!(lease.manifest_id, manifest_id);
 
-        // 2a. While status = 'processing' (in-flight ingestion before completion),
-        //     prefilter MUST fall back so obs-unindexed is already visible.
         assert_eq!(
             collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
             vec![
@@ -4173,7 +4247,6 @@ mod total_order_acceptance {
             "expected index_pending fallback during in-flight processing manifest"
         );
 
-        // 2b. Finish manifest and set index_pending = TRUE for Observation.
         backend
             .finish_manifest(&lease)
             .await
@@ -4210,31 +4283,28 @@ mod total_order_acceptance {
                 "obs-unindexed"
             ]
         );
-        let w5_pending = runner
-            .run_sql_query(
-                &tenant,
-                make_w5_query(
-                    w5_view.clone(),
-                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
-                ),
-            )
+
+        // Condition-only index_pending_types does NOT block Observation prefiltering.
+        backend
+            .mark_manifest_index_pending(&lease, &["Condition".to_string()])
             .await
-            .expect("w5 under index_pending");
+            .expect("mark Condition only pending");
         assert_eq!(
-            w5_pending.rows,
+            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
             vec![
-                vec![Some(json!("obs-rare-1"))],
-                vec![Some(json!("obs-rare-2"))],
-                vec![Some(json!("obs-unindexed"))],
+                "obs-rare-1",
+                "obs-rare-2",
+                "obs-second-coding",
+                "obs-unindexed"
             ]
         );
-
-        // 3. Clear index_pending and verify active bulk index rebuild
-        //    (search_index_deferred_indexes non-empty) also falls back safely.
         backend
             .clear_manifest_index_pending(&tenant, &manifest_id)
             .await
-            .expect("clear index_pending");
+            .expect("clear Condition index_pending");
+
+        // 4. Active bulk index rebuild (search_index_deferred_indexes non-empty)
+        //    also falls back safely with reindex_active.
         let (admin, task) = pg.admin().await;
         admin
             .batch_execute(
@@ -4266,40 +4336,6 @@ mod total_order_acceptance {
             .await
             .expect("clear deferred index marker");
 
-        // 4. Index obs-unindexed via normal update and verify:
-        //    (a) index_pending_types = ['Condition'] does NOT block Observation prefiltering,
-        //    (b) obs-unindexed is now returned via search_index_prefilter (candidate_ids=4).
-        let existing = backend
-            .read(&tenant, "Observation", "obs-unindexed")
-            .await
-            .expect("read obs-unindexed")
-            .expect("exists");
-        backend
-            .update(&tenant, &existing, existing.content().clone())
-            .await
-            .expect("reindex via update");
-        backend
-            .mark_manifest_index_pending(&lease, &["Condition".to_string()])
-            .await
-            .expect("mark Condition only pending");
-        assert_eq!(
-            collect_ids(runner.clone(), tenant.clone(), w3_view.clone()).await,
-            vec![
-                "obs-rare-1",
-                "obs-rare-2",
-                "obs-second-coding",
-                "obs-unindexed"
-            ]
-        );
-        assert!(
-            logged(&tenant_name, "candidate_ids=4"),
-            "Condition-only index_pending must still prefilter Observation with 4 candidates"
-        );
-        backend
-            .clear_manifest_index_pending(&tenant, &manifest_id)
-            .await
-            .expect("clear Condition index_pending");
-
         // 5. Common code exceeding PREFILTER_MAX_IDS (2,000) falls back with exceeded_cap.
         admin
             .execute(
@@ -4327,7 +4363,33 @@ mod total_order_acceptance {
             "expected exceeded_cap fallback log when >2000 candidates match"
         );
 
-        // 6. search_offloaded = true MUST fall back to full scan and log search_offloaded.
+        // 6. Export-mode runner (`for_export_job()`) falls back with export_mode
+        //    even when running a native SQL query.
+        let export_runner = runner.for_export_job().expect("pg export runner");
+        let export_res = export_runner
+            .run_sql_query(
+                &tenant,
+                make_w5_query(
+                    w5_view.clone(),
+                    "SELECT id FROM obs WHERE code_code = '5905-5' ORDER BY id",
+                ),
+            )
+            .await
+            .expect("export-mode native query");
+        assert_eq!(
+            export_res.rows,
+            vec![
+                vec![Some(json!("obs-rare-1"))],
+                vec![Some(json!("obs-rare-2"))],
+                vec![Some(json!("obs-unindexed"))],
+            ]
+        );
+        assert!(
+            logged(&tenant_name, "reason=\"export_mode\""),
+            "for_export_job() runner must suppress prefiltering with export_mode"
+        );
+
+        // 7. search_offloaded = true MUST fall back to full scan and log search_offloaded.
         let offloaded_backend = PostgresBackend::new(PostgresConfig {
             search_offloaded: true,
             ..base_config
@@ -4350,5 +4412,216 @@ mod total_order_acceptance {
         );
 
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_pg_prefilter_clear_only_and_search_parameter_churn_require_full_reindex() {
+        use futures::StreamExt;
+        use helios_fhir::FhirVersion;
+        use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+        use serde_json::Value;
+        use std::sync::{Arc, Once};
+        use std::time::Duration;
+
+        static LOG_INIT: Once = Once::new();
+        LOG_INIT.call_once(|| {
+            let writer =
+                tracing_test::internal::MockWriter::new(tracing_test::internal::global_buf());
+            let dispatch = tracing_test::internal::get_subscriber(
+                writer,
+                "helios_persistence::sof::prefilter=debug",
+            );
+            let _ = tracing::dispatcher::set_global_default(dispatch);
+        });
+        let logged = |tenant: &str, needle: &str| -> bool {
+            let buf = tracing_test::internal::global_buf().lock().unwrap();
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .any(|l| l.contains(tenant) && l.contains(needle))
+        };
+
+        let pg = MatrixPg::start().await;
+        let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let backend = PostgresBackend::new(PostgresConfig {
+            host: pg.host.clone(),
+            port: pg.port,
+            dbname: "postgres".into(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            max_connections: 5,
+            data_dir: Some(data_dir),
+            ..Default::default()
+        })
+        .await
+        .expect("create pg backend");
+        backend.init_schema().await.expect("init schema");
+
+        let tenant_name = format!("pg-ledger-{}", uuid::Uuid::new_v4());
+        let tenant = TenantContext::new(
+            TenantId::new(&tenant_name),
+            TenantPermissions::full_access(),
+        );
+        let runner = backend.sof_runner().expect("pg sof runner");
+
+        backend
+            .create(
+                &tenant,
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-1",
+                    "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "5905-5"}]}
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed obs-1");
+
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "code.coding.where(code = '5905-5').exists()"}],
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let run_ids = |runner: Arc<dyn SofRunner>, tenant: TenantContext, view: Value| async move {
+            let mut stream = runner
+                .run_view(&tenant, view, ViewFilters::default())
+                .await
+                .expect("run_view");
+            let mut ids = Vec::new();
+            while let Some(row) = stream.next().await {
+                ids.push(row.expect("row")["id"].as_str().unwrap().to_string());
+            }
+            ids.sort();
+            ids
+        };
+        let run_reindex =
+            |backend: &PostgresBackend, tenant: &TenantContext, req: ReindexRequest| {
+                let backend = backend.clone();
+                let tenant = tenant.clone();
+                async move {
+                    let reindex = ReindexOperation::new(
+                        Arc::new(backend.clone()),
+                        backend.tenant_registries().clone(),
+                    );
+                    let job_id = reindex
+                        .start(tenant, req, None)
+                        .await
+                        .expect("start reindex");
+                    for _ in 0..200 {
+                        let progress = reindex.get_progress(&job_id).await.expect("progress");
+                        if progress.status == ReindexStatus::Completed {
+                            assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
+                            return;
+                        }
+                        assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    panic!("reindex did not complete in time");
+                }
+            };
+
+        // Baseline: prefilter applies cleanly.
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view.clone()).await,
+            vec!["obs-1"]
+        );
+        assert!(logged(&tenant_name, "candidate_ids=1"));
+
+        // A. `$reindex` with `clearOnly = true` wipes `search_index` and MUST
+        //    mark `search_index_dirty`, so the view still returns `obs-1` instead
+        //    of 0 rows.
+        run_reindex(
+            &backend,
+            &tenant,
+            ReindexRequest::for_types(vec!["Observation"]).clear_only(),
+        )
+        .await;
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view.clone()).await,
+            vec!["obs-1"],
+            "clearOnly must fall back to full scan and still return obs-1"
+        );
+        assert!(logged(&tenant_name, "reason=\"index_incomplete\""));
+
+        // Clean full reindex restores prefiltering.
+        run_reindex(
+            &backend,
+            &tenant,
+            ReindexRequest::for_types(vec!["Observation"]),
+        )
+        .await;
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view.clone()).await,
+            vec!["obs-1"]
+        );
+
+        // B. Historical SearchParameter churn: create a shadowing SP narrowing
+        //    Observation.code, insert `obs-shadowed` (not indexed under code!),
+        //    then DELETE the shadowing SP so the live registry looks normal again.
+        //    The dirty ledger MUST keep prefiltering disabled until a full reindex.
+        backend
+            .create(
+                &tenant,
+                "SearchParameter",
+                json!({
+                    "resourceType": "SearchParameter",
+                    "id": "shadow-obs-code",
+                    "url": "http://example.org/SearchParameter/shadow-obs-code",
+                    "name": "shadow-obs-code",
+                    "status": "active",
+                    "code": "code",
+                    "base": ["Observation"],
+                    "type": "token",
+                    "expression": "Observation.code.coding.where(system='http://only-custom')"
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("create shadowing SearchParameter");
+        backend
+            .create(
+                &tenant,
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-shadowed",
+                    "status": "final",
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "5905-5"}]}
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("create obs while shadowed");
+        backend
+            .delete(&tenant, "SearchParameter", "shadow-obs-code")
+            .await
+            .expect("delete shadowing SearchParameter");
+
+        // Even after deleting the shadowing SP, obs-shadowed has no search_index
+        // row for 5905-5, so the view MUST still fall back and return BOTH rows.
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view.clone()).await,
+            vec!["obs-1", "obs-shadowed"],
+            "historical SearchParameter churn must keep falling back until full reindex"
+        );
+
+        // A clean full reindex rebuilds obs-shadowed and restores prefiltering with 2 candidates.
+        run_reindex(
+            &backend,
+            &tenant,
+            ReindexRequest::for_types(vec!["Observation"]),
+        )
+        .await;
+        assert_eq!(
+            run_ids(runner.clone(), tenant.clone(), view).await,
+            vec!["obs-1", "obs-shadowed"]
+        );
+        assert!(
+            logged(&tenant_name, "candidate_ids=2"),
+            "full reindex after SP churn must restore prefilter with candidate_ids=2"
+        );
     }
 }

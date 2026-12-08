@@ -271,49 +271,12 @@ where
     F: FnOnce(Vec<String>) -> Fut,
     Fut: Future<Output = Result<Vec<Value>, SofError>>,
 {
-    prepare_sql_run_with_prefilter(
-        view,
-        dialect,
-        fhir_version,
-        tenant_id,
-        filters,
-        load_groups,
-        |_| async { None },
-    )
-    .await
-}
-
-/// Like [`prepare_sql_run`], allowing the caller to resolve an optional
-/// selective `search_index` candidate ID list inside its read-only snapshot.
-pub(super) async fn prepare_sql_run_with_prefilter<F, Fut, P, PFut>(
-    view: &Value,
-    dialect: SqlDialect,
-    fhir_version: FhirVersion,
-    tenant_id: &str,
-    filters: ViewFilters,
-    load_groups: F,
-    resolve_prefilter: P,
-) -> Result<Option<PreparedSqlRun>, SofError>
-where
-    F: FnOnce(Vec<String>) -> Fut,
-    Fut: Future<Output = Result<Vec<Value>, SofError>>,
-    P: FnOnce(TokenPrefilterCandidate) -> PFut,
-    PFut: Future<Output = Option<Vec<String>>>,
-{
     let Some((plan, filters)) =
         prepare_sql_run_plan(view, dialect, fhir_version, filters, load_groups).await?
     else {
         return Ok(None);
     };
-    let prefilter_ids = if filters.slice.is_none() {
-        match plan.token_prefilter_candidate() {
-            Some(cand) => resolve_prefilter(cand).await,
-            None => None,
-        }
-    } else {
-        None
-    };
-    plan.finish_with_prefilter(tenant_id, &filters, prefilter_ids)
+    plan.finish_with_prefilter(tenant_id, &filters, None)
         .map(Some)
 }
 
