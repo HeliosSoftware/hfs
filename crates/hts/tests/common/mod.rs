@@ -387,6 +387,37 @@ impl TestAppPg {
     }
 
     /// POST a FHIR JSON body to `path` with one extra request header,
+    /// returning `(status, response_body)`.
+    pub async fn post_fhir_with_header(
+        &self,
+        path: &str,
+        body: impl Into<String>,
+        header: (&str, &str),
+    ) -> (StatusCode, Value) {
+        let response = self
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/fhir+json")
+                    .header(header.0, header.1)
+                    .body(Body::from(body.into()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    /// POST a FHIR JSON body to `path` with one extra request header,
     /// returning only the status.
     pub async fn post_fhir_status_with_header(
         &self,

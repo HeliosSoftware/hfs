@@ -346,6 +346,49 @@ fn multiple_types_without_choice_take_the_first_and_warn() {
     );
 }
 
+#[test]
+fn combines_discriminators_in_one_repeating_coding() {
+    let sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/category-slicing",
+        "name": "CategorySlicing", "kind": "resource", "derivation": "constraint",
+        "type": "Observation",
+        "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Observation",
+        "snapshot": { "element": [
+            { "id": "Observation", "path": "Observation" },
+            {
+                "id": "Observation.category", "path": "Observation.category", "max": "*",
+                "slicing": { "rules": "open", "discriminator": [
+                    { "type": "value", "path": "coding.code" },
+                    { "type": "value", "path": "coding.system" }
+                ]}
+            },
+            {
+                "id": "Observation.category:Exam", "path": "Observation.category",
+                "sliceName": "Exam", "min": 1, "max": "1"
+            },
+            {
+                "id": "Observation.category:Exam.coding", "path": "Observation.category.coding",
+                "max": "1", "base": { "max": "*" }
+            },
+            {
+                "id": "Observation.category:Exam.coding.code",
+                "path": "Observation.category.coding.code", "fixedCode": "exam"
+            },
+            {
+                "id": "Observation.category:Exam.coding.system",
+                "path": "Observation.category.coding.system", "fixedUri": "http://example.org/codes"
+            }
+        ]}
+    });
+    let schema = convert(&sd).expect("conversion").schema;
+    let actual = serde_json::to_value(schema).unwrap();
+    assert_eq!(
+        actual["elements"]["category"]["slicing"]["slices"]["Exam"]["match"]["value"],
+        json!({ "coding": [{ "code": "exam", "system": "http://example.org/codes" }] })
+    );
+}
+
 /// `ordered: true` slicing carries each slice's declaration ordinal as
 /// `order` — without it the engine's ordered check has nothing to compare and
 /// silently passes (`engine/slicing.rs`).

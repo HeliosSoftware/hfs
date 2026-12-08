@@ -404,10 +404,7 @@ impl SqliteBackend {
             ))
             .build(manager)
             .map_err(|e| {
-                crate::error::StorageError::Backend(BackendError::ConnectionFailed {
-                    backend_name: "sqlite".to_string(),
-                    message: e.to_string(),
-                })
+                crate::error::StorageError::Backend(crate::error::connection_failed("sqlite", &e))
             })?;
 
         // Initialize the per-tenant search parameter registries. The loader
@@ -821,10 +818,7 @@ impl Backend for SqliteBackend {
         // than an `Internal` (500) so a down backend reads as "try again", and
         // so the readiness probe classifies it correctly.
         conn.query_row("SELECT 1", [], |_| Ok(()))
-            .map_err(|e| BackendError::Unavailable {
-                backend_name: "sqlite".to_string(),
-                message: format!("Health check failed: {}", e),
-            })?;
+            .map_err(|e| crate::error::health_check_unavailable("sqlite", &e))?;
         Ok(())
     }
 
@@ -1137,6 +1131,37 @@ mod tests {
         // Never a tenant-isolation topology beyond shared-schema (#369).
         assert!(!backend.supports(BackendCapability::SchemaPerTenant));
         assert!(!backend.supports(BackendCapability::DatabasePerTenant));
+    }
+
+    /// A pool that cannot open its first connection fails with the fixed
+    /// client text; the r2d2 error, which names the database file, is logged.
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_pool_build_failure_leaves_the_path_to_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-such-directory").join("secret.db");
+        let config = SqliteBackendConfig {
+            connection_timeout_ms: 500,
+            ..Default::default()
+        };
+
+        let Err(err) = SqliteBackend::with_config(&path, config) else {
+            panic!("a database in a missing directory must not open");
+        };
+        match err {
+            crate::error::StorageError::Backend(BackendError::ConnectionFailed {
+                backend_name,
+                message,
+            }) => {
+                assert_eq!(backend_name, "sqlite");
+                assert_eq!(
+                    message,
+                    "the database could not be reached; retry the request"
+                );
+            }
+            other => panic!("expected ConnectionFailed, got {other:?}"),
+        }
+        assert!(logs_contain("backend connection could not be obtained"));
     }
 
     #[tokio::test]
