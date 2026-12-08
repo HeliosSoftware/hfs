@@ -1731,6 +1731,17 @@ fn evaluate_with_context(
     current_item: Option<&EvaluationResult>,
 ) -> Result<(EvaluationResult, EvaluationContext), EvaluationError> {
     crate::work_budget::charge(1)?;
+    let (result, context) = evaluate_with_context_unbudgeted(expr, context, current_item)?;
+    crate::work_budget::charge_result(&result)?;
+    Ok((result, context))
+}
+
+/// [`evaluate_with_context`] without the work budget's accounting.
+fn evaluate_with_context_unbudgeted(
+    expr: &Expression,
+    context: EvaluationContext,
+    current_item: Option<&EvaluationResult>,
+) -> Result<(EvaluationResult, EvaluationContext), EvaluationError> {
     // Handle the same special case as evaluate() for type resolution
     // Check if the expression is a simple type name that matches a resource in context
     if let Expression::Term(Term::Invocation(Invocation::Member(initial_name))) = expr {

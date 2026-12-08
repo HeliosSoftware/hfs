@@ -7,6 +7,11 @@
 //! (`FHIRPATH_MAX_EVALUATION_STEPS`, default
 //! [`DEFAULT_MAX_EVALUATION_STEPS`], `0` disables it).
 //!
+//! `evaluate_with_context`, which `select()` and `where()` use for their
+//! argument, is charged the same way. A term it resolves itself, such as a
+//! variable holding a collection, would otherwise cost one step however many
+//! items it yields.
+//!
 //! Without it the work of one expression is the product of its nested
 //! iterations: three `repeat()` calls of 10,000 items each, nested through
 //! `select()`, are 10^12 inner steps.
@@ -207,6 +212,27 @@ mod tests {
             charge_result(&five).expect_err("eleven steps");
         });
         assert_eq!(DEPTH.with(Cell::get), 0);
+    }
+
+    /// `select()` and `where()` evaluate their argument without going through
+    /// `evaluate` for a plain term, so a variable's collection must be charged
+    /// there too: about 99 * 99 * 100 steps here, against about 99 * 99 * 3
+    /// when only the reference is charged.
+    #[test]
+    fn a_collection_read_from_a_variable_is_charged_per_item() {
+        let define = format!("defineVariable('r', {HUNDRED})");
+        let selected = format!("{define}.select(%r.select(%r.select(%r.count()))).count()");
+        let filtered =
+            format!("{define}.select(%r.where(%r.where(%r.count() > 0).exists())).count()");
+        for nested in [selected, filtered] {
+            let error = with_limit(Some(200_000), || run(&nested)).expect_err("refused");
+            assert!(error.contains("FHIRPATH_MAX_EVALUATION_STEPS"), "{error}");
+        }
+        let single = with_limit(Some(200_000), || {
+            run(&format!("{define}.select(%r.count())"))
+        });
+        let single = single.expect("evaluates");
+        assert!(single.contains("99"), "{single}");
     }
 
     #[test]
