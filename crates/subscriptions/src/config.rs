@@ -256,6 +256,10 @@ pub enum SmtpEncryption {
     Tls,
 }
 
+/// Entry of [`SmtpSettings::allowed_recipient_domains`] that admits every
+/// recipient domain.
+pub const ANY_RECIPIENT_DOMAIN: &str = "*";
+
 /// SMTP client configuration for the email channel.
 ///
 /// `Debug` redacts the password.
@@ -283,6 +287,14 @@ pub struct SmtpSettings {
     pub default_subject: Option<String>,
     /// Per-send timeout in seconds.
     pub timeout_secs: u64,
+    /// Domains the channel may deliver to
+    /// (`HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS`). The domain of the
+    /// `mailto:` recipient, and of a `Cc` header, must equal one of them
+    /// (ASCII case is ignored; subdomains are not implied). Empty by default:
+    /// the recipients are chosen by whoever writes the Subscription, so no
+    /// address is mailed until the operator names its domain here. An
+    /// [`ANY_RECIPIENT_DOMAIN`] entry admits every domain.
+    pub allowed_recipient_domains: Vec<String>,
 }
 
 impl std::fmt::Debug for SmtpSettings {
@@ -297,6 +309,7 @@ impl std::fmt::Debug for SmtpSettings {
             allow_from_override,
             default_subject,
             timeout_secs,
+            allowed_recipient_domains,
         } = self;
         f.debug_struct("SmtpSettings")
             .field("host", host)
@@ -308,6 +321,7 @@ impl std::fmt::Debug for SmtpSettings {
             .field("allow_from_override", allow_from_override)
             .field("default_subject", default_subject)
             .field("timeout_secs", timeout_secs)
+            .field("allowed_recipient_domains", allowed_recipient_domains)
             .finish()
     }
 }
@@ -328,6 +342,7 @@ mod tests {
             allow_from_override: false,
             default_subject: None,
             timeout_secs: 30,
+            allowed_recipient_domains: vec!["example.com".into()],
         };
         let debug = format!("{settings:?}");
         assert!(!debug.contains("SMTPSECRET"), "{debug}");
