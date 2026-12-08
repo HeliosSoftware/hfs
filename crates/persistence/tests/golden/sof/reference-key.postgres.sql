@@ -1,5 +1,5 @@
 SELECT
-  r.data->>'id' AS "id",
+  res.id AS "id",
   (split_part(coalesce(r.data#>>'{subject,0,reference}', r.data#>>'{subject,reference}'), '/', -1))::text AS "any_key",
   (CASE WHEN coalesce(r.data#>>'{subject,0,reference}', r.data#>>'{subject,reference}') LIKE 'Patient/%' OR coalesce(r.data#>>'{subject,0,reference}', r.data#>>'{subject,reference}') LIKE '%/Patient/%' THEN split_part(coalesce(r.data#>>'{subject,0,reference}', r.data#>>'{subject,reference}'), '/', -1) ELSE NULL END)::text AS "patient_key"
 FROM resources res

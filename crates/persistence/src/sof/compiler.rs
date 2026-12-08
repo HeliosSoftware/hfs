@@ -450,12 +450,7 @@ mod tests {
         });
         let q = compile(view).unwrap();
         assert_eq!(q.columns, vec!["id"]);
-        assert!(
-            q.sql
-                .contains("json_extract(CAST(r.data AS TEXT), '$.id') AS \"id\""),
-            "{}",
-            q.sql
-        );
+        assert!(q.sql.contains("r.id AS \"id\""), "{}", q.sql);
         assert!(q.sql.contains("r.tenant_id = ?1"), "{}", q.sql);
         assert!(q.sql.contains("r.resource_type = ?2"), "{}", q.sql);
         assert!(q.sql.contains("r.is_deleted = 0"), "{}", q.sql);
@@ -477,12 +472,7 @@ mod tests {
         });
         let q = compile(view).unwrap();
         assert_eq!(q.columns, vec!["id", "gender", "dob"]);
-        assert!(
-            q.sql
-                .contains("json_extract(CAST(r.data AS TEXT), '$.id') AS \"id\""),
-            "{}",
-            q.sql
-        );
+        assert!(q.sql.contains("r.id AS \"id\""), "{}", q.sql);
         assert!(
             q.sql
                 .contains("json_extract(CAST(r.data AS TEXT), '$.gender') AS \"gender\""),
@@ -576,12 +566,7 @@ mod tests {
         });
         let q = compile(view).unwrap();
         assert_eq!(q.columns, vec!["id", "family"]);
-        assert!(
-            q.sql
-                .contains("json_extract(CAST(r.data AS TEXT), '$.id') AS \"id\""),
-            "{}",
-            q.sql
-        );
+        assert!(q.sql.contains("r.id AS \"id\""), "{}", q.sql);
         assert!(
             q.sql
                 .contains("json_extract(fe.value, '$.family') AS \"family\""),
@@ -762,8 +747,8 @@ mod tests {
         });
         let q = compile_pg(view).unwrap();
         assert_eq!(q.columns, vec!["id"]);
-        assert!(q.sql.contains("r.data->>'id' AS \"id\""), "{}", q.sql);
-        // Single-read flat view scans `resources r` directly (no detoast copy).
+        assert!(q.sql.contains("r.id AS \"id\""), "{}", q.sql);
+        // Single-read / id-only flat view scans `resources r` directly (no detoast copy).
         assert!(q.sql.contains("r.tenant_id = $1"), "{}", q.sql);
         assert!(q.sql.contains("r.resource_type = $2"), "{}", q.sql);
         assert!(q.sql.contains("r.is_deleted = false"), "{}", q.sql);
@@ -861,7 +846,7 @@ mod tests {
         });
         let q = compile_pg(view).unwrap();
         assert_eq!(q.columns, vec!["id", "family"]);
-        assert!(q.sql.contains("r.data->>'id' AS \"id\""), "{}", q.sql);
+        assert!(q.sql.contains("res.id AS \"id\""), "{}", q.sql);
         assert!(
             q.sql.contains("fe.value->>'family' AS \"family\""),
             "{}",

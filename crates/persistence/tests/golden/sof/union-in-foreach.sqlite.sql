@@ -1,5 +1,5 @@
 SELECT
-  json_extract(CAST(r.data AS TEXT), '$.id') AS "id",
+  r.id AS "id",
   json_extract(fe2.value, '$.value') AS "value"
 FROM resources r
 JOIN json_each(CAST(r.data AS TEXT), '$.contact') fe ON 1=1
@@ -9,7 +9,7 @@ WHERE r.tenant_id = ?1
   AND r.is_deleted = 0
 UNION ALL
 SELECT
-  json_extract(CAST(r.data AS TEXT), '$.id') AS "id",
+  r.id AS "id",
   coalesce(json_extract(fe3.value, '$.name[0].family'), json_extract(fe3.value, '$.name.family')) AS "value"
 FROM resources r
 JOIN json_each(CAST(r.data AS TEXT), '$.contact') fe3 ON 1=1

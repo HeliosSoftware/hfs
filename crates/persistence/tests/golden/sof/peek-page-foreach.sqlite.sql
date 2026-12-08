@@ -1,5 +1,5 @@
 SELECT
-  json_extract(CAST(r.data AS TEXT), '$.id') AS "r",
+  r.id AS "r",
   json_extract(fe.value, '$.family') AS "u0"
 FROM resources r
 JOIN json_each(CAST(r.data AS TEXT), '$.name') fe ON 1=1

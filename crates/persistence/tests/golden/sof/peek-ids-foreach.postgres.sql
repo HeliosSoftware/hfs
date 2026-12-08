@@ -1,5 +1,5 @@
 SELECT
-  r.data->>'id' AS "r",
+  res.id AS "r",
   fe.value->>'family' AS "u0"
 FROM resources res
 CROSS JOIN LATERAL jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)

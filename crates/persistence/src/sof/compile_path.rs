@@ -392,6 +392,15 @@ fn lower_root_invocation(inv: &Invocation, env: &mut CompileEnv) -> Result<SqlEx
     match inv {
         Invocation::Member(name) => {
             check_plain_identifier(name, "member name")?;
+            // Storage keeps `resources.id` equal to the document's top-level
+            // `id` across every write path (the same invariant `getResourceKey()`
+            // relies on). Reading the native column skips JSON extraction on
+            // PostgreSQL and SQLite, and gives PostgreSQL exact `n_distinct = -1`
+            // planner statistics on id joins. MongoDB's emitter maps
+            // `RESOURCE_ID_COLUMN` back to `$data.id`.
+            if name == "id" && env.root_alias == RESOURCE_ROOT {
+                return Ok(SqlExpr::ColRef(RESOURCE_ID_COLUMN.to_string()));
+            }
             Ok(SqlExpr::JsonPath {
                 root: env.root_alias.clone(),
                 path: JsonPath(vec![PathStep::Field(name.clone())]),
@@ -823,6 +832,12 @@ fn extend_path(base: SqlExpr, step: PathStep, env: &CompileEnv) -> Result<SqlExp
     }
     match base {
         SqlExpr::JsonPath { root, mut path } => {
+            if root == RESOURCE_ROOT
+                && path.0.is_empty()
+                && matches!(&step, PathStep::Field(f) if f == "id")
+            {
+                return Ok(SqlExpr::ColRef(RESOURCE_ID_COLUMN.to_string()));
+            }
             if let PathStep::OfType(type_name) = &step
                 && let Some(PathStep::Field(prev)) = path.0.last()
             {
@@ -835,6 +850,16 @@ fn extend_path(base: SqlExpr, step: PathStep, env: &CompileEnv) -> Result<SqlExp
             }
             path.push(step);
             Ok(SqlExpr::JsonPath { root, path })
+        }
+        // Further navigation off root `id` (e.g. `id[0]`, `id.ofType(id)`)
+        // falls back to the JSON path so indexers and type filters keep working.
+        SqlExpr::ColRef(name) if name == RESOURCE_ID_COLUMN => {
+            let mut path = JsonPath(vec![PathStep::Field("id".to_string())]);
+            path.push(step);
+            Ok(SqlExpr::JsonPath {
+                root: RESOURCE_ROOT.to_string(),
+                path,
+            })
         }
         SqlExpr::WhereScalar {
             focus,

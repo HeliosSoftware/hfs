@@ -1538,6 +1538,10 @@ impl ResourceStorage for PostgresBackend {
             );
             obj.insert("id".to_string(), Value::String(id.clone()));
         }
+        debug_assert!(
+            !resource.is_object() || resource.get("id").and_then(Value::as_str) == Some(id.as_str()),
+            "resources.data->>'id' must match resources.id on create"
+        );
 
         let now = Utc::now();
         let version_id = "1";
@@ -2436,6 +2440,10 @@ impl PostgresBackend {
             );
             obj.insert("id".to_string(), Value::String(id.to_string()));
         }
+        debug_assert!(
+            !resource.is_object() || resource.get("id").and_then(Value::as_str) == Some(id),
+            "resources.data->>'id' must match resources.id on update"
+        );
 
         let now = Utc::now();
         let fhir_version_str = current.fhir_version().as_mime_param();
@@ -2946,6 +2954,10 @@ impl PostgresBackend {
             );
             obj.insert("id".to_string(), Value::String(id.to_string()));
         }
+        debug_assert!(
+            !resource.is_object() || resource.get("id").and_then(Value::as_str) == Some(id),
+            "resources.data->>'id' must match resources.id on restore_deleted"
+        );
 
         let now = Utc::now();
         let transaction = client

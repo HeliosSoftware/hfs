@@ -321,6 +321,10 @@ impl PostgresTransaction {
                 Value::String(resource_type.to_string()),
             );
         }
+        debug_assert!(
+            !data.is_object() || data.get("id").and_then(Value::as_str) == Some(id),
+            "resources.data->>'id' must match resources.id on transaction update"
+        );
 
         let now = Utc::now();
         let fhir_version = current.fhir_version();
@@ -1291,6 +1295,10 @@ impl Transaction for PostgresTransaction {
                 Value::String(resource_type.to_string()),
             );
         }
+        debug_assert!(
+            !data.is_object() || data.get("id").and_then(Value::as_str) == Some(id.as_str()),
+            "resources.data->>'id' must match resources.id on transaction create"
+        );
 
         let now = Utc::now();
         let version_id = "1";

@@ -14,7 +14,7 @@ JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(r.data->'item') = 'arr
   FROM rec_1 JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(rec_1.node->'item') = 'array' THEN rec_1.node->'item' WHEN jsonb_typeof(rec_1.node->'item') IS NOT NULL THEN jsonb_build_array(rec_1.node->'item') ELSE '[]'::jsonb END)) WITH ORDINALITY AS rs0(value, ord) ON TRUE
 )
 SELECT
-  r.data->>'id' AS "id",
+  r.id AS "id",
   fe.value->>'linkId' AS "top",
   rec_1.node->>'linkId' AS "child"
 FROM resources r

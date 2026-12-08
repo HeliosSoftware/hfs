@@ -347,6 +347,10 @@ impl SqliteTransaction {
                 Value::String(resource_type.to_string()),
             );
         }
+        debug_assert!(
+            !data.is_object() || data.get("id").and_then(Value::as_str) == Some(id),
+            "resources.data.id must match resources.id on sqlite transaction update"
+        );
 
         // Serialize the resource data
         let data_bytes = {
@@ -655,6 +659,10 @@ impl SqliteTransaction {
                 Value::String(resource_type.to_string()),
             );
         }
+        debug_assert!(
+            !data.is_object() || data.get("id").and_then(Value::as_str) == Some(id.as_str()),
+            "resources.data.id must match resources.id on sqlite transaction create"
+        );
 
         // Serialize the resource data
         let data_bytes = {

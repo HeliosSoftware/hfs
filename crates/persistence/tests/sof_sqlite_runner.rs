@@ -30,6 +30,10 @@ mod sof_native_sql;
 #[path = "common/sof_peek.rs"]
 mod sof_peek;
 
+#[cfg(all(feature = "sqlite", feature = "R4"))]
+#[path = "common/sof_id_invariant.rs"]
+mod sof_id_invariant;
+
 /// Peek-by-slice contract suite on the SQLite in-DB runner.
 #[cfg(all(feature = "sqlite", feature = "R4"))]
 mod peek_slice_contract {
@@ -3204,5 +3208,14 @@ mod columnar_parity {
                 ("birth".to_string(), DataType::Utf8),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn every_write_path_preserves_data_id_invariant_on_sqlite() {
+        let backend = backend().await;
+        let tenant = tenant();
+        let runner = backend.sof_runner().expect("in-DB runner");
+        super::sof_id_invariant::run_id_invariant_suite(backend.as_ref(), runner.as_ref(), &tenant)
+            .await;
     }
 }

@@ -1,5 +1,5 @@
 SELECT
-  r.data->>'id' AS "value"
+  r.id AS "value"
 FROM resources r
 WHERE r.tenant_id = $1
   AND r.resource_type = $2

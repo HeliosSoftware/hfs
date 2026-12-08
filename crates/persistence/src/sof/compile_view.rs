@@ -860,6 +860,15 @@ fn read_columns(
                     ty = SqlType::Text;
                     SqlExpr::CollectionAgg { root, path }
                 }
+                SqlExpr::ColRef(ref col_name)
+                    if col_name == super::compile_path::RESOURCE_ID_COLUMN =>
+                {
+                    ty = SqlType::Text;
+                    SqlExpr::CollectionAgg {
+                        root: format!("{ROOT_ALIAS}.data"),
+                        path: super::ir::JsonPath(vec![PathStep::Field("id".to_string())]),
+                    }
+                }
                 other => other,
             }
         } else {

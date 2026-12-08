@@ -1,5 +1,5 @@
 SELECT
-  r.data->>'id' AS "id"
+  res.id AS "id"
 FROM resources res
 CROSS JOIN LATERAL jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)
 WHERE res.tenant_id = $1

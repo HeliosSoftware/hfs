@@ -2315,6 +2315,9 @@ fn project_text(expr: &SqlExpr, lowered: &str, dialect: &dyn Dialect) -> String 
             }
         }
         SqlExpr::JsonPath { .. } | SqlExpr::Lit(_) => lowered.to_string(),
+        SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+            lowered.to_string()
+        }
         _ => dialect.cast(lowered, SqlType::Text),
     }
 }
@@ -2762,6 +2765,17 @@ fn sqlite_array_unnest_source(root: &str, path: &JsonPath) -> Option<String> {
 /// single-element array; missing intermediates produce zero rows.
 /// Computed sources propagate lowering errors instead of becoming empty.
 fn emit_sqlite_unnest_source(source: &SqlExpr) -> Result<String, SofError> {
+    let id_fallback;
+    let source = match source {
+        SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+            id_fallback = SqlExpr::JsonPath {
+                root: "r.data".to_string(),
+                path: JsonPath(vec![PathStep::Field("id".to_string())]),
+            };
+            &id_fallback
+        }
+        other => other,
+    };
     if let SqlExpr::JsonPath { root, path } = source {
         let segments_owned: Vec<String> = path
             .0
@@ -2827,6 +2841,17 @@ fn emit_pg_unnest_source_with_id(
     source: &SqlExpr,
     resource_id_col: &'static str,
 ) -> Result<String, SofError> {
+    let id_fallback;
+    let source = match source {
+        SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+            id_fallback = SqlExpr::JsonPath {
+                root: "r.data".to_string(),
+                path: JsonPath(vec![PathStep::Field("id".to_string())]),
+            };
+            &id_fallback
+        }
+        other => other,
+    };
     let raw = if let SqlExpr::JsonPath { root, path } = source {
         let segments: Vec<String> = path
             .0

@@ -1,5 +1,5 @@
 SELECT
-  r.data->>'id' AS "id",
+  res.id AS "id",
   fe2.value->>'value' AS "value"
 FROM resources res
 CROSS JOIN LATERAL jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)
@@ -10,7 +10,7 @@ WHERE res.tenant_id = $1
   AND res.is_deleted = false
 UNION ALL
 SELECT
-  r.data->>'id' AS "id",
+  res.id AS "id",
   coalesce(fe3.value#>>'{name,0,family}', fe3.value#>>'{name,family}') AS "value"
 FROM resources res
 CROSS JOIN LATERAL jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)

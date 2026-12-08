@@ -635,6 +635,10 @@ impl ResourceStorage for SqliteBackend {
             );
             obj.insert("id".to_string(), Value::String(id.clone()));
         }
+        debug_assert!(
+            !resource.is_object() || resource.get("id").and_then(Value::as_str) == Some(id.as_str()),
+            "resources.data.id must match resources.id on sqlite create"
+        );
 
         // Serialize the resource data
         let data = serde_json::to_vec(&resource)
@@ -1639,6 +1643,10 @@ impl SqliteBackend {
             );
             obj.insert("id".to_string(), Value::String(id.to_string()));
         }
+        debug_assert!(
+            !resource.is_object() || resource.get("id").and_then(Value::as_str) == Some(id),
+            "resources.data.id must match resources.id on sqlite update"
+        );
 
         // Serialize the resource data
         let data = serde_json::to_vec(&resource)
@@ -1934,6 +1942,10 @@ impl SqliteBackend {
             );
             obj.insert("id".to_string(), Value::String(id.to_string()));
         }
+        debug_assert!(
+            !resource.is_object() || resource.get("id").and_then(Value::as_str) == Some(id),
+            "resources.data.id must match resources.id on sqlite restore_deleted"
+        );
 
         let data = serde_json::to_vec(&resource)
             .map_err(|e| serialization_error(format!("Failed to serialize resource: {}", e)))?;

@@ -1635,9 +1635,9 @@ mod tests {
         };
         let (unlimited, bindings) = runtime_sql(&view, &filters);
         assert!(unlimited.contains("$3"), "{unlimited}");
-        assert!(unlimited.contains("res.last_updated >= $4"), "{unlimited}");
+        assert!(unlimited.contains("r.last_updated >= $4"), "{unlimited}");
         assert!(
-            unlimited.contains("res.id = ANY($5::text[])"),
+            unlimited.contains("r.id = ANY($5::text[])"),
             "{unlimited}"
         );
         assert_eq!(bindings[2], "text:male");

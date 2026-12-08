@@ -38,6 +38,10 @@ mod sof_native_sql;
 #[path = "common/sof_peek.rs"]
 mod sof_peek;
 
+#[cfg(feature = "R4")]
+#[path = "common/sof_id_invariant.rs"]
+mod sof_id_invariant;
+
 mod sof_pg_runner_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -3844,6 +3848,32 @@ mod total_order_acceptance {
             matches!(result, Err(SofError::Uncompilable { .. })),
             "NUL emission must fail before empty Group short circuit"
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn every_write_path_preserves_data_id_invariant_on_postgres() {
+        let pg = MatrixPg::start().await;
+        let backend = pg.backend("force_custom_plan").await;
+        backend.init_schema().await.unwrap();
+        let tenant = TenantContext::new(
+            TenantId::new("pg-id-invariant"),
+            TenantPermissions::full_access(),
+        );
+        let runner = backend.sof_runner().expect("in-DB runner");
+        super::sof_id_invariant::run_id_invariant_suite(&backend, runner.as_ref(), &tenant).await;
+
+        let (admin, task) = pg.admin().await;
+        let mismatches: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM resources \
+                 WHERE tenant_id = $1 AND NOT is_deleted AND (data->>'id' IS DISTINCT FROM id)",
+                &[&tenant.tenant_id().as_str()],
+            )
+            .await
+            .expect("query mismatches")
+            .get(0);
+        assert_eq!(mismatches, 0, "every live PG row must satisfy data->>'id' == id");
         task.abort();
     }
 }

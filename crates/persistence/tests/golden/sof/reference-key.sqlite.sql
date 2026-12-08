@@ -1,5 +1,5 @@
 SELECT
-  json_extract(CAST(r.data AS TEXT), '$.id') AS "id",
+  r.id AS "id",
   CAST(fhir_last_segment(coalesce(json_extract(CAST(r.data AS TEXT), '$.subject[0].reference'), json_extract(CAST(r.data AS TEXT), '$.subject.reference'))) AS TEXT) AS "any_key",
   CAST(CASE WHEN coalesce(json_extract(CAST(r.data AS TEXT), '$.subject[0].reference'), json_extract(CAST(r.data AS TEXT), '$.subject.reference')) LIKE 'Patient/%' OR coalesce(json_extract(CAST(r.data AS TEXT), '$.subject[0].reference'), json_extract(CAST(r.data AS TEXT), '$.subject.reference')) LIKE '%/Patient/%' THEN fhir_last_segment(coalesce(json_extract(CAST(r.data AS TEXT), '$.subject[0].reference'), json_extract(CAST(r.data AS TEXT), '$.subject.reference'))) ELSE NULL END AS TEXT) AS "patient_key"
 FROM resources r
