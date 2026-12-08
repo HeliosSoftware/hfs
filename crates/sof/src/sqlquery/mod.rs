@@ -23,6 +23,7 @@ pub mod params;
 pub mod projection;
 pub mod pushdown;
 pub mod scan;
+pub mod shape;
 pub mod terminology;
 
 pub use bind::{BINDABLE_PARAMETER_TYPES, BoundParam, SqlValue, bind_supplied_params};
@@ -42,6 +43,7 @@ pub use pushdown::{Predicate, push_down_view_definition, pushable_predicates};
 pub use scan::{
     Placeholder, ScanError, ScanResult, SourcePosition, TableRef, scan_sql, undeclared_tables,
 };
+pub use shape::{QueryShape, classify_query_shape, classify_query_shape_with_weights};
 pub use terminology::{TerminologyFlattenError, TerminologyKind, TerminologyRelation};
 
 use std::fmt;

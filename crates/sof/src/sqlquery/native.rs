@@ -76,7 +76,7 @@ impl NativeDialect {
         }
     }
 
-    fn parser_dialect(self) -> Box<dyn Dialect> {
+    pub(crate) fn parser_dialect(self) -> Box<dyn Dialect> {
         match self {
             NativeDialect::Sqlite => Box::new(SQLiteDialect {}),
             NativeDialect::Postgres => Box::new(PostgreSqlDialect {}),
@@ -497,7 +497,7 @@ impl VisitorMut for Binder<'_> {
 /// `dblink`), reads or changes settings (`set_config`, `current_setting`),
 /// reports on the server or other sessions, takes locks, sleeps, or touches
 /// sequences.
-const POSTGRES_FUNCTIONS: &[&str] = &[
+pub(crate) const POSTGRES_FUNCTIONS: &[&str] = &[
     "abs",
     "acos",
     "age",

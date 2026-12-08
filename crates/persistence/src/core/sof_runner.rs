@@ -513,6 +513,26 @@ pub struct NativeRelation {
     pub labels: Vec<String>,
     /// Where its rows come from.
     pub source: NativeRelationSource,
+    /// Optional per-relation peek slice (`Some` only for `View` relations under
+    /// peek). Kept per relation rather than on [`NativeSqlQuery::filters`] so
+    /// each leaf ViewDefinition can carry its own cursor range.
+    pub slice: Option<ViewSlice>,
+}
+
+/// Outer ordering wrapper applied to a SQL Query under `Prefer: peek`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PeekOrder {
+    /// Keep the subject's order as written (non-peek runs, or peek when the
+    /// subject has its own top-level `ORDER BY`).
+    #[default]
+    Preserve,
+    /// Wrap the subject in `SELECT * FROM (<subject>) AS peek_q ORDER BY ... LIMIT <max_rows>`
+    /// so row order is deterministic across repeated peek requests (PG sorts
+    /// by `peek_q::text COLLATE "C"`; SQLite sorts by `1..=columns`).
+    Canonical {
+        /// Number of output columns from the validation run (used by SQLite).
+        columns: usize,
+    },
 }
 
 /// A SQL Query (or SQL View) Library and its resolved dependency graph, to be
@@ -526,12 +546,18 @@ pub struct NativeSqlQuery {
     /// Values for the `:name` parameters the SQL may use.
     pub bindings: Vec<BoundParam>,
     /// `patient`, `group`, `_since` and stored-version filters, applied to
-    /// every ViewDefinition relation. `limit` is ignored.
+    /// every ViewDefinition relation. `limit` is ignored; `slice` must be
+    /// `None` (per-relation slices live on [`NativeRelation::slice`]).
     pub filters: ViewFilters,
     /// Rows of the result to return; further rows are dropped, not an error.
     pub max_rows: usize,
     /// Time limit for the statement.
     pub timeout: Duration,
+    /// True when executing as part of a `$sql-run` peek (on PostgreSQL, sets
+    /// `SET LOCAL max_parallel_workers_per_gather = 0` for determinism).
+    pub peek: bool,
+    /// Outer ordering wrapper for deterministic peek output.
+    pub peek_order: PeekOrder,
 }
 
 /// Abstraction over in-process and in-DB SQL-on-FHIR execution strategies.

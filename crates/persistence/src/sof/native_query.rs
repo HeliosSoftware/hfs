@@ -91,12 +91,13 @@ fn quoted(name: &str) -> Result<String, SqlQueryError> {
 /// How a failure to compile or prepare a dependency view is reported: a view
 /// the backend cannot run is the Library's problem (`422`), not a server
 /// fault.
-fn view_error(display: &str, error: SofError) -> SqlQueryError {
+fn view_error(display: &str, error: SofError, timeout_secs: u64) -> SqlQueryError {
     match error {
         SofError::Uncompilable { .. } | SofError::InvalidViewDefinition(_) => {
             SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {error}"))
         }
         SofError::Unavailable(message) => SqlQueryError::SourceUnavailable(message),
+        SofError::Timeout(_) => SqlQueryError::Timeout { secs: timeout_secs },
         other => SqlQueryError::SourceStream(format!("dependency view '{display}': {other}")),
     }
 }
@@ -278,6 +279,7 @@ struct Composer<'a> {
     fhir_version: FhirVersion,
     tenant_id: &'a str,
     filters: ViewFilters,
+    timeout_secs: u64,
     ctes: Vec<String>,
     params: Vec<NativeParam>,
     /// Lookup keys of every label defined so far, and of all labels of the
@@ -302,16 +304,20 @@ impl Composer<'_> {
             SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {e}"))
         })?;
         let node = quoted(&relation.name)?;
+        let filters = ViewFilters {
+            slice: relation.slice.clone(),
+            ..self.filters.clone()
+        };
         let prepared = prepare_sql_run(
             view,
             self.dialect,
             self.fhir_version,
             self.tenant_id,
-            self.filters.clone(),
+            filters,
             load_groups,
         )
         .await
-        .map_err(|e| view_error(display, e))?;
+        .map_err(|e| view_error(display, e, self.timeout_secs))?;
         let Some(prepared) = prepared else {
             self.ctes.push(format!(
                 "{node} AS ({})",
@@ -505,6 +511,7 @@ where
             limit: None,
             ..query.filters.clone()
         },
+        timeout_secs: query.timeout.as_secs(),
         ctes: Vec::new(),
         params: Vec::new(),
         labels,
@@ -516,8 +523,22 @@ where
                     .add_view(index, relation, view, &load_groups)
                     .await?
             }
-            NativeRelationSource::Sql(sql) => composer.add_sql_view(relation, sql)?,
+            NativeRelationSource::Sql(sql) => {
+                if relation.slice.is_some() {
+                    return Err(SqlQueryError::Internal(format!(
+                        "slice filter is not valid on SQL View relation '{}'",
+                        relation.name
+                    )));
+                }
+                composer.add_sql_view(relation, sql)?
+            }
             NativeRelationSource::Rows { columns, rows } => {
+                if relation.slice.is_some() {
+                    return Err(SqlQueryError::Internal(format!(
+                        "slice filter is not valid on Rows relation '{}'",
+                        relation.name
+                    )));
+                }
                 composer.add_rows(relation, columns, rows)?
             }
         }

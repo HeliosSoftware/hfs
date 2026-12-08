@@ -13,8 +13,9 @@
 //!   [`MAX_SQL_VALUE_BYTES`], so a value past it fails the statement instead
 //!   of being allocated.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use helios_fhir::FhirVersion;
 use helios_sof::sqlquery::{MAX_SQL_VALUE_BYTES, QueryResult, SqlQueryError, read_query_result};
@@ -24,7 +25,7 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use tracing::{debug, trace};
 
-use crate::core::sof_runner::NativeSqlQuery;
+use crate::core::sof_runner::{NativeSqlQuery, PeekOrder, SofError};
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
@@ -34,6 +35,16 @@ use super::sqlite::{SqliteParam, load_group_documents};
 /// SQLite virtual-machine steps between two checks of the time limit.
 const PROGRESS_STEPS: i32 = 10_000;
 
+/// Signals the SQLite progress handler to abort the running statement if the
+/// async caller is dropped (for example when an outer peek timeout fires).
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Runs `query` for `tenant` as one read-only statement.
 pub(super) async fn run_sql_query(
     pool: &Pool<SqliteConnectionManager>,
@@ -41,6 +52,8 @@ pub(super) async fn run_sql_query(
     tenant: &TenantContext,
     query: NativeSqlQuery,
 ) -> Result<QueryResult, SqlQueryError> {
+    let deadline = Instant::now() + query.timeout;
+    let timeout_secs = query.timeout.as_secs();
     let tenant_id = tenant.tenant_id().to_string();
     let stored_version = query.filters.fhir_version.map(|v| v.as_mime_param());
     let composed = compose(
@@ -49,24 +62,54 @@ pub(super) async fn run_sql_query(
         &tenant_id,
         &query,
         |refs| {
-            load_group_documents(
-                pool.clone(),
-                tenant_id.clone(),
-                stored_version,
-                Some(query.timeout),
-                refs,
-            )
+            let pool = pool.clone();
+            let tenant_id = tenant_id.clone();
+            async move {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(|| SofError::Timeout("SQL query group load timed out".into()))?;
+                load_group_documents(pool, tenant_id, stored_version, Some(remaining), refs).await
+            }
         },
     )
     .await?;
+    if deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .is_none()
+    {
+        return Err(SqlQueryError::Timeout { secs: timeout_secs });
+    }
+    let max_rows = query.max_rows;
+    let composed = ComposedQuery {
+        sql: wrap_peek_order(composed.sql, query.peek_order, max_rows),
+        params: composed.params,
+    };
     debug!(runner = "sqlite-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
     trace!(runner = "sqlite-indb", sql = %composed.sql, "composed SQL query");
     let pool = pool.clone();
-    let max_rows = query.max_rows;
-    let timeout = query.timeout;
-    tokio::task::spawn_blocking(move || execute(&pool, composed, max_rows, timeout))
-        .await
-        .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+    tokio::task::spawn_blocking(move || {
+        execute(&pool, composed, max_rows, deadline, timeout_secs, cancelled)
+    })
+    .await
+    .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?
+}
+
+fn wrap_peek_order(sql: String, peek_order: PeekOrder, max_rows: usize) -> String {
+    match peek_order {
+        PeekOrder::Canonical { columns } if columns > 0 => {
+            let ordinals = (1..=columns)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
+            format!("SELECT * FROM (\n{sql}\n) AS peek_q ORDER BY {ordinals} LIMIT {limit}")
+        }
+        _ => sql,
+    }
 }
 
 /// Removes the statement's hooks and puts back the connection's value size
@@ -88,7 +131,9 @@ fn execute(
     pool: &Pool<SqliteConnectionManager>,
     composed: ComposedQuery,
     max_rows: usize,
-    timeout: Duration,
+    deadline: Instant,
+    timeout_secs: u64,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<QueryResult, SqlQueryError> {
     let mut conn = pool.get().map_err(|e| {
         SqlQueryError::SourceUnavailable(format!("failed to acquire SQLite connection: {e}"))
@@ -118,17 +163,17 @@ fn execute(
         .set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE_BYTES)?;
     // Fail closed: if the authorizer cannot be installed, run nothing.
     hooks.0.authorizer(Some(read_only))?;
-    let deadline = Instant::now() + timeout;
-    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&timed_out);
+    let cancel_flag = Arc::clone(&cancelled);
     hooks.0.progress_handler(
         PROGRESS_STEPS,
         Some(move || {
             let over = Instant::now() >= deadline;
             if over {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                flag.store(true, Ordering::Relaxed);
             }
-            over
+            over || cancel_flag.load(Ordering::Relaxed)
         }),
     )?;
 
@@ -137,10 +182,8 @@ fn execute(
     if let Some(message) = refused.get() {
         return Err(SqlQueryError::NotSelect(message.clone()));
     }
-    if timed_out.load(std::sync::atomic::Ordering::Relaxed) && result.is_err() {
-        return Err(SqlQueryError::Timeout {
-            secs: timeout.as_secs(),
-        });
+    if timed_out.load(Ordering::Relaxed) && result.is_err() {
+        return Err(SqlQueryError::Timeout { secs: timeout_secs });
     }
     result
 }
@@ -193,6 +236,8 @@ fn refusal(action: &AuthAction<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn pool() -> Pool<SqliteConnectionManager> {
@@ -213,7 +258,9 @@ mod tests {
                 params: Vec::new(),
             },
             10,
-            Duration::from_secs(30),
+            Instant::now() + Duration::from_secs(30),
+            30,
+            Arc::new(AtomicBool::new(false)),
         )
     }
 
@@ -269,5 +316,102 @@ mod tests {
 
         assert!(select(&pool, "DELETE FROM sqlite_master").is_err());
         assert_eq!(length_limit(&pool), before);
+    }
+
+    #[tokio::test]
+    async fn sliced_cte_uses_primary_key_index_in_sqlite_explain() {
+        use crate::backends::sqlite::SqliteBackend;
+        use crate::core::ResourceStorage;
+        use crate::core::sof_runner::{
+            NativeRelation, NativeRelationSource, NativeSqlQuery, ViewFilters, ViewSlice,
+        };
+        use crate::tenant::{TenantId, TenantPermissions};
+        use serde_json::json;
+
+        let backend = SqliteBackend::in_memory().expect("sqlite in-memory");
+        backend.init_schema().expect("init schema");
+        let tenant =
+            TenantContext::new(TenantId::new("explain-t"), TenantPermissions::full_access());
+        for i in 0..20 {
+            backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({
+                        "resourceType": "Patient",
+                        "id": format!("p-{i:04}"),
+                        "gender": if i % 2 == 0 { "female" } else { "male" }
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed");
+        }
+
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "gender", "path": "gender", "type": "code"}
+            ]}]
+        });
+        let query = NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "pts".to_string(),
+                labels: vec!["pts".to_string()],
+                source: NativeRelationSource::View(view),
+                slice: Some(ViewSlice::Range {
+                    after: "p-0001".to_string(),
+                    through: "p-0005".to_string(),
+                }),
+            }],
+            sql: "SELECT id, gender FROM pts".to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 101,
+            timeout: Duration::from_secs(5),
+            peek: true,
+            peek_order: PeekOrder::Canonical { columns: 2 },
+        };
+        let composed = compose(
+            SqlDialect::Sqlite,
+            FhirVersion::R4,
+            tenant.tenant_id().as_str(),
+            &query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .expect("compose");
+        let wrapped = wrap_peek_order(composed.sql, query.peek_order, query.max_rows);
+
+        let conn = backend.get_connection().expect("conn");
+        let explain_sql = format!("EXPLAIN QUERY PLAN {wrapped}");
+        let mut stmt = conn.prepare(&explain_sql).expect("prepare explain");
+        for (index, param) in composed.params.iter().enumerate() {
+            if let NativeParam::Runtime(value) = param {
+                stmt.raw_bind_parameter(index + 1, SqliteParam::from_runtime(value.clone()))
+                    .expect("bind");
+            }
+        }
+        let mut rows = stmt.raw_query();
+        let mut details = Vec::new();
+        while let Some(row) = rows.next().expect("explain row") {
+            let detail: String = row.get(3).expect("detail col");
+            details.push(detail);
+        }
+        let joined = details.join("\n");
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("SEARCH") && (d.contains("PRIMARY KEY") || d.contains("INDEX"))),
+            "expected SQLite EXPLAIN QUERY PLAN to use an index/PRIMARY KEY on resources:\n{joined}"
+        );
+        assert!(
+            !details.iter().any(|d| d.starts_with("SCAN r")),
+            "sliced CTE must not full-scan resources:\n{joined}"
+        );
     }
 }

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use helios_fhir::FhirVersion;
 use helios_persistence::core::ResourceStorage;
 use helios_persistence::core::sof_runner::{
-    NativeRelation, NativeRelationSource, NativeSqlQuery, SofRunner, ViewFilters,
+    NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder, SofRunner, ViewFilters,
+    ViewSlice,
 };
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 use helios_sof::sqlquery::{
@@ -59,6 +60,7 @@ fn view(name: &str, labels: &[&str], view: Value) -> NativeRelation {
         display: view["name"].as_str().unwrap_or(name).to_string(),
         labels: labels.iter().map(|l| (*l).to_string()).collect(),
         source: NativeRelationSource::View(view),
+        slice: None,
     }
 }
 
@@ -77,6 +79,8 @@ fn query(relations: Vec<NativeRelation>, sql: &str) -> NativeSqlQuery {
         filters: ViewFilters::default(),
         max_rows: 1000,
         timeout: Duration::from_secs(30),
+        peek: false,
+        peek_order: PeekOrder::Preserve,
     }
 }
 
@@ -200,6 +204,7 @@ pub async fn run_suite<S: ResourceStorage>(storage: &S, runner: Arc<dyn SofRunne
     only_the_callers_tenant_is_read(&runner, &main, &other).await;
     sql_views_and_supplied_rows_are_relations(&runner, &main).await;
     request_filters_narrow_every_view(&runner, &main).await;
+    per_relation_slices_and_canonical_peek_order(&runner, &main).await;
     the_result_is_capped_not_refused(&runner, &main).await;
     stored_tables_and_unsafe_sql_are_refused(&runner, &main, dialect).await;
     a_statement_past_its_time_limit_is_stopped(&runner, &main).await;
@@ -374,6 +379,7 @@ async fn sql_views_and_supplied_rows_are_relations(
         source: NativeRelationSource::Sql(
             "WITH f AS (SELECT id FROM p WHERE gender = 'female') SELECT id FROM f".to_string(),
         ),
+        slice: None,
     });
     relations.push(NativeRelation {
         name: "__sof_node_3".to_string(),
@@ -389,6 +395,7 @@ async fn sql_views_and_supplied_rows_are_relations(
                 json!({"system": "http://loinc.org", "code": "it's"}),
             ],
         },
+        slice: None,
     });
     let result = run(
         runner,
@@ -613,4 +620,61 @@ async fn a_statement_past_its_time_limit_is_stopped(
         "{:?}",
         start.elapsed()
     );
+}
+
+async fn per_relation_slices_and_canonical_peek_order(
+    runner: &Arc<dyn SofRunner>,
+    main: &TenantContext,
+) {
+    // Shared-filter slice is still rejected by compose().
+    let mut shared_slice = query(standard_relations(), "SELECT id FROM p");
+    shared_slice.filters.slice = Some(ViewSlice::Range {
+        after: String::new(),
+        through: "p2".to_string(),
+    });
+    let err = refused(runner, main, shared_slice).await;
+    assert!(matches!(err, SqlQueryError::Internal(_)), "{err:?}");
+
+    // Per-relation slices narrow each view independently.
+    let mut relations = standard_relations();
+    relations[0].slice = Some(ViewSlice::Range {
+        after: String::new(),
+        through: "p2".to_string(),
+    });
+    relations[1].slice = Some(ViewSlice::Range {
+        after: String::new(),
+        through: "o2".to_string(),
+    });
+    let mut q = query(
+        relations,
+        "SELECT p.id AS pid, o.id AS oid FROM p JOIN o ON o.patient_id = p.id",
+    );
+    q.peek = true;
+    q.peek_order = PeekOrder::Canonical { columns: 2 };
+    let first = run(runner, main, q.clone()).await;
+    let second = run(runner, main, q).await;
+    assert_eq!(first.rows, second.rows);
+    // Only p1/p2 x o1/o2 are in range, and both o1 and o2 belong to p1.
+    assert_eq!(
+        objects(&first),
+        vec![
+            json!({"pid": "p1", "oid": "o1"}),
+            json!({"pid": "p1", "oid": "o2"}),
+        ]
+    );
+
+    // Empty range Range("", "") returns 0 rows and preserves output column names.
+    let mut empty_rels = standard_relations();
+    for rel in &mut empty_rels {
+        rel.slice = Some(ViewSlice::Range {
+            after: String::new(),
+            through: String::new(),
+        });
+    }
+    let mut val_q = query(empty_rels, "SELECT id, gender FROM p");
+    val_q.max_rows = 1;
+    val_q.peek = true;
+    let val_res = run(runner, main, val_q).await;
+    assert_eq!(val_res.columns, vec!["id", "gender"]);
+    assert!(val_res.rows.is_empty());
 }

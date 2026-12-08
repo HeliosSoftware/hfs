@@ -174,7 +174,7 @@ mod sof_pg_runner_tests {
     #[ignore = "profile; needs Docker and takes minutes"]
     async fn native_sql_profile() {
         use helios_persistence::core::sof_runner::{
-            NativeRelation, NativeRelationSource, NativeSqlQuery,
+            NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder,
         };
         use std::time::{Duration, Instant};
 
@@ -253,12 +253,15 @@ mod sof_pg_runner_tests {
                             display: "observation_flat".to_string(),
                             labels: vec!["obs".to_string()],
                             source: NativeRelationSource::View(view.clone()),
+                            slice: None,
                         }],
                         sql: sql.to_string(),
                         bindings: Vec::new(),
                         filters: ViewFilters::default(),
                         max_rows: 100_000,
                         timeout: Duration::from_secs(300),
+                        peek: false,
+                        peek_order: PeekOrder::Preserve,
                     },
                 )
                 .await

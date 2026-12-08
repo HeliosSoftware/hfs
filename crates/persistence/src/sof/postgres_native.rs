@@ -16,7 +16,7 @@
 //! subquery with `ORDER BY` is not flattened) and its column names and types.
 
 use std::error::Error;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use deadpool_postgres::Pool;
@@ -27,7 +27,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tracing::{debug, trace};
 
-use crate::core::sof_runner::NativeSqlQuery;
+use crate::core::sof_runner::{NativeSqlQuery, PeekOrder, SofError};
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
@@ -42,6 +42,8 @@ pub(super) async fn run_sql_query(
     tenant: &TenantContext,
     query: NativeSqlQuery,
 ) -> Result<QueryResult, SqlQueryError> {
+    let deadline = Instant::now() + query.timeout;
+    let secs = query.timeout.as_secs();
     let tenant_id = tenant.tenant_id().to_string();
     let stored_version = query.filters.fhir_version.map(|v| v.as_mime_param());
     let group_tenant = tenant_id.as_str();
@@ -51,21 +53,24 @@ pub(super) async fn run_sql_query(
         &tenant_id,
         &query,
         |refs| async move {
-            load_group_documents(
-                pool,
-                group_tenant,
-                stored_version,
-                Some(query.timeout),
-                &refs,
-            )
-            .await
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| SofError::Timeout("SQL query group load timed out".into()))?;
+            load_group_documents(pool, group_tenant, stored_version, Some(remaining), &refs).await
         },
     )
     .await?;
+    if deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .is_none()
+    {
+        return Err(SqlQueryError::Timeout { secs });
+    }
     debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
     trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
 
-    let secs = query.timeout.as_secs();
     let mut client = pool.get().await.map_err(|e| {
         SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
     })?;
@@ -75,12 +80,18 @@ pub(super) async fn run_sql_query(
         .start()
         .await
         .map_err(|e| query_error(&e, secs))?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .unwrap_or(Duration::from_millis(1));
     let result = execute(
         &tx,
         &composed.sql,
         composed.params,
         query.max_rows,
-        query.timeout,
+        remaining,
+        query.peek,
+        query.peek_order,
     )
     .await;
     let _ = tx.rollback().await;
@@ -107,16 +118,32 @@ async fn execute(
     params: Vec<NativeParam>,
     max_rows: usize,
     timeout: Duration,
+    peek: bool,
+    peek_order: PeekOrder,
 ) -> Result<QueryResult, Failure> {
     // At least 1 ms: `0` would lift the limit.
     let ms = u64::try_from(timeout.as_millis())
         .unwrap_or(u64::MAX)
         .max(1);
-    tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
+    if peek {
+        tx.batch_execute(&format!(
+            "SET LOCAL statement_timeout = {ms}; SET LOCAL max_parallel_workers_per_gather = 0"
+        ))
         .await?;
+    } else {
+        tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
+            .await?;
+    }
 
     let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
-    let sql = format!("SELECT * FROM (\n{sql}\n) AS hfs_query_result LIMIT {limit}");
+    let sql = match peek_order {
+        PeekOrder::Canonical { .. } => format!(
+            "SELECT * FROM (\n{sql}\n) AS peek_q ORDER BY peek_q::text COLLATE \"C\" LIMIT {limit}"
+        ),
+        PeekOrder::Preserve => {
+            format!("SELECT * FROM (\n{sql}\n) AS hfs_query_result LIMIT {limit}")
+        }
+    };
     let statement = tx.prepare(&sql).await?;
     let mut columns = Vec::with_capacity(statement.columns().len());
     let mut column_types = Vec::with_capacity(statement.columns().len());
