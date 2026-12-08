@@ -2,7 +2,7 @@
 
 A FHIR Terminology Server built in Rust, implementing the [HL7 FHIR Terminology Service](http://hl7.org/fhir/terminology-service.html) specification. HTS runs as a standalone binary and can be wired into any of the other Helios Software binaries via a single environment variable:
 
-- [HFS](../hfs/README.md) - `HFS_TERMINOLOGY_SERVER` enables `:in`/`:not-in` search modifiers and FHIRPath `memberOf()`/`subsumes()` ([details](../hfs/README.md#configuration))
+- [HFS](../hfs/README.md) - `HFS_TERMINOLOGY_SERVER` enables the `:in` and token `:below`/`:above` search modifiers (`:not-in` is not implemented) and FHIRPath `memberOf()`/`subsumes()` ([details](../hfs/README.md#configuration))
 - [FHIRPath CLI and Server](../fhirpath/README.md) - `FHIRPATH_TERMINOLOGY_SERVER` powers terminology-aware FHIRPath evaluation ([details](../fhirpath/README.md#terminology-service-integration))
 - [SOF CLI and Server](../sof/README.md) - `SOF_TERMINOLOGY_SERVER` enables FHIRPath terminology functions inside ViewDefinitions ([details](../sof/README.md#configuration))
 
@@ -29,7 +29,7 @@ All six standard [FHIR Terminology Service](http://hl7.org/fhir/terminology-serv
 | `$subsumes` | [CodeSystem/$subsumes](https://hl7.org/fhir/codesystem-operation-subsumes.html) | Test concept hierarchy (subsumes / subsumed-by / equivalent / not-subsumed) via recursive CTE - no runtime graph traversal |
 | `$expand` | [ValueSet/$expand](https://hl7.org/fhir/valueset-operation-expand.html) | Expand a ValueSet with lazy evaluation and materialized cache (computed once, cached across requests) |
 | `$translate` | [ConceptMap/$translate](https://hl7.org/fhir/conceptmap-operation-translate.html) | Translate a code using a ConceptMap |
-| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Compute transitive closure over a concept hierarchy and ConceptMap mappings; at most 1000 `concept` parameters per request (more is 422 `too-costly`) |
+| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Compute transitive closure over a concept hierarchy and ConceptMap mappings; at most 1000 `concept` parameters per request and at most 50,000 `target` entries in the answer (more of either is 422 `too-costly`) |
 
 - [CRUD and search](https://hl7.org/fhir/http.html) for CodeSystem, ValueSet, and ConceptMap resources
 - [Batch](https://hl7.org/fhir/http.html#transaction) endpoint supporting `$validate-code` and `$translate` in a single request
@@ -127,6 +127,8 @@ docker run -p 8090:8090 \
   -e HTS_BOOTSTRAP_DIR= \
   ghcr.io/heliossoftware/hts:latest
 ```
+
+A bootstrap file is imported once and skipped while it is unchanged. A resource in it is left out when a resource created through the REST API holds its canonical URL and version (or, for a ConceptMap, its id). The file is then still recorded, together with the resources it left out, and later startups only check whether those REST resources still exist: the file is imported again at the first startup after one of them is deleted. While resources are left out, each startup logs a warning naming the files, and `/metrics` reports `hts_bootstrap_refused_files` and `hts_bootstrap_refused_resources` (both `0` when nothing is left out; absent when `HTS_BOOTSTRAP_DIR` is empty).
 
 See [Environment Variables](#environment-variables) for all available configuration options.
 
@@ -356,6 +358,8 @@ Usage: hts run [OPTIONS]
 Options:
       --port <PORT>                Server port [env: HTS_SERVER_PORT=] [default: 8090]
       --host <HOST>                Host to bind [env: HTS_SERVER_HOST=] [default: 127.0.0.1]
+      --allowed-hosts <HOSTS>      Host names requests may be addressed to (comma-separated,
+                                   or * for any) [env: HTS_ALLOWED_HOSTS=] [default: ]
       --log-level <LOG_LEVEL>      Log level (error, warn, info, debug, trace)
                                    [env: HTS_LOG_LEVEL=] [default: info]
       --database-url <URL>         Database URL [env: HTS_DATABASE_URL=] [default: ./data/hts.db]
@@ -377,21 +381,53 @@ Options:
 |----------|---------|-------------|
 | `HTS_SERVER_PORT` | 8090 | Server port |
 | `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind |
+| `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `HTS_SERVER_HOST` is a loopback address, and then only `localhost` and loopback addresses are allowed; any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HTS, list the public name here. |
 | `HTS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HTS_DATABASE_URL` | ./data/hts.db | SQLite database file path |
 | `HTS_STORAGE_BACKEND` | sqlite | Storage backend (`sqlite` or `postgres`) |
 | `HTS_ENABLE_CORS` | true | Enable CORS |
 | `HTS_CORS_ORIGINS` | * | Allowed CORS origins. A write (`POST /import`, resource create, update or delete, `$closure`) sent by a page on another origin is refused with `403` unless its origin is listed here explicitly; `*` lists none. Reads and non-browser clients are not affected. |
 | `HTS_MAX_BODY_SIZE` | 10485760 | Max request body size (bytes; applies to the decompressed body for compressed requests) |
-| `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. Not checked when `count` pages the response, except for a tree (`hierarchical=true`) expansion, which ignores `count` and is always checked. |
+| `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. A request that sets `count` is served a page instead: the total is not checked, and a `count` above the limit in force for the request is lowered to it (`expansion.parameter` reports the page size served). A tree (`hierarchical=true`) expansion ignores `count` and is always checked. A tree lists a concept under each of its parents, so it can hold more entries than `expansion.total` reports; the limit applies to the entries of the tree as well as to the total. |
 | `HTS_MAX_EXPANSION_SIZE_CEILING` | 100000 | Largest value a request may set the limit to through the `X-TOO-COSTLY-THRESHOLD` header. The header lowers the limit for its own request or raises it up to this ceiling, never beyond. A ceiling below `HTS_MAX_EXPANSION_SIZE` is treated as `HTS_MAX_EXPANSION_SIZE`, with a warning at startup. The built-in web UI offers thresholds up to this value. |
 | `HTS_BOOTSTRAP_DIR` | (none) | Directory of terminology files synchronized into the database on startup. The Docker image sets this to `/app/terminology-data`. |
 | `HTS_BOOTSTRAP_BATCH_SIZE` | 5000 | Concepts per import batch during bootstrap sync. Larger batches amortize per-batch transaction/bookkeeping overhead for big terminologies (SNOMED CT, LOINC) at the cost of peak memory. |
 | `HTS_IMPORT_LANGUAGES` | (all) | Comma-separated BCP-47 tags restricting which translation languages are imported from multilingual distributions (SNOMED RF2 descriptions, LOINC linguistic variants), e.g. `de,fr-FR`. Matching is BCP-47-aware and *best-tier*: a specific `es-ES` imports only `es-ES` (not the siblings `es-AR`/`es-MX`), while a bare `es` imports every `es-*`. English is always retained. Also available as `--languages` on `hts import`. Changing it re-triggers bootstrap imports of affected files. |
 
+A terminology operation (`$lookup`, `$validate-code`, `$expand`, `$subsumes`,
+`$translate`, `$closure`, `$batch-validate-code`) is refused with `400` when a
+parameter name or a scalar parameter value is longer than 8192 bytes. This
+limit is fixed. It applies to POST bodies and query strings, and to the
+strings inside a `valueCoding` or `valueCodeableConcept`. Inline resources
+(`valueSet`, `tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a
+VCL implicit ValueSet `url` has its own limit (see
+[Expand a VCL expression](#expand-a-vcl-expression)).
+
 Request bodies sent with `Content-Encoding: gzip` (also `deflate`, `br`,
 `zstd`) are decompressed transparently; unsupported encodings are rejected
 with `415`. Responses are compressed when the client sends `Accept-Encoding`.
+
+### Upgrading a database that predates import ownership
+
+HTS records, for each stored CodeSystem, ValueSet and ConceptMap, whether the
+package that supplied it owns its canonical URL. An import that carries no such
+claim is refused when it would replace content an owner supplied. A database
+created before this was recorded has no rank on its existing rows. On the first
+start after the upgrade HTS imports every `.tgz` package in
+`HTS_BOOTSTRAP_DIR` again, which ranks what those packages hold.
+
+Content that reached the database another way is not ranked by that step:
+
+- a package or bundle imported with `hts import` or `POST /import`;
+- a package that was bootstrapped and has since been removed from
+  `HTS_BOOTSTRAP_DIR`.
+
+Until it is ranked, an unattributed import of the same canonical URL can
+replace it. On every start, after the bootstrap sync, HTS logs a warning while
+such rows remain. The warning gives the number of unranked CodeSystem, ValueSet
+and ConceptMap rows and up to 20 of their canonical URLs. To clear it, import
+the package or bundle that supplied the content again, for example
+`hts import ./package.tgz`.
 
 ## Storage Backends
 
@@ -451,7 +487,9 @@ hts run --storage-backend postgres \
   --database-url "postgresql://user:pass@db.example.com/hts?sslmode=verify-full&sslrootcert=/etc/hts/db-ca.pem"
 ```
 
-Terminology statements run with a 30 s `statement_timeout`, the same as the HTTP request timeout, so a statement is stopped once its request has timed out. An `options=-c statement_timeout=...` parameter in the URL takes precedence; other `options` are kept. The timeout is for requests: startup migration, the bootstrap import and `hts import` run without it. A `regex` filter value longer than 1,024 bytes is refused with 400.
+Terminology statements run with a 30 s `statement_timeout`, the same as the HTTP request timeout, so a statement is stopped once its request has timed out. An `options=-c statement_timeout=...` parameter in the URL takes precedence; other `options` are kept. The timeout is for requests: startup migration, the bootstrap import and `hts import` run without it. A `regex` filter value longer than 1,024 bytes is refused with 400. `regex` filters are matched by the server with the Rust `regex` crate on both backends, in time linear in the pattern and the data; a pattern that uses backreferences or lookaround is refused with 400.
+
+The PostgreSQL pool holds 32 connections. A ValueSet expansion that no cache answers (`$expand`, and `ValueSet/$validate-code` when it has to compute the expansion) runs in one of 8 slots, so that slow expansions cannot occupy the whole pool and `$lookup`, `$validate-code` and reads keep being answered. An expansion waits up to 5 s for a slot without holding a connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`.
 
 ## API Endpoints
 
@@ -798,7 +836,7 @@ curl -G http://localhost:8090/ValueSet/\$expand \
 - `(system)<<code` (hierarchy operator without a property) is accepted as `concept<<code`.
 - Supported: `*`, `=`, `<<`, `~<<`, `<`, `<!`, `>>`, `/` (regex), `^{a,b}` / `~^{a,b}`, `^(valueSet)`, `;` `,` `-`, grouping. Parsed but answered with 501: `!!<`, `?`, `.` (of), `^{filter…}`, `prop^URI`.
 - Malformed VCL returns 400 with an `OperationOutcome` naming the 1-based position.
-- Limits: 64 KiB expression, 32 nesting levels; `$validate-code` over very large sets returns 422 `too-costly`.
+- Limits: 64 KiB expression (measured after percent-decoding; the `url` value itself may be up to three times that), 32 nesting levels; `$validate-code` over very large sets returns 422 `too-costly`.
 
 ### Check Concept Hierarchy
 
@@ -870,11 +908,14 @@ HFS propagates the URL to its embedded FHIRPath engine as `FHIRPATH_TERMINOLOGY_
 | Feature | Delegation |
 |---------|-----------|
 | FHIR search `:in` modifier | `POST /ValueSet/$expand` - expands the ValueSet, then filters results |
-| FHIR search `:not-in` modifier | `POST /ValueSet/$expand` - expands the ValueSet, then excludes matches |
+| FHIR search `:below` / `:above` on a `system\|code` value | `POST /ValueSet/$expand` - expands the code hierarchy, then filters results |
+| FHIR search `:not-in` modifier | Not implemented: answered `501 Not Implemented` |
 | FHIRPath `memberOf()` | `POST /ValueSet/$validate-code` |
 | FHIRPath `subsumes()` | `POST /CodeSystem/$subsumes` |
 
 Without `HFS_TERMINOLOGY_SERVER`, these features fail with a clear error naming the variable to set — the search modifiers return `501 Not Implemented`, and the FHIRPath functions raise an evaluation error. They deliberately do not fall back to a public terminology server or to a silent `false`, because both would send codes to a server the operator never chose, or quietly produce wrong answers.
+
+When HTS is set but a search expansion fails, HFS answers according to the request's `Prefer: handling` (#3466); a search entry in a batch or transaction Bundle follows the Bundle request's. With `Prefer: handling=strict` the search fails with an OperationOutcome: `400` when HTS answers `404` (unknown ValueSet) or another `4xx`, `422` when it answers `422` (an expansion above `HTS_MAX_EXPANSION_SIZE`, default 3500, with issue code `too-costly`, or for example a circular ValueSet reference), `501` when it answers `501`, and `503` (with `Retry-After`) when HTS cannot be reached, answers `401`, `403`, `429` or another `5xx`, or answers something that is not an expansion. Under lenient handling (the default) the parameter is dropped and the first searchset page reports it in a `search.mode = outcome` warning entry; a `_summary=count` answer has no entries to carry it, so count with `handling=strict` when an over-count matters. An expansion with no codes is not a failure: the parameter then matches nothing. See [helios-rest](../rest/README.md) for the full search behavior, including chained and `_has` parameters.
 
 ## Terminology Support
 
