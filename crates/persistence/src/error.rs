@@ -360,7 +360,9 @@ pub enum SearchError {
 
     /// A chained or `_has` search reaches a resource type the caller may not
     /// search, so the whole search is refused (#2501). Raised by the
-    /// caller's [`ChainHopGuard`](crate::search::ChainHopGuard).
+    /// caller's [`ChainHopGuard`](crate::search::ChainHopGuard), and by its
+    /// [`MembershipGuard`](crate::search::MembershipGuard) for a `_list` or
+    /// `_in` container type it may not read.
     #[error("{message}")]
     ChainHopRefused {
         /// Why the hop is refused, for the client.
@@ -1161,8 +1163,13 @@ impl From<std::io::Error> for BackendError {
 ///   usually succeeds, so this is [`BackendError::Unavailable`] (503 +
 ///   `Retry-After`) — *not* `Timeout`. Before #353 it was a 500, which told
 ///   clients a transient lock conflict was a server defect.
-/// - everything else — unchanged: [`BackendError::Internal`], byte-for-byte the
-///   message this helper's callers produced before.
+/// - everything else — unchanged: [`BackendError::Internal`], with the message
+///   this helper's callers produced before.
+///
+/// The message keeps at most [`MAX_DRIVER_TEXT_LEN`] bytes of the driver text.
+/// SQLite's text for a statement it cannot prepare includes the statement,
+/// which for a search is as long as the request that produced it, and the
+/// message is logged wherever the error is.
 #[cfg(feature = "sqlite")]
 pub fn classify_sqlite_error(context: &str, err: rusqlite::Error) -> BackendError {
     use rusqlite::ErrorCode;
@@ -1172,11 +1179,11 @@ pub fn classify_sqlite_error(context: &str, err: rusqlite::Error) -> BackendErro
     // `QueryReturnedNoRows`, a type-conversion failure), which correctly fall
     // through to `Internal` below.
     let code = err.sqlite_error_code();
-    let message = if context.is_empty() {
+    let message = bounded_driver_text(if context.is_empty() {
         err.to_string()
     } else {
         format!("{context}: {err}")
-    };
+    });
 
     match code {
         Some(ErrorCode::OperationInterrupted) => BackendError::Timeout {
@@ -1190,6 +1197,28 @@ pub fn classify_sqlite_error(context: &str, err: rusqlite::Error) -> BackendErro
             source: Some(Box::new(err)),
         },
     }
+}
+
+/// Most bytes of driver error text [`classify_sqlite_error`] keeps in a
+/// message.
+#[cfg(feature = "sqlite")]
+pub const MAX_DRIVER_TEXT_LEN: usize = 1024;
+
+/// Cuts `text` to [`MAX_DRIVER_TEXT_LEN`] bytes, at a character boundary, and
+/// says how many bytes were left out.
+#[cfg(feature = "sqlite")]
+fn bounded_driver_text(mut text: String) -> String {
+    if text.len() <= MAX_DRIVER_TEXT_LEN {
+        return text;
+    }
+    let mut end = MAX_DRIVER_TEXT_LEN;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = text.len() - end;
+    text.truncate(end);
+    text.push_str(&format!("... ({omitted} more bytes omitted)"));
+    text
 }
 
 /// Whether `err` is `SQLITE_BUSY` or `SQLITE_LOCKED`: the `busy_timeout`
@@ -2069,6 +2098,54 @@ mod tests {
         // through untouched.
         let err = classify_sqlite_error("ctx", rusqlite::Error::QueryReturnedNoRows);
         assert!(matches!(err, BackendError::Internal { .. }));
+    }
+
+    /// SQLite's text for a statement it cannot prepare carries the statement.
+    /// The classified message keeps a bounded prefix of it.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn test_classify_sqlite_bounds_the_driver_text() {
+        let statement = format!("SELECT {} FROM t", "ñ, ".repeat(100_000));
+        let raw = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1),
+            Some(format!(
+                "variable number must be between ?1 and ?32766 in {statement}"
+            )),
+        );
+        let message = match classify_sqlite_error("Failed to prepare search query", raw) {
+            BackendError::Internal { message, .. } => message,
+            other => panic!("expected Internal, got {other:?}"),
+        };
+        assert!(
+            message.starts_with(
+                "Failed to prepare search query: variable number must be between ?1 and ?32766"
+            ),
+            "{message}"
+        );
+        assert!(message.ends_with("more bytes omitted)"), "{message}");
+        assert!(
+            message.len() < MAX_DRIVER_TEXT_LEN + 64,
+            "{}",
+            message.len()
+        );
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let sql = format!("SELECT {} FROM no_such_table", "x, ".repeat(100_000));
+        let Err(raw) = conn.prepare(&sql) else {
+            panic!("the statement must not prepare");
+        };
+        let message = match classify_sqlite_error("Failed to prepare search query", raw) {
+            BackendError::Internal { message, .. } => message,
+            other => panic!("expected Internal, got {other:?}"),
+        };
+        assert!(
+            message.len() < MAX_DRIVER_TEXT_LEN + 64,
+            "{}",
+            message.len()
+        );
+
+        let short = "x".repeat(MAX_DRIVER_TEXT_LEN);
+        assert_eq!(bounded_driver_text(short.clone()), short);
     }
 
     /// The `From` impl (used by bare `?` call sites) classifies too, with no

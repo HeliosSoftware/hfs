@@ -13,6 +13,11 @@
 //! otherwise park the handler in `send` for as long as it keeps the socket
 //! open while its notification queue fills.
 //!
+//! A bound stream ends when the bearer token that authorized the upgrade
+//! expires: the connection is closed with code 1008 and the reason
+//! `credential-expired`, and the client binds again with a current token.
+//! Without authentication there is no token and no such deadline.
+//!
 //! Connections that have not bound yet are limited in number
 //! (`HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS`): an upgrade past the limit
 //! is refused with `503` and `Retry-After`. The allocator keeps the memory
@@ -24,10 +29,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::{
+    Extension,
     extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket},
     extract::{State, WebSocketUpgrade},
     response::Response,
 };
+use chrono::{DateTime, Utc};
+use helios_auth::Principal;
 use helios_persistence::core::ResourceStorage;
 use tracing::{debug, info, warn};
 
@@ -48,8 +56,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// buffer that much per connection.
 const MAX_INCOMING_MESSAGE_BYTES: usize = 4 * 1024;
 
-/// How long the close frame for an oversized message may take to send. The
-/// peer may be bound and not reading, so the send must not wait on it.
+/// How long the close frame for an oversized message or an expired credential
+/// may take to send. The peer may be bound and not reading, so the send must
+/// not wait on it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many connections of this route close between two requests to return
@@ -79,9 +88,13 @@ static CLOSED_CONNECTIONS: ClosedConnections = ClosedConnections::new();
 ///
 /// The client connects to `/ws/subscriptions/bind` and then sends
 /// `bind-with-token <binding-token>` as the first message.
+///
+/// The stream lives no longer than the bearer token of the upgrade request:
+/// it is closed when that token expires.
 pub async fn ws_bind_handler<S>(
     State(state): State<AppState<S>>,
     tenant: TenantExtractor,
+    principal: Option<Extension<Principal>>,
     ws: WebSocketUpgrade,
 ) -> RestResult<Response>
 where
@@ -102,6 +115,7 @@ where
     })?;
     let base_url = state.public_base_url_for_request(&tenant);
     let request_tenant_id = tenant.tenant_id().to_string();
+    let credential_expires_at = principal.map(|Extension(principal)| principal.expires_at);
 
     // Upgrade the HTTP connection to WebSocket.
     Ok(ws
@@ -111,7 +125,15 @@ where
         // which no message this route accepts can fill.
         .read_buffer_size(MAX_INCOMING_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
-            handle_ws_connection(socket, engine, request_tenant_id, base_url, unbound).await;
+            handle_ws_connection(
+                socket,
+                engine,
+                request_tenant_id,
+                base_url,
+                credential_expires_at,
+                unbound,
+            )
+            .await;
             if CLOSED_CONNECTIONS.record() {
                 crate::memory_trim::release_free_memory();
             }
@@ -141,7 +163,9 @@ fn validate_binding_token_for_request(
 /// Handles the WebSocket connection lifecycle after upgrade.
 ///
 /// Waits for a `bind-with-token` message, sends a handshake notification,
-/// then streams events from the subscription engine until disconnect.
+/// then streams events from the subscription engine until disconnect or until
+/// `credential_expires_at`, the expiry of the token that authorized the
+/// upgrade.
 ///
 /// `unbound` is the connection's slot among those waiting to bind. It is
 /// given back once the bind message has arrived or the wait for it has ended.
@@ -150,6 +174,7 @@ async fn handle_ws_connection(
     engine: Arc<helios_subscriptions::SubscriptionEngine>,
     request_tenant_id: String,
     base_url: String,
+    credential_expires_at: Option<DateTime<Utc>>,
     unbound: tokio::sync::OwnedSemaphorePermit,
 ) {
     let token = receive_bind_token(&mut socket).await;
@@ -194,11 +219,21 @@ async fn handle_ws_connection(
         }
     };
 
+    if credential_expires_at.is_some_and(|expires_at| expires_at <= Utc::now()) {
+        warn!(
+            subscription_id = %subscription_id,
+            "WebSocket bind refused: the token that authorized the upgrade has expired"
+        );
+        close_with_credential_expired(&mut socket).await;
+        return;
+    }
+
     // Register this client with the WebSocket manager.
-    let Some((client_id, mut rx)) = engine
-        .ws_manager()
-        .register_client(&tenant_id, &subscription_id)
-    else {
+    let Some((client_id, mut rx)) = engine.ws_manager().register_client_until(
+        &tenant_id,
+        &subscription_id,
+        credential_expires_at,
+    ) else {
         close_with_policy_violation(&mut socket, "too-many-clients").await;
         return;
     };
@@ -237,10 +272,23 @@ async fn handle_ws_connection(
         }
     }
 
+    let credential_expired = credential_expiry(credential_expires_at);
+    tokio::pin!(credential_expired);
+
     // Stream notifications. WebSocket is unidirectional (server → client),
     // but we monitor the socket for close frames / disconnects.
     loop {
         tokio::select! {
+            // The token that authorized the upgrade expired.
+            () = &mut credential_expired => {
+                warn!(
+                    client_id = %client_id,
+                    subscription_id = %subscription_id,
+                    "The token that bound this WebSocket client expired; closing"
+                );
+                close_with_credential_expired(&mut socket).await;
+                break;
+            }
             // Notification from the subscription engine.
             notification = rx.recv() => {
                 match notification {
@@ -362,6 +410,20 @@ async fn send_within_deadline(socket: &mut WebSocket, msg: Utf8Bytes) -> Result<
     }
 }
 
+/// How long until `expires_at`, or zero once it has passed.
+fn time_until(expires_at: DateTime<Utc>) -> Duration {
+    (expires_at - Utc::now()).to_std().unwrap_or(Duration::ZERO)
+}
+
+/// Completes when the credential that authorized a bind expires. Never
+/// completes for a bind without one.
+async fn credential_expiry(expires_at: Option<DateTime<Utc>>) {
+    match expires_at {
+        Some(expires_at) => tokio::time::sleep(time_until(expires_at)).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn receive_bind_token(socket: &mut WebSocket) -> Option<String> {
     let first = match tokio::time::timeout(BIND_TIMEOUT, socket.recv()).await {
         Ok(first) => first,
@@ -419,6 +481,17 @@ async fn close_with_policy_violation(socket: &mut WebSocket, reason: &str) {
         .await;
 }
 
+/// Tells the peer its stream ended because the token that authorized it
+/// expired (close code 1008). The peer may not be reading, so the send is
+/// bounded by [`CLOSE_TIMEOUT`].
+async fn close_with_credential_expired(socket: &mut WebSocket) {
+    let close = Message::Close(Some(CloseFrame {
+        code: 1008,
+        reason: "credential-expired".into(),
+    }));
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(close)).await;
+}
+
 /// Whether `error` is the WebSocket layer refusing a message or frame larger
 /// than [`MAX_INCOMING_MESSAGE_BYTES`].
 fn is_message_too_big(error: &axum::Error) -> bool {
@@ -440,10 +513,46 @@ async fn close_with_message_too_big(socket: &mut WebSocket) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use chrono::Utc;
+
     use super::{
-        BindingTokenRejection, ClosedConnections, TRIM_AFTER_CLOSED_CONNECTIONS,
-        parse_bind_with_token_message, validate_binding_token_for_request,
+        BindingTokenRejection, ClosedConnections, TRIM_AFTER_CLOSED_CONNECTIONS, credential_expiry,
+        parse_bind_with_token_message, time_until, validate_binding_token_for_request,
     };
+
+    #[test]
+    fn time_until_a_past_expiry_is_zero() {
+        assert_eq!(
+            time_until(Utc::now() - chrono::Duration::seconds(5)),
+            Duration::ZERO
+        );
+        let remaining = time_until(Utc::now() + chrono::Duration::seconds(60));
+        assert!(remaining > Duration::from_secs(50) && remaining <= Duration::from_secs(60));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn credential_expiry_completes_at_the_expiry_and_never_without_one() {
+        let in_a_minute = Some(Utc::now() + chrono::Duration::seconds(60));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(30), credential_expiry(in_a_minute))
+                .await
+                .is_err(),
+            "the stream is still authorized half way to the expiry"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(61), credential_expiry(in_a_minute))
+                .await
+                .is_ok()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(86_400), credential_expiry(None))
+                .await
+                .is_err(),
+            "a bind without a credential has no deadline"
+        );
+    }
 
     #[test]
     fn a_trim_is_due_once_per_batch_of_closed_connections() {

@@ -9,6 +9,12 @@ pub struct SubscriptionConfig {
     /// New data events are shed when this queue is full.
     pub event_queue_capacity: usize,
 
+    /// Share of [`Self::event_queue_capacity`] one tenant's resource events
+    /// may occupy while they wait for evaluation, so that one tenant's write
+    /// volume cannot shed every other tenant's events. `None` is half the
+    /// queue. The effective share is kept between one and the queue capacity.
+    pub event_queue_capacity_per_tenant: Option<usize>,
+
     /// Global budget for queued and active event notifications, including
     /// notifications sleeping between retry attempts.
     pub max_pending_notifications: usize,
@@ -70,6 +76,14 @@ pub struct SubscriptionConfig {
 
     /// Lifetime of WebSocket binding tokens in seconds.
     pub ws_token_lifetime_secs: i64,
+
+    /// Bytes of serialized notifications the WebSocket clients of every
+    /// tenant and subscription may hold between them, queued or being sent.
+    /// A notification that does not fit is not queued, and the clients with
+    /// the longest backlog are dropped. Keep it at least the largest
+    /// notification the server can produce (`HFS_MAX_BODY_SIZE` with
+    /// `full-resource` content).
+    pub ws_max_queued_bytes: usize,
 
     /// Maximum WebSocket connections that may be waiting to send their bind
     /// message at once. A connection holds a slot from the upgrade request
@@ -152,6 +166,7 @@ impl Default for SubscriptionConfig {
     fn default() -> Self {
         Self {
             event_queue_capacity: 1024,
+            event_queue_capacity_per_tenant: None,
             max_pending_notifications: 1024,
             per_subscription_queue_capacity: 32,
             max_pending_notifications_per_tenant: None,
@@ -170,6 +185,7 @@ impl Default for SubscriptionConfig {
             off_threshold: 10,
             supported_channel_types: vec!["rest-hook".to_string()],
             ws_token_lifetime_secs: 30,
+            ws_max_queued_bytes: crate::channels::ws_manager::DEFAULT_MAX_QUEUED_BYTES,
             ws_max_unbound_connections: 256,
             allow_private_endpoints: false,
             smtp: None,
@@ -214,6 +230,11 @@ impl SubscriptionConfig {
                 defaults.handshake_concurrency,
             ),
             (
+                "ws_max_queued_bytes",
+                &mut self.ws_max_queued_bytes,
+                defaults.ws_max_queued_bytes,
+            ),
+            (
                 "ws_max_unbound_connections",
                 &mut self.ws_max_unbound_connections,
                 defaults.ws_max_unbound_connections,
@@ -253,6 +274,20 @@ impl SubscriptionConfig {
             self.per_subscription_queue_capacity,
             self.max_pending_notifications,
         ));
+        let ingress_share = match self.event_queue_capacity_per_tenant {
+            Some(share) if share == 0 || share > tokio::sync::Semaphore::MAX_PERMITS => {
+                tracing::warn!(
+                    setting = "event_queue_capacity_per_tenant",
+                    configured = share,
+                    "Invalid subscription dispatch limit; using half the event queue"
+                );
+                self.event_queue_capacity / 2
+            }
+            Some(share) => share,
+            None => self.event_queue_capacity / 2,
+        };
+        self.event_queue_capacity_per_tenant =
+            Some(ingress_share.clamp(1, self.event_queue_capacity));
         self
     }
 }
@@ -267,6 +302,10 @@ pub enum SmtpEncryption {
     /// Implicit TLS from connect (SMTPS, typically port 465).
     Tls,
 }
+
+/// Entry of [`SmtpSettings::allowed_recipient_domains`] that admits every
+/// recipient domain.
+pub const ANY_RECIPIENT_DOMAIN: &str = "*";
 
 /// SMTP client configuration for the email channel.
 ///
@@ -283,13 +322,26 @@ pub struct SmtpSettings {
     pub password: Option<String>,
     /// Transport encryption mode.
     pub encryption: SmtpEncryption,
-    /// Default `From:` mailbox (RFC 5322). Required when email is enabled;
-    /// subscription headers may override on a per-message basis.
+    /// `From:` mailbox (RFC 5322). Required when email is enabled.
     pub from_address: String,
+    /// When `true`, a Subscription's `From` header replaces the visible
+    /// `From:` of the mail sent for it. Default `false`: the visible sender
+    /// is always [`Self::from_address`] and a Subscription carrying a `From`
+    /// header is refused at registration. Set
+    /// `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE=true` to opt in.
+    pub allow_from_override: bool,
     /// Optional default subject template. If absent, a built-in template is used.
     pub default_subject: Option<String>,
     /// Per-send timeout in seconds.
     pub timeout_secs: u64,
+    /// Domains the channel may deliver to
+    /// (`HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS`). The domain of the
+    /// `mailto:` recipient, and of a `Cc` header, must equal one of them
+    /// (ASCII case is ignored; subdomains are not implied). Empty by default:
+    /// the recipients are chosen by whoever writes the Subscription, so no
+    /// address is mailed until the operator names its domain here. An
+    /// [`ANY_RECIPIENT_DOMAIN`] entry admits every domain.
+    pub allowed_recipient_domains: Vec<String>,
 }
 
 impl std::fmt::Debug for SmtpSettings {
@@ -301,8 +353,10 @@ impl std::fmt::Debug for SmtpSettings {
             password,
             encryption,
             from_address,
+            allow_from_override,
             default_subject,
             timeout_secs,
+            allowed_recipient_domains,
         } = self;
         f.debug_struct("SmtpSettings")
             .field("host", host)
@@ -311,8 +365,10 @@ impl std::fmt::Debug for SmtpSettings {
             .field("password", &password.as_ref().map(|_| "[redacted]"))
             .field("encryption", encryption)
             .field("from_address", from_address)
+            .field("allow_from_override", allow_from_override)
             .field("default_subject", default_subject)
             .field("timeout_secs", timeout_secs)
+            .field("allowed_recipient_domains", allowed_recipient_domains)
             .finish()
     }
 }
@@ -330,8 +386,10 @@ mod tests {
             password: Some("SMTPSECRET".into()),
             encryption: SmtpEncryption::StartTls,
             from_address: "hfs@example.com".into(),
+            allow_from_override: false,
             default_subject: None,
             timeout_secs: 30,
+            allowed_recipient_domains: vec!["example.com".into()],
         };
         let debug = format!("{settings:?}");
         assert!(!debug.contains("SMTPSECRET"), "{debug}");
@@ -372,6 +430,25 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_websocket_byte_budget_uses_the_default() {
+        let config = SubscriptionConfig {
+            ws_max_queued_bytes: 0,
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(
+            config.ws_max_queued_bytes,
+            crate::channels::ws_manager::DEFAULT_MAX_QUEUED_BYTES
+        );
+        let config = SubscriptionConfig {
+            ws_max_queued_bytes: 4096,
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(config.ws_max_queued_bytes, 4096);
+    }
+
+    #[test]
     fn subscriber_capacity_is_clamped_to_the_global_budget() {
         let config = SubscriptionConfig {
             max_pending_notifications: 3,
@@ -387,5 +464,28 @@ mod tests {
         assert_eq!(config.event_queue_capacity, 2);
         assert_eq!(config.dispatch_concurrency, 1);
         assert_eq!(config.handshake_concurrency, 1);
+    }
+
+    #[test]
+    fn tenant_ingress_share_defaults_to_half_and_stays_within_the_queue() {
+        let share = |capacity: usize, configured: Option<usize>| {
+            SubscriptionConfig {
+                event_queue_capacity: capacity,
+                event_queue_capacity_per_tenant: configured,
+                ..SubscriptionConfig::default()
+            }
+            .normalize_dispatch_limits()
+            .event_queue_capacity_per_tenant
+        };
+        assert_eq!(share(1024, None), Some(512));
+        assert_eq!(share(1, None), Some(1), "a share is never zero");
+        assert_eq!(share(8, Some(3)), Some(3));
+        assert_eq!(share(8, Some(8)), Some(8));
+        assert_eq!(share(8, Some(20)), Some(8), "clamped to the queue");
+        assert_eq!(share(8, Some(0)), Some(4), "invalid falls back to half");
+        assert_eq!(
+            share(8, Some(tokio::sync::Semaphore::MAX_PERMITS + 1)),
+            Some(4)
+        );
     }
 }
