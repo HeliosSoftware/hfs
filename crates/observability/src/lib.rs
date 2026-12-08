@@ -35,6 +35,8 @@
 //! - [`auth_metrics`] — a counter of authenticated requests served from the
 //!   default tenant because the token carried no tenant claim (#2704). No
 //!   labels.
+//! - [`panics`] — answers a request whose handler panicked with `500` and an
+//!   OperationOutcome instead of a closed connection, and logs it (#3145).
 //! - [`shutdown`] — the SIGINT/SIGTERM future every server drains on.
 //! - [`redact`] — strips credentials from URLs before they reach logs or
 //!   responses (#2149).
@@ -77,6 +79,7 @@ pub mod deferred_index_metrics;
 pub mod metrics;
 pub mod middleware;
 pub mod mode;
+pub mod panics;
 pub mod pool_metrics;
 pub mod redact;
 pub mod reqlog;

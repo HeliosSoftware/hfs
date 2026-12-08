@@ -1634,30 +1634,6 @@ impl TerminologyExpander for ChainTerminologyExpander<'_> {
 /// earlier expansion in the same request could not.
 const TERMINOLOGY_UNREACHABLE: &str = "terminology server unreachable";
 
-/// Whether a terminology server's error response says the expansion is too
-/// large: an OperationOutcome with an issue whose code is `too-costly` (HTS:
-/// expansion over `HTS_MAX_EXPANSION_SIZE`).
-///
-/// The body may be cut short by the terminology client, so when it does not
-/// parse as JSON the exact fragment `"code":"too-costly"` (whitespace allowed
-/// around the colon) is looked for instead. A bare mention of `too-costly` —
-/// say, in a ValueSet URL echoed by a `404` — does not count.
-fn is_too_costly(body: &str) -> bool {
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
-        return json["issue"].as_array().is_some_and(|issues| {
-            issues
-                .iter()
-                .any(|issue| issue["code"].as_str() == Some("too-costly"))
-        });
-    }
-    body.match_indices("\"code\"").any(|(i, m)| {
-        body[i + m.len()..]
-            .trim_start()
-            .strip_prefix(':')
-            .is_some_and(|rest| rest.trim_start().starts_with("\"too-costly\""))
-    })
-}
-
 /// Maps a failed terminology expansion of `key=value` to the error a strict
 /// search answers with (#3466):
 ///
@@ -1674,15 +1650,17 @@ fn is_too_costly(body: &str) -> bool {
 /// echoed to the client; the caller logs them.
 fn expansion_failure_error(key: &str, value: &str, err: &TerminologyError) -> RestError {
     match err {
-        TerminologyError::ServerError { status, body } if is_too_costly(body) => {
-            RestError::UnprocessableEntity {
-                message: format!(
-                    "the terminology expansion for search parameter '{key}={value}' is too \
+        TerminologyError::ServerError {
+            status,
+            too_costly: true,
+            ..
+        } => RestError::UnprocessableEntity {
+            message: format!(
+                "the terminology expansion for search parameter '{key}={value}' is too \
                      large (too-costly, terminology server HTTP {status}); the filter cannot \
                      be applied"
-                ),
-            }
-        }
+            ),
+        },
         TerminologyError::ServerError { status: 422, .. } => RestError::UnprocessableEntity {
             message: format!(
                 "the terminology server could not process the expansion of '{key}={value}' \
@@ -1745,7 +1723,11 @@ fn expansion_failure_error(key: &str, value: &str, err: &TerminologyError) -> Re
 /// entry. The terminology server's response body is not included.
 fn expansion_failure_reason(err: &TerminologyError) -> String {
     match err {
-        TerminologyError::ServerError { status, body } if is_too_costly(body) => {
+        TerminologyError::ServerError {
+            status,
+            too_costly: true,
+            ..
+        } => {
             format!("expansion too large: too-costly, terminology server HTTP {status}")
         }
         TerminologyError::ServerError { status, .. } => {
@@ -2523,10 +2505,7 @@ mod tests {
     /// #3466: how a failed expansion maps to the error a strict search answers.
     #[test]
     fn test_expansion_failure_error_mapping() {
-        let server = |status: u16, body: &str| TerminologyError::ServerError {
-            status,
-            body: body.to_string(),
-        };
+        let server = crate::terminology::server_error_from_body;
         let map = |e: TerminologyError| expansion_failure_error("code:in", "http://vs", &e);
         let too_costly = r#"{"resourceType":"OperationOutcome","issue":[{"code":"too-costly"}]}"#;
         let processing = r#"{"resourceType":"OperationOutcome","issue":[{"code":"processing"}]}"#;
@@ -2549,23 +2528,14 @@ mod tests {
             map(server(404, not_found)),
             RestError::InvalidParameter { .. }
         ));
-        assert!(!is_too_costly(not_found));
 
-        // Too costly: by issue code on any status, …
+        // Too costly: by issue code on any status.
         for status in [400, 422] {
             let RestError::UnprocessableEntity { message } = map(server(status, too_costly)) else {
                 panic!("{status}: expected a 422")
             };
             assert!(message.contains("too large"), "{message}");
         }
-        // … also when the body was cut short before it parses.
-        let truncated =
-            r#"{"resourceType":"OperationOutcome","issue":[{"code": "too-costly","diagn"#;
-        assert!(is_too_costly(truncated));
-        assert!(matches!(
-            map(server(400, truncated)),
-            RestError::UnprocessableEntity { .. }
-        ));
         // Any other 422 (a circular ValueSet, …) is a 422 that does not claim
         // the expansion is too large.
         for body in ["{}", processing] {
@@ -2734,10 +2704,7 @@ mod tests {
     /// invalid parameter (checked on the mapping the expander uses).
     #[test]
     fn test_invalid_parameter_from_chain_key() {
-        let e = TerminologyError::ServerError {
-            status: 404,
-            body: "{}".into(),
-        };
+        let e = crate::terminology::server_error_from_body(404, "{}");
         assert!(matches!(
             expansion_failure_error("subject.gender:in", "http://vs", &e),
             RestError::InvalidParameter { ref param, .. } if param == "subject.gender:in"
