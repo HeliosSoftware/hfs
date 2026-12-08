@@ -279,8 +279,8 @@ const POLL_LIMITER_MAX_KEYS: usize = 100_000;
 
 /// Buckets for the status-poll surface. Private to this module, so a hammering
 /// poller cannot spend another surface's budget. A poll that ends in a billed
-/// miss gives its bucket back (see [`poll_miss`]), so the map holds the tokens
-/// that resolved for a client and its size follows real submissions.
+/// miss is taken back out of its bucket (see [`poll_miss`]), so the map holds
+/// the tokens that resolved for a client and its size follows real submissions.
 static POLL_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_KEYS);
 
 /// One bucket per client (principal, else peer address), charged for each poll
@@ -338,11 +338,15 @@ fn check_poll_miss_ceiling(
 /// The `404` of a poll that found no submission the client may see, charged to
 /// the client's miss budget.
 ///
-/// Once the miss is charged, the per-token bucket the poll opened is dropped:
-/// the client's miss budget already limits it, and invented tokens must not
-/// take up the room that polls of real submissions need. The bucket stays when
-/// the miss could not be charged (no client identity, or a miss limiter with
-/// no room for this client), so such polls remain bounded per token.
+/// Once the miss is charged, the poll is taken back out of its per-token
+/// bucket, and a bucket it alone opened is dropped: the client's miss budget
+/// already limits it, and invented tokens must not take up the room that polls
+/// of real submissions need. Only this poll is given back: a token that also
+/// resolved for the client under the same key (in its own tenant, say) keeps
+/// the polls that were answered, so a miss never resets their count. The poll
+/// stays counted when the miss could not be charged (no client identity, or a
+/// miss limiter with no room for this client), so such polls remain bounded
+/// per token.
 fn poll_miss(
     cfg: &BulkSubmitConfig,
     principal: Option<&Principal>,
@@ -359,7 +363,7 @@ fn poll_miss(
             )
             .is_ok()
     {
-        POLL_LIMITER.forget(&poll_rate_limit_key(token, principal, peer));
+        POLL_LIMITER.refund(&poll_rate_limit_key(token, principal, peer));
     }
     RestError::NotFound {
         resource_type: "bulk-submit-status".to_string(),
@@ -2464,6 +2468,34 @@ mod tests {
         assert!(POLL_LIMITER.contains(&resolved_key));
         assert!(matches!(
             check_poll_rate_limit(&cfg, resolved, None, peer),
+            Err(RestError::TooManyRequests { .. })
+        ));
+    }
+
+    /// A billed miss gives back its own poll only: the polls of the same token
+    /// that were answered for this client stay counted, so mixing misses in
+    /// does not raise the per-token limit (#3082).
+    #[test]
+    fn a_missed_poll_keeps_the_answered_polls_of_its_token() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 3,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let peer: Option<IpAddr> = Some("198.51.100.83".parse().unwrap());
+        let token = "3082-mixed-token";
+        let key = poll_rate_limit_key(token, None, peer);
+
+        for _ in 0..2 {
+            check_poll_rate_limit(&cfg, token, None, peer).expect("answered poll");
+        }
+        // The same token, answered 404 this time (another tenant, say).
+        check_poll_rate_limit(&cfg, token, None, peer).expect("admitted before the lookup");
+        let _ = poll_miss(&cfg, None, peer, token);
+        assert!(POLL_LIMITER.contains(&key));
+        check_poll_rate_limit(&cfg, token, None, peer).expect("the one slot the miss gave back");
+        assert!(matches!(
+            check_poll_rate_limit(&cfg, token, None, peer),
             Err(RestError::TooManyRequests { .. })
         ));
     }
