@@ -127,11 +127,9 @@ pub(super) async fn run_sql_query(
         .start()
         .await
         .map_err(|e| query_error(&e, secs))?;
-    if !peek {
-        if let Err(e) = apply_planner_guard(&tx, &query.filters, peek).await {
-            let _ = tx.rollback().await;
-            return Err(query_error(&e, secs));
-        }
+    if let Err(e) = apply_planner_guard(&tx, &query.filters, peek).await {
+        let _ = tx.rollback().await;
+        return Err(query_error(&e, secs));
     }
     let result = execute(
         &tx,
@@ -222,11 +220,11 @@ const PLANNER_GUARD: &str = "SET LOCAL enable_nestloop = off; \
 /// The planner settings [`apply_planner_guard`] sends for a statement with
 /// these filters, or `None` when it is better planned as it is.
 ///
-/// Peek statements slice every view to a bounded id window and never apply the
-/// guard. A `patient` or `group` filter compiles to an `EXISTS` over
-/// `search_index` that PostgreSQL runs best as index lookups in a nested loop,
-/// and it keeps every view small, so such a statement keeps the default
-/// planner.
+/// Peek statements (whether sliced to a bounded id window or bounded
+/// caller-filtered peeks) never apply the guard. A non-peek `patient` or
+/// `group` filter compiles to an `EXISTS` over `search_index` that PostgreSQL
+/// runs best as index lookups in a nested loop, and it keeps every view small,
+/// so those statements keep the default planner too.
 fn planner_guard(filters: &ViewFilters, peek: bool) -> Option<&'static str> {
     if !peek && filters.patient.is_empty() && filters.group.is_empty() {
         Some(PLANNER_GUARD)

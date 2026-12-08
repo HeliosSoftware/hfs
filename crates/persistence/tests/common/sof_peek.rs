@@ -1346,10 +1346,44 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
 
     #[cfg(feature = "R5")]
     {
-        let (r5_ids, r5_capped) = runner
+        // Seed an R5 patient sorting before `cp-00` (`cp-0-r5`) so `Some(R4)`
+        // proves it excludes R5 before LIMIT and `Some(R5)` returns only it.
+        storage
+            .create(
+                &t,
+                "Patient",
+                json!({
+                    "resourceType": "Patient",
+                    "id": "cp-0-r5",
+                    "gender": "female",
+                    "active": true
+                }),
+                FhirVersion::R5,
+            )
+            .await
+            .expect("seed R5 cohort patient");
+
+        let (r4_pin, _) = runner
             .cohort_resource_ids(
                 &t,
                 FhirVersion::R4,
+                "Patient",
+                CohortSource::FirstK {
+                    k: 3,
+                    stored_version: Some(FhirVersion::R4),
+                    since: None,
+                },
+                3,
+            )
+            .await
+            .expect("FirstK R4 pin")
+            .expect("FirstK R4 pin Some");
+        assert_eq!(r4_pin, vec!["cp-00", "cp-01", "cp-02"]);
+
+        let (r5_ids, r5_capped) = runner
+            .cohort_resource_ids(
+                &t,
+                FhirVersion::R5,
                 "Patient",
                 CohortSource::FirstK {
                     k: 5,
@@ -1361,11 +1395,13 @@ pub async fn run_cohort_suite<S: ResourceStorage + Sync>(
             .await
             .expect("FirstK R5 pin")
             .expect("FirstK R5 pin Some");
-        assert!(
-            r5_ids.is_empty(),
-            "R5 stored_version pin must exclude R4 patients: {r5_ids:?}"
-        );
+        assert_eq!(r5_ids, vec!["cp-0-r5"]);
         assert!(!r5_capped);
+
+        storage
+            .delete(&t, "Patient", "cp-0-r5")
+            .await
+            .expect("clean up R5 cohort patient");
     }
 
     // 2. `Patients` on Patient type (filters to live IDs in bytewise order,

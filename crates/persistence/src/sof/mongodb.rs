@@ -59,6 +59,21 @@ pub(crate) fn bson_string_array_element_bytes(s: &str) -> usize {
     s.len().saturating_add(BSON_STR_ELEMENT_OVERHEAD)
 }
 
+/// Conservative BSON byte size of one `"Patient/<id>"` reference entry inside
+/// a compartment `value_reference: { $in: [...] }` probe. Always at least as
+/// large as [`bson_string_array_element_bytes`], so budgeting `FirstK` against
+/// this guarantees the same reduced cohort fits both `Patient` bare-ID and
+/// compartment prefixed-reference `$in` lists identically.
+pub(crate) fn bson_patient_ref_element_bytes(id: &str) -> usize {
+    const PATIENT_PREFIX_LEN: usize = "Patient/".len();
+    let ref_len = if id.starts_with("Patient/") {
+        id.len()
+    } else {
+        id.len().saturating_add(PATIENT_PREFIX_LEN)
+    };
+    ref_len.saturating_add(BSON_STR_ELEMENT_OVERHEAD)
+}
+
 /// Conservative total BSON byte size of a string slice sent in an `$in` array.
 pub(crate) fn bson_in_list_bytes(items: &[String]) -> usize {
     items.iter().fold(0usize, |acc, item| {
@@ -518,7 +533,7 @@ impl SofRunner for MongoInDbRunner {
                     let id = doc
                         .get_str("id")
                         .map_err(|e| SofError::Backend(format!("cohort FirstK missing id: {e}")))?;
-                    let entry_bytes = bson_string_array_element_bytes(id);
+                    let entry_bytes = bson_patient_ref_element_bytes(id);
                     if used_bytes.saturating_add(entry_bytes) > MONGO_IN_LIST_MAX_BYTES {
                         capped = true;
                         break;
@@ -1130,6 +1145,35 @@ mod tests {
         ));
         assert!(long_ids.len() < 200 && !long_ids.is_empty());
         assert!(bson_in_list_bytes(&long_ids) <= MONGO_IN_LIST_MAX_BYTES);
+
+        // C4: Budgeting FirstK with `bson_patient_ref_element_bytes` ensures
+        // the exact same reduced cohort fits BOTH bare-ID (`Patient`) and
+        // prefixed (`Patient/<id>`) compartment `$in` lists without dropping
+        // trailing entries in compartment probes.
+        let mut used = 0usize;
+        let mut first_k = Vec::new();
+        for i in 0..300_000 {
+            let id = format!("p-{i:08}");
+            let entry = bson_patient_ref_element_bytes(&id);
+            if used.saturating_add(entry) > MONGO_IN_LIST_MAX_BYTES {
+                break;
+            }
+            used += entry;
+            first_k.push(id);
+        }
+        assert!(first_k.len() < 300_000 && !first_k.is_empty());
+        let mut bare_copy = first_k.clone();
+        let mut ref_copy: Vec<String> = first_k.iter().map(|id| format!("Patient/{id}")).collect();
+        assert!(!truncate_in_list_to_bson_budget(
+            &mut bare_copy,
+            MONGO_IN_LIST_MAX_BYTES
+        ));
+        assert!(!truncate_in_list_to_bson_budget(
+            &mut ref_copy,
+            MONGO_IN_LIST_MAX_BYTES
+        ));
+        assert_eq!(bare_copy.len(), first_k.len());
+        assert_eq!(ref_copy.len(), first_k.len());
     }
 
     #[tokio::test]

@@ -246,12 +246,20 @@ where
     });
 
     // Under peek, bound Phase 1 graph build (dependency resolution,
-    // terminology/ValueSet fetches) by the shared request-entry deadline.
+    // terminology/ValueSet fetches) by the shared request-entry deadline,
+    // recording only dependency origins and resource types already resolved
+    // and verified before any timeout (C6).
+    let mut partial_progress = super::graph::PartialPlanProgress::default();
     let plan_opt = if let Some(deadline) = peek_deadline {
         if let Some(rem) = super::peek::remaining_until(deadline) {
             match tokio::time::timeout(
                 rem,
-                super::graph::build_plan(&fetcher, &inline_views, subject_node),
+                super::graph::build_plan_with_progress(
+                    &fetcher,
+                    &inline_views,
+                    subject_node,
+                    Some(&mut partial_progress),
+                ),
             )
             .await
             {
@@ -274,25 +282,14 @@ where
             .expect("peek_result is Ok when peek_deadline is Some")
             .expect("peek_result is Some when peek_deadline is Some");
         let peek_audit = peek.audit_details();
-        let known_inline_types: Vec<&str> = library
-            .depends_on
-            .iter()
-            .filter_map(|dep| {
-                inline_views.iter().find(|artifact| {
-                    artifact.get("resourceType").and_then(Value::as_str) == Some("ViewDefinition")
-                        && super::references::canonical_matches(artifact, &dep.url)
-                })
-            })
-            .filter_map(super::authz::view_resource_type)
-            .collect();
         super::authz::authorize_reads(
             &state,
             tenant.context(),
             principal,
             "$sql-run",
             super::authz::AuditedSubject::from(&subject),
-            &[],
-            known_inline_types,
+            &partial_progress.dependencies,
+            partial_progress.resource_types.iter().map(String::as_str),
             Some(&peek_audit),
         )
         .await?;
@@ -302,9 +299,12 @@ where
                 .is_ok();
         if peek.mode == super::peek::PeekMode::Cohort
             && peek.strict
-            && (!runner.supports_cohort()
-                || (caller_has_cohort_filter && !runner.supports_caller_cohort())
-                || !patient_grant_ok)
+            && super::peek::cohort_unavailable_plan_independent(
+                Some(&runner),
+                caller_has_cohort_filter,
+                patient_grant_ok,
+                false,
+            )
         {
             return Err(RestError::UnprocessableEntity {
                 message:
@@ -344,23 +344,23 @@ where
     super::graph::check_max_nodes(&plan, max_vds)?;
 
     // Determine whether this Library peek will run in cohort mode so
-    // server-picked cohorts include `Patient` and the clamped
-    // `peek-patients-requested` in the pre-run authorization check and
-    // AuditEvent.
+    // server-picked cohorts enforce the `Patient` scope before reading data
+    // and record `peek-patients-requested` only once a cohort actually runs (C8).
     let cohort_fhir_version = filters
         .fhir_version
         .unwrap_or(state.config().default_fhir_version);
     let caller_has_cohort_filter = !filters.patient.is_empty() || !filters.group.is_empty();
-    let caller_cohort_ok = !caller_has_cohort_filter || runner.supports_caller_cohort();
     let has_patient_compartment_leaf =
         super::peek::plan_has_patient_compartment_leaf(&plan, cohort_fhir_version);
     let patient_grant_ok = caller_has_cohort_filter
         || super::authz::check_read_scopes(principal, "$sql-run", std::iter::once("Patient"))
             .is_ok();
-    let cohort_available = runner.supports_cohort()
-        && has_patient_compartment_leaf
-        && patient_grant_ok
-        && caller_cohort_ok;
+    let cohort_available = !super::peek::cohort_unavailable_plan_independent(
+        Some(&runner),
+        caller_has_cohort_filter,
+        patient_grant_ok,
+        false,
+    ) && has_patient_compartment_leaf;
     let plan_shape = if peek_result.as_ref().is_ok_and(Option::is_some) {
         let dialect = native_sql.unwrap_or(NativeDialect::Sqlite);
         Some(super::peek::classify_library_plan(
@@ -390,7 +390,10 @@ where
 
     // Every leaf ViewDefinition in the plan reads the resource type it names,
     // and every terminology dependency its kind. A server-picked cohort also
-    // lists Patient IDs, so `Patient` is included in `authorize_reads`.
+    // lists Patient IDs, so `Patient` and the clamped `peek-patients-requested`
+    // are recorded in this pre-run AuditEvent (before any data is read, per
+    // H3's crash-audit contract — so a later timeout or fallback before FirstK
+    // still carries that detail).
     let mut peek_audit = peek_result
         .as_ref()
         .ok()
@@ -463,7 +466,6 @@ where
         )
         .await
         .map(|outcome| {
-            outcome.receipt.log();
             (
                 outcome.result,
                 outcome.schemas_in_order,
@@ -517,7 +519,7 @@ where
     let mut trim = crate::memory_trim::TrimOnDrop::new(
         materialized.load(std::sync::atomic::Ordering::Relaxed),
     );
-    let (mut result, schemas_in_order, peek_receipt) = executed?;
+    let (mut result, schemas_in_order, mut peek_receipt) = executed?;
     trim.add_rows(result.rows.len());
 
     // Refine output column types: when a result column name matches a column
@@ -557,6 +559,18 @@ where
         })
         .collect();
 
+    // C2: With `_format=fhir`, FHIR cell types are inferred from row order and
+    // the canonical sort can change that order. If any output column holds
+    // values of more than one JSON kind among non-nulls, withhold `complete`
+    // (`?0`) while leaving `fidelity` unchanged.
+    if matches!(format.as_str(), "fhir" | "application/fhir+json")
+        && let Some(receipt) = peek_receipt.as_mut()
+        && receipt.complete
+        && has_mixed_json_column_kinds(&result)
+    {
+        receipt.complete = false;
+    }
+
     let wrap_in_binary = wants_fhir_binary(&format, headers);
     let add_subsetted = peek_receipt.as_ref().is_some_and(|r| !r.complete);
     let (content_type, body) = render_output(
@@ -569,9 +583,47 @@ where
     )?;
     let mut response = build_response(content_type, body);
     if let Some(receipt) = peek_receipt {
+        receipt.log();
         receipt.apply_headers(response.headers_mut());
     }
     Ok(response)
+}
+
+/// Returns `true` when any output column holds non-null values of more than
+/// one JSON kind (integer vs decimal vs string vs boolean), so `_format=fhir`
+/// type inference could depend on row order (C2).
+fn has_mixed_json_column_kinds(result: &QueryResult) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum JsonCellKind {
+        Integer,
+        Decimal,
+        String,
+        Bool,
+        Other,
+    }
+    fn kind_of(v: &Value) -> JsonCellKind {
+        match v {
+            Value::Number(n) if n.is_i64() || n.is_u64() => JsonCellKind::Integer,
+            Value::Number(_) => JsonCellKind::Decimal,
+            Value::String(_) => JsonCellKind::String,
+            Value::Bool(_) => JsonCellKind::Bool,
+            _ => JsonCellKind::Other,
+        }
+    }
+    for col_idx in 0..result.columns.len() {
+        let mut seen: Option<JsonCellKind> = None;
+        for row in &result.rows {
+            if let Some(Some(val)) = row.get(col_idx) {
+                let kind = kind_of(val);
+                match seen {
+                    None => seen = Some(kind),
+                    Some(prev) if prev != kind => return true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Resolves the output format. Precedence (SoF v2 PR #353): body `_format` >

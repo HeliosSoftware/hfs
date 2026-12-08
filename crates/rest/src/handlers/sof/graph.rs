@@ -423,6 +423,14 @@ fn count_node(resolved: &mut usize, max_nodes: usize) -> Option<RestError> {
     (*resolved > max_nodes).then(|| max_nodes_error(*resolved, max_nodes))
 }
 
+/// Dependency origins and resource types already resolved and verified by
+/// [`build_plan_with_progress`] before an outer timeout cancelled the walk (C6).
+#[derive(Debug, Default)]
+pub(crate) struct PartialPlanProgress {
+    pub dependencies: Vec<DependencyOrigin>,
+    pub resource_types: Vec<String>,
+}
+
 /// Phase 1: walks the dependency graph rooted at `subject`, producing a
 /// topologically-ordered [`GraphPlan`] or the aggregated list of every
 /// structural problem found. Runs no SQL and touches the in-memory engine
@@ -439,6 +447,18 @@ pub(crate) async fn build_plan(
     fetcher: &dyn ArtifactFetcher,
     inline: &[Value],
     subject: SubjectNode<'_>,
+) -> Result<GraphPlan, Vec<RestError>> {
+    build_plan_with_progress(fetcher, inline, subject, None).await
+}
+
+/// Same as [`build_plan`], optionally recording each dependency origin and
+/// verified resource type into `progress` as soon as it is resolved so a
+/// timeout caller authorizes and audits only verified dependencies (C6).
+pub(crate) async fn build_plan_with_progress(
+    fetcher: &dyn ArtifactFetcher,
+    inline: &[Value],
+    subject: SubjectNode<'_>,
+    mut progress: Option<&mut PartialPlanProgress>,
 ) -> Result<GraphPlan, Vec<RestError>> {
     let mut errors: Vec<RestError> = Vec::new();
 
@@ -579,6 +599,9 @@ pub(crate) async fn build_plan(
 
         let artifact = match fetch_dependency(fetcher, inline, &dep.url).await {
             Ok((artifact, origin)) => {
+                if let Some(p) = progress.as_deref_mut() {
+                    p.dependencies.push(origin.clone());
+                }
                 dependencies.push(origin);
                 artifact
             }
@@ -590,6 +613,9 @@ pub(crate) async fn build_plan(
                         if let Some(err) = count_node(&mut resolved_nodes, max_nodes) {
                             errors.push(err);
                             return Err(errors);
+                        }
+                        if let Some(p) = progress.as_deref_mut() {
+                            p.resource_types.push(relation.kind.as_str().to_string());
                         }
                         let internal_name = next_internal_name(&mut next_internal_id);
                         finished.insert(dep.url.clone(), internal_name.clone());
@@ -666,6 +692,11 @@ pub(crate) async fn build_plan(
                 if let Some(err) = count_node(&mut resolved_nodes, max_nodes) {
                     errors.push(err);
                     return Err(errors);
+                }
+                if let Some(p) = progress.as_deref_mut()
+                    && let Some(rt) = super::authz::view_resource_type(&artifact)
+                {
+                    p.resource_types.push(rt.to_string());
                 }
                 let internal_name = next_internal_name(&mut next_internal_id);
                 finished.insert(dep.url.clone(), internal_name.clone());
@@ -1831,6 +1862,18 @@ impl<F: FnOnce()> Drop for SelectWatchdogGuard<F> {
 /// watchdog task, and clears the engine cancel flag so a timeout firing right
 /// at the completion boundary can never poison subsequent SqlView
 /// materialization on the same engine.
+/// Test-only synchronization hook for `run_select_with_timeout_with_hook` (C9):
+/// forces the watchdog to fire *after* `execute_select` returned `Ok` and
+/// *before* `done` is stored, deterministically exercising the boundary path
+/// where `engine.clear_cancelled()` must un-poison the engine.
+#[cfg(test)]
+struct WatchdogBoundarySync {
+    select_done_tx: tokio::sync::oneshot::Sender<()>,
+    select_done_rx: tokio::sync::oneshot::Receiver<()>,
+    watchdog_fired_tx: tokio::sync::oneshot::Sender<()>,
+    watchdog_fired_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
 async fn run_select_with_timeout(
     engine: InMemorySqlEngine,
     sql: String,
@@ -1839,6 +1882,38 @@ async fn run_select_with_timeout(
     budget: Duration,
     timeout_secs: u64,
 ) -> Result<(InMemorySqlEngine, QueryResult), SqlQueryError> {
+    run_select_with_timeout_inner(
+        engine,
+        sql,
+        bindings,
+        max_rows,
+        budget,
+        timeout_secs,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn run_select_with_timeout_inner(
+    engine: InMemorySqlEngine,
+    sql: String,
+    bindings: Vec<BoundParam>,
+    max_rows: usize,
+    budget: Duration,
+    timeout_secs: u64,
+    #[cfg(test)] sync: Option<WatchdogBoundarySync>,
+) -> Result<(InMemorySqlEngine, QueryResult), SqlQueryError> {
+    #[cfg(test)]
+    let (select_done_tx, select_done_rx, watchdog_fired_tx, watchdog_fired_rx) = match sync {
+        Some(s) => (
+            Some(s.select_done_tx),
+            Some(s.select_done_rx),
+            Some(s.watchdog_fired_tx),
+            Some(s.watchdog_fired_rx),
+        ),
+        None => (None, None, None, None),
+    };
     let done = Arc::new(AtomicBool::new(false));
     let watchdog_done = Arc::clone(&done);
     let watchdog_flag = engine.cancel_flag();
@@ -1846,10 +1921,21 @@ async fn run_select_with_timeout(
     let drop_flag = engine.cancel_flag();
     let drop_interrupt = engine.interrupt_handle();
     let watchdog = tokio::spawn(async move {
+        #[cfg(test)]
+        if let Some(rx) = select_done_rx {
+            let _ = rx.await;
+        } else {
+            tokio::time::sleep(budget).await;
+        }
+        #[cfg(not(test))]
         tokio::time::sleep(budget).await;
         if !watchdog_done.load(Ordering::Acquire) {
             watchdog_flag.store(true, Ordering::Release);
             watchdog_interrupt.interrupt();
+        }
+        #[cfg(test)]
+        if let Some(tx) = watchdog_fired_tx {
+            let _ = tx.send(());
         }
     });
     let mut guard = SelectWatchdogGuard {
@@ -1866,6 +1952,11 @@ async fn run_select_with_timeout(
     })
     .await
     .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?;
+    #[cfg(test)]
+    if let (Some(tx), Some(rx)) = (select_done_tx, watchdog_fired_rx) {
+        let _ = tx.send(());
+        let _ = rx.await;
+    }
     done.store(true, Ordering::Release);
     guard.on_abort = None;
     if let Some(handle) = guard.watchdog.take() {
@@ -4091,69 +4182,69 @@ mod tests {
         }
     }
 
-    /// S2: At the timeout boundary, a successful `run_select_with_timeout`
-    /// never leaves `engine.cancel_flag()` poisoned for subsequent `SqlView`
-    /// materialization on the same engine.
+    /// S2 / C9: Deterministically synchronizes the watchdog to fire *after*
+    /// `execute_select` completes `Ok` and *before* `done` is stored, proving
+    /// that `run_select_with_timeout` clears the engine's cancel flag and never
+    /// poisons subsequent `SqlView` materialization on the same engine.
     #[tokio::test]
     async fn select_watchdog_boundary_never_poisons_sqlview_materialization() {
         let exec_limits = limits(100, 100);
-        for iter in 0..40 {
-            let engine = InMemorySqlEngine::open().expect("engine");
-            let schema = TableSchema {
-                columns: vec![ColumnSchema {
-                    name: "id".to_string(),
-                    fhir_type: helios_sof::ColumnFhirType::String("id".to_string()),
-                    ansi: None,
-                }],
-            };
-            engine.create_table("src", &schema).expect("create_table");
-            let rows =
-                futures::stream::iter(vec![Ok(json!({"id": "p-1"})), Ok(json!({"id": "p-2"}))]);
-            let (engine, _) = engine
-                .insert_rows("src", &schema, Box::pin(rows), 10)
-                .await
-                .expect("insert");
-
-            // Use a tiny boundary budget (`0..=200 us`) where the watchdog can
-            // race directly with the fast `SELECT id FROM src`.
-            let budget = Duration::from_micros((iter % 5) * 50);
-            match run_select_with_timeout(
-                engine,
-                "SELECT id FROM src".to_string(),
-                Vec::new(),
-                10,
-                budget,
-                1,
-            )
+        let engine = InMemorySqlEngine::open().expect("engine");
+        let schema = TableSchema {
+            columns: vec![ColumnSchema {
+                name: "id".to_string(),
+                fhir_type: helios_sof::ColumnFhirType::String("id".to_string()),
+                ansi: None,
+            }],
+        };
+        engine.create_table("src", &schema).expect("create_table");
+        let rows = futures::stream::iter(vec![Ok(json!({"id": "p-1"})), Ok(json!({"id": "p-2"}))]);
+        let (engine, _) = engine
+            .insert_rows("src", &schema, Box::pin(rows), 10)
             .await
-            {
-                Ok((returned_engine, result)) => {
-                    assert_eq!(result.rows.len(), 2);
-                    // Subsequent SqlView materialization on `returned_engine`
-                    // MUST succeed even if the watchdog raced at the boundary.
-                    let returned_engine =
-                        materialize_query_result(returned_engine, "sv_out", result, &exec_limits)
-                            .await
-                            .expect(
-                                "SqlView materialization after successful select must not fail",
-                            );
-                    let (_, verify) = run_select_with_timeout(
-                        returned_engine,
-                        "SELECT count(*) AS n FROM sv_out".to_string(),
-                        Vec::new(),
-                        10,
-                        Duration::from_secs(5),
-                        5,
-                    )
-                    .await
-                    .expect("follow-up select on materialized SqlView must succeed");
-                    assert_eq!(verify.rows, vec![vec![Some(json!(2))]]);
-                }
-                Err(SqlQueryError::Timeout { .. }) => {
-                    // Genuine timeout before select completed is allowed for tiny budgets.
-                }
-                Err(other) => panic!("unexpected error at boundary: {other:?}"),
-            }
-        }
+            .expect("insert");
+        let cancel_flag = engine.cancel_flag();
+
+        let (select_done_tx, select_done_rx) = tokio::sync::oneshot::channel();
+        let (watchdog_fired_tx, watchdog_fired_rx) = tokio::sync::oneshot::channel();
+        let (returned_engine, result) = run_select_with_timeout_inner(
+            engine,
+            "SELECT id FROM src".to_string(),
+            Vec::new(),
+            10,
+            Duration::from_secs(5),
+            5,
+            Some(WatchdogBoundarySync {
+                select_done_tx,
+                select_done_rx,
+                watchdog_fired_tx,
+                watchdog_fired_rx,
+            }),
+        )
+        .await
+        .expect("synchronized boundary SELECT must succeed");
+        assert_eq!(result.rows.len(), 2);
+        assert!(
+            !cancel_flag.load(Ordering::Acquire),
+            "engine cancel flag must be cleared after boundary watchdog fired"
+        );
+
+        // Subsequent SqlView materialization on `returned_engine` MUST succeed
+        // because `engine.clear_cancelled()` cleared the flag set by the watchdog.
+        let returned_engine =
+            materialize_query_result(returned_engine, "sv_out", result, &exec_limits)
+                .await
+                .expect("SqlView materialization after boundary watchdog must not fail");
+        let (_, verify) = run_select_with_timeout(
+            returned_engine,
+            "SELECT count(*) AS n FROM sv_out".to_string(),
+            Vec::new(),
+            10,
+            Duration::from_secs(5),
+            5,
+        )
+        .await
+        .expect("follow-up select on materialized SqlView must succeed");
+        assert_eq!(verify.rows, vec![vec![Some(json!(2))]]);
     }
 }

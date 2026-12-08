@@ -3060,6 +3060,70 @@ mod sof_peek_tests {
             rows_union,
             vec![json!({"patient_id": "p-0002", "obs_id": "o-0002"})]
         );
+
+        // 3. C9: Capped variant of deleted Group + explicit patient (forces
+        // the sliced `ViewSlice::Ids` + kept caller filter B4 path):
+        // `max_resources = 1` with 2 Observations on p-0002 -> `stop=scan`,
+        // `complete=?0`, `fidelity=estimate`, returning only p-0002's capped
+        // Observation and never p-0001 from deleted `g-del`.
+        let (capped_server, capped_backend) = create_server_with(|c| {
+            c.sof_peek_max_resources = 1;
+        })
+        .await;
+        seed_patients_and_obs(&capped_backend, 4).await;
+        capped_backend
+            .create(
+                &tenant,
+                "Observation",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "o-0002-extra",
+                    "status": "final",
+                    "subject": {"reference": "Patient/p-0002"},
+                    "code": {"coding": [{"system": "http://loinc.org", "code": "8302-2"}]}
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .unwrap();
+        capped_backend
+            .create(
+                &tenant,
+                "Group",
+                json!({
+                    "resourceType": "Group",
+                    "id": "g-del",
+                    "type": "person",
+                    "actual": true,
+                    "member": [{"entity": {"reference": "Patient/p-0001"}}]
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .unwrap();
+        capped_backend
+            .delete(&tenant, "Group", "g-del")
+            .await
+            .unwrap();
+
+        let resp_capped = capped_server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek=cohort, wait=5"))
+            .json(&del_plus_pat)
+            .await;
+        resp_capped.assert_status(StatusCode::OK);
+        let d_cap = parse_rfc8941_dict(resp_capped.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(d_cap.get("basis").map(String::as_str), Some("cohort"));
+        assert_eq!(d_cap.get("patients").map(String::as_str), Some("1"));
+        assert_eq!(d_cap.get("stop").map(String::as_str), Some("scan"));
+        assert_eq!(d_cap.get("complete").map(String::as_str), Some("?0"));
+        assert_eq!(d_cap.get("fidelity").map(String::as_str), Some("estimate"));
+        let rows_cap: Vec<Value> = serde_json::from_str(&resp_capped.text()).unwrap();
+        assert_eq!(
+            rows_cap,
+            vec![json!({"patient_id": "p-0002", "obs_id": "o-0002"})]
+        );
     }
 
     /// B2: Caller references are normalized once using the exact same rule as
@@ -3594,6 +3658,27 @@ mod sof_peek_tests {
         config.terminology_server = Some(mock.uri());
         config.request_timeout = 30;
         config.sof_sqlquery_max_vds = 2;
+        // Pre-seed a stored Observation ViewDefinition at `shadowed_url` so 3d
+        // verifies server-first shadowing on build_plan timeout.
+        let shadowed_url = "http://example.org/ViewDefinition/h4b-shadowed-pt";
+        backend
+            .create(
+                &test_tenant(),
+                "ViewDefinition",
+                json!({
+                    "resourceType": "ViewDefinition",
+                    "url": shadowed_url,
+                    "name": "shadowed_obs",
+                    "status": "active",
+                    "resource": "Observation",
+                    "select": [{
+                        "column": [{"name": "obs_id", "path": "id", "type": "id"}]
+                    }]
+                }),
+                FhirVersion::R4,
+            )
+            .await
+            .unwrap();
         let app = helios_rest::create_app_with_auth(
             backend,
             config,
@@ -3670,29 +3755,69 @@ mod sof_peek_tests {
         resp_many.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
         assert!(started.elapsed() < Duration::from_millis(500));
 
-        // 3. Unpermitted inline context ViewDefinition (Patient) alongside stalled
-        // ValueSet -> audited 403 Forbidden before build_plan stalls.
-        sink.events.lock().unwrap().clear();
-        let pt_vd = titled_patient_view();
-        let lib_forbidden = json!({
+        // 3a. C6: Pre-stall authorization — token lacking ValueSet/ConceptMap
+        // scope is refused BEFORE stalling on the 5 s mock (`wait=2`, must
+        // fail in < 500 ms so it fails if authorization ran only after timeout).
+        let lib_stalled_vs = json!({
             "resourceType": "Library",
             "status": "active",
             "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
-            "relatedArtifact": [
-                {"type": "depends-on", "label": "vs", "resource": "http://example.org/ValueSet/stalled-vs"},
-                {"type": "depends-on", "label": "pts", "resource": pt_vd["url"]}
-            ],
-            "content": [{"contentType": "application/sql", "data": B64.encode(b"SELECT p.patient_id FROM pts p JOIN vs ON p.gender = vs.code")}]
+            "relatedArtifact": [{
+                "type": "depends-on",
+                "label": "vs",
+                "resource": "http://example.org/ValueSet/stalled-vs"
+            }],
+            "content": [{"contentType": "application/sql", "data": B64.encode(b"SELECT code FROM vs")}]
         });
-        let body_forbidden = json!({
+        let body_stalled_vs = json!({
             "resourceType": "Parameters",
             "parameter": [
-                {"name": "subjectResource", "resource": lib_forbidden},
-                {"name": "context", "resource": pt_vd},
+                {"name": "subjectResource", "resource": lib_stalled_vs},
                 {"name": "_format", "valueCode": "json"}
             ]
         });
         let started = Instant::now();
+        let resp_pre_stall = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer system/Observation.rs"),
+            )
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=2"))
+            .json(&body_stalled_vs)
+            .await;
+        resp_pre_stall.assert_status(StatusCode::FORBIDDEN);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "pre-stall authorization must not wait for the 2 s timeout, took {:?}",
+            started.elapsed()
+        );
+
+        // 3b. C6 (Option 1): Build-timeout branch authorizes ONLY dependency
+        // types already resolved and verified before the timeout:
+        // - `pts` listed BEFORE stalled `vs` -> `pts` (`Patient`) is verified
+        //   before timeout, so timeout branch audits `Patient` and returns 403.
+        sink.events.lock().unwrap().clear();
+        let pt_vd = titled_patient_view();
+        let lib_verified_first = json!({
+            "resourceType": "Library",
+            "status": "active",
+            "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+            "relatedArtifact": [
+                {"type": "depends-on", "label": "pts", "resource": pt_vd["url"]},
+                {"type": "depends-on", "label": "vs", "resource": "http://example.org/ValueSet/stalled-vs"}
+            ],
+            "content": [{"contentType": "application/sql", "data": B64.encode(b"SELECT p.patient_id FROM pts p JOIN vs ON p.gender = vs.code")}]
+        });
+        let body_verified_first = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "subjectResource", "resource": lib_verified_first},
+                {"name": "context", "resource": pt_vd.clone()},
+                {"name": "_format", "valueCode": "json"}
+            ]
+        });
         let resp_forb = server
             .post("/$sql-run")
             .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
@@ -3701,10 +3826,9 @@ mod sof_peek_tests {
                 HeaderValue::from_static("Bearer system/ValueSet.rs"),
             )
             .add_header(PREFER, HeaderValue::from_static("peek, wait=1"))
-            .json(&body_forbidden)
+            .json(&body_verified_first)
             .await;
         resp_forb.assert_status(StatusCode::FORBIDDEN);
-        assert!(started.elapsed() <= Duration::from_millis(1500));
         let forb_events: Vec<Value> = sink
             .events
             .lock()
@@ -3715,5 +3839,501 @@ mod sof_peek_tests {
             .collect();
         assert_eq!(forb_events.len(), 1);
         assert_eq!(forb_events[0]["outcome"], json!("8"));
+        assert_eq!(event_details(&forb_events[0], "resource-type"), ["Patient"]);
+
+        // 3c. C6: When `vs` stalls BEFORE `pts` is resolved, `pts` was NOT
+        // verified before timeout, so the timeout branch does NOT infer
+        // `Patient` from inline `context`; it returns 200 stop=time with an
+        // empty audited `resource-type` list.
+        sink.events.lock().unwrap().clear();
+        let lib_unverified_second = json!({
+            "resourceType": "Library",
+            "status": "active",
+            "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+            "relatedArtifact": [
+                {"type": "depends-on", "label": "vs", "resource": "http://example.org/ValueSet/stalled-vs"},
+                {"type": "depends-on", "label": "pts", "resource": pt_vd["url"]}
+            ],
+            "content": [{"contentType": "application/sql", "data": B64.encode(b"SELECT p.patient_id FROM pts p JOIN vs ON p.gender = vs.code")}]
+        });
+        let body_unverified_second = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "subjectResource", "resource": lib_unverified_second},
+                {"name": "context", "resource": pt_vd.clone()},
+                {"name": "_format", "valueCode": "json"}
+            ]
+        });
+        let resp_unverified = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer system/ValueSet.rs"),
+            )
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=1"))
+            .json(&body_unverified_second)
+            .await;
+        resp_unverified.assert_status(StatusCode::OK);
+        let uv_dict = parse_rfc8941_dict(resp_unverified.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(uv_dict.get("stop").map(String::as_str), Some("time"));
+        let uv_events: Vec<Value> = sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .filter(|e| event_details(e, "audit-operation") == ["sql-run"])
+            .collect();
+        assert_eq!(uv_events.len(), 1);
+        assert_eq!(uv_events[0]["outcome"], json!("0"));
+        assert!(event_details(&uv_events[0], "resource-type").is_empty());
+
+        // 3d. C6: Server-first shadowing verified on timeout — the pre-seeded
+        // stored Observation ViewDefinition at `shadowed_url` shadows inline
+        // Patient `context` at the same URL, so `build_plan` verifies
+        // `Observation` (not `Patient`) before `vs` stalls and timeout returns
+        // 200 stop=time.
+        sink.events.lock().unwrap().clear();
+        let mut inline_shadowed_pt = pt_vd.clone();
+        inline_shadowed_pt["url"] = json!(shadowed_url);
+        let lib_shadowed = json!({
+            "resourceType": "Library",
+            "status": "active",
+            "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+            "relatedArtifact": [
+                {"type": "depends-on", "label": "pts", "resource": shadowed_url},
+                {"type": "depends-on", "label": "vs", "resource": "http://example.org/ValueSet/stalled-vs"}
+            ],
+            "content": [{"contentType": "application/sql", "data": B64.encode(b"SELECT p.obs_id FROM pts p JOIN vs ON p.obs_id = vs.code")}]
+        });
+        let body_shadowed = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "subjectResource", "resource": lib_shadowed},
+                {"name": "context", "resource": inline_shadowed_pt},
+                {"name": "_format", "valueCode": "json"}
+            ]
+        });
+        let resp_shadowed = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer system/Observation.rs system/ValueSet.rs"),
+            )
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=1"))
+            .json(&body_shadowed)
+            .await;
+        resp_shadowed.assert_status(StatusCode::OK);
+        let sh_events: Vec<Value> = sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .filter(|e| event_details(e, "audit-operation") == ["sql-run"])
+            .collect();
+        assert_eq!(sh_events.len(), 1);
+        assert_eq!(
+            event_details(&sh_events[0], "resource-type"),
+            ["Observation"]
+        );
+    }
+
+    /// C1 (contract v1.5): Plan-dependent shapes keep `complete=?1, fidelity=exact`
+    /// on a whole read (`stop=end`, all input read), and emit `fidelity=estimate`
+    /// (never `subset`) on partial reads (`ORDER BY … LIMIT`, `string_agg`,
+    /// `row_number() OVER ()`).
+    #[tokio::test]
+    async fn library_peek_plan_dependent_whole_is_exact_and_partial_is_estimate() {
+        // 1. Whole read: `SELECT * FROM pts LIMIT 10` over 4 patients -> complete=?1, exact.
+        let (server_whole, backend_whole) = create_server_with(|_| {}).await;
+        seed_patients_and_obs(&backend_whole, 4).await;
+        let pt_vd = titled_patient_view();
+
+        let whole_limit_body = inline_lib_body(
+            "SELECT * FROM pts LIMIT 10",
+            &[("pts", pt_vd.clone())],
+            "json",
+            Some(100),
+        );
+        let whole_resp = server_whole
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=5"))
+            .json(&whole_limit_body)
+            .await;
+        whole_resp.assert_status(StatusCode::OK);
+        let wd = parse_rfc8941_dict(whole_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(wd.get("basis").map(String::as_str), Some("all"));
+        assert_eq!(wd.get("stop").map(String::as_str), Some("end"));
+        assert_eq!(wd.get("complete").map(String::as_str), Some("?1"));
+        assert_eq!(wd.get("fidelity").map(String::as_str), Some("exact"));
+        let whole_rows: Vec<Value> = serde_json::from_str(&whole_resp.text()).unwrap();
+        assert_eq!(whole_rows.len(), 4);
+        for row in &whole_rows {
+            let pid = row["patient_id"].as_str().expect("patient_id string");
+            assert!(
+                matches!(pid, "p-0000" | "p-0001" | "p-0002" | "p-0003"),
+                "unexpected patient_id {pid}"
+            );
+        }
+
+        // 2. Partial reads (`max_resources = 2` over 5 patients):
+        //    ORDER BY … LIMIT, string_agg, and window function all emit `estimate`.
+        let (server_partial, backend_partial) = create_server_with(|c| {
+            c.sof_peek_max_resources = 2;
+            c.sof_peek_first_page_size = Some(2);
+        })
+        .await;
+        seed_patients_and_obs(&backend_partial, 5).await;
+
+        for (label, sql) in [
+            (
+                "order-by-limit",
+                "SELECT patient_id FROM pts ORDER BY patient_id LIMIT 2",
+            ),
+            (
+                "string-agg",
+                "SELECT string_agg(patient_id, ',') AS ids FROM pts",
+            ),
+            (
+                "window",
+                "SELECT patient_id, row_number() OVER () AS rn FROM pts",
+            ),
+        ] {
+            let body = inline_lib_body(sql, &[("pts", pt_vd.clone())], "json", Some(10));
+            let resp = server_partial
+                .post("/$sql-run")
+                .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+                .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=5"))
+                .json(&body)
+                .await;
+            resp.assert_status(StatusCode::OK);
+            let d = parse_rfc8941_dict(resp.header("x-hfs-peek").to_str().unwrap());
+            assert_eq!(
+                d.get("complete").map(String::as_str),
+                Some("?0"),
+                "{label}: partial plan-dependent read must not claim complete=?1 ({d:?})"
+            );
+            assert_eq!(
+                d.get("fidelity").map(String::as_str),
+                Some("estimate"),
+                "{label}: partial plan-dependent read must report fidelity=estimate ({d:?})"
+            );
+        }
+    }
+
+    /// C2: With `_format=fhir`, if any output column holds values of more than
+    /// one JSON kind among non-nulls (e.g. decimal `2.5` vs integer `1`),
+    /// `complete` is withheld (`?0`) while `fidelity` stays unchanged (`exact`),
+    /// and `Parameters.meta.tag` carries `SUBSETTED`.
+    #[tokio::test]
+    async fn library_peek_fhir_format_withholds_complete_on_mixed_json_column_kinds() {
+        let (server, backend) = create_server_with(|_| {}).await;
+        seed_patients_and_obs(&backend, 1).await;
+        let pt_vd = titled_patient_view();
+
+        let sql = "SELECT 2.5 AS v FROM pts UNION ALL SELECT 1 AS v FROM pts";
+
+        // `_format=fhir` -> complete=?0, fidelity=exact, SUBSETTED tag present.
+        let fhir_body = inline_lib_body(sql, &[("pts", pt_vd.clone())], "fhir", Some(10));
+        let fhir_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=5"))
+            .json(&fhir_body)
+            .await;
+        fhir_resp.assert_status(StatusCode::OK);
+        let fd = parse_rfc8941_dict(fhir_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(fd.get("basis").map(String::as_str), Some("all"));
+        assert_eq!(fd.get("stop").map(String::as_str), Some("end"));
+        assert_eq!(fd.get("complete").map(String::as_str), Some("?0"));
+        assert_eq!(fd.get("fidelity").map(String::as_str), Some("exact"));
+        let fhir_val: Value = serde_json::from_str(&fhir_resp.text()).unwrap();
+        assert!(
+            fhir_val["meta"]["tag"]
+                .as_array()
+                .expect("SUBSETTED tag when complete=?0 on fhir output")
+                .iter()
+                .any(|t| t["code"] == "SUBSETTED")
+        );
+
+        // `_format=json` on the same whole read -> complete=?1, fidelity=exact.
+        let json_body = inline_lib_body(sql, &[("pts", pt_vd)], "json", Some(10));
+        let json_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=5"))
+            .json(&json_body)
+            .await;
+        json_resp.assert_status(StatusCode::OK);
+        let jd = parse_rfc8941_dict(json_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(jd.get("complete").map(String::as_str), Some("?1"));
+        assert_eq!(jd.get("fidelity").map(String::as_str), Some("exact"));
+    }
+
+    /// C5: Subject-lookup timeout branch in `run.rs` uses the shared
+    /// plan-independent cohort eligibility helper, returning 422 for
+    /// `Prefer: peek=cohort, handling=strict` when the subject is a
+    /// `ViewDefinition`, when the caller lacks a `Patient` grant (without a
+    /// caller filter), or when the runner does not support cohort peeks.
+    #[tokio::test]
+    async fn stored_subject_lookup_timeout_strict_cohort_uses_shared_eligibility() {
+        use axum::{Router, routing::post};
+        use helios_persistence::core::search::{SearchProvider, SearchResult};
+        use helios_persistence::core::{Backend, BackendCapability, BackendKind};
+        use helios_persistence::error::{BackendError, StorageResult};
+        use helios_persistence::types::{SearchQuery, StoredResource};
+
+        #[derive(Debug)]
+        struct SlowSubjectAuthStorage {
+            inner: Arc<SqliteBackend>,
+        }
+        #[async_trait]
+        impl Backend for SlowSubjectAuthStorage {
+            type Connection = <SqliteBackend as Backend>::Connection;
+            fn kind(&self) -> BackendKind {
+                self.inner.kind()
+            }
+            fn name(&self) -> &'static str {
+                "slow-subject-auth-storage"
+            }
+            fn capabilities(&self) -> Vec<BackendCapability> {
+                self.inner.capabilities()
+            }
+            fn supports(&self, capability: BackendCapability) -> bool {
+                self.inner.supports(capability)
+            }
+            async fn acquire(&self) -> Result<Self::Connection, BackendError> {
+                self.inner.acquire().await
+            }
+            async fn release(&self, conn: Self::Connection) {
+                self.inner.release(conn).await
+            }
+            async fn health_check(&self) -> Result<(), BackendError> {
+                self.inner.health_check().await
+            }
+            async fn initialize(&self) -> Result<(), BackendError> {
+                self.inner.initialize().await
+            }
+            async fn migrate(&self) -> Result<(), BackendError> {
+                self.inner.migrate().await
+            }
+        }
+        #[async_trait]
+        impl ResourceStorage for SlowSubjectAuthStorage {
+            fn backend_name(&self) -> &'static str {
+                "slow-subject-auth-storage"
+            }
+            fn sof_runner(&self) -> Option<Arc<dyn SofRunner>> {
+                self.inner.sof_runner()
+            }
+            async fn create(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                resource: Value,
+                fhir_version: FhirVersion,
+            ) -> StorageResult<StoredResource> {
+                self.inner
+                    .create(tenant, resource_type, resource, fhir_version)
+                    .await
+            }
+            async fn create_or_update(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                id: &str,
+                resource: Value,
+                fhir_version: FhirVersion,
+            ) -> StorageResult<(StoredResource, bool)> {
+                self.inner
+                    .create_or_update(tenant, resource_type, id, resource, fhir_version)
+                    .await
+            }
+            async fn read(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                id: &str,
+            ) -> StorageResult<Option<StoredResource>> {
+                if matches!(resource_type, "Library" | "ViewDefinition") {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                self.inner.read(tenant, resource_type, id).await
+            }
+            async fn update(
+                &self,
+                tenant: &TenantContext,
+                current: &StoredResource,
+                resource: Value,
+            ) -> StorageResult<StoredResource> {
+                self.inner.update(tenant, current, resource).await
+            }
+            async fn delete(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                id: &str,
+            ) -> StorageResult<()> {
+                self.inner.delete(tenant, resource_type, id).await
+            }
+            async fn count(
+                &self,
+                tenant: &TenantContext,
+                resource_type: Option<&str>,
+            ) -> StorageResult<u64> {
+                self.inner.count(tenant, resource_type).await
+            }
+        }
+        #[async_trait]
+        impl SearchProvider for SlowSubjectAuthStorage {
+            async fn search(
+                &self,
+                tenant: &TenantContext,
+                query: &SearchQuery,
+            ) -> StorageResult<SearchResult> {
+                self.inner.search(tenant, query).await
+            }
+            async fn search_count(
+                &self,
+                tenant: &TenantContext,
+                query: &SearchQuery,
+            ) -> StorageResult<u64> {
+                self.inner.search_count(tenant, query).await
+            }
+            fn search_param_registry(
+                &self,
+                tenant: &TenantContext,
+            ) -> Arc<parking_lot::RwLock<helios_fhir::search::SearchParameterRegistry>>
+            {
+                self.inner.search_param_registry(tenant)
+            }
+        }
+
+        let inner = Arc::new(SqliteBackend::in_memory().unwrap());
+        inner.init_schema().unwrap();
+        let runner = inner.sof_runner().unwrap();
+        let storage = Arc::new(SlowSubjectAuthStorage { inner });
+        let sink = CollectorSink::default();
+        let auth = Arc::new(AuthMiddlewareState {
+            provider: Arc::new(StubProvider),
+            config: Arc::new(AuthConfig::default()),
+            audit_sink: Arc::new(sink.clone()),
+            audit_source_observer: "Device/test".to_string(),
+            audit_exclusion_filter: ExclusionFilter::new(vec![]),
+            tenant_url_routing: false,
+            sessions: None,
+            public_base_url: "http://localhost:8080".to_string(),
+        });
+        let mut config = ServerConfig::for_testing();
+        config.request_timeout = 30;
+        let state = helios_rest::AppState::with_auth_and_audit(
+            storage,
+            config,
+            AuthConfig::default(),
+            Some(Arc::clone(&auth)),
+            Some(Arc::new(sink)),
+            "Device/test",
+        )
+        .with_sof_runner(runner);
+        let app = Router::new()
+            .route(
+                "/$sql-run",
+                post(helios_rest::handlers::sof::sql_run_handler::<SlowSubjectAuthStorage>),
+            )
+            .with_state(state)
+            .layer(axum::middleware::from_fn_with_state(
+                auth,
+                helios_rest::middleware::auth::auth_middleware,
+            ));
+        let server = TestServer::new(app).unwrap();
+
+        // 1. Stalled Library subject lookup without Patient read grant (and no
+        // caller filter) + `peek=cohort, handling=strict` -> 422.
+        let lib_body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "subjectReference", "valueReference": {"reference": "Library/slow-lib"}},
+                {"name": "_format", "valueCode": "json"}
+            ]
+        });
+        let no_pat = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer system/Observation.rs"),
+            )
+            .add_header(
+                PREFER,
+                HeaderValue::from_static("peek=cohort, handling=strict, wait=1"),
+            )
+            .json(&lib_body)
+            .await;
+        no_pat.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 2. Stalled ViewDefinition subject lookup even WITH Patient read grant
+        // + `peek=cohort, handling=strict` -> 422.
+        let vd_body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "subjectReference", "valueReference": {"reference": "ViewDefinition/slow-vd"}},
+                {"name": "_format", "valueCode": "json"}
+            ]
+        });
+        let vd_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer system/*.rs"),
+            )
+            .add_header(
+                PREFER,
+                HeaderValue::from_static("peek=cohort, handling=strict, wait=1"),
+            )
+            .json(&vd_body)
+            .await;
+        vd_resp.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 3. Stalled Library lookup on a search-offloaded runner (`!supports_cohort()`)
+        // + `peek=cohort, handling=strict` -> 422.
+        let off_inner = Arc::new(
+            SqliteBackend::with_config(
+                ":memory:",
+                helios_persistence::backends::sqlite::SqliteBackendConfig {
+                    search_offloaded: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        off_inner.init_schema().unwrap();
+        let off_runner = off_inner.sof_runner().unwrap();
+        let off_storage = Arc::new(SlowSubjectAuthStorage { inner: off_inner });
+        let mut off_cfg = ServerConfig::for_testing();
+        off_cfg.request_timeout = 30;
+        let off_state =
+            helios_rest::AppState::new(off_storage, off_cfg).with_sof_runner(off_runner);
+        let off_router = Router::new()
+            .route(
+                "/$sql-run",
+                post(helios_rest::handlers::sof::sql_run_handler::<SlowSubjectAuthStorage>),
+            )
+            .with_state(off_state);
+        let off_server = TestServer::new(off_router).unwrap();
+        let off_resp = off_server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                PREFER,
+                HeaderValue::from_static("peek=cohort, handling=strict, wait=1"),
+            )
+            .json(&lib_body)
+            .await;
+        off_resp.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

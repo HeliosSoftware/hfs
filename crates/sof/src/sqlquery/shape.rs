@@ -1932,4 +1932,85 @@ mod tests {
             panic!("expected Query statements");
         }
     }
+
+    /// C1: Every plan-dependent shape (`LIMIT`/`OFFSET`/`FETCH`, window
+    /// functions, `DISTINCT ON`, and order-sensitive aggregates, including
+    /// inside CTEs and subqueries) must classify as `monotone == false` so
+    /// partial reads always emit `fidelity=estimate` (never `subset`).
+    #[test]
+    fn plan_dependent_shapes_classify_as_non_monotone() {
+        for (sql, dialect) in [
+            ("SELECT * FROM pts LIMIT 10", NativeDialect::Sqlite),
+            (
+                "SELECT id FROM pts ORDER BY id LIMIT 2",
+                NativeDialect::Sqlite,
+            ),
+            ("SELECT id FROM pts OFFSET 1", NativeDialect::Postgres),
+            (
+                "SELECT id FROM pts FETCH FIRST 2 ROWS ONLY",
+                NativeDialect::Postgres,
+            ),
+            (
+                "SELECT DISTINCT ON (gender) id FROM pts ORDER BY gender",
+                NativeDialect::Postgres,
+            ),
+            (
+                "SELECT id, row_number() OVER () AS rn FROM pts",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT id, rank() OVER (ORDER BY id) AS r FROM pts",
+                NativeDialect::Postgres,
+            ),
+            (
+                "SELECT string_agg(id, ',') AS ids FROM pts",
+                NativeDialect::Postgres,
+            ),
+            (
+                "SELECT group_concat(id, ',') AS ids FROM pts",
+                NativeDialect::Sqlite,
+            ),
+            ("SELECT array_agg(id) FROM pts", NativeDialect::Postgres),
+            ("SELECT json_agg(id) FROM pts", NativeDialect::Postgres),
+            ("SELECT jsonb_agg(id) FROM pts", NativeDialect::Postgres),
+            (
+                "SELECT json_object_agg(id, gender) FROM pts",
+                NativeDialect::Postgres,
+            ),
+            (
+                "SELECT jsonb_object_agg(id, gender) FROM pts",
+                NativeDialect::Postgres,
+            ),
+            (
+                "SELECT json_group_array(id) FROM pts",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT json_group_object(id, gender) FROM pts",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT jsonb_group_array(id) FROM pts",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT jsonb_group_object(id, gender) FROM pts",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "WITH t AS (SELECT id FROM pts LIMIT 5) SELECT * FROM t",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM (SELECT id, row_number() OVER () AS rn FROM pts) sub",
+                NativeDialect::Sqlite,
+            ),
+        ] {
+            let s = classify_query_shape(sql, dialect);
+            assert!(
+                !s.monotone && !s.row_wise,
+                "plan-dependent query must be non-monotone & non-row-wise for `{sql}` ({dialect:?}): {s:?}"
+            );
+        }
+    }
 }

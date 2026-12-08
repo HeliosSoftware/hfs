@@ -566,13 +566,20 @@ Prefer: peek, wait=5
     S3), a plan containing a SQL View also reports `fidelity=estimate` whenever
     the read is partial.
   - **Completeness invariant**: `complete=?1 ⇒ fidelity=exact` holds for every
-    basis (`all`, `prefix`, and `cohort`). `complete=?1` means the returned
-    rows equal the full run's rows as a multiset for the same request and
-    filters; `fidelity` is classified as `subset` or `estimate` only when the
-    read was partial (or when volatile calls or `resolve()` prevent claiming
-    completeness).
+    basis (`all`, `prefix`, and `cohort`). complete means the peek read all
+    input and its rows are a correct full answer. For queries whose answer
+    depends on row order or ties (LIMIT without a total ORDER BY, window
+    functions, DISTINCT ON, order-sensitive aggregates), another run may return
+    a different correct answer. `fidelity` is classified as `subset` or
+    `estimate` only when the read was partial (or when volatile calls or
+    `resolve()` prevent claiming completeness). With `_format=fhir`, if any
+    output column holds values of more than one JSON kind among non-nulls
+    (integer vs decimal vs string vs boolean), HFS withholds `complete=?0`
+    while leaving `fidelity` unchanged because FHIR cell types are inferred
+    from row order.
   - Any volatile call forces `fidelity=estimate` and `complete=?0` in every
-    mode, even when every leaf is exhausted.
+    mode, even when every leaf is exhausted. Date/time functions applied to
+    stored text that itself names a relative time are treated as stable.
   - On in-process runners, FHIRPath `resolve()` operates over per-page
     resolution pools, so slicing across page boundaries can change emitted
     rows. Whenever a ViewDefinition (or any leaf ViewDefinition of a Library)

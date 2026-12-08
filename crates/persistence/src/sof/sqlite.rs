@@ -194,14 +194,28 @@ impl SofRunner for SqliteInDbRunner {
         if group_refs.is_empty() {
             return Ok(Vec::new());
         }
-        load_group_documents(
-            self.pool.clone(),
-            tenant.tenant_id().to_string(),
-            stored_version.map(|v| v.as_mime_param()),
-            self.statement_timeout,
-            group_refs.to_vec(),
-        )
-        .await
+        match self.statement_timeout {
+            Some(budget) => {
+                load_group_documents_with_deadline(
+                    self.pool.clone(),
+                    tenant.tenant_id().to_string(),
+                    stored_version.map(|v| v.as_mime_param()),
+                    Instant::now() + budget,
+                    group_refs.to_vec(),
+                )
+                .await
+            }
+            None => {
+                load_group_documents(
+                    self.pool.clone(),
+                    tenant.tenant_id().to_string(),
+                    stored_version.map(|v| v.as_mime_param()),
+                    None,
+                    group_refs.to_vec(),
+                )
+                .await
+            }
+        }
     }
 
     async fn cohort_resource_ids(
@@ -535,8 +549,8 @@ fn probe_limit_i64(limit: usize) -> i64 {
 
 /// Acquires a pooled SQLite connection bounded by an optional absolute
 /// `deadline`, checking the deadline both before and after `pool.get_timeout`
-/// so a probe that missed its budget never starts.
-fn acquire_sqlite_conn(
+/// so a probe or peek statement that missed its budget never starts.
+pub(super) fn acquire_sqlite_conn(
     pool: &Pool<SqliteConnectionManager>,
     deadline: Option<Instant>,
     context: &str,
@@ -611,10 +625,12 @@ fn sqlite_peek_bound_sql() -> &'static str {
     "SELECT\n  count(*) FILTER (WHERE rn <= ?5) AS page_count,\n  max(id COLLATE BINARY) FILTER (WHERE rn <= ?5) AS through_id,\n  (count(*) > ?5) AS has_more\nFROM (\n  SELECT id, row_number() OVER (ORDER BY id COLLATE BINARY) AS rn\n  FROM (\n    SELECT id FROM resources\n    WHERE tenant_id = ?1\n      AND resource_type = ?2\n      AND is_deleted = 0\n      AND id COLLATE BINARY > ?3\n    ORDER BY id COLLATE BINARY\n    LIMIT ?4\n  ) s\n) p"
 }
 
-/// Backend-only Group document loading. Acquisition, query preparation,
-/// reads and JSON decoding all run outside the async runtime. A run
-/// restricted to one stored FHIR version (#2254) reads only Groups stored
-/// under it (`stored_version`, the closed MIME form `"4.0"`, `"5.0"`, …).
+/// Backend-only Group document loading for ordinary (non-peek) reads: uses the
+/// standard pool checkout and a relative statement budget that starts *after*
+/// checkout (C7). Acquisition, query preparation, reads and JSON decoding all
+/// run outside the async runtime. A run restricted to one stored FHIR version
+/// (#2254) reads only Groups stored under it (`stored_version`, the closed
+/// MIME form `"4.0"`, `"5.0"`, …).
 pub(super) async fn load_group_documents(
     pool: Pool<SqliteConnectionManager>,
     tenant_id: String,
@@ -622,54 +638,89 @@ pub(super) async fn load_group_documents(
     budget: Option<Duration>,
     group_refs: Vec<String>,
 ) -> Result<Vec<Value>, SofError> {
-    let deadline = budget.map(|b| Instant::now() + b);
-    if deadline.is_some_and(|at| Instant::now() >= at) {
+    tokio::task::spawn_blocking(move || {
+        let conn = pool
+            .get()
+            .map_err(|e| SofError::Storage(format!("failed to get sqlite connection: {e}")))?;
+        let conn = WatchedConnection::new(conn, || false, budget);
+        query_group_documents(&conn, &tenant_id, stored_version, None, &group_refs)
+    })
+    .await
+    .map_err(|e| SofError::Storage(format!("sqlite group lookup task failed: {e}")))?
+}
+
+/// Deadline-bounded variant of [`load_group_documents`] for peek cohort setup
+/// and native peek execution (B3/C7): bounds `pool.get_timeout` by remaining
+/// time and rechecks the absolute `deadline` after checkout and between rows.
+pub(super) async fn load_group_documents_with_deadline(
+    pool: Pool<SqliteConnectionManager>,
+    tenant_id: String,
+    stored_version: Option<&'static str>,
+    deadline: Instant,
+    group_refs: Vec<String>,
+) -> Result<Vec<Value>, SofError> {
+    if Instant::now() >= deadline {
         return Err(SofError::Timeout(
             "sqlite group lookup time budget expired".to_string(),
         ));
     }
     tokio::task::spawn_blocking(move || {
-        let conn = acquire_sqlite_conn(&pool, deadline, "group lookup")?;
-        let conn = WatchedConnection::with_deadline(conn, || false, deadline);
-        let version_clause = stored_version
-            .map(|v| format!(" AND fhir_version = '{v}'"))
-            .unwrap_or_default();
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT data FROM resources \
+        let conn = acquire_sqlite_conn(&pool, Some(deadline), "group lookup")?;
+        let conn = WatchedConnection::with_deadline(conn, || false, Some(deadline));
+        query_group_documents(
+            &conn,
+            &tenant_id,
+            stored_version,
+            Some(deadline),
+            &group_refs,
+        )
+    })
+    .await
+    .map_err(|e| SofError::Storage(format!("sqlite group lookup task failed: {e}")))?
+}
+
+fn query_group_documents(
+    conn: &WatchedConnection,
+    tenant_id: &str,
+    stored_version: Option<&'static str>,
+    deadline: Option<Instant>,
+    group_refs: &[String],
+) -> Result<Vec<Value>, SofError> {
+    let version_clause = stored_version
+        .map(|v| format!(" AND fhir_version = '{v}'"))
+        .unwrap_or_default();
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT data FROM resources \
              WHERE tenant_id = ?1 \
                AND resource_type = 'Group' \
                AND id = ?2 \
                AND is_deleted = 0{version_clause}",
-            ))
-            .map_err(|e| conn.statement_error("prepare failed", e))?;
-        let mut groups = Vec::with_capacity(group_refs.len());
-        for reference in &group_refs {
-            if deadline.is_some_and(|at| Instant::now() >= at) {
-                return Err(SofError::Timeout(
-                    "sqlite group lookup time budget expired".to_string(),
-                ));
-            }
-            let id = reference.strip_prefix("Group/").unwrap_or(reference);
-            let res: rusqlite::Result<Vec<u8>> =
-                stmt.query_row([tenant_id.as_str(), id], |row| row.get(0));
-            match res {
-                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                    Ok(value) => groups.push(value),
-                    Err(_) => continue,
-                },
-                Err(rusqlite::Error::QueryReturnedNoRows) => continue,
-                Err(e) => {
-                    return Err(
-                        conn.statement_error(&format!("group lookup failed for {reference}"), e)
-                    );
-                }
+        ))
+        .map_err(|e| conn.statement_error("prepare failed", e))?;
+    let mut groups = Vec::with_capacity(group_refs.len());
+    for reference in group_refs {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(SofError::Timeout(
+                "sqlite group lookup time budget expired".to_string(),
+            ));
+        }
+        let id = reference.strip_prefix("Group/").unwrap_or(reference);
+        let res: rusqlite::Result<Vec<u8>> = stmt.query_row([tenant_id, id], |row| row.get(0));
+        match res {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => groups.push(value),
+                Err(_) => continue,
+            },
+            Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+            Err(e) => {
+                return Err(
+                    conn.statement_error(&format!("group lookup failed for {reference}"), e)
+                );
             }
         }
-        Ok(groups)
-    })
-    .await
-    .map_err(|e| SofError::Storage(format!("sqlite group lookup task failed: {e}")))?
+    }
+    Ok(groups)
 }
 
 #[derive(Clone, Debug)]
@@ -1464,5 +1515,80 @@ mod tests {
         let err = acquire_sqlite_conn(&pool, Some(past), "expired-probe")
             .expect_err("expired deadline must fail before checkout");
         assert!(matches!(err, SofError::Timeout(_)), "{err:?}");
+    }
+
+    /// C9 / B6: Always-on (works even in R4-only builds) test confirming
+    /// `FirstK` applies `stored_version` BEFORE `LIMIT`.
+    #[tokio::test]
+    async fn first_k_filters_by_stored_version_before_limit() {
+        let pool = Pool::builder()
+            .max_size(1)
+            .build(SqliteConnectionManager::memory())
+            .unwrap();
+        {
+            let conn = pool.get().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE resources (
+                    tenant_id TEXT NOT NULL,
+                    resource_type TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    data BLOB NOT NULL,
+                    last_updated TEXT NOT NULL,
+                    is_deleted INTEGER NOT NULL,
+                    fhir_version TEXT NOT NULL
+                )",
+            )
+            .unwrap();
+            // `p-0` is stored under '5.0' and sorts BEFORE '4.0' patients `p-1` and `p-2`.
+            for (id, ver) in [("p-0", "5.0"), ("p-1", "4.0"), ("p-2", "4.0")] {
+                let doc = json!({"resourceType": "Patient", "id": id});
+                conn.execute(
+                    "INSERT INTO resources VALUES ('t1', 'Patient', ?1, ?2, '2025-01-01T00:00:00Z', 0, ?3)",
+                    rusqlite::params![id, serde_json::to_vec(&doc).unwrap(), ver],
+                )
+                .unwrap();
+            }
+        }
+        let runner = SqliteInDbRunner::new(pool);
+        let tenant = crate::tenant::TenantContext::new(
+            crate::tenant::TenantId::new("t1"),
+            crate::tenant::TenantPermissions::full_access(),
+        );
+
+        let (all, capped_all) = runner
+            .cohort_resource_ids(
+                &tenant,
+                FhirVersion::R4,
+                "Patient",
+                CohortSource::FirstK {
+                    k: 2,
+                    stored_version: None,
+                    since: None,
+                },
+                2,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(all, vec!["p-0", "p-1"]);
+        assert!(capped_all);
+
+        let (r4_only, capped_r4) = runner
+            .cohort_resource_ids(
+                &tenant,
+                FhirVersion::R4,
+                "Patient",
+                CohortSource::FirstK {
+                    k: 2,
+                    stored_version: Some(FhirVersion::R4),
+                    since: None,
+                },
+                2,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r4_only, vec!["p-1", "p-2"]);
+        assert!(!capped_r4);
     }
 }

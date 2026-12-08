@@ -776,15 +776,12 @@ const VALIDATION_MIN_BUDGET: Duration = Duration::from_millis(250);
 /// views using `resolve()` therefore keep `basis` per reach while reporting
 /// `complete=?0` and `fidelity=subset`.
 pub fn view_uses_resolve(view: &Value) -> bool {
-    /// `resolve` followed by optional whitespace and `(`, or any FHIRPath
-    /// backtick-delimited identifier (treated conservatively because delimited
-    /// identifiers allow Unicode escapes such as `` `\u0072esolve`() `` — S3).
+    /// Conservative C3 check: treat any FHIRPath expression containing the
+    /// substring `resolve` or a backtick (delimited identifier / Unicode
+    /// escapes) anywhere as using `resolve()`, covering comments, whitespace,
+    /// and escapes.
     fn calls_resolve(s: &str) -> bool {
-        if s.contains('`') {
-            return true;
-        }
-        s.match_indices("resolve")
-            .any(|(i, m)| s[i + m.len()..].trim_start().starts_with('('))
+        s.contains("resolve") || s.contains('`')
     }
 
     fn value_contains_resolve(v: &Value) -> bool {
@@ -1178,7 +1175,7 @@ pub(crate) struct LibraryPeekConfig {
     pub first_page_size: usize,
 }
 
-/// Output of [`run_library_prefix_peek`].
+/// Output of [`run_library_peek`].
 pub(crate) struct LibraryPeekOutcome {
     /// Final query result (truncated to `min(_limit, config_max_rows)`).
     pub result: QueryResult,
@@ -1186,6 +1183,25 @@ pub(crate) struct LibraryPeekOutcome {
     pub schemas_in_order: Vec<TableSchema>,
     /// Computed receipt for `X-HFS-Peek` and `Preference-Applied`.
     pub receipt: PeekReceipt,
+}
+
+/// Returns `true` when `Prefer: peek=cohort` is unavailable for a
+/// plan-independent reason (C5), so `Prefer: handling=strict` returns `422`
+/// even if subject lookup (`run.rs`) or graph resolution (`sqlquery.rs`) timed
+/// out before a full plan existed.
+pub(crate) fn cohort_unavailable_plan_independent(
+    runner: Option<&Arc<dyn SofRunner>>,
+    caller_has_cohort_filter: bool,
+    patient_grant_ok: bool,
+    is_view_definition_subject: bool,
+) -> bool {
+    let Some(runner) = runner else {
+        return true;
+    };
+    is_view_definition_subject
+        || !runner.supports_cohort()
+        || (caller_has_cohort_filter && !runner.supports_caller_cohort())
+        || (!caller_has_cohort_filter && !patient_grant_ok)
 }
 
 struct LeafDescriptor {
@@ -1292,7 +1308,9 @@ async fn prepare_cohort_slices(
             .await
             {
                 Ok(Ok(docs)) => docs,
-                Ok(Err(SofError::Timeout(_))) | Err(_) => return Ok(CohortPrep::TimedOut),
+                Ok(Err(SofError::Timeout(_))) | Err(_) => {
+                    return Ok(CohortPrep::TimedOut);
+                }
                 Ok(Err(e)) => return Err(map_bound_error(e)),
             }
         } else {
@@ -1348,7 +1366,9 @@ async fn prepare_cohort_slices(
                     "cohort runner returned None for FirstK(Patient)".to_string(),
                 ));
             }
-            Ok(Err(SofError::Timeout(_))) | Err(_) => return Ok(CohortPrep::TimedOut),
+            Ok(Err(SofError::Timeout(_))) | Err(_) => {
+                return Ok(CohortPrep::TimedOut);
+            }
             Ok(Err(e)) => return Err(map_bound_error(e)),
         };
         // If the runner reported `capped = true` before reaching `patients_k`
@@ -1465,7 +1485,9 @@ async fn prepare_cohort_slices(
                 .await
                 {
                     Ok(Ok(opt)) => opt.map(|(ids, capped)| (Arc::<[String]>::from(ids), capped)),
-                    Ok(Err(SofError::Timeout(_))) | Err(_) => return Ok(CohortPrep::TimedOut),
+                    Ok(Err(SofError::Timeout(_))) | Err(_) => {
+                        return Ok(CohortPrep::TimedOut);
+                    }
                     Ok(Err(e)) => return Err(map_bound_error(e)),
                 };
                 id_cache.insert(key, fetched.clone());
@@ -1506,7 +1528,9 @@ async fn prepare_cohort_slices(
                 .await
                 {
                     Ok(Ok(b)) => b,
-                    Ok(Err(SofError::Timeout(_))) | Err(_) => return Ok(CohortPrep::TimedOut),
+                    Ok(Err(SofError::Timeout(_))) | Err(_) => {
+                        return Ok(CohortPrep::TimedOut);
+                    }
                     Ok(Err(e)) => return Err(map_bound_error(e)),
                 };
                 prefix_cache.insert(key, fetched.clone());
@@ -3097,6 +3121,7 @@ mod tests {
             json!({"select": [{"column": [{"name": "p", "path": "subject.resolve().id"}]}]}),
             json!({"select": [{"column": [{"name": "p", "path": "subject.resolve ().id"}]}]}),
             json!({"select": [{"column": [{"name": "p", "path": "subject.resolve\t(\n).id"}]}]}),
+            json!({"select": [{"column": [{"name": "p", "path": "link.other.resolve /* c */ ().id"}]}]}),
             json!({"select": [{"column": [{"name": "p", "path": "subject.`resolve`().id"}]}]}),
             json!({"select": [{"column": [{"name": "p", "path": "subject.`resolve` ( ).id"}]}]}),
             json!({"select": [{"column": [{"name": "p", "path": "subject.`\\u0072esolve`().id"}]}]}),
@@ -4346,5 +4371,150 @@ mod tests {
             matches!(err, SqlQueryError::Internal(_)),
             "expected SqlQueryError::Internal, got {err:?}"
         );
+    }
+
+    /// C4: When `FirstK` stops early on budget (returning fewer than
+    /// `patients_k` IDs with `capped = true`), `prepare_cohort_slices` shrinks
+    /// `patients=K'`, marks `any_leaf_capped = true` (`stop=scan`), and passes
+    /// the exact same reduced cohort to the `Patient` leaf and every
+    /// compartment leaf.
+    #[tokio::test]
+    async fn prepare_cohort_slices_budget_capped_first_k_shares_reduced_cohort_across_leaves() {
+        use helios_persistence::core::sof_runner::RowStream;
+        use helios_persistence::tenant::{TenantId, TenantPermissions};
+        use std::sync::Mutex;
+
+        struct BudgetCappedFirstKRunner {
+            obs_patients_seen: Arc<Mutex<Vec<Vec<String>>>>,
+        }
+        #[async_trait::async_trait]
+        impl SofRunner for BudgetCappedFirstKRunner {
+            fn runner_name(&self) -> &'static str {
+                "budget-capped-first-k-mock"
+            }
+            fn supports_slices(&self) -> bool {
+                true
+            }
+            fn supports_cohort(&self) -> bool {
+                true
+            }
+            async fn cohort_resource_ids(
+                &self,
+                _tenant: &TenantContext,
+                _fhir_version: FhirVersion,
+                resource_type: &str,
+                source: CohortSource<'_>,
+                _cap: usize,
+            ) -> Result<Option<(Vec<String>, bool)>, SofError> {
+                match (resource_type, source) {
+                    ("Patient", CohortSource::FirstK { .. }) => {
+                        // Requested 5, budget stopped early at 2 with capped=true.
+                        Ok(Some((vec!["p-1".to_string(), "p-2".to_string()], true)))
+                    }
+                    ("Observation", CohortSource::Patients(pats)) => {
+                        self.obs_patients_seen.lock().unwrap().push(pats.to_vec());
+                        Ok(Some((vec!["o-1".to_string(), "o-2".to_string()], false)))
+                    }
+                    _ => Ok(Some((Vec::new(), false))),
+                }
+            }
+            async fn run_view(
+                &self,
+                _tenant: &TenantContext,
+                _view_definition: Value,
+                _filters: ViewFilters,
+            ) -> Result<RowStream, SofError> {
+                Ok(Box::pin(futures::stream::empty()))
+            }
+        }
+
+        let obs_seen = Arc::new(Mutex::new(Vec::new()));
+        let runner: Arc<dyn SofRunner> = Arc::new(BudgetCappedFirstKRunner {
+            obs_patients_seen: Arc::clone(&obs_seen),
+        });
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let leaves = vec![
+            LeafDescriptor {
+                internal_name: "__sof_node_0".to_string(),
+                resource_type: "Patient".to_string(),
+                max_slice_page: None,
+            },
+            LeafDescriptor {
+                internal_name: "__sof_node_1".to_string(),
+                resource_type: "Observation".to_string(),
+                max_slice_page: None,
+            },
+        ];
+        let config = LibraryPeekConfig {
+            limit: 10,
+            config_max_rows: 100,
+            max_source_rows_per_vd: 1000,
+            entry: Instant::now(),
+            effective_wait_secs: 5,
+            max_resources: 100,
+            first_page_size: 16,
+        };
+        let cohort = LibraryCohortConfig {
+            fhir_version: FhirVersion::R4,
+            patients_k: 5,
+            max_patients: 50,
+        };
+
+        let CohortPrep::Ready(prep) = prepare_cohort_slices(
+            &runner,
+            &tenant,
+            &ViewFilters::default(),
+            &leaves,
+            config,
+            cohort,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("prepare_cohort_slices") else {
+            panic!("expected CohortPrep::Ready");
+        };
+
+        assert_eq!(
+            prep.patients, 2,
+            "patients=K' must reflect the shrunk cohort"
+        );
+        assert!(
+            prep.any_leaf_capped,
+            "budget-capped FirstK must set any_leaf_capped"
+        );
+
+        let expected_cohort = vec!["p-1".to_string(), "p-2".to_string()];
+        assert_eq!(
+            prep.slices.get("__sof_node_0"),
+            Some(&ViewSlice::Ids(Arc::from(expected_cohort.clone()))),
+            "Patient leaf must receive the exact reduced cohort"
+        );
+        let seen = obs_seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0], expected_cohort,
+            "compartment leaf must query the exact same reduced cohort as Patient leaf"
+        );
+
+        let receipt = PeekReceipt::compute_cohort(CohortReceiptInput {
+            patients: prep.patients,
+            caller_picked: prep.caller_picked,
+            cohort_truncated: prep.cohort_truncated,
+            any_leaf_capped: prep.any_leaf_capped,
+            has_prefix_non_compartment: prep.has_prefix_non_compartment,
+            stop: StopReason::Scan,
+            monotone: true,
+            volatile: false,
+            uses_resolve: false,
+            embedded_sql_view: false,
+            multi_relation: true,
+            rows: 2,
+            resources: prep.resources,
+            elapsed_ms: 5,
+            effective_wait_secs: 5,
+        });
+        assert_eq!(receipt.stop, StopReason::Scan);
+        assert_eq!(receipt.patients, Some(2));
+        assert!(!receipt.complete);
     }
 }

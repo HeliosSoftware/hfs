@@ -299,13 +299,35 @@ where
             .flatten()
             .or_else(|| params.limit.map(|n| n as i128));
         let _ = super::peek::validate_peek_limit_raw(raw_limit)?;
+        let caller_has_cohort_filter = !body_params.patient.is_empty()
+            || !body_params.group.is_empty()
+            || params
+                .patient
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || params
+                .group
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let patient_grant_ok = caller_has_cohort_filter
+            || super::authz::check_read_scopes(
+                principal.as_ref(),
+                "$sql-run",
+                std::iter::once("Patient"),
+            )
+            .is_ok();
+        let is_view_definition_subject = subject_ref
+            .reference
+            .as_deref()
+            .is_some_and(|r| r.starts_with("ViewDefinition/"));
         if peek.mode == super::peek::PeekMode::Cohort
             && peek.strict
-            && (state.sof_runner().is_none_or(|r| !r.supports_cohort())
-                || subject_ref
-                    .reference
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with("ViewDefinition/")))
+            && super::peek::cohort_unavailable_plan_independent(
+                state.sof_runner(),
+                caller_has_cohort_filter,
+                patient_grant_ok,
+                is_view_definition_subject,
+            )
         {
             return Err(RestError::UnprocessableEntity {
                 message:

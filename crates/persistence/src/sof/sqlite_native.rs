@@ -30,7 +30,9 @@ use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::native_query::{ComposedQuery, NativeParam, compose};
-use super::sqlite::{SqliteParam, load_group_documents};
+use super::sqlite::{
+    SqliteParam, acquire_sqlite_conn, load_group_documents, load_group_documents_with_deadline,
+};
 
 /// SQLite virtual-machine steps between two checks of the time limit.
 const PROGRESS_STEPS: i32 = 10_000;
@@ -67,18 +69,24 @@ pub(super) async fn run_sql_query(
             let pool = pool.clone();
             let tenant_id = tenant_id.clone();
             async move {
-                let group_budget = match peek_deadline {
-                    Some(deadline) => Some(
-                        deadline
-                            .checked_duration_since(Instant::now())
-                            .filter(|d| !d.is_zero())
-                            .ok_or_else(|| {
-                                SofError::Timeout("SQL query group load timed out".into())
-                            })?,
-                    ),
-                    None => Some(timeout),
-                };
-                load_group_documents(pool, tenant_id, stored_version, group_budget, refs).await
+                match peek_deadline {
+                    Some(deadline) => {
+                        load_group_documents_with_deadline(
+                            pool,
+                            tenant_id,
+                            stored_version,
+                            deadline,
+                            refs,
+                        )
+                        .await
+                    }
+                    None => {
+                        // C7: Ordinary (non-peek) native Group reads keep a
+                        // relative budget that starts after pool checkout.
+                        load_group_documents(pool, tenant_id, stored_version, Some(timeout), refs)
+                            .await
+                    }
+                }
             }
         },
     )
@@ -155,20 +163,28 @@ fn execute(
     timeout_secs: u64,
     cancelled: Arc<AtomicBool>,
 ) -> Result<QueryResult, SqlQueryError> {
-    let mut conn = pool.get().map_err(|e| {
-        SqlQueryError::SourceUnavailable(format!("failed to acquire SQLite connection: {e}"))
-    })?;
-    // S4: For non-peek runs, the statement budget starts *after* `pool.get()`
-    // inside the worker (exact pre-H4 timing). Only peek carries an absolute
-    // request-entry deadline.
-    let deadline = match peek_deadline {
+    // C7 / S4: Native SQLite peek execution bounds pool checkout by the
+    // remaining time and rechecks the absolute deadline after checkout.
+    // Non-peek runs keep the standard `pool.get()` with a relative statement
+    // budget starting *after* checkout.
+    let (mut conn, deadline) = match peek_deadline {
         Some(deadline) => {
-            if Instant::now() >= deadline {
-                return Err(SqlQueryError::Timeout { secs: timeout_secs });
-            }
-            deadline
+            let conn = acquire_sqlite_conn(pool, Some(deadline), "native SQLite peek").map_err(
+                |e| match e {
+                    SofError::Timeout(_) => SqlQueryError::Timeout { secs: timeout_secs },
+                    other => SqlQueryError::SourceUnavailable(other.to_string()),
+                },
+            )?;
+            (conn, deadline)
         }
-        None => Instant::now() + timeout,
+        None => {
+            let conn = pool.get().map_err(|e| {
+                SqlQueryError::SourceUnavailable(format!(
+                    "failed to acquire SQLite connection: {e}"
+                ))
+            })?;
+            (conn, Instant::now() + timeout)
+        }
     };
 
     let refused: Arc<OnceLock<String>> = Arc::default();
@@ -446,6 +462,39 @@ mod tests {
         assert!(
             !details.iter().any(|d| d.starts_with("SCAN r")),
             "sliced CTE must not full-scan resources:\n{joined}"
+        );
+    }
+
+    /// C7: Native SQLite peek execution bounds pool checkout by the remaining
+    /// time rather than waiting for r2d2's default 30 s checkout timeout.
+    #[test]
+    fn native_sqlite_peek_bounds_pool_checkout() {
+        let pool = pool();
+        let _held = pool.get().expect("hold sole connection");
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(40);
+        let Err(err) = execute(
+            &pool,
+            ComposedQuery {
+                sql: "SELECT 1".to_string(),
+                params: Vec::new(),
+            },
+            10,
+            Duration::from_secs(1),
+            Some(deadline),
+            1,
+            Arc::new(AtomicBool::new(false)),
+        ) else {
+            panic!("held pool must time out peek checkout under remaining deadline");
+        };
+        assert!(
+            matches!(err, SqlQueryError::Timeout { .. }),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "bounded peek checkout took too long: {:?}",
+            started.elapsed()
         );
     }
 }

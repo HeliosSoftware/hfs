@@ -801,7 +801,12 @@ pub trait SofRunner: Send + Sync {
         _stored_version: Option<helios_fhir::FhirVersion>,
         _group_refs: &[String],
     ) -> Result<Vec<Value>, SofError> {
-        Ok(Vec::new())
+        Err(SofError::Uncompilable {
+            reason: format!(
+                "the {} runner does not support cohort Group resolution",
+                self.runner_name()
+            ),
+        })
     }
 
     /// Resolves up to `cap` live resource IDs of `resource_type` for a cohort
