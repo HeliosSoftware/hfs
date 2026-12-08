@@ -407,6 +407,28 @@ pub fn looks_like_jwe(bytes: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether decrypting `jwe_bytes` may yield more bytes than the JWE itself
+/// holds: a compact JWE whose protected header carries `zip`. Anything whose
+/// header cannot be read here without parsing the whole body (the JSON
+/// serialization, a body that is not a JWE) answers `true`.
+pub fn may_inflate(jwe_bytes: &[u8]) -> bool {
+    let start = jwe_bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(jwe_bytes.len());
+    let rest = &jwe_bytes[start..];
+    let Some(end) = rest.iter().position(|b| *b == b'.') else {
+        return true;
+    };
+    let Ok(header) = std::str::from_utf8(&rest[..end]) else {
+        return true;
+    };
+    match decode_header(header) {
+        Ok(header) => header.contains_key("zip"),
+        Err(_) => true,
+    }
+}
+
 fn parse(bytes: &[u8]) -> Result<Jwe> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| "JWE is not valid UTF-8".to_string())?

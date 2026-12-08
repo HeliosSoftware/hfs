@@ -2,7 +2,9 @@
 //! Subscription (#2818): a token that may read Observations only reaches none
 //! of `$status`, `$events` and `$get-ws-binding-token` through
 //! `/Observation/{id}/$op`, while a read grant on Subscription still does
-//! through `/Subscription/{id}/$op`.
+//! through `/Subscription/{id}/$op`, together with the Search grant on the
+//! topic's resource type for the two operations that hand out what the
+//! Subscription delivers.
 //!
 //! `subscription_operation_route_type.rs` covers the same routes without an
 //! engine. This file holds one test because it enables the engine through the
@@ -31,6 +33,9 @@ const WRITER: &str = "writer-token";
 const OBSERVATION_READ: &str = "observation-read-token";
 /// `user/Subscription.r`: may read Subscriptions and nothing else.
 const SUBSCRIPTION_READ: &str = "subscription-read-token";
+/// `user/Subscription.r user/Encounter.rs`: may also search the type the
+/// topic triggers on.
+const SUBSCRIPTION_AND_ENCOUNTER: &str = "subscription-and-encounter-token";
 
 struct StubProvider;
 
@@ -41,6 +46,7 @@ impl AuthProvider for StubProvider {
             Some(WRITER) => "system/*.cruds",
             Some(OBSERVATION_READ) => "user/Observation.r",
             Some(SUBSCRIPTION_READ) => "user/Subscription.r",
+            Some(SUBSCRIPTION_AND_ENCOUNTER) => "user/Subscription.r user/Encounter.rs",
             _ => return Err(AuthError::InvalidSignature),
         };
         Ok(Principal {
@@ -152,7 +158,7 @@ async fn a_grant_on_another_type_reaches_no_registered_subscription() {
     for _ in 0..100 {
         let token = server
             .get("/Subscription/ws-sub/$get-ws-binding-token")
-            .add_header(AUTHORIZATION, bearer(SUBSCRIPTION_READ))
+            .add_header(AUTHORIZATION, bearer(SUBSCRIPTION_AND_ENCOUNTER))
             .await;
         if token.status_code() == StatusCode::OK {
             registered = true;
@@ -190,14 +196,30 @@ async fn a_grant_on_another_type_reaches_no_registered_subscription() {
             refused.text()
         );
 
-        let granted = server
+        let subscription_only = server
             .get(&format!("/Subscription/ws-sub/{op}"))
             .add_header(AUTHORIZATION, bearer(SUBSCRIPTION_READ))
+            .await;
+        let expected = if op == "$status" {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(
+            subscription_only.status_code(),
+            expected,
+            "{op} with a read grant on Subscription alone: {}",
+            subscription_only.text()
+        );
+
+        let granted = server
+            .get(&format!("/Subscription/ws-sub/{op}"))
+            .add_header(AUTHORIZATION, bearer(SUBSCRIPTION_AND_ENCOUNTER))
             .await;
         assert_eq!(
             granted.status_code(),
             StatusCode::OK,
-            "{op} with a read grant on Subscription: {}",
+            "{op} with read on Subscription and search on Encounter: {}",
             granted.text()
         );
     }
