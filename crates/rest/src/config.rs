@@ -33,7 +33,7 @@
 //! | `HFS_TENANT_STRICT_VALIDATION` | false | Error if URL and header tenant disagree |
 //! | `HFS_TENANT_REQUIRE_PROVISIONED` | false | Reject tenants not provisioned via the admin API (registry backends only) |
 //! | `HFS_AUTH_TENANT_CLAIM` | tenant_id | JWT claim carrying the tenant id when authentication is enabled (read by `helios-auth`) |
-//! | `HFS_TERMINOLOGY_SERVER` | (none) | HTS base URL for `:in`/`:not-in` search and FHIRPath terminology functions |
+//! | `HFS_TERMINOLOGY_SERVER` | (none) | HTS base URL for `:in` and token `:below`/`:above` search and FHIRPath terminology functions |
 //! | `HFS_VALIDATION_MODE` | off | Write-path validation: off, log, or enforce (422 on invalid) |
 //! | `HFS_VALIDATION_META_PROFILES` | true | Validate against `meta.profile` claims |
 //! | `HFS_VALIDATION_UNKNOWN_PROFILE` | warn | Unresolvable profiles: warn, error, or ignore |
@@ -2426,7 +2426,8 @@ pub struct ServerConfig {
     ///
     /// When set, HFS delegates the following operations to the HTS:
     /// - FHIR search `:in` modifier  → `POST /ValueSet/$expand`
-    /// - FHIR search `:not-in` modifier → `POST /ValueSet/$expand` (expansion-based)
+    /// - FHIR search token `:below` / `:above` on `system|code` → `POST /ValueSet/$expand`
+    ///   (`:not-in` is not implemented and is answered `501`)
     /// - FHIRPath `memberOf()` → `POST /ValueSet/$validate-code` (via env var passthrough)
     /// - FHIRPath `subsumes()` → `POST /CodeSystem/$subsumes` (via env var passthrough)
     ///

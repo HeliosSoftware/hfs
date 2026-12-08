@@ -292,7 +292,7 @@ compressed when the client sends `Accept-Encoding`.
 
 | Variable | Default | Description |
 |---|---|---|
-| `HFS_TERMINOLOGY_SERVER` | *(none)* | HTS base URL for `:in`/`:not-in` search and FHIRPath terminology functions (`memberOf`, `subsumes`) |
+| `HFS_TERMINOLOGY_SERVER` | *(none)* | HTS base URL for the `:in` and token `:below`/`:above` search modifiers (`:not-in` is not implemented) and FHIRPath terminology functions (`memberOf`, `subsumes`) |
 
 **Elasticsearch**
 

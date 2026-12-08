@@ -91,7 +91,7 @@ jobs:
           # variable name (FHIRPATH_/SOF_/HFS_TERMINOLOGY_SERVER); sof and hfs propagate
           # theirs into the embedded FHIRPath engine. Since #217 there is no built-in
           # default, so an unset value is not a fallback -- %terminologies, memberOf,
-          # subsumes and the :in/:not-in search modifiers all fail outright.
+          # subsumes and the :in and token :below/:above search modifiers all fail outright.
           # HTS serves operations at the root of its base URL: no /r4 or /r5 segment.
           TERMINOLOGY_SERVER_URL: https://hts.heliossoftware.com
           # LLM provider key for hfs natural-language search. Only the hfs leg receives
