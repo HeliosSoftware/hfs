@@ -377,6 +377,11 @@ pub struct AppState<B: TerminologyBackend> {
     /// [`Self::max_expansion_size`].
     pub max_expansion_size_ceiling: u32,
 
+    /// Maximum size in bytes of the entries on one search page. A page that
+    /// would exceed it ends early with a `next` link. Defaults to 10 MiB;
+    /// override with `HTS_MAX_SEARCH_PAGE_BYTES`.
+    pub max_search_page_bytes: usize,
+
     /// In-process LRU-style cache for `$expand` responses.
     ///
     /// Eliminates redundant backend work when the same expansion is requested
@@ -476,6 +481,7 @@ impl<B: TerminologyBackend> AppState<B> {
             resource_store_pg: None,
             max_expansion_size: 10_000,
             max_expansion_size_ceiling: 100_000,
+            max_search_page_bytes: crate::config::DEFAULT_MAX_SEARCH_PAGE_BYTES,
             expand_cache: Arc::new(RwLock::new(BoundedCache::new(
                 EXPAND_CACHE_MAX,
                 EXPAND_CACHE_BUDGET_BYTES,
@@ -576,6 +582,12 @@ impl<B: TerminologyBackend> AppState<B> {
     /// `X-TOO-COSTLY-THRESHOLD` header may ask for (default: 100 000).
     pub fn with_max_expansion_size_ceiling(mut self, ceiling: u32) -> Self {
         self.max_expansion_size_ceiling = ceiling;
+        self
+    }
+
+    /// Override the byte budget of one search page (default: 10 MiB).
+    pub fn with_max_search_page_bytes(mut self, bytes: usize) -> Self {
+        self.max_search_page_bytes = bytes;
         self
     }
 
