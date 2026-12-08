@@ -455,6 +455,12 @@ pub struct SubscriptionManager {
     /// Events remembered per subscription for `$events` (0 disables).
     event_history_size: usize,
 
+    /// Domains an email subscription may name as recipient or `Cc`.
+    email_recipient_domains: Vec<String>,
+
+    /// Whether an email Subscription may carry a `From` header.
+    email_from_override_allowed: bool,
+
     /// Registered subscriptions per tenant. An entry changes only while the
     /// `subscriptions` entry it accounts for is held, so the count never
     /// drifts from the index.
@@ -475,9 +481,27 @@ impl SubscriptionManager {
             topic_registry,
             supported_channels,
             event_history_size: DEFAULT_EVENT_HISTORY_SIZE,
+            email_recipient_domains: Vec::new(),
+            email_from_override_allowed: false,
             tenant_counts: DashMap::new(),
             max_subscriptions_per_tenant: DEFAULT_MAX_SUBSCRIPTIONS_PER_TENANT,
         }
+    }
+
+    /// Sets the domains an email subscription may name as recipient or `Cc`
+    /// (see [`crate::config::SmtpSettings::allowed_recipient_domains`]). None
+    /// by default, which refuses every email subscription.
+    pub fn with_email_recipient_domains(mut self, domains: Vec<String>) -> Self {
+        self.email_recipient_domains = domains;
+        self
+    }
+
+    /// Sets whether an email Subscription may carry a `From` header. Off by
+    /// default: such a Subscription is refused at registration, because the
+    /// visible sender of the server's mail is the operator's choice.
+    pub fn with_email_from_override_allowed(mut self, allowed: bool) -> Self {
+        self.email_from_override_allowed = allowed;
+        self
     }
 
     /// Sets how many recent events are remembered per subscription (0 disables).
@@ -638,6 +662,21 @@ impl SubscriptionManager {
                         message: "email endpoint must be a non-empty mailto: URI".to_string(),
                     });
                 }
+            }
+            crate::channels::email::check_recipient_domains(
+                endpoint,
+                &channel.headers,
+                &self.email_recipient_domains,
+            )
+            .map_err(|message| SubscriptionError::InvalidEndpoint { message })?;
+            if !self.email_from_override_allowed
+                && crate::channels::email::has_from_override(&channel.headers)
+            {
+                return Err(SubscriptionError::InvalidSubscription {
+                    message: "email channel does not accept a From header: the sender address \
+                              is set by the server"
+                        .to_string(),
+                });
             }
         }
 
@@ -1847,6 +1886,109 @@ pub(crate) mod tests {
         ));
     }
 
+    fn email_manager(domains: &[&str]) -> SubscriptionManager {
+        SubscriptionManager::new(create_test_registry("t1"), vec!["email".to_string()])
+            .with_email_recipient_domains(domains.iter().map(|d| d.to_string()).collect())
+    }
+
+    fn email_subscription_json(endpoint: &str, cc: Option<&str>) -> serde_json::Value {
+        let mut sub = build_subscription_json(
+            "http://example.org/topic/encounter-start",
+            "email",
+            Some(endpoint),
+        );
+        if let Some(cc) = cc {
+            #[cfg(feature = "R4")]
+            {
+                sub["channel"]["header"] = json!([format!("Cc: {cc}")]);
+            }
+            #[cfg(not(feature = "R4"))]
+            {
+                sub["parameter"] = json!([{ "name": "Cc", "value": cc }]);
+            }
+        }
+        sub
+    }
+
+    #[test]
+    fn email_registration_accepts_a_recipient_in_an_allowed_domain() {
+        let manager = email_manager(&["hospital.example"]);
+        for (id, endpoint, cc) in [
+            ("s1", "mailto:nurse@hospital.example", None),
+            ("s2", "mailto:nurse@HOSPITAL.example", None),
+            (
+                "s3",
+                "mailto:nurse@hospital.example",
+                Some("audit@hospital.example"),
+            ),
+        ] {
+            let resource = email_subscription_json(endpoint, cc);
+            manager
+                .register("t1", id, &resource, FhirVersion::default())
+                .unwrap_or_else(|e| panic!("{endpoint} {cc:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn email_registration_refuses_a_recipient_outside_the_allowed_domains() {
+        let manager = email_manager(&["hospital.example"]);
+        for endpoint in [
+            "mailto:anyone@elsewhere.example",
+            "mailto:nurse@sub.hospital.example",
+            "mailto:not-an-email-address",
+        ] {
+            let resource = email_subscription_json(endpoint, None);
+            let err = manager
+                .register("t1", "s1", &resource, FhirVersion::default())
+                .expect_err(endpoint);
+            assert!(
+                matches!(err, SubscriptionError::InvalidEndpoint { .. }),
+                "{endpoint}: {err}"
+            );
+        }
+        assert!(manager.get_subscription("t1", "s1").is_none());
+    }
+
+    #[test]
+    fn email_registration_refuses_a_cc_outside_the_allowed_domains() {
+        let manager = email_manager(&["hospital.example"]);
+        let resource = email_subscription_json(
+            "mailto:nurse@hospital.example",
+            Some("third-party@elsewhere.example"),
+        );
+        let err = manager
+            .register("t1", "s1", &resource, FhirVersion::default())
+            .expect_err("Cc outside the allowed domains");
+        match err {
+            SubscriptionError::InvalidEndpoint { message } => {
+                assert!(message.contains("elsewhere.example"), "{message}")
+            }
+            other => panic!("expected InvalidEndpoint, got {other}"),
+        }
+    }
+
+    #[test]
+    fn email_registration_refuses_every_recipient_when_no_domain_is_allowed() {
+        let manager = email_manager(&[]);
+        let resource = email_subscription_json("mailto:nurse@hospital.example", None);
+        assert!(matches!(
+            manager.register("t1", "s1", &resource, FhirVersion::default()),
+            Err(SubscriptionError::InvalidEndpoint { .. })
+        ));
+    }
+
+    #[test]
+    fn email_registration_accepts_any_recipient_with_the_any_entry() {
+        let manager = email_manager(&["*"]);
+        let resource = email_subscription_json(
+            "mailto:anyone@elsewhere.example",
+            Some("third-party@other.example"),
+        );
+        manager
+            .register("t1", "s1", &resource, FhirVersion::default())
+            .expect("any recipient is allowed");
+    }
+
     #[test]
     fn test_register_rest_hook_missing_endpoint() {
         let registry = create_test_registry("t1");
@@ -1863,6 +2005,92 @@ pub(crate) mod tests {
             result,
             Err(SubscriptionError::InvalidEndpoint { .. })
         ));
+    }
+
+    fn email_subscription_with_headers(headers: &[(&str, &str)]) -> serde_json::Value {
+        let mut resource = build_subscription_json(
+            "http://example.org/topic/encounter-start",
+            "email",
+            Some("mailto:nurse@example.com"),
+        );
+        #[cfg(feature = "R4")]
+        {
+            resource["channel"]["header"] = json!(
+                headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        #[cfg(not(feature = "R4"))]
+        {
+            resource["parameter"] = json!(
+                headers
+                    .iter()
+                    .map(|(name, value)| json!({ "name": name, "value": value }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        resource
+    }
+
+    #[test]
+    fn an_email_subscription_with_a_from_header_is_refused_by_default() {
+        let manager = email_manager(&["example.com"]);
+
+        for name in ["From", "from", "FROM"] {
+            let resource = email_subscription_with_headers(&[
+                ("Subject", "Lab result"),
+                (name, "\"Chief Medical Officer\" <cmo@example.com>"),
+            ]);
+            let result = manager.register("t1", "s1", &resource, FhirVersion::default());
+            assert!(
+                matches!(result, Err(SubscriptionError::InvalidSubscription { ref message }) if message.contains("From header")),
+                "{name}: {result:?}"
+            );
+        }
+        assert!(manager.get_subscription("t1", "s1").is_none());
+    }
+
+    #[test]
+    fn an_email_subscription_without_a_from_header_is_registered() {
+        let manager = email_manager(&["example.com"]);
+
+        let resource = email_subscription_with_headers(&[
+            ("Subject", "Lab result"),
+            ("Reply-To", "lab@example.com"),
+        ]);
+        let result = manager.register("t1", "s1", &resource, FhirVersion::default());
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn an_email_subscription_with_a_from_header_is_registered_when_allowed() {
+        let manager = email_manager(&["example.com"]).with_email_from_override_allowed(true);
+
+        let resource = email_subscription_with_headers(&[("From", "lab@example.com")]);
+        let result = manager.register("t1", "s1", &resource, FhirVersion::default());
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn a_from_header_on_another_channel_is_not_refused() {
+        let manager =
+            SubscriptionManager::new(create_test_registry("t1"), vec!["rest-hook".to_string()]);
+
+        let mut resource = email_subscription_with_headers(&[("From", "lab@example.com")]);
+        #[cfg(feature = "R4")]
+        {
+            resource["channel"]["type"] = json!("rest-hook");
+            resource["channel"]["endpoint"] = json!("https://example.org/hook");
+        }
+        #[cfg(not(feature = "R4"))]
+        {
+            resource["channelType"] = json!({ "code": "rest-hook" });
+            resource["endpoint"] = json!("https://example.org/hook");
+        }
+        let result = manager.register("t1", "s1", &resource, FhirVersion::default());
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[cfg(feature = "R4")]

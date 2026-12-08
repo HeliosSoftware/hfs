@@ -151,14 +151,16 @@ Comparators supported: `eq` (default), `in`. Native `filterBy.comparator` values
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_SUBSCRIPTIONS_ENABLED` | `false` | Enable the subscription engine |
+| `HFS_SUBSCRIPTIONS_ENABLED` | `false` | Enable the subscription engine. On/off settings in this table accept `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off` in any case; surrounding whitespace is ignored and a blank value keeps the default. `hfs` refuses to start on any other value, and on a handshake, rehydration, status-write or SMTP number that does not parse |
 | `HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY` | `1024` | Resource events waiting for evaluation |
+| `HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY_PER_TENANT` | half the event queue | Resource events of one tenant waiting for evaluation, so one tenant's write volume cannot shed the others' events; kept between 1 and the event queue capacity. Set it to the event queue capacity on a single-tenant server to give that tenant the whole queue |
 | `HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS` | `1024` | Global queued + active notifications, including retry sleeps |
 | `HFS_SUBSCRIPTION_PER_SUBSCRIPTION_QUEUE_CAPACITY` | `32` | Queued + active notifications for one `(tenant, subscription_id)` |
 | `HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT` | half the global budget | Queued + active notifications for all of one tenant's subscriptions, so one tenant's slow receivers cannot shed the others'; kept between the per-subscription capacity and the global budget |
 | `HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY` | `64` | Simultaneous channel attempts, shared by notifications and activation handshakes |
 | `HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY` | `8` | Running activation flows, shared by live writes and startup rehydration |
 | `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` | `100` | Events remembered per subscription for `$events` (number, timestamp, focus reference only; in memory, lost on restart); `0` disables the history |
+| `HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES` | `268435456` (256 MiB) | Bytes of serialized notifications all WebSocket clients may hold between them, across tenants and subscriptions; each notification counts once however many clients of its subscription hold it. One that does not fit is not queued: the clients with the longest backlog and that subscription's clients are dropped and reconnect. Keep it at least `HFS_MAX_BODY_SIZE` when `full-resource` content is in use |
 | `HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT` | `1000` | Subscriptions one tenant may have registered at once, whatever their status. A create past the limit is refused with `422` and an OperationOutcome naming the limit; updating a registered Subscription always fits. At startup the stored Subscriptions are registered in storage order up to the limit and the rest are logged and left unregistered. `0` or an unparseable value uses the default |
 | `max_retries` *(config field)* | `10` | Delivery attempts per notification; `0` disables retries |
 | `retry_initial_delay` *(config field)* | `1s` | Base delay for delivery backoff |
@@ -202,11 +204,27 @@ The email channel is enabled only when `HFS_SUBSCRIPTION_SMTP_HOST` and `HFS_SUB
 | `HFS_SUBSCRIPTION_SMTP_USERNAME` | (none) | SMTP auth username. |
 | `HFS_SUBSCRIPTION_SMTP_PASSWORD` | (none) | SMTP auth password. |
 | `HFS_SUBSCRIPTION_SMTP_ENCRYPTION` | `starttls` | `none` \| `starttls` \| `tls`. |
-| `HFS_SUBSCRIPTION_SMTP_FROM` | (unset → email disabled) | Default `From:` mailbox (RFC 5322). |
+| `HFS_SUBSCRIPTION_SMTP_FROM` | (unset → email disabled) | `From:` mailbox (RFC 5322) of every notification, and the SMTP envelope sender. |
+| `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE` | `false` | On (`true`, `1`, `yes` or `on`; `hfs` refuses to start on a value that is not an on/off value) lets a Subscription's `From` header replace the visible `From:`. Off, a Subscription carrying a `From` header is not registered. |
 | `HFS_SUBSCRIPTION_SMTP_DEFAULT_SUBJECT` | built-in template | Default `Subject:` template. Supports `{notification-type}`, `{topic-url}`, `{event-number}`. |
 | `HFS_SUBSCRIPTION_SMTP_TIMEOUT_SECS` | `30` | Per-send timeout. |
+| `HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS` | (none → every email Subscription refused) | Comma-separated domains the channel may send to, for example `hospital.example,lab.example`. Applies to the `mailto:` recipient and to a `Cc` header. A domain matches exactly, ignoring case; subdomains are not implied. `*` allows every domain. |
 
-Subscription `header` entries (R4 backport `channel.header`, native `Subscription.parameter`) named `Subject`, `From`, `Reply-To`, and `Cc` override the server defaults on a per-subscription basis. Subscriptions requesting `content=full-resource` over an `HFS_SUBSCRIPTION_SMTP_ENCRYPTION=none` transport are rejected at dispatch time (analogous to the HTTPS requirement on the rest-hook channel).
+#### Recipients
+
+The recipient of an email Subscription (its `mailto:` endpoint) and a second recipient (a `Cc` header) are chosen by whoever writes the Subscription, and the mail leaves through the operator's relay with the operator's envelope sender. The first message, the handshake, goes out as soon as the Subscription is written, and each rewrite sends another. `HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS` bounds where that mail can go:
+
+- Unset or empty, no address is allowed: an email Subscription is not registered and nothing is sent, although the channel is enabled. The server logs a warning at startup.
+- With a list, a Subscription whose `mailto:` address or `Cc` address is outside the listed domains, or cannot be parsed as a single address, is refused at registration with an `invalid channel endpoint` error. The same check runs again before each send. Stored Subscriptions outside the list are refused the same way when they are loaded at startup.
+- `*` allows any address, which lets every client that may write a Subscription send mail to arbitrary recipients through the relay. Use it only when all Subscription writers are trusted.
+
+The `Subject` and `Reply-To` headers remain the subscriber's choice within the allowed domains, and there is no limit on how many messages a Subscription writer can cause to be sent to an allowed address.
+
+Subscription `header` entries (R4 backport `channel.header`, native `Subscription.parameter`) named `Subject`, `Reply-To`, and `Cc` override the server defaults on a per-subscription basis.
+
+The visible `From:` is the operator's: by default it is always `HFS_SUBSCRIPTION_SMTP_FROM`, and the engine refuses to register an email Subscription that carries a `From` header entry (`invalid subscription resource`, logged as `Failed to register subscription`), on a write and at startup alike, so whoever can write a Subscription cannot make the server's mail display as coming from another mailbox. Such a Subscription sends no mail until the entry is removed. Set `HFS_SUBSCRIPTION_SMTP_ALLOW_FROM_OVERRIDE=true` to accept `From` entries; the override then sets the visible `From:` only, while the envelope sender and the `Sender:` header stay the configured address. Only enable it when every client allowed to write Subscriptions is trusted to choose the sender.
+
+Subscriptions requesting `content=full-resource` over an `HFS_SUBSCRIPTION_SMTP_ENCRYPTION=none` transport are rejected at dispatch time (analogous to the HTTPS requirement on the rest-hook channel).
 
 ### FHIR Messaging channel
 
@@ -228,9 +246,11 @@ A Subscription's endpoint is written by whoever can write the resource, so rest-
 - A DNS name is checked when it is resolved: if it resolves only to such addresses (`localhost`, an internal record) the delivery is refused, and the connection is made to the address that was checked.
 - Redirects are never followed. A `3xx` answer is a permanent delivery error, so the Subscription's headers are not re-sent to a host the endpoint did not name. Register the final URL.
 
-`HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true` lifts the first two rules for local development and CI. Deliveries made through an HTTP proxy are resolved by the proxy and are outside these checks.
+`HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS=true` lifts the first two rules for local development and CI.
 
-Some Subscription headers are never sent on a rest-hook or FHIR Messaging delivery, because they would change which backend answers or how the request is framed: `Host`, `Content-Length`, `Transfer-Encoding`, the hop-by-hop headers `Connection`, `Keep-Alive`, `TE`, `Trailer` and `Upgrade`, and any `Proxy-*` header. Each one is skipped with a `warn` log and the delivery goes ahead without it. Credentials such as `Authorization` and API-key headers are sent as written.
+When `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set, deliveries go through that proxy and the proxy resolves the endpoint's name. HFS then resolves the name itself before each delivery and refuses it when it resolves only to such addresses, but it cannot check what the proxy resolves: a name only the proxy can resolve, or one that answers differently the second time, is the proxy's to refuse, and startup logs a `warn` saying so. The proxy's own host may be on a private address.
+
+Some Subscription headers are never sent on a rest-hook or FHIR Messaging delivery, because they would change which backend answers or how the request is framed: `Host`, `Content-Length`, `Transfer-Encoding`, the hop-by-hop headers `Connection`, `Keep-Alive`, `TE`, `Trailer` and `Upgrade`, any `Proxy-*` header, and the forwarding and rewrite headers a proxy or framework in front of the receiver may trust: `Forwarded`, any `X-Forwarded-*` header, `X-Real-IP`, `X-Original-URL`, `X-Rewrite-URL`, `X-HTTP-Method-Override`, `X-Method-Override` and `X-HTTP-Method`. Each one is skipped with a `warn` log and the delivery goes ahead without it. Credentials such as `Authorization` and API-key headers are sent as written.
 
 A channel may carry at most 64 headers; a Subscription with more is not registered. A delivery that panics counts as a failed delivery and the notifications queued behind it are dropped, and a handshake that panics sets the Subscription to `error`. Both are counted in the dispatch snapshot (`panicked_deliveries`, `panicked_activations`).
 
@@ -357,7 +377,7 @@ WebSocket subscriptions activate immediately (no outbound handshake is required)
 
 ### Creating an Email Subscription
 
-With the server configured per the SMTP env vars above:
+With the server configured per the SMTP env vars above, and `example.com` listed in `HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS`:
 
 ```bash
 curl -X POST http://localhost:8080/Subscription \
@@ -389,6 +409,8 @@ After creating a WebSocket subscription, clients connect using a short-lived bin
 GET /Subscription/{id}/$get-ws-binding-token
 ```
 
+With authentication enabled the caller needs, besides the read grant on `Subscription`, an unrestricted Search grant (not one resting on a `patient/` scope) on every resource type the subscription's topic names; otherwise the answer is `403`.
+
 Returns a `Parameters` resource:
 
 ```json
@@ -419,6 +441,8 @@ The WebSocket protocol is **unidirectional** (server → client) after binding. 
 
 **Deadlines and queueing:** a connection that sends no bind message within 10 seconds is closed (`1008 bind-timeout`). Each bound client has a queue of 256 notifications; a client that stops reading its socket is given 30 seconds to accept a frame and is dropped once its queue is full, so a stalled client retains no further notifications in the server. It reconnects with a new binding token and replays missed events through `$events`.
 
+**Credential lifetime:** with authentication enabled, a bound stream lives no longer than the bearer token sent on the WebSocket upgrade request. When that token expires the server closes the connection with `1008 credential-expired` and delivers nothing further to it; the client requests a new binding token, binds again with a current bearer token and catches up through `$events`. With authentication disabled a stream has no such deadline.
+
 **Incoming message size:** the server reads only the bind message, so a client message or frame larger than 4 KiB is refused and the connection is closed with `1009 message-too-big`. Notifications the server sends are not limited by this.
 
 **Limits per subscription:** at most 16 clients are bound at a time; a further bind is closed with `1008 too-many-clients` until one disconnects. At most 16 binding tokens are outstanding (issued, unused, unexpired); a further `$get-ws-binding-token` answers `429` with `Retry-After` set to the token lifetime. Each notification is serialized once and every bound client's queue shares those bytes, so the memory a notification holds does not grow with the number of clients.
@@ -442,6 +466,8 @@ GET /Subscription/{id}/$events?eventsSinceNumber=1&eventsUntilNumber=3
 ```
 
 Returns a Bundle (`history` on R4/R4B, `subscription-notification` on R5/R6) whose first entry is the status with `type` `query-event` — a `Parameters` resource on R4, a `SubscriptionStatus` with `notificationEvent` on R4B/R5/R6 — using an absolute subscription reference like `$status`, followed by one id-only entry per event in the requested range. Without `eventsSinceNumber` the range starts at the oldest retained event; without `eventsUntilNumber` it ends at the current event count. An invalid range (non-numeric, below 1, since greater than until, or entirely older than the retained history) returns `400` with an `OperationOutcome`. An `eventsSinceNumber` beyond the event count — a client polling for the next event — returns the status with no events. The history is bounded by `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` and kept in memory only, like the event counter.
+
+With authentication enabled, `$events` on a subscription the engine holds needs the same grants as `$get-ws-binding-token`: read on `Subscription` and an unrestricted Search grant on every resource type the topic names, or the answer is `403`. `$status` needs the read grant on `Subscription` only.
 
 ## Features
 
@@ -470,12 +496,13 @@ Retained payload-bearing work is bounded by **ingress capacity + one evaluating 
 Admission uses **drop-new** at ingress, global notification, and per-subscription capacity. The synchronous observer never blocks a committed write. A new notification may also be shed temporarily while cancelled workers retire and occupy the bounded worker slots. Fixed warning reasons identify each policy:
 
 - `Subscription resource event shed: ingress queue full (drop-new)`
+- `Subscription resource event shed: tenant share of the ingress queue full (drop-new)`
 - `Subscription resource event shed: ingress closed`
 - `Subscription notification shed: global queue full (drop-new)`
 - `Subscription notification shed: subscription queue full (drop-new)`
 - `Subscription notification shed: worker retirement limit (drop-new)`
 
-`dispatch_snapshot()` exposes effective limits, coherent occupancy and cumulative counters (`dropped_ingress_full`, `dropped_ingress_closed`, `dropped_global_full`, `dropped_subscription_full`, `dropped_worker_full`). `resident_notifications` is the authoritative retained-notification gauge. These process-local diagnostics are not exported as new Prometheus series.
+`dispatch_snapshot()` exposes effective limits, coherent occupancy and cumulative counters (`dropped_ingress_full`, `dropped_ingress_tenant_full`, `dropped_ingress_closed`, `dropped_global_full`, `dropped_subscription_full`, `dropped_worker_full`). `resident_notifications` is the authoritative retained-notification gauge. These process-local diagnostics are not exported as new Prometheus series.
 
 Ingress shedding happens before evaluation and consumes no event number. Once a subscription matches, its number advances even if notification admission fails; receivers can therefore observe gaps. Admitted events are sent FIFO within the current subscription generation, and a retry cannot be overtaken by the next event. Shedding does not increment receiver failure streaks or delivery-failure statistics. Circuit-breaker failures remain counted once per exhausted/permanently failed notification, not per HTTP attempt. `error` blocks new matches while already-admitted notifications drain; terminal `off` cancels their remainder.
 
@@ -555,5 +582,5 @@ A Kafka-backed architecture addresses most of the single-instance and performanc
 - Batch and transaction bundle entries do not emit subscription events — only direct CRUD handlers (create, update, delete, patch) do
 - [`eventTrigger`](https://hl7.org/fhir/subscriptiontopic.html) is not supported — only `resourceTrigger` (create, update, delete) is implemented
 - The engine is in-memory only and single-instance — subscriptions and topics are not shared across cluster nodes or reloaded from storage on restart (see [Clustering](#clustering) above)
-- WebSocket notifications are best-effort — if no clients are connected when an event fires the notification is silently dropped; there is no replay or queueing for late-connecting clients, and a connected client that stops reading is dropped once 256 notifications are queued for it
+- WebSocket notifications are best-effort — if no clients are connected when an event fires the notification is silently dropped; there is no replay or queueing for late-connecting clients, and a connected client that stops reading is dropped once 256 notifications are queued for it, or earlier when the notifications held for all WebSocket clients reach `HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES`
 - Email and FHIR messaging channels are not yet implemented (planned for subsequent phases)
