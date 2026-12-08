@@ -133,37 +133,50 @@ fn test_json_deserialize_timing_with_null_primitive_and_extension() {
 
 #[test]
 fn test_json_decimal_out_of_range() {
-    // Test values from observation-decimal.json that are outside rust_decimal::Decimal range
+    // Test values from observation-decimal.json that are outside rust_decimal::Decimal range,
+    // each with the text the decimal keeps. serde_json reads a JSON number into its own
+    // canonical exponent form: a lower-case `e` followed by an explicit sign. The digits,
+    // trailing zeros included, are kept as written.
     let json_inputs = [
-        "1E-22",                      // Small, but in range
-        "1.000000000000000000E-245",  // Too small
-        "-1.000000000000000000E+245", // Too large (negative)
+        ("1E-22", "1e-22"), // Small, but in range
+        (
+            "1.000000000000000000E-245", // Too small
+            "1.000000000000000000e-245",
+        ),
+        (
+            "-1.000000000000000000E+245", // Too large (negative)
+            "-1.000000000000000000e+245",
+        ),
+        ("1.50e3", "1.50e+3"), // An unsigned exponent gains its sign
+        ("1E2", "1e+2"),
+        ("12.340", "12.340"), // No exponent: unchanged
     ];
 
-    for json_input in json_inputs {
+    for (json_input, expected_text) in json_inputs {
         // Deserialize from string
         let element: DecimalElement<Extension> = helios_serde::json::from_json_str(json_input)
             .unwrap_or_else(|e| panic!("Deserialization from '{}' failed: {}", json_input, e));
 
-        // Check that the original string was preserved exactly
+        // Check that the digits were kept and the exponent is in canonical form
         assert_eq!(
             element.value.as_ref().map(|pd| pd.original_string()),
-            Some(json_input), // Expect the exact original input string
+            Some(expected_text),
             "Stored original string mismatch for input: {}",
             json_input
         );
 
         // Check that the parsed Decimal value is None for out-of-range inputs
-        if json_input == "1E-22" {
-            // 1E-22 should parse correctly
-            assert!(
-                element.value.as_ref().and_then(|pd| pd.value()).is_some(),
-                "Parsed value should be Some for input: {}",
-                json_input
-            );
+        let in_range = match json_input {
+            "1E-22" => Some(dec!(1E-22)),
+            "1.50e3" => Some(dec!(1500)),
+            "1E2" => Some(dec!(100)),
+            "12.340" => Some(dec!(12.340)),
+            _ => None,
+        };
+        if let Some(expected_value) = in_range {
             assert_eq!(
                 element.value.as_ref().and_then(|pd| pd.value()),
-                Some(dec!(1E-22)),
+                Some(expected_value),
                 "Parsed value mismatch for input: {}",
                 json_input
             );
@@ -185,9 +198,9 @@ fn test_json_decimal_out_of_range() {
                 )
             });
 
-        // Verify the original string representation is output
+        // Verify the kept text is what is written
         assert_eq!(
-            reserialized_string, json_input,
+            reserialized_string, expected_text,
             "Roundtrip string mismatch for input: {}",
             json_input
         );
