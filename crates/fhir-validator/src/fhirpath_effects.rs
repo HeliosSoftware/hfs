@@ -15,8 +15,9 @@
 //!   → focus contact[0], then evaluate the invariant on each focused node
 //! ```
 //!
-//! Outcomes aggregate as: any node failed → failed; else any node not
-//! evaluable → not evaluable; else passed. An absent node (no focused
+//! Outcomes aggregate as: any node failed → failed; else any node raised
+//! an evaluation error → evaluation failed; else any node not evaluable →
+//! not evaluable; else passed. An absent node (no focused
 //! nodes) passes. Root-attached constraints evaluate as-is, so root and
 //! nested constraints share one coercion rule. (Splicing the invariant into
 //! `path.all(expr)` does not: `all()` counts a per-node empty result as
@@ -24,8 +25,14 @@
 //! #2171.)
 //!
 //! Result coercion (FHIRPath 5.1.1 / FHIR invariant semantics): empty →
-//! pass; a single boolean → itself; anything else → not evaluable
-//! (surfaced as a warning issue by the effects layer). Note the JS
+//! pass; a single boolean → itself; several results → evaluation failed
+//! (how many there are is up to the data); a single non-boolean → not
+//! evaluable (surfaced as a warning issue by the effects layer). An error
+//! the evaluator raises is an evaluation failure, reported by the effects
+//! layer at the constraint's severity, unless it is one no resource could
+//! avoid (see `evaluation_error`) or the invariant is one the core
+//! specification publishes with a defective expression (see
+//! `DEFECTIVE_AS_PUBLISHED`). Note the JS
 //! reference validator fails on empty — a known bug there, upstream
 //! fixtures don't pin it.
 //!
@@ -45,7 +52,7 @@
 
 use crate::effects::{ConstraintEvaluator, ConstraintOutcome, DeferredConstraint};
 use helios_fhir::{FhirResource, FhirVersion};
-use helios_fhirpath::{EvaluationContext, EvaluationResult};
+use helios_fhirpath::{EvaluationContext, EvaluationError, EvaluationResult};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -199,6 +206,26 @@ impl FhirPathConstraintEvaluator {
         expression: &str,
         context: &EvaluationContext,
     ) -> ConstraintOutcome {
+        match self.evaluate_as_written(path, expression, context) {
+            // The error comes from the published expression, not from what
+            // the author of the resource chose: see the list.
+            ConstraintOutcome::EvaluationFailed(detail)
+                if DEFECTIVE_AS_PUBLISHED.contains(&expression) =>
+            {
+                ConstraintOutcome::NotEvaluable(format!(
+                    "{detail} (the expression is defective as published)"
+                ))
+            }
+            outcome => outcome,
+        }
+    }
+
+    fn evaluate_as_written(
+        &self,
+        path: &str,
+        expression: &str,
+        context: &EvaluationContext,
+    ) -> ConstraintOutcome {
         let invariant = match self.parse(expression) {
             Ok(ast) => ast,
             Err(outcome) => return outcome,
@@ -206,7 +233,7 @@ impl FhirPathConstraintEvaluator {
         let Some(relative) = relative_path(path) else {
             return match helios_fhirpath::evaluator::evaluate(&invariant, context, None) {
                 Ok(result) => coerce(result),
-                Err(e) => ConstraintOutcome::NotEvaluable(format!("evaluation error: {e}")),
+                Err(e) => evaluation_error(&e),
             };
         };
 
@@ -219,22 +246,25 @@ impl FhirPathConstraintEvaluator {
 
         let mut outcome = ConstraintOutcome::Passed;
         for node in nodes {
-            match helios_fhirpath::evaluator::evaluate(&invariant, context, Some(node)) {
-                Ok(result) => match coerce(result) {
-                    ConstraintOutcome::Failed => return ConstraintOutcome::Failed,
-                    // `coerce` produces neither of the last two.
-                    ConstraintOutcome::NotEvaluable(detail)
-                    | ConstraintOutcome::ResourceNotLoaded(detail)
-                    | ConstraintOutcome::BudgetExhausted(detail) => {
-                        if outcome == ConstraintOutcome::Passed {
-                            outcome = ConstraintOutcome::NotEvaluable(detail);
-                        }
+            let node_outcome =
+                match helios_fhirpath::evaluator::evaluate(&invariant, context, Some(node)) {
+                    Ok(result) => coerce(result),
+                    Err(e) => evaluation_error(&e),
+                };
+            match node_outcome {
+                ConstraintOutcome::Failed => return ConstraintOutcome::Failed,
+                ConstraintOutcome::Passed => {}
+                ConstraintOutcome::EvaluationFailed(detail) => {
+                    if !matches!(outcome, ConstraintOutcome::EvaluationFailed(_)) {
+                        outcome = ConstraintOutcome::EvaluationFailed(detail);
                     }
-                    ConstraintOutcome::Passed => {}
-                },
-                Err(e) => {
+                }
+                // Neither `coerce` nor `evaluation_error` produces the last two.
+                ConstraintOutcome::NotEvaluable(detail)
+                | ConstraintOutcome::ResourceNotLoaded(detail)
+                | ConstraintOutcome::BudgetExhausted(detail) => {
                     if outcome == ConstraintOutcome::Passed {
-                        outcome = ConstraintOutcome::NotEvaluable(format!("evaluation error: {e}"));
+                        outcome = ConstraintOutcome::NotEvaluable(detail);
                     }
                 }
             }
@@ -426,6 +456,51 @@ fn relative_path(path: &str) -> Option<String> {
     (!relative.is_empty()).then_some(relative)
 }
 
+/// Invariants of the core specification whose expression, as published,
+/// raises an evaluation error on valid resources. They stay not evaluable (a
+/// warning), as they were before evaluation errors took the constraint's
+/// severity: reported as errors they refuse valid writes in enforce mode.
+///
+/// Matched on the whole expression, so a profile's own invariant is never
+/// exempt, and the corrected expression of a later FHIR version is not
+/// either. `tests/constraint_corpus.rs` runs the invariants over the
+/// specification's examples and fails when an entry here is no longer
+/// needed, or when another invariant needs one. Making these evaluate is
+/// #3163.
+const DEFECTIVE_AS_PUBLISHED: &[&str] = &[
+    // R4 dom-3: `as()` over every descendant of the resource. `as()` takes a
+    // single item; R5 publishes the invariant with `ofType()`.
+    "contained.where((('#'+id in (%resource.descendants().reference | %resource.descendants().as(canonical) | %resource.descendants().as(uri) | %resource.descendants().as(url))) or descendants().where(reference = '#').exists() or descendants().where(as(canonical) = '#').exists() or descendants().where(as(canonical) = '#').exists()).not()).trace('unmatched', id).empty()",
+    // R4B dom-3: the same use of `as()`.
+    "contained.where(((id.exists() and ('#'+id in (%resource.descendants().reference | %resource.descendants().as(canonical) | %resource.descendants().as(uri) | %resource.descendants().as(url)))) or descendants().where(reference = '#').exists() or descendants().where(as(canonical) = '#').exists() or descendants().where(as(uri) = '#').exists()).not()).trace('unmatched', id).empty()",
+    // R4B sdf-24: `$this.length()` where `$this` is an ElementDefinition, not
+    // a string; R5 publishes it as `$this.path.length()`.
+    "element.where(type.code='Reference' and id.endsWith('.reference') and type.targetProfile.exists() and id.substring(0,$this.length()-10) in %context.element.where(type.code='CodeableReference').id).exists().not()",
+];
+
+/// The outcome for an error the evaluator raised on an invariant.
+///
+/// An unimplemented function, an undefined variable, a wrong argument count
+/// and a failed terminology operation do not depend on the resource: the
+/// expression is not evaluable. Every other error is one the resource's data
+/// can cause (a function that needs a singleton over a repeated element,
+/// arithmetic past its range, a division by zero) and is an evaluation
+/// failure.
+fn evaluation_error(error: &EvaluationError) -> ConstraintOutcome {
+    let detail = format!("evaluation error: {error}");
+    let independent_of_data = matches!(
+        error,
+        EvaluationError::UnsupportedFunction(_)
+            | EvaluationError::UndefinedVariable(_)
+            | EvaluationError::InvalidArity(_)
+    ) || error.is_terminology_error();
+    if independent_of_data {
+        ConstraintOutcome::NotEvaluable(detail)
+    } else {
+        ConstraintOutcome::EvaluationFailed(detail)
+    }
+}
+
 /// FHIRPath 5.1.1 boolean coercion with FHIR invariant semantics.
 fn coerce(result: EvaluationResult) -> ConstraintOutcome {
     match result {
@@ -447,7 +522,7 @@ fn coerce(result: EvaluationResult) -> ConstraintOutcome {
                 }
             }
             [_] => ConstraintOutcome::NotEvaluable("single non-boolean result".to_string()),
-            _ => ConstraintOutcome::NotEvaluable("multiple results".to_string()),
+            _ => ConstraintOutcome::EvaluationFailed("multiple results".to_string()),
         },
         _ => ConstraintOutcome::NotEvaluable("single non-boolean result".to_string()),
     }
@@ -916,6 +991,134 @@ mod evaluation_tests {
             matches!(result, ConstraintOutcome::NotEvaluable(_)),
             "got {result:?}"
         );
+    }
+
+    fn two_names() -> serde_json::Value {
+        json!({
+            "resourceType": "Patient",
+            "name": [{ "family": "No" }, { "family": "No" }],
+            "contact": [
+                { "telecom": [{ "value": "a" }] },
+                { "telecom": [{ "value": "a" }, { "value": "b" }] }
+            ]
+        })
+    }
+
+    #[test]
+    fn an_error_raised_on_the_data_is_an_evaluation_failure() {
+        let expression = "name.family.length() > 3";
+        let one_name = json!({ "resourceType": "Patient", "name": [{ "family": "No" }] });
+        assert_eq!(
+            outcome(one_name, "Patient", expression),
+            ConstraintOutcome::Failed
+        );
+
+        let result = outcome(two_names(), "Patient", expression);
+        assert!(
+            matches!(&result, ConstraintOutcome::EvaluationFailed(detail) if detail.starts_with("evaluation error: ")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn an_error_raised_on_a_focused_node_is_an_evaluation_failure() {
+        let expression = "telecom.value.length() > 0";
+        assert_eq!(
+            outcome(two_names(), "Patient.contact.0", expression),
+            ConstraintOutcome::Passed
+        );
+        let result = outcome(two_names(), "Patient.contact.1", expression);
+        assert!(
+            matches!(result, ConstraintOutcome::EvaluationFailed(_)),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn several_results_are_an_evaluation_failure() {
+        let expression = "name.select(family.exists())";
+        let one_name = json!({ "resourceType": "Patient", "name": [{ "family": "No" }] });
+        assert_eq!(
+            outcome(one_name, "Patient", expression),
+            ConstraintOutcome::Passed
+        );
+        assert_eq!(
+            outcome(two_names(), "Patient", expression),
+            ConstraintOutcome::EvaluationFailed("multiple results".to_string())
+        );
+    }
+
+    #[test]
+    fn an_expression_no_resource_can_evaluate_is_not_evaluable() {
+        for expression in ["name.exists(", "name.noSuchFunction()", "%noSuchVariable"] {
+            let result = outcome(two_names(), "Patient", expression);
+            assert!(
+                matches!(result, ConstraintOutcome::NotEvaluable(_)),
+                "{expression}: got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invariant_published_with_a_defective_expression_stays_not_evaluable() {
+        // R4 dom-3 applies `as()` to every descendant of the resource.
+        let resource = json!({
+            "resourceType": "Patient",
+            "contained": [{ "resourceType": "Organization", "id": "org", "name": "Org" }],
+            "managingOrganization": { "reference": "#org" },
+            "generalPractitioner": [{ "reference": "#org" }]
+        });
+        let published = super::DEFECTIVE_AS_PUBLISHED[0];
+        let result = outcome(resource.clone(), "Patient", published);
+        assert!(
+            matches!(&result, ConstraintOutcome::NotEvaluable(detail) if detail.contains("defective as published")),
+            "got {result:?}"
+        );
+
+        // Only the published text is exempt: the same mistake in another
+        // expression is an evaluation failure.
+        let result = outcome(
+            resource,
+            "Patient",
+            "%resource.descendants().as(uri).exists()",
+        );
+        assert!(
+            matches!(result, ConstraintOutcome::EvaluationFailed(_)),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn evaluator_errors_are_sorted_by_whether_the_data_can_cause_them() {
+        use super::evaluation_error;
+        use helios_fhirpath::EvaluationError;
+
+        for error in [
+            EvaluationError::UnsupportedFunction("f".to_string()),
+            EvaluationError::UndefinedVariable("%v".to_string()),
+            EvaluationError::InvalidArity("f".to_string()),
+            EvaluationError::TerminologyError("no server".to_string()),
+            EvaluationError::TerminologyCallLimit("limit".to_string()),
+        ] {
+            let result = evaluation_error(&error);
+            assert!(
+                matches!(result, ConstraintOutcome::NotEvaluable(_)),
+                "{error}: got {result:?}"
+            );
+        }
+        for error in [
+            EvaluationError::SingletonEvaluationError("s".to_string()),
+            EvaluationError::ArithmeticOverflow,
+            EvaluationError::DivisionByZero,
+            EvaluationError::TypeError("t".to_string()),
+            EvaluationError::InvalidOperation("o".to_string()),
+        ] {
+            let result = evaluation_error(&error);
+            assert!(
+                matches!(result, ConstraintOutcome::EvaluationFailed(_)),
+                "{error}: got {result:?}"
+            );
+        }
     }
 
     #[test]
