@@ -170,6 +170,11 @@ export FHIRPATH_TERMINOLOGY_TIMEOUT=0
 
 Values that cannot be parsed as a non-negative integer fall back to the 30s default.
 
+A redirect from the terminology server is followed only when it stays on the same
+scheme, host and port (for example `/fhir` to `/fhir/`), at most 10 times. A
+redirect to any other origin is not followed: the call fails with the 3xx status,
+and nothing is sent to the host the redirect named.
+
 Within one evaluation, identical terminology lookups are sent once and then
 answered from a cache. "Identical" means the same operation, server and
 arguments, e.g. the same code checked against the same ValueSet by `memberOf()`.
@@ -860,6 +865,7 @@ The server can be configured via command-line arguments or environment variables
 | `FHIRPATH_SERVER_ALLOWED_TERMINOLOGY_SERVERS` | `--allowed-terminology-servers` | Further terminology servers a request's `terminologyServer` parameter may name, comma-separated. The server does not authenticate callers, so a request naming any other server is refused (400) rather than letting callers point it at hosts it can reach | none |
 | `FHIRPATH_TERMINOLOGY_TIMEOUT` | — | Terminology request timeout in seconds (`0` disables) | `30` |
 | `FHIRPATH_TERMINOLOGY_MAX_CALLS` | — | Max remote terminology server calls per evaluation: each distinct lookup, plus each identical lookup re-sent after a transient failure; a rate-limited answer (429, or 503 with `Retry-After`) is held, after the client's own back-off, until the server's retry time (default 1 s, at most 60 s); cache hits do not count (`0` disables) | `1000` |
+| `FHIRPATH_MAX_EVALUATION_STEPS` | — | Max work of one evaluation, in steps: one per evaluated sub-expression (so one or more per item a function such as `select()`, `where()` or `repeat()` iterates) plus one per item of each collection produced. Past it the evaluation fails with an error naming this variable (`0` disables) | `100000000` |
 
 #### Network placement
 

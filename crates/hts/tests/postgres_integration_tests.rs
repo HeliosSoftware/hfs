@@ -3045,3 +3045,48 @@ async fn compose_ops_not_in_on_concept_excludes_codes() {
         assert_eq!(codes, expected, "concept not-in {value}");
     }
 }
+
+// ── Unranked content report ────────────────────────────────────────────────────
+
+/// A row with no `authority_rank` is counted and listed until it is ranked.
+#[tokio::test]
+async fn unranked_content_reports_rows_without_a_rank() {
+    use helios_hts::backends::UnrankedContent;
+
+    let backend = fresh_backend().await;
+    let (base, uid) = test_ctx!("unranked");
+    let url = format!("{base}CodeSystem/legacy");
+    let id = format!("unranked-{uid}");
+    let client = backend.pool().get().await.expect("connection");
+    client
+        .execute(
+            "INSERT INTO code_systems (id, url, created_at, updated_at) \
+             VALUES ($1, $2, 'x', 'x')",
+            &[&id, &url],
+        )
+        .await
+        .expect("insert unranked row");
+
+    let unranked = backend.unranked_content().await.expect("unranked content");
+    assert!(unranked.code_systems >= 1, "{unranked:?}");
+    assert!(!unranked.is_empty());
+    assert!(unranked.sample_urls.len() <= UnrankedContent::SAMPLE_LIMIT);
+    if unranked.sample_urls.len() < UnrankedContent::SAMPLE_LIMIT {
+        assert!(unranked.sample_urls.contains(&url), "{unranked:?}");
+    }
+
+    client
+        .execute(
+            "UPDATE code_systems SET authority_rank = 1 WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .expect("rank the row");
+    let ranked = backend.unranked_content().await.expect("unranked content");
+    assert!(!ranked.sample_urls.contains(&url), "{ranked:?}");
+
+    client
+        .execute("DELETE FROM code_systems WHERE id = $1", &[&id])
+        .await
+        .expect("remove the row");
+}

@@ -15763,9 +15763,14 @@ mod bulk_submit {
             .as_ref()
             .and_then(|oo| oo["issue"][0]["diagnostics"].as_str())
             .unwrap_or_default();
+        // The history-stage error is logged; the receipt carries the fixed text.
         assert!(
-            diagnostics.contains("insert batch resource history"),
-            "the batch failed at the history stage: {diagnostics}"
+            diagnostics.starts_with(helios_persistence::error::INTERNAL_STORAGE_TEXT),
+            "the batch failed with a storage fault: {diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains("resource_history"),
+            "the receipt names no collection: {diagnostics}"
         );
 
         assert!(
@@ -16093,6 +16098,22 @@ mod bulk_submit {
             &backend,
             &create_tenant("submit-index-pending"),
             true,
+        )
+        .await;
+    }
+
+    /// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
+    #[tokio::test]
+    async fn test_submit_finished_rebuild_clears_the_marker() {
+        let Some(backend) = create_backend("submit_index_pending_ledger").await else {
+            return;
+        };
+        let backend = Arc::new(backend);
+        let registries = backend.tenant_registries().clone();
+        index_pending_contract::finished_rebuild_clears_the_marker(
+            backend,
+            registries,
+            &create_tenant("submit-index-pending-ledger"),
         )
         .await;
     }
@@ -16913,8 +16934,22 @@ mod bulk_submit {
         backend.complete_submission(&tenant, &id).await.unwrap();
         assert_eq!(
             backend.count_active_submissions(&tenant).await.unwrap(),
+            1,
+            "a completed submission keeps its slot while its manifest is still queued"
+        );
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+            .await
+            .unwrap()
+            .expect("the seeded manifest is claimable");
+        backend
+            .fail_manifest(&lease, "worker gave up")
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.count_active_submissions(&tenant).await.unwrap(),
             0,
-            "a completed submission must free its slot"
+            "a completed submission with no manifest left to run must free its slot"
         );
 
         // A zero TTL expires every submission older than the scan instant; a
@@ -24563,8 +24598,13 @@ async fn mongodb_no_total_offsets_select_bounded_work_only_for_sparse_matches() 
             .iter()
             .any(|row| row.get_str("value_token_code").ok() == Some("rare"))
     );
-    const ROWS: usize = 12_000;
-    const RARE_STRIDE: usize = 32;
+    // The no-total decision samples the first 256 candidate IDs of an unordered
+    // `$group` stream and picks bounded work when at most 16 of them match. One
+    // match in 64 puts 4 in an average sample; at one in 32 the average was 8
+    // and a sample past 16 was only unlikely, so the test failed now and then.
+    // `RARE_STRIDE` must divide 256, the deletion boundary below.
+    const ROWS: usize = 24_000;
+    const RARE_STRIDE: usize = 64;
     for start in (1..ROWS).step_by(500) {
         let mut resource_rows = Vec::new();
         let mut index_rows = Vec::new();

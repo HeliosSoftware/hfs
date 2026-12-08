@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# The "Test Rust" job in ci.yml, as two subcommands so the build and the test
-# run show up as separate steps with their own timings.
+# The "Test Rust" job in ci.yml, as subcommands so the build and the two test
+# phases show up as separate steps with their own timings.
 #
-#   test-rust.sh build   compile every test target (`--no-run`), with
-#                        `--timings` and a memory sampler
-#   test-rust.sh run     run the tests in parallel lanes: all of them, or the ones
-#                        HFS_TEST_PLAN selects (a pull request; see
-#                        select-tests.py)
+#   test-rust.sh build        compile every test target (`--no-run`), with
+#                             `--timings` and a memory sampler
+#   test-rust.sh run-local    run the tests that start no container
+#   test-rust.sh run-docker   run the ones that do, in parallel lanes; the job
+#                             holds a Docker host slot for this phase only
 #
-# Both keep `--workspace --all-features`. Target selection doesn't change
+# The two run phases together cover every test, or the ones HFS_TEST_PLAN
+# selects (a pull request; see select-tests.py).
+#
+# All three keep `--workspace --all-features`. Target selection doesn't change
 # feature resolution, but package selection does (see the MinIO step in
-# ci.yml), so `run` selects targets, never packages, and `cargo test` only
+# ci.yml), so the run phases select targets, never packages, and `cargo test` only
 # checks freshness against the `build` artifacts.
 set -euo pipefail
 
@@ -173,101 +176,151 @@ plan_value() {
 	sed -n "s/^$1=//p" "$HFS_TEST_PLAN"
 }
 
-run() {
-	# `cargo test` runs test binaries one at a time, and `mongodb_tests` alone
-	# took 13-17 of the ~28-35 test minutes, holding up the other ~390
-	# binaries. Lane A runs it on its own while lane B runs everything else (less
-	# lane C, below), the same split as the coverage job.
-	#
-	# Lane B names every other test target rather than excluding one, since
-	# cargo has no `--exclude-test`. `--doc` can't be mixed with other target
-	# flags, so the doc-tests run after the rest in lane B. A renamed
-	# `mongodb_tests` fails lane A ("no test target named") instead of passing
-	# vacuously, and a new test file is picked up by lane B automatically.
-	#
-	# Lane C runs the in-crate MongoDB tests (`backends::mongodb::`, in the
-	# helios-persistence lib) beside lane B. On the macOS nightly that binary
-	# took 9-14 minutes on 2026-11-25/26 and 58 on 2026-11-28 (7 on Linux), and
-	# lane B, serial, ran into the step's 150-minute bound (run 46117623539).
-	# Lanes B and C run the same targets with complementary name filters
-	# (`-- PATTERN` / `-- --skip PATTERN`), so together they run what lane B
-	# alone used to. Lane C fails if its filter matches nothing, so a module
-	# rename can't make it pass vacuously.
-	#
-	# `cargo test` releases the build-dir lock before it runs tests, so the
-	# lanes don't block each other.
-	local others
-	# Plain grep/sed rather than python or jq, which the Windows agents may
-	# lack. Cargo prints each target as `"kind":[...],"crate_types":[...],
-	# "name":"..."`. If that shape ever changes, the pattern stops matching some
-	# test targets and the count check fails rather than silently skipping them.
-	local meta pattern kinds names
+# Sets the globals the two run phases share:
+#
+#   free_tests    integration test targets that start no container
+#   docker_tests  the ones that do, less `mongodb_tests` (lane A)
+#   lib_docker    library module paths whose unit tests start containers
+#   mongo         whether `mongodb_tests` runs
+#   plan_docker   `false` when a pull request's plan selected no container test
+#
+# The split is docker-free-tests.py's, the one the Windows nightly runs with no
+# Docker daemon at all. A target it does not list as Docker-free counts as
+# needing Docker, so a classification gap costs slot time, never a test.
+classify() {
+	# Plain grep/sed for the target list. Cargo prints each target as
+	# `"kind":[...],"crate_types":[...],"name":"..."`. If that shape ever
+	# changes, the pattern stops matching some test targets and the count check
+	# fails rather than silently skipping them.
+	local meta pattern kinds names args
 	meta=$(cargo metadata --no-deps --format-version 1)
 	pattern='"kind":\["test"\],"crate_types":\["bin"\],"name":"[^"]*"'
 	kinds=$(grep -o '"kind":\["test"\]' <<<"$meta" | wc -l)
-	names=$(grep -o "$pattern" <<<"$meta" | sed 's/.*"name":"\([^"]*\)"/\1/')
-	if [ "$kinds" -eq 0 ] || [ "$(wc -l <<<"$names")" -ne "$kinds" ]; then
-		echo "::error::Matched $(wc -l <<<"$names") of $kinds test targets in cargo metadata; has its format changed?"
+	names=$(grep -o "$pattern" <<<"$meta" | sed 's/.*"name":"\([^"]*\)"/\1/' | sort -u)
+	if [ "$kinds" -eq 0 ] || [ "$(grep -o "$pattern" <<<"$meta" | wc -l)" -ne "$kinds" ]; then
+		echo "::error::Matched $(grep -o "$pattern" <<<"$meta" | wc -l) of $kinds test targets in cargo metadata; has its format changed?"
 		exit 1
 	fi
-	others=$(sort -u <<<"$names" | grep -vx mongodb_tests | sed 's/^/--test /' | tr '\n' ' ')
+
+	# One argument per line: `--test`, then the name; `--skip`, then the path.
+	args=$(python3 "$(dirname "$0")/docker-free-tests.py")
+	free_tests=$(awk 'prev == "--test" { print } { prev = $0 }' <<<"$args" | sort -u |
+		grep -vx mongodb_tests || true)
+	lib_docker=$(awk 'prev == "--skip" { print } { prev = $0 }' <<<"$args" | sort -u)
+	if [ -z "$free_tests" ] || [ -n "$(grep -vxFf <(echo "$names") <<<"$free_tests" || true)" ]; then
+		echo "::error::docker-free-tests.py listed no test targets, or ones cargo does not have."
+		exit 1
+	fi
+	docker_tests=$(grep -vxFf <(echo "$free_tests") <<<"$names" | grep -vx mongodb_tests || true)
 
 	# A pull request runs the integration tests of the crates it can affect
 	# (select-tests.py writes the plan); everything else runs them all. Only
 	# `--test` targets are narrowed: unit tests and doc-tests always cover the
 	# whole workspace. No plan, or one that does not say `selected`, is the
 	# full run.
-	local mongo=true skips=""
+	mongo=true
+	plan_docker=true
 	if [ "$(plan_value mode)" = selected ]; then
 		mongo=$(plan_value mongo)
-		skips=$(plan_value skips | tr ' ' '\n' | sed '/^$/d; s/^/--skip /' | tr '\n' ' ')
+		plan_docker=$(plan_value docker)
 		local planned unknown
 		planned=$(plan_value tests | tr ' ' '\n' | sed '/^$/d')
 		# A name the plan has and cargo does not would fail cargo with "no test
 		# target named"; say why instead.
-		unknown=$(grep -vxFf <(sort -u <<<"$names") <<<"$planned" || true)
+		unknown=$(grep -vxFf <(echo "$names") <<<"$planned" || true)
 		if [ -n "$unknown" ]; then
 			echo "::error::The test plan names targets cargo does not have: $(tr '\n' ' ' <<<"$unknown")"
 			exit 1
 		fi
-		others=$(sed '/^$/d; s/^/--test /' <<<"$planned" | tr '\n' ' ')
-		echo "Test plan: $(wc -w <<<"$(plan_value tests)") integration test targets, mongodb_tests: $mongo"
+		free_tests=$(grep -xFf <(echo "$planned") <<<"$free_tests" || true)
+		docker_tests=$(grep -xFf <(echo "$planned") <<<"$docker_tests" || true)
+		echo "Test plan: $(wc -w <<<"$planned") integration test targets, mongodb_tests: $mongo"
 	fi
+	echo "Integration test targets: $(wc -w <<<"$free_tests") without Docker, $(wc -w <<<"$docker_tests") with, mongodb_tests: $mongo"
+}
 
+# `a b` -> `--test a --test b`
+test_args() { sed '/^$/d; s/^/--test /' <<<"$1" | tr '\n' ' '; }
+
+# Everything that starts no container: unit tests (less the library modules
+# that do), the Docker-free integration targets, and the doc-tests. This runs
+# before the job asks for a Docker host slot. It used to run inside the slot,
+# so a job held one of the host's two slots for the whole test step while only
+# about 60 of ~430 integration targets used the host, and the jobs behind it
+# sat on their agents waiting (21 minutes on average over 2026-11-29..12-07).
+run_local() {
+	classify
+	local status=0 skips
+	skips=$(sed '/^$/d; s/^/--skip /' <<<"$lib_docker" | tr '\n' ' ')
+	# The filter goes to the unit tests only: a `--skip` is a substring match
+	# and would also drop integration tests whose names happen to contain it.
+	# shellcheck disable=SC2086 # $skips is a list of `--skip PATH` args
+	cargo test "${features[@]}" --lib --bins -- $skips || status=$?
+	if [ -n "$free_tests" ]; then
+		# shellcheck disable=SC2046 # a list of `--test NAME` args
+		cargo test "${features[@]}" $(test_args "$free_tests") || status=$?
+	fi
+	# `--doc` can't be mixed with other target flags.
+	cargo test "${features[@]}" --doc || status=$?
+	if [ "$status" -ne 0 ]; then
+		echo "::error::Tests that need no Docker failed ($status)"
+		exit 1
+	fi
+}
+
+# Everything that starts containers, run while the job holds a Docker host
+# slot: the complement of run_local.
+run_docker() {
+	classify
+	if [ "$plan_docker" = false ]; then
+		echo "The test plan selects no test that starts a container."
+		return 0
+	fi
+	# `cargo test` runs test binaries one at a time, and `mongodb_tests` alone
+	# took 13-17 of the ~28-35 test minutes. Lane A runs it on its own while
+	# lane B runs the other Docker targets, the same split as the coverage job.
+	# A renamed `mongodb_tests` fails lane A ("no test target named") instead
+	# of passing vacuously.
+	#
+	# Lane C runs the in-crate MongoDB tests that start containers (library
+	# modules under `backends::mongodb::`, in helios-persistence) beside lane
+	# B, which takes the other such modules (PostgreSQL). On the macOS nightly
+	# the in-crate MongoDB tests took 9-14 minutes on 2026-11-25/26 and 58 on
+	# 2026-11-28 (7 on Linux), and one serial lane ran into the step's
+	# 150-minute bound (run 46117623539). Lane C fails if it runs nothing, so a
+	# module rename can't make it pass vacuously.
+	#
+	# `cargo test` releases the build-dir lock before it runs tests, so the
+	# lanes don't block each other.
 	local lane_a=""
 	if [ "$mongo" = true ]; then
 		cargo test "${features[@]}" --test mongodb_tests >mongodb-tests.log 2>&1 &
 		lane_a=$!
 	fi
 
-	# Lane C needs containers, so not when the plan skips the modules that
-	# start them ($skips); lane B then runs the rest of backends::mongodb too.
-	local lane_c="" lane_c_filter='backends::mongodb::'
-	if [ -z "$skips" ]; then
-		# shellcheck disable=SC2086 # $others is a list of `--test NAME` args
-		cargo test "${features[@]}" --lib --bins $others -- "$lane_c_filter" \
+	# Test-name filters are substring matches, and several are OR-ed, so the
+	# module paths run_local skipped select exactly the tests it left out.
+	local lane_c_filter='backends::mongodb::' mongo_mods other_mods
+	mongo_mods=$(grep -F "$lane_c_filter" <<<"$lib_docker" | tr '\n' ' ' || true)
+	other_mods=$(grep -vF "$lane_c_filter" <<<"$lib_docker" | tr '\n' ' ' || true)
+
+	local lane_c=""
+	if [ -n "${mongo_mods// /}" ]; then
+		# shellcheck disable=SC2086 # $mongo_mods is a list of test-name filters
+		cargo test "${features[@]}" --lib --bins -- $mongo_mods \
 			>mongodb-lib-tests.log 2>&1 &
 		lane_c=$!
 	fi
 
 	local lane_b_status=0
-	if [ -n "$skips" ]; then
-		# No selected target starts a container, so the library modules that do
-		# are skipped. The filter goes to the unit tests only: a `--skip` is a
-		# substring match and would also drop integration tests whose names
-		# happen to contain it.
-		# shellcheck disable=SC2086 # $skips is a list of `--skip PATH` args
-		cargo test "${features[@]}" --lib --bins -- $skips || lane_b_status=$?
-		if [ -n "$others" ]; then
-			# shellcheck disable=SC2086 # $others is a list of `--test NAME` args
-			cargo test "${features[@]}" $others || lane_b_status=$?
-		fi
-	else
-		# shellcheck disable=SC2086 # $others is a list of `--test NAME` args
-		cargo test "${features[@]}" --lib --bins $others -- --skip "$lane_c_filter" ||
-			lane_b_status=$?
+	if [ -n "${other_mods// /}" ]; then
+		# shellcheck disable=SC2086 # $other_mods is a list of test-name filters
+		cargo test "${features[@]}" --lib --bins -- $other_mods || lane_b_status=$?
 	fi
-	cargo test "${features[@]}" --doc || lane_b_status=$?
+	if [ -n "$docker_tests" ]; then
+		# shellcheck disable=SC2046 # a list of `--test NAME` args
+		cargo test "${features[@]}" $(test_args "$docker_tests") || lane_b_status=$?
+	fi
 
 	local lane_a_status=0
 	if [ -n "$lane_a" ]; then
@@ -281,28 +334,32 @@ run() {
 	if [ -n "$lane_c" ]; then
 		wait "$lane_c" || lane_c_status=$?
 		echo "::group::in-crate MongoDB tests, ${lane_c_filter} (lane C)"
-		# Only the binaries the filter matched; the ~400 others print "running 0 tests".
+		# Only the binaries the filters matched; the others print "running 0 tests".
 		grep -vE '^(running 0 tests|test result: ok\. 0 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out.*)?$' \
 			mongodb-lib-tests.log || true
 		echo "::endgroup::"
 		if [ "$lane_c_status" -eq 0 ] &&
 			! grep -qE 'test result: ok\. [1-9][0-9]* passed' mongodb-lib-tests.log; then
-			echo "::error::Lane C ran no tests: no test name contains '${lane_c_filter}'. Update lane_c_filter in .github/scripts/test-rust.sh."
+			echo "::error::Lane C ran no tests: no test name contains one of: ${mongo_mods}"
 			lane_c_status=1
 		fi
+	else
+		echo "::error::Lane C has nothing to run: docker-free-tests.py lists no library module under '${lane_c_filter}' that starts containers. Update lane_c_filter in .github/scripts/test-rust.sh."
+		lane_c_status=1
 	fi
 
 	if [ "$lane_a_status" -ne 0 ] || [ "$lane_b_status" -ne 0 ] || [ "$lane_c_status" -ne 0 ]; then
-		echo "::error::Tests failed (mongodb_tests lane: $lane_a_status, other tests lane: $lane_b_status, in-crate MongoDB lane: $lane_c_status)"
+		echo "::error::Tests failed (mongodb_tests lane: $lane_a_status, other Docker tests lane: $lane_b_status, in-crate MongoDB lane: $lane_c_status)"
 		exit 1
 	fi
 }
 
 case "${1:-}" in
 build) build ;;
-run) run ;;
+run-local) run_local ;;
+run-docker) run_docker ;;
 *)
-	echo "usage: $0 build|run" >&2
+	echo "usage: $0 build|run-local|run-docker" >&2
 	exit 2
 	;;
 esac

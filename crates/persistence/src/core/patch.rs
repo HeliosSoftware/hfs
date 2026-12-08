@@ -161,6 +161,35 @@ fn apply_patch_inner(
     Ok(patched)
 }
 
+/// Whether applying `patch` compares values the resource holds with values
+/// the patch document names, so that its success or failure tells the client
+/// what is stored.
+///
+/// * JSON Patch: a `test` operation (RFC 6902 §4.6).
+/// * FHIRPath Patch: a `where()` predicate in an operation's path.
+/// * JSON Merge Patch never does.
+///
+/// A document that is malformed as a whole is refused before anything is
+/// evaluated against the resource and compares nothing.
+pub fn patch_tests_stored_content(patch: &PatchFormat) -> bool {
+    match patch {
+        PatchFormat::JsonPatch(operations) => operations.as_array().is_some_and(|operations| {
+            operations
+                .iter()
+                .any(|operation| operation.get("op").and_then(Value::as_str) == Some("test"))
+        }),
+        PatchFormat::FhirPathPatch(parameters) => {
+            parse_operations(parameters).is_ok_and(|operations| {
+                operations.iter().any(|operation| {
+                    helios_fhirpath::parse_expression(&operation.path)
+                        .is_ok_and(|expression| contains_function(&expression, "where"))
+                })
+            })
+        }
+        PatchFormat::MergePatch(_) => false,
+    }
+}
+
 /// Decode a FHIR Bundle PATCH entry's `resource` into the format understood by
 /// the shared applier. FHIRPath Parameters works in all supported versions;
 /// Binary containing JSON Patch is specified for R5 and R6 only. A Bundle has
@@ -621,7 +650,7 @@ fn locate(
     version: FhirVersion,
     terminology: &Arc<TerminologySession>,
 ) -> Result<Selection, PatchError> {
-    if contains_resolve(expression) {
+    if contains_function(expression, "resolve") {
         return Err(failed("PATCH path cannot traverse resolve()"));
     }
     let root = Selection {
@@ -637,18 +666,19 @@ fn locate(
     locate_from(resource, expression, version, root, terminology)
 }
 
-fn contains_resolve(expression: &Expression) -> bool {
+fn contains_function(expression: &Expression, function: &str) -> bool {
+    let contains = |inner: &Expression| contains_function(inner, function);
     match expression {
         Expression::Term(Term::Invocation(Invocation::Function(name, args))) => {
-            name == "resolve" || args.iter().any(contains_resolve)
+            name == function || args.iter().any(contains)
         }
-        Expression::Term(Term::Parenthesized(inner)) => contains_resolve(inner),
+        Expression::Term(Term::Parenthesized(inner)) => contains(inner),
         Expression::Invocation(base, Invocation::Function(name, args)) => {
-            name == "resolve" || contains_resolve(base) || args.iter().any(contains_resolve)
+            name == function || contains(base) || args.iter().any(contains)
         }
         Expression::Invocation(base, _)
         | Expression::Polarity(_, base)
-        | Expression::Type(base, _, _) => contains_resolve(base),
+        | Expression::Type(base, _, _) => contains(base),
         Expression::Indexer(left, right)
         | Expression::Multiplicative(left, _, right)
         | Expression::Additive(left, _, right)
@@ -658,11 +688,9 @@ fn contains_resolve(expression: &Expression) -> bool {
         | Expression::Membership(left, _, right)
         | Expression::And(left, right)
         | Expression::Or(left, _, right)
-        | Expression::Implies(left, right) => contains_resolve(left) || contains_resolve(right),
-        Expression::Lambda(_, body) => contains_resolve(body),
-        Expression::InstanceSelector(_, fields) => {
-            fields.iter().any(|(_, value)| contains_resolve(value))
-        }
+        | Expression::Implies(left, right) => contains(left) || contains(right),
+        Expression::Lambda(_, body) => contains(body),
+        Expression::InstanceSelector(_, fields) => fields.iter().any(|(_, value)| contains(value)),
         _ => false,
     }
 }
@@ -958,6 +986,61 @@ mod tests {
             "active": false,
             "name": [{"family": "Before"}]
         })
+    }
+
+    fn fhirpath_operation(kind: &str, path: &str) -> Value {
+        json!({"name": "operation", "part": [
+            {"name": "type", "valueCode": kind},
+            {"name": "path", "valueString": path}
+        ]})
+    }
+
+    fn fhirpath_document(operations: Vec<Value>) -> PatchFormat {
+        PatchFormat::FhirPathPatch(json!({"resourceType": "Parameters", "parameter": operations}))
+    }
+
+    #[test]
+    fn a_json_patch_test_operation_tests_stored_content() {
+        assert!(patch_tests_stored_content(&PatchFormat::JsonPatch(json!([
+            {"op": "add", "path": "/active", "value": true},
+            {"op": "test", "path": "/name/0/family", "value": "Before"}
+        ]))));
+        assert!(!patch_tests_stored_content(&PatchFormat::JsonPatch(
+            json!([
+                {"op": "add", "path": "/active", "value": true},
+                {"op": "replace", "path": "/name/0/family", "value": "test"}
+            ])
+        )));
+        assert!(!patch_tests_stored_content(&PatchFormat::JsonPatch(
+            json!({"op": "test"})
+        )));
+    }
+
+    #[test]
+    fn a_fhirpath_where_predicate_tests_stored_content() {
+        assert!(patch_tests_stored_content(&fhirpath_document(vec![
+            fhirpath_operation("delete", "Patient.active"),
+            fhirpath_operation("delete", "Patient.name.where(family = 'Before')"),
+        ])));
+        assert!(patch_tests_stored_content(&fhirpath_document(vec![
+            fhirpath_operation(
+                "delete",
+                "Patient.name.where(family = 'Before').given.first()"
+            ),
+            fhirpath_operation("delete", "Patient.name.("),
+        ])));
+        assert!(!patch_tests_stored_content(&fhirpath_document(vec![
+            fhirpath_operation("delete", "Patient.name[0].given.first()"),
+            fhirpath_operation("delete", "Patient.name.last().family"),
+        ])));
+        assert!(!patch_tests_stored_content(&fhirpath_document(vec![])));
+    }
+
+    #[test]
+    fn a_merge_patch_tests_nothing() {
+        assert!(!patch_tests_stored_content(&PatchFormat::MergePatch(
+            json!({"op": "test", "name": [{"family": "where(x)"}]})
+        )));
     }
 
     #[test]

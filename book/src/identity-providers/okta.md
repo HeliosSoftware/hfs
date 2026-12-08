@@ -391,14 +391,14 @@ the catch-all rule. Keep such a group for test accounts only.
 
 ## 6. Configure HFS
 
-Authentication is off unless `HFS_AUTH_ENABLED` is `true` or `1`. When it is
+Authentication is off unless `HFS_AUTH_ENABLED` is `true`, `1`, `yes` or `on`. The server refuses to start on a value it does not recognise. When it is
 on, `HFS_AUTH_JWKS_URL` and `HFS_AUTH_ISSUER` are required and the server
 refuses to start without them. The browser login is off unless
 `HFS_UI_LOGIN_CLIENT_ID` is set and auth is enabled.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_AUTH_ENABLED` | `false` | Enables JWT bearer validation when `true` or `1`. |
+| `HFS_AUTH_ENABLED` | `false` | Enables JWT bearer validation when `true`, `1`, `yes` or `on`. |
 | `HFS_AUTH_JWKS_URL` | *(unset)* | JWKS endpoint used to verify token signatures. Required when auth is enabled. |
 | `HFS_AUTH_ISSUER` | *(unset)* | Expected `iss` claim, compared exactly. Required when auth is enabled. |
 | `HFS_AUTH_AUDIENCE` | *(unset)* | Expected `aud` claim. If unset, any audience is accepted and a warning is logged at startup. |
@@ -421,7 +421,7 @@ refuses to start without them. The browser login is off unless
 | `HFS_UI_LOGIN_CLIENT_SECRET` | *(unset)* | Client secret of a confidential login application. Leave unset for a public PKCE client. |
 | `HFS_UI_LOGIN_REDIRECT_URI` | `{HFS_BASE_URL}/ui/callback` | Redirect URI registered at the IdP. Derived from `HFS_BASE_URL`, trailing slash trimmed. |
 | `HFS_UI_LOGIN_SCOPES` | `openid profile email` | Scopes requested at login. Override it; see below. |
-| `HFS_UI_LOGIN_COOKIE_SECURE` | `true` | `Secure` attribute of the session cookie. `false` or `0` is for plain-HTTP local development and logs a warning. |
+| `HFS_UI_LOGIN_COOKIE_SECURE` | `true` | `Secure` attribute of the session cookie, which is then named `__Host-hfs_session`. `false` or `0` is for plain-HTTP local development and logs a warning; the cookie is then named `hfs_session`. |
 | `HFS_BASE_URL` | `http://localhost:8080` | Public base URL; feeds the default redirect URI. |
 | `HFS_SERVER_PORT` | `8080` | Port to listen on. |
 | `HFS_UI_ENABLED` | `true` | Enables the `/ui` router. Has no effect on builds without the `ui` feature, where `/ui` is always 404. |
