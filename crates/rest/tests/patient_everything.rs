@@ -555,14 +555,60 @@ async fn per_type_scopes_narrow_members_and_supporting_resources() {
         expected.sort();
         assert_eq!(resources, expected, "{path}");
         // One note names what was left out: the member types the token
-        // cannot search and the supporting type it cannot read.
+        // cannot search and the supporting types it cannot read.
         assert_eq!(notes.len(), 1, "{path}: {notes:?}");
+        let named = omitted_names(&notes[0]);
         for omitted in ["Condition", "Encounter", "Organization"] {
-            assert!(notes[0].contains(omitted), "{path}: {}", notes[0]);
+            assert!(named.contains(&omitted), "{path}: {}", notes[0]);
         }
-        assert!(!notes[0].contains("Observation"), "{path}: {}", notes[0]);
-        assert!(!notes[0].contains("Practitioner"), "{path}: {}", notes[0]);
+        assert!(!named.contains(&"Observation"), "{path}: {}", notes[0]);
+        assert!(!named.contains(&"Practitioner"), "{path}: {}", notes[0]);
     }
+}
+
+/// The type names an omitted-types note lists.
+fn omitted_names(note: &str) -> Vec<&str> {
+    note.rsplit_once(": ")
+        .map(|(_, names)| names.split(", ").collect())
+        .unwrap_or_default()
+}
+
+/// The note names the supporting types from the token's scopes alone
+/// (#2992): p1's resources reference an Organization and a Practitioner,
+/// p2's reference neither, and both walks carry the same note.
+#[tokio::test]
+async fn the_omitted_supporting_types_do_not_depend_on_the_data() {
+    let server = server_with_principal(
+        10_000,
+        scoped_principal("user/Patient.rs user/Observation.rs"),
+    )
+    .await;
+    seed(&server).await;
+
+    let mut seen = Vec::new();
+    for path in ["/Patient/p1/$everything", "/Patient/p2/$everything"] {
+        let response = server.get(path).await;
+        assert_eq!(
+            response.status_code(),
+            StatusCode::OK,
+            "{path}: {}",
+            response.text()
+        );
+        let (resources, notes) = resources_and_notes(&response.json());
+        assert!(
+            !resources
+                .iter()
+                .any(|r| r.starts_with("Organization/") || r.starts_with("Practitioner/")),
+            "{path}: {resources:?}"
+        );
+        assert_eq!(notes.len(), 1, "{path}: {notes:?}");
+        let named = omitted_names(&notes[0]);
+        for omitted in ["Organization", "Practitioner"] {
+            assert!(named.contains(&omitted), "{path}: {}", notes[0]);
+        }
+        seen.push(notes[0].clone());
+    }
+    assert_eq!(seen[0], seen[1]);
 }
 
 #[tokio::test]

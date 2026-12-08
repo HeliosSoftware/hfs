@@ -23,6 +23,7 @@ HTS_DATABASE_URL=./my-terminology.db HTS_SERVER_PORT=9090 cargo run --bin hts
 |---|---|---|
 | `HTS_SERVER_PORT` | `8090` | Server port |
 | `HTS_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind |
 | `HTS_LOG_LEVEL` | `info` | Log level: error, warn, info, debug, trace |
 | `HTS_DATABASE_URL` | `./data/hts.db` | SQLite file path or PostgreSQL connection URL |
 | `HTS_STORAGE_BACKEND` | `sqlite` | Storage backend; postgres when built with `--features postgres` |
@@ -108,8 +109,10 @@ Known limits: `$validate-code` on a VCL set expands it fully, so large sets (e.g
 
 Set `HFS_TERMINOLOGY_SERVER=http://localhost:8090` on HFS to enable:
 
-- FHIR search `:in` modifier, using ValueSet expansion to filter by code.
+- FHIR search `:in` modifier, and `:below` / `:above` on a token `system|code` value, using ValueSet expansion to filter by code (`:not-in` is not implemented: `501`).
 - FHIRPath `memberOf()` and `subsumes()` delegation through `FHIRPATH_TERMINOLOGY_SERVER`.
+
+When an expansion fails, `Prefer: handling=strict` fails the search with an OperationOutcome (`400` for an HTS `404`/`4xx`, `422` for `422`/`too-costly`, `501` for `501`, `503` when HTS is unreachable or answers `401`/`403`/`429`/`5xx`); lenient handling (the default) drops the parameter and reports it in a `search.mode = outcome` warning entry (#3466, details in `crates/rest/README.md`).
 
 ## Bulk Import CLI
 

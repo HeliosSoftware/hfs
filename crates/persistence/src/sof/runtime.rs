@@ -100,6 +100,37 @@ impl SqlRunPlan {
         self.finish_with(tenant_id, filters, true)
     }
 
+    /// The view restricted to a list of resource ids: every scan carries
+    /// `r.id = ANY($N::text[])`, where slot `N` is the LAST entry of `params`
+    /// (an empty list the caller replaces). No runtime filter and no `LIMIT`
+    /// apply: this is the statement that keeps a stored copy of the view
+    /// current for the resources a write touched.
+    #[allow(dead_code)] // consumed by the PostgreSQL stored-view maintenance
+    pub(super) fn finish_for_ids(mut self, tenant_id: &str) -> Result<PreparedSqlRun, SofError> {
+        let mut params = vec![
+            RuntimeParam::Text(tenant_id.to_string()),
+            RuntimeParam::Text(self.resource_type.clone()),
+        ];
+        params.extend(self.constants.iter().cloned().map(RuntimeParam::Literal));
+        let refs = push_param(&mut params, RuntimeParam::TextList(Vec::new()));
+        let filter = ResourceFilter {
+            compartment: Some(CompartmentFilter::Owner { refs }),
+            ..ResourceFilter::default()
+        };
+        attach_resource_filter(&mut self.plan, &filter);
+        let emitted = emit_plan(&self.plan, dialect_for(self.dialect).as_ref())?;
+        Ok(PreparedSqlRun {
+            query: CompiledQuery {
+                sql: emitted.sql,
+                columns: emitted.columns,
+                column_decodes: emitted.column_decodes,
+                constants: self.constants,
+            },
+            params,
+            client_limit: None,
+        })
+    }
+
     fn finish_with(
         mut self,
         tenant_id: &str,

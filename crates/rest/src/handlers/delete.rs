@@ -286,6 +286,13 @@ where
     // #1824: a deleted SQL Library releases its terminology tables.
     super::sof::terminology::release_library(&state, tenant.context(), &resource_type, &id).await;
 
+    // A deleted StructureDefinition leaves the tenant's profile registry.
+    if resource_type == "StructureDefinition" {
+        state
+            .validation()
+            .remove_stored_profile(tenant.tenant_id(), &id);
+    }
+
     // Compartment reference for the audit record, taken from the pre-delete
     // content while it is still in hand. `update_handler` and `patch_handler`
     // both attach this; delete never did, so delete AuditEvents carried no
@@ -442,6 +449,11 @@ where
                 deleted.id(),
             )
             .await;
+            if resource_type == "StructureDefinition" {
+                state
+                    .validation()
+                    .remove_stored_profile(tenant.tenant_id(), deleted.id());
+            }
             // Announced like the instance delete (#862), with the pre-delete
             // content the result carries as that path does.
             super::write_event::report(

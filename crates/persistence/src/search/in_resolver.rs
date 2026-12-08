@@ -28,7 +28,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 
-use super::list_resolver::{id_for_type, intersect};
+use super::list_resolver::{MembershipGuard, id_for_type, intersect};
 use crate::core::ResourceStorage;
 use crate::error::{ResourceError, SearchError, StorageError, StorageResult};
 use crate::tenant::TenantContext;
@@ -59,6 +59,9 @@ fn refuse(message: String) -> StorageError {
 /// Resolves a query's `_in` filters into an `_id` filter, returning a rewritten
 /// query that a plain `search()` can execute. Queries without `_in` are
 /// returned unchanged.
+///
+/// Every container is read over the whole tenant, which is right only for a
+/// caller with access to all of it; see [`resolve_in_with`].
 pub async fn resolve_in<S>(
     storage: &S,
     tenant: &TenantContext,
@@ -67,13 +70,55 @@ pub async fn resolve_in<S>(
 where
     S: ResourceStorage + ?Sized,
 {
-    resolve_in_at(storage, tenant, query, Utc::now()).await
+    resolve_in_at(storage, tenant, query, None, Utc::now()).await
+}
+
+/// [`resolve_in`] with the caller's judge of the containers it reads. With a
+/// guard, a container type the guard refuses contributes nothing (the search
+/// is refused when a value has no admitted type), and a container the guard
+/// does not admit contributes no members.
+pub async fn resolve_in_with<S>(
+    storage: &S,
+    tenant: &TenantContext,
+    query: &SearchQuery,
+    guard: Option<&dyn MembershipGuard>,
+) -> StorageResult<SearchQuery>
+where
+    S: ResourceStorage + ?Sized,
+{
+    resolve_in_at(storage, tenant, query, guard, Utc::now()).await
+}
+
+/// Keeps the candidate containers whose type the guard admits. When it
+/// refuses every candidate, so is the search, with the first refusal.
+fn admitted_containers(
+    candidates: Vec<(&'static str, String)>,
+    guard: Option<&dyn MembershipGuard>,
+) -> StorageResult<Vec<(&'static str, String)>> {
+    let Some(guard) = guard else {
+        return Ok(candidates);
+    };
+    let mut admitted = Vec::with_capacity(candidates.len());
+    let mut first_refusal = None;
+    for (container_type, container_id) in candidates {
+        match guard.admit_type(container_type) {
+            Ok(()) => admitted.push((container_type, container_id)),
+            Err(e) => {
+                first_refusal.get_or_insert(e);
+            }
+        }
+    }
+    match first_refusal {
+        Some(refusal) if admitted.is_empty() => Err(refusal),
+        _ => Ok(admitted),
+    }
 }
 
 async fn resolve_in_at<S>(
     storage: &S,
     tenant: &TenantContext,
     query: &SearchQuery,
+    guard: Option<&dyn MembershipGuard>,
     now: DateTime<Utc>,
 ) -> StorageResult<SearchQuery>
 where
@@ -99,7 +144,8 @@ where
         // Values of one parameter are alternatives: union.
         let mut union = HashSet::new();
         for value in &param.values {
-            for (container_type, container_id) in containers_for(&value.value, type_hint)? {
+            let containers = admitted_containers(containers_for(&value.value, type_hint)?, guard)?;
+            for (container_type, container_id) in containers {
                 union.extend(
                     member_ids(
                         storage,
@@ -107,6 +153,7 @@ where
                         base_type,
                         container_type,
                         &container_id,
+                        guard,
                         now,
                     )
                     .await?,
@@ -178,13 +225,15 @@ fn containers_for(
 }
 
 /// Reads the container and collects the ids of its active members that point
-/// at `base_type`. A missing or deleted container yields an empty set.
+/// at `base_type`. A missing or deleted container yields an empty set, and so
+/// does one the guard does not admit.
 async fn member_ids<S>(
     storage: &S,
     tenant: &TenantContext,
     base_type: &str,
     container_type: &str,
     container_id: &str,
+    guard: Option<&dyn MembershipGuard>,
     now: DateTime<Utc>,
 ) -> StorageResult<HashSet<String>>
 where
@@ -197,6 +246,9 @@ where
         }
         Err(e) => return Err(e),
     };
+    if guard.is_some_and(|guard| !guard.admit_container(&stored)) {
+        return Ok(HashSet::new());
+    }
     let content = stored.content();
 
     let mut ids = HashSet::new();
@@ -656,5 +708,142 @@ mod tests {
         let query = SearchQuery::new("Patient");
         let rewritten = resolve_in(&b, &t, &query).await.unwrap();
         assert!(rewritten.parameters.is_empty());
+    }
+
+    /// Refuses the types in `refused` and admits only the containers whose id
+    /// is in `visible`.
+    struct Guard {
+        refused: &'static [&'static str],
+        visible: &'static [&'static str],
+    }
+
+    impl MembershipGuard for Guard {
+        fn admit_type(&self, container_type: &str) -> StorageResult<()> {
+            if self.refused.contains(&container_type) {
+                return Err(StorageError::Search(SearchError::ChainHopRefused {
+                    message: format!("no {container_type}"),
+                }));
+            }
+            Ok(())
+        }
+
+        fn admit_container(&self, container: &crate::types::StoredResource) -> bool {
+            self.visible.contains(&container.id())
+        }
+    }
+
+    async fn guarded_ids(
+        b: &SqliteBackend,
+        t: &TenantContext,
+        query: &SearchQuery,
+        guard: &Guard,
+    ) -> StorageResult<Vec<String>> {
+        let rewritten = resolve_in_with(b, t, query, Some(guard)).await?;
+        let result = b.search(t, &rewritten).await?;
+        let mut ids: Vec<String> = result
+            .resources
+            .items
+            .iter()
+            .map(|r| r.id().to_string())
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    async fn seed_list_and_group(b: &SqliteBackend, t: &TenantContext) {
+        seed_patients(b, t).await;
+        create_list(
+            b,
+            t,
+            "c1",
+            json!([{ "item": { "reference": "Patient/smith" } }]),
+        )
+        .await;
+        create_group(b, t, "c1", json!({ "member": [member("Patient/jones")] })).await;
+    }
+
+    #[tokio::test]
+    async fn the_guard_refuses_a_typed_container_it_does_not_admit() {
+        let (b, t) = (backend(), tenant());
+        seed_list_and_group(&b, &t).await;
+        let guard = Guard {
+            refused: &["Group"],
+            visible: &["c1"],
+        };
+
+        let err = guarded_ids(&b, &t, &in_query(None, &["Group/c1"]), &guard)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::Search(SearchError::ChainHopRefused { .. })
+        ));
+        let typed = in_query(Some(SearchModifier::Type("Group".to_string())), &["c1"]);
+        assert!(guarded_ids(&b, &t, &typed, &guard).await.is_err());
+
+        assert_eq!(
+            guarded_ids(&b, &t, &in_query(None, &["List/c1"]), &guard)
+                .await
+                .unwrap(),
+            vec!["smith"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bare_id_keeps_the_admitted_type_and_is_refused_when_none_is() {
+        let (b, t) = (backend(), tenant());
+        seed_list_and_group(&b, &t).await;
+
+        let unguarded = try_matched_ids(&b, &t, &in_query(None, &["c1"]))
+            .await
+            .unwrap();
+        assert_eq!(unguarded, vec!["jones", "smith"]);
+
+        let lists_only = Guard {
+            refused: &["Group"],
+            visible: &["c1"],
+        };
+        assert_eq!(
+            guarded_ids(&b, &t, &in_query(None, &["c1"]), &lists_only)
+                .await
+                .unwrap(),
+            vec!["smith"]
+        );
+
+        let neither = Guard {
+            refused: &["List", "Group"],
+            visible: &["c1"],
+        };
+        let err = guarded_ids(&b, &t, &in_query(None, &["c1"]), &neither)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::Search(SearchError::ChainHopRefused { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_container_the_guard_does_not_admit_contributes_no_members() {
+        let (b, t) = (backend(), tenant());
+        seed_list_and_group(&b, &t).await;
+        create_group(
+            &b,
+            &t,
+            "gdef",
+            json!({ "membership": "definitional", "member": [member("Patient/doe")] }),
+        )
+        .await;
+        let guard = Guard {
+            refused: &[],
+            visible: &[],
+        };
+
+        for value in ["List/c1", "Group/c1", "c1", "Group/gdef"] {
+            let ids = guarded_ids(&b, &t, &in_query(None, &[value]), &guard)
+                .await
+                .unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert!(ids.is_empty(), "{value}: {ids:?}");
+        }
     }
 }
