@@ -62,6 +62,11 @@
 //! counts (reads, resume back-offs and re-requests), so an ingest that reads
 //! slowly does not fail an origin that sends quickly.
 //!
+//! The floor bounds the rate, not the time: a body that stays just above it
+//! and never ends is not stopped here. The submit worker's opt-in ceiling on
+//! one run of a manifest (`HFS_BULK_SUBMIT_MAX_MANIFEST_SECS`, #3529) bounds
+//! that.
+//!
 //! Every URL that reaches an error message or a log line goes through
 //! [`redact_url`]: a presigned input URL carries its signature in the query
 //! string, and those messages end up in the manifest's `error` artifact.
