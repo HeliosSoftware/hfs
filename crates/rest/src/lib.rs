@@ -1442,6 +1442,10 @@ fn subscription_dispatch_config(
             "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES",
             &mut config.ws_max_queued_bytes,
         ),
+        (
+            "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS",
+            &mut config.ws_max_unbound_connections,
+        ),
     ] {
         *field = subscription_dispatch_limit(name, lookup(name).as_deref(), *field);
     }
@@ -1920,6 +1924,7 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY" => "2",
                         "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY" => "1",
+                        "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS" => "4",
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE" => "0",
                         "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => "4096",
@@ -1931,6 +1936,7 @@ mod subscription_dispatch_config_tests {
             },
         );
         assert_eq!(config.ws_max_queued_bytes, 4096);
+        assert_eq!(config.ws_max_unbound_connections, 4);
         let engine = helios_subscriptions::SubscriptionEngine::new(
             config,
             "https://example.org/fhir".into(),
