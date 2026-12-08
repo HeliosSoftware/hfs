@@ -173,10 +173,18 @@ impl<'a> EsQueryBuilder<'a> {
     /// nothing and is skipped. Every caller must propagate the error: `search`,
     /// `search_ids`, `search_reference_values`, the `_contained` keys and the
     /// `_count` body all build through here.
+    ///
+    /// The base filter names the tenant and the resource type. The index the
+    /// query is sent to already holds one type, so the `resource_type` term
+    /// changes nothing there; it is what keeps the answer to that type when
+    /// the index expression reaches more than one index. A contained document
+    /// carries the contained resource's type, the type of the index it lives
+    /// in, so `_contained` searches are filtered alike.
     pub fn build(&self, query: &SearchQuery) -> Result<EsQuery, SearchError> {
         let mut must_clauses: Vec<Value> = Vec::new();
         let mut filter_clauses: Vec<Value> = vec![
             json!({ "term": { "tenant_id": self.tenant_id } }),
+            json!({ "term": { "resource_type": self.resource_type } }),
             json!({ "term": { "is_deleted": false } }),
         ];
 
@@ -964,6 +972,57 @@ mod tests {
         // Should have tenant and is_deleted filters
         let filters = &es_query.body["query"]["bool"]["filter"];
         assert!(filters.is_array());
+    }
+
+    /// Every body the builder makes carries the type as a term filter next to
+    /// the tenant: the paged search, the count body, and both `_contained`
+    /// modes.
+    #[test]
+    fn resource_type_is_a_term_filter_on_every_built_query() {
+        let type_term = json!({ "term": { "resource_type": "Patient" } });
+        let tenant_term = json!({ "term": { "tenant_id": "acme" } });
+        let filters = |body: &Value| -> Vec<Value> {
+            body["query"]["bool"]["filter"]
+                .as_array()
+                .expect("filter array")
+                .clone()
+        };
+        let builder = EsQueryBuilder::new("acme", "Patient", "hfs_acme_patient".to_string());
+
+        let mut contained = SearchQuery::new("Patient");
+        contained.contained = crate::types::ContainedMode::On;
+        let mut both = SearchQuery::new("Patient");
+        both.contained = crate::types::ContainedMode::Both;
+
+        for query in [SearchQuery::new("Patient"), contained, both] {
+            let searched = filters(&builder.build(&query).unwrap().body);
+            assert!(searched.contains(&type_term), "search: {searched:?}");
+            assert!(searched.contains(&tenant_term), "search: {searched:?}");
+
+            let counted = filters(&build_count_query("acme", "Patient", &query).unwrap());
+            assert!(counted.contains(&type_term), "count: {counted:?}");
+            assert!(counted.contains(&tenant_term), "count: {counted:?}");
+        }
+    }
+
+    /// The term is the builder's type, not the index it is given: a wider
+    /// index expression still asks for one type.
+    #[test]
+    fn resource_type_filter_does_not_follow_the_index_expression() {
+        let builder = EsQueryBuilder::new("acme", "Patient", "hfs_acme_*,other_*".to_string());
+        let es_query = builder.build(&SearchQuery::new("Patient")).unwrap();
+
+        assert_eq!(es_query.index, "hfs_acme_*,other_*");
+        let type_terms: Vec<&Value> = es_query.body["query"]["bool"]["filter"]
+            .as_array()
+            .expect("filter array")
+            .iter()
+            .filter(|clause| clause["term"].get("resource_type").is_some())
+            .collect();
+        assert_eq!(
+            type_terms,
+            vec![&json!({ "term": { "resource_type": "Patient" } })]
+        );
     }
 
     /// #2254: a named version is a `fhir_version` term filter on every query

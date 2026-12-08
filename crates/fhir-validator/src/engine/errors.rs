@@ -319,6 +319,14 @@ pub(crate) fn msg_unknown_schema(reference: &str) -> String {
     format!("could not resolve schema '{reference}'")
 }
 
+/// [helios] a chain of schema references is longer than the walk follows.
+pub(crate) fn msg_schema_chain_too_deep(reference: &str, limit: usize) -> String {
+    format!(
+        "schema '{reference}' is reached through more than {limit} chained base, type or \
+         contentReference links and was not applied"
+    )
+}
+
 /// [helios] a profile reference could not be resolved.
 pub(crate) fn msg_unknown_profile(reference: &str) -> String {
     format!("could not resolve profile '{reference}'")

@@ -37,6 +37,14 @@ pub enum SubscriptionError {
     #[error("storage error: {0}")]
     Storage(String),
 
+    /// The tenant already has as many registered Subscriptions as the server
+    /// allows.
+    #[error(
+        "the tenant already has the maximum of {limit} registered Subscriptions \
+         (HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT)"
+    )]
+    TenantLimitReached { limit: usize },
+
     /// An internal error occurred.
     #[error("internal error: {0}")]
     Internal(String),

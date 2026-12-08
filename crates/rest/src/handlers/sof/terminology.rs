@@ -16,7 +16,10 @@
 //! canonical, shared by every Library that depends on it. A dependency that is
 //! terminology but cannot be materialized fails the write with `422` before
 //! anything is stored. When the last Library referencing a table is deleted,
-//! or rewritten without the dependency, the table is dropped.
+//! or rewritten without the dependency, the table is dropped. A Library that
+//! declares more `depends-on` entries than `$sql-run` accepts
+//! ([`super::input_limits::max_depends_on`]) is stored with none of them
+//! resolved: no lookup, no terminology server call, no table.
 //!
 //! **Read path.** `$sql-run` and `$sql-export` load the persisted rows and copy
 //! them into the request's in-memory SQL engine under the label (see
@@ -38,9 +41,10 @@ use helios_sof::sqlquery::library::{LIBRARY_TYPE_CODE, LIBRARY_TYPE_CODE_SQL_VIE
 use helios_sof::sqlquery::terminology::{ValueSetRows, concept_map_relation};
 use helios_sof::sqlquery::{TerminologyFlattenError, TerminologyRelation};
 use serde_json::Value;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use super::graph::{ArtifactFetcher, StorageArtifactFetcher};
+use super::input_limits::max_depends_on;
 use super::references::resolve_resource_canonical_or_relative;
 use crate::error::RestError;
 use crate::state::AppState;
@@ -83,6 +87,10 @@ fn materializes<S: ResourceStorage>(state: &AppState<S>) -> bool {
 /// deployment does not materialize terminology). Any other Library — a non-SQL
 /// one included — yields `Some`, possibly empty, so an update that drops the
 /// last dependency releases what the previous version held.
+///
+/// A Library with more `depends-on` entries than `$sql-run` accepts resolves
+/// none of them and yields `Some` with nothing in it: `$sql-run` refuses such
+/// a Library, so its tables would never be read.
 pub(crate) async fn prepare_library_write<S>(
     state: &AppState<S>,
     tenant: &TenantContext,
@@ -104,6 +112,16 @@ where
     let Ok(library) = helios_sof::sqlquery::parse_sqlquery_library_for(resource, native_sql) else {
         return Ok(Some(PreparedDependencies(Vec::new())));
     };
+
+    let limit = max_depends_on(state.config().sof_sqlquery_max_vds);
+    if library.depends_on.len() > limit {
+        warn!(
+            depends_on = library.depends_on.len(),
+            max = limit,
+            "SQL Library exceeds the depends-on limit; stored without resolving its dependencies"
+        );
+        return Ok(Some(PreparedDependencies(Vec::new())));
+    }
 
     let fetcher = StorageArtifactFetcher::new(state, tenant);
     let max_rows = state.config().sof_sqlquery_max_source_rows_per_vd;
