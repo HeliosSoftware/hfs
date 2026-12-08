@@ -75,7 +75,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use helios_persistence::core::bulk_submit_input::{error_chain, redact_url};
+use helios_persistence::core::bulk_submit_input::{
+    error_chain, is_refused_outbound_header, redact_url,
+};
 use helios_persistence::core::{
     FileTokenError, FileTokenProvider, RemoteManifest, SubmitInputFetcher,
 };
@@ -98,46 +100,17 @@ const FILE_ENCRYPTION_TYPE_JWE: &str = "jwe";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether a `fileRequestHeader` name is refused on a kick-off and skipped
-/// on a stored submission: `Host` decides which backend answers on an origin
-/// that routes by it, so the trusted-provider check on the URL would not;
-/// the range and encoding headers are the fetcher's own resume and framing
-/// logic; the hop-by-hop headers belong to one connection. The forwarding
-/// headers (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`) and the URL and method
-/// rewrite headers (`X-Original-URL`, `X-Rewrite-URL`,
-/// `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) change the
-/// host, path or method on an origin whose proxy or framework trusts them.
-/// Credentials (`Authorization`) stay allowed: carrying them is what the
-/// parameter is for.
+/// on a stored submission: every name [`is_refused_outbound_header`] refuses
+/// (`Host`, the framing, hop-by-hop, forwarding and rewrite headers), plus
+/// `Range`, `If-Range` and `Accept-Encoding`, which are the fetcher's own
+/// resume and framing logic. Credentials (`Authorization`) stay allowed:
+/// carrying them is what the parameter is for.
 pub fn is_refused_file_request_header(name: &str) -> bool {
     let name = name.trim();
-    name.eq_ignore_ascii_case("host")
-        || name.eq_ignore_ascii_case("forwarded")
-        || name.eq_ignore_ascii_case("x-real-ip")
-        || name.eq_ignore_ascii_case("x-original-url")
-        || name.eq_ignore_ascii_case("x-rewrite-url")
-        || name.eq_ignore_ascii_case("x-http-method-override")
-        || name.eq_ignore_ascii_case("x-http-method")
-        || name.eq_ignore_ascii_case("x-method-override")
+    is_refused_outbound_header(name)
         || name.eq_ignore_ascii_case("range")
         || name.eq_ignore_ascii_case("if-range")
         || name.eq_ignore_ascii_case("accept-encoding")
-        || name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("te")
-        || name.eq_ignore_ascii_case("trailer")
-        || name.eq_ignore_ascii_case("upgrade")
-        || name.eq_ignore_ascii_case("keep-alive")
-        || has_prefix_ignore_ascii_case(name, "proxy-")
-        || has_prefix_ignore_ascii_case(name, "x-forwarded-")
-}
-
-/// Whether `name` starts with `prefix`, ASCII case-insensitively. Compared by
-/// bytes: a `str` slice panics when the cut falls inside a character.
-fn has_prefix_ignore_ascii_case(name: &str, prefix: &str) -> bool {
-    name.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// Default idle time allowed between two reads of a response before the read
@@ -1845,6 +1818,9 @@ mod tests {
             "Keep-Alive",
             "Proxy-Authorization",
             "proxy-connection",
+            "range",
+            " If-Range ",
+            "ACCEPT-ENCODING",
             "Forwarded",
             "forwarded",
             "X-Forwarded-Host",
