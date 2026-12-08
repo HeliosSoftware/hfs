@@ -30,7 +30,9 @@
 //! fixtures don't pin it.
 //!
 //! Parsed expression ASTs are memoized per evaluator instance — core
-//! invariants repeat across every resource of a type.
+//! invariants repeat across every resource of a type. The memo is a
+//! least-recently-used cache bounded by entry count and by total expression
+//! bytes; expressions are parsed outside its lock.
 //!
 //! An evaluator may carry a time budget for one resource's constraints
 //! ([`FhirPathConstraintEvaluator::with_time_budget`]); constraints it does
@@ -46,27 +48,85 @@ use helios_fhir::{FhirResource, FhirVersion};
 use helios_fhirpath::{EvaluationContext, EvaluationResult};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+type Ast = Arc<helios_fhirpath::parser::Expression>;
 
 /// Evaluates invariants with helios-fhirpath. Cheap to construct; hold one
 /// per service for the lifetime of the process to benefit from the AST
 /// cache.
 #[derive(Default)]
 pub struct FhirPathConstraintEvaluator {
-    /// Parse cache of invariant expressions, keyed by their text, holding at
-    /// most [`MAX_CACHED_ASTS`] entries. Focus paths are not cached: they carry
-    /// the array indices of the resource being validated (`contact[3]`), so
-    /// every caller could add entries that live as long as the process.
-    asts: Mutex<HashMap<String, std::sync::Arc<helios_fhirpath::parser::Expression>>>,
+    /// Parse cache of invariant expressions, keyed by their text. Focus
+    /// paths are not cached: they carry the array indices of the resource
+    /// being validated (`contact[3]`), so every caller could add entries.
+    asts: Mutex<AstCache>,
     /// See [`FhirPathConstraintEvaluator::with_time_budget`].
     time_budget: Option<Duration>,
 }
 
-/// The most invariant ASTs the cache keeps. Past it a new expression is
-/// parsed for its own evaluation and not kept, so stored tenant profiles
-/// with ever more distinct invariants cannot grow the cache without bound.
+/// The most invariant ASTs the cache keeps. Past it the least recently used
+/// entry makes room for a new one, so stored tenant profiles with ever more
+/// distinct invariants can neither grow the cache without bound nor keep the
+/// core invariants out of it.
 const MAX_CACHED_ASTS: usize = 4096;
+
+/// The longest expression, in bytes, whose AST is cached. A longer one is
+/// parsed for each evaluation. The longest invariant in the core packs is
+/// about 1 KiB.
+const MAX_CACHED_EXPRESSION_BYTES: usize = 8 * 1024;
+
+/// The most expression text, in bytes, the cache keeps across all entries.
+/// The core packs of all four FHIR versions together carry under 64 KiB.
+const MAX_CACHED_TOTAL_BYTES: usize = 1024 * 1024;
+
+/// Least-recently-used cache of parsed invariants, bounded by entry count
+/// ([`MAX_CACHED_ASTS`]) and by the summed length of its keys
+/// ([`MAX_CACHED_TOTAL_BYTES`]).
+struct AstCache {
+    entries: lru::LruCache<String, Ast>,
+    /// Summed byte length of the keys in `entries`.
+    bytes: usize,
+}
+
+impl Default for AstCache {
+    fn default() -> Self {
+        Self {
+            entries: lru::LruCache::new(
+                NonZeroUsize::new(MAX_CACHED_ASTS).expect("MAX_CACHED_ASTS is not zero"),
+            ),
+            bytes: 0,
+        }
+    }
+}
+
+impl AstCache {
+    /// The cached AST for `expression`, marking it most recently used.
+    fn get(&mut self, expression: &str) -> Option<Ast> {
+        self.entries.get(expression).cloned()
+    }
+
+    /// Keep `ast` for `expression`, evicting least recently used entries
+    /// until both bounds hold. An expression longer than
+    /// [`MAX_CACHED_EXPRESSION_BYTES`] is not kept.
+    fn insert(&mut self, expression: &str, ast: Ast) {
+        if expression.len() > MAX_CACHED_EXPRESSION_BYTES {
+            return;
+        }
+        self.bytes += expression.len();
+        if let Some((displaced, _)) = self.entries.push(expression.to_string(), ast) {
+            self.bytes -= displaced.len();
+        }
+        while self.bytes > MAX_CACHED_TOTAL_BYTES {
+            match self.entries.pop_lru() {
+                Some((evicted, _)) => self.bytes -= evicted.len(),
+                None => break,
+            }
+        }
+    }
+}
 
 impl FhirPathConstraintEvaluator {
     pub fn new() -> Self {
@@ -182,21 +242,24 @@ impl FhirPathConstraintEvaluator {
         outcome
     }
 
-    /// Parse (or reuse) the AST for `expression`.
-    fn parse(
-        &self,
-        expression: &str,
-    ) -> Result<std::sync::Arc<helios_fhirpath::parser::Expression>, ConstraintOutcome> {
-        let mut cache = self.asts.lock().expect("ast cache lock");
-        if let Some(ast) = cache.get(expression) {
-            return Ok(std::sync::Arc::clone(ast));
+    /// The AST cache. A poisoned lock is recovered: the cache is only ever
+    /// touched through [`AstCache`]'s methods, which do not leave it half
+    /// updated.
+    fn cache(&self) -> MutexGuard<'_, AstCache> {
+        self.asts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Parse (or reuse) the AST for `expression`. The lock is held for the
+    /// lookup and for the insert, never while parsing, so cache misses on
+    /// different threads parse concurrently.
+    fn parse(&self, expression: &str) -> Result<Ast, ConstraintOutcome> {
+        if let Some(ast) = self.cache().get(expression) {
+            return Ok(ast);
         }
         match helios_fhirpath::parse_expression(expression) {
             Ok(ast) => {
-                let ast = std::sync::Arc::new(ast);
-                if cache.len() < MAX_CACHED_ASTS {
-                    cache.insert(expression.to_string(), std::sync::Arc::clone(&ast));
-                }
+                let ast = Arc::new(ast);
+                self.cache().insert(expression, Arc::clone(&ast));
                 Ok(ast)
             }
             Err(e) => Err(ConstraintOutcome::NotEvaluable(format!("parse error: {e}"))),
@@ -440,7 +503,7 @@ mod tests {
             assert_eq!(outcome, super::ConstraintOutcome::Passed, "contact {i}");
         }
         assert_eq!(
-            evaluator.asts.lock().unwrap().len(),
+            evaluator.cache().entries.len(),
             1,
             "only the invariant is cached, not 50 focus paths"
         );
@@ -448,7 +511,155 @@ mod tests {
         for i in 0..MAX_CACHED_ASTS + 10 {
             let _ = evaluator.evaluate_one("Patient", &format!("{i} = {i}"), &context);
         }
-        assert_eq!(evaluator.asts.lock().unwrap().len(), MAX_CACHED_ASTS);
+        assert_eq!(evaluator.cache().entries.len(), MAX_CACHED_ASTS);
+    }
+
+    fn cached(evaluator: &super::FhirPathConstraintEvaluator, expression: &str) -> bool {
+        evaluator.cache().entries.contains(expression)
+    }
+
+    fn key_bytes(evaluator: &super::FhirPathConstraintEvaluator) -> usize {
+        let cache = evaluator.cache();
+        let summed: usize = cache.entries.iter().map(|(key, _)| key.len()).sum();
+        assert_eq!(cache.bytes, summed, "the byte count tracks the keys");
+        summed
+    }
+
+    #[test]
+    fn a_full_cache_evicts_the_least_recently_used_invariant() {
+        use super::{AstCache, MAX_CACHED_ASTS};
+
+        let ast = std::sync::Arc::new(helios_fhirpath::parse_expression("true").unwrap());
+        let mut cache = AstCache::default();
+        cache.insert("name.exists()", std::sync::Arc::clone(&ast));
+        cache.insert("gender.exists()", std::sync::Arc::clone(&ast));
+        for i in 0..MAX_CACHED_ASTS - 2 {
+            cache.insert(&format!("{i} = {i}"), std::sync::Arc::clone(&ast));
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_ASTS);
+
+        assert!(cache.get("name.exists()").is_some());
+        cache.insert("'new' = 'new'", ast);
+
+        assert_eq!(cache.entries.len(), MAX_CACHED_ASTS);
+        assert!(
+            cache.entries.contains("'new' = 'new'"),
+            "a full cache admits"
+        );
+        assert!(
+            cache.entries.contains("name.exists()"),
+            "recently used stays"
+        );
+        assert!(
+            !cache.entries.contains("gender.exists()"),
+            "the oldest goes"
+        );
+        let summed: usize = cache.entries.iter().map(|(key, _)| key.len()).sum();
+        assert_eq!(cache.bytes, summed);
+    }
+
+    #[test]
+    fn a_flood_of_invariants_does_not_keep_later_ones_out() {
+        use super::{FhirPathConstraintEvaluator, MAX_CACHED_ASTS};
+
+        let evaluator = FhirPathConstraintEvaluator::new();
+        for i in 0..MAX_CACHED_ASTS + 10 {
+            evaluator.parse(&format!("{i} = {i}")).unwrap();
+        }
+        let first = evaluator.parse("name.exists()").unwrap();
+        let second = evaluator.parse("name.exists()").unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "an invariant first seen after the cache filled is reused"
+        );
+    }
+
+    #[test]
+    fn an_oversized_invariant_is_parsed_but_not_cached() {
+        use super::{FhirPathConstraintEvaluator, MAX_CACHED_EXPRESSION_BYTES};
+
+        let evaluator = FhirPathConstraintEvaluator::new();
+        let filler = "a".repeat(MAX_CACHED_EXPRESSION_BYTES);
+        let oversized = format!("'{filler}' = '{filler}'");
+        evaluator.parse(&oversized).unwrap();
+        assert!(!cached(&evaluator, &oversized));
+        assert_eq!(key_bytes(&evaluator), 0);
+
+        let at_limit = format!("'{}'", "a".repeat(MAX_CACHED_EXPRESSION_BYTES - 2));
+        assert_eq!(at_limit.len(), MAX_CACHED_EXPRESSION_BYTES);
+        evaluator.parse(&at_limit).unwrap();
+        assert!(cached(&evaluator, &at_limit));
+        assert_eq!(key_bytes(&evaluator), MAX_CACHED_EXPRESSION_BYTES);
+    }
+
+    #[test]
+    fn cached_expression_text_stays_under_the_byte_bound() {
+        use super::{AstCache, MAX_CACHED_ASTS, MAX_CACHED_TOTAL_BYTES};
+
+        let ast = std::sync::Arc::new(helios_fhirpath::parse_expression("true").unwrap());
+        let mut cache = AstCache::default();
+        let filler = "a".repeat(4000);
+        let expression = |i: usize| format!("'{filler}' = '{i}'");
+        let count = MAX_CACHED_TOTAL_BYTES / 4000 + 20;
+        assert!(count < MAX_CACHED_ASTS, "the byte bound is the one reached");
+        for i in 0..count {
+            cache.insert(&expression(i), std::sync::Arc::clone(&ast));
+        }
+
+        let summed: usize = cache.entries.iter().map(|(key, _)| key.len()).sum();
+        assert_eq!(cache.bytes, summed);
+        assert!(summed <= MAX_CACHED_TOTAL_BYTES);
+        assert!(summed > MAX_CACHED_TOTAL_BYTES - 2 * expression(0).len());
+        assert!(cache.entries.contains(&expression(count - 1)));
+        assert!(!cache.entries.contains(&expression(0)));
+    }
+
+    #[test]
+    fn caching_the_same_invariant_twice_counts_its_bytes_once() {
+        use super::AstCache;
+
+        let ast = std::sync::Arc::new(helios_fhirpath::parse_expression("true").unwrap());
+        let mut cache = AstCache::default();
+        cache.insert("true", std::sync::Arc::clone(&ast));
+        cache.insert("true", ast);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.bytes, "true".len());
+    }
+
+    #[test]
+    fn a_poisoned_cache_lock_does_not_stop_validation() {
+        use super::FhirPathConstraintEvaluator;
+
+        let evaluator = FhirPathConstraintEvaluator::new();
+        evaluator.parse("true").unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = evaluator.asts.lock().unwrap();
+            panic!("poison the ast cache lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(evaluator.asts.is_poisoned());
+
+        evaluator.parse("true").unwrap();
+        evaluator.parse("false").unwrap();
+        assert!(cached(&evaluator, "false"));
+    }
+
+    #[test]
+    fn concurrent_misses_on_one_invariant_leave_one_entry() {
+        use super::FhirPathConstraintEvaluator;
+
+        let evaluator = FhirPathConstraintEvaluator::new();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for i in 0..50 {
+                        evaluator.parse(&format!("{i} = {i}")).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(evaluator.cache().entries.len(), 50);
+        key_bytes(&evaluator);
     }
 
     /// Every dotted path the validator can render for `resource`: each

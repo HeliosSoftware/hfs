@@ -382,6 +382,46 @@ impl PostgresTerminologyBackend {
         &self.pool
     }
 
+    /// Whether every resource in `refused` is still held by a REST resource,
+    /// so that importing its file again would leave the same resources out.
+    pub async fn import_refusals_stand(
+        &self,
+        refused: &[crate::import::RefusedResource],
+    ) -> Result<bool, HtsError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|error| HtsError::StorageError(error_chain(&error)))?;
+        let has_resources: bool = client
+            .query_one("SELECT to_regclass('resources') IS NOT NULL", &[])
+            .await
+            .map_err(|error| HtsError::StorageError(error_chain(&error)))?
+            .get(0);
+        if !has_resources {
+            return Ok(refused.is_empty());
+        }
+        for resource in refused {
+            let Some(kind) = crate::backends::resource_identity::ResourceKind::from_resource_type(
+                &resource.resource_type,
+            ) else {
+                return Ok(false);
+            };
+            if !resource_identity::import_owner_refuses(
+                &client,
+                kind,
+                &resource.id,
+                &resource.url,
+                resource.version.as_deref(),
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Replaces the slots uncached ValueSet expansions run in: `slots` of
     /// them at once, each waiting up to `wait` for one before it is refused
     /// with [`HtsError::Busy`]. The default is a quarter of the pool and 5 s.
@@ -1034,7 +1074,13 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     stats
                         .errors
                         .push(format!("CodeSystem '{}' import failed: {error}", cs.url));
-                    stats.count_owner_refusal(&error);
+                    stats.count_owner_refusal(
+                        &error,
+                        "CodeSystem",
+                        &cs.id,
+                        &cs.url,
+                        cs.version.as_deref(),
+                    );
                     systems_needing_closure
                         .retain(|(url, version)| url != &cs.url || version != &cs.version);
                     continue;
@@ -1066,7 +1112,13 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     stats
                         .errors
                         .push(format!("ValueSet '{}' import failed: {error}", vs.url));
-                    stats.count_owner_refusal(&error);
+                    stats.count_owner_refusal(
+                        &error,
+                        "ValueSet",
+                        &vs.id,
+                        &vs.url,
+                        vs.version.as_deref(),
+                    );
                     continue;
                 }
             }
@@ -1087,7 +1139,13 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     stats
                         .errors
                         .push(format!("ConceptMap '{}' import failed: {error}", cm.url));
-                    stats.count_owner_refusal(&error);
+                    stats.count_owner_refusal(
+                        &error,
+                        "ConceptMap",
+                        &cm.id,
+                        &cm.url,
+                        cm.version.as_deref(),
+                    );
                     continue;
                 }
             }
