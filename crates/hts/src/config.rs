@@ -53,6 +53,18 @@ pub struct HtsConfig {
     #[arg(long, env = "HTS_SERVER_HOST", default_value = "127.0.0.1")]
     pub host: String,
 
+    /// Host names requests may be addressed to (comma-separated, or * for
+    /// any).
+    ///
+    /// A request whose `Host` header names another host is refused with 421,
+    /// which is what stops a web page from reaching a loopback-only server
+    /// through DNS rebinding. Ports are not compared. Left empty, the check
+    /// applies only when `host` is a loopback address, and then allows the
+    /// loopback names; any other bind is not checked. The loopback names
+    /// stay allowed when names are listed.
+    #[arg(long, env = "HTS_ALLOWED_HOSTS", default_value = "")]
+    pub allowed_hosts: String,
+
     /// Log level (error, warn, info, debug, trace)
     #[arg(long, env = "HTS_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
@@ -146,6 +158,7 @@ impl fmt::Debug for HtsConfig {
         let Self {
             port,
             host,
+            allowed_hosts,
             log_level,
             database_url,
             storage_backend,
@@ -162,6 +175,7 @@ impl fmt::Debug for HtsConfig {
         f.debug_struct("HtsConfig")
             .field("port", port)
             .field("host", host)
+            .field("allowed_hosts", allowed_hosts)
             .field("log_level", log_level)
             .field(
                 "database_url",
@@ -193,6 +207,7 @@ impl Default for HtsConfig {
         Self {
             port: 8090,
             host: "127.0.0.1".into(),
+            allowed_hosts: String::new(),
             log_level: "info".into(),
             database_url: "./data/hts.db".into(),
             storage_backend: "sqlite".into(),

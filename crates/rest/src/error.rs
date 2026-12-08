@@ -820,6 +820,11 @@ impl RestError {
     }
 }
 
+/// The reason of a `403` rendered from a [`RestError::Forbidden`], placed in
+/// the response extensions.
+#[derive(Debug, Clone)]
+pub(crate) struct ForbiddenReason(pub(crate) String);
+
 impl IntoResponse for RestError {
     fn into_response(self) -> Response {
         // Both the HTTP body and a Bundle entry's `response.outcome` are
@@ -840,6 +845,16 @@ impl IntoResponse for RestError {
                 Json(operation_outcome),
             )
                 .into_response();
+        }
+
+        // A refusal carries its reason in the response extensions, where the
+        // authorization layer reads it for the denial's AuditEvent.
+        if let RestError::Forbidden { message } = &self {
+            let mut response = (status, Json(operation_outcome)).into_response();
+            response
+                .extensions_mut()
+                .insert(ForbiddenReason(message.clone()));
+            return response;
         }
 
         // Service-unavailable responses carry a Retry-After hint (delta-seconds)

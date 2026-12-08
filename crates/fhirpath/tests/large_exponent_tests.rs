@@ -62,9 +62,16 @@ fn decimal_keeps_its_value_in_exponent_form() {
         "1E+999999999 'd'"
     );
     assert_eq!(
-        string("'x' & Parameters.parameter[2].value"),
+        string("'x' & Parameters.parameter[2].value.toString()"),
         "x1E+999999999"
     );
+    // `&` is for strings: a decimal operand is refused, whatever its size.
+    let resource: r5::Resource = serde_json::from_str(INPUT).expect("input parses");
+    let context = EvaluationContext::new(vec![helios_fhir::FhirResource::R5(Box::new(resource))]);
+    let expr = parser()
+        .parse("'x' & Parameters.parameter[2].value")
+        .unwrap();
+    assert!(evaluate(&expr, &context, None).is_err());
 }
 
 #[test]

@@ -79,14 +79,16 @@ pub struct AuditConfig {
     pub write_retries: u32,
 }
 
-/// Parse `key` with `FromStr`, falling back to `default` (with a warning)
-/// when it is set but invalid.
+/// Parse `key` with `FromStr`, falling back to `default` when it is unset or
+/// blank, and (with a warning) when it is set but invalid.
+/// [`AuditConfig::env_value_errors`] reports the invalid values.
 fn env_parse<T>(key: &str, default: T) -> T
 where
     T: std::str::FromStr + fmt::Display,
     T::Err: fmt::Display,
 {
     match env::var(key) {
+        Ok(raw) if raw.trim().is_empty() => default,
         Ok(raw) => raw.trim().parse().unwrap_or_else(|e| {
             tracing::warn!(%key, value = %raw, error = %e, %default, "Invalid audit setting; using the default");
             default
@@ -95,19 +97,114 @@ where
     }
 }
 
+const BACKEND_VAR: &str = "HFS_AUDIT_BACKEND";
+const S3_VALIDATE_BUCKETS_VAR: &str = "HFS_AUDIT_S3_VALIDATE_BUCKETS";
+
+/// Reads `HFS_AUDIT_BACKEND`: `none`, `file`, `database` (or `db`),
+/// `cloudwatch` (or `cloudwatch-logs`, `cwl`), in any case, surrounding
+/// whitespace ignored. Blank is `none`. Anything else is an error naming the
+/// variable and the value.
+fn parse_backend(raw: &str) -> Result<AuditBackend, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "none" => Ok(AuditBackend::None),
+        "file" => Ok(AuditBackend::File),
+        "database" | "db" => Ok(AuditBackend::Database),
+        "cloudwatch" | "cloudwatch-logs" | "cwl" => Ok(AuditBackend::CloudWatch),
+        _ => Err(format!(
+            "{BACKEND_VAR}={raw:?} is not an audit backend (none, file, database or cloudwatch)"
+        )),
+    }
+}
+
+/// Reads an on/off value: `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off` in
+/// any case, surrounding whitespace ignored. `Ok(None)` when `raw` is blank;
+/// anything else is an error naming `name` and the value.
+fn parse_switch(name: &str, raw: &str) -> Result<Option<bool>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "true" | "1" | "yes" | "on" => Ok(Some(true)),
+        "false" | "0" | "no" | "off" => Ok(Some(false)),
+        _ => Err(format!(
+            "{name}={raw:?} is not an on/off value (true, false, 1, 0, yes, no, on or off)"
+        )),
+    }
+}
+
+/// The message for `name` when `raw` is set, not blank and not a `T`.
+fn value_error<T>(name: &str, raw: Option<String>, expected: &str) -> Option<String>
+where
+    T: std::str::FromStr,
+{
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.parse::<T>().is_ok() {
+        return None;
+    }
+    Some(format!("{name}={raw:?} is not {expected}"))
+}
+
 impl AuditConfig {
-    /// Load configuration from `HFS_AUDIT_*` environment variables.
-    pub fn from_env() -> Self {
-        let backend = match env::var("HFS_AUDIT_BACKEND")
-            .unwrap_or_else(|_| "none".to_string())
-            .to_lowercase()
-            .as_str()
+    /// One message per `HFS_AUDIT_*` variable that is set to a value its type
+    /// cannot hold: an unknown `HFS_AUDIT_BACKEND`, an
+    /// `HFS_AUDIT_S3_VALIDATE_BUCKETS` that is not an on/off value, or a
+    /// queue or retry setting that does not parse. Empty when every one is
+    /// unset, blank or valid.
+    ///
+    /// [`AuditConfig::from_env`] falls back to the default on such a value,
+    /// which for the backend is `none`: audit logging off. A binary calls this
+    /// first to refuse to start instead.
+    pub fn env_value_errors() -> Vec<String> {
+        Self::env_value_errors_with(|name| env::var(name).ok())
+    }
+
+    fn env_value_errors_with(lookup: impl Fn(&str) -> Option<String>) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Some(Err(error)) = lookup(BACKEND_VAR).map(|raw| parse_backend(&raw)) {
+            errors.push(error);
+        }
+        if let Some(Err(error)) =
+            lookup(S3_VALIDATE_BUCKETS_VAR).map(|raw| parse_switch(S3_VALIDATE_BUCKETS_VAR, &raw))
         {
-            "file" => AuditBackend::File,
-            "database" | "db" => AuditBackend::Database,
-            "cloudwatch" | "cloudwatch-logs" | "cwl" => AuditBackend::CloudWatch,
-            _ => AuditBackend::None,
-        };
+            errors.push(error);
+        }
+        errors.extend(
+            [
+                value_error::<usize>(
+                    "HFS_AUDIT_QUEUE_CAPACITY",
+                    lookup("HFS_AUDIT_QUEUE_CAPACITY"),
+                    "a non-negative integer",
+                ),
+                value_error::<usize>(
+                    "HFS_AUDIT_WRITERS",
+                    lookup("HFS_AUDIT_WRITERS"),
+                    "a non-negative integer",
+                ),
+                value_error::<crate::sinks::OverflowPolicy>(
+                    "HFS_AUDIT_OVERFLOW",
+                    lookup("HFS_AUDIT_OVERFLOW"),
+                    "an overflow policy (block or drop)",
+                ),
+                value_error::<u32>(
+                    "HFS_AUDIT_WRITE_RETRIES",
+                    lookup("HFS_AUDIT_WRITE_RETRIES"),
+                    "an integer from 0 to 4294967295",
+                ),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        errors
+    }
+
+    /// Load configuration from `HFS_AUDIT_*` environment variables.
+    ///
+    /// A value [`AuditConfig::env_value_errors`] reports is read as the
+    /// variable's default.
+    pub fn from_env() -> Self {
+        let backend = env::var(BACKEND_VAR)
+            .ok()
+            .and_then(|raw| parse_backend(&raw).ok())
+            .unwrap_or(AuditBackend::None);
 
         let exclusions = env::var("HFS_AUDIT_EXCLUDE_PATHS")
             .ok()
@@ -131,10 +228,9 @@ impl AuditConfig {
             s3_bucket: env::var("HFS_AUDIT_S3_BUCKET").ok(),
             s3_prefix: env::var("HFS_AUDIT_S3_PREFIX").ok(),
             s3_region: env::var("HFS_AUDIT_S3_REGION").ok(),
-            s3_validate_buckets: env::var("HFS_AUDIT_S3_VALIDATE_BUCKETS").ok().map(|v| {
-                let normalized = v.trim().to_ascii_lowercase();
-                !(normalized == "false" || normalized == "0")
-            }),
+            s3_validate_buckets: env::var(S3_VALIDATE_BUCKETS_VAR)
+                .ok()
+                .and_then(|raw| parse_switch(S3_VALIDATE_BUCKETS_VAR, &raw).ok().flatten()),
             exclusions,
             source_observer: env::var("HFS_AUDIT_SOURCE_OBSERVER")
                 .unwrap_or_else(|_| "Device/hfs".to_string()),
@@ -379,6 +475,127 @@ mod tests {
         let config = AuditConfig::from_env();
         assert_eq!(config.queue.writers, QueueConfig::default().writers);
         assert_eq!(config.queue.overflow, OverflowPolicy::Block);
+        clear_audit_env();
+    }
+
+    fn lookup_in(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        move |name| {
+            vars.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    #[test]
+    fn unknown_backend_is_an_error_naming_variable_and_value() {
+        let errors =
+            AuditConfig::env_value_errors_with(lookup_in(&[("HFS_AUDIT_BACKEND", "fille")]));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("HFS_AUDIT_BACKEND"), "{errors:?}");
+        assert!(errors[0].contains("fille"), "{errors:?}");
+    }
+
+    #[test]
+    fn every_documented_backend_and_alias_is_accepted() {
+        for (raw, backend) in [
+            ("none", AuditBackend::None),
+            ("", AuditBackend::None),
+            ("File", AuditBackend::File),
+            (" database ", AuditBackend::Database),
+            ("db", AuditBackend::Database),
+            ("CLOUDWATCH", AuditBackend::CloudWatch),
+            ("cloudwatch-logs", AuditBackend::CloudWatch),
+            ("cwl", AuditBackend::CloudWatch),
+        ] {
+            assert_eq!(parse_backend(raw), Ok(backend), "{raw:?}");
+            assert!(
+                AuditConfig::env_value_errors_with(lookup_in(&[("HFS_AUDIT_BACKEND", raw)]))
+                    .is_empty(),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn s3_validate_buckets_accepts_only_on_off_values() {
+        for raw in ["true", "1", "YES", "on"] {
+            assert_eq!(
+                parse_switch("EXAMPLE_SWITCH", raw),
+                Ok(Some(true)),
+                "{raw:?}"
+            );
+        }
+        for raw in ["false", "0", "no", " Off "] {
+            assert_eq!(
+                parse_switch("EXAMPLE_SWITCH", raw),
+                Ok(Some(false)),
+                "{raw:?}"
+            );
+        }
+        assert_eq!(parse_switch("EXAMPLE_SWITCH", "  "), Ok(None));
+
+        let errors = AuditConfig::env_value_errors_with(lookup_in(&[(
+            "HFS_AUDIT_S3_VALIDATE_BUCKETS",
+            "nope",
+        )]));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("HFS_AUDIT_S3_VALIDATE_BUCKETS") && errors[0].contains("nope"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unparsable_queue_and_retry_settings_are_each_reported() {
+        let vars = [
+            ("HFS_AUDIT_QUEUE_CAPACITY", "lots"),
+            ("HFS_AUDIT_WRITERS", "many"),
+            ("HFS_AUDIT_OVERFLOW", "spill"),
+            ("HFS_AUDIT_WRITE_RETRIES", "-1"),
+        ];
+        let errors = AuditConfig::env_value_errors_with(lookup_in(&vars));
+        assert_eq!(errors.len(), vars.len(), "{errors:?}");
+        for (name, value) in vars {
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.starts_with(&format!("{name}=")) && error.contains(value)),
+                "{name} missing from {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_blank_and_unset_settings_report_nothing() {
+        assert!(AuditConfig::env_value_errors_with(lookup_in(&[])).is_empty());
+        let errors = AuditConfig::env_value_errors_with(lookup_in(&[
+            ("HFS_AUDIT_BACKEND", "file"),
+            ("HFS_AUDIT_S3_VALIDATE_BUCKETS", "off"),
+            ("HFS_AUDIT_QUEUE_CAPACITY", " 500 "),
+            ("HFS_AUDIT_WRITERS", ""),
+            ("HFS_AUDIT_OVERFLOW", "Drop"),
+            ("HFS_AUDIT_WRITE_RETRIES", "0"),
+        ]));
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn test_from_env_s3_validate_buckets_reads_no_as_off() {
+        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        clear_audit_env();
+        unsafe {
+            env::set_var("HFS_AUDIT_S3_VALIDATE_BUCKETS", "no");
+        }
+        assert_eq!(AuditConfig::from_env().s3_validate_buckets, Some(false));
+        unsafe {
+            env::set_var("HFS_AUDIT_S3_VALIDATE_BUCKETS", "nope");
+        }
+        assert_eq!(AuditConfig::from_env().s3_validate_buckets, None);
+        assert_eq!(AuditConfig::env_value_errors().len(), 1);
         clear_audit_env();
     }
 
