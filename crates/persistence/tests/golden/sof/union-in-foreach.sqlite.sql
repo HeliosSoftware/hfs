@@ -10,7 +10,7 @@ WHERE r.tenant_id = ?1
 UNION ALL
 SELECT
   r.id AS "id",
-  coalesce(json_extract(fe3.value, '$.name[0].family'), json_extract(fe3.value, '$.name.family')) AS "value"
+  json_extract(fe3.value, '$.name.family') AS "value"
 FROM resources r
 JOIN json_each(CAST(r.data AS TEXT), '$.contact') fe3 ON 1=1
 WHERE r.tenant_id = ?1

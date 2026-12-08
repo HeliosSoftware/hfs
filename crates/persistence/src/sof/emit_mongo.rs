@@ -201,7 +201,7 @@ fn lower_source(
             // the element is absent.
             if let Some(idx) = flat_index {
                 let mut flattened = match source {
-                    SqlExpr::JsonPath { root, path } => lower_collection_agg(root, path, &ctx)?,
+                    SqlExpr::JsonPath { root, path, .. } => lower_collection_agg(root, path, &ctx)?,
                     _ => ensure_array(source_expr),
                 };
                 // `forEach: "x.where(crit)[N]"` / `.first()` indexes the
@@ -248,7 +248,7 @@ fn lower_source(
                 _ => 0,
             };
             let source_expr = match source {
-                SqlExpr::JsonPath { root, path } if field_steps > 1 => {
+                SqlExpr::JsonPath { root, path, .. } if field_steps > 1 => {
                     lower_collection_agg(root, path, &ctx)?
                 }
                 _ => source_expr,
@@ -564,7 +564,7 @@ fn ensure_array(v: Bson) -> Bson {
 /// iterates the whole collection. `build_plan` splits multi-segment paths into
 /// one unnest per field, so each source carries a single `Field`.
 fn lower_unnest_source(source: &SqlExpr, ctx: &Ctx) -> Result<Bson, SofError> {
-    let SqlExpr::JsonPath { root, path } = source else {
+    let SqlExpr::JsonPath { root, path, .. } = source else {
         return Err(uncompilable("forEach source must be a JSON path"));
     };
     let mut acc = root_ref(root, ctx)?;
@@ -705,7 +705,7 @@ fn coerce_number(expr: Bson) -> Bson {
 fn lower_expr(expr: &SqlExpr, ctx: &Ctx) -> Result<Bson, SofError> {
     match expr {
         SqlExpr::Lit(v) => Ok(literal_expr(v)),
-        SqlExpr::JsonPath { root, path } => lower_json_path(root, path, ctx),
+        SqlExpr::JsonPath { root, path, .. } => lower_json_path(root, path, ctx),
         // `getResourceKey()` on the resource: the SQL `id` column is the
         // document's `id`.
         SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
@@ -792,6 +792,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &Ctx) -> Result<Bson, SofError> {
             iter_alias,
             predicate,
             negate,
+            ..
         } => lower_where_exists(focus, iter_alias, predicate, *negate, ctx),
         SqlExpr::WhereScalar {
             focus,
@@ -888,7 +889,7 @@ fn lower_where_filter(
     ctx: &Ctx,
 ) -> Result<Bson, SofError> {
     let arr = match focus {
-        SqlExpr::JsonPath { root, path }
+        SqlExpr::JsonPath { root, path, .. }
             if flatten
                 && path
                     .0
@@ -1677,6 +1678,7 @@ mod tests {
                     .map(|f| PathStep::Field(f.to_string()))
                     .collect(),
             ),
+            first_is_array: None,
         }
     }
 

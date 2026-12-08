@@ -11,7 +11,7 @@ WHERE res.tenant_id = $1
 UNION ALL
 SELECT
   res.id AS "id",
-  coalesce(fe3.value#>>'{name,0,family}', fe3.value#>>'{name,family}') AS "value"
+  fe3.value#>>'{name,family}' AS "value"
 FROM resources res
 CROSS JOIN LATERAL jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)
 JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(r.data->'contact') = 'array' THEN r.data->'contact' WHEN jsonb_typeof(r.data->'contact') IS NOT NULL THEN jsonb_build_array(r.data->'contact') ELSE '[]'::jsonb END)) WITH ORDINALITY AS fe3(value, ordinality) ON TRUE

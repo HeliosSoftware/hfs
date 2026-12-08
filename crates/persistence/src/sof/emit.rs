@@ -249,10 +249,14 @@ fn needs_pg_detoast_fence(project_cols: &[Column], body: &PlanNode) -> bool {
 fn count_root_data_reads(expr: &SqlExpr) -> usize {
     match expr {
         SqlExpr::Lit(_) | SqlExpr::Param(_) | SqlExpr::ColRef(_) | SqlExpr::RowIndex(_) => 0,
-        SqlExpr::JsonPath { root, path } => {
+        SqlExpr::JsonPath {
+            root,
+            path,
+            first_is_array,
+        } => {
             if root != "r.data" {
                 0
-            } else if json_path_emits_coalesce(path) {
+            } else if json_path_emits_coalesce(path, *first_is_array) {
                 2
             } else {
                 1
@@ -343,7 +347,10 @@ fn count_root_data_reads(expr: &SqlExpr) -> usize {
 
 /// True when [`lower_json_path_with`] emits a `coalesce(<array-first>, <plain>)`
 /// pair for `path`, reading its JSON root twice.
-fn json_path_emits_coalesce(path: &JsonPath) -> bool {
+fn json_path_emits_coalesce(path: &JsonPath, first_is_array: Option<bool>) -> bool {
+    if first_is_array == Some(false) {
+        return false;
+    }
     let field_count = path
         .0
         .iter()
@@ -661,6 +668,7 @@ fn emit_recurse_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<Emitted
         let src = SqlExpr::JsonPath {
             root: "r.data".to_string(),
             path: path.clone(),
+            first_is_array: None,
         };
         let branch = if is_sqlite {
             // SQLite carries a zero-padded `ord_path` of the element's `json_each`
@@ -838,6 +846,7 @@ fn build_step_branches(
             let src = SqlExpr::JsonPath {
                 root: prev_root.clone(),
                 path: super::ir::JsonPath(vec![PathStep::Field((*field).to_string())]),
+                first_is_array: None,
             };
             if is_sqlite {
                 from_parts.push(format!("{} {alias}", emit_sqlite_unnest_source(&src)?));
@@ -1284,6 +1293,7 @@ fn emit_recurse_general(
             let src = SqlExpr::JsonPath {
                 root: seed_root.clone(),
                 path: path.clone(),
+                first_is_array: None,
             };
             let branch = if is_sqlite {
                 format!(
@@ -1689,7 +1699,7 @@ fn push_lateral_unnest(
         // source is a simple JSON path off the resource document;
         // falls back to `json_each(<sql_expr>)` for anything richer.
         let array_sql = match source {
-            SqlExpr::JsonPath { root, path } if *array_source => {
+            SqlExpr::JsonPath { root, path, .. } if *array_source => {
                 sqlite_array_unnest_source(root, path)
             }
             _ => None,
@@ -1856,7 +1866,11 @@ fn lower_row_index(
 fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError> {
     match expr {
         SqlExpr::Lit(v) => lower_lit(v, ctx.dialect),
-        SqlExpr::JsonPath { root, path } => Ok(lower_json_path(root, path, ctx.dialect)),
+        SqlExpr::JsonPath {
+            root,
+            path,
+            first_is_array,
+        } => Ok(lower_json_path(root, path, *first_is_array, ctx.dialect)),
         SqlExpr::Param(n) => Ok(ctx.dialect.placeholder(*n)),
         SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
             Ok(ctx.resource_id_col.to_string())
@@ -2022,6 +2036,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                 let src = SqlExpr::JsonPath {
                     root: root.clone(),
                     path: super::ir::JsonPath(vec![PathStep::Field(field_steps[0].to_string())]),
+                    first_is_array: None,
                 };
                 let from = if lateral.is_empty() {
                     format!("{} ca0", emit_sqlite_unnest_source(&src)?)
@@ -2046,6 +2061,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
             let outer_src = SqlExpr::JsonPath {
                 root: root.clone(),
                 path: super::ir::JsonPath(vec![PathStep::Field(field_steps[0].to_string())]),
+                first_is_array: None,
             };
             let leaf_field = field_steps[field_steps.len() - 1];
             let middle_fields = &field_steps[1..field_steps.len() - 1];
@@ -2157,6 +2173,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                     let inner_src = SqlExpr::JsonPath {
                         root: format!("{outer_alias}.value"),
                         path: super::ir::JsonPath(vec![PathStep::Field(field.clone())]),
+                        first_is_array: None,
                     };
                     let unnest_inner = if ctx.dialect.lateral_keyword().is_empty() {
                         let src = emit_sqlite_unnest_source(&inner_src)?;
@@ -2221,7 +2238,21 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
             iter_alias,
             predicate,
             negate,
+            contains_pattern,
         } => {
+            if ctx.dialect.name() == "postgres"
+                && let Some((prefix_len, pattern)) = contains_pattern
+                && let Some(focus_jsonb) = emit_pg_jsonb_path_prefix(focus, *prefix_len)
+                && let Ok(pattern_json) = serde_json::to_string(pattern)
+            {
+                let lit = lower_string_literal(&pattern_json, ctx.dialect)?;
+                let expr = format!("COALESCE(({focus_jsonb}) @> {lit}::jsonb, false)");
+                return Ok(if *negate {
+                    format!("NOT ({expr})")
+                } else {
+                    expr
+                });
+            }
             let unnest = emit_where_exists_unnest(focus, iter_alias, ctx)?;
             let pred_sql = lower_expr(predicate, ctx)?;
             let kw = if *negate { "NOT EXISTS" } else { "EXISTS" };
@@ -2273,12 +2304,17 @@ fn project_column(
     }
     if col.decode == ColumnDecode::Auto
         && col.ty == SqlType::Text
-        && let SqlExpr::JsonPath { root, path } = &col.expr
+        && let SqlExpr::JsonPath {
+            root,
+            path,
+            first_is_array,
+        } = &col.expr
         && !path.is_empty()
     {
-        let repr = lower_json_path_with(root, path, ctx.dialect, |d, base, segs| {
-            d.json_path_repr(base, segs)
-        });
+        let repr =
+            lower_json_path_with(root, path, *first_is_array, ctx.dialect, |d, base, segs| {
+                d.json_path_repr(base, segs)
+            });
         return Ok((repr, ColumnDecode::Json));
     }
     let expr_sql = lower_expr(&col.expr, ctx)?;
@@ -2376,8 +2412,13 @@ fn lower_lit(v: &LitValue, dialect: &dyn Dialect) -> Result<String, SofError> {
     })
 }
 
-fn lower_json_path(root: &str, path: &JsonPath, dialect: &dyn Dialect) -> String {
-    lower_json_path_with(root, path, dialect, |d, base, segs| {
+fn lower_json_path(
+    root: &str,
+    path: &JsonPath,
+    first_is_array: Option<bool>,
+    dialect: &dyn Dialect,
+) -> String {
+    lower_json_path_with(root, path, first_is_array, dialect, |d, base, segs| {
         d.json_path_text(base, segs)
     })
 }
@@ -2388,6 +2429,7 @@ fn lower_json_path(root: &str, path: &JsonPath, dialect: &dyn Dialect) -> String
 fn lower_json_path_with(
     root: &str,
     path: &JsonPath,
+    first_is_array: Option<bool>,
     dialect: &dyn Dialect,
     access: impl Fn(&dyn Dialect, &str, &[&str]) -> String,
 ) -> String {
@@ -2464,8 +2506,9 @@ fn lower_json_path_with(
 
     // Multi-Field paths (no explicit Index) get an `array-first → plain`
     // coalesce — `[0]` is inserted after the first Field so that paths like
-    // `name.family` or `link.other.reference` traverse arrays of objects.
-    if field_count >= 2 && !already_indexed {
+    // `name.family` or `link.other.reference` traverse arrays of objects —
+    // unless the FHIR schema proves the first field is a non-array singleton.
+    if field_count >= 2 && !already_indexed && first_is_array != Some(false) {
         let array_segs: Vec<String> = path
             .0
             .iter()
@@ -2713,7 +2756,7 @@ fn emit_where_exists_unnest(
             ))
         }
     };
-    if let SqlExpr::JsonPath { root, path } = focus {
+    if let SqlExpr::JsonPath { root, path, .. } = focus {
         let segments = super::compile_view::split_path_into_segments(path);
         let fields = path
             .0
@@ -2733,6 +2776,7 @@ fn emit_where_exists_unnest(
                 let source = SqlExpr::JsonPath {
                     root: prev_root.clone(),
                     path: seg,
+                    first_is_array: None,
                 };
                 parts.push(one(&source, &alias)?);
                 prev_root = format!("{alias}.value");
@@ -2741,6 +2785,29 @@ fn emit_where_exists_unnest(
         }
     }
     Ok(format!("FROM {}", one(focus, iter_alias)?))
+}
+
+/// Emits a PostgreSQL JSONB navigation expression (`r.data->'a'` or
+/// `r.data#>'{a,b}'`) for the leading `prefix_len` plain-field steps of `focus`.
+fn emit_pg_jsonb_path_prefix(focus: &SqlExpr, prefix_len: usize) -> Option<String> {
+    let SqlExpr::JsonPath { root, path, .. } = focus else {
+        return None;
+    };
+    if prefix_len == 0 || prefix_len > path.0.len() {
+        return None;
+    }
+    let segments: Vec<&str> = path.0[..prefix_len]
+        .iter()
+        .map(|s| match s {
+            PathStep::Field(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if segments.len() == 1 {
+        Some(format!("{root}->{}", pg_key_literal(segments[0])))
+    } else {
+        Some(format!("{root}#>{}", pg_path_array_literal(&segments)))
+    }
 }
 
 /// Two-argument `json_each(<root>, '$.field')` over a field the schema says is
@@ -2771,12 +2838,13 @@ fn emit_sqlite_unnest_source(source: &SqlExpr) -> Result<String, SofError> {
             id_fallback = SqlExpr::JsonPath {
                 root: "r.data".to_string(),
                 path: JsonPath(vec![PathStep::Field("id".to_string())]),
+                first_is_array: Some(false),
             };
             &id_fallback
         }
         other => other,
     };
-    if let SqlExpr::JsonPath { root, path } = source {
+    if let SqlExpr::JsonPath { root, path, .. } = source {
         let segments_owned: Vec<String> = path
             .0
             .iter()
@@ -2847,12 +2915,13 @@ fn emit_pg_unnest_source_with_id(
             id_fallback = SqlExpr::JsonPath {
                 root: "r.data".to_string(),
                 path: JsonPath(vec![PathStep::Field("id".to_string())]),
+                first_is_array: Some(false),
             };
             &id_fallback
         }
         other => other,
     };
-    let raw = if let SqlExpr::JsonPath { root, path } = source {
+    let raw = if let SqlExpr::JsonPath { root, path, .. } = source {
         let segments: Vec<String> = path
             .0
             .iter()
@@ -3178,6 +3247,7 @@ mod tests {
         SqlExpr::JsonPath {
             root: root.to_string(),
             path: JsonPath(steps),
+            first_is_array: None,
         }
     }
 
@@ -3926,6 +3996,7 @@ mod tests {
                         iter_alias: "w0".to_string(),
                         predicate: Box::new(json_path("w0.value", vec![n()])),
                         negate: false,
+                        contains_pattern: None,
                     }),
                     json_path("r.data", vec![]),
                 ),
@@ -4002,6 +4073,7 @@ mod tests {
                         iter_alias: "w0".to_string(),
                         predicate: Box::new(binop(BinOp::Eq, url(), lit(value))),
                         negate: false,
+                        contains_pattern: None,
                     }),
                     id(),
                 ),
@@ -4333,6 +4405,7 @@ mod tests {
             iter_alias: "w1".to_string(),
             predicate: Box::new(SqlExpr::Lit(LitValue::Bool(true))),
             negate: false,
+            contains_pattern: None,
         };
         let join = SqlExpr::JoinAggregate {
             outer_focus: Box::new(invalid_focus.clone()),
@@ -4465,6 +4538,7 @@ mod tests {
                     lit("8480-6"),
                 )),
                 negate: false,
+                contains_pattern: None,
             }),
             json_path("r.data", vec![field("id")]),
         )

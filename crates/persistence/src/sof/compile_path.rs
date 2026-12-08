@@ -401,14 +401,18 @@ fn lower_root_invocation(inv: &Invocation, env: &mut CompileEnv) -> Result<SqlEx
             if name == "id" && env.root_alias == RESOURCE_ROOT {
                 return Ok(SqlExpr::ColRef(RESOURCE_ID_COLUMN.to_string()));
             }
+            let path = JsonPath(vec![PathStep::Field(name.clone())]);
+            let first_is_array = resolve_first_is_array(&env.root_alias, &path, env);
             Ok(SqlExpr::JsonPath {
                 root: env.root_alias.clone(),
-                path: JsonPath(vec![PathStep::Field(name.clone())]),
+                path,
+                first_is_array,
             })
         }
         Invocation::This => Ok(SqlExpr::JsonPath {
             root: env.root_alias.clone(),
             path: JsonPath::new(),
+            first_is_array: None,
         }),
         // `exists(crit)` against the current (single-element) focus is
         // `where(crit).exists()`, i.e. the criterion itself.
@@ -422,6 +426,7 @@ fn lower_root_invocation(inv: &Invocation, env: &mut CompileEnv) -> Result<SqlEx
                 &SqlExpr::JsonPath {
                     root: env.root_alias.clone(),
                     path: JsonPath::new(),
+                    first_is_array: None,
                 },
                 name,
                 args,
@@ -609,6 +614,7 @@ fn build_where_scalar_at_root(
     let mut focus = SqlExpr::JsonPath {
         root: env.root_alias.clone(),
         path: super::ir::JsonPath::new(),
+        first_is_array: None,
     };
     if let Some(field) = sugar_field {
         focus = extend_path(focus, PathStep::Field(field), env)?;
@@ -626,19 +632,46 @@ fn finish_where_scalar(
     let alias = format!("w{}", env.next_where_alias);
     env.next_where_alias += 1;
     let prev_root = env.root_alias.clone();
-    env.root_alias = format!("{alias}.value");
+    let iter_root = format!("{alias}.value");
+    let prev_focus_type = if let SqlExpr::JsonPath { root, path, .. } = &focus {
+        walk_fhir_type(root, path, env).map(|(ty, _)| {
+            (
+                iter_root.clone(),
+                env.focus_types.insert(iter_root.clone(), ty),
+            )
+        })
+    } else {
+        None
+    };
+    env.root_alias = iter_root;
+    let restore_env = |env: &mut CompileEnv,
+                       prev_root: String,
+                       prev_focus_type: Option<(String, Option<String>)>| {
+        env.root_alias = prev_root;
+        if let Some((k, old)) = prev_focus_type {
+            match old {
+                Some(v) => {
+                    env.focus_types.insert(k, v);
+                }
+                None => {
+                    env.focus_types.remove(&k);
+                }
+            }
+        }
+    };
     let predicate = if is_extension_sugar {
         // Build `url = <arg>` as a SqlExpr: lhs is `<alias>.value->>'url'`,
         // rhs is the lowered argument.
         let url_path = SqlExpr::JsonPath {
             root: env.root_alias.clone(),
             path: super::ir::JsonPath(vec![PathStep::Field("url".to_string())]),
+            first_is_array: Some(false),
         };
         let rhs = lower_expression(crit_or_url, env);
         let rhs_expr = match rhs {
             Ok(e) => e,
             Err(e) => {
-                env.root_alias = prev_root;
+                restore_env(env, prev_root, prev_focus_type);
                 return Err(e);
             }
         };
@@ -651,7 +684,7 @@ fn finish_where_scalar(
         match lower_expression(crit_or_url, env) {
             Ok(e) => e,
             Err(e) => {
-                env.root_alias = prev_root;
+                restore_env(env, prev_root, prev_focus_type);
                 return Err(e);
             }
         }
@@ -660,15 +693,23 @@ fn finish_where_scalar(
     let mut projection = SqlExpr::JsonPath {
         root: env.root_alias.clone(),
         path: super::ir::JsonPath::new(),
+        first_is_array: None,
     };
     for step in steps.into_iter().rev() {
-        projection = match step {
-            PostStep::Field(name) => extend_path(projection, PathStep::Field(name), env)?,
-            PostStep::Index(n) => extend_path(projection, PathStep::Index(n), env)?,
-            PostStep::OfType(t) => extend_path(projection, PathStep::OfType(t), env)?,
+        let next = match step {
+            PostStep::Field(name) => extend_path(projection, PathStep::Field(name), env),
+            PostStep::Index(n) => extend_path(projection, PathStep::Index(n), env),
+            PostStep::OfType(t) => extend_path(projection, PathStep::OfType(t), env),
+        };
+        projection = match next {
+            Ok(p) => p,
+            Err(e) => {
+                restore_env(env, prev_root, prev_focus_type);
+                return Err(e);
+            }
         };
     }
-    env.root_alias = prev_root;
+    restore_env(env, prev_root, prev_focus_type);
     Ok(SqlExpr::WhereScalar {
         focus: Box::new(focus),
         iter_alias: alias,
@@ -758,16 +799,234 @@ fn lower_where_exists(
     let alias = format!("w{}", env.next_where_alias);
     env.next_where_alias += 1;
     let prev_root = env.root_alias.clone();
-    env.root_alias = format!("{alias}.value");
+    let iter_root = format!("{alias}.value");
+    let prev_focus_type = if let SqlExpr::JsonPath { root, path, .. } = &focus {
+        walk_fhir_type(root, path, env).map(|(ty, _)| {
+            (
+                iter_root.clone(),
+                env.focus_types.insert(iter_root.clone(), ty),
+            )
+        })
+    } else {
+        None
+    };
+    env.root_alias = iter_root.clone();
     let predicate = lower_expression(crit, env);
     env.root_alias = prev_root;
+    if let Some((k, old)) = prev_focus_type {
+        match old {
+            Some(v) => {
+                env.focus_types.insert(k, v);
+            }
+            None => {
+                env.focus_types.remove(&k);
+            }
+        }
+    }
     let predicate = predicate?;
+    let contains_pattern = try_build_pg_contains_pattern(&focus, &iter_root, &predicate, env);
     Ok(SqlExpr::WhereExists {
         focus: Box::new(focus),
         iter_alias: alias,
         predicate: Box::new(predicate),
         negate,
+        contains_pattern,
     })
+}
+
+/// Returns `true` when `fhir_type` is always serialized as a JSON string in
+/// valid FHIR resources, so PostgreSQL JSONB `@>` string matching is
+/// equivalent to `->>` text comparison.
+fn is_json_string_fhir_type(fhir_type: &str) -> bool {
+    matches!(
+        fhir_type,
+        "string"
+            | "code"
+            | "uri"
+            | "url"
+            | "canonical"
+            | "id"
+            | "oid"
+            | "uuid"
+            | "markdown"
+            | "date"
+            | "dateTime"
+            | "instant"
+            | "time"
+            | "base64Binary"
+    )
+}
+
+struct SchemaArrayFocus {
+    first_array_idx: usize,
+    steps: Vec<(String, bool)>,
+    elem_type: String,
+}
+
+/// Resolves every `PathStep::Field` of `focus` through the FHIR schema and
+/// returns the step chain and leaf element type when `focus` is a plain-field
+/// `JsonPath` containing at least one schema-proven array step.
+fn schema_array_focus_steps(focus: &SqlExpr, env: &CompileEnv) -> Option<SchemaArrayFocus> {
+    let SqlExpr::JsonPath { root, path, .. } = focus else {
+        return None;
+    };
+    if path.0.is_empty() {
+        return None;
+    }
+    let mut current = focus_fhir_type(root, env)?;
+    let mut steps = Vec::with_capacity(path.0.len());
+    let mut first_array_idx = None;
+    for (idx, step) in path.0.iter().enumerate() {
+        let PathStep::Field(name) = step else {
+            return None;
+        };
+        let (ty, is_array) = super::lookup_field_type(env.fhir_version, &current, name)?;
+        if is_array && first_array_idx.is_none() {
+            first_array_idx = Some(idx);
+        }
+        steps.push((name.clone(), is_array));
+        current = ty.to_string();
+    }
+    let first_array_idx = first_array_idx?;
+    Some(SchemaArrayFocus {
+        first_array_idx,
+        steps,
+        elem_type: current,
+    })
+}
+
+/// Builds a schema-verified JSONB containment `(prefix_len, pattern)` for a
+/// `WhereExists` expression when sound:
+/// - `focus` is a plain-field `JsonPath` with at least one schema-proven array
+///   step (first at index `k`; `prefix_len = k + 1`);
+/// - `predicate` is a conjunction of `field = 'literal'` (on single non-array
+///   string-primitive fields of the leaf element type) and/or nested positive
+///   `WhereExists` expressions that themselves produced a containment pattern
+///   rooted on a single direct child array field of the leaf element.
+fn try_build_pg_contains_pattern(
+    focus: &SqlExpr,
+    iter_root: &str,
+    predicate: &SqlExpr,
+    env: &CompileEnv,
+) -> Option<(usize, serde_json::Value)> {
+    let SchemaArrayFocus {
+        first_array_idx,
+        steps,
+        elem_type,
+    } = schema_array_focus_steps(focus, env)?;
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(predicate, &mut conjuncts);
+    if conjuncts.is_empty() {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    for conj in conjuncts {
+        match conj {
+            SqlExpr::BinOp {
+                op: BinOp::Eq,
+                lhs,
+                rhs,
+            } => {
+                let (field_name, lit) = match (lhs.as_ref(), rhs.as_ref()) {
+                    (SqlExpr::JsonPath { root, path, .. }, SqlExpr::Lit(LitValue::Str(s)))
+                    | (SqlExpr::Lit(LitValue::Str(s)), SqlExpr::JsonPath { root, path, .. })
+                        if root == iter_root =>
+                    {
+                        let [PathStep::Field(field_name)] = path.0.as_slice() else {
+                            return None;
+                        };
+                        (field_name, s)
+                    }
+                    _ => return None,
+                };
+                if lit.contains('\0') {
+                    return None;
+                }
+                let (field_ty, is_array) =
+                    super::lookup_field_type(env.fhir_version, &elem_type, field_name)?;
+                if is_array || !is_json_string_fhir_type(field_ty) {
+                    return None;
+                }
+                if let Some(prev) = obj.get(field_name) {
+                    if prev.as_str() != Some(lit.as_str()) {
+                        return None;
+                    }
+                } else {
+                    obj.insert(field_name.clone(), serde_json::Value::String(lit.clone()));
+                }
+            }
+            SqlExpr::WhereExists {
+                focus: inner_focus,
+                negate: false,
+                contains_pattern: Some((1, inner_arr)),
+                ..
+            } => {
+                let SqlExpr::JsonPath { root, path, .. } = inner_focus.as_ref() else {
+                    return None;
+                };
+                if root != iter_root {
+                    return None;
+                }
+                let [PathStep::Field(sub_field)] = path.0.as_slice() else {
+                    return None;
+                };
+                if obj.contains_key(sub_field) {
+                    return None;
+                }
+                obj.insert(sub_field.clone(), inner_arr.clone());
+            }
+            _ => return None,
+        }
+    }
+    if obj.is_empty() {
+        return None;
+    }
+    // Wrap from the leaf step back up to `first_array_idx` so every step from
+    // `first_array_idx` onward is encoded inside the JSONB containment literal.
+    let mut cur = serde_json::Value::Object(obj);
+    for idx in (first_array_idx..steps.len()).rev() {
+        let (ref name, is_array) = steps[idx];
+        if is_array {
+            cur = serde_json::Value::Array(vec![cur]);
+        }
+        if idx > first_array_idx {
+            let mut wrapper = serde_json::Map::new();
+            wrapper.insert(name.clone(), cur);
+            cur = serde_json::Value::Object(wrapper);
+        }
+    }
+    Some((first_array_idx + 1, cur))
+}
+
+fn collect_and_conjuncts<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
+    if let SqlExpr::BinOp {
+        op: BinOp::And,
+        lhs,
+        rhs,
+    } = expr
+    {
+        collect_and_conjuncts(lhs, out);
+        collect_and_conjuncts(rhs, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Resolves whether the first `PathStep::Field` of `path` relative to `root`
+/// is repeating in the FHIR schema (`Some(true)` = array, `Some(false)` =
+/// singleton, `None` = unknown focus type or unresolved field).
+pub(super) fn resolve_first_is_array(
+    root: &str,
+    path: &JsonPath,
+    env: &CompileEnv,
+) -> Option<bool> {
+    let start_type = focus_fhir_type(root, env)?;
+    let first_field = path.0.iter().find_map(|s| match s {
+        PathStep::Field(name) => Some(name.as_str()),
+        _ => None,
+    })?;
+    super::lookup_field_type(env.fhir_version, &start_type, first_field)
+        .map(|(_, is_array)| is_array)
 }
 
 fn lower_indexer(
@@ -831,13 +1090,18 @@ fn extend_path(base: SqlExpr, step: PathStep, env: &CompileEnv) -> Result<SqlExp
         check_plain_identifier(name, "member name")?;
     }
     match base {
-        SqlExpr::JsonPath { root, mut path } => {
+        SqlExpr::JsonPath {
+            root,
+            mut path,
+            first_is_array,
+        } => {
             if root == RESOURCE_ROOT
                 && path.0.is_empty()
                 && matches!(&step, PathStep::Field(f) if f == "id")
             {
                 return Ok(SqlExpr::ColRef(RESOURCE_ID_COLUMN.to_string()));
             }
+            let mut next_first_is_array = first_is_array;
             if let PathStep::OfType(type_name) = &step
                 && let Some(PathStep::Field(prev)) = path.0.last()
             {
@@ -845,11 +1109,26 @@ fn extend_path(base: SqlExpr, step: PathStep, env: &CompileEnv) -> Result<SqlExp
                 if polymorphic_variant_exists(&root, &path, &variant, env) {
                     let last = path.0.len() - 1;
                     path.0[last] = PathStep::Field(variant);
-                    return Ok(SqlExpr::JsonPath { root, path });
+                    if last == 0 {
+                        next_first_is_array = resolve_first_is_array(&root, &path, env);
+                    }
+                    return Ok(SqlExpr::JsonPath {
+                        root,
+                        path,
+                        first_is_array: next_first_is_array,
+                    });
                 }
             }
+            let was_empty = path.0.is_empty();
             path.push(step);
-            Ok(SqlExpr::JsonPath { root, path })
+            if was_empty {
+                next_first_is_array = resolve_first_is_array(&root, &path, env);
+            }
+            Ok(SqlExpr::JsonPath {
+                root,
+                path,
+                first_is_array: next_first_is_array,
+            })
         }
         // Further navigation off root `id` (e.g. `id[0]`, `id.ofType(id)`)
         // falls back to the JSON path so indexers and type filters keep working.
@@ -859,6 +1138,7 @@ fn extend_path(base: SqlExpr, step: PathStep, env: &CompileEnv) -> Result<SqlExp
             Ok(SqlExpr::JsonPath {
                 root: RESOURCE_ROOT.to_string(),
                 path,
+                first_is_array: Some(false),
             })
         }
         SqlExpr::WhereScalar {
@@ -1047,12 +1327,17 @@ fn lower_function_call(
             // emitter wraps multi-Field column paths with a `coalesce`
             // fallback to plain navigation, so common cases still work.
             match focus {
-                SqlExpr::JsonPath { root, path } => {
+                SqlExpr::JsonPath {
+                    root,
+                    path,
+                    first_is_array,
+                } => {
                     let mut new_path = path.clone();
                     new_path.push(PathStep::Index(0));
                     Ok(SqlExpr::JsonPath {
                         root: root.clone(),
                         path: new_path,
+                        first_is_array: *first_is_array,
                     })
                 }
                 _ => Ok(focus.clone()),
@@ -1086,7 +1371,7 @@ fn lower_function_call(
             // that is the `id` column, which storage keeps equal to the
             // document's `id` and which needs no JSON parse; elsewhere
             // navigate `id` off the focus.
-            if matches!(focus, SqlExpr::JsonPath { root, path } if root == RESOURCE_ROOT && path.0.is_empty())
+            if matches!(focus, SqlExpr::JsonPath { root, path, .. } if root == RESOURCE_ROOT && path.0.is_empty())
             {
                 return Ok(SqlExpr::ColRef(RESOURCE_ID_COLUMN.to_string()));
             }
@@ -1175,11 +1460,13 @@ fn lower_function_call(
             let url_path = SqlExpr::JsonPath {
                 root: env.root_alias.clone(),
                 path: super::ir::JsonPath(vec![PathStep::Field("url".to_string())]),
+                first_is_array: Some(false),
             };
             let url_arg = lower_expression(&args[0], env);
             let projection = SqlExpr::JsonPath {
                 root: env.root_alias.clone(),
                 path: super::ir::JsonPath::new(),
+                first_is_array: None,
             };
             env.root_alias = prev_root;
             let url_arg = url_arg?;

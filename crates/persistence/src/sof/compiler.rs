@@ -756,26 +756,131 @@ mod tests {
 
     #[test]
     fn test_pg_flat_dotted_path() {
-        let view = json!({
+        // `Observation.subject` is a schema-known 0..1 singleton: single
+        // traversal, no array-first `coalesce`, and single-read flat view
+        // skips the lateral detoast copy.
+        let singleton = json!({
             "resourceType": "ViewDefinition",
             "resource": "Observation",
             "status": "active",
             "select": [{"column": [{"path": "subject.reference", "name": "subject_ref"}]}]
         });
-        let q = compile_pg(view).unwrap();
-        // The compiler emits `coalesce(<array-first>, <plain>)` for two-Field
-        // paths so navigation through arrays (e.g. `name.family`) auto-picks
-        // the first element when the intermediate is array-shaped.
+        let q = compile_pg(singleton).unwrap();
         assert!(
-            q.sql.contains("coalesce(r.data#>>'{subject,0,reference}'"),
+            q.sql.contains("r.data#>>'{subject,reference}' AS \"subject_ref\""),
             "{}",
             q.sql
         );
+        assert!(!q.sql.contains("coalesce("), "{}", q.sql);
+        assert!(!q.sql.contains("LATERAL"), "{}", q.sql);
+
+        // `Patient.name` is repeating (0..*): keeps `coalesce(<array-first>, <plain>)`.
+        let repeating = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"path": "name.family", "name": "family"}]}]
+        });
+        let q = compile_pg(repeating).unwrap();
         assert!(
-            q.sql.contains("r.data#>>'{subject,reference}'"),
+            q.sql.contains("coalesce(r.data#>>'{name,0,family}'"),
             "{}",
             q.sql
         );
+        assert!(q.sql.contains("r.data#>>'{name,family}'"), "{}", q.sql);
+    }
+
+    #[test]
+    fn test_pg_where_exists_lowers_to_jsonb_containment_when_schema_proves_array() {
+        // Nested array-of-array (ServiceRequest.category[].coding[]):
+        let sr = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "ServiceRequest",
+            "status": "active",
+            "where": [{
+                "path": "category.where(coding.where(system = 'http://snomed.info/sct' and code = '108252007').exists()).exists()"
+            }],
+            "select": [{"column": [{"path": "id", "name": "id"}]}]
+        });
+        let q = compile_pg(sr.clone()).unwrap();
+        assert!(
+            q.sql.contains(
+                "COALESCE((r.data->'category') @> '[{\"coding\":[{\"system\":\"http://snomed.info/sct\",\"code\":\"108252007\"}]}]'::jsonb, false)"
+            ),
+            "{}",
+            q.sql
+        );
+        assert!(!q.sql.contains("EXISTS"), "{}", q.sql);
+        // SQLite keeps EXISTS.
+        let sq = compile(sr).unwrap();
+        assert!(sq.sql.contains("EXISTS"), "{}", sq.sql);
+
+        // Non-array intermediate -> array leaf (Observation.code.coding[]):
+        let obs = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{
+                "path": "code.coding.where(system = 'http://loinc.org' and code = '2947-0').empty()"
+            }],
+            "select": [{"column": [{"path": "id", "name": "id"}]}]
+        });
+        let q = compile_pg(obs).unwrap();
+        assert!(
+            q.sql.contains(
+                "NOT (COALESCE((r.data#>'{code,coding}') @> '[{\"system\":\"http://loinc.org\",\"code\":\"2947-0\"}]'::jsonb, false))"
+            ),
+            "{}",
+            q.sql
+        );
+
+        // Multi-step array-of-array (ServiceRequest.category.coding.where(...)):
+        let sr_flat = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "ServiceRequest",
+            "status": "active",
+            "where": [{
+                "path": "category.coding.where(system = 'http://snomed.info/sct' and code = '108252007').exists()"
+            }],
+            "select": [{"column": [{"path": "id", "name": "id"}]}]
+        });
+        let q = compile_pg(sr_flat).unwrap();
+        assert!(
+            q.sql.contains(
+                "COALESCE((r.data->'category') @> '[{\"coding\":[{\"system\":\"http://snomed.info/sct\",\"code\":\"108252007\"}]}]'::jsonb, false)"
+            ),
+            "{}",
+            q.sql
+        );
+
+        // Multi-step array -> singleton -> array (Observation.component.code.coding):
+        let comp = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "component.code.coding.where(code = '8480-6').exists()"}],
+            "select": [{"column": [{"path": "id", "name": "id"}]}]
+        });
+        let q = compile_pg(comp).unwrap();
+        assert!(
+            q.sql.contains(
+                "COALESCE((r.data->'component') @> '[{\"code\":{\"coding\":[{\"code\":\"8480-6\"}]}}]'::jsonb, false)"
+            ),
+            "{}",
+            q.sql
+        );
+
+        // Non-conjunctive predicate (OR / !=) must keep EXISTS:
+        let non_conj = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "where": [{"path": "contact.telecom.exists(system = 'phone' or value = '555')"}],
+            "select": [{"column": [{"path": "id", "name": "id"}]}]
+        });
+        let q = compile_pg(non_conj).unwrap();
+        assert!(q.sql.contains("EXISTS (SELECT 1"), "{}", q.sql);
+        assert!(!q.sql.contains("@>"), "{}", q.sql);
     }
 
     #[test]
@@ -1405,13 +1510,13 @@ mod tests {
             let extension = column_view(&format!("extension({lit}).value.ofType(string)"));
             // `iif` branches.
             let iif = column_view(&format!("iif(active, {lit}, {lit})"));
-            // A string on the left of the comparison, inside a `where(...)`.
-            let nested = where_view(&format!("name.where(use = {lit}).exists()"));
+            // A string inside a `where(...)` that stays EXISTS (`!=`).
+            let nested_neq = where_view(&format!("name.where(use != {lit}).exists()"));
             for (label, view) in [
                 ("join", join),
                 ("extension", extension),
                 ("iif", iif),
-                ("where()", nested),
+                ("where(!=)", nested_neq),
             ] {
                 let q = compile(view.clone()).unwrap();
                 assert!(
@@ -1422,6 +1527,25 @@ mod tests {
                 let q = compile_pg(view).unwrap();
                 assert!(q.sql.contains(pg), "postgres {label} {value:?}: {}", q.sql);
             }
+            // Equality inside a schema-proven array `where(...)` lowers to
+            // `@>` on PostgreSQL, with the serialized JSON pattern rendered
+            // through the dialect's string literal.
+            let nested_eq = where_view(&format!("name.where(use = {lit}).exists()"));
+            let q = compile(nested_eq.clone()).unwrap();
+            assert!(
+                q.sql.contains(sqlite),
+                "sqlite where(=) {value:?}: {}",
+                q.sql
+            );
+            let q = compile_pg(nested_eq).unwrap();
+            let expected_json = serde_json::json!([{"use": value}]).to_string();
+            let expected_pg_lit =
+                super::super::dialect::Dialect::string_literal(&super::super::dialect::PgDialect, &expected_json);
+            assert!(
+                q.sql.contains(&format!("@> {expected_pg_lit}::jsonb")),
+                "postgres where(=) {value:?}: {}",
+                q.sql
+            );
         }
     }
 

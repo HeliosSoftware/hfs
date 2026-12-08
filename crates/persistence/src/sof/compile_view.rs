@@ -577,6 +577,7 @@ fn read_clause_columns_and_iter(
                             inner: Box::new(SqlExpr::JsonPath {
                                 root: parent_focus.to_string(),
                                 path: super::ir::JsonPath(Vec::new()),
+                                first_is_array: None,
                             }),
                         }),
                     }]
@@ -670,6 +671,7 @@ fn read_clause_columns_and_iter(
                     source: SqlExpr::JsonPath {
                         root: parent_focus.to_string(),
                         path: chain_path,
+                        first_is_array: None,
                     },
                     out_alias: alias,
                     left_join: is_left_join,
@@ -707,6 +709,7 @@ fn read_clause_columns_and_iter(
                     SqlExpr::JsonPath {
                         root: parent_focus.to_string(),
                         path: chain_path.clone(),
+                        first_is_array: None,
                     }
                 };
                 vec![(Some(source), chain_path.0.clone())]
@@ -719,6 +722,7 @@ fn read_clause_columns_and_iter(
                 let source = prebuilt.unwrap_or_else(|| SqlExpr::JsonPath {
                     root: focus.clone(),
                     path: super::ir::JsonPath(seg_steps.clone()),
+                    first_is_array: None,
                 });
                 // Compile the trailing `where(crit)` filter against the LAST
                 // unnest's iteration alias, so `name.where(use=X)` filters the
@@ -853,7 +857,7 @@ fn read_columns(
         // (where(), join(), etc.) keeps its scalar form.
         let final_expr = if collection {
             match expr {
-                SqlExpr::JsonPath { root, path } => {
+                SqlExpr::JsonPath { root, path, .. } => {
                     // The aggregate is a JSON array; the element type lives in
                     // the Arrow schema. Casting the array to the element type
                     // would turn `[1,2]` into 0 (SQLite) or fail (PostgreSQL).
@@ -1020,7 +1024,7 @@ fn infer_decode(expr: &SqlExpr, env: &CompileEnv) -> ColumnDecode {
         SqlExpr::Lit(LitValue::Decimal(_)) => ColumnDecode::Decimal,
         // Indexed forEach columns wrap the per-element projection.
         SqlExpr::ScalarFromChain { projection, .. } => infer_decode(projection, env),
-        SqlExpr::JsonPath { root, path } => fhir_type_of_path(root, path, env)
+        SqlExpr::JsonPath { root, path, .. } => fhir_type_of_path(root, path, env)
             .map(|t| ColumnDecode::from_fhir_type(&t))
             .unwrap_or(ColumnDecode::Auto),
         SqlExpr::Alias { inner, .. } => infer_decode(inner, env),

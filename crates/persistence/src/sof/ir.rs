@@ -35,6 +35,12 @@ pub enum SqlExpr {
         root: String,
         /// Ordered navigation steps applied to `root`.
         path: JsonPath,
+        /// Schema-resolved cardinality of the first `PathStep::Field` off
+        /// `root` when known from FHIR StructureDefinitions: `Some(false)`
+        /// proves the first field is a singleton (not a JSON array), allowing
+        /// multi-field paths to emit a single JSON traversal instead of
+        /// `coalesce(<array-first>, <plain>)`.
+        first_is_array: Option<bool>,
     },
 
     /// Bound query parameter, 1-based.
@@ -153,6 +159,13 @@ pub enum SqlExpr {
         predicate: Box<SqlExpr>,
         /// Mirrors `where(crit).empty()` — negate the EXISTS.
         negate: bool,
+        /// Optional schema-verified JSON containment pattern for PostgreSQL
+        /// (`focus_prefix @> pattern::jsonb`): `(prefix_len, pattern)` where
+        /// `prefix_len` is the number of leading `focus` field steps to reach
+        /// the first schema-proven array element, and `pattern` wraps any
+        /// trailing steps plus the conjunction of string-primitive equalities
+        /// and nested containment checks.
+        contains_pattern: Option<(usize, serde_json::Value)>,
     },
 
     /// FHIRPath `<focus>.where(<crit>).<navigation>` collapsed to a scalar
