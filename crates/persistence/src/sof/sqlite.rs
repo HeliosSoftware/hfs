@@ -31,8 +31,8 @@ use helios_sof::sqlquery::engine::declared_columns;
 use helios_sof::sqlquery::{NativeDialect, QueryResult, SqlQueryError};
 
 use crate::core::sof_runner::{
-    BatchStream, NativeSqlQuery, PageBound, RowBatchSender, RowBatcher, RowStream, SofError,
-    SofRunner, ViewFilters, row_batch_channel, row_stream, watch_row_producer,
+    BatchStream, CohortSource, NativeSqlQuery, PageBound, RowBatchSender, RowBatcher, RowStream,
+    SofError, SofRunner, ViewFilters, row_batch_channel, row_stream, watch_row_producer,
 };
 use crate::tenant::TenantContext;
 
@@ -119,6 +119,10 @@ pub struct SqliteInDbRunner {
     /// `Some(budget)`: every view statement is interrupted once it has run
     /// for `budget` (see [`SofRunner::with_statement_timeout`]).
     statement_timeout: Option<Duration>,
+    /// True when search indexing is offloaded to an external backend (e.g.
+    /// `sqlite-elasticsearch` composite), so local `search_index` is empty
+    /// and cohort peeks must not run.
+    search_offloaded: bool,
 }
 
 impl SqliteInDbRunner {
@@ -130,6 +134,7 @@ impl SqliteInDbRunner {
             pool,
             fhir_version: FhirVersion::default_enabled(),
             statement_timeout: None,
+            search_offloaded: false,
         }
     }
 
@@ -137,6 +142,13 @@ impl SqliteInDbRunner {
     /// table when validating `collection: false` columns.
     pub fn with_fhir_version(mut self, version: FhirVersion) -> Self {
         self.fhir_version = version;
+        self
+    }
+
+    /// Marks whether search indexing is offloaded away from local SQLite
+    /// `search_index` (disables [`SofRunner::supports_cohort`]).
+    pub fn with_search_offloaded(mut self, offloaded: bool) -> Self {
+        self.search_offloaded = offloaded;
         self
     }
 }
@@ -154,11 +166,219 @@ impl SofRunner for SqliteInDbRunner {
             pool: self.pool.clone(),
             fhir_version: self.fhir_version,
             statement_timeout: Some(budget),
+            search_offloaded: self.search_offloaded,
         }))
     }
 
     fn supports_slices(&self) -> bool {
         true
+    }
+
+    fn supports_cohort(&self) -> bool {
+        !self.search_offloaded
+    }
+
+    async fn cohort_resource_ids(
+        &self,
+        tenant: &TenantContext,
+        fhir_version: FhirVersion,
+        resource_type: &str,
+        source: CohortSource<'_>,
+        cap: usize,
+    ) -> Result<Option<(Vec<String>, bool)>, SofError> {
+        if !self.supports_cohort() {
+            return Ok(None);
+        }
+        let budget = self.statement_timeout;
+        if budget.is_some_and(|b| b.is_zero()) {
+            return Err(SofError::Timeout(
+                "sqlite cohort_resource_ids time budget expired".to_string(),
+            ));
+        }
+
+        enum QueryPlan {
+            FirstK {
+                limit: usize,
+            },
+            PatientIds {
+                ids_json: String,
+                limit: usize,
+            },
+            Compartment {
+                params_json: String,
+                refs_json: String,
+                limit: usize,
+            },
+        }
+
+        let plan = match source {
+            CohortSource::FirstK(k) => QueryPlan::FirstK { limit: k.min(cap) },
+            CohortSource::Patients(patient_ids) => {
+                if resource_type == "Patient" {
+                    let mut bare: Vec<String> = patient_ids
+                        .iter()
+                        .map(|p| p.strip_prefix("Patient/").unwrap_or(p).to_string())
+                        .collect();
+                    bare.sort();
+                    bare.dedup();
+                    if bare.is_empty() {
+                        return Ok(Some((Vec::new(), false)));
+                    }
+                    let ids_json = serde_json::to_string(&bare).map_err(|e| {
+                        SofError::Backend(format!("encode cohort patient ids: {e}"))
+                    })?;
+                    QueryPlan::PatientIds {
+                        ids_json,
+                        limit: cap,
+                    }
+                } else {
+                    let params =
+                        helios_fhir::compartment_params(fhir_version, "Patient", resource_type);
+                    if params.is_empty() {
+                        return Ok(None);
+                    }
+                    let mut refs: Vec<String> = patient_ids
+                        .iter()
+                        .map(|p| {
+                            let bare = p.strip_prefix("Patient/").unwrap_or(p);
+                            format!("Patient/{bare}")
+                        })
+                        .collect();
+                    refs.sort();
+                    refs.dedup();
+                    if refs.is_empty() {
+                        return Ok(Some((Vec::new(), false)));
+                    }
+                    let params_json = serde_json::to_string(params).map_err(|e| {
+                        SofError::Backend(format!("encode compartment params: {e}"))
+                    })?;
+                    let refs_json = serde_json::to_string(&refs).map_err(|e| {
+                        SofError::Backend(format!("encode cohort patient refs: {e}"))
+                    })?;
+                    QueryPlan::Compartment {
+                        params_json,
+                        refs_json,
+                        limit: cap,
+                    }
+                }
+            }
+        };
+
+        let pool = self.pool.clone();
+        let tenant_id = tenant.tenant_id().to_string();
+        let resource_type = resource_type.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get().map_err(|e| {
+                SofError::Storage(format!("failed to acquire SQLite connection: {e}"))
+            })?;
+            let conn = WatchedConnection::new(conn, || false, budget);
+            let mut ids = Vec::new();
+            let limit = match plan {
+                QueryPlan::FirstK { limit } => {
+                    let probe = i64::try_from(limit)
+                        .unwrap_or(i64::MAX - 1)
+                        .min(i64::MAX - 1)
+                        + 1;
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id FROM resources \
+                             WHERE tenant_id = ?1 \
+                               AND resource_type = ?2 \
+                               AND is_deleted = 0 \
+                             ORDER BY id COLLATE BINARY \
+                             LIMIT ?3",
+                        )
+                        .map_err(|e| conn.statement_error("prepare cohort FirstK SQL", e))?;
+                    let mut rows = stmt
+                        .query(rusqlite::params![tenant_id, resource_type, probe])
+                        .map_err(|e| conn.statement_error("cohort FirstK query failed", e))?;
+                    while let Some(row) = rows
+                        .next()
+                        .map_err(|e| conn.statement_error("cohort FirstK row failed", e))?
+                    {
+                        ids.push(
+                            row.get::<_, String>(0)
+                                .map_err(|e| SofError::Backend(format!("decode cohort id: {e}")))?,
+                        );
+                    }
+                    limit
+                }
+                QueryPlan::PatientIds { ids_json, limit } => {
+                    let probe = i64::try_from(limit)
+                        .unwrap_or(i64::MAX - 1)
+                        .min(i64::MAX - 1)
+                        + 1;
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id FROM resources \
+                             WHERE tenant_id = ?1 \
+                               AND resource_type = 'Patient' \
+                               AND is_deleted = 0 \
+                               AND id IN (SELECT value FROM json_each(?2)) \
+                             ORDER BY id COLLATE BINARY \
+                             LIMIT ?3",
+                        )
+                        .map_err(|e| conn.statement_error("prepare cohort PatientIds SQL", e))?;
+                    let mut rows = stmt
+                        .query(rusqlite::params![tenant_id, ids_json, probe])
+                        .map_err(|e| conn.statement_error("cohort PatientIds query failed", e))?;
+                    while let Some(row) = rows
+                        .next()
+                        .map_err(|e| conn.statement_error("cohort PatientIds row failed", e))?
+                    {
+                        ids.push(row.get::<_, String>(0).map_err(|e| {
+                            SofError::Backend(format!("decode cohort patient id: {e}"))
+                        })?);
+                    }
+                    limit
+                }
+                QueryPlan::Compartment {
+                    params_json,
+                    refs_json,
+                    limit,
+                } => {
+                    let probe = i64::try_from(limit)
+                        .unwrap_or(i64::MAX - 1)
+                        .min(i64::MAX - 1)
+                        + 1;
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT DISTINCT resource_id FROM search_index \
+                             WHERE tenant_id = ?1 \
+                               AND resource_type = ?2 \
+                               AND param_name IN (SELECT value FROM json_each(?3)) \
+                               AND value_reference IS NOT NULL \
+                               AND value_reference IN (SELECT value FROM json_each(?4)) \
+                             ORDER BY resource_id COLLATE BINARY \
+                             LIMIT ?5",
+                        )
+                        .map_err(|e| conn.statement_error("prepare cohort compartment SQL", e))?;
+                    let mut rows = stmt
+                        .query(rusqlite::params![
+                            tenant_id,
+                            resource_type,
+                            params_json,
+                            refs_json,
+                            probe
+                        ])
+                        .map_err(|e| conn.statement_error("cohort compartment query failed", e))?;
+                    while let Some(row) = rows
+                        .next()
+                        .map_err(|e| conn.statement_error("cohort compartment row failed", e))?
+                    {
+                        ids.push(row.get::<_, String>(0).map_err(|e| {
+                            SofError::Backend(format!("decode cohort resource_id: {e}"))
+                        })?);
+                    }
+                    limit
+                }
+            };
+            let capped = ids.len() > limit;
+            ids.truncate(limit);
+            Ok(Some((ids, capped)))
+        })
+        .await
+        .map_err(|e| SofError::Backend(format!("sqlite cohort_resource_ids task failed: {e}")))?
     }
 
     async fn peek_page_bound(

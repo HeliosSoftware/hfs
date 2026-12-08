@@ -1967,6 +1967,28 @@ impl PostgresBackend {
             .await
     }
 
+    /// Runs `EXPLAIN (FORMAT JSON)` on the production cohort compartment ID
+    /// query with its bound parameters.
+    #[doc(hidden)]
+    pub async fn explain_cohort_resource_ids(
+        &self,
+        fhir_version: FhirVersion,
+        tenant: &crate::tenant::TenantContext,
+        resource_type: &str,
+        patient_ids: &[String],
+        cap: usize,
+    ) -> Result<serde_json::Value, crate::core::sof_runner::SofError> {
+        crate::sof::postgres::explain_cohort_resource_ids(
+            &self.pool,
+            fhir_version,
+            tenant,
+            resource_type,
+            patient_ids,
+            cap,
+        )
+        .await
+    }
+
     /// A point-in-time snapshot of the connection pool: the configured ceiling
     /// (`max_size`), the connections currently open (`size`), the open ones
     /// that are idle (`available`) and the callers parked waiting for one

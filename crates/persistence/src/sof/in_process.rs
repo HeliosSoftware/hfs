@@ -630,6 +630,14 @@ impl SofRunner for InProcessSofRunner {
         view_definition: Value,
         filters: ViewFilters,
     ) -> Result<RowStream, SofError> {
+        if let Some(ViewSlice::Ids(_)) = &filters.slice {
+            return Err(SofError::Uncompilable {
+                reason: format!(
+                    "the {} runner does not support cohort ID slices",
+                    self.runner_name
+                ),
+            });
+        }
         if filters.slice.is_some() && !self.scan.supports_slices() {
             return Err(SofError::Uncompilable {
                 reason: format!(
@@ -734,6 +742,14 @@ impl SofRunner for InProcessSofRunner {
                     })??,
                     None => fut.await?,
                 }
+            }
+            Some(ViewSlice::Ids(_)) => {
+                return Err(SofError::Uncompilable {
+                    reason: format!(
+                        "the {} runner does not support cohort ID slices",
+                        self.runner_name
+                    ),
+                });
             }
             None => {
                 let fut = self
@@ -2140,11 +2156,48 @@ mod tests {
             }),
             ..Default::default()
         };
-        let err = match runner.run_view(&tenant(), view, filters).await {
+        let err = match runner.run_view(&tenant(), view.clone(), filters).await {
             Err(e) => e,
             Ok(_) => panic!("in-process runner must reject slice filters"),
         };
         assert!(matches!(err, SofError::Uncompilable { .. }));
+
+        // Even a slice-capable in-process runner never supports cohort ID slices.
+        let sliced_runner = InProcessSofRunner::new(
+            SlicedStaticScan::of(vec![patient()]),
+            FhirVersion::R4,
+            "sliced-test",
+        );
+        assert!(sliced_runner.supports_slices());
+        assert!(!sliced_runner.supports_cohort());
+        assert_eq!(
+            sliced_runner
+                .cohort_resource_ids(
+                    &tenant(),
+                    FhirVersion::R4,
+                    "Patient",
+                    crate::core::sof_runner::CohortSource::FirstK(5),
+                    5,
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        let ids_err = match sliced_runner
+            .run_view(
+                &tenant(),
+                view,
+                ViewFilters {
+                    slice: Some(ViewSlice::Ids(Arc::from(["p1".to_string()]))),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("in-process runner must reject ViewSlice::Ids"),
+        };
+        assert!(matches!(ids_err, SofError::Uncompilable { .. }));
     }
 
     struct SlicedStaticScan {

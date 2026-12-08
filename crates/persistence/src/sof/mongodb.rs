@@ -32,8 +32,8 @@ use tracing::{debug, warn};
 use crate::backends::mongodb::backend::{MongoBackend, MongoBackendConfig, connect_client};
 use crate::backends::mongodb::schema::{RESOURCES_IDENTITY_INDEX, RESOURCES_LIVENESS_INDEX};
 use crate::core::sof_runner::{
-    PageBound, RowBatcher, RowStream, SofError, SofRunner, ViewFilters, ViewRow, ViewSlice,
-    row_batch_channel, row_stream, watch_row_producer,
+    CohortSource, PageBound, RowBatcher, RowStream, SofError, SofRunner, ViewFilters, ViewRow,
+    ViewSlice, row_batch_channel, row_stream, watch_row_producer,
 };
 use crate::tenant::TenantContext;
 
@@ -157,13 +157,19 @@ pub(crate) fn build_mongo_pipeline(
         }
     }
 
-    if let Some(ViewSlice::Range { after, through }) = &filters.slice {
-        let id_bounds = if after.is_empty() {
-            doc! { "$lte": through }
-        } else {
-            doc! { "$gt": after, "$lte": through }
-        };
-        stage0.insert("id", id_bounds);
+    match &filters.slice {
+        Some(ViewSlice::Range { after, through }) => {
+            let id_bounds = if after.is_empty() {
+                doc! { "$lte": through }
+            } else {
+                doc! { "$gt": after, "$lte": through }
+            };
+            stage0.insert("id", id_bounds);
+        }
+        Some(ViewSlice::Ids(ids)) => {
+            stage0.insert("id", doc! { "$in": ids.as_ref() });
+        }
+        None => {}
     }
 
     if let Some(since) = filters.since {
@@ -356,6 +362,19 @@ impl MongoInDbRunner {
             .database(&self.config.database_name)
             .collection(MongoBackend::RESOURCES_COLLECTION))
     }
+
+    /// Resolves the `search_index` collection, initialising the shared client
+    /// on first use.
+    async fn search_index(&self) -> Result<Collection<Document>, SofError> {
+        let client = self
+            .client
+            .get_or_try_init(|| connect_client(&self.config, self.topology_events.clone()))
+            .await
+            .map_err(|e| SofError::Storage(e.to_string()))?;
+        Ok(client
+            .database(&self.config.database_name)
+            .collection(MongoBackend::SEARCH_INDEX_COLLECTION))
+    }
 }
 
 #[async_trait::async_trait]
@@ -381,6 +400,212 @@ impl SofRunner for MongoInDbRunner {
 
     fn supports_slices(&self) -> bool {
         true
+    }
+
+    fn supports_cohort(&self) -> bool {
+        !self.config.search_offloaded
+    }
+
+    async fn cohort_resource_ids(
+        &self,
+        tenant: &TenantContext,
+        fhir_version: helios_fhir::FhirVersion,
+        resource_type: &str,
+        source: CohortSource<'_>,
+        cap: usize,
+    ) -> Result<Option<(Vec<String>, bool)>, SofError> {
+        if !self.supports_cohort() {
+            return Ok(None);
+        }
+        let deadline = self.statement_timeout.map(|b| Instant::now() + b);
+        match source {
+            CohortSource::FirstK(k) => {
+                let limit = k.min(cap);
+                let probe_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+                let collection = self.resources().await?;
+                let filter = doc! {
+                    "tenant_id": tenant.tenant_id().as_str(),
+                    "resource_type": resource_type,
+                    "is_deleted": false,
+                };
+                let mut hint_name = initial_slice_hint(false);
+                let mut cursor = loop {
+                    let mut op = collection
+                        .find(filter.clone())
+                        .sort(doc! { "id": 1 })
+                        .projection(doc! { "id": 1, "_id": 0 })
+                        .limit(probe_limit)
+                        .hint(Hint::Name(hint_name.to_owned()));
+                    if let Some(rem) = remaining_mongo_budget(deadline, "cohort FirstK")? {
+                        op = op.max_time(rem);
+                    }
+                    match op.await {
+                        Ok(c) => break c,
+                        Err(e)
+                            if hint_name == RESOURCES_LIVENESS_INDEX
+                                && is_mongo_hint_rejected(&e) =>
+                        {
+                            hint_name = RESOURCES_IDENTITY_INDEX;
+                        }
+                        Err(e) => return Err(pipeline_error("cohort FirstK", e)),
+                    }
+                };
+                let mut ids = Vec::with_capacity(limit.min(1024));
+                let mut capped = false;
+                while cursor
+                    .advance()
+                    .await
+                    .map_err(|e| pipeline_error("cohort FirstK cursor", e))?
+                {
+                    if ids.len() == limit {
+                        capped = true;
+                        break;
+                    }
+                    let doc = cursor
+                        .deserialize_current()
+                        .map_err(|e| SofError::Backend(format!("cohort FirstK decode: {e}")))?;
+                    let id = doc
+                        .get_str("id")
+                        .map_err(|e| SofError::Backend(format!("cohort FirstK missing id: {e}")))?;
+                    ids.push(id.to_owned());
+                }
+                Ok(Some((ids, capped)))
+            }
+            CohortSource::Patients(patient_ids) => {
+                if resource_type == "Patient" {
+                    let mut bare: Vec<String> = patient_ids
+                        .iter()
+                        .map(|p| p.strip_prefix("Patient/").unwrap_or(p).to_string())
+                        .collect();
+                    bare.sort();
+                    bare.dedup();
+                    if bare.is_empty() {
+                        return Ok(Some((Vec::new(), false)));
+                    }
+                    let probe_limit = i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX);
+                    let collection = self.resources().await?;
+                    let filter = doc! {
+                        "tenant_id": tenant.tenant_id().as_str(),
+                        "resource_type": "Patient",
+                        "is_deleted": false,
+                        "id": { "$in": bare },
+                    };
+                    let mut op = collection
+                        .find(filter)
+                        .sort(doc! { "id": 1 })
+                        .projection(doc! { "id": 1, "_id": 0 })
+                        .limit(probe_limit);
+                    if let Some(rem) = remaining_mongo_budget(deadline, "cohort PatientIds")? {
+                        op = op.max_time(rem);
+                    }
+                    let mut cursor = op
+                        .await
+                        .map_err(|e| pipeline_error("cohort PatientIds", e))?;
+                    let mut ids = Vec::with_capacity(cap.min(1024));
+                    let mut capped = false;
+                    while cursor
+                        .advance()
+                        .await
+                        .map_err(|e| pipeline_error("cohort PatientIds cursor", e))?
+                    {
+                        if ids.len() == cap {
+                            capped = true;
+                            break;
+                        }
+                        let doc = cursor.deserialize_current().map_err(|e| {
+                            SofError::Backend(format!("cohort PatientIds decode: {e}"))
+                        })?;
+                        let id = doc.get_str("id").map_err(|e| {
+                            SofError::Backend(format!("cohort PatientIds missing id: {e}"))
+                        })?;
+                        ids.push(id.to_owned());
+                    }
+                    Ok(Some((ids, capped)))
+                } else {
+                    let params =
+                        helios_fhir::compartment_params(fhir_version, "Patient", resource_type);
+                    if params.is_empty() {
+                        return Ok(None);
+                    }
+                    let mut refs: Vec<String> = patient_ids
+                        .iter()
+                        .map(|p| {
+                            let bare = p.strip_prefix("Patient/").unwrap_or(p);
+                            format!("Patient/{bare}")
+                        })
+                        .collect();
+                    refs.sort();
+                    refs.dedup();
+                    if refs.is_empty() {
+                        return Ok(Some((Vec::new(), false)));
+                    }
+                    let param_names: Vec<&str> = params.to_vec();
+                    let collection = self.search_index().await?;
+                    let filter = doc! {
+                        "tenant_id": tenant.tenant_id().as_str(),
+                        "resource_type": resource_type,
+                        "param_name": { "$in": param_names },
+                        "value_reference": { "$exists": true, "$in": refs },
+                    };
+                    const REF_INDEX_V2: &str = "idx_search_reference_v2";
+                    let mut use_hint = true;
+                    let mut cursor = loop {
+                        let mut op = collection
+                            .find(filter.clone())
+                            .projection(doc! { "resource_id": 1, "_id": 0 })
+                            .sort(doc! { "resource_id": 1 });
+                        if use_hint {
+                            op = op.hint(Hint::Name(REF_INDEX_V2.to_owned()));
+                        }
+                        if let Some(rem) = remaining_mongo_budget(deadline, "cohort_resource_ids")?
+                        {
+                            op = op.max_time(rem);
+                        }
+                        match op.await {
+                            Ok(c) => break c,
+                            Err(e) if use_hint && is_mongo_hint_rejected(&e) => {
+                                warn!(
+                                    error = %e,
+                                    hint = REF_INDEX_V2,
+                                    "Reference v2 index missing for cohort_resource_ids; retrying unhinted"
+                                );
+                                use_hint = false;
+                            }
+                            Err(e) => return Err(pipeline_error("cohort_resource_ids", e)),
+                        }
+                    };
+
+                    let mut ids = Vec::with_capacity(cap.min(1024));
+                    let mut last: Option<String> = None;
+                    let mut capped = false;
+                    while cursor
+                        .advance()
+                        .await
+                        .map_err(|e| pipeline_error("cohort_resource_ids cursor", e))?
+                    {
+                        let doc = cursor.deserialize_current().map_err(|e| {
+                            SofError::Backend(format!("cohort_resource_ids decode: {e}"))
+                        })?;
+                        let id = doc.get_str("resource_id").map_err(|e| {
+                            SofError::Backend(format!(
+                                "cohort_resource_ids missing resource_id: {e}"
+                            ))
+                        })?;
+                        if last.as_deref() == Some(id) {
+                            continue;
+                        }
+                        if ids.len() == cap {
+                            capped = true;
+                            break;
+                        }
+                        let owned = id.to_owned();
+                        last = Some(owned.clone());
+                        ids.push(owned);
+                    }
+                    Ok(Some((ids, capped)))
+                }
+            }
+        }
     }
 
     fn max_slice_page(&self, view_definition: &serde_json::Value) -> Option<usize> {
@@ -439,10 +664,14 @@ impl SofRunner for MongoInDbRunner {
             filters.fhir_version.unwrap_or(self.config.fhir_version),
         )?;
 
-        if let Some(ViewSlice::Range { after, through }) = &filters.slice
-            && (after == through || through.is_empty())
-        {
-            return Ok(Box::pin(futures::stream::empty()));
+        match &filters.slice {
+            Some(ViewSlice::Range { after, through }) if after == through || through.is_empty() => {
+                return Ok(Box::pin(futures::stream::empty()));
+            }
+            Some(ViewSlice::Ids(ids)) if ids.is_empty() => {
+                return Ok(Box::pin(futures::stream::empty()));
+            }
+            _ => {}
         }
 
         debug!(

@@ -58,6 +58,21 @@ pub enum ViewSlice {
         /// Inclusive upper-bound cursor.
         through: String,
     },
+    /// Explicit set of resource IDs to include (used by cohort peek).
+    /// An empty slice matches no resources while still compiling and
+    /// validating the ViewDefinition.
+    Ids(Arc<[String]>),
+}
+
+/// Source of the patient cohort for [`SofRunner::cohort_resource_ids`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CohortSource<'a> {
+    /// Select up to `k` live resource IDs of `resource_type` (typically
+    /// `"Patient"`) in bytewise ID order.
+    FirstK(usize),
+    /// Select live resource IDs of `resource_type` belonging to the
+    /// compartment of any of these patient IDs (bare IDs or `Patient/<id>`).
+    Patients(&'a [String]),
 }
 
 /// Result of [`SofRunner::peek_page_bound`]: the next page of up to `max`
@@ -739,6 +754,35 @@ pub trait SofRunner: Send + Sync {
                 self.runner_name()
             ),
         })
+    }
+
+    /// Whether this runner supports cohort peek slices (`ViewSlice::Ids` and
+    /// [`cohort_resource_ids`](Self::cohort_resource_ids)).
+    ///
+    /// Defaults to `false`. Enabled on SQLite, PostgreSQL, and MongoDB when
+    /// search indexing is local (`!search_offloaded`). Search-offloaded
+    /// composites and in-process/S3 runners report `false`.
+    fn supports_cohort(&self) -> bool {
+        false
+    }
+
+    /// Resolves up to `cap` live resource IDs of `resource_type` for a cohort
+    /// peek, returning `Ok(Some((ids, capped)))` where `capped` is `true` iff
+    /// more than `cap` matching resources exist, or `Ok(None)` when cohort is
+    /// unsupported or `resource_type` is not in the Patient compartment (for
+    /// [`CohortSource::Patients`]).
+    ///
+    /// Respects any budget installed via
+    /// [`with_statement_timeout`](Self::with_statement_timeout).
+    async fn cohort_resource_ids(
+        &self,
+        _tenant: &TenantContext,
+        _fhir_version: helios_fhir::FhirVersion,
+        _resource_type: &str,
+        _source: CohortSource<'_>,
+        _cap: usize,
+    ) -> Result<Option<(Vec<String>, bool)>, SofError> {
+        Ok(None)
     }
 }
 

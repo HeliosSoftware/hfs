@@ -124,11 +124,19 @@ impl SqlRunPlan {
             let after = push_param(&mut params, RuntimeParam::Text(String::new()));
             let through = push_param(&mut params, RuntimeParam::Text(String::new()));
             filter.id_range = Some((after, through));
-        } else if let Some(ViewSlice::Range { after, through }) = &filters.slice {
-            // Bind the real cursor bounds in the same trailing range slots.
-            let after_slot = push_param(&mut params, RuntimeParam::Text(after.clone()));
-            let through_slot = push_param(&mut params, RuntimeParam::Text(through.clone()));
-            filter.id_range = Some((after_slot, through_slot));
+        } else if let Some(slice) = &filters.slice {
+            match slice {
+                ViewSlice::Range { after, through } => {
+                    // Bind the real cursor bounds in the same trailing range slots.
+                    let after_slot = push_param(&mut params, RuntimeParam::Text(after.clone()));
+                    let through_slot = push_param(&mut params, RuntimeParam::Text(through.clone()));
+                    filter.id_range = Some((after_slot, through_slot));
+                }
+                ViewSlice::Ids(ids) => {
+                    let ids_slot = push_param(&mut params, RuntimeParam::TextList(ids.to_vec()));
+                    filter.ids = Some(ids_slot);
+                }
+            }
         }
         attach_resource_filter(&mut self.plan, &filter);
         let emitted = emit_plan(&self.plan, dialect_for(self.dialect).as_ref())?;
@@ -309,6 +317,7 @@ fn bind_resource_filter(
         fhir_version: stored_version,
         compartment,
         id_range: None,
+        ids: None,
     }
 }
 

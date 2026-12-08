@@ -231,6 +231,15 @@ fn resource_scan_predicate(filter: &ResourceFilter, dialect: &dyn Dialect, r: &s
             dialect.placeholder(through)
         ));
     }
+    if let Some(slot) = filter.ids {
+        let placeholder = dialect.placeholder(slot);
+        let id_match = if dialect.name() == "postgres" {
+            format!("{r}.id = ANY({placeholder}::text[])")
+        } else {
+            format!("{r}.id IN (SELECT value FROM json_each({placeholder}))")
+        };
+        predicate.push_str(&format!("\n  AND {id_match}"));
+    }
     if let Some(compartment) = &filter.compartment {
         let list_match = |expr: &str, slot| {
             let placeholder = dialect.placeholder(slot);
@@ -376,10 +385,11 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
     // Keep occurrences in the evaluator's declaration/chain order. Order
     // metadata belongs to each live join: indexed SQLite lowering can hoist
     // joins into a subquery and must remove their outer alias references too.
-    // A keyset page is ordered by id alone, the order its index serves.
+    // A keyset page or cohort ID slice is ordered by id alone, the order its
+    // index serves.
     let id_collation = id_collation(dialect);
     let mut order_parts = vec![format!("{r}.id COLLATE {id_collation}")];
-    if scan.filter.id_range.is_none() {
+    if scan.filter.id_range.is_none() && scan.filter.ids.is_none() {
         order_parts.insert(0, format!("{r}.last_updated"));
     }
     order_parts.extend(

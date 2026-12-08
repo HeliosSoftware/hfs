@@ -448,8 +448,11 @@ pub struct ResourceFilter {
     /// Resolved compartment membership, when requested.
     pub compartment: Option<CompartmentFilter>,
     /// Slots holding the exclusive lower and inclusive upper resource-id
-    /// bounds of one keyset page (export reads only).
+    /// bounds of one keyset page (export reads and prefix peek slices).
     pub id_range: Option<(usize, usize)>,
+    /// Slot holding an explicit list of resource IDs to include (cohort peek
+    /// slices), kept separate from `compartment`.
+    pub ids: Option<usize>,
 }
 
 /// Structural compartment predicate with preallocated parameter slots.

@@ -602,7 +602,9 @@ impl ResourceStorage for SqliteBackend {
         let fhir_version = self.config().fhir_version;
         tracing::info!(runner = "sqlite-indb", ?fhir_version, "Creating SofRunner");
         Some(std::sync::Arc::new(
-            SqliteInDbRunner::new(self.pool()).with_fhir_version(fhir_version),
+            SqliteInDbRunner::new(self.pool())
+                .with_fhir_version(fhir_version)
+                .with_search_offloaded(self.is_search_offloaded()),
         ))
     }
 
