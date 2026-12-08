@@ -932,9 +932,11 @@ pub struct BulkSubmitConfig {
     /// unknown, and ingests, learning each file's size as it opens it. Set
     /// with `HFS_BULK_SUBMIT_SIZING_TIMEOUT`.
     pub sizing_timeout_secs: u64,
-    /// Claims one manifest may use. A run that crashes the worker, hangs, or
-    /// loses its lease leaves the manifest to be claimed again; the claim past
-    /// this cap fails it instead. A graceful-shutdown release does not count.
+    /// Claims one manifest may use in a row without making progress. A run
+    /// that crashes the worker, hangs, or loses its lease leaves the manifest
+    /// to be claimed again; the claim past this cap fails it instead. A
+    /// graceful-shutdown release does not count, and a run that finishes an
+    /// input file or commits new entries starts the count over.
     /// Set with `HFS_BULK_SUBMIT_MAX_ATTEMPTS`.
     pub max_attempts: u32,
     /// Wall-clock budget, in seconds, for downloading one JWE-encrypted input

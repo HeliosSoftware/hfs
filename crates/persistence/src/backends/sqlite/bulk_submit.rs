@@ -1456,6 +1456,7 @@ impl BulkSubmitProvider for SqliteBackend {
                     )?,
                     None => EntryTally::beyond(&results, None),
                 };
+                let watermark_moved = options.file_url.is_some() && add.total > 0;
                 conn.prepare_cached(
                     "UPDATE bulk_manifests SET
                         total_entries = total_entries + ?1,
@@ -1464,7 +1465,8 @@ impl BulkSubmitProvider for SqliteBackend {
                         last_processed_line = last_processed_line + ?1,
                         bytes_processed = MAX(bytes_processed, ?8),
                         bytes_total = MAX(bytes_total, ?9),
-                        skipped_entries = skipped_entries + ?10
+                        skipped_entries = skipped_entries + ?10,
+                        attempts = CASE WHEN ?11 THEN 0 ELSE attempts END
                      WHERE tenant_id = ?4 AND submitter = ?5 AND submission_id = ?6 AND manifest_id = ?7",
                 )
                 .map_err(|e| internal_error(format!("prepare manifest counts update: {e}")))?
@@ -1478,7 +1480,8 @@ impl BulkSubmitProvider for SqliteBackend {
                     manifest_id,
                     consumed,
                     bytes_total,
-                    add.skipped
+                    add.skipped,
+                    watermark_moved
                 ])
                 .map_err(|e| internal_error(format!("Failed to update manifest counts: {}", e)))?;
 
@@ -2833,30 +2836,53 @@ impl SubmitWorkerStorage for SqliteBackend {
                 let lease = lease.clone();
                 let file_url = file_url.to_string();
                 move |conn: &rusqlite::Connection| {
-                    conn.execute(
-                        "INSERT INTO bulk_manifest_file_progress
-                            (tenant_id, submitter, submission_id, manifest_id, file_url,
-                             completed, updated_at)
-                         SELECT ?1, ?2, ?3, ?4, ?5, 1, ?6
-                         FROM bulk_manifests
-                         WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
-                           AND manifest_id = ?4 AND worker_id = ?7 AND fencing_token = ?8
-                         ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url)
-                         DO UPDATE SET completed = 1, updated_at = excluded.updated_at",
-                        params![
-                            lease.tenant.tenant_id().as_str(),
-                            lease.submission_id.submitter,
-                            lease.submission_id.submission_id,
-                            lease.manifest_id,
-                            file_url,
-                            Utc::now().to_rfc3339(),
-                            lease.worker_id.as_str(),
-                            lease.fencing_token as i64
-                        ],
-                    )
-                    .map_err(|e| {
-                        StorageError::Backend(classify_sqlite_error("record completed file", e))
-                    })
+                    let recorded = conn
+                        .execute(
+                            "INSERT INTO bulk_manifest_file_progress
+                                (tenant_id, submitter, submission_id, manifest_id, file_url,
+                                 completed, updated_at)
+                             SELECT ?1, ?2, ?3, ?4, ?5, 1, ?6
+                             FROM bulk_manifests
+                             WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
+                               AND manifest_id = ?4 AND worker_id = ?7 AND fencing_token = ?8
+                             ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url)
+                             DO UPDATE SET completed = 1, updated_at = excluded.updated_at",
+                            params![
+                                lease.tenant.tenant_id().as_str(),
+                                lease.submission_id.submitter,
+                                lease.submission_id.submission_id,
+                                lease.manifest_id,
+                                file_url,
+                                Utc::now().to_rfc3339(),
+                                lease.worker_id.as_str(),
+                                lease.fencing_token as i64
+                            ],
+                        )
+                        .map_err(|e| {
+                            StorageError::Backend(classify_sqlite_error("record completed file", e))
+                        })?;
+                    if recorded > 0 {
+                        conn.execute(
+                            "UPDATE bulk_manifests SET attempts = 0
+                             WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
+                               AND manifest_id = ?4 AND worker_id = ?5 AND fencing_token = ?6",
+                            params![
+                                lease.tenant.tenant_id().as_str(),
+                                lease.submission_id.submitter,
+                                lease.submission_id.submission_id,
+                                lease.manifest_id,
+                                lease.worker_id.as_str(),
+                                lease.fencing_token as i64
+                            ],
+                        )
+                        .map_err(|e| {
+                            StorageError::Backend(classify_sqlite_error(
+                                "refund manifest attempts",
+                                e,
+                            ))
+                        })?;
+                    }
+                    Ok::<usize, StorageError>(recorded)
                 }
             },
         )
