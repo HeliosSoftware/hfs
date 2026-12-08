@@ -9,6 +9,12 @@ pub struct SubscriptionConfig {
     /// New data events are shed when this queue is full.
     pub event_queue_capacity: usize,
 
+    /// Share of [`Self::event_queue_capacity`] one tenant's resource events
+    /// may occupy while they wait for evaluation, so that one tenant's write
+    /// volume cannot shed every other tenant's events. `None` is half the
+    /// queue. The effective share is kept between one and the queue capacity.
+    pub event_queue_capacity_per_tenant: Option<usize>,
+
     /// Global budget for queued and active event notifications, including
     /// notifications sleeping between retry attempts.
     pub max_pending_notifications: usize,
@@ -154,6 +160,7 @@ impl Default for SubscriptionConfig {
     fn default() -> Self {
         Self {
             event_queue_capacity: 1024,
+            event_queue_capacity_per_tenant: None,
             max_pending_notifications: 1024,
             per_subscription_queue_capacity: 32,
             max_pending_notifications_per_tenant: None,
@@ -255,6 +262,20 @@ impl SubscriptionConfig {
             self.per_subscription_queue_capacity,
             self.max_pending_notifications,
         ));
+        let ingress_share = match self.event_queue_capacity_per_tenant {
+            Some(share) if share == 0 || share > tokio::sync::Semaphore::MAX_PERMITS => {
+                tracing::warn!(
+                    setting = "event_queue_capacity_per_tenant",
+                    configured = share,
+                    "Invalid subscription dispatch limit; using half the event queue"
+                );
+                self.event_queue_capacity / 2
+            }
+            Some(share) => share,
+            None => self.event_queue_capacity / 2,
+        };
+        self.event_queue_capacity_per_tenant =
+            Some(ingress_share.clamp(1, self.event_queue_capacity));
         self
     }
 }
@@ -426,5 +447,28 @@ mod tests {
         assert_eq!(config.event_queue_capacity, 2);
         assert_eq!(config.dispatch_concurrency, 1);
         assert_eq!(config.handshake_concurrency, 1);
+    }
+
+    #[test]
+    fn tenant_ingress_share_defaults_to_half_and_stays_within_the_queue() {
+        let share = |capacity: usize, configured: Option<usize>| {
+            SubscriptionConfig {
+                event_queue_capacity: capacity,
+                event_queue_capacity_per_tenant: configured,
+                ..SubscriptionConfig::default()
+            }
+            .normalize_dispatch_limits()
+            .event_queue_capacity_per_tenant
+        };
+        assert_eq!(share(1024, None), Some(512));
+        assert_eq!(share(1, None), Some(1), "a share is never zero");
+        assert_eq!(share(8, Some(3)), Some(3));
+        assert_eq!(share(8, Some(8)), Some(8));
+        assert_eq!(share(8, Some(20)), Some(8), "clamped to the queue");
+        assert_eq!(share(8, Some(0)), Some(4), "invalid falls back to half");
+        assert_eq!(
+            share(8, Some(tokio::sync::Semaphore::MAX_PERMITS + 1)),
+            Some(4)
+        );
     }
 }
