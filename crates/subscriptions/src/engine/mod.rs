@@ -148,7 +148,8 @@ impl SubscriptionEngine {
         let rest_hook_channel = Arc::new(
             RestHookChannel::new().with_private_endpoints_allowed(config.allow_private_endpoints),
         );
-        let ws_manager = Arc::new(WebSocketManager::new());
+        let ws_manager =
+            Arc::new(WebSocketManager::new().with_max_queued_bytes(config.ws_max_queued_bytes));
         let ws_channel = Arc::new(WebSocketChannel::new(Arc::clone(&ws_manager)));
         let ws_token_manager = Arc::new(WsBindingTokenManager::new(config.ws_token_lifetime_secs));
         let email_channel = match &config.smtp {
