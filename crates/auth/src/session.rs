@@ -36,12 +36,22 @@ use sha2::{Digest, Sha256};
 use crate::config::redact_url;
 use crate::error::AuthError;
 
-/// Name of the cookie carrying the session id.
+/// Name of the cookie carrying the session id when the cookie is not
+/// `Secure` (plain-HTTP local development).
 pub const SESSION_COOKIE: &str = "hfs_session";
 
 /// Name of the short-lived cookie tying a browser to its pending login
-/// (the `state` + PKCE verifier waiting for the IdP to call back).
+/// (the `state` + PKCE verifier waiting for the IdP to call back) when the
+/// cookie is not `Secure`.
 pub const PENDING_COOKIE: &str = "hfs_login";
+
+/// Name of the session cookie when it is `Secure`. A browser accepts a
+/// `__Host-` cookie only from the host itself, over HTTPS, with `Path=/` and
+/// no `Domain`, so another host under the same parent domain cannot set one.
+pub const HOST_SESSION_COOKIE: &str = "__Host-hfs_session";
+
+/// Name of the pending-login cookie when it is `Secure`.
+pub const HOST_PENDING_COOKIE: &str = "__Host-hfs_login";
 
 /// How long a login may stay pending between the redirect to the IdP and the
 /// callback before it is discarded.
@@ -83,6 +93,31 @@ pub struct LoginConfig {
     /// Whether the session cookie is marked `Secure`. Off only for plain-HTTP
     /// local development.
     pub cookie_secure: bool,
+}
+
+impl LoginConfig {
+    /// The name the session cookie is set and read under:
+    /// [`HOST_SESSION_COOKIE`] when the cookie is `Secure`, else
+    /// [`SESSION_COOKIE`], since a browser rejects a `__Host-` cookie that is
+    /// not `Secure`.
+    pub fn session_cookie(&self) -> &'static str {
+        if self.cookie_secure {
+            HOST_SESSION_COOKIE
+        } else {
+            SESSION_COOKIE
+        }
+    }
+
+    /// The name the pending-login cookie is set and read under:
+    /// [`HOST_PENDING_COOKIE`] when the cookie is `Secure`, else
+    /// [`PENDING_COOKIE`].
+    pub fn pending_cookie(&self) -> &'static str {
+        if self.cookie_secure {
+            HOST_PENDING_COOKIE
+        } else {
+            PENDING_COOKIE
+        }
+    }
 }
 
 /// The identity a session was established for, from the ID token's claims.
@@ -1182,18 +1217,22 @@ async fn fetch_discovery(url: &str) -> Result<Value, AuthError> {
         })
 }
 
-/// The value of `cookie_name` in a request's `Cookie` header(s), if present.
+/// The value of `cookie_name` in a request's `Cookie` header(s), when the
+/// request carries exactly one cookie of that name. `None` when it carries
+/// none, and also when it carries more than one: which of them the server
+/// set cannot be told from the header.
 pub fn cookie_value(headers: &http::HeaderMap, cookie_name: &str) -> Option<String> {
-    headers
+    let mut values = headers
         .get_all(http::header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
-        .find_map(|pair| {
-            let pair = pair.trim();
-            let value = pair.strip_prefix(cookie_name)?.strip_prefix('=')?;
-            Some(value.to_string())
-        })
+        .filter_map(|pair| pair.trim().strip_prefix(cookie_name)?.strip_prefix('='));
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Some(value.to_string())
 }
 
 /// Whether the browser says this request is cross-site. Browsers send
@@ -1500,6 +1539,59 @@ mod tests {
             Some("abc123")
         );
         assert_eq!(cookie_value(&headers, PENDING_COOKIE), None);
+    }
+
+    #[test]
+    fn cookie_value_refuses_a_name_sent_twice() {
+        let mut one_header = http::HeaderMap::new();
+        one_header.insert(
+            http::header::COOKIE,
+            "hfs_session=planted; hfs_lang=es; hfs_session=real"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(cookie_value(&one_header, SESSION_COOKIE), None);
+
+        let mut two_headers = http::HeaderMap::new();
+        two_headers.append(http::header::COOKIE, "hfs_session=planted".parse().unwrap());
+        two_headers.append(http::header::COOKIE, "hfs_session=real".parse().unwrap());
+        assert_eq!(cookie_value(&two_headers, SESSION_COOKIE), None);
+
+        let mut same_value = http::HeaderMap::new();
+        same_value.insert(
+            http::header::COOKIE,
+            "hfs_session=real; hfs_session=real".parse().unwrap(),
+        );
+        assert_eq!(cookie_value(&same_value, SESSION_COOKIE), None);
+    }
+
+    #[test]
+    fn cookie_value_does_not_match_a_name_that_only_ends_alike() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::COOKIE,
+            "__Host-hfs_session=host; hfs_session=plain"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            cookie_value(&headers, SESSION_COOKIE).as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            cookie_value(&headers, HOST_SESSION_COOKIE).as_deref(),
+            Some("host")
+        );
+    }
+
+    #[test]
+    fn cookie_names_carry_the_host_prefix_only_when_secure() {
+        let mut config = config();
+        assert_eq!(config.session_cookie(), "__Host-hfs_session");
+        assert_eq!(config.pending_cookie(), "__Host-hfs_login");
+        config.cookie_secure = false;
+        assert_eq!(config.session_cookie(), "hfs_session");
+        assert_eq!(config.pending_cookie(), "hfs_login");
     }
 
     #[test]
