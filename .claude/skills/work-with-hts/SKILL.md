@@ -31,6 +31,7 @@ HTS_DATABASE_URL=./my-terminology.db HTS_SERVER_PORT=9090 cargo run --bin hts
 | `HTS_MAX_BODY_SIZE` | `10485760` | Max request body size in bytes, applied after decompression |
 | `HTS_ENABLE_CORS` | `true` | Enable CORS |
 | `HTS_CORS_ORIGINS` | `*` | Allowed CORS origins. A write (`POST /import`, resource create, update or delete, `$closure`) sent by a page on another origin is refused with `403` unless its origin is listed here explicitly; `*` lists none. Reads and non-browser clients are not affected |
+| `HTS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the HTS web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui/hts` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. |
 
 ## Bootstrap Directory Sync
 

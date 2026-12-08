@@ -1376,7 +1376,7 @@ impl BulkSubmitProvider for SqliteBackend {
                             "issue": [{
                                 "severity": "error",
                                 "code": "exception",
-                                "diagnostics": e.to_string()
+                                "diagnostics": e.client_text()
                             }]
                         }),
                     );

@@ -1443,6 +1443,10 @@ fn subscription_dispatch_config(
             "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES",
             &mut config.ws_max_queued_bytes,
         ),
+        (
+            "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS",
+            &mut config.ws_max_unbound_connections,
+        ),
     ] {
         *field = subscription_dispatch_limit(name, lookup(name).as_deref(), *field);
     }
@@ -1921,6 +1925,7 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY" => "2",
                         "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY" => "1",
+                        "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS" => "4",
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE" => "0",
                         "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => "4096",
@@ -1932,6 +1937,7 @@ mod subscription_dispatch_config_tests {
             },
         );
         assert_eq!(config.ws_max_queued_bytes, 4096);
+        assert_eq!(config.ws_max_unbound_connections, 4);
         let engine = helios_subscriptions::SubscriptionEngine::new(
             config,
             "https://example.org/fhir".into(),
@@ -1949,6 +1955,66 @@ mod subscription_dispatch_config_tests {
         assert_eq!(actual.dispatch_concurrency_per_tenant, 2);
         assert_eq!(actual.handshake_concurrency, 1);
         assert_eq!(engine.manager().max_subscriptions_per_tenant(), 5);
+    }
+
+    #[test]
+    fn dispatch_env_tenant_share_clamp_is_logged() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex, OnceLock};
+        #[derive(Clone)]
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+        impl Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        static PINS: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
+        PINS.get_or_init(|| {
+            [
+                tracing::Dispatch::new(tracing_subscriber::registry()),
+                tracing::Dispatch::new(tracing_subscriber::registry()),
+            ]
+        });
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&output);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Writer(Arc::clone(&captured)))
+            .finish();
+        let share = tracing::subscriber::with_default(subscriber, || {
+            let config = subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| {
+                    let value = match name {
+                        "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS" => "3",
+                        "HFS_SUBSCRIPTION_PER_SUBSCRIPTION_QUEUE_CAPACITY" => "9",
+                        "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
+                        _ => return None,
+                    };
+                    Some(value.to_string())
+                },
+            );
+            helios_subscriptions::SubscriptionEngine::new(config, "https://example.org/fhir".into())
+                .dispatch_snapshot()
+                .max_pending_notifications_per_tenant
+        });
+        assert_eq!(share, 3);
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let clamped = output
+            .lines()
+            .find(|line| line.contains("share is outside its range; clamping"))
+            .unwrap_or_else(|| panic!("no clamp warning in: {output}"));
+        assert!(clamped.contains("configured=2"), "{clamped}");
+        assert!(clamped.contains("effective=3"), "{clamped}");
+        assert!(
+            output.contains("tenants are not isolated from each other"),
+            "{output}"
+        );
     }
 
     #[test]
