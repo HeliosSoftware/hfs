@@ -8,12 +8,13 @@
 //! dependencies (`type=depends-on`, with a `label`), each either a leaf
 //! ViewDefinition or a SQLView Library whose own SQL may declare further
 //! dependencies — see [`super::graph`] for the two-phase resolver that walks
-//! this graph. This handler resolves the full graph, materializes it into a
-//! per-request in-memory SQLite database, binds the supplied
-//! `Library.parameter` values to the subject's SQL, runs it, truncates the
-//! result to a caller-supplied `_limit` (if any), and serializes the result
-//! in the requested `_format`. The request's `patient`, `group` and `_since`
-//! narrow every dependency view; `_limit` caps only the final rows.
+//! this graph. This handler resolves the full graph, runs the subject's SQL
+//! with `Library.parameter` bindings and the effective row cap
+//! `min(_limit, sof_sqlquery_max_rows)` (in the primary SQL database when
+//! available, or in a per-request in-memory SQLite database otherwise), and
+//! serializes the result in the requested `_format`. The request's `patient`,
+//! `group` and `_since` narrow every dependency view; `_limit` caps only the
+//! final rows.
 //!
 //! ## Output shape for flat formats
 //!
@@ -98,8 +99,8 @@ pub struct SqlQueryRunQuery {
 /// then its SQL runs against the resulting tables.
 ///
 /// `filters` carries the request's `patient`, `group` and `_since` and narrows
-/// every dependency ViewDefinition. `_limit` is not in it and still caps only
-/// the final rows (applied after SQL, unchanged).
+/// every dependency ViewDefinition. `_limit` is not in it and caps only the
+/// final rows (passed into execution as `ExecLimits::max_rows`).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_library_subject<S>(
     state: AppState<S>,
@@ -474,11 +475,20 @@ where
         })
         .map_err(sqlquery_err_to_rest)
     } else {
-        // Phase 2: materialize the plan and run the subject's own SQL, with the
-        // same row caps and timeout the pre-graph single-level code enforced.
+        // Phase 2: execute the plan with the effective row cap. SoF v2 PR #353
+        // treats `_limit` as a soft cap on the final result set (including over
+        // any in-query LIMIT), with body taking precedence over URL on conflict;
+        // pushing `min(_limit, sof_sqlquery_max_rows)` into `ExecLimits.max_rows`
+        // bounds native SQLite/PostgreSQL and embedded execution directly so they
+        // never compute or transfer rows past the caller's limit.
+        let max_rows = effective_max_rows(
+            params.limit,
+            query.limit,
+            state.config().sof_sqlquery_max_rows,
+        );
         let limits = super::graph::ExecLimits {
             max_source_rows_per_vd: state.config().sof_sqlquery_max_source_rows_per_vd,
-            max_rows: state.config().sof_sqlquery_max_rows,
+            max_rows,
             timeout_secs: state.config().sof_sqlquery_timeout_secs,
             bound_materialization: true,
             deadline: None,
@@ -497,18 +507,7 @@ where
             &materialized,
         )
         .await
-        .map(|(mut result, schemas_in_order)| {
-            // SoF v2 PR #353: apply caller-supplied `_limit` as a soft cap on the
-            // final result set, AFTER SQL evaluation (including any in-query LIMIT).
-            // Body wins over URL on conflict. Truncating to fewer rows than the cap
-            // is not an error per the PR's wording.
-            if let Some(cap) = params.limit.map(|n| n as usize).or(query.limit) {
-                if result.rows.len() > cap {
-                    result.rows.truncate(cap);
-                }
-            }
-            (result, schemas_in_order, None)
-        })
+        .map(|(result, schemas_in_order)| (result, schemas_in_order, None))
         .map_err(sqlquery_err_to_rest)
     };
     // `execute_plan_counting` took the engine by value, so its tables are
@@ -624,6 +623,20 @@ fn has_mixed_json_column_kinds(result: &QueryResult) -> bool {
         }
     }
     false
+}
+
+/// Computes the row cap passed into SQL Query execution: the caller's `_limit`
+/// (body wins over URL on conflict) capped at `server_cap`, or `server_cap`
+/// when `_limit` is omitted.
+fn effective_max_rows(
+    body_limit: Option<u32>,
+    query_limit: Option<usize>,
+    server_cap: usize,
+) -> usize {
+    body_limit
+        .map(|limit| limit as usize)
+        .or(query_limit)
+        .map_or(server_cap, |limit| limit.min(server_cap))
 }
 
 /// Resolves the output format. Precedence (SoF v2 PR #353): body `_format` >
@@ -1195,5 +1208,19 @@ mod tests {
         );
         let msg = select_only_rejection("WITH c AS (SELECT 1) DELETE FROM t");
         assert!(msg.starts_with("SQL parse error"), "{msg}");
+    }
+
+    #[test]
+    fn effective_max_rows_applies_body_over_url_and_caps_at_server_max() {
+        assert_eq!(effective_max_rows(None, None, 100_000), 100_000);
+        assert_eq!(effective_max_rows(Some(10), None, 100_000), 10);
+        assert_eq!(effective_max_rows(None, Some(10), 100_000), 10);
+        assert_eq!(effective_max_rows(Some(5), Some(20), 100_000), 5);
+        assert_eq!(effective_max_rows(Some(20), Some(5), 100_000), 20);
+        assert_eq!(effective_max_rows(Some(0), Some(5), 100_000), 0);
+        assert_eq!(effective_max_rows(None, Some(0), 100_000), 0);
+        assert_eq!(effective_max_rows(Some(100_001), None, 100_000), 100_000);
+        assert_eq!(effective_max_rows(None, Some(100_001), 100_000), 100_000);
+        assert_eq!(effective_max_rows(Some(50), None, 0), 0);
     }
 }

@@ -1896,4 +1896,268 @@ mod sof_sqlquery_tests {
         );
         assert!(response.text().contains("too_big"), "{}", response.text());
     }
+
+    /// Wraps a real `SofRunner` and records every `NativeSqlQuery::max_rows`
+    /// passed to `run_sql_query`, proving caller `_limit` is pushed into the
+    /// engine as `min(_limit, sof_sqlquery_max_rows)`.
+    struct RecordingMaxRowsRunner {
+        inner: Arc<dyn helios_persistence::core::sof_runner::SofRunner>,
+        seen_max_rows: std::sync::Mutex<Vec<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl helios_persistence::core::sof_runner::SofRunner for RecordingMaxRowsRunner {
+        async fn run_view(
+            &self,
+            tenant: &TenantContext,
+            view_definition: Value,
+            filters: helios_persistence::core::sof_runner::ViewFilters,
+        ) -> Result<
+            helios_persistence::core::sof_runner::RowStream,
+            helios_persistence::core::sof_runner::SofError,
+        > {
+            self.inner.run_view(tenant, view_definition, filters).await
+        }
+
+        fn runner_name(&self) -> &'static str {
+            self.inner.runner_name()
+        }
+
+        fn native_sql_dialect(&self) -> Option<helios_sof::NativeDialect> {
+            self.inner.native_sql_dialect()
+        }
+
+        async fn run_sql_query(
+            &self,
+            tenant: &TenantContext,
+            query: helios_persistence::core::sof_runner::NativeSqlQuery,
+        ) -> Result<helios_sof::QueryResult, helios_sof::sqlquery::SqlQueryError> {
+            self.seen_max_rows.lock().unwrap().push(query.max_rows);
+            self.inner.run_sql_query(tenant, query).await
+        }
+    }
+
+    /// `_limit` reaches the native runner as `min(_limit, sof_sqlquery_max_rows)`
+    /// for values below the cap, `0`, above the cap, omitted, and body-over-URL.
+    #[tokio::test]
+    async fn limit_reaches_native_runner_with_min_of_limit_and_server_cap() {
+        let backend = SqliteBackend::with_config(":memory:", Default::default())
+            .expect("failed to create SQLite backend");
+        backend.init_schema().expect("failed to init schema");
+        let backend = Arc::new(backend);
+        for i in 1..=5 {
+            seed_patient(&backend, &format!("p{i}"), &format!("Family{i}"), true).await;
+        }
+        let vd_url = seed_patient_view(&backend).await;
+
+        let recorder = Arc::new(RecordingMaxRowsRunner {
+            inner: backend.sof_runner().expect("SQLite SOF runner"),
+            seen_max_rows: std::sync::Mutex::new(Vec::new()),
+        });
+        let runner: Arc<dyn helios_persistence::core::sof_runner::SofRunner> = recorder.clone();
+        let mut config = ServerConfig::for_testing();
+        config.sof_sqlquery_max_rows = 3;
+        let state =
+            helios_rest::AppState::new(Arc::clone(&backend), config).with_sof_runner(runner);
+        let server =
+            TestServer::new(helios_rest::routing::fhir_routes::create_routes(state)).unwrap();
+
+        let lib = library_with_canonical_vd(
+            "SELECT patient_id, family FROM t ORDER BY patient_id",
+            &vd_url,
+            "t",
+            vec![],
+        );
+
+        // 1. Below cap (_limit=2, cap=3) -> runner gets 2, response has 2 rows.
+        let resp = post_library_run(
+            &server,
+            "/$sql-run",
+            lib.clone(),
+            vec![json!({"name": "_limit", "valueInteger": 2})],
+        )
+        .await;
+        resp.assert_status(StatusCode::OK);
+        let rows: Vec<Value> = resp.json();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["patient_id"], "p1");
+        assert_eq!(rows[1]["patient_id"], "p2");
+
+        // 2. Zero (_limit=0, cap=3) -> runner gets 0, response is 200 with 0 rows.
+        let resp = post_library_run(
+            &server,
+            "/$sql-run",
+            lib.clone(),
+            vec![json!({"name": "_limit", "valueInteger": 0})],
+        )
+        .await;
+        resp.assert_status(StatusCode::OK);
+        let rows: Vec<Value> = resp.json();
+        assert!(rows.is_empty());
+
+        // 3. Above cap (_limit=100001, cap=3) -> runner gets 3, response is 200 with 3 rows.
+        let resp = post_library_run(
+            &server,
+            "/$sql-run",
+            lib.clone(),
+            vec![json!({"name": "_limit", "valueInteger": 100_001})],
+        )
+        .await;
+        resp.assert_status(StatusCode::OK);
+        let rows: Vec<Value> = resp.json();
+        assert_eq!(rows.len(), 3);
+
+        // 4. Omitted _limit -> runner gets server cap (3).
+        let resp = post_library_run(&server, "/$sql-run", lib.clone(), vec![]).await;
+        resp.assert_status(StatusCode::OK);
+        let rows: Vec<Value> = resp.json();
+        assert_eq!(rows.len(), 3);
+
+        // 5. Body _limit wins over URL _limit (body=2, url=1 -> 2; body=0, url=2 -> 0).
+        let resp = post_library_run(
+            &server,
+            "/$sql-run?_limit=1",
+            lib.clone(),
+            vec![json!({"name": "_limit", "valueInteger": 2})],
+        )
+        .await;
+        resp.assert_status(StatusCode::OK);
+        assert_eq!(resp.json::<Vec<Value>>().len(), 2);
+
+        let resp = post_library_run(
+            &server,
+            "/$sql-run?_limit=2",
+            lib.clone(),
+            vec![json!({"name": "_limit", "valueInteger": 0})],
+        )
+        .await;
+        resp.assert_status(StatusCode::OK);
+        assert!(resp.json::<Vec<Value>>().is_empty());
+
+        // 6. URL _limit without body _limit (url=1 -> 1; url=100001 -> 3).
+        let resp = post_library_run(&server, "/$sql-run?_limit=1", lib.clone(), vec![]).await;
+        resp.assert_status(StatusCode::OK);
+        assert_eq!(resp.json::<Vec<Value>>().len(), 1);
+
+        let resp = post_library_run(&server, "/$sql-run?_limit=100001", lib, vec![]).await;
+        resp.assert_status(StatusCode::OK);
+        assert_eq!(resp.json::<Vec<Value>>().len(), 3);
+
+        assert_eq!(
+            *recorder.seen_max_rows.lock().unwrap(),
+            vec![2, 0, 3, 3, 2, 0, 1, 3]
+        );
+    }
+
+    /// `_limit=0` returns 200 with zero rows and preserves columns across formats.
+    #[tokio::test]
+    async fn limit_zero_preserves_columns_across_formats() {
+        let (server, backend) = create_test_server().await;
+        seed_patient(&backend, "p1", "Smith", true).await;
+        seed_patient(&backend, "p2", "Jones", false).await;
+        let vd_url = seed_patient_view(&backend).await;
+        let lib = library_with_canonical_vd(
+            "SELECT patient_id, family FROM t ORDER BY patient_id",
+            &vd_url,
+            "t",
+            vec![],
+        );
+
+        // CSV with header still emits the header row with the query's columns.
+        let csv_body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "_format", "valueCode": "csv"},
+                {"name": "subjectResource", "resource": lib},
+                {"name": "_limit", "valueInteger": 0}
+            ]
+        });
+        let csv_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/fhir+json"),
+            )
+            .json(&csv_body)
+            .await;
+        csv_resp.assert_status(StatusCode::OK);
+        let csv_text = csv_resp.text();
+        let csv_lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(csv_lines, vec!["patient_id,family"]);
+
+        // FHIR format returns an empty Parameters resource.
+        let fhir_body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "_format", "valueCode": "fhir"},
+                {"name": "subjectResource", "resource": lib},
+                {"name": "_limit", "valueInteger": 0}
+            ]
+        });
+        let fhir_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/fhir+json"),
+            )
+            .json(&fhir_body)
+            .await;
+        fhir_resp.assert_status(StatusCode::OK);
+        assert_eq!(
+            fhir_resp.json::<Value>(),
+            json!({"resourceType": "Parameters"})
+        );
+
+        // Parquet returns a valid 0-row Parquet file preserving both declared
+        // ViewDefinition column types and undeclared computed column types.
+        let parquet_lib = library_with_canonical_vd(
+            "SELECT patient_id, active, COUNT(*) AS n FROM t GROUP BY patient_id, active ORDER BY patient_id",
+            &vd_url,
+            "t",
+            vec![],
+        );
+        let parquet_body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "_format", "valueCode": "parquet"},
+                {"name": "subjectResource", "resource": parquet_lib},
+                {"name": "_limit", "valueInteger": 0}
+            ]
+        });
+        let parquet_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/fhir+json"),
+            )
+            .json(&parquet_body)
+            .await;
+        parquet_resp.assert_status(StatusCode::OK);
+        use arrow::array::RecordBatchReader as _;
+        use arrow::datatypes::DataType;
+        let bytes = bytes::Bytes::from(parquet_resp.as_bytes().to_vec());
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .expect("valid parquet")
+            .build()
+            .expect("parquet reader");
+        let schema = reader.schema();
+        let fields: Vec<(&str, &DataType)> = schema
+            .fields()
+            .iter()
+            .map(|f| (f.name().as_str(), f.data_type()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("patient_id", &DataType::Utf8),
+                ("active", &DataType::Boolean),
+                ("n", &DataType::Utf8),
+            ]
+        );
+        let total_rows: usize = reader.map(|b| b.expect("batch").num_rows()).sum();
+        assert_eq!(total_rows, 0);
+    }
 }

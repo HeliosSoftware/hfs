@@ -4247,4 +4247,95 @@ mod tests {
         .expect("follow-up select on materialized SqlView must succeed");
         assert_eq!(verify.rows, vec![vec![Some(json!(2))]]);
     }
+
+    #[derive(Default)]
+    struct RecordingNativeRunner {
+        seen_max_rows: std::sync::Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl SofRunner for RecordingNativeRunner {
+        async fn run_view(
+            &self,
+            _tenant: &TenantContext,
+            _view_definition: Value,
+            _filters: ViewFilters,
+        ) -> Result<RowStream, SofError> {
+            unreachable!("native SQL runner executes via run_sql_query")
+        }
+
+        fn runner_name(&self) -> &'static str {
+            "recording-native-test-runner"
+        }
+
+        fn native_sql_dialect(&self) -> Option<NativeDialect> {
+            Some(NativeDialect::Postgres)
+        }
+
+        async fn run_sql_query(
+            &self,
+            _tenant: &TenantContext,
+            query: NativeSqlQuery,
+        ) -> Result<QueryResult, SqlQueryError> {
+            self.seen_max_rows.lock().unwrap().push(query.max_rows);
+            let rows = (0..5usize)
+                .take(query.max_rows)
+                .map(|i| vec![Some(json!(format!("p{i}")))])
+                .collect();
+            Ok(QueryResult {
+                columns: vec!["id".to_string()],
+                column_types: vec![helios_sof::ColumnFhirType::String("string".to_string())],
+                rows,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_plan_forwards_max_rows_to_native_runner() {
+        let recorder = Arc::new(RecordingNativeRunner::default());
+        let runner: Arc<dyn SofRunner> = recorder.clone();
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let plan = leaf_plan(vec![edge("obs", "__sof_node_0")]);
+
+        for max_rows in [2, 0, 100] {
+            let (result, _) = execute_plan(
+                &runner,
+                &tenant,
+                &ViewFilters::default(),
+                &plan,
+                "SELECT id FROM obs",
+                &[],
+                limits(100, max_rows),
+            )
+            .await
+            .expect("native plan runs");
+            assert_eq!(result.columns, vec!["id"]);
+            assert_eq!(result.rows.len(), max_rows.min(5));
+        }
+
+        assert_eq!(*recorder.seen_max_rows.lock().unwrap(), vec![2, 0, 100]);
+    }
+
+    #[tokio::test]
+    async fn execute_plan_embedded_respects_max_rows_including_zero() {
+        let plan = leaf_plan(vec![edge("obs", "__sof_node_0")]);
+
+        let (below, _) = run_plan(5, limits(100, 2), &plan, "SELECT id FROM obs ORDER BY id")
+            .await
+            .expect("below cap");
+        assert_eq!(below.columns, vec!["id"]);
+        assert_eq!(below.rows.len(), 2);
+
+        let (zero, _) = run_plan(5, limits(100, 0), &plan, "SELECT id FROM obs ORDER BY id")
+            .await
+            .expect("zero cap");
+        assert_eq!(zero.columns, vec!["id"]);
+        assert!(zero.rows.is_empty());
+
+        let (above, _) = run_plan(5, limits(100, 100), &plan, "SELECT id FROM obs ORDER BY id")
+            .await
+            .expect("above row count");
+        assert_eq!(above.columns, vec!["id"]);
+        assert_eq!(above.rows.len(), 5);
+    }
 }
