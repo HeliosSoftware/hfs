@@ -448,7 +448,24 @@ impl SearchParameterExtractor {
         resource: &Value,
         resource_type: &str,
     ) -> Result<Vec<ExtractedValue>, ExtractionError> {
-        self.extract_internal(resource, resource_type, None)
+        self.extract_internal(resource, resource_type, None, None)
+    }
+
+    /// Like [`Self::extract`], and also reports whether any search parameter
+    /// was skipped due to an evaluation error, conversion failure, or the
+    /// per-resource extraction time budget (`incomplete == true`).
+    ///
+    /// Zero extra allocations on the hot path; callers use the `incomplete`
+    /// flag to record a `search_index_dirty` marker so SQL-on-FHIR prefiltering
+    /// never trusts a partially-extracted index.
+    pub fn extract_checked(
+        &self,
+        resource: &Value,
+        resource_type: &str,
+    ) -> Result<(Vec<ExtractedValue>, bool), ExtractionError> {
+        let mut incomplete = false;
+        let values = self.extract_internal(resource, resource_type, None, Some(&mut incomplete))?;
+        Ok((values, incomplete))
     }
 
     /// The definitions `missing_params` of `resource_type` is computed from:
@@ -524,7 +541,7 @@ impl SearchParameterExtractor {
             failures: Vec::new(),
         };
         extraction.values =
-            self.extract_internal(resource, resource_type, Some(&mut extraction))?;
+            self.extract_internal(resource, resource_type, Some(&mut extraction), None)?;
         Ok(extraction)
     }
 
@@ -533,6 +550,7 @@ impl SearchParameterExtractor {
         resource: &Value,
         resource_type: &str,
         mut extraction: Option<&mut ExtractionWithMissing>,
+        mut incomplete: Option<&mut bool>,
     ) -> Result<Vec<ExtractedValue>, ExtractionError> {
         // Validate resource
         let obj = resource
@@ -576,6 +594,9 @@ impl SearchParameterExtractor {
                 if extraction.is_some() {
                     return Err(e);
                 }
+                if let Some(flag) = incomplete.as_deref_mut() {
+                    *flag = true;
+                }
                 return Ok(Vec::new());
             }
         };
@@ -597,6 +618,9 @@ impl SearchParameterExtractor {
         for param in &params {
             if started.elapsed() >= self.time_budget {
                 self.record_over_budget(param, extraction.as_deref_mut());
+                if let Some(flag) = incomplete.as_deref_mut() {
+                    *flag = true;
+                }
                 over_budget += 1;
                 continue;
             }
@@ -611,6 +635,9 @@ impl SearchParameterExtractor {
                     results.extend(values);
                 }
                 Err(e) => {
+                    if let Some(flag) = incomplete.as_deref_mut() {
+                        *flag = true;
+                    }
                     if let Some(extraction) = extraction.as_deref_mut() {
                         extraction.failures.push(ExtractionFailure {
                             code: param.code.clone(),
@@ -645,6 +672,9 @@ impl SearchParameterExtractor {
                 }
                 if started.elapsed() >= self.time_budget {
                     self.record_over_budget(param, extraction.as_deref_mut());
+                    if let Some(flag) = incomplete.as_deref_mut() {
+                        *flag = true;
+                    }
                     over_budget += 1;
                     continue;
                 }
@@ -659,6 +689,9 @@ impl SearchParameterExtractor {
                         results.extend(values);
                     }
                     Err(e) => {
+                        if let Some(flag) = incomplete.as_deref_mut() {
+                            *flag = true;
+                        }
                         if let Some(extraction) = extraction.as_deref_mut() {
                             extraction.failures.push(ExtractionFailure {
                                 code: param.code.clone(),

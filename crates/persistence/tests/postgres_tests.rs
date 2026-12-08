@@ -5804,6 +5804,8 @@ mod postgres_integration {
          VALUES ($1, 'sub', 'sid', 'output', 'seed/file.ndjson', NOW())",
         "INSERT INTO secondary_sync_failures (tenant_id, resource_type, resource_id, backend_id, operation, first_failed_at, last_failed_at, last_error) \
          VALUES ($1, 'Patient', 'seed-p', 'es', 'create', NOW(), NOW(), 'boom')",
+        "INSERT INTO search_index_dirty (tenant_id, resource_type, min_affected_at) \
+         VALUES ($1, 'Patient', NULL)",
         "INSERT INTO bulk_export_jobs (id, tenant_id, level, request_json, transaction_time) \
          VALUES ($1 || '-job', $1, 'system', '{}', NOW())",
         "INSERT INTO bulk_export_progress (job_id, resource_type) VALUES ($1 || '-job', 'Patient')",

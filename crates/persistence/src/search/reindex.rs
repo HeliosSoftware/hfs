@@ -579,6 +579,26 @@ pub trait ReindexTarget: Send + Sync {
     async fn reindex_run_completed(&self, _tenant: &TenantContext, _coverage: ReindexCoverage<'_>) {
     }
 
+    /// Captures the committed `search_index_dirty` marker IDs that a clean
+    /// completion of this reindex run is eligible to clear.
+    ///
+    /// Called **before** listing resource types or scanning page 1 so any
+    /// unindexed write that commits concurrently with or after the scan is
+    /// excluded from the snapshot and survives [`Self::clear_dirty_index_snapshot`].
+    async fn capture_dirty_index_snapshot(
+        &self,
+        _tenant: &TenantContext,
+        _coverage: ReindexCoverage<'_>,
+        _updated_since: Option<DateTime<Utc>>,
+    ) -> Vec<i64> {
+        Vec::new()
+    }
+
+    /// Removes only the `search_index_dirty` marker IDs returned by
+    /// [`Self::capture_dirty_index_snapshot`], called only when the run
+    /// completes cleanly with zero errors.
+    async fn clear_dirty_index_snapshot(&self, _tenant: &TenantContext, _ids: &[i64]) {}
+
     /// Lists one page of the resource ids this writer holds index entries for,
     /// within one type: the ids of top-level entries and the ids of the
     /// containers of contained entries (those are indexed under the container's
@@ -4516,6 +4536,51 @@ async fn run_reindex(
         && request.updated_since.is_none()
         && !request.clear_only
         && !request.metadata_only;
+    // A metadata-only run writes through the writers that keep metadata, and
+    // only those; `start` refused it if there are none (#2008).
+    let metadata = request.metadata_only.then_some(MetadataOnly {
+        skip_existing: request.skip_existing_metadata,
+    });
+    let writers: Vec<Arc<dyn ReindexTarget>> = if metadata.is_some() {
+        writers
+            .into_iter()
+            .filter(|writer| writer.supports_search_metadata())
+            .collect()
+    } else {
+        writers
+    };
+
+    // Capture committed `search_index_dirty` marker IDs BEFORE listing
+    // resource types or reading page 1: any unindexed write that commits after
+    // this point gets a new ID outside the snapshot and survives completion.
+    let can_clear_dirty = request.search_param_urls.is_none()
+        && request.resource_ids.is_none()
+        && request.id_start.is_none()
+        && request.id_end.is_none()
+        && !request.clear_only
+        && !request.metadata_only
+        && request
+            .resource_types
+            .as_ref()
+            .is_none_or(|types| !types.is_empty());
+    let dirty_snapshots: Vec<Vec<i64>> = if can_clear_dirty {
+        let coverage = match request.resource_types.as_deref() {
+            Some(types) => ReindexCoverage::Types(types),
+            None => ReindexCoverage::Tenant,
+        };
+        let mut snapshots = Vec::with_capacity(writers.len());
+        for writer in &writers {
+            snapshots.push(
+                writer
+                    .capture_dirty_index_snapshot(&tenant, coverage, request.updated_since)
+                    .await,
+            );
+        }
+        snapshots
+    } else {
+        Vec::new()
+    };
+
     let resource_types = match (&named_resources, request.resource_types.clone()) {
         (Some(named), _) => named.keys().cloned().collect(),
         (None, Some(types)) => types,
@@ -4530,20 +4595,6 @@ async fn run_reindex(
                 return;
             }
         },
-    };
-
-    // A metadata-only run writes through the writers that keep metadata, and
-    // only those; `start` refused it if there are none (#2008).
-    let metadata = request.metadata_only.then_some(MetadataOnly {
-        skip_existing: request.skip_existing_metadata,
-    });
-    let writers: Vec<Arc<dyn ReindexTarget>> = if metadata.is_some() {
-        writers
-            .into_iter()
-            .filter(|writer| writer.supports_search_metadata())
-            .collect()
-    } else {
-        writers
     };
 
     // A clear-only run pages no type.
@@ -4927,6 +4978,13 @@ async fn run_reindex(
         };
         for writer in &writers {
             writer.reindex_run_completed(&tenant, coverage).await;
+        }
+    }
+    if clean && can_clear_dirty {
+        for (writer, ids) in writers.iter().zip(&dirty_snapshots) {
+            if !ids.is_empty() {
+                writer.clear_dirty_index_snapshot(&tenant, ids).await;
+            }
         }
     }
 

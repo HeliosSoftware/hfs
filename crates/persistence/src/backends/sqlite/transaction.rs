@@ -4,7 +4,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use helios_fhir::FhirVersion;
 use parking_lot::Mutex;
 use r2d2::PooledConnection;
@@ -25,7 +25,10 @@ use crate::types::{SearchParameter, StoredResource, merge_update_meta};
 
 use super::SqliteBackend;
 use super::backend::load_tenant_stored_params_with_conn;
-use super::storage::PreparedIndex;
+use super::storage::{
+    PreparedIndex, mark_search_index_dirty_offloaded_sqlite, mark_search_index_dirty_sqlite,
+    mark_search_parameter_dirty_sqlite,
+};
 
 fn internal_error(message: String) -> StorageError {
     StorageError::Backend(BackendError::Internal {
@@ -133,6 +136,10 @@ pub struct SqliteTransaction {
     /// Bulk fast-load (#903): skip search-index and FTS writes; stale rows of
     /// updated resources are still deleted so a deferred index never lies.
     defer_search_indexing: bool,
+    /// Per-type earliest `last_updated` written while `defer_search_indexing`
+    /// is enabled, flushed as one `search_index_dirty` row per type inside
+    /// `commit()` so a 500-resource bulk batch emits a single marker per type.
+    deferred_dirty: std::collections::HashMap<String, DateTime<Utc>>,
 }
 
 impl std::fmt::Debug for SqliteTransaction {
@@ -414,8 +421,14 @@ impl SqliteTransaction {
         }
 
         // Re-index the resource for search, clearing the previous version's rows.
-        self.index_resource(&conn, tenant_id, resource_type, id, &data, true, None)?;
+        self.index_resource(&conn, tenant_id, resource_type, id, now, &data, true, None)?;
+        if resource_type == "SearchParameter" {
+            mark_search_parameter_dirty_sqlite(&conn, tenant_id, &[current.content(), &data])?;
+        }
         drop(conn);
+        if self.defer_search_indexing && !self.backend.is_search_offloaded() {
+            self.record_deferred_dirty(resource_type, now);
+        }
 
         // A SearchParameter write invalidates this tenant's cached registry
         // (after commit), mirroring the storage path.
@@ -456,7 +469,19 @@ impl SqliteTransaction {
             invalidate_registry: false,
             fhir_version,
             defer_search_indexing,
+            deferred_dirty: std::collections::HashMap::new(),
         })
+    }
+
+    fn record_deferred_dirty(&mut self, resource_type: &str, ts: DateTime<Utc>) {
+        self.deferred_dirty
+            .entry(resource_type.to_string())
+            .and_modify(|existing| {
+                if ts < *existing {
+                    *existing = ts;
+                }
+            })
+            .or_insert(ts);
     }
 
     /// Runs statements on this transaction's connection, so callers can make
@@ -525,6 +550,7 @@ impl SqliteTransaction {
         tenant_id: &str,
         resource_type: &str,
         resource_id: &str,
+        last_updated: DateTime<Utc>,
         resource: &Value,
         clear_stale_rows: bool,
         prepared: Option<PreparedIndex>,
@@ -549,6 +575,12 @@ impl SqliteTransaction {
         // post-ingest reindex — extraction plus FTS is the dominant per-byte
         // cost of bulk ingestion.
         if self.defer_search_indexing {
+            if self.backend.is_search_offloaded() {
+                mark_search_index_dirty_offloaded_sqlite(conn, tenant_id, resource_type)?;
+            }
+            // Non-offloaded deferred writes are coalesced per type in
+            // `self.deferred_dirty` and flushed atomically inside `commit()`.
+            let _ = last_updated;
             return Ok(());
         }
         // A batch caller may have run the extraction already, off this
@@ -716,18 +748,33 @@ impl SqliteTransaction {
 
         // Index the resource for search. Nothing to clear: the existence
         // probe above established there is no row for this id.
-        self.index_resource(&conn, tenant_id, resource_type, &id, &data, false, prepared)?;
+        self.index_resource(
+            &conn,
+            tenant_id,
+            resource_type,
+            &id,
+            now,
+            &data,
+            false,
+            prepared,
+        )?;
+        let sp_affects_overlay = resource_type == "SearchParameter"
+            && self
+                .backend
+                .tenant_registries()
+                .create_affects_overlay(&data);
+        if sp_affects_overlay {
+            mark_search_parameter_dirty_sqlite(&conn, tenant_id, &[&data])?;
+        }
         drop(conn);
+        if self.defer_search_indexing && !self.backend.is_search_offloaded() {
+            self.record_deferred_dirty(resource_type, now);
+        }
 
         // Mirrors the storage path: an overlay-affecting SearchParameter
         // write invalidates the tenant's cached registry — once the commit
         // makes it readable.
-        if resource_type == "SearchParameter"
-            && self
-                .backend
-                .tenant_registries()
-                .create_affects_overlay(&data)
-        {
+        if sp_affects_overlay {
             self.invalidate_registry = true;
         }
 
@@ -841,6 +888,12 @@ impl Transaction for SqliteTransaction {
             self.backend
                 .delete_search_index(&conn, tenant_id, resource_type, id)?;
         }
+        if resource_type == "SearchParameter" {
+            match serde_json::from_slice::<Value>(&data) {
+                Ok(sp_val) => mark_search_parameter_dirty_sqlite(&conn, tenant_id, &[&sp_val])?,
+                Err(_) => mark_search_index_dirty_sqlite(&conn, tenant_id, "*", None)?,
+            }
+        }
         drop(conn);
 
         // A SearchParameter delete invalidates this tenant's cached registry
@@ -860,6 +913,12 @@ impl Transaction for SqliteTransaction {
         }
 
         let conn = self.conn.lock();
+        if !self.deferred_dirty.is_empty() {
+            let tenant_id = self.tenant.tenant_id().as_str();
+            for (rt, min_ts) in &self.deferred_dirty {
+                mark_search_index_dirty_sqlite(&conn, tenant_id, rt, Some(*min_ts))?;
+            }
+        }
         {
             let _span = perf::span(Phase::Commit);
             conn.execute("COMMIT", []).map_err(|e| {

@@ -1,6 +1,6 @@
 //! Transaction support for PostgreSQL backend.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -30,6 +30,10 @@ use super::lock_protocol::{
     criteria_key_for, try_criteria_lock, wait_for_criteria_lock,
 };
 use super::search::writer::{IndexRow, PostgresSearchIndexWriter};
+use super::storage::{
+    mark_search_index_dirty_offloaded_pg, mark_search_index_dirty_pg,
+    mark_search_parameter_dirty_pg,
+};
 
 fn internal_error(message: String) -> StorageError {
     StorageError::Backend(BackendError::Internal {
@@ -144,6 +148,8 @@ struct PendingCreate {
     fhir_version: String,
     /// Empty when search indexing is offloaded to a secondary backend.
     index_rows: Vec<IndexRow>,
+    /// True when extraction skipped a parameter due to error or time budget.
+    extraction_incomplete: bool,
 }
 
 /// A create that turned out to conflict, reported after the fact.
@@ -393,6 +399,16 @@ impl PostgresTransaction {
 
         // Re-index the resource for search
         if resource_type == "SearchParameter" {
+            if let Err(error) = mark_search_parameter_dirty_pg(
+                self.client()?,
+                &tenant_id,
+                &[current.content(), &data],
+            )
+            .await
+            {
+                self.poisoned = true;
+                return Err(error);
+            }
             self.search_snapshot_dirty = true;
             self.refresh_search_snapshot_if_dirty().await?;
         }
@@ -630,11 +646,12 @@ impl PostgresTransaction {
         mode: super::storage::IndexWrite,
         resource: &Value,
     ) -> StorageResult<()> {
+        let client = self.client()?;
+
         if self.search_offloaded {
+            mark_search_index_dirty_offloaded_pg(client, tenant_id, resource_type).await?;
             return Ok(());
         }
-
-        let client = self.client()?;
 
         // Fast-load clears both representations; the later rebuild owns them.
         if self.defer_search_indexing {
@@ -654,12 +671,14 @@ impl PostgresTransaction {
                 .await
                 .map_err(|e| internal_error(format!("Failed to clear FTS index: {e}")))?;
             }
+            mark_search_index_dirty_pg(client, tenant_id, resource_type, Some(last_updated))
+                .await?;
             return Ok(());
         }
 
-        let values = self
+        let (values, incomplete) = self
             .search_extractor
-            .extract(resource, resource_type)
+            .extract_checked(resource, resource_type)
             .map_err(|e| internal_error(format!("Search parameter extraction failed: {}", e)))?;
 
         let mut rows = PostgresSearchIndexWriter::build_rows(
@@ -697,6 +716,9 @@ impl PostgresTransaction {
                 )
                 .await?;
             }
+        }
+        if incomplete {
+            mark_search_index_dirty_pg(client, tenant_id, resource_type, None).await?;
         }
         self.backend
             .index_fts_content_guarded(client, tenant_id, resource_type, resource_id, resource)
@@ -1080,6 +1102,76 @@ impl PostgresTransaction {
             }));
         }
 
+        {
+            let client = self.client()?;
+            let tenant_id = self.tenant.tenant_id().as_str();
+            let dirty_res: StorageResult<()> = async {
+                if self.search_offloaded {
+                    let mut seen: HashSet<&str> = HashSet::new();
+                    for created in &pending {
+                        if seen.insert(created.resource_type.as_str()) {
+                            mark_search_index_dirty_offloaded_pg(
+                                client,
+                                tenant_id,
+                                &created.resource_type,
+                            )
+                            .await?;
+                        }
+                    }
+                } else if self.defer_search_indexing {
+                    let mut min_by_type: HashMap<&str, DateTime<Utc>> = HashMap::new();
+                    for created in &pending {
+                        min_by_type
+                            .entry(created.resource_type.as_str())
+                            .and_modify(|ts| {
+                                if created.last_updated < *ts {
+                                    *ts = created.last_updated;
+                                }
+                            })
+                            .or_insert(created.last_updated);
+                    }
+                    for (rt, min_ts) in min_by_type {
+                        mark_search_index_dirty_pg(client, tenant_id, rt, Some(min_ts)).await?;
+                    }
+                } else {
+                    let mut incomplete_types: HashSet<&str> = HashSet::new();
+                    for created in &pending {
+                        if created.extraction_incomplete
+                            && incomplete_types.insert(created.resource_type.as_str())
+                        {
+                            mark_search_index_dirty_pg(
+                                client,
+                                tenant_id,
+                                &created.resource_type,
+                                None,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+                let overlay_sps: Vec<&Value> = pending
+                    .iter()
+                    .filter(|created| {
+                        created.resource_type == "SearchParameter"
+                            && self
+                                .backend
+                                .tenant_registries()
+                                .create_affects_overlay(&created.data)
+                    })
+                    .map(|created| &created.data)
+                    .collect();
+                if !overlay_sps.is_empty() {
+                    mark_search_parameter_dirty_pg(client, tenant_id, &overlay_sps).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = dirty_res {
+                self.poisoned = true;
+                return Err(error);
+            }
+        }
+
         if !self.search_offloaded && !self.defer_search_indexing {
             let client = self.client()?;
             let tenant_id = self.tenant.tenant_id().as_str();
@@ -1316,31 +1408,32 @@ impl Transaction for PostgresTransaction {
         // extraction failure is still raised by the `create` call that caused
         // it — it is the one per-entry error on this path that is not a
         // conflict, and it must keep naming its own entry.
-        let index_rows = if self.search_offloaded || self.defer_search_indexing {
-            Vec::new()
-        } else {
-            let values = self
-                .search_extractor
-                .extract(&data, resource_type)
-                .map_err(|e| {
-                    internal_error(format!("Search parameter extraction failed: {}", e))
-                })?;
-            let mut rows = PostgresSearchIndexWriter::build_rows(
-                resource_type,
-                &id,
-                now,
-                self.index_layout,
-                values,
-            );
-            for contained in self.search_extractor.extract_contained(&data) {
-                rows.extend(PostgresSearchIndexWriter::build_contained_rows(
-                    (resource_type, &id),
-                    (&contained.contained_type, &contained.local_id),
-                    &contained.values,
-                ));
-            }
-            rows
-        };
+        let (index_rows, extraction_incomplete) =
+            if self.search_offloaded || self.defer_search_indexing {
+                (Vec::new(), false)
+            } else {
+                let (values, incomplete) = self
+                    .search_extractor
+                    .extract_checked(&data, resource_type)
+                    .map_err(|e| {
+                        internal_error(format!("Search parameter extraction failed: {}", e))
+                    })?;
+                let mut rows = PostgresSearchIndexWriter::build_rows(
+                    resource_type,
+                    &id,
+                    now,
+                    self.index_layout,
+                    values,
+                );
+                for contained in self.search_extractor.extract_contained(&data) {
+                    rows.extend(PostgresSearchIndexWriter::build_contained_rows(
+                        (resource_type, &id),
+                        (&contained.contained_type, &contained.local_id),
+                        &contained.values,
+                    ));
+                }
+                (rows, incomplete)
+            };
 
         let ordinal = self.creates_seen;
         self.creates_seen += 1;
@@ -1354,6 +1447,7 @@ impl Transaction for PostgresTransaction {
             last_updated: now,
             fhir_version: fhir_version_str.to_string(),
             index_rows,
+            extraction_incomplete,
         });
         if resource_type == "SearchParameter" {
             self.search_snapshot_dirty = true;
@@ -1486,6 +1580,7 @@ impl Transaction for PostgresTransaction {
             .map_err(|e| internal_error(format!("Failed to delete FTS index: {e}")))?;
         }
         if resource_type == "SearchParameter" {
+            mark_search_parameter_dirty_pg(client, tenant_id, &[&data]).await?;
             self.search_snapshot_dirty = true;
         }
         self.poisoned = false;

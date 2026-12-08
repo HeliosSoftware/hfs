@@ -317,6 +317,7 @@ pub fn initialize_schema(conn: &Connection) -> StorageResult<()> {
     // `IF NOT EXISTS` and idempotent, so ensuring it here every startup
     // self-heals such databases and is a no-op for correctly-migrated ones.
     ensure_tenants_table(conn)?;
+    ensure_search_index_dirty_table(conn)?;
 
     // Self-heal after a bulk index rebuild that never finished (see
     // `ensure_search_value_indexes`). A healthy database creates nothing.
@@ -344,6 +345,27 @@ fn ensure_tenants_table(conn: &Connection) -> StorageResult<()> {
         [],
     )
     .map_err(|e| migration_err(format!("ensure tenants table: {e}")))?;
+    Ok(())
+}
+
+/// Idempotently ensures the append-only `search_index_dirty` ledger table
+/// exists without bumping `SCHEMA_VERSION`. Any write that leaves local
+/// `search_index` potentially incomplete (deferred indexing, `clearOnly`,
+/// offloaded writes, `SearchParameter` overlay mutations, or extraction
+/// failures/timeouts) inserts a row inside the same transaction; only a clean,
+/// zero-error `$reindex` clears the marker IDs captured before its scan began.
+fn ensure_search_index_dirty_table(conn: &Connection) -> StorageResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS search_index_dirty (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id TEXT NOT NULL,
+            resource_type TEXT NOT NULL,
+            min_affected_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_search_index_dirty_lookup
+            ON search_index_dirty (tenant_id, resource_type);",
+    )
+    .map_err(|e| migration_err(format!("ensure search_index_dirty table: {e}")))?;
     Ok(())
 }
 

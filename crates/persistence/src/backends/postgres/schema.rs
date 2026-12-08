@@ -181,6 +181,7 @@ async fn run_schema_init_locked(
 ) -> StorageResult<SchemaInitOutcome> {
     run_migrations(client).await?;
     ensure_legacy_composite_index(client).await?;
+    ensure_search_index_dirty_table(client).await?;
     let patient_export_index_ready = if build_patient_export_index {
         ensure_patient_export_index(client).await?
     } else {
@@ -6281,6 +6282,31 @@ async fn migrate_v52_to_v53(client: &mut deadpool_postgres::Client) -> StorageRe
 /// writers populate slots; its nullable rows may be folded during a transition,
 /// so family-specific predicates distinguish those from ambiguous unfolded rows.
 /// Ensure these under the startup advisory lock, including a switch to Legacy.
+/// Idempotently ensures the append-only `search_index_dirty` ledger table
+/// exists without bumping `SCHEMA_VERSION`. Any write that leaves local
+/// `search_index` potentially incomplete (deferred indexing, `clearOnly`,
+/// offloaded writes, `SearchParameter` overlay mutations, or extraction
+/// failures/timeouts) inserts a row inside the same transaction; only a clean,
+/// zero-error `$reindex` clears the marker IDs captured before its scan began.
+pub(super) async fn ensure_search_index_dirty_table(
+    client: &deadpool_postgres::Client,
+) -> StorageResult<()> {
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS search_index_dirty (
+                id BIGSERIAL PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                resource_type TEXT NOT NULL,
+                min_affected_at TIMESTAMPTZ
+            );
+            CREATE INDEX IF NOT EXISTS idx_search_index_dirty_lookup
+                ON search_index_dirty (tenant_id, resource_type);",
+        )
+        .await
+        .map_err(|e| pg_error(format!("ensure search_index_dirty table: {e}")))?;
+    Ok(())
+}
+
 async fn ensure_legacy_composite_index(
     client: &mut deadpool_postgres::Client,
 ) -> StorageResult<()> {

@@ -1617,7 +1617,13 @@ impl ResourceStorage for PostgresBackend {
                 IndexWrite::Fresh,
                 &resource,
             )
-            .await
+            .await?;
+            if resource_type == "SearchParameter"
+                && self.tenant_registries().create_affects_overlay(&resource)
+            {
+                mark_search_parameter_dirty_pg(&transaction, tenant_id, &[&resource]).await?;
+            }
+            Ok(())
         }
         .await;
         match write_result {
@@ -2345,6 +2351,7 @@ impl ResourceStorage for PostgresBackend {
         // nothing cascades. Same order as purge/purge_all.
         for sql in [
             "DELETE FROM search_index WHERE tenant_id = $1",
+            "DELETE FROM search_index_dirty WHERE tenant_id = $1",
             "DELETE FROM resource_fts WHERE tenant_id = $1",
             "DELETE FROM resource_history WHERE tenant_id = $1",
             "DELETE FROM resources WHERE tenant_id = $1",
@@ -2547,7 +2554,16 @@ impl PostgresBackend {
                 IndexWrite::Replace,
                 &resource,
             )
-            .await
+            .await?;
+            if resource_type == "SearchParameter" {
+                mark_search_parameter_dirty_pg(
+                    &transaction,
+                    tenant_id,
+                    &[current.content(), &resource],
+                )
+                .await?;
+            }
+            Ok(())
         }
         .await;
         match write_result {
@@ -2890,6 +2906,26 @@ impl PostgresBackend {
                 .await
                 .map_err(|e| internal_error(format!("Failed to delete FTS index: {e}")))?;
             }
+            if resource_type == "SearchParameter" {
+                let sp_data: Option<Value> = transaction
+                    .query_opt(
+                        "SELECT data FROM resources WHERE tenant_id = $1 AND resource_type = $2 AND id = $3",
+                        &[&tenant_id, &resource_type, &id],
+                    )
+                    .await
+                    .map_err(|e| {
+                        internal_error(format!("Failed to read deleted SearchParameter data: {e}"))
+                    })?
+                    .map(|row| row.get(0));
+                match sp_data {
+                    Some(data) => {
+                        mark_search_parameter_dirty_pg(&transaction, tenant_id, &[&data]).await?;
+                    }
+                    None => {
+                        mark_search_index_dirty_pg(&transaction, tenant_id, "*", None).await?;
+                    }
+                }
+            }
             Ok(())
         }
         .await;
@@ -3026,6 +3062,9 @@ impl PostgresBackend {
                 &resource,
             )
             .await?;
+            if resource_type == "SearchParameter" {
+                mark_search_parameter_dirty_pg(&transaction, tenant_id, &[&resource]).await?;
+            }
             Ok((new_version_str, fhir_version_str))
         }
         .await;
@@ -3098,26 +3137,31 @@ impl PostgresBackend {
         C: GenericClient + Sync + ?Sized,
     {
         if self.is_search_offloaded() {
+            mark_search_index_dirty_offloaded_pg(client, tenant_id, resource_type).await?;
             return Ok(());
         }
 
-        let mut rows = match extractor.extract(resource, resource_type) {
-            Ok(values) => PostgresSearchIndexWriter::build_rows(
-                resource_type,
-                resource_id,
-                last_updated,
-                self.index_layout(),
-                values,
-            ),
-            Err(error) => {
-                // Ordinary CRUD has always kept the resource when top-level
-                // extraction fails. Replace clears its old top-level rows.
-                tracing::warn!(
-                    "Dynamic extraction failed for {resource_type}/{resource_id}: {error}"
-                );
-                Vec::new()
-            }
-        };
+        let (mut rows, extraction_incomplete) =
+            match extractor.extract_checked(resource, resource_type) {
+                Ok((values, incomplete)) => (
+                    PostgresSearchIndexWriter::build_rows(
+                        resource_type,
+                        resource_id,
+                        last_updated,
+                        self.index_layout(),
+                        values,
+                    ),
+                    incomplete,
+                ),
+                Err(error) => {
+                    // Ordinary CRUD has always kept the resource when top-level
+                    // extraction fails. Replace clears its old top-level rows.
+                    tracing::warn!(
+                        "Dynamic extraction failed for {resource_type}/{resource_id}: {error}"
+                    );
+                    (Vec::new(), true)
+                }
+            };
         for contained in extractor.extract_contained(resource) {
             rows.extend(PostgresSearchIndexWriter::build_contained_rows(
                 (resource_type, resource_id),
@@ -3147,6 +3191,9 @@ impl PostgresBackend {
                 )
                 .await?;
             }
+        }
+        if extraction_incomplete {
+            mark_search_index_dirty_pg(client, tenant_id, resource_type, None).await?;
         }
         self.index_fts_content_guarded(client, tenant_id, resource_type, resource_id, resource)
             .await
@@ -5088,6 +5135,21 @@ impl PurgableStorage for PostgresBackend {
         .await
         .or_query_error("Failed to purge resource history")?;
 
+        if resource_type == "SearchParameter" {
+            let sp_data: Option<Value> = tx
+                .query_opt(
+                    "SELECT data FROM resources WHERE tenant_id = $1 AND resource_type = $2 AND id = $3",
+                    &[&tenant_id, &resource_type, &id],
+                )
+                .await
+                .or_query_error("Failed to read purged SearchParameter data")?
+                .map(|row| row.get(0));
+            match sp_data {
+                Some(data) => mark_search_parameter_dirty_pg(&tx, tenant_id, &[&data]).await?,
+                None => mark_search_index_dirty_pg(&tx, tenant_id, "*", None).await?,
+            }
+        }
+
         // Delete from resources table
         tx.execute(
             "DELETE FROM resources WHERE tenant_id = $1 AND resource_type = $2 AND id = $3",
@@ -5165,6 +5227,10 @@ impl PurgableStorage for PostgresBackend {
         )
         .await
         .or_query_error("Failed to purge resource history")?;
+
+        if resource_type == "SearchParameter" {
+            mark_search_index_dirty_pg(&tx, tenant_id, "*", None).await?;
+        }
 
         // Delete from resources table
         tx.execute(
@@ -7525,13 +7591,16 @@ impl PostgresBackend {
         &self,
         extractor: &SearchParameterExtractor,
         resource: &StoredResource,
-    ) -> Result<Vec<IndexRow>, StorageError> {
+    ) -> Result<(Vec<IndexRow>, bool), StorageError> {
         let resource_type = resource.resource_type();
         let resource_id = resource.id();
         let content = resource.content();
-        let values = extractor.extract(content, resource_type).map_err(|error| {
-            internal_error(format!("Search parameter extraction failed: {error}"))
-        })?;
+        let (values, incomplete) =
+            extractor
+                .extract_checked(content, resource_type)
+                .map_err(|error| {
+                    internal_error(format!("Search parameter extraction failed: {error}"))
+                })?;
         let mut rows = PostgresSearchIndexWriter::build_rows(
             resource_type,
             resource_id,
@@ -7546,7 +7615,7 @@ impl PostgresBackend {
                 &contained.values,
             ));
         }
-        Ok(rows)
+        Ok((rows, incomplete))
     }
 
     /// Prepares a whole current-snapshot page without touching the database,
@@ -7563,7 +7632,7 @@ impl PostgresBackend {
         extractor: &SearchParameterExtractor,
         resources: &[&StoredResource],
         live: &[bool],
-    ) -> Vec<Option<Result<Vec<IndexRow>, StorageError>>> {
+    ) -> Vec<Option<Result<(Vec<IndexRow>, bool), StorageError>>> {
         let _span = crate::perf::span(crate::perf::Phase::ReindexExtract);
         let (mode, prepared) =
             prepare_reindex_items(&ReindexPrepareEnv::process(), resources.len(), |index| {
@@ -7783,6 +7852,7 @@ impl PostgresBackend {
             .collect();
         let mut rows_by_resource: Vec<Vec<IndexRow>> = Vec::with_capacity(resources.len());
         let mut extraction_errors: Vec<Option<StorageError>> = Vec::with_capacity(resources.len());
+        let mut extraction_incomplete: Vec<bool> = Vec::with_capacity(resources.len());
         let mut retained_rows = 0usize;
         // Where this transaction's share of the group ends (see
         // `REINDEX_GROUP_ROW_CAP`): every resource when the rows fit, the
@@ -7799,8 +7869,9 @@ impl PostgresBackend {
                     None => {
                         rows_by_resource.push(Vec::new());
                         extraction_errors.push(None);
+                        extraction_incomplete.push(false);
                     }
-                    Some(Ok(rows)) => {
+                    Some(Ok((rows, incomplete))) => {
                         if !exclusive_lane && rows.len() > REINDEX_GROUP_ROW_CAP {
                             // Oversized on its own: it is rebuilt alone in the
                             // exclusive lane, after everything before it.
@@ -7810,10 +7881,12 @@ impl PostgresBackend {
                         retained_rows += rows.len();
                         rows_by_resource.push(rows);
                         extraction_errors.push(None);
+                        extraction_incomplete.push(incomplete);
                     }
                     Some(Err(error)) => {
                         rows_by_resource.push(Vec::new());
                         extraction_errors.push(Some(error));
+                        extraction_incomplete.push(true);
                     }
                 }
             }
@@ -7874,6 +7947,7 @@ impl PostgresBackend {
         }
         rows_by_resource.truncate(head_len);
         extraction_errors.truncate(head_len);
+        extraction_incomplete.truncate(head_len);
         let head_supplied = &supplied_resources[..head_len];
         let resources = &resources[..head_len];
         let live = &live[..head_len];
@@ -7993,6 +8067,20 @@ impl PostgresBackend {
             self.index_reindex_fts_groups(&transaction, tenant_id, &fts_batch)
                 .await?;
             drop(fts_span);
+            let mut dirty_types: Vec<&str> = Vec::new();
+            for ((resource, incomplete), is_live) in
+                resources.iter().zip(&extraction_incomplete).zip(live)
+            {
+                if *is_live && *incomplete {
+                    let rt = resource.resource_type();
+                    if !dirty_types.contains(&rt) {
+                        dirty_types.push(rt);
+                    }
+                }
+            }
+            for rt in dirty_types {
+                mark_search_index_dirty_pg(&transaction, tenant_id, rt, None).await?;
+            }
             Ok(())
         }
         .await;
@@ -8353,6 +8441,16 @@ impl ReindexTarget for PostgresBackend {
             )
             .await
             .or_query_error("Failed to clear FTS index")?;
+        match resource_types {
+            Some(types) => {
+                for rt in types {
+                    mark_search_index_dirty_pg(&transaction, tenant_id, rt, None).await?;
+                }
+            }
+            None => {
+                mark_search_index_dirty_pg(&transaction, tenant_id, "*", None).await?;
+            }
+        }
         transaction
             .commit()
             .await
@@ -8360,6 +8458,181 @@ impl ReindexTarget for PostgresBackend {
         client.mark_settled();
         Ok(deleted)
     }
+
+    async fn capture_dirty_index_snapshot(
+        &self,
+        tenant: &TenantContext,
+        coverage: crate::search::ReindexCoverage<'_>,
+        updated_since: Option<DateTime<Utc>>,
+    ) -> Vec<i64> {
+        if self.is_search_offloaded() {
+            return Vec::new();
+        }
+        let Ok(client) = self.get_client().await else {
+            return Vec::new();
+        };
+        let tenant_id = tenant.tenant_id().as_str();
+        let rows = match (coverage, updated_since) {
+            (crate::search::ReindexCoverage::Tenant, None) => {
+                client
+                    .query(
+                        "SELECT id FROM search_index_dirty WHERE tenant_id = $1",
+                        &[&tenant_id],
+                    )
+                    .await
+            }
+            (crate::search::ReindexCoverage::Tenant, Some(since)) => {
+                client
+                    .query(
+                        "SELECT id FROM search_index_dirty \
+                         WHERE tenant_id = $1 AND min_affected_at IS NOT NULL \
+                           AND min_affected_at >= $2",
+                        &[&tenant_id, &since],
+                    )
+                    .await
+            }
+            (crate::search::ReindexCoverage::Types(types), None) => {
+                if types.is_empty() {
+                    return Vec::new();
+                }
+                let types_vec = types.to_vec();
+                client
+                    .query(
+                        "SELECT id FROM search_index_dirty \
+                         WHERE tenant_id = $1 AND resource_type = ANY($2)",
+                        &[&tenant_id, &types_vec],
+                    )
+                    .await
+            }
+            (crate::search::ReindexCoverage::Types(types), Some(since)) => {
+                if types.is_empty() {
+                    return Vec::new();
+                }
+                let types_vec = types.to_vec();
+                client
+                    .query(
+                        "SELECT id FROM search_index_dirty \
+                         WHERE tenant_id = $1 AND resource_type = ANY($2) \
+                           AND min_affected_at IS NOT NULL AND min_affected_at >= $3",
+                        &[&tenant_id, &types_vec, &since],
+                    )
+                    .await
+            }
+        };
+        match rows {
+            Ok(rows) => rows.into_iter().map(|r| r.get::<_, i64>(0)).collect(),
+            Err(error) => {
+                tracing::warn!(
+                    tenant = %tenant_id,
+                    "Failed to capture search_index_dirty snapshot before reindex: {error}"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    async fn clear_dirty_index_snapshot(&self, tenant: &TenantContext, ids: &[i64]) {
+        if ids.is_empty() || self.is_search_offloaded() {
+            return;
+        }
+        let Ok(client) = self.get_client().await else {
+            return;
+        };
+        let tenant_id = tenant.tenant_id().as_str();
+        let ids_vec = ids.to_vec();
+        if let Err(error) = client
+            .execute(
+                "DELETE FROM search_index_dirty WHERE tenant_id = $1 AND id = ANY($2)",
+                &[&tenant_id, &ids_vec],
+            )
+            .await
+        {
+            tracing::warn!(
+                tenant = %tenant_id,
+                "Failed to clear search_index_dirty snapshot after clean reindex: {error}"
+            );
+        }
+    }
+}
+
+/// Appends a dirty marker to `search_index_dirty` inside the caller's active
+/// transaction. Always performs an unconditional `INSERT` so the new marker ID
+/// cannot be aliased to a snapshot captured by a concurrent `$reindex`.
+pub(super) async fn mark_search_index_dirty_pg<C>(
+    client: &C,
+    tenant_id: &str,
+    resource_type: &str,
+    min_affected_at: Option<DateTime<Utc>>,
+) -> StorageResult<()>
+where
+    C: GenericClient + Sync + ?Sized,
+{
+    execute_cached(
+        client,
+        "INSERT INTO search_index_dirty (tenant_id, resource_type, min_affected_at) \
+         VALUES ($1, $2, $3)",
+        &[&tenant_id, &resource_type, &min_affected_at],
+    )
+    .await
+    .map_err(|e| internal_error(format!("Failed to record search_index_dirty marker: {e}")))?;
+    Ok(())
+}
+
+/// Records an unbounded dirty marker for an offloaded write without bloating
+/// `search_index_dirty` across bulk offloaded loads. While `search_offloaded`
+/// is enabled, local `$reindex` never clears `search_index_dirty`.
+pub(super) async fn mark_search_index_dirty_offloaded_pg<C>(
+    client: &C,
+    tenant_id: &str,
+    resource_type: &str,
+) -> StorageResult<()>
+where
+    C: GenericClient + Sync + ?Sized,
+{
+    execute_cached(
+        client,
+        "INSERT INTO search_index_dirty (tenant_id, resource_type, min_affected_at) \
+         SELECT $1, $2, NULL \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM search_index_dirty \
+             WHERE tenant_id = $1 AND resource_type = $2 AND min_affected_at IS NULL \
+         )",
+        &[&tenant_id, &resource_type],
+    )
+    .await
+    .map_err(|e| {
+        internal_error(format!(
+            "Failed to record offloaded search_index_dirty marker: {e}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Marks every `base` resource type affected by one or more `SearchParameter`
+/// definitions (before and/or after a mutation) as dirty until a full `$reindex`.
+pub(super) async fn mark_search_parameter_dirty_pg<C>(
+    client: &C,
+    tenant_id: &str,
+    resources: &[&Value],
+) -> StorageResult<()>
+where
+    C: GenericClient + Sync + ?Sized,
+{
+    let mut dirty_types: Vec<String> = Vec::new();
+    for resource in resources {
+        for base in crate::search::search_parameter_dirty_types(resource) {
+            if base == "*" {
+                return mark_search_index_dirty_pg(client, tenant_id, "*", None).await;
+            }
+            if !dirty_types.iter().any(|existing| existing == &base) {
+                dirty_types.push(base);
+            }
+        }
+    }
+    for rt in dirty_types {
+        mark_search_index_dirty_pg(client, tenant_id, &rt, None).await?;
+    }
+    Ok(())
 }
 
 // ============================================================================
