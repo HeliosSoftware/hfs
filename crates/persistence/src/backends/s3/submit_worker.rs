@@ -719,17 +719,22 @@ impl S3Backend {
             .into_iter()
             .filter(|entry| {
                 tenant_id.is_none_or(|tenant_id| entry.tenant_id == tenant_id)
-                    && entry.status == Some(SubmissionStatus::InProgress)
+                    && matches!(
+                        entry.status,
+                        Some(SubmissionStatus::InProgress | SubmissionStatus::Complete)
+                    )
             })
             .collect();
         if open.is_empty() {
             return Ok(0);
         }
         // The claim queue holds one entry per pending/processing manifest, so
-        // queue presence is "work in flight". An open submission with no queue
+        // queue presence is "work in flight", for a `complete` submission as
+        // much as an open one: the kick-off that closed it may have queued a
+        // manifest in the same request. An open submission with no queue
         // entry counts only while it has no manifests at all (awaiting its
         // first kick-off); with every manifest terminal it is drained and
-        // holds no slot.
+        // holds no slot. A closed one with no queue entry never counts.
         let queued: std::collections::HashSet<(String, String, String)> = self
             .list_index_entries(QUEUE_NAMESPACE)
             .await?
@@ -745,6 +750,9 @@ impl S3Backend {
                 entry.submission_id.clone(),
             )) {
                 active += 1;
+                continue;
+            }
+            if entry.status != Some(SubmissionStatus::InProgress) {
                 continue;
             }
             let tenant = tenant_from_id(&entry.tenant_id);

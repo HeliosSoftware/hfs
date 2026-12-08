@@ -213,6 +213,36 @@ pub(crate) fn is_transient(error: &FhirPathError) -> bool {
     }
 }
 
+/// How many redirects one terminology request follows within its own origin.
+const MAX_SAME_ORIGIN_REDIRECTS: usize = 10;
+
+/// Whether `target` has the scheme, host and port of `origin`.
+fn is_same_origin(origin: &reqwest::Url, target: &reqwest::Url) -> bool {
+    origin.origin() == target.origin()
+}
+
+/// The redirect policy of [`TerminologyClient::new`]: a redirect is followed only when it
+/// stays on the scheme, host and port the request was sent to, at most
+/// [`MAX_SAME_ORIGIN_REDIRECTS`] times.
+///
+/// Any other redirect is not followed. Its 3xx response is handed back as the answer, so
+/// the call fails with a [`FhirPathError::TerminologyHttpError`] carrying that status and
+/// no request, query or body reaches a host the terminology server named.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let previous = attempt.previous();
+        let stays = previous.len() <= MAX_SAME_ORIGIN_REDIRECTS
+            && previous
+                .first()
+                .is_some_and(|first| is_same_origin(first, attempt.url()));
+        if stays {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 /// Terminology client for making requests to a FHIR terminology server
 #[derive(Clone)]
 pub struct TerminologyClient {
@@ -272,8 +302,10 @@ impl TerminologyClient {
     /// HTTP 502, 503, 504 and 530 responses are retried up to three times with backoff.
     /// The `Retry-After` of a 429, or of a 503 that outlasts those retries, is returned
     /// with the error for the session to honour; the client does not wait for it.
+    /// A redirect is followed only within the origin of the request (same scheme, host
+    /// and port); any other 3xx is returned as a failed call.
     pub fn new(base_url: String, fhir_version: FhirVersion) -> Self {
-        let mut builder = Client::builder();
+        let mut builder = Client::builder().redirect(same_origin_redirects());
         if let Some(timeout) = request_timeout() {
             builder = builder.timeout(timeout);
         }
@@ -1151,6 +1183,148 @@ mod tests {
             .error;
         assert!(matches!(error, FhirPathError::NetworkError(_)), "{error:?}");
         assert!(is_transient(&error));
+    }
+
+    #[test]
+    fn same_origin_needs_the_same_scheme_host_and_port() {
+        fn same(a: &str, b: &str) -> bool {
+            is_same_origin(
+                &reqwest::Url::parse(a).unwrap(),
+                &reqwest::Url::parse(b).unwrap(),
+            )
+        }
+
+        assert!(same("http://tx.example/fhir", "http://tx.example/fhir/"));
+        assert!(same("https://tx.example/fhir", "https://tx.example:443/r4"));
+        assert!(!same("http://tx.example/fhir", "https://tx.example/fhir"));
+        assert!(!same(
+            "http://tx.example/fhir",
+            "http://tx.example:8080/fhir"
+        ));
+        assert!(!same("http://tx.example/fhir", "http://other.example/fhir"));
+        assert!(!same(
+            "http://tx.example/fhir",
+            "http://sub.tx.example/fhir"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_is_not_followed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (status, operation) in [
+            (302, "expand"),
+            (307, "expand"),
+            (307, "lookup"),
+            (308, "validate_vs"),
+            (307, "validate_cs"),
+            (308, "subsumes"),
+            (307, "translate"),
+        ] {
+            let other = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"resourceType": "Parameters", "parameter": []})),
+                )
+                .mount(&other)
+                .await;
+            let location = format!("{}/meta", other.uri());
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(status).insert_header("Location", location.as_str()),
+                )
+                .mount(&server)
+                .await;
+
+            let client = TerminologyClient::new(server.uri(), FhirVersion::R4);
+            let error = call_operation(&client, operation).await.unwrap_err().error;
+
+            match &error {
+                FhirPathError::TerminologyHttpError {
+                    status: got,
+                    message,
+                } => {
+                    assert_eq!(*got, status, "{operation}");
+                    assert!(message.contains(status.to_string().as_str()), "{message}");
+                }
+                unexpected => {
+                    panic!("{operation}: expected TerminologyHttpError, got {unexpected:?}")
+                }
+            }
+            assert!(!is_transient(&error), "{operation}");
+            assert_eq!(
+                other.received_requests().await.unwrap().len(),
+                0,
+                "{operation} with {status} reached the redirect target"
+            );
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                1,
+                "{operation}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_within_the_origin_is_followed() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let body = json!({"resourceType": "ValueSet", "expansion": {"contains": []}});
+        let location = format!("{}/new/ValueSet/$expand", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/old/ValueSet/$expand"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", location.as_str()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/new/ValueSet/$expand"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+            .mount(&server)
+            .await;
+
+        let client = TerminologyClient::new(format!("{}/old", server.uri()), FhirVersion::R4);
+
+        assert_eq!(
+            client.expand("http://example.org/vs", None).await.unwrap(),
+            body
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_loop_within_the_origin_ends_with_the_redirect_status() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let location = format!("{}/ValueSet/$expand", server.uri());
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", location.as_str()))
+            .mount(&server)
+            .await;
+
+        let client = TerminologyClient::new(server.uri(), FhirVersion::R4);
+        let error = client
+            .expand("http://example.org/vs", None)
+            .await
+            .unwrap_err()
+            .error;
+
+        assert!(
+            matches!(
+                error,
+                FhirPathError::TerminologyHttpError { status: 302, .. }
+            ),
+            "{error:?}"
+        );
+        let requests = server.received_requests().await.unwrap().len();
+        assert!(
+            (2..=MAX_SAME_ORIGIN_REDIRECTS + 2).contains(&requests),
+            "{requests} requests"
+        );
     }
 
     /// Names of the `Parameters.parameter` entries, in order.

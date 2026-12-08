@@ -1625,11 +1625,21 @@ async fn serve(
 
     // Observability: expose `/metrics` (outside the auth layer, so scrapers
     // need no token) and instrument every request with metrics + a trace span.
-    let app = app
-        .merge(helios_observability::metrics::router())
-        .layer(axum::middleware::from_fn(
-            helios_observability::middleware::track,
-        ));
+    let allowed_hosts = helios_rest::middleware::allowed_hosts::AllowedHosts::from_config(config);
+    if !allowed_hosts.is_enforced() && config.allowed_hosts.trim().is_empty() {
+        warn!(
+            host = %config.host,
+            "The Host header of requests is not checked on this bind address; \
+             set HFS_ALLOWED_HOSTS to the names this server is reached by"
+        );
+    }
+    let app = helios_rest::middleware::allowed_hosts::guard(
+        app.merge(helios_observability::metrics::router()),
+        allowed_hosts,
+    )
+    .layer(axum::middleware::from_fn(
+        helios_observability::middleware::track,
+    ));
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
 
@@ -1817,6 +1827,11 @@ fn mount_ui(
         moving_secs: u32::try_from(config.dashboard_refresh_secs).unwrap_or(u32::MAX),
         settled_secs: u32::try_from(config.dashboard_idle_refresh_secs).unwrap_or(u32::MAX),
     });
+    // A tenant purge from the web UI also removes the tenant's SQL-on-FHIR
+    // export jobs and their output, held by the controller the app built.
+    helios_ui::register_tenant_purge_hook(Arc::new(|tenant: &str| {
+        helios_rest::export::purge_tenant_export_jobs(tenant).map_err(|e| e.to_string())
+    }));
     helios_ui::set_request_timeout(std::time::Duration::from_secs(config.request_timeout));
     helios_ui::mount_with_body_limit_and_tenant_routing(
         app,
@@ -2938,17 +2953,97 @@ async fn start_sqlite(
     served
 }
 
-/// Constructs an embedded SQLite job store for backends that can't host job
-/// state themselves (MongoDB, S3). Path resolution, in priority order:
+/// Resolves where the embedded SQLite job store lives, in priority order:
 ///
 /// 1. `${HFS_BULK_EXPORT_OUTPUT_DIR}/bulk_export.db` — co-located with local
 ///    output, so single-instance dev / CI runs keep job state next to data.
 /// 2. `${HFS_DATA_DIR}/bulk_export.db` — when explicitly configured.
-/// 3. `${TMPDIR}/hfs-bulk-export-{pid}.db` — last-resort fallback that's
-///    unique per process so parallel HFS instances (e.g. CI smoke jobs running
-///    with `max-parallel`) don't race on a single file. Job state is ephemeral
-///    in this mode — fine for tests; production deployments should configure
-///    one of the persistent options above.
+/// 3. `./data/exports/bulk_export.db` — next to the default local-fs output
+///    directory, so job state survives a restart together with the files it
+///    describes.
+///
+/// The path never depends on the process and is never in the shared temp
+/// directory.
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "mongodb", all(feature = "s3", feature = "elasticsearch"))
+))]
+fn embedded_job_store_path(config: &ServerConfig) -> std::path::PathBuf {
+    const FILE_NAME: &str = "bulk_export.db";
+    if let Some(dir) = &config.bulk_export.output_dir {
+        return std::path::Path::new(dir).join(FILE_NAME);
+    }
+    if let Some(dir) = &config.data_dir {
+        return dir.join(FILE_NAME);
+    }
+    std::path::Path::new("./data/exports").join(FILE_NAME)
+}
+
+/// Creates the job store's parent directory and, on Unix, makes the database
+/// file readable and writable by the server's user only (`0600`).
+///
+/// A missing file is created empty with that mode before SQLite opens it; an
+/// existing file, and any `-wal` / `-shm` companion left next to it, has group
+/// and other access removed. SQLite gives the companions it creates later the
+/// mode of the database file.
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "mongodb", all(feature = "s3", feature = "elasticsearch"))
+))]
+fn prepare_embedded_job_store_file(job_db: &std::path::Path) -> anyhow::Result<()> {
+    if let Some(parent) = job_db.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            anyhow::anyhow!(
+                "create bulk export job DB directory {}: {e}; set \
+                 HFS_BULK_EXPORT_OUTPUT_DIR or HFS_DATA_DIR to a directory the server can write",
+                parent.display()
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(job_db);
+        match created {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => anyhow::bail!(
+                "create bulk export job DB {}: {e}; set HFS_BULK_EXPORT_OUTPUT_DIR or \
+                 HFS_DATA_DIR to a directory the server can write",
+                job_db.display()
+            ),
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = job_db.as_os_str().to_owned();
+            name.push(suffix);
+            let file = std::path::PathBuf::from(name);
+            let Ok(metadata) = std::fs::metadata(&file) else {
+                continue;
+            };
+            if metadata.permissions().mode() & 0o077 != 0 {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).map_err(
+                    |e| {
+                        anyhow::anyhow!(
+                            "restrict bulk export job DB {} to its owner: {e}",
+                            file.display()
+                        )
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Constructs an embedded SQLite job store for backends that can't host job
+/// state themselves (MongoDB, S3), at [`embedded_job_store_path`].
 ///
 /// Isolated from FHIR resource data either way.
 ///
@@ -2959,34 +3054,10 @@ async fn start_sqlite(
     any(feature = "mongodb", all(feature = "s3", feature = "elasticsearch"))
 ))]
 fn build_embedded_job_store(config: &ServerConfig) -> anyhow::Result<Arc<dyn BulkExportJobStore>> {
-    let job_db = config
-        .bulk_export
-        .output_dir
-        .clone()
-        .map(|d| format!("{d}/bulk_export.db"))
-        .or_else(|| {
-            config
-                .data_dir
-                .as_ref()
-                .map(|d| format!("{}/bulk_export.db", d.display()))
-        })
-        .unwrap_or_else(|| {
-            let mut path = std::env::temp_dir();
-            path.push(format!("hfs-bulk-export-{}.db", std::process::id()));
-            path.to_string_lossy().into_owned()
-        });
-    if let Some(parent) = std::path::Path::new(&job_db).parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            anyhow::anyhow!(
-                "create bulk export job DB directory {}: {e}",
-                parent.display()
-            )
-        })?;
-    }
+    let job_db = embedded_job_store_path(config);
+    prepare_embedded_job_store_file(&job_db)?;
     let job_backend = SqliteBackend::with_config(
-        &job_db,
+        job_db,
         SqliteBackendConfig {
             fhir_version: config.default_fhir_version,
             data_dir: config.data_dir.clone(),
@@ -3621,7 +3692,7 @@ async fn build_bulk_submit(
         );
     }
     #[cfg(feature = "ui")]
-    helios_ui::set_bulk_submit_trusted_providers(&cfg.trusted_providers);
+    helios_ui::set_bulk_submit_trusted_providers(trusted_providers.origins());
     let token_provider: Option<Arc<dyn helios_persistence::core::FileTokenProvider>> = match (
         cfg.client_id.as_deref(),
         cfg.private_key.as_deref(),
@@ -3659,6 +3730,7 @@ async fn build_bulk_submit(
         .with_read_timeout(std::time::Duration::from_secs(cfg.fetch_read_timeout_secs))
         .with_decryption_keys(decryption_keys)
         .with_body_limits(cfg.max_manifest_bytes, cfg.max_encrypted_file_bytes)
+        .with_encrypted_memory_budget(cfg.effective_encrypted_memory_budget_bytes())
         .with_encrypted_file_fetch_timeout(std::time::Duration::from_secs(
             cfg.encrypted_file_fetch_timeout_secs,
         ))
@@ -7178,6 +7250,140 @@ mod tests {
                  (#1161); nothing recorded means composite_submit_jobs handed the worker \
                  the raw primary"
             );
+        }
+    }
+
+    #[cfg(all(
+        feature = "sqlite",
+        any(feature = "mongodb", all(feature = "s3", feature = "elasticsearch"))
+    ))]
+    mod embedded_job_store {
+        use super::*;
+        use std::path::{Path, PathBuf};
+
+        fn scratch_dir(label: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "hfs_job_store_{label}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn config_with_output_dir(dir: &Path) -> ServerConfig {
+            let mut config = ServerConfig::default();
+            config.bulk_export.output_dir = Some(dir.to_string_lossy().into_owned());
+            config
+        }
+
+        #[test]
+        fn path_defaults_next_to_the_local_output_and_not_in_the_temp_dir() {
+            let path = embedded_job_store_path(&ServerConfig::default());
+            assert_eq!(path, Path::new("./data/exports").join("bulk_export.db"));
+            assert!(!path.starts_with(std::env::temp_dir()), "{path:?}");
+        }
+
+        #[test]
+        fn path_prefers_the_output_dir_then_the_data_dir() {
+            let mut config = ServerConfig {
+                data_dir: Some(PathBuf::from("/srv/hfs")),
+                ..Default::default()
+            };
+            assert_eq!(
+                embedded_job_store_path(&config),
+                Path::new("/srv/hfs").join("bulk_export.db")
+            );
+
+            config.bulk_export.output_dir = Some("/srv/exports".to_string());
+            assert_eq!(
+                embedded_job_store_path(&config),
+                Path::new("/srv/exports").join("bulk_export.db")
+            );
+        }
+
+        #[test]
+        fn prepare_creates_the_missing_parent_directory() {
+            let root = scratch_dir("parent");
+            let job_db = root.join("nested").join("exports").join("bulk_export.db");
+
+            prepare_embedded_job_store_file(&job_db).unwrap();
+
+            assert!(job_db.parent().unwrap().is_dir());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn job_store_opens_in_the_configured_directory_and_reopens_there() {
+            let root = scratch_dir("open");
+            let config = config_with_output_dir(&root);
+
+            drop(build_embedded_job_store(&config).unwrap());
+            assert!(root.join("bulk_export.db").is_file());
+            drop(build_embedded_job_store(&config).unwrap());
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn prepare_creates_the_database_file_owner_only() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = scratch_dir("create");
+            let job_db = root.join("bulk_export.db");
+
+            prepare_embedded_job_store_file(&job_db).unwrap();
+
+            let mode = std::fs::metadata(&job_db).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn prepare_tightens_an_existing_database_and_its_companions() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = scratch_dir("tighten");
+            let job_db = root.join("bulk_export.db");
+            let files = [
+                job_db.clone(),
+                root.join("bulk_export.db-wal"),
+                root.join("bulk_export.db-shm"),
+            ];
+            for file in &files {
+                std::fs::write(file, b"").unwrap();
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+
+            prepare_embedded_job_store_file(&job_db).unwrap();
+
+            for file in &files {
+                let mode = std::fs::metadata(file).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{}: {mode:o}", file.display());
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn job_store_files_stay_owner_only_once_sqlite_has_written_them() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = scratch_dir("sqlite");
+            let store = build_embedded_job_store(&config_with_output_dir(&root)).unwrap();
+
+            for entry in std::fs::read_dir(&root).unwrap() {
+                let entry = entry.unwrap();
+                let mode = entry.metadata().unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0, "{:?}: {mode:o}", entry.file_name());
+            }
+            drop(store);
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }

@@ -110,6 +110,11 @@ before evaluation. This fixed both composite value components and plain `value[x
   terminology server's `$expand`, then matched as a plain token OR list. Works on every backend when
   `HFS_TERMINOLOGY_SERVER` is configured; URI `:above`/`:below` is separate and native (above).
 
+When a terminology expansion for `:in` or token `:above`/`:below` (², ³) fails,
+`Prefer: handling=strict` fails the search (`400`/`422`/`501`/`503`) and lenient handling drops
+the parameter with a searchset warning entry (#3466; see
+[`crates/rest/README.md`](../../rest/README.md)).
+
 The REST layer parses **all** of these modifiers (`crates/rest/src/extractors/search_query_builder.rs`)
 regardless of backend; unsupported ones either no-op, error, or (for some ES/Mongo cases) return no
 matches. MongoDB fails closed with an explicit error on unsupported modifiers; Elasticsearch tends
@@ -237,7 +242,8 @@ Ordered roughly by impact:
 2. **Terminology-dependent modifiers** — `:in` and token `:above`/`:below` are resolved at the REST
    layer via terminology `$expand` (functional when `HFS_TERMINOLOGY_SERVER` is set; no native
    in-backend resolution). `:not-in` still returns `501` — negated value-set filtering is the
-   remaining gap.
+   remaining gap. A failed expansion fails the search under `Prefer: handling=strict` and is
+   dropped with a searchset warning otherwise (#3466; see `crates/rest/README.md`).
    URI `:above`/`:below` (hierarchical prefix, no service needed) *is* implemented on SQLite/PG/ES.
 3. **PostgreSQL modifier gaps** — only the `:text-advanced` modifier remains unimplemented relative
    to SQLite (`:exact`, `:contains`, `:not`, `:missing`, `:of-type`, URI `:above`/`:below`, and
