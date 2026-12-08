@@ -621,3 +621,8 @@ mod tests {
 /// The planner guard against a real PostgreSQL (starts a container).
 #[cfg(test)]
 mod planner_guard_tests;
+
+/// Plan guarantees for the `generate_series(1, 1)` narrow-projection barrier
+/// on PostgreSQL 16 and 18 (starts containers).
+#[cfg(test)]
+mod barrier_plan_tests;

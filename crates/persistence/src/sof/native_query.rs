@@ -350,6 +350,7 @@ impl Composer<'_> {
         // the row runners' JSON objects.
         let mut seen = HashSet::new();
         let mut projection = Vec::with_capacity(compiled.columns.len());
+        let mut output_names = Vec::with_capacity(compiled.columns.len());
         for (i, name) in compiled.columns.iter().enumerate() {
             if !seen.insert(name.as_str()) {
                 continue;
@@ -361,20 +362,63 @@ impl Composer<'_> {
                 .map(|c| c.fhir_type.clone())
                 .unwrap_or_else(|| ColumnFhirType::String("string".to_string()));
             let decode = compiled.column_decodes.get(i).copied().unwrap_or_default();
+            let qname = quoted(name)?;
             projection.push(format!(
-                "{} AS {}",
+                "{} AS {qname}",
                 typed_column(self.dialect, &raw_columns[i], &fhir_type, decode),
-                quoted(name)?
             ));
+            output_names.push(qname);
         }
         self.ctes.push(format!(
             "{raw}({}) AS (\n{view_sql}\n)",
             raw_columns.join(", ")
         ));
-        self.ctes.push(format!(
-            "{node} AS (SELECT {} FROM {raw})",
-            projection.join(", ")
-        ));
+        match self.dialect {
+            SqlDialect::Postgres => {
+                // Pick a barrier column alias that cannot collide with any
+                // projected column name of this view (case-insensitively).
+                let mut barrier = format!("{RESERVED_RELATION_PREFIX}barrier");
+                while seen.iter().any(|col| col.eq_ignore_ascii_case(&barrier)) {
+                    barrier.push('_');
+                }
+                let qbarrier = quoted(&barrier)?;
+                let qsub = quoted(&format!("{RESERVED_RELATION_PREFIX}p_{index}"))?;
+                // PostgreSQL narrow-projection barrier: placing
+                // `generate_series(1, 1)` in the inner targetlist sets
+                // `hasTargetSRFs = true` with an exact `rows = 1` planner
+                // support function, `IMMUTABLE`, and `PARALLEL SAFE`. This
+                // produces three measured planner effects (pinned by plan
+                // tests on PostgreSQL 16 and 18 in `postgres_native`):
+                //
+                // 1. Blocks `pull_up_simple_subquery`, keeping the full
+                //    `r.data` JSONB document out of Hash Joins, Sorts, and
+                //    HashAggregates so only the narrow projected columns cross
+                //    the view boundary.
+                // 2. Fixes the 1-group cardinality collapse caused by the
+                //    1-row lateral `jsonb_extract_path` scan: `estimate_num_groups`
+                //    sizes `GROUP BY` from the subquery's row estimate instead
+                //    of `rows = 1`, yielding hash/merge joins without needing
+                //    `enable_nestloop = off`.
+                // 3. Stays `PARALLEL SAFE` (`Parallel Seq/Index Scan`,
+                //    `Parallel Hash Join`, `Parallel Partial HashAggregate`)
+                //    while PostgreSQL still pushes outer `WHERE` predicates on
+                //    non-SRF columns down past the barrier into the view scan.
+                //
+                // The outer `SELECT` drops the barrier column so `SELECT *` on
+                // the view's label never exposes it.
+                self.ctes.push(format!(
+                    "{node} AS (SELECT {} FROM (SELECT {}, generate_series(1, 1) AS {qbarrier} FROM {raw}) AS {qsub})",
+                    output_names.join(", "),
+                    projection.join(", "),
+                ));
+            }
+            SqlDialect::Sqlite => {
+                self.ctes.push(format!(
+                    "{node} AS (SELECT {} FROM {raw})",
+                    projection.join(", ")
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -617,5 +661,61 @@ mod tests {
         assert_eq!(label_keys(SqlDialect::Postgres, "Obs"), vec!["obs", "Obs"]);
         assert_eq!(label_keys(SqlDialect::Postgres, "obs"), vec!["obs"]);
         assert_eq!(label_keys(SqlDialect::Sqlite, "Obs"), vec!["obs"]);
+    }
+
+    #[tokio::test]
+    async fn postgres_view_cte_wraps_projection_with_hidden_barrier() {
+        let view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "__sof_barrier", "path": "gender", "type": "code"}
+            ]}]
+        });
+        let query = NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "patients".to_string(),
+                labels: vec!["patients".to_string()],
+                source: NativeRelationSource::View(view),
+                slice: None,
+            }],
+            sql: "SELECT * FROM patients".to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 10,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+        };
+        let pg = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg.sql.contains(
+                "\"__sof_node_0\" AS (SELECT \"id\", \"__sof_barrier\" FROM (SELECT \"c0\" AS \"id\", \"c1\" AS \"__sof_barrier\", generate_series(1, 1) AS \"__sof_barrier_\" FROM \"__sof_raw_0\") AS \"__sof_p_0\")"
+            ),
+            "{}",
+            pg.sql
+        );
+
+        let sqlite = compose(
+            SqlDialect::Sqlite,
+            FhirVersion::default_enabled(),
+            "t",
+            &query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(!sqlite.sql.contains("generate_series"), "{}", sqlite.sql);
     }
 }
