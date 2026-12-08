@@ -96,6 +96,23 @@ pub async fn record_cross_origin_refusal(
     sink.record(builder.build()).await;
 }
 
+/// Records, as one event, `count` requests refused for their origin that were
+/// not recorded one by one because too many arrived in a short time.
+pub async fn record_suppressed_cross_origin_refusals(
+    sink: &dyn AuditSink,
+    source_observer: &str,
+    count: u64,
+) {
+    let event = AuditEventBuilder::new(source_observer)
+        .action(AuditAction::Execute)
+        .outcome("8")
+        .outcome_desc(format!(
+            "{count} further cross-origin requests were refused and not recorded individually"
+        ))
+        .build();
+    sink.record(event).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

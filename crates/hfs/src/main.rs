@@ -1985,6 +1985,14 @@ fn audit_ui_cross_site_refusals(sink: Arc<dyn AuditSink>) {
         let source_observer = source_observer.clone();
         let excluded = exclusions.is_excluded(&refusal.path, &refusal.method);
         async move {
+            if refusal.suppressed_earlier > 0 {
+                helios_rest::record_suppressed_cross_origin_refusals(
+                    sink.as_ref(),
+                    &source_observer,
+                    refusal.suppressed_earlier,
+                )
+                .await;
+            }
             if !excluded {
                 helios_rest::record_cross_origin_refusal(
                     sink.as_ref(),

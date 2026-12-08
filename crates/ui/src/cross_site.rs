@@ -8,14 +8,22 @@
 //! position and session. The HTS UI closed the same hole for its import page
 //! (#2776); this applies the check to every unsafe method under `/ui`.
 //!
-//! Every refusal is logged at `warn` and handed to the recorder the server
+//! A refusal is logged at `warn` and handed to the recorder the server
 //! installed with [`set_cross_site_refusal_recorder`], which writes it to the
 //! audit trail. The recorder is **process-wide**, like the interactive login,
 //! because the audit sink is built before the UI is mounted.
+//!
+//! Anyone who can reach the UI can have a write refused, with no credential,
+//! so the refusals reported one by one are bounded: the first
+//! [`REFUSALS_REPORTED_PER_WINDOW`] in a [`REFUSAL_WINDOW`], counted across
+//! all clients. Later ones in the window are still answered `403` but only
+//! counted, and the count is reported with the first refusal after the window
+//! closes.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{Request, State},
@@ -40,17 +48,90 @@ pub struct CrossSiteRefusal {
     /// request tried to act as. `None` when there is no login, no cookie, or
     /// no live session behind the cookie.
     pub user: Option<SessionPrincipal>,
+    /// How many refusals before this one were not reported one by one,
+    /// because more than the budget arrived in one window. Zero as a rule.
+    pub suppressed_earlier: u64,
 }
+
+/// The time over which refused writes are counted.
+const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
+
+/// How many refused writes are logged and recorded one by one per
+/// [`REFUSAL_WINDOW`]: what the REST layer allows one peer for failed
+/// authentications.
+const REFUSALS_REPORTED_PER_WINDOW: u32 = 10;
+
+/// Counts refused writes so that a flood of them writes a bounded number of
+/// log lines and audit events.
+struct RefusalBudget {
+    window_start: Option<Instant>,
+    reported: u32,
+    suppressed: u64,
+}
+
+/// What [`RefusalBudget::note`] decided for one refusal.
+#[derive(Debug, PartialEq, Eq)]
+struct RefusalReport {
+    /// Whether this refusal is logged and recorded.
+    report: bool,
+    /// Whether this is the first refusal of the window left unreported.
+    suppression_starts: bool,
+    /// Refusals of an earlier window that were left unreported and have not
+    /// been summarized yet. Non-zero only when `report` is set.
+    suppressed_earlier: u64,
+}
+
+impl RefusalBudget {
+    const fn new() -> Self {
+        Self {
+            window_start: None,
+            reported: 0,
+            suppressed: 0,
+        }
+    }
+
+    /// Counts one refusal at `now`.
+    fn note(&mut self, now: Instant) -> RefusalReport {
+        let mut suppressed_earlier = 0;
+        if self
+            .window_start
+            .is_none_or(|start| now.duration_since(start) >= REFUSAL_WINDOW)
+        {
+            suppressed_earlier = self.suppressed;
+            self.window_start = Some(now);
+            self.reported = 0;
+            self.suppressed = 0;
+        }
+        if self.reported < REFUSALS_REPORTED_PER_WINDOW {
+            self.reported += 1;
+            RefusalReport {
+                report: true,
+                suppression_starts: false,
+                suppressed_earlier,
+            }
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            RefusalReport {
+                report: false,
+                suppression_starts: self.suppressed == 1,
+                suppressed_earlier: 0,
+            }
+        }
+    }
+}
+
+static REFUSAL_BUDGET: Mutex<RefusalBudget> = Mutex::new(RefusalBudget::new());
 
 type Recorder =
     Arc<dyn Fn(CrossSiteRefusal) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 static RECORDER: RwLock<Option<Recorder>> = RwLock::new(None);
 
-/// Install (or replace) the process-wide recorder that every refused
-/// cross-site `/ui` write is handed to, after it is logged. The server
-/// installs one that writes an AuditEvent; without one a refusal is only
-/// logged.
+/// Install (or replace) the process-wide recorder that a refused cross-site
+/// `/ui` write is handed to, after it is logged. The server installs one that
+/// writes an AuditEvent; without one a refusal is only logged. A flood of
+/// refusals reaches the recorder a bounded number of times per minute; the
+/// rest arrive later as [`CrossSiteRefusal::suppressed_earlier`].
 pub fn set_cross_site_refusal_recorder<F, Fut>(recorder: F)
 where
     F: Fn(CrossSiteRefusal) -> Fut + Send + Sync + 'static,
@@ -87,6 +168,7 @@ fn describe_refusal(
         path: path.to_string(),
         origin: RequestOrigin::from_headers(headers),
         user,
+        suppressed_earlier: 0,
     }
 }
 
@@ -99,7 +181,8 @@ pub(crate) fn is_cross_site(headers: &HeaderMap, public_base_url: &str) -> bool 
 
 /// Middleware: answers `403` to a cross-site request with an unsafe method on
 /// a `/ui` path, before the session gate or any handler runs. The refusal is
-/// logged and reported to the installed recorder.
+/// logged and reported to the installed recorder, within the budget described
+/// in the module documentation.
 pub(crate) async fn refuse_cross_site_writes(
     State(state): State<WebState>,
     request: Request,
@@ -113,12 +196,44 @@ pub(crate) async fn refuse_cross_site_writes(
         && request.uri().path().starts_with("/ui")
         && is_cross_site(request.headers(), &state.public_base_url)
     {
-        let refusal = describe_refusal(
+        let refused = (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "cross-site request refused",
+        )
+            .into_response();
+        let budget = REFUSAL_BUDGET
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note(Instant::now());
+        if !budget.report {
+            if budget.suppression_starts {
+                tracing::warn!(
+                    window_secs = REFUSAL_WINDOW.as_secs(),
+                    "Repeated cross-site writes to the UI refused: further ones are counted, \
+                     not logged or audited one by one, until the window closes"
+                );
+            }
+            tracing::debug!(
+                path = %request.uri().path(),
+                "Cross-site write to the UI refused"
+            );
+            return refused;
+        }
+        if budget.suppressed_earlier > 0 {
+            tracing::warn!(
+                count = budget.suppressed_earlier,
+                "Cross-site writes to the UI that were refused and not logged or audited \
+                 one by one"
+            );
+        }
+        let mut refusal = describe_refusal(
             request.method(),
             request.uri().path(),
             request.headers(),
             state.login.as_ref().map(|login| &*login.sessions),
         );
+        refusal.suppressed_earlier = budget.suppressed_earlier;
         tracing::warn!(
             path = %refusal.path,
             method = %refusal.method,
@@ -130,12 +245,7 @@ pub(crate) async fn refuse_cross_site_writes(
         if let Some(record) = installed_recorder() {
             record(refusal).await;
         }
-        return (
-            StatusCode::FORBIDDEN,
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            "cross-site request refused",
-        )
-            .into_response();
+        return refused;
     }
     next.run(request).await
 }
@@ -143,8 +253,8 @@ pub(crate) async fn refuse_cross_site_writes(
 #[cfg(test)]
 mod tests {
     use super::{
-        CrossSiteRefusal, describe_refusal, installed_recorder, is_cross_site,
-        set_cross_site_refusal_recorder,
+        CrossSiteRefusal, REFUSAL_WINDOW, REFUSALS_REPORTED_PER_WINDOW, RefusalBudget,
+        describe_refusal, installed_recorder, is_cross_site, set_cross_site_refusal_recorder,
     };
     use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
     use helios_auth::{LoginConfig, Session, SessionPrincipal, SessionStore};
@@ -238,6 +348,43 @@ mod tests {
         let known = headers(&[("cookie", "__Host-hfs_session=sess-1")]);
         let refusal = describe_refusal(&Method::POST, "/ui/tenants", &known, None);
         assert!(refusal.user.is_none(), "no login installed: no user");
+    }
+
+    #[test]
+    fn a_flood_of_refusals_is_reported_a_bounded_number_of_times() {
+        let mut budget = RefusalBudget::new();
+        let start = Instant::now();
+        let reports: Vec<_> = (0..300).map(|_| budget.note(start)).collect();
+        assert_eq!(
+            reports.iter().filter(|r| r.report).count(),
+            REFUSALS_REPORTED_PER_WINDOW as usize
+        );
+        assert!(reports.iter().all(|r| r.suppressed_earlier == 0));
+        assert_eq!(reports.iter().filter(|r| r.suppression_starts).count(), 1);
+
+        // The first refusal of the next window is reported again and carries
+        // the count the closed window left out; the one after it does not.
+        let later = start + REFUSAL_WINDOW;
+        let first = budget.note(later);
+        assert!(first.report);
+        assert_eq!(
+            first.suppressed_earlier,
+            300 - u64::from(REFUSALS_REPORTED_PER_WINDOW)
+        );
+        let second = budget.note(later);
+        assert!(second.report);
+        assert_eq!(second.suppressed_earlier, 0);
+    }
+
+    #[test]
+    fn a_few_refusals_are_each_reported() {
+        let mut budget = RefusalBudget::new();
+        let now = Instant::now();
+        for _ in 0..3 {
+            let report = budget.note(now);
+            assert!(report.report);
+            assert_eq!(report.suppressed_earlier, 0);
+        }
     }
 
     #[tokio::test]
