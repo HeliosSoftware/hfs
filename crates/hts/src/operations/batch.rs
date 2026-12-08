@@ -48,6 +48,7 @@ fn error_status(e: &HtsError) -> &'static str {
         HtsError::Conflict(_) => "409",
         HtsError::PreconditionFailed(_) => "412",
         HtsError::TooCostly(_) => "422",
+        HtsError::Busy(_) => "503",
     }
 }
 
@@ -71,6 +72,7 @@ fn error_to_outcome(e: &HtsError) -> Value {
         HtsError::Internal(_) | HtsError::StorageError(_) => "exception",
         HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => "conflict",
         HtsError::TooCostly(_) => "too-costly",
+        HtsError::Busy(_) => "throttled",
     };
     json!({
         "resourceType": "OperationOutcome",
