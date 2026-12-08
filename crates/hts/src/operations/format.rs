@@ -133,8 +133,9 @@ fn write_object_children(out: &mut String, obj: &serde_json::Map<String, Value>)
 /// Whether `name` can be spliced into an element tag as is: a letter or
 /// underscore followed by letters, digits, `_`, `-` or `.`. Every FHIR
 /// element and resource name satisfies this; stored JSON keys that do not
-/// are left out of the XML form rather than written into the markup.
-fn is_xml_element_name(name: &str) -> bool {
+/// are left out of the XML form rather than written into the markup, and the
+/// write paths refuse a resource that carries one.
+pub(crate) fn is_xml_element_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))

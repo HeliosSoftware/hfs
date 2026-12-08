@@ -525,6 +525,29 @@ mod tests {
     }
 
     #[test]
+    fn crud_resource_with_a_key_that_is_not_an_element_name_is_refused() {
+        let resource = serde_json::json!({
+            "resourceType": "ValueSet",
+            "id": "vs",
+            "url": "http://example.org/vs",
+            "compose": {"include": [{"system": "http://example.org/cs", "not a name": 1}]}
+        });
+        match super::parse_crud_resource("ValueSet", &resource) {
+            Err(crate::error::HtsError::InvalidRequest(message)) => {
+                assert!(message.contains("not a name"), "{message}");
+            }
+            other => panic!("expected InvalidRequest, got ok={}", other.is_ok()),
+        }
+
+        let mut valid = resource.clone();
+        valid["compose"]["include"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("not a name");
+        assert!(super::parse_crud_resource("ValueSet", &valid).is_ok());
+    }
+
+    #[test]
     fn empty_spec_allows_everything() {
         for spec in ["", "  ", ",", " , "] {
             let f = LanguageFilter::parse(spec);
