@@ -124,8 +124,8 @@ pub use implied_system::{
     NO_TOKEN_SYSTEM, implied_code_system, narrow_implied_code_systems,
     narrow_parameter_implied_code_systems,
 };
-pub use in_resolver::{query_has_in, resolve_in};
-pub use list_resolver::{query_has_list, resolve_list};
+pub use in_resolver::{query_has_in, resolve_in, resolve_in_with};
+pub use list_resolver::{MembershipGuard, query_has_list, resolve_list, resolve_list_with};
 pub use loader::SearchParameterLoader;
 pub use metadata_modifier::reject_unsupported_metadata_modifier;
 pub use numeric_value::{
