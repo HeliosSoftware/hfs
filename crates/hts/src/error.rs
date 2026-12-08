@@ -19,6 +19,7 @@
 //! | [`Conflict`] | 409 | `conflict` | `conflict` |
 //! | [`PreconditionFailed`] | 412 | `conflict` | `conflict` |
 //! | [`TooCostly`] | 422 | `too-costly` | `too-costly` |
+//! | [`Busy`] | 503 | `throttled` | `throttled` |
 //!
 //! [`NotFound`]: HtsError::NotFound
 //! [`Gone`]: HtsError::Gone
@@ -30,10 +31,11 @@
 //! [`Conflict`]: HtsError::Conflict
 //! [`PreconditionFailed`]: HtsError::PreconditionFailed
 //! [`TooCostly`]: HtsError::TooCostly
+//! [`Busy`]: HtsError::Busy
 
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header::RETRY_AFTER},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -41,10 +43,13 @@ use thiserror::Error;
 
 /// All errors that the HTS service can produce.
 ///
-/// Each variant carries a human-readable diagnostic message that is embedded
-/// verbatim in the `OperationOutcome.issue[0].diagnostics` field of the HTTP
-/// response.  See the module-level documentation for the HTTP status code each
-/// variant maps to.
+/// Each variant carries a human-readable diagnostic message. For every
+/// variant except [`HtsError::Internal`] and [`HtsError::StorageError`] that
+/// message is embedded verbatim in the
+/// `OperationOutcome.issue[0].diagnostics` field of the HTTP response. The
+/// two server-fault variants are answered with [`SERVER_FAULT_MESSAGE`] and
+/// their message is written to the server log instead. See the module-level
+/// documentation for the HTTP status code each variant maps to.
 #[derive(Debug, Error)]
 #[allow(dead_code)]
 pub enum HtsError {
@@ -100,9 +105,58 @@ pub enum HtsError {
     /// `too-costly`, per the FHIR `$expand` specification.
     #[error("Expansion too costly: {0}")]
     TooCostly(String),
+
+    /// The server is already running as much of this kind of work as it
+    /// allows at once. The caller may retry. Maps to HTTP 503 with a
+    /// `Retry-After` header and FHIR issue code `throttled`.
+    #[error("Server busy: {0}")]
+    Busy(String),
 }
 
+/// The text a response carries in place of the message of an
+/// [`HtsError::Internal`] or [`HtsError::StorageError`].
+pub const SERVER_FAULT_MESSAGE: &str = "The server could not complete the request because of an internal error. \
+     The detail was written to the server log.";
+
+/// The `Retry-After` value, in seconds, sent with [`HtsError::Busy`].
+pub const BUSY_RETRY_AFTER_SECS: u64 = 5;
+
 impl HtsError {
+    /// Whether this is a server-side fault whose message must not reach a
+    /// client: it can carry database driver or connection-pool text.
+    pub fn is_server_fault(&self) -> bool {
+        matches!(self, HtsError::Internal(_) | HtsError::StorageError(_))
+    }
+
+    /// The message to put in a response body.
+    ///
+    /// [`SERVER_FAULT_MESSAGE`] for a server fault, the variant's own message
+    /// otherwise.
+    pub fn client_message(&self) -> &str {
+        match self {
+            HtsError::Internal(_) | HtsError::StorageError(_) => SERVER_FAULT_MESSAGE,
+            HtsError::NotFound(msg)
+            | HtsError::Gone(msg)
+            | HtsError::NotSupported(msg)
+            | HtsError::InvalidRequest(msg)
+            | HtsError::VsInvalid(msg)
+            | HtsError::Conflict(msg)
+            | HtsError::PreconditionFailed(msg)
+            | HtsError::TooCostly(msg)
+            | HtsError::Busy(msg) => msg,
+        }
+    }
+
+    /// Writes the withheld message of a server fault to the log at `error`.
+    ///
+    /// Does nothing for the other variants. The event is recorded inside the
+    /// current request span, which names the method and path.
+    pub fn log_server_fault(&self) {
+        if self.is_server_fault() {
+            tracing::error!(error = %self, "HTS request failed with a server fault");
+        }
+    }
+
     /// The `too-costly` error for an expansion of `total` codes over `limit`.
     ///
     /// `subject` names what was expanded (`"ValueSet expansion"`,
@@ -122,7 +176,8 @@ impl HtsError {
 /// Converts an [`HtsError`] into an Axum HTTP response.
 ///
 /// The response body is always a FHIR `OperationOutcome` JSON object with a
-/// single issue entry whose `diagnostics` field carries the error message.
+/// single issue entry whose `diagnostics` field carries
+/// [`HtsError::client_message`]. A server fault is logged here.
 /// [`HtsError::TooCostly`] is handled first because it has a distinct FHIR
 /// issue code (`too-costly`) and HTTP status (422) that differ from the
 /// generic 500 path.
@@ -157,55 +212,35 @@ impl IntoResponse for HtsError {
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response();
         }
 
-        // (status, FHIR-issue-code, tx-issue-type, diagnostics)
+        self.log_server_fault();
+        let diagnostics = self.client_message();
+        let retry_after = matches!(self, HtsError::Busy(_));
+
+        // (status, FHIR-issue-code, tx-issue-type)
         // The FHIR issue `code` and the `tx-issue-type` coding are usually
         // identical, but VsInvalid splits them: FHIR code stays `invalid`
         // (preserving the HTTP-level meaning) while tx-issue-type signals
         // `vs-invalid` so the IG validator can route the failure to a
         // ValueSet-definition diagnostic.
-        let (status, code, tx_issue_type, diagnostics) = match &self {
-            HtsError::NotFound(msg) => (
-                StatusCode::NOT_FOUND,
-                "not-found",
-                "not-found",
-                msg.as_str(),
-            ),
-            HtsError::Gone(msg) => (StatusCode::GONE, "deleted", "not-found", msg.as_str()),
-            HtsError::NotSupported(msg) => (
+        let (status, code, tx_issue_type) = match &self {
+            HtsError::NotFound(_) => (StatusCode::NOT_FOUND, "not-found", "not-found"),
+            HtsError::Gone(_) => (StatusCode::GONE, "deleted", "not-found"),
+            HtsError::NotSupported(_) => (
                 StatusCode::NOT_IMPLEMENTED,
                 "not-supported",
                 "not-supported",
-                msg.as_str(),
             ),
-            HtsError::InvalidRequest(msg) => {
-                (StatusCode::BAD_REQUEST, "invalid", "invalid", msg.as_str())
+            HtsError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid", "invalid"),
+            HtsError::VsInvalid(_) => (StatusCode::BAD_REQUEST, "invalid", "vs-invalid"),
+            HtsError::Internal(_) | HtsError::StorageError(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "exception", "exception")
             }
-            HtsError::VsInvalid(msg) => (
-                StatusCode::BAD_REQUEST,
-                "invalid",
-                "vs-invalid",
-                msg.as_str(),
-            ),
-            HtsError::Internal(msg) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "exception",
-                "exception",
-                msg.as_str(),
-            ),
-            HtsError::StorageError(msg) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "exception",
-                "exception",
-                msg.as_str(),
-            ),
-            HtsError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", "conflict", msg.as_str()),
-            HtsError::PreconditionFailed(msg) => (
-                StatusCode::PRECONDITION_FAILED,
-                "conflict",
-                "conflict",
-                msg.as_str(),
-            ),
+            HtsError::Conflict(_) => (StatusCode::CONFLICT, "conflict", "conflict"),
+            HtsError::PreconditionFailed(_) => {
+                (StatusCode::PRECONDITION_FAILED, "conflict", "conflict")
+            }
             HtsError::TooCostly(_) => unreachable!("handled above"),
+            HtsError::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "throttled", "throttled"),
         };
 
         // The HL7 IG validator's TxTesterScrubbers strips OperationOutcome.issue
@@ -228,6 +263,150 @@ impl IntoResponse for HtsError {
             }]
         });
 
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if retry_after {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(BUSY_RETRY_AFTER_SECS));
+        }
+        response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[tokio::test]
+    async fn busy_is_a_503_with_retry_after_and_a_throttled_outcome() {
+        let response = HtsError::Busy("too many expansions".into()).into_response();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("5")
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let outcome: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+        assert_eq!(outcome["resourceType"], "OperationOutcome");
+        assert_eq!(outcome["issue"][0]["code"], "throttled");
+        assert_eq!(outcome["issue"][0]["diagnostics"], "too many expansions");
+    }
+
+    async fn outcome(error: HtsError) -> (StatusCode, Value) {
+        let response = error.into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn server_faults_answer_the_fixed_message() {
+        for error in [
+            HtsError::StorageError(
+                "Pool error: timed out waiting for connection: unable to open database file \
+                 /var/lib/hts/terminology.db"
+                    .into(),
+            ),
+            HtsError::StorageError(
+                "error connecting to server: password authentication failed for user \"hts\""
+                    .into(),
+            ),
+            HtsError::Internal("JSON serialization failed: key must be a string".into()),
+        ] {
+            let (status, body) = outcome(error).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            let issue = &body["issue"][0];
+            assert_eq!(issue["severity"], "error");
+            assert_eq!(issue["code"], "exception");
+            assert_eq!(issue["details"]["coding"][0]["code"], "exception");
+            assert_eq!(issue["details"]["text"], SERVER_FAULT_MESSAGE);
+            assert_eq!(issue["diagnostics"], SERVER_FAULT_MESSAGE);
+            let text = body.to_string();
+            for leaked in ["Pool error", "terminology.db", "password", "serialization"] {
+                assert!(!text.contains(leaked), "{leaked} reached the response");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn client_errors_keep_their_own_message() {
+        for (error, status, code) in [
+            (
+                HtsError::NotFound("CodeSystem/missing".into()),
+                StatusCode::NOT_FOUND,
+                "not-found",
+            ),
+            (
+                HtsError::Gone("CodeSystem/example/_history/2".into()),
+                StatusCode::GONE,
+                "deleted",
+            ),
+            (
+                HtsError::NotSupported("post-coordination".into()),
+                StatusCode::NOT_IMPLEMENTED,
+                "not-supported",
+            ),
+            (
+                HtsError::InvalidRequest("missing 'code'".into()),
+                StatusCode::BAD_REQUEST,
+                "invalid",
+            ),
+            (
+                HtsError::VsInvalid("filter has no value".into()),
+                StatusCode::BAD_REQUEST,
+                "invalid",
+            ),
+            (
+                HtsError::Conflict("resource changed".into()),
+                StatusCode::CONFLICT,
+                "conflict",
+            ),
+            (
+                HtsError::PreconditionFailed("version mismatch".into()),
+                StatusCode::PRECONDITION_FAILED,
+                "conflict",
+            ),
+            (
+                HtsError::TooCostly("too many codes".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "too-costly",
+            ),
+        ] {
+            let message = error.client_message().to_string();
+            assert!(!error.is_server_fault());
+            let (got, body) = outcome(error).await;
+            assert_eq!(got, status);
+            assert_eq!(body["issue"][0]["code"], code);
+            assert_eq!(body["issue"][0]["diagnostics"], message.as_str());
+            assert_eq!(body["issue"][0]["details"]["text"], message.as_str());
+            assert_ne!(message, SERVER_FAULT_MESSAGE);
+        }
+    }
+
+    #[test]
+    fn client_message_withholds_only_server_faults() {
+        let storage = HtsError::StorageError("connection lost".into());
+        assert!(storage.is_server_fault());
+        assert_eq!(storage.client_message(), SERVER_FAULT_MESSAGE);
+        assert_eq!(storage.to_string(), "Storage error: connection lost");
+
+        let internal = HtsError::Internal("unexpected failure".into());
+        assert!(internal.is_server_fault());
+        assert_eq!(internal.client_message(), SERVER_FAULT_MESSAGE);
+        assert_eq!(internal.to_string(), "Internal error: unexpected failure");
+
+        assert_eq!(
+            HtsError::InvalidRequest("missing 'code'".into()).client_message(),
+            "missing 'code'"
+        );
     }
 }

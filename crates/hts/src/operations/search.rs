@@ -10,6 +10,10 @@
 //! resources matching the search across all pages, and the Bundle carries
 //! `self`, `previous`, and `next` links for navigating the pages.
 //! `_summary=count` returns only `total`, with no entries.
+//!
+//! A page is bounded in bytes as well as in entries
+//! (`HTS_MAX_SEARCH_PAGE_BYTES`). A page that would exceed the bound ends
+//! early, and its `next` link starts at the first resource it left out.
 
 use axum::{
     Json,
@@ -160,6 +164,105 @@ const DEFAULT_PAGE_SIZE: u32 = 20;
 /// ask for every stored resource, with its full JSON, in one response.
 const MAX_PAGE_SIZE: u32 = 1000;
 
+/// Rows requested from the backend before anything is known about their
+/// size. Equal to the default page size, so a default search stays one query.
+const FIRST_CHUNK: u32 = DEFAULT_PAGE_SIZE;
+
+/// Bytes a resource occupies in `Bundle.entry` besides its own JSON:
+/// `{"resource":` `}` and the separating comma.
+const ENTRY_OVERHEAD_BYTES: usize = 14;
+
+/// One page of search results.
+struct SearchPage {
+    resources: Vec<Value>,
+    /// The page stopped before `_count` entries because the next resource
+    /// did not fit the byte budget.
+    ended_early: bool,
+}
+
+/// An `io::Write` sink that only counts the bytes written to it.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Bytes `resource` adds to a serialised searchset Bundle.
+fn entry_bytes(resource: &Value) -> usize {
+    let mut counter = ByteCount(0);
+    match serde_json::to_writer(&mut counter, resource) {
+        Ok(()) => counter.0.saturating_add(ENTRY_OVERHEAD_BYTES),
+        Err(_) => usize::MAX,
+    }
+}
+
+/// Fetch the page `query` addresses, keeping its entries within `max_bytes`.
+///
+/// The backend is asked for the page in chunks: the first of at most
+/// [`FIRST_CHUNK`] rows, each later one sized from the average entry seen so
+/// far and the budget that remains. A resource that would take the page over
+/// `max_bytes` ends it, as does a remaining budget smaller than the average
+/// entry. The first resource of a page is always kept, whatever its size, so
+/// paging makes progress.
+async fn fetch_page<SearchFut>(
+    query: &ResourceSearchQuery,
+    max_bytes: usize,
+    search: impl Fn(ResourceSearchQuery) -> SearchFut,
+) -> Result<SearchPage, HtsError>
+where
+    SearchFut: std::future::Future<Output = Result<Vec<Value>, HtsError>>,
+{
+    let wanted = query.count.unwrap_or(DEFAULT_PAGE_SIZE);
+    let start = query.offset.unwrap_or(0);
+    let mut page = SearchPage {
+        resources: Vec::new(),
+        ended_early: false,
+    };
+    let mut bytes = 0usize;
+    let mut chunk = wanted.min(FIRST_CHUNK);
+
+    loop {
+        let fetched = u32::try_from(page.resources.len()).unwrap_or(u32::MAX);
+        let mut chunk_query = query.clone();
+        chunk_query.count = Some(chunk);
+        chunk_query.offset = Some(start.saturating_add(fetched));
+        let rows = search(chunk_query).await?;
+        let returned = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+
+        for resource in rows {
+            let size = entry_bytes(&resource);
+            if !page.resources.is_empty() && bytes.saturating_add(size) > max_bytes {
+                page.ended_early = true;
+                return Ok(page);
+            }
+            bytes = bytes.saturating_add(size);
+            page.resources.push(resource);
+        }
+
+        let fetched = u32::try_from(page.resources.len()).unwrap_or(u32::MAX);
+        if returned < chunk || fetched >= wanted {
+            return Ok(page);
+        }
+
+        let average = (bytes / page.resources.len().max(1)).max(1);
+        let fits = max_bytes.saturating_sub(bytes) / average;
+        if fits == 0 {
+            page.ended_early = true;
+            return Ok(page);
+        }
+        chunk = u32::try_from(fits)
+            .unwrap_or(u32::MAX)
+            .min(wanted - fetched);
+    }
+}
+
 /// Where the search was addressed, used to build `Bundle.link` URLs.
 struct SearchLinkBase {
     /// `scheme://host/path` when a `Host` header is present, else the path.
@@ -207,14 +310,15 @@ impl SearchLinkBase {
 
 /// Build a FHIR `Bundle` of type `searchset`.
 ///
-/// `total` is the number of matches across all pages. `resources` is the
+/// `total` is the number of matches across all pages. `page` is the
 /// current page, or `None` for `_summary=count`, which omits `entry` and
-/// paging links.
+/// paging links. The `next` link of a page that ended early starts right
+/// after its last entry instead of `_count` further on.
 fn build_searchset_bundle(
     query: &ResourceSearchQuery,
     links: &SearchLinkBase,
     total: u64,
-    resources: Option<Vec<Value>>,
+    page: Option<SearchPage>,
 ) -> Value {
     let count = query.count.unwrap_or(DEFAULT_PAGE_SIZE);
     let offset = u64::from(query.offset.unwrap_or(0));
@@ -226,7 +330,7 @@ fn build_searchset_bundle(
         "total": total,
     });
 
-    if let Some(resources) = resources {
+    if let Some(page) = page {
         if count > 0 {
             let step = u64::from(count);
             if offset > 0 {
@@ -235,13 +339,18 @@ fn build_searchset_bundle(
                     json!({ "relation": "previous", "url": links.page_url(count, previous) }),
                 );
             }
-            if offset + step < total {
-                link.push(
-                    json!({ "relation": "next", "url": links.page_url(count, offset + step) }),
-                );
+            let advance = if page.ended_early {
+                page.resources.len() as u64
+            } else {
+                step
+            };
+            if offset + advance < total {
+                let next = links.page_url(count, offset + advance);
+                link.push(json!({ "relation": "next", "url": next }));
             }
         }
-        let entries: Vec<Value> = resources
+        let entries: Vec<Value> = page
+            .resources
             .into_iter()
             .map(|resource| json!({ "resource": resource }))
             .collect();
@@ -253,12 +362,14 @@ fn build_searchset_bundle(
 }
 
 /// Run a parsed search: count the matches, then fetch the page unless the
-/// client asked for `_summary=count`.
+/// client asked for `_summary=count`. The page's entries stay within
+/// `max_page_bytes`; see [`fetch_page`].
 async fn searchset_response<CountFut, SearchFut>(
     query: ResourceSearchQuery,
     links: SearchLinkBase,
+    max_page_bytes: usize,
     count: impl FnOnce(ResourceSearchQuery) -> CountFut,
-    search: impl FnOnce(ResourceSearchQuery) -> SearchFut,
+    search: impl Fn(ResourceSearchQuery) -> SearchFut,
 ) -> Response
 where
     CountFut: std::future::Future<Output = Result<u64, HtsError>>,
@@ -268,15 +379,15 @@ where
         Ok(total) => total,
         Err(error) => return error.into_response(),
     };
-    let resources = if query.summary.as_deref() == Some("count") {
+    let page = if query.summary.as_deref() == Some("count") {
         None
     } else {
-        match search(query.clone()).await {
-            Ok(resources) => Some(resources),
+        match fetch_page(&query, max_page_bytes, search).await {
+            Ok(page) => Some(page),
             Err(error) => return error.into_response(),
         }
     };
-    let bundle = build_searchset_bundle(&query, &links, total, resources);
+    let bundle = build_searchset_bundle(&query, &links, total, page);
     (StatusCode::OK, Json(bundle)).into_response()
 }
 
@@ -302,6 +413,7 @@ where
     searchset_response(
         query,
         links,
+        state.max_search_page_bytes,
         |query| CodeSystemOperations::count(backend, &ctx, query),
         |query| CodeSystemOperations::search(backend, &ctx, query),
     )
@@ -330,6 +442,7 @@ where
     searchset_response(
         query,
         links,
+        state.max_search_page_bytes,
         |query| ValueSetOperations::count(backend, &ctx, query),
         |query| ValueSetOperations::search(backend, &ctx, query),
     )
@@ -358,6 +471,7 @@ where
     searchset_response(
         query,
         links,
+        state.max_search_page_bytes,
         |query| ConceptMapOperations::count(backend, &ctx, query),
         |query| ConceptMapOperations::search(backend, &ctx, query),
     )
@@ -396,7 +510,11 @@ mod tests {
             ..ResourceSearchQuery::default()
         };
         let links = SearchLinkBase::new(&"/CodeSystem".parse().unwrap(), &HeaderMap::new(), None);
-        let bundle = build_searchset_bundle(&query, &links, 7, Some(vec![json!({}), json!({})]));
+        let page = SearchPage {
+            resources: vec![json!({}), json!({})],
+            ended_early: false,
+        };
+        let bundle = build_searchset_bundle(&query, &links, 7, Some(page));
         assert_eq!(bundle["total"], 7);
         assert_eq!(bundle["entry"].as_array().unwrap().len(), 2);
         let relations: Vec<_> = bundle["link"]
@@ -411,5 +529,155 @@ mod tests {
         assert_eq!(count_only["total"], 7);
         assert!(count_only.get("entry").is_none());
         assert_eq!(count_only["link"].as_array().unwrap().len(), 1);
+    }
+
+    fn link_url(bundle: &Value, relation: &str) -> Option<String> {
+        bundle["link"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|link| link["relation"] == relation)
+            .map(|link| link["url"].as_str().unwrap().to_owned())
+    }
+
+    #[test]
+    fn next_link_of_a_page_that_ended_early_follows_its_last_entry() {
+        let query = ResourceSearchQuery {
+            count: Some(5),
+            offset: Some(10),
+            ..ResourceSearchQuery::default()
+        };
+        let links = SearchLinkBase::new(&"/CodeSystem".parse().unwrap(), &HeaderMap::new(), None);
+
+        let short = SearchPage {
+            resources: vec![json!({}), json!({})],
+            ended_early: true,
+        };
+        let bundle = build_searchset_bundle(&query, &links, 13, Some(short));
+        assert_eq!(
+            link_url(&bundle, "next").as_deref(),
+            Some("/CodeSystem?_count=5&_offset=12")
+        );
+
+        let last = SearchPage {
+            resources: vec![json!({}), json!({}), json!({})],
+            ended_early: true,
+        };
+        let bundle = build_searchset_bundle(&query, &links, 13, Some(last));
+        assert_eq!(link_url(&bundle, "next"), None);
+    }
+
+    #[test]
+    fn entry_bytes_is_the_serialised_length_plus_the_entry_wrapper() {
+        let resource = json!({ "resourceType": "CodeSystem", "id": "a" });
+        let wrapped = serde_json::to_vec(&json!({ "resource": resource })).unwrap();
+        assert_eq!(entry_bytes(&resource), wrapped.len() + 1);
+    }
+
+    /// A store of `sizes.len()` resources whose entries take `sizes[i]` bytes,
+    /// recording the `(count, offset)` of every query it answers.
+    struct FakeStore {
+        resources: Vec<Value>,
+        calls: std::sync::Mutex<Vec<(u32, u32)>>,
+    }
+
+    impl FakeStore {
+        fn new(sizes: &[usize]) -> Self {
+            let empty = entry_bytes(&json!({ "pad": "" }));
+            let resources = sizes
+                .iter()
+                .map(|size| json!({ "pad": "x".repeat(size - empty) }))
+                .collect();
+            Self {
+                resources,
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn search(&self, query: ResourceSearchQuery) -> Result<Vec<Value>, HtsError> {
+            let count = query.count.unwrap();
+            let offset = query.offset.unwrap();
+            self.calls.lock().unwrap().push((count, offset));
+            Ok(self
+                .resources
+                .iter()
+                .skip(offset as usize)
+                .take(count as usize)
+                .cloned()
+                .collect())
+        }
+
+        async fn page(&self, count: u32, offset: u32, max_bytes: usize) -> SearchPage {
+            let query = ResourceSearchQuery {
+                count: Some(count),
+                offset: Some(offset),
+                ..ResourceSearchQuery::default()
+            };
+            fetch_page(&query, max_bytes, |query| async move { self.search(query) })
+                .await
+                .unwrap()
+        }
+
+        fn calls(&self) -> Vec<(u32, u32)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn page_within_the_budget_is_one_query_and_complete() {
+        let store = FakeStore::new(&[100; 30]);
+        let page = store.page(10, 5, 1_000_000).await;
+        assert_eq!(page.resources.len(), 10);
+        assert!(!page.ended_early);
+        assert_eq!(store.calls(), [(10, 5)]);
+    }
+
+    #[tokio::test]
+    async fn page_ends_before_the_resource_that_would_exceed_the_budget() {
+        let store = FakeStore::new(&[100; 30]);
+        let page = store.page(10, 0, 350).await;
+        assert_eq!(page.resources.len(), 3);
+        assert!(page.ended_early);
+        assert_eq!(page.resources, store.resources[..3]);
+    }
+
+    #[tokio::test]
+    async fn first_resource_is_returned_even_when_it_alone_exceeds_the_budget() {
+        let store = FakeStore::new(&[5_000, 100, 100]);
+        let page = store.page(10, 0, 1_000).await;
+        assert_eq!(page.resources.len(), 1);
+        assert!(page.ended_early);
+
+        let zero_budget = store.page(10, 1, 0).await;
+        assert_eq!(zero_budget.resources.len(), 1);
+        assert!(zero_budget.ended_early);
+    }
+
+    #[tokio::test]
+    async fn large_page_is_fetched_in_chunks_sized_from_what_was_seen() {
+        let store = FakeStore::new(&[100; 500]);
+        let page = store.page(200, 0, 10_000).await;
+        assert_eq!(page.resources.len(), 100);
+        assert!(page.ended_early);
+        assert_eq!(store.calls(), [(20, 0), (80, 20)]);
+
+        let roomy = FakeStore::new(&[100; 500]);
+        let page = roomy.page(200, 0, 1_000_000).await;
+        assert_eq!(page.resources.len(), 200);
+        assert!(!page.ended_early);
+        assert_eq!(roomy.calls(), [(20, 0), (180, 20)]);
+    }
+
+    #[tokio::test]
+    async fn page_stops_at_the_end_of_the_matches() {
+        let store = FakeStore::new(&[100; 25]);
+        let page = store.page(200, 0, 1_000_000).await;
+        assert_eq!(page.resources.len(), 25);
+        assert!(!page.ended_early);
+        assert_eq!(store.calls(), [(20, 0), (180, 20)]);
+
+        let empty = store.page(0, 0, 1_000_000).await;
+        assert!(empty.resources.is_empty());
+        assert!(!empty.ended_early);
     }
 }
