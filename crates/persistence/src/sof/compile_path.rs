@@ -17,7 +17,7 @@
 //!   reference keys, `ofType(complex)`, `join(sep)`.
 //! - Stage 5: `lowBoundary` / `highBoundary`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use helios_fhir::FhirVersion;
 use helios_fhirpath::parse_expression;
@@ -78,6 +78,12 @@ pub struct CompileEnv {
     /// `rec1.node`, …), registered by the view compiler as it builds the
     /// iteration chain. Foci absent from the map have an unknown type.
     pub focus_types: HashMap<String, String>,
+    /// Focus aliases whose FHIR element type disagrees across compiled FHIR
+    /// versions when `!version_pinned` (e.g. `Organization.contact` is
+    /// `OrganizationContact` in R4 vs `ExtendedContactDetail` in R5). Any
+    /// schema-driven shortcut (`first_is_array`, `array_source`, PostgreSQL
+    /// `@>` containment) rooted at an ambiguous focus stays generic.
+    pub focus_version_ambiguous: HashSet<String>,
 }
 
 /// A `ViewDefinition.constant[]` entry resolved to a typed value.
@@ -106,6 +112,7 @@ impl CompileEnv {
             fhir_version: FhirVersion::default_enabled(),
             version_pinned: false,
             focus_types: HashMap::new(),
+            focus_version_ambiguous: HashSet::new(),
         }
     }
 
@@ -640,30 +647,16 @@ fn finish_where_scalar(
     env.next_where_alias += 1;
     let prev_root = env.root_alias.clone();
     let iter_root = format!("{alias}.value");
-    let prev_focus_type = if let SqlExpr::JsonPath { root, path, .. } = &focus {
-        walk_fhir_type(root, path, env).map(|(ty, _)| {
-            (
-                iter_root.clone(),
-                env.focus_types.insert(iter_root.clone(), ty),
-            )
-        })
+    let prev_focus = if let SqlExpr::JsonPath { root, path, .. } = &focus {
+        Some(push_scoped_focus_from_path(&iter_root, root, path, env))
     } else {
         None
     };
     env.root_alias = iter_root;
-    let restore_env = |env: &mut CompileEnv,
-                       prev_root: String,
-                       prev_focus_type: Option<(String, Option<String>)>| {
+    let restore_env = |env: &mut CompileEnv, prev_root: String, prev_focus: Option<SavedFocus>| {
         env.root_alias = prev_root;
-        if let Some((k, old)) = prev_focus_type {
-            match old {
-                Some(v) => {
-                    env.focus_types.insert(k, v);
-                }
-                None => {
-                    env.focus_types.remove(&k);
-                }
-            }
+        if let Some(saved) = prev_focus {
+            restore_scoped_focus(saved, env);
         }
     };
     let predicate = if is_extension_sugar {
@@ -678,7 +671,7 @@ fn finish_where_scalar(
         let rhs_expr = match rhs {
             Ok(e) => e,
             Err(e) => {
-                restore_env(env, prev_root, prev_focus_type);
+                restore_env(env, prev_root, prev_focus);
                 return Err(e);
             }
         };
@@ -691,7 +684,7 @@ fn finish_where_scalar(
         match lower_expression(crit_or_url, env) {
             Ok(e) => e,
             Err(e) => {
-                restore_env(env, prev_root, prev_focus_type);
+                restore_env(env, prev_root, prev_focus);
                 return Err(e);
             }
         }
@@ -711,12 +704,12 @@ fn finish_where_scalar(
         projection = match next {
             Ok(p) => p,
             Err(e) => {
-                restore_env(env, prev_root, prev_focus_type);
+                restore_env(env, prev_root, prev_focus);
                 return Err(e);
             }
         };
     }
-    restore_env(env, prev_root, prev_focus_type);
+    restore_env(env, prev_root, prev_focus);
     Ok(SqlExpr::WhereScalar {
         focus: Box::new(focus),
         iter_alias: alias,
@@ -807,28 +800,16 @@ fn lower_where_exists(
     env.next_where_alias += 1;
     let prev_root = env.root_alias.clone();
     let iter_root = format!("{alias}.value");
-    let prev_focus_type = if let SqlExpr::JsonPath { root, path, .. } = &focus {
-        walk_fhir_type(root, path, env).map(|(ty, _)| {
-            (
-                iter_root.clone(),
-                env.focus_types.insert(iter_root.clone(), ty),
-            )
-        })
+    let prev_focus = if let SqlExpr::JsonPath { root, path, .. } = &focus {
+        Some(push_scoped_focus_from_path(&iter_root, root, path, env))
     } else {
         None
     };
     env.root_alias = iter_root.clone();
     let predicate = lower_expression(crit, env);
     env.root_alias = prev_root;
-    if let Some((k, old)) = prev_focus_type {
-        match old {
-            Some(v) => {
-                env.focus_types.insert(k, v);
-            }
-            None => {
-                env.focus_types.remove(&k);
-            }
-        }
+    if let Some(saved) = prev_focus {
+        restore_scoped_focus(saved, env);
     }
     let predicate = predicate?;
     let contains_pattern = try_build_pg_contains_pattern(&focus, &iter_root, &predicate, env);
@@ -923,6 +904,12 @@ fn try_build_pg_contains_pattern(
     predicate: &SqlExpr,
     env: &CompileEnv,
 ) -> Option<(usize, serde_json::Value)> {
+    if let SqlExpr::JsonPath { root, .. } = focus
+        && !env.version_pinned
+        && env.focus_version_ambiguous.contains(root)
+    {
+        return None;
+    }
     let SchemaArrayFocus {
         first_array_idx,
         steps,
@@ -935,6 +922,7 @@ fn try_build_pg_contains_pattern(
     }
     let mut obj = serde_json::Map::new();
     let mut leaf_string_fields = Vec::new();
+    let mut has_nested_where = false;
     for conj in conjuncts {
         match conj {
             SqlExpr::BinOp {
@@ -990,6 +978,7 @@ fn try_build_pg_contains_pattern(
                     return None;
                 }
                 obj.insert(sub_field.clone(), inner_arr.clone());
+                has_nested_where = true;
             }
             _ => return None,
         }
@@ -1014,6 +1003,9 @@ fn try_build_pg_contains_pattern(
             }
             let other = schema_array_focus_steps_for_version(focus, env, other_ver)?;
             if other.first_array_idx != first_array_idx || other.steps != steps {
+                return None;
+            }
+            if has_nested_where && other.elem_type != elem_type {
                 return None;
             }
             for field_name in &leaf_string_fields {
@@ -1065,6 +1057,9 @@ pub(super) fn resolve_first_is_array(
     path: &JsonPath,
     env: &CompileEnv,
 ) -> Option<bool> {
+    if !env.version_pinned && env.focus_version_ambiguous.contains(root) {
+        return None;
+    }
     let start_type = focus_fhir_type(root, env)?;
     let first_field = path.0.iter().find_map(|s| match s {
         PathStep::Field(name) => Some(name.as_str()),
@@ -1313,18 +1308,19 @@ pub(super) fn walk_fhir_type(
     walk_fhir_type_from(&focus_fhir_type(root, env)?, path, env)
 }
 
-/// [`walk_fhir_type`] starting from a known FHIR type instead of a focus.
-pub(super) fn walk_fhir_type_from(
+/// [`walk_fhir_type`] starting from a known FHIR type under an explicit FHIR
+/// version.
+pub(super) fn walk_fhir_type_for_version(
     start_type: &str,
     path: &JsonPath,
-    env: &CompileEnv,
+    version: FhirVersion,
 ) -> Option<(String, bool)> {
     let mut current = start_type.to_string();
     let mut last_is_array = false;
     for step in &path.0 {
         match step {
             PathStep::Field(name) => {
-                let (ty, is_array) = super::lookup_field_type(env.fhir_version, &current, name)?;
+                let (ty, is_array) = super::lookup_field_type(version, &current, name)?;
                 current = ty.to_string();
                 last_is_array = is_array;
             }
@@ -1334,6 +1330,118 @@ pub(super) fn walk_fhir_type_from(
         }
     }
     Some((current, last_is_array))
+}
+
+/// [`walk_fhir_type`] starting from a known FHIR type instead of a focus.
+pub(super) fn walk_fhir_type_from(
+    start_type: &str,
+    path: &JsonPath,
+    env: &CompileEnv,
+) -> Option<(String, bool)> {
+    walk_fhir_type_for_version(start_type, path, env.fhir_version)
+}
+
+/// Returns `true` when stepping `path` from `parent_focus` could land on a
+/// different FHIR element type in another compiled FHIR version while
+/// `!env.version_pinned`.
+pub(super) fn is_focus_path_version_ambiguous(
+    parent_focus: &str,
+    path: &JsonPath,
+    resolved_ty: &str,
+    env: &CompileEnv,
+) -> bool {
+    if env.version_pinned {
+        return false;
+    }
+    if env.focus_version_ambiguous.contains(parent_focus) {
+        return true;
+    }
+    let Some(start_type) = focus_fhir_type(parent_focus, env) else {
+        return false;
+    };
+    let first_field = path.0.iter().find_map(|s| match s {
+        PathStep::Field(name) => Some(name.as_str()),
+        _ => None,
+    });
+    for &other_ver in super::enabled_fhir_versions() {
+        if other_ver == env.fhir_version {
+            continue;
+        }
+        if let Some(first) = first_field
+            && super::lookup_field_type(other_ver, &start_type, first).is_none()
+        {
+            continue;
+        }
+        match walk_fhir_type_for_version(&start_type, path, other_ver) {
+            Some((other_ty, _)) if other_ty == resolved_ty => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Registers `focus_alias` in `env.focus_types` (and `env.focus_version_ambiguous`
+/// when cross-version element types disagree on an unpinned scan).
+pub(super) fn register_focus_from_path(
+    focus_alias: &str,
+    parent_focus: &str,
+    path: &JsonPath,
+    env: &mut CompileEnv,
+) -> Option<(String, bool)> {
+    let (ty, is_array) = walk_fhir_type(parent_focus, path, env)?;
+    let ambiguous = is_focus_path_version_ambiguous(parent_focus, path, &ty, env);
+    env.focus_types.insert(focus_alias.to_string(), ty.clone());
+    if ambiguous {
+        env.focus_version_ambiguous.insert(focus_alias.to_string());
+    } else {
+        env.focus_version_ambiguous.remove(focus_alias);
+    }
+    Some((ty, is_array))
+}
+
+struct SavedFocus {
+    alias: String,
+    prev_type: Option<String>,
+    prev_ambiguous: bool,
+}
+
+fn push_scoped_focus_from_path(
+    focus_alias: &str,
+    parent_focus: &str,
+    path: &JsonPath,
+    env: &mut CompileEnv,
+) -> SavedFocus {
+    let prev_type = env.focus_types.get(focus_alias).cloned();
+    let prev_ambiguous = env.focus_version_ambiguous.contains(focus_alias);
+    if register_focus_from_path(focus_alias, parent_focus, path, env).is_none() {
+        env.focus_types.remove(focus_alias);
+        if !env.version_pinned && env.focus_version_ambiguous.contains(parent_focus) {
+            env.focus_version_ambiguous.insert(focus_alias.to_string());
+        } else {
+            env.focus_version_ambiguous.remove(focus_alias);
+        }
+    }
+    SavedFocus {
+        alias: focus_alias.to_string(),
+        prev_type,
+        prev_ambiguous,
+    }
+}
+
+fn restore_scoped_focus(saved: SavedFocus, env: &mut CompileEnv) {
+    match saved.prev_type {
+        Some(v) => {
+            env.focus_types.insert(saved.alias.clone(), v);
+        }
+        None => {
+            env.focus_types.remove(&saved.alias);
+        }
+    }
+    if saved.prev_ambiguous {
+        env.focus_version_ambiguous.insert(saved.alias);
+    } else {
+        env.focus_version_ambiguous.remove(&saved.alias);
+    }
 }
 
 /// FHIR type of the value a column path reads, or `None` when it can't be

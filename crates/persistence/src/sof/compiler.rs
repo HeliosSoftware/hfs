@@ -2044,5 +2044,122 @@ mod tests {
         let obs_sql = emit_plan(&obs_plan, &PgDialect).unwrap().sql;
         assert!(!obs_sql.contains("coalesce("), "{obs_sql}");
         assert!(obs_sql.contains("@>"), "{obs_sql}");
+
+        // Cross-version nested focus element type change:
+        // Organization.contact is OrganizationContact (name: 0..1) in R4 vs
+        // ExtendedContactDetail (name: 0..*) in R5. When unpinned, `name.family`
+        // inside `forEach: contact` must keep the generic coalesce fallback.
+        let org_contact_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Organization",
+            "status": "active",
+            "select": [{
+                "forEach": "contact",
+                "column": [{"name": "fam", "path": "name.family", "type": "string"}]
+            }]
+        });
+        let (org_unpinned, _) = build_plan_with_version_pin(
+            &org_contact_view,
+            &PgDialect,
+            CompileTarget::Postgres,
+            FhirVersion::R4,
+            false,
+        )
+        .unwrap();
+        let org_unpinned_sql = emit_plan(&org_unpinned, &PgDialect).unwrap().sql;
+        assert!(
+            org_unpinned_sql.contains("coalesce("),
+            "unpinned R4+R5 Organization.contact.name.family must keep coalesce fallback:\n{org_unpinned_sql}"
+        );
+        let (org_pinned, _) = build_plan_with_version_pin(
+            &org_contact_view,
+            &PgDialect,
+            CompileTarget::Postgres,
+            FhirVersion::R4,
+            true,
+        )
+        .unwrap();
+        let org_pinned_sql = emit_plan(&org_pinned, &PgDialect).unwrap().sql;
+        assert!(
+            !org_pinned_sql.contains("coalesce("),
+            "pinned R4 Organization.contact.name.family may use single traversal:\n{org_pinned_sql}"
+        );
+
+        // Nested WhereExists across a version-ambiguous focus element type
+        // (Organization.contact.where(name.where(family = 'Smith').exists()).exists())
+        // must not emit `@>` when unpinned.
+        let org_nested_where = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Organization",
+            "status": "active",
+            "where": [{"path": "contact.where(name.where(family = 'Smith').exists()).exists()"}],
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let (org_where_unpinned, _) = build_plan_with_version_pin(
+            &org_nested_where,
+            &PgDialect,
+            CompileTarget::Postgres,
+            FhirVersion::R5,
+            false,
+        )
+        .unwrap();
+        let org_where_unpinned_sql = emit_plan(&org_where_unpinned, &PgDialect).unwrap().sql;
+        assert!(
+            !org_where_unpinned_sql.contains("@>"),
+            "unpinned R4+R5 Organization.contact nested WhereExists must keep EXISTS:\n{org_where_unpinned_sql}"
+        );
+        let (org_where_pinned, _) = build_plan_with_version_pin(
+            &org_nested_where,
+            &PgDialect,
+            CompileTarget::Postgres,
+            FhirVersion::R5,
+            true,
+        )
+        .unwrap();
+        let org_where_pinned_sql = emit_plan(&org_where_pinned, &PgDialect).unwrap().sql;
+        assert!(
+            org_where_pinned_sql.contains("@>"),
+            "pinned R5 Organization.contact nested WhereExists may use @>:\n{org_where_pinned_sql}"
+        );
+
+        // SQLite `forEach` `array_source` shortcut must also stay generic when
+        // unpinned across versions that disagree on array cardinality
+        // (List.subject is 0..1 in R4 vs 0..* in R5).
+        use super::super::dialect::SqliteDialect;
+        let list_foreach = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "List",
+            "status": "active",
+            "select": [{
+                "forEach": "subject",
+                "column": [{"name": "ref", "path": "reference", "type": "string"}]
+            }]
+        });
+        let (sqlite_unpinned, _) = build_plan_with_version_pin(
+            &list_foreach,
+            &SqliteDialect,
+            CompileTarget::Sqlite,
+            FhirVersion::R5,
+            false,
+        )
+        .unwrap();
+        let sqlite_unpinned_sql = emit_plan(&sqlite_unpinned, &SqliteDialect).unwrap().sql;
+        assert!(
+            sqlite_unpinned_sql.contains("json_type("),
+            "unpinned R5+R4 SQLite List forEach:subject must keep json_type wrapper:\n{sqlite_unpinned_sql}"
+        );
+        let (sqlite_pinned, _) = build_plan_with_version_pin(
+            &list_foreach,
+            &SqliteDialect,
+            CompileTarget::Sqlite,
+            FhirVersion::R5,
+            true,
+        )
+        .unwrap();
+        let sqlite_pinned_sql = emit_plan(&sqlite_pinned, &SqliteDialect).unwrap().sql;
+        assert!(
+            !sqlite_pinned_sql.contains("json_type("),
+            "pinned R5 SQLite List forEach:subject may skip json_type wrapper:\n{sqlite_pinned_sql}"
+        );
     }
 }

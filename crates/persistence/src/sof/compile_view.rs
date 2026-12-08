@@ -25,6 +25,7 @@ use crate::core::sof_runner::SofError;
 
 use super::compile_path::{
     CompileEnv, Constant, compile_fhirpath_ast, compile_fhirpath_expr, fhir_type_of_path,
+    is_focus_path_version_ambiguous, register_focus_from_path, resolve_first_is_array,
     split_for_each_where, walk_fhir_type, walk_fhir_type_from,
 };
 use super::decode::ColumnDecode;
@@ -426,7 +427,15 @@ fn read_clause_columns_and_iter(
         let alias = alias_seq.next_recurse();
         let focus = format!("{alias}.node");
         if let Some(node_type) = repeat_node_type(parent_focus, &step_paths, env) {
+            let ambiguous = step_paths
+                .iter()
+                .any(|p| is_focus_path_version_ambiguous(parent_focus, p, &node_type, env));
             env.focus_types.insert(focus.clone(), node_type);
+            if ambiguous {
+                env.focus_version_ambiguous.insert(focus.clone());
+            } else {
+                env.focus_version_ambiguous.remove(&focus);
+            }
         }
         let mut columns = read_columns(clause, &focus, env)?;
         // Nested `select[]` under `repeat:` may add columns at the recursive
@@ -532,9 +541,7 @@ fn read_clause_columns_and_iter(
             let (chain_sql, deepest_alias) =
                 build_degenerate_chain_sql(&segments, parent_focus, alias_seq, dialect);
             let column_focus = format!("{deepest_alias}.value");
-            if let Some((ty, _)) = walk_fhir_type(parent_focus, &chain_path, env) {
-                env.focus_types.insert(column_focus.clone(), ty);
-            }
+            register_focus_from_path(&column_focus, parent_focus, &chain_path, env);
             let filter = match &where_crit {
                 Some(crit) => {
                     let prev_root = env.root_alias.clone();
@@ -633,9 +640,7 @@ fn read_clause_columns_and_iter(
             let (chain_sql, deepest_alias) =
                 build_degenerate_chain_sql(&segments, parent_focus, alias_seq, dialect);
             let leaf_focus = format!("{deepest_alias}.value");
-            if let Some((ty, _)) = walk_fhir_type(parent_focus, &chain_path, env) {
-                env.focus_types.insert(leaf_focus.clone(), ty);
-            }
+            register_focus_from_path(&leaf_focus, parent_focus, &chain_path, env);
             let filter = match &where_crit {
                 Some(crit) => {
                     let prev_root = env.root_alias.clone();
@@ -648,9 +653,7 @@ fn read_clause_columns_and_iter(
             };
             let alias = alias_seq.next();
             let focus = format!("{alias}.value");
-            if let Some((ty, _)) = walk_fhir_type(parent_focus, &chain_path, env) {
-                env.focus_types.insert(focus.clone(), ty);
-            }
+            register_focus_from_path(&focus, parent_focus, &chain_path, env);
             (
                 vec![UnnestStep {
                     source: SqlExpr::ChainArray {
@@ -671,9 +674,7 @@ fn read_clause_columns_and_iter(
         } else if let Some(n) = trailing_index {
             let alias = alias_seq.next();
             let focus = format!("{alias}.value");
-            if let Some((ty, _)) = walk_fhir_type(parent_focus, &chain_path, env) {
-                env.focus_types.insert(focus.clone(), ty);
-            }
+            register_focus_from_path(&focus, parent_focus, &chain_path, env);
             let on_filter = match &where_crit {
                 Some(crit) => {
                     let prev_root = env.root_alias.clone();
@@ -755,10 +756,10 @@ fn read_clause_columns_and_iter(
                     }
                     _ => None,
                 };
-                let seg_type = walk_fhir_type(&focus, &super::ir::JsonPath(seg_steps.clone()), env);
+                let seg_path = super::ir::JsonPath(seg_steps.clone());
                 let array_source = !flatten
                     && matches!(seg_steps.as_slice(), [PathStep::Field(_)])
-                    && matches!(seg_type, Some((_, true)));
+                    && resolve_first_is_array(&focus, &seg_path, env) == Some(true);
                 unnests.push(UnnestStep {
                     source,
                     out_alias: alias.clone(),
@@ -769,10 +770,9 @@ fn read_clause_columns_and_iter(
                     flat_index: None,
                     array_source,
                 });
-                if let Some((ty, _)) = seg_type {
-                    env.focus_types.insert(format!("{alias}.value"), ty);
-                }
-                focus = format!("{alias}.value");
+                let next_focus = format!("{alias}.value");
+                register_focus_from_path(&next_focus, &focus, &seg_path, env);
+                focus = next_focus;
             }
             (unnests, focus)
         }
