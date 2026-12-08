@@ -4,7 +4,9 @@
 //! `READ ONLY` transaction with `statement_timeout` set to the query's time
 //! limit, the layer below the SQL check of `helios_sof::sqlquery::native`:
 //! whatever the statement contains, PostgreSQL refuses a write and stops it
-//! at the limit.
+//! at the limit. Nested-loop joins are disabled for the statement as well
+//! (`apply_planner_guard`): the planner's estimates for view columns are too
+//! low for it to choose them safely.
 //!
 //! At most `max_rows` rows are returned: the statement runs as
 //! `SELECT * FROM (<statement>) AS hfs_query_result LIMIT <max_rows>`, so the
@@ -66,6 +68,10 @@ pub(super) async fn run_sql_query(
         .start()
         .await
         .map_err(|e| query_error(&e, secs))?;
+    if let Err(e) = apply_planner_guard(&tx).await {
+        let _ = tx.rollback().await;
+        return Err(query_error(&e, secs));
+    }
     let result = execute(
         &tx,
         &composed.sql,
@@ -79,6 +85,29 @@ pub(super) async fn run_sql_query(
         Failure::Postgres(e) => query_error(&e, secs),
         Failure::Query(e) => e,
     })
+}
+
+/// Planner setting for a whole SQL Query statement, scoped to its transaction.
+const PLANNER_GUARD: &str = "SET LOCAL enable_nestloop = off";
+
+/// Keeps the planner off nested-loop joins for the composed statement.
+///
+/// Every view column is an expression over `r.data`, and `r` is the
+/// detoast-once `LATERAL (… OFFSET 0)` subquery of the compiled view SQL,
+/// which the planner believes yields one row. So it estimates one distinct
+/// value for any view column: a `GROUP BY` of one comes out at one group,
+/// and a join of two views on view columns at the product of their sizes.
+/// Planned on those numbers, a join against such an aggregate becomes a
+/// nested loop that compares every row of one side with every row of the
+/// other: on 200 thousand rows a side, minutes instead of seconds. With
+/// nested loops disabled the same joins are hashed. A loop that is the only
+/// way to run a node (the `LATERAL` subqueries of the view SQL) is still
+/// planned. `SET LOCAL` ends with the transaction, so the pooled connection
+/// keeps its default.
+async fn apply_planner_guard(
+    tx: &tokio_postgres::Transaction<'_>,
+) -> Result<(), tokio_postgres::Error> {
+    tx.batch_execute(PLANNER_GUARD).await
 }
 
 enum Failure {
@@ -390,5 +419,121 @@ mod tests {
             "NaN"
         );
         assert!(numeric_text(&[0, 1]).is_err());
+    }
+}
+
+/// The planner guard against a real PostgreSQL: set for the statement, gone
+/// with its transaction, and what it changes in a plan.
+#[cfg(test)]
+mod planner_guard_postgres {
+    use super::*;
+    use testcontainers::ImageExt;
+    use testcontainers::runners::AsyncRunner;
+    use testcontainers_modules::postgres::Postgres;
+    use tokio_postgres::NoTls;
+
+    async fn connect() -> (
+        tokio_postgres::Client,
+        testcontainers::ContainerAsync<Postgres>,
+    ) {
+        let container =
+            crate::container_cleanup::with_cleanup_label(Postgres::default().with_tag("16-alpine"))
+                .start()
+                .await
+                .expect("start PostgreSQL container");
+        let host = container.get_host().await.expect("host").to_string();
+        let port = container.get_host_port_ipv4(5432).await.expect("port");
+        let (client, connection) = tokio_postgres::connect(
+            &format!("host={host} port={port} dbname=postgres user=postgres password=postgres"),
+            NoTls,
+        )
+        .await
+        .expect("connect to PostgreSQL");
+        tokio::spawn(connection);
+        (client, container)
+    }
+
+    async fn show_nestloop(client: &tokio_postgres::Client) -> String {
+        client
+            .query_one("SHOW enable_nestloop", &[])
+            .await
+            .expect("SHOW enable_nestloop")
+            .get(0)
+    }
+
+    /// Two "views" in the shape the compiled view SQL has: every column an
+    /// expression over the one-row `LATERAL (… OFFSET 0)` subquery, the
+    /// second grouped by that column, joined on it as a SQL Query would.
+    const VIEW_COLUMN_JOIN: &str = "SELECT count(b.n) FROM \
+        (SELECT r.k FROM generate_series(1, 50000) AS g(i) \
+           CROSS JOIN LATERAL (SELECT g.i::text AS k OFFSET 0) r) a \
+        LEFT JOIN \
+        (SELECT r.k, count(*) AS n FROM generate_series(1, 50000) AS g(i) \
+           CROSS JOIN LATERAL (SELECT g.i::text AS k OFFSET 0) r GROUP BY r.k) b \
+        ON b.k = a.k";
+
+    async fn plan(tx: &tokio_postgres::Transaction<'_>) -> String {
+        tx.query(&format!("EXPLAIN {VIEW_COLUMN_JOIN}"), &[])
+            .await
+            .expect("EXPLAIN")
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn the_guard_holds_for_the_statement_and_ends_with_its_transaction() {
+        let (mut client, _container) = connect().await;
+        assert_eq!(show_nestloop(&client).await, "on");
+
+        let tx = client
+            .build_transaction()
+            .read_only(true)
+            .start()
+            .await
+            .expect("begin");
+        apply_planner_guard(&tx).await.expect("guard");
+        let Ok(result) = execute(
+            &tx,
+            "SELECT current_setting('enable_nestloop') AS nestloop",
+            Vec::new(),
+            10,
+            Duration::from_secs(30),
+        )
+        .await
+        else {
+            panic!("the statement runs");
+        };
+        tx.rollback().await.expect("rollback");
+        assert_eq!(
+            result.rows,
+            vec![vec![Some(Value::String("off".to_string()))]]
+        );
+
+        // The connection goes back to the pool with its default.
+        assert_eq!(show_nestloop(&client).await, "on");
+    }
+
+    #[tokio::test]
+    async fn a_join_on_view_columns_is_hashed_under_the_guard() {
+        let (mut client, _container) = connect().await;
+        let tx = client.transaction().await.expect("begin");
+
+        // The one-row estimate makes the unguarded plan a nested loop that
+        // compares every row with every group.
+        let unguarded = plan(&tx).await;
+        assert!(
+            unguarded.contains("Nested Loop Left Join"),
+            "expected the estimate to pick a nested loop:\n{unguarded}"
+        );
+
+        apply_planner_guard(&tx).await.expect("guard");
+        let guarded = plan(&tx).await;
+        assert!(
+            !guarded.contains("Nested Loop Left Join") && guarded.contains("Hash"),
+            "expected a hashed join:\n{guarded}"
+        );
+        tx.rollback().await.expect("rollback");
     }
 }
