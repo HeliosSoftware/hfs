@@ -1554,7 +1554,7 @@ mod tests {
     fn test_pg_export_page_sql_is_ranged_and_id_ordered() {
         let view = flat_view();
         let plain = runtime_sql(&view, &ViewFilters::default()).0;
-        assert!(plain.contains("ORDER BY res.last_updated, res.id COLLATE \"C\""));
+        assert!(plain.contains("ORDER BY r.last_updated, r.id COLLATE \"C\""));
         assert!(!plain.contains(".id COLLATE \"C\" >"));
 
         let paged =
@@ -1562,9 +1562,9 @@ mod tests {
                 .unwrap()
                 .finish_paged("tenant", &ViewFilters::default())
                 .unwrap();
-        assert!(paged.query.sql.contains("res.id COLLATE \"C\" > $3"));
-        assert!(paged.query.sql.contains("res.id COLLATE \"C\" <= $4"));
-        assert!(paged.query.sql.ends_with("ORDER BY res.id COLLATE \"C\""));
+        assert!(paged.query.sql.contains("r.id COLLATE \"C\" > $3"));
+        assert!(paged.query.sql.contains("r.id COLLATE \"C\" <= $4"));
+        assert!(paged.query.sql.ends_with("ORDER BY r.id COLLATE \"C\""));
         // tenant, type, then the two range slots last.
         assert_eq!(paged.params.len(), 4);
     }
@@ -1797,7 +1797,7 @@ mod tests {
             let params: Vec<_> = run.params.into_iter().map(PgParam::from_runtime).collect();
             assert!(!sql.contains(" OR "), "{sql}");
             let (expected_params, first) = if resource == "Patient" {
-                assert!(sql.contains("res.id = ANY($3::text[])"), "{sql}");
+                assert!(sql.contains("r.id = ANY($3::text[])"), "{sql}");
                 (3, "p0")
             } else {
                 assert!(sql.contains("si.value_reference = ANY($"), "{sql}");

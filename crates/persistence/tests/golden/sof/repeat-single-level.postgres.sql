@@ -1,9 +1,9 @@
 SELECT
-  (r.id)::text AS "observation_id",
+  (res.id)::text AS "observation_id",
   coalesce(fe.value#>>'{code,0,text}', fe.value#>>'{code,text}') AS "component_name",
   fe.value#>>'{code,coding,0,code}' AS "component_code"
 FROM resources res
-CROSS JOIN LATERAL (SELECT res.data #> '{}' AS data, res.id AS id OFFSET 0) r
+CROSS JOIN LATERAL jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)
 JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(r.data->'component') = 'array' THEN r.data->'component' WHEN jsonb_typeof(r.data->'component') IS NOT NULL THEN jsonb_build_array(r.data->'component') ELSE '[]'::jsonb END)) WITH ORDINALITY AS fe(value, ordinality) ON TRUE
 WHERE res.tenant_id = $1
   AND res.resource_type = $2

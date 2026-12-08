@@ -617,9 +617,9 @@ mod tests {
             } else {
                 ("?4", "?5")
             };
-            // PostgreSQL scans the table as `res` (`r` is the detoasted copy).
+            // Single-read flat view scans `resources r` directly on both dialects.
             let (collation, r) = if dialect == SqlDialect::Postgres {
-                ("\"C\"", "res")
+                ("\"C\"", "r")
             } else {
                 ("BINARY", "r")
             };

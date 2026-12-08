@@ -1,7 +1,7 @@
 SELECT
   (fe2.value)#>>'{}' AS "given"
 FROM resources res
-CROSS JOIN LATERAL (SELECT res.data #> '{}' AS data, res.id AS id OFFSET 0) r
+CROSS JOIN LATERAL jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)
 JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(r.data->'name') = 'array' THEN r.data->'name' WHEN jsonb_typeof(r.data->'name') IS NOT NULL THEN jsonb_build_array(r.data->'name') ELSE '[]'::jsonb END)) WITH ORDINALITY AS fe(value, ordinality) ON TRUE
 JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(fe.value->'given') = 'array' THEN fe.value->'given' WHEN jsonb_typeof(fe.value->'given') IS NOT NULL THEN jsonb_build_array(fe.value->'given') ELSE '[]'::jsonb END)) WITH ORDINALITY AS fe2(value, ordinality) ON TRUE
 WHERE res.tenant_id = $1

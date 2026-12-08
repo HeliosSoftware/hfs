@@ -142,52 +142,226 @@ const RESOURCES_TABLE: &str = "resources";
 const RESOURCE_ALIAS: &str = "r";
 
 /// Alias of the `resources` table itself in a PostgreSQL flat / `forEach`
-/// select, where `r` is the detoasted copy (see [`ResourceScan`]).
+/// select when the detoast fence is active (see [`ResourceScan`]).
 const PG_SCAN_ALIAS: &str = "res";
+
+/// SQL expression for the resource row's `id` column when the PostgreSQL
+/// detoast fence aliases `resources` as [`PG_SCAN_ALIAS`].
+const PG_RESOURCE_ID_COLUMN: &str = "res.id";
 
 /// How one flat / `forEach` select reads `resources`.
 ///
 /// SQLite scans the table as `r` directly. PostgreSQL scans it as
-/// [`PG_SCAN_ALIAS`] and exposes `r` through a one-row lateral subquery:
+/// [`PG_SCAN_ALIAS`] and exposes `r(data)` through a parallel-safe lateral
+/// function scan whenever the query can touch `r.data` more than once per row
+/// (multiple columns, filters, compound expressions, or any `forEach`):
 ///
 /// ```sql
 /// FROM resources res
-/// CROSS JOIN LATERAL (SELECT res.data #> '{}' AS data, res.id AS id OFFSET 0) r
+/// CROSS JOIN LATERAL jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)
 /// ```
 ///
 /// A resource large enough to be stored out of line (TOAST) is fetched and
 /// decompressed again by every `r.data` operator that touches it: once per
-/// column, and once per column per row of a `forEach`. `#> '{}'` returns the
-/// whole document already detoasted, and `OFFSET 0` keeps the planner from
-/// inlining the subquery back into each reference, so the document is
-/// unpacked once per resource whatever the number of columns or unnested
-/// rows (#2574). Row predicates and the ordering stay on the table alias, so
-/// index scans, keyset pages and sort-before-detoast plans are unchanged.
+/// column, and once per column per row of a `forEach`. `jsonb_extract_path`
+/// with an empty path returns the whole document already detoasted, and as an
+/// `RTE_FUNCTION` it is `PARALLEL SAFE` (unlike `LATERAL (... OFFSET 0)`,
+/// which is `PARALLEL RESTRICTED` and disabled parallel scans, joins, and
+/// aggregates), so the document is unpacked once per resource whatever the
+/// number of columns or unnested rows (#2574) while keeping parallel execution.
+///
+/// When a flat select (no `forEach`) reads `r.data` at most once per row, the
+/// table is scanned directly as `r`: a single operator detoasts at most once
+/// anyway, avoiding a full-document copy on 1-column views and avoiding
+/// touching `data` at all on id-only views. Row predicates and ordering always
+/// stay on the table alias, so index scans, keyset pages, and sort-before-
+/// detoast plans are unchanged.
 struct ResourceScan {
     /// Alias carrying the table's own columns (tenant, type, id, timestamps).
     alias: &'static str,
     /// `FROM` item(s) that bring both that alias and `r` into scope.
     from: String,
+    /// SQL expression for [`super::compile_path::RESOURCE_ID_COLUMN`].
+    resource_id_col: &'static str,
 }
 
 impl ResourceScan {
-    fn new(table: &str, dialect: &dyn Dialect) -> Self {
-        if dialect.name() == "postgres" {
+    fn new(table: &str, dialect: &dyn Dialect, detoast_fence: bool) -> Self {
+        if dialect.name() == "postgres" && detoast_fence {
             let alias = PG_SCAN_ALIAS;
             Self {
                 alias,
                 from: format!(
-                    "{table} {alias}\nCROSS JOIN LATERAL (SELECT {alias}.data #> '{{}}' AS data, \
-                     {alias}.id AS id OFFSET 0) {RESOURCE_ALIAS}"
+                    "{table} {alias}\nCROSS JOIN LATERAL jsonb_extract_path({alias}.data, \
+                     VARIADIC '{{}}'::text[]) AS {RESOURCE_ALIAS}(data)"
                 ),
+                resource_id_col: PG_RESOURCE_ID_COLUMN,
             }
         } else {
             Self {
                 alias: RESOURCE_ALIAS,
                 from: format!("{table} {RESOURCE_ALIAS}"),
+                resource_id_col: super::compile_path::RESOURCE_ID_COLUMN,
             }
         }
     }
+}
+
+/// Conservative upper bound on how many times a single PostgreSQL `emit_select`
+/// evaluates an operator on `r.data` per resource row. Returns `true` when the
+/// query needs the `#2574` detoast-once fence (`LateralUnnest` present, or more
+/// than one `r.data` read across columns and filters).
+fn needs_pg_detoast_fence(project_cols: &[Column], body: &PlanNode) -> bool {
+    let mut reads = 0usize;
+    let mut node = body;
+    loop {
+        match node {
+            PlanNode::LateralUnnest { .. } => return true,
+            PlanNode::Filter { parent, predicate } => {
+                reads = reads.saturating_add(count_root_data_reads(predicate));
+                if reads > 1 {
+                    return true;
+                }
+                node = parent.as_ref();
+            }
+            PlanNode::Scan { .. } => break,
+            _ => return true,
+        }
+    }
+    for col in project_cols {
+        let col_reads = count_root_data_reads(&col.expr);
+        // Boolean projection emits `CASE WHEN (x)::boolean IS TRUE ... WHEN (x)::boolean IS FALSE ...`.
+        let multiplied = if col.ty == SqlType::Boolean || col.decode == ColumnDecode::Boolean {
+            col_reads.saturating_mul(2)
+        } else {
+            col_reads
+        };
+        reads = reads.saturating_add(multiplied);
+        if reads > 1 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Conservative upper bound on how many SQL references to `r.data` lowering
+/// `expr` emits (saturated once > 1).
+fn count_root_data_reads(expr: &SqlExpr) -> usize {
+    match expr {
+        SqlExpr::Lit(_) | SqlExpr::Param(_) | SqlExpr::ColRef(_) | SqlExpr::RowIndex(_) => 0,
+        SqlExpr::JsonPath { root, path } => {
+            if root != "r.data" {
+                0
+            } else if json_path_emits_coalesce(path) {
+                2
+            } else {
+                1
+            }
+        }
+        SqlExpr::Cast { inner, ty } => {
+            let n = count_root_data_reads(inner);
+            if *ty == SqlType::Boolean {
+                n.saturating_mul(2)
+            } else {
+                n
+            }
+        }
+        SqlExpr::UnaryOp { inner, .. } | SqlExpr::AsJson(inner) | SqlExpr::Alias { inner, .. } => {
+            count_root_data_reads(inner)
+        }
+        SqlExpr::BinOp { lhs, rhs, .. } => {
+            count_root_data_reads(lhs).saturating_add(count_root_data_reads(rhs))
+        }
+        SqlExpr::Case { arms, else_ } => {
+            let mut total = 0usize;
+            for (c, v) in arms {
+                total = total
+                    .saturating_add(count_root_data_reads(c))
+                    .saturating_add(count_root_data_reads(v));
+            }
+            if let Some(e) = else_ {
+                total = total.saturating_add(count_root_data_reads(e));
+            }
+            total
+        }
+        SqlExpr::Coalesce(parts) => parts
+            .iter()
+            .fold(0usize, |acc, p| acc.saturating_add(count_root_data_reads(p))),
+        SqlExpr::NullIf(a, b) => count_root_data_reads(a).saturating_add(count_root_data_reads(b)),
+        SqlExpr::ReferenceKey {
+            reference,
+            expected_type,
+        } => {
+            let n = count_root_data_reads(reference);
+            if expected_type.is_some() {
+                n.saturating_mul(3)
+            } else {
+                n
+            }
+        }
+        SqlExpr::Boundary { source, .. } => count_root_data_reads(source).saturating_mul(2),
+        SqlExpr::WhereExists {
+            focus, predicate, ..
+        } => {
+            if count_root_data_reads(focus) > 0 || count_root_data_reads(predicate) > 0 {
+                2
+            } else {
+                0
+            }
+        }
+        SqlExpr::WhereScalar {
+            focus,
+            predicate,
+            projection,
+            ..
+        } => {
+            if count_root_data_reads(focus) > 0
+                || count_root_data_reads(predicate) > 0
+                || count_root_data_reads(projection) > 0
+            {
+                2
+            } else {
+                0
+            }
+        }
+        SqlExpr::CollectionAgg { root, .. } => usize::from(root == "r.data") * 2,
+        SqlExpr::JoinAggregate { outer_focus, .. } => {
+            if count_root_data_reads(outer_focus) > 0 {
+                2
+            } else {
+                0
+            }
+        }
+        SqlExpr::ChainArray { .. }
+        | SqlExpr::ScalarFromChain { .. }
+        | SqlExpr::JsonAgg(_)
+        | SqlExpr::Scalar(_)
+        | SqlExpr::Exists(_)
+        | SqlExpr::CountSub(_) => 2,
+    }
+}
+
+/// True when [`lower_json_path_with`] emits a `coalesce(<array-first>, <plain>)`
+/// pair for `path`, reading its JSON root twice.
+fn json_path_emits_coalesce(path: &JsonPath) -> bool {
+    let field_count = path
+        .0
+        .iter()
+        .filter(|s| matches!(s, PathStep::Field(_)))
+        .count();
+    let trailing_zero_from_first =
+        matches!(path.0.last(), Some(PathStep::Index(0))) && field_count >= 2;
+    if trailing_zero_from_first {
+        return false;
+    }
+    let other_indices = path
+        .0
+        .iter()
+        .enumerate()
+        .any(|(i, s)| matches!(s, PathStep::Index(_)) && i + 1 != path.0.len());
+    let already_indexed =
+        other_indices || matches!(path.0.last(), Some(PathStep::Index(_))) && field_count < 2;
+    field_count >= 2 && !already_indexed
 }
 
 /// Collation under which resource ids are ordered and range-compared.
@@ -336,8 +510,16 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
         }
     };
 
+    let detoast_fence =
+        dialect.name() == "postgres" && needs_pg_detoast_fence(project_cols, body);
+    let resource_id_col = if detoast_fence {
+        PG_RESOURCE_ID_COLUMN
+    } else {
+        super::compile_path::RESOURCE_ID_COLUMN
+    };
+
     // Walk down through Filter / LateralUnnest / Scan, collecting pieces.
-    let mut frame = Frame::new();
+    let mut frame = Frame::new_with_resource_id(resource_id_col);
     walk_body(body, dialect, &mut frame)?;
 
     let scan = frame
@@ -350,7 +532,8 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
     let mut columns: Vec<String> = Vec::with_capacity(project_cols.len());
     let mut column_decodes: Vec<ColumnDecode> = Vec::with_capacity(project_cols.len());
     for col in project_cols {
-        let mut expr_ctx = ExprCtx::new(dialect, frame.next_param);
+        let mut expr_ctx =
+            ExprCtx::new_with_resource_id(dialect, frame.next_param, resource_id_col);
         let (casted, decode) = project_column(col, &mut expr_ctx)?;
         frame.next_param = expr_ctx.next_param;
         select_parts.push(format!("{casted} AS \"{}\"", sanitize_ident(&col.name)?));
@@ -367,7 +550,8 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
 
     // Build FROM clause: the resource scan + any LATERAL joins, in order of
     // appearance from the bottom of the tree upward (Scan first, then unnests).
-    let resource = ResourceScan::new(scan.table, dialect);
+    let resource = ResourceScan::new(scan.table, dialect, detoast_fence);
+    debug_assert_eq!(resource.resource_id_col, resource_id_col);
     let r = resource.alias;
     let mut from_clause = resource.from;
     for join in &frame.joins {
@@ -1357,6 +1541,10 @@ struct Frame {
     /// so that predicates and column expressions allocate non-overlapping
     /// `$N` / `?N` slots.
     next_param: usize,
+    /// SQL expression for [`super::compile_path::RESOURCE_ID_COLUMN`] in this
+    /// SELECT (`"res.id"` when PostgreSQL's detoast fence aliases `resources`
+    /// as `res`, `"r.id"` otherwise).
+    resource_id_col: &'static str,
 }
 
 #[derive(Debug)]
@@ -1374,12 +1562,17 @@ struct JoinClause {
 
 impl Frame {
     fn new() -> Self {
+        Self::new_with_resource_id(super::compile_path::RESOURCE_ID_COLUMN)
+    }
+
+    fn new_with_resource_id(resource_id_col: &'static str) -> Self {
         Self {
             scan: None,
             joins: Vec::new(),
             predicates: Vec::new(),
             // $1 = tenant_id, $2 = resource_type — both reserved by emit_select.
             next_param: 3,
+            resource_id_col,
         }
     }
 }
@@ -1402,7 +1595,8 @@ fn walk_body(node: &PlanNode, dialect: &dyn Dialect, frame: &mut Frame) -> Resul
         }
         PlanNode::Filter { parent, predicate } => {
             walk_body(parent, dialect, frame)?;
-            let mut ctx = ExprCtx::new(dialect, frame.next_param);
+            let mut ctx =
+                ExprCtx::new_with_resource_id(dialect, frame.next_param, frame.resource_id_col);
             let pred_sql = lower_expr(predicate, &mut ctx)?;
             frame.next_param = ctx.next_param;
             // FHIRPath three-valued boundary — empty / NULL filters the row
@@ -1482,7 +1676,8 @@ fn push_lateral_unnest(
     // Lower the optional ON-clause filter (used by `forEach` paths
     // that contain a trailing `where(crit)`).
     let extra_on = if let Some(filter) = on_filter {
-        let mut ctx = ExprCtx::new(dialect, frame.next_param);
+        let mut ctx =
+            ExprCtx::new_with_resource_id(dialect, frame.next_param, frame.resource_id_col);
         let sql = lower_expr(filter, &mut ctx)?;
         frame.next_param = ctx.next_param;
         Some(sql)
@@ -1539,7 +1734,7 @@ fn push_lateral_unnest(
     } else {
         // PostgreSQL — `jsonb_array_elements(<json_value>)` over the
         // JSON-valued navigation (note: must use `->`, not `->>`).
-        let source_sql = emit_pg_unnest_source(source)?;
+        let source_sql = emit_pg_unnest_source_with_id(source, frame.resource_id_col)?;
         let unnest = dialect.unnest_array(&source_sql);
         let on = match &extra_on {
             Some(f) => format!("TRUE AND {f}"),
@@ -1594,14 +1789,25 @@ struct ExprCtx<'a> {
     /// Aliases of keyed `repeat` CTEs (those carrying a `pkey` scope column);
     /// their `%rowIndex` ranks restart per seed scope.
     keyed_repeats: Vec<String>,
+    /// SQL expression for [`super::compile_path::RESOURCE_ID_COLUMN`].
+    resource_id_col: &'static str,
 }
 
 impl<'a> ExprCtx<'a> {
     fn new(dialect: &'a dyn Dialect, next_param: usize) -> Self {
+        Self::new_with_resource_id(dialect, next_param, super::compile_path::RESOURCE_ID_COLUMN)
+    }
+
+    fn new_with_resource_id(
+        dialect: &'a dyn Dialect,
+        next_param: usize,
+        resource_id_col: &'static str,
+    ) -> Self {
         Self {
             dialect,
             next_param,
             keyed_repeats: Vec::new(),
+            resource_id_col,
         }
     }
 }
@@ -1652,6 +1858,9 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
         SqlExpr::Lit(v) => lower_lit(v, ctx.dialect),
         SqlExpr::JsonPath { root, path } => Ok(lower_json_path(root, path, ctx.dialect)),
         SqlExpr::Param(n) => Ok(ctx.dialect.placeholder(*n)),
+        SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+            Ok(ctx.resource_id_col.to_string())
+        }
         SqlExpr::ColRef(name) => Ok(name.clone()),
         SqlExpr::RowIndex(scope) => lower_row_index(scope, ctx.dialect, &ctx.keyed_repeats),
         SqlExpr::Cast { inner, ty } => {
@@ -1820,7 +2029,10 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                     format!(
                         "{}{} WITH ORDINALITY AS ca0(value, ordinality)",
                         lateral,
-                        ctx.dialect.unnest_array(&emit_pg_unnest_source(&src)?)
+                        ctx.dialect.unnest_array(&emit_pg_unnest_source_with_id(
+                            &src,
+                            ctx.resource_id_col
+                        )?)
                     )
                 };
                 let agg = ctx
@@ -1859,8 +2071,10 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                 format!(
                     "{}{} WITH ORDINALITY AS ca0(value, ordinality)",
                     lateral,
-                    ctx.dialect
-                        .unnest_array(&emit_pg_unnest_source(&outer_src)?)
+                    ctx.dialect.unnest_array(&emit_pg_unnest_source_with_id(
+                        &outer_src,
+                        ctx.resource_id_col
+                    )?)
                 )
             };
             // Guard-unnest: if the leaf value is an array, iterate; otherwise
@@ -1930,7 +2144,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                 let src = emit_sqlite_unnest_source(outer_focus)?;
                 format!("FROM {src} {outer_alias}")
             } else {
-                let src = emit_pg_unnest_source(outer_focus)?;
+                let src = emit_pg_unnest_source_with_id(outer_focus, ctx.resource_id_col)?;
                 format!(
                     "FROM {}{} WITH ORDINALITY AS {outer_alias}(value, ordinality)",
                     ctx.dialect.lateral_keyword(),
@@ -1948,7 +2162,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                         let src = emit_sqlite_unnest_source(&inner_src)?;
                         format!(", {src} {inner_alias}")
                     } else {
-                        let src = emit_pg_unnest_source(&inner_src)?;
+                        let src = emit_pg_unnest_source_with_id(&inner_src, ctx.resource_id_col)?;
                         format!(
                             " JOIN {}{} WITH ORDINALITY AS {inner_alias}(value, ordinality) ON TRUE",
                             ctx.dialect.lateral_keyword(),
@@ -1988,7 +2202,7 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                 let src = emit_sqlite_unnest_source(focus)?;
                 format!("FROM {src} {iter_alias}")
             } else {
-                let src = emit_pg_unnest_source(focus)?;
+                let src = emit_pg_unnest_source_with_id(focus, ctx.resource_id_col)?;
                 format!(
                     "FROM {}{} WITH ORDINALITY AS {iter_alias}(value, ordinality)",
                     ctx.dialect.lateral_keyword(),
@@ -2488,7 +2702,7 @@ fn emit_where_exists_unnest(
         if sqlite {
             Ok(format!("{} {alias}", emit_sqlite_unnest_source(source)?))
         } else {
-            let src = emit_pg_unnest_source(source)?;
+            let src = emit_pg_unnest_source_with_id(source, ctx.resource_id_col)?;
             Ok(format!(
                 "{}{} AS {alias}(value)",
                 ctx.dialect.lateral_keyword(),
@@ -2606,6 +2820,13 @@ fn emit_sqlite_unnest_source(source: &SqlExpr) -> Result<String, SofError> {
 /// runtime.
 /// Computed sources propagate lowering errors instead of becoming empty.
 fn emit_pg_unnest_source(source: &SqlExpr) -> Result<String, SofError> {
+    emit_pg_unnest_source_with_id(source, super::compile_path::RESOURCE_ID_COLUMN)
+}
+
+fn emit_pg_unnest_source_with_id(
+    source: &SqlExpr,
+    resource_id_col: &'static str,
+) -> Result<String, SofError> {
     let raw = if let SqlExpr::JsonPath { root, path } = source {
         let segments: Vec<String> = path
             .0
@@ -2630,7 +2851,7 @@ fn emit_pg_unnest_source(source: &SqlExpr) -> Result<String, SofError> {
         // are lowered as text via `->>`/`#>>`; an explicit `::jsonb` cast
         // re-parses the JSON text so the surrounding `jsonb_typeof` /
         // `jsonb_array_elements` operators type-check.
-        let mut ctx = ExprCtx::new(&super::dialect::PgDialect, 3);
+        let mut ctx = ExprCtx::new_with_resource_id(&super::dialect::PgDialect, 3, resource_id_col);
         let inner = lower_expr(source, &mut ctx)?;
         format!("({inner})::jsonb")
     };
@@ -2975,11 +3196,32 @@ mod tests {
         }
     }
 
-    /// #2574: a PostgreSQL flat / `forEach` select unpacks the document once
-    /// per resource, and keeps its row predicates and ordering on the table.
+    /// #2574: a PostgreSQL flat multi-read / `forEach` select unpacks the
+    /// document once per resource through a parallel-safe `jsonb_extract_path`
+    /// lateral function scan, while a flat select with at most one `r.data`
+    /// read scans `resources r` directly. Row predicates and ordering always
+    /// stay on the table alias.
     #[test]
     fn postgres_selects_read_one_detoasted_copy_of_the_resource() {
-        let flat = project(scan(), json_path("r.data", vec![field("id")]));
+        let flat_multi = PlanNode::Project {
+            parent: Box::new(scan()),
+            columns: vec![
+                Column {
+                    name: "c".to_string(),
+                    expr: json_path("r.data", vec![field("id")]),
+                    collection: false,
+                    ty: SqlType::Text,
+                    decode: super::super::decode::ColumnDecode::Text,
+                },
+                Column {
+                    name: "g".to_string(),
+                    expr: json_path("r.data", vec![field("gender")]),
+                    collection: false,
+                    ty: SqlType::Text,
+                    decode: super::super::decode::ColumnDecode::Text,
+                },
+            ],
+        };
         let for_each = project(
             unnest(json_path("r.data", vec![field("name")])),
             json_path("r.data", vec![field("id")]),
@@ -2988,7 +3230,7 @@ mod tests {
             since: Some(3),
             ..Default::default()
         };
-        for mut plan in [flat, for_each] {
+        for mut plan in [flat_multi, for_each] {
             if let PlanNode::Project { parent, .. } = &mut plan {
                 let mut node = parent.as_mut();
                 while let PlanNode::LateralUnnest { parent, .. } = node {
@@ -3001,11 +3243,12 @@ mod tests {
             let pg = emit_plan(&plan, &PgDialect).unwrap().sql;
             assert!(
                 pg.contains(
-                    "FROM resources res\nCROSS JOIN LATERAL (SELECT res.data #> '{}' AS data, \
-                     res.id AS id OFFSET 0) r\n"
+                    "FROM resources res\nCROSS JOIN LATERAL jsonb_extract_path(res.data, \
+                     VARIADIC '{}'::text[]) AS r(data)\n"
                 ),
                 "{pg}"
             );
+            assert!(!pg.contains("OFFSET 0"), "{pg}");
             // Every document read goes through the copy, never the table.
             assert_eq!(pg.matches("res.data").count(), 1, "{pg}");
             assert!(pg.contains("r.data->>'id' AS \"c\""), "{pg}");
@@ -3028,6 +3271,22 @@ mod tests {
             assert!(!sqlite.contains("LATERAL"), "{sqlite}");
             assert!(sqlite.contains("r.last_updated >= ?3"), "{sqlite}");
         }
+
+        // Single-read flat select skips the lateral copy altogether on PG.
+        let mut flat_single = project(scan(), json_path("r.data", vec![field("gender")]));
+        if let PlanNode::Project { parent, .. } = &mut flat_single
+            && let PlanNode::Scan { filter, .. } = parent.as_mut()
+        {
+            *filter = since;
+        }
+        let pg_single = emit_plan(&flat_single, &PgDialect).unwrap().sql;
+        assert!(pg_single.contains("FROM resources r\n"), "{pg_single}");
+        assert!(!pg_single.contains("LATERAL"), "{pg_single}");
+        assert!(pg_single.contains("r.last_updated >= $3"), "{pg_single}");
+        assert!(
+            pg_single.contains("\nORDER BY r.last_updated, r.id COLLATE \"C\""),
+            "{pg_single}"
+        );
     }
 
     #[test]
@@ -4215,9 +4474,13 @@ mod tests {
         assert!(pg.contains("AS w0_0(value), "), "{pg}");
         assert!(pg.contains("AS w0_1(value), "), "{pg}");
         assert!(pg.contains("AS w0(value) WHERE "), "{pg}");
-        // The only `#>` is the scan's whole-document read; no step is a path.
-        assert_eq!(pg.matches("#>").count(), 1, "{pg}");
-        assert!(pg.contains("res.data #> '{}' AS data"), "{pg}");
+        // No step is a multi-segment `#>` path, and the scan unpacks once via
+        // `jsonb_extract_path`.
+        assert_eq!(pg.matches("#>").count(), 0, "{pg}");
+        assert!(
+            pg.contains("jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)"),
+            "{pg}"
+        );
     }
 
     #[test]

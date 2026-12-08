@@ -3340,11 +3340,13 @@ mod export_paging {
         assert!(!statements.is_empty(), "page statement must be recorded");
         for (sql, _) in &statements {
             assert!(
-                !sql.contains("ORDER BY res.last_updated"),
+                !sql.contains("ORDER BY r.last_updated")
+                    && !sql.contains("ORDER BY res.last_updated"),
                 "export must not sort by last_updated: {sql}"
             );
             assert!(
-                sql.contains("ORDER BY res.id COLLATE \"C\""),
+                sql.contains("ORDER BY r.id COLLATE \"C\"")
+                    || sql.contains("ORDER BY res.id COLLATE \"C\""),
                 "page must be served in id order: {sql}"
             );
         }

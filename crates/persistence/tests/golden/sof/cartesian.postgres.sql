@@ -2,7 +2,7 @@ SELECT
   fe.value->>'family' AS "family",
   fe2.value->>'city' AS "city"
 FROM resources res
-CROSS JOIN LATERAL (SELECT res.data #> '{}' AS data, res.id AS id OFFSET 0) r
+CROSS JOIN LATERAL jsonb_extract_path(res.data, VARIADIC '{}'::text[]) AS r(data)
 JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(r.data->'name') = 'array' THEN r.data->'name' WHEN jsonb_typeof(r.data->'name') IS NOT NULL THEN jsonb_build_array(r.data->'name') ELSE '[]'::jsonb END)) WITH ORDINALITY AS fe(value, ordinality) ON TRUE
 JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(r.data->'address') = 'array' THEN r.data->'address' WHEN jsonb_typeof(r.data->'address') IS NOT NULL THEN jsonb_build_array(r.data->'address') ELSE '[]'::jsonb END)) WITH ORDINALITY AS fe2(value, ordinality) ON TRUE
 WHERE res.tenant_id = $1
