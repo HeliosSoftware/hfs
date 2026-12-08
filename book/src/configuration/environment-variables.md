@@ -10,6 +10,7 @@ At startup, `hfs` logs a warning for each `HFS_*` variable that is set but that 
 |----------|---------|-------------|
 | `HFS_SERVER_PORT` | `8080` | Server port |
 | `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `HFS_SERVER_HOST` is a loopback address, and then `localhost`, loopback addresses and the host of `HFS_BASE_URL` are allowed; any other bind is not checked. Loopback names and the `HFS_BASE_URL` host stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HFS, set `HFS_BASE_URL` or list the name here. |
 | `HFS_LOG_LEVEL` | `info` | Log level: `error`, `warn`, `info`, `debug`, `trace` |
 | `HFS_BASE_URL` | `http://localhost:8080` | Public HTTP(S) base for Location headers and Bundle links |
 | `HFS_DATA_DIR` | `./data` | Path to FHIR data directory (search parameters) |
@@ -44,7 +45,7 @@ are compressed when the client sends `Accept-Encoding`.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_ENABLE_CORS` | `true` | Enable CORS |
-| `HFS_CORS_ORIGINS` | `*` | Allowed origins |
+| `HFS_CORS_ORIGINS` | `*` | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
 | `HFS_CORS_METHODS` | `GET,POST,PUT,PATCH,DELETE,OPTIONS` | Allowed methods |
 | `HFS_CORS_HEADERS` | `Content-Type,Authorization,Accept,...` | Allowed headers |
 
@@ -91,6 +92,7 @@ are compressed when the client sends `Accept-Encoding`.
 | `HFS_TENANT_ROUTING_MODE` | `header_only` | Routing mode: `header_only`, `url_path`, `both` |
 | `HFS_TENANT_STRICT_VALIDATION` | `false` | Error if URL and header tenant disagree |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim carrying the tenant id when authentication is enabled |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt |
 
 ## Behavior
 

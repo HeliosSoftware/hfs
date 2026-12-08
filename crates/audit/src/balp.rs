@@ -104,6 +104,13 @@ pub fn detect_interaction(
             return AuditAction::Query;
         }
 
+        // A compartment search names the compartment's resource in its path
+        // but reads the target type, so it is a query, not a read of that
+        // resource.
+        if resource_id.is_some() && is_compartment_search_path(path) {
+            return AuditAction::Query;
+        }
+
         if resource_id.is_some() {
             return AuditAction::Read;
         }
@@ -138,6 +145,32 @@ fn is_operation_path(path: &str) -> bool {
 
 fn is_history_path(path: &str) -> bool {
     path == "/_history" || path.contains("/_history")
+}
+
+/// True when the path has the compartment-search shape
+/// `[compartment-type]/[id]/[type]` (the last segment may be `*`).
+///
+/// The compartment type is the first segment starting with an uppercase
+/// letter, so a tenant prefix is skipped the way the audit middleware skips
+/// it. Exactly two segments must follow it, neither starting with `_` or
+/// `$`: that leaves out history (`[type]/[id]/_history`), vread and
+/// instance-level operations. The caller checks the method; the shape is a
+/// search only for `GET` and `HEAD`.
+pub fn is_compartment_search_path(path: &str) -> bool {
+    let mut segments = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .skip_while(|s| !s.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
+    let (Some(_), Some(id), Some(target), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return false;
+    };
+    let is_special = |segment: &str| segment.starts_with('_') || segment.starts_with('$');
+    !is_special(id) && !is_special(target)
 }
 
 /// Parse a single-character FHIR action code back to an [`AuditAction`].
@@ -204,6 +237,79 @@ mod tests {
         assert_eq!(
             detect_interaction("GET", "/Patient/123/_history", Some("Patient"), Some("123")),
             AuditAction::Query
+        );
+    }
+
+    #[test]
+    fn test_detect_compartment_search_get_as_query() {
+        for path in [
+            "/Patient/p1/Observation",
+            "/Patient/p1/*",
+            "/tenant-a/Patient/p1/Observation",
+        ] {
+            assert_eq!(
+                detect_interaction("GET", path, Some("Patient"), Some("p1")),
+                AuditAction::Query,
+                "{path}"
+            );
+            assert_eq!(
+                detect_interaction("HEAD", path, Some("Patient"), Some("p1")),
+                AuditAction::Query,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compartment_search_path_shape() {
+        for path in [
+            "/Patient/p1/Observation",
+            "Patient/p1/Observation",
+            "/Patient/p1/Observation/",
+            "/Patient/p1/*",
+            "/tenant-a/Patient/p1/Observation",
+        ] {
+            assert!(is_compartment_search_path(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/Patient",
+            "/Patient/p1",
+            "/tenant-a/Patient/p1",
+            "/Patient/p1/_history",
+            "/Patient/p1/_history/2",
+            "/Patient/p1/$everything",
+            "/Patient/_search/Observation",
+            "/Patient/p1/Observation/o1",
+            "/metadata",
+        ] {
+            assert!(!is_compartment_search_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn test_detect_compartment_shape_keeps_other_actions() {
+        assert_eq!(
+            detect_interaction(
+                "DELETE",
+                "/Patient/p1/Observation",
+                Some("Patient"),
+                Some("p1")
+            ),
+            AuditAction::Delete
+        );
+        assert_eq!(
+            detect_interaction("GET", "/Patient/p1/_history/2", Some("Patient"), Some("p1")),
+            AuditAction::Query
+        );
+        assert_eq!(
+            detect_interaction(
+                "GET",
+                "/Patient/p1/$everything",
+                Some("Patient"),
+                Some("p1")
+            ),
+            AuditAction::Execute
         );
     }
 

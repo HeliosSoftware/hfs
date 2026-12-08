@@ -1,5 +1,7 @@
-WITH RECURSIVE rec_0(rid, node) AS (
-  (SELECT r.id AS rid, je.value AS node
+WITH RECURSIVE rec_0(rid, node, depth, seen) AS (
+  SELECT s.*, 1::bigint AS depth, CASE WHEN count(*) OVER (PARTITION BY s.rid) > 10000 THEN ('sof-repeat-limit: repeat traversal collected more than 10000 nodes' || left(s.rid::text, 0))::bigint ELSE count(*) OVER (PARTITION BY s.rid) END AS seen
+  FROM (
+  SELECT r.id AS rid, je.value AS node
   FROM resources r JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(r.data->'item') = 'array' THEN r.data->'item' WHEN jsonb_typeof(r.data->'item') IS NOT NULL THEN jsonb_build_array(r.data->'item') ELSE '[]'::jsonb END)) AS je(value) ON TRUE
   WHERE r.tenant_id = $1
   AND r.resource_type = $2
@@ -9,9 +11,10 @@ WITH RECURSIVE rec_0(rid, node) AS (
   FROM resources r JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(r.data#>'{answer,item}') = 'array' THEN r.data#>'{answer,item}' WHEN jsonb_typeof(r.data#>'{answer,item}') IS NOT NULL THEN jsonb_build_array(r.data#>'{answer,item}') ELSE '[]'::jsonb END)) AS je(value) ON TRUE
   WHERE r.tenant_id = $1
   AND r.resource_type = $2
-  AND r.is_deleted = false)
+  AND r.is_deleted = false
+  ) s
   UNION ALL
-  SELECT rec_0.rid, _step.value AS node
+  SELECT rec_0.rid, _step.value AS node, CASE WHEN rec_0.depth + 1 >= 64 THEN ('sof-repeat-limit: repeat traversal is deeper than 64 levels; check that its paths only descend' || left(rec_0.rid::text, 0))::bigint ELSE rec_0.depth + 1 END AS depth, CASE WHEN rec_0.seen + count(*) OVER (PARTITION BY rec_0.rid) > 10000 THEN ('sof-repeat-limit: repeat traversal collected more than 10000 nodes' || left(rec_0.rid::text, 0))::bigint ELSE rec_0.seen + count(*) OVER (PARTITION BY rec_0.rid) END AS seen
   FROM rec_0, LATERAL (SELECT rs0.value FROM LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(rec_0.node->'item') = 'array' THEN rec_0.node->'item' WHEN jsonb_typeof(rec_0.node->'item') IS NOT NULL THEN jsonb_build_array(rec_0.node->'item') ELSE '[]'::jsonb END)) AS rs0(value)
     UNION ALL
     SELECT rs1.value FROM LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(rec_0.node->'answer') = 'array' THEN rec_0.node->'answer' WHEN jsonb_typeof(rec_0.node->'answer') IS NOT NULL THEN jsonb_build_array(rec_0.node->'answer') ELSE '[]'::jsonb END)) AS rs0(value) JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(rs0.value->'item') = 'array' THEN rs0.value->'item' WHEN jsonb_typeof(rs0.value->'item') IS NOT NULL THEN jsonb_build_array(rs0.value->'item') ELSE '[]'::jsonb END)) AS rs1(value) ON TRUE) AS _step(value)

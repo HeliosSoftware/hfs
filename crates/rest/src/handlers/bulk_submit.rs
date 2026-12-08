@@ -278,7 +278,9 @@ fn not_owned(sub_id: &SubmissionId) -> RestError {
 const POLL_LIMITER_MAX_KEYS: usize = 100_000;
 
 /// Buckets for the status-poll surface. Private to this module, so a hammering
-/// poller cannot spend another surface's budget.
+/// poller cannot spend another surface's budget. A poll that ends in a billed
+/// miss is taken back out of its bucket (see [`poll_miss`]), so the map holds
+/// the tokens that resolved for a client and its size follows real submissions.
 static POLL_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_KEYS);
 
 /// One bucket per client (principal, else peer address), charged for each poll
@@ -335,6 +337,16 @@ fn check_poll_miss_ceiling(
 
 /// The `404` of a poll that found no submission the client may see, charged to
 /// the client's miss budget.
+///
+/// Once the miss is charged, the poll is taken back out of its per-token
+/// bucket, and a bucket it alone opened is dropped: the client's miss budget
+/// already limits it, and invented tokens must not take up the room that polls
+/// of real submissions need. Only this poll is given back: a token that also
+/// resolved for the client under the same key (in its own tenant, say) keeps
+/// the polls that were answered, so a miss never resets their count. The poll
+/// stays counted when the miss could not be charged (no client identity, or a
+/// miss limiter with no room for this client), so such polls remain bounded
+/// per token.
 fn poll_miss(
     cfg: &BulkSubmitConfig,
     principal: Option<&Principal>,
@@ -343,14 +355,15 @@ fn poll_miss(
 ) -> RestError {
     if cfg.poll_rate_limit > 0
         && let Some(client) = poll_client_key(principal, peer)
+        && POLL_MISS_LIMITER
+            .check_window(
+                &client,
+                cfg.poll_rate_limit,
+                Duration::from_secs(cfg.poll_rate_window_secs),
+            )
+            .is_ok()
     {
-        // Already over the ceiling only when another miss raced this one past
-        // the check; the answer is a 404 either way.
-        let _ = POLL_MISS_LIMITER.check_window(
-            &client,
-            cfg.poll_rate_limit,
-            Duration::from_secs(cfg.poll_rate_window_secs),
-        );
+        POLL_LIMITER.refund(&poll_rate_limit_key(token, principal, peer));
     }
     RestError::NotFound {
         resource_type: "bulk-submit-status".to_string(),
@@ -444,20 +457,28 @@ fn check_sources(req: &SubmitRequest, cfg: &BulkSubmitConfig) -> RestResult<()> 
 /// tenant (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`), before anything is stored.
 /// HFS presents that identity only for an `oauthMetadataUrl` and only with
 /// outbound OAuth configured, so a kick-off without either is not checked.
-/// The worker checks the token endpoint the metadata names again.
+/// With both, the `manifestUrl` is fetched with the token obtained there, so
+/// it must be at a location mapped to the tenant as well. The worker checks
+/// again, and also checks the token endpoint the metadata names and every
+/// manifest output URL.
 fn check_provider_tenants(
     req: &SubmitRequest,
     cfg: &BulkSubmitConfig,
     tenant_id: &str,
 ) -> RestResult<()> {
-    if !cfg.outbound_oauth_configured() {
+    if !cfg.outbound_oauth_configured() || req.oauth_metadata_urls.is_empty() {
         return Ok(());
     }
     let bindings = ProviderTenants::parse(&cfg.provider_tenants).unwrap_or_default();
-    for url in &req.oauth_metadata_urls {
+    let named = req
+        .oauth_metadata_urls
+        .iter()
+        .map(|url| ("oauthMetadataUrl", url))
+        .chain(req.manifest_url.iter().map(|url| ("manifestUrl", url)));
+    for (parameter, url) in named {
         if let Some(reason) = bindings.refusal(url, tenant_id) {
             return Err(RestError::Forbidden {
-                message: format!("`oauthMetadataUrl` {} {reason}", redact_url(url)),
+                message: format!("`{parameter}` {} {reason}", redact_url(url)),
             });
         }
     }
@@ -758,6 +779,9 @@ where
     let sub_id = SubmissionId::new(req.submitter_key(), req.submission_id.clone());
     let ctx = tenant.context();
 
+    // Whether this request creates the submission (and so already passed the
+    // concurrency caps below).
+    let mut created = false;
     // Reject further submissions for a terminal submitter+submissionId.
     if let Some(existing_status) = jobs
         .get_submission_status(ctx, &sub_id)
@@ -807,23 +831,8 @@ where
             });
         }
     } else {
-        // Per-tenant concurrency cap.
-        let active = jobs
-            .count_active_submissions(ctx)
-            .await
-            .map_err(RestError::from)?;
-        if active >= cfg.max_concurrent_per_tenant as u64 {
-            return Err(RestError::TooManyRequests {
-                message: format!(
-                    "too many concurrent submissions for this tenant (max {})",
-                    cfg.max_concurrent_per_tenant
-                ),
-                // A slot frees when an in-flight submission finishes, which no
-                // one can time; the advertised poll cadence is the best hint
-                // available and keeps retries off a tight loop.
-                retry_after_secs: Some(cfg.retry_after_secs),
-            });
-        }
+        check_submission_caps(jobs.as_ref(), ctx, principal.as_ref(), cfg).await?;
+        created = true;
         let requires_token = cfg.requires_access_token != "false";
         jobs.create_submission(ctx, &sub_id, None)
             .await
@@ -837,6 +846,47 @@ where
         )
         .await
         .map_err(RestError::from)?;
+    }
+
+    // A drained submission — it has manifests and all are terminal — holds no
+    // place under the caps, and a new manifest makes it count again, so it is
+    // admitted on the same terms as a new submission. One still awaiting its
+    // first manifest, or with a manifest in flight, already holds its place.
+    // Checked before `replacesManifestUrl` is applied, so that a refusal
+    // changes nothing.
+    if !created && req.manifest_url.is_some() {
+        let manifests = jobs
+            .list_manifests(ctx, &sub_id)
+            .await
+            .map_err(RestError::from)?;
+        let queued = |status: ManifestStatus| {
+            matches!(status, ManifestStatus::Pending | ManifestStatus::Processing)
+        };
+        let drained = !manifests.is_empty() && !manifests.iter().any(|m| queued(m.status));
+        if drained {
+            check_submission_caps(jobs.as_ref(), ctx, principal.as_ref(), cfg).await?;
+        }
+        // A submission holds one place under those caps however many
+        // manifests it carries, so the manifests it may have queued at once
+        // are capped separately. One this kick-off replaces leaves the queue
+        // and is not counted.
+        let queued_after_replace = manifests
+            .iter()
+            .filter(|m| {
+                queued(m.status)
+                    && (req.replaces_manifest_url.is_none()
+                        || m.manifest_url != req.replaces_manifest_url)
+            })
+            .count();
+        if queued_after_replace >= cfg.max_queued_manifests_per_submission as usize {
+            return Err(RestError::TooManyRequests {
+                message: format!(
+                    "too many manifests queued on submission {sub_id} (max {})",
+                    cfg.max_queued_manifests_per_submission
+                ),
+                retry_after_secs: Some(cfg.retry_after_secs),
+            });
+        }
     }
 
     // replacesManifestUrl: supersede prior manifests with this URL (+ roll back).
@@ -927,6 +977,55 @@ where
     }
 
     kickoff_accepted(&sub_id)
+}
+
+/// Refuses a kick-off that would start work beyond the concurrency caps: the
+/// per-tenant cap, and for a caller without a principal the server-wide one.
+///
+/// Called whenever a kick-off makes a submission start to count — when it
+/// creates one, and when it adds a manifest to a drained one — not for a
+/// submission that already holds its place.
+async fn check_submission_caps(
+    jobs: &dyn helios_persistence::core::BulkSubmitJobStore,
+    ctx: &TenantContext,
+    principal: Option<&Principal>,
+    cfg: &BulkSubmitConfig,
+) -> RestResult<()> {
+    // Per-tenant concurrency cap.
+    let active = jobs
+        .count_active_submissions(ctx)
+        .await
+        .map_err(RestError::from)?;
+    if active >= cfg.max_concurrent_per_tenant as u64 {
+        return Err(RestError::TooManyRequests {
+            message: format!(
+                "too many concurrent submissions for this tenant (max {})",
+                cfg.max_concurrent_per_tenant
+            ),
+            // A slot frees when an in-flight submission finishes, which no
+            // one can time; the advertised poll cadence is the best hint
+            // available and keeps retries off a tight loop.
+            retry_after_secs: Some(cfg.retry_after_secs),
+        });
+    }
+    // Server-wide concurrency cap for a caller without a principal, whose
+    // tenant is whatever it named.
+    if principal.is_none() {
+        let active = jobs
+            .count_active_submissions_all_tenants()
+            .await
+            .map_err(RestError::from)?;
+        if active >= cfg.max_concurrent_anonymous as u64 {
+            return Err(RestError::TooManyRequests {
+                message: format!(
+                    "too many concurrent submissions across all tenants for requests without authentication (max {})",
+                    cfg.max_concurrent_anonymous
+                ),
+                retry_after_secs: Some(cfg.retry_after_secs),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The `200` a `$bulk-submit` kick-off answers once it has been applied.
@@ -1924,7 +2023,10 @@ mod tests {
         assert!(!err.contains("secret123"), "{err}");
         assert!(!err.contains("  "), "one sentence, single-spaced: {err}");
 
-        let mapped = outbound(&["https://auth.example=t1|t2"]);
+        let mapped = outbound(&[
+            "https://auth.example=t1|t2",
+            "https://provider.example=t1|t2",
+        ]);
         assert_eq!(refusal(&mapped, "t1"), None);
         assert_eq!(refusal(&mapped, "t2"), None);
         let err = refusal(&mapped, "t3").expect("another tenant is refused");
@@ -1933,8 +2035,73 @@ mod tests {
         let elsewhere = outbound(&["https://provider.example=t1"]);
         assert!(
             refusal(&elsewhere, "t1").is_some(),
-            "the metadata origin is the one that must be mapped"
+            "the metadata origin must be mapped"
         );
+    }
+
+    #[test]
+    fn test_check_provider_tenants_refuses_a_manifest_at_another_tenants_provider() {
+        let request = |manifest_url: &str, with_metadata: bool| {
+            let mut parameter = vec![
+                json!({"name": "submitter", "valueIdentifier": {"system": "http://ehr", "value": "ehr-1"}}),
+                json!({"name": "submissionId", "valueString": "s1"}),
+                json!({"name": "manifestUrl", "valueUrl": manifest_url}),
+                json!({"name": "fhirBaseUrl", "valueUrl": "https://data.example/fhir"}),
+            ];
+            if with_metadata {
+                parameter.push(json!({
+                    "name": "oauthMetadataUrl",
+                    "valueUrl": "https://auth.example/.well-known/smart-configuration"
+                }));
+            }
+            parse_submit_request(&json!({"resourceType": "Parameters", "parameter": parameter}))
+                .expect("valid")
+        };
+        let cfg = |bindings: &[&str]| BulkSubmitConfig {
+            client_id: Some("hfs".to_string()),
+            private_key: Some("pem".to_string()),
+            provider_tenants: bindings.iter().map(|s| s.to_string()).collect(),
+            ..BulkSubmitConfig::default()
+        };
+        let refusal = |req: &SubmitRequest, cfg: &BulkSubmitConfig, tenant: &str| {
+            match check_provider_tenants(req, cfg, tenant) {
+                Ok(()) => None,
+                Err(RestError::Forbidden { message }) => Some(message),
+                Err(other) => panic!("expected a 403, got {other:?}"),
+            }
+        };
+
+        // One authorization server issues tokens for both tenants' providers;
+        // the data of `ty`'s provider is on its own origin.
+        let shared = cfg(&["https://auth.example=tx|ty", "https://data.example=ty"]);
+        let manifest = request(
+            "https://data.example/bulk/manifest.json?sig=secret123",
+            true,
+        );
+        assert_eq!(refusal(&manifest, &shared, "ty"), None);
+        let err = refusal(&manifest, &shared, "tx").expect("tx is not mapped to the data origin");
+        assert!(err.contains("`manifestUrl`"), "{err}");
+        assert!(err.contains("https://data.example"), "{err}");
+        assert!(err.contains("'tx'"), "{err}");
+        assert!(err.contains("HFS_BULK_SUBMIT_PROVIDER_TENANTS"), "{err}");
+        assert!(!err.contains("secret123"), "{err}");
+
+        // Providers that share one origin are told apart by path.
+        let by_path = cfg(&[
+            "https://auth.example=tx|ty",
+            "https://data.example/org-a=tx",
+            "https://data.example/org-b=ty",
+        ]);
+        let org_b = request("https://data.example/org-b/manifest.json", true);
+        assert_eq!(refusal(&org_b, &by_path, "ty"), None);
+        assert!(refusal(&org_b, &by_path, "tx").is_some());
+        let org_a = request("https://data.example/org-a/manifest.json", true);
+        assert_eq!(refusal(&org_a, &by_path, "tx"), None);
+
+        // Without an oauthMetadataUrl no token is obtained, so the manifest
+        // is fetched anonymously and the mapping does not apply.
+        let anonymous = request("https://data.example/bulk/manifest.json", false);
+        assert_eq!(refusal(&anonymous, &shared, "tx"), None);
     }
 
     #[test]
@@ -1971,7 +2138,17 @@ mod tests {
 
     #[test]
     fn test_refuses_a_routing_file_request_header() {
-        for name in ["Host", "range", "Proxy-Authorization"] {
+        for name in [
+            "Host",
+            "range",
+            "Proxy-Authorization",
+            "X-Forwarded-Host",
+            "forwarded",
+            "X-Original-URL",
+            "X-Rewrite-URL",
+            "X-HTTP-Method-Override",
+            "X-Real-IP",
+        ] {
             let body = json!({"resourceType": "Parameters", "parameter": [
                 param("submitter", "valueIdentifier", json!({"value": "e"})),
                 param("submissionId", "valueString", json!("s")),
@@ -2259,6 +2436,88 @@ mod tests {
             let _ = poll_miss(&cfg, None, None, &format!("anonymous-{i}"));
         }
         check_poll_miss_ceiling(&cfg, None, None).expect("no client identity, no shared bucket");
+    }
+
+    /// A poll that misses gives back the per-token bucket it opened, so
+    /// invented tokens leave nothing in the limiter that serves polls of real
+    /// submissions; a token that resolves keeps its bucket (#3082).
+    #[test]
+    fn a_missed_poll_leaves_no_per_token_bucket() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 2,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let peer: Option<IpAddr> = Some("198.51.100.82".parse().unwrap());
+        let invented = "3082-invented-token";
+        let key = poll_rate_limit_key(invented, None, peer);
+
+        check_poll_rate_limit(&cfg, invented, None, peer).expect("first poll");
+        assert!(POLL_LIMITER.contains(&key));
+        assert!(matches!(
+            poll_miss(&cfg, None, peer, invented),
+            RestError::NotFound { .. }
+        ));
+        assert!(!POLL_LIMITER.contains(&key));
+
+        let resolved = "3082-resolved-token";
+        let resolved_key = poll_rate_limit_key(resolved, None, peer);
+        for _ in 0..2 {
+            check_poll_rate_limit(&cfg, resolved, None, peer).expect("within the limit");
+        }
+        assert!(POLL_LIMITER.contains(&resolved_key));
+        assert!(matches!(
+            check_poll_rate_limit(&cfg, resolved, None, peer),
+            Err(RestError::TooManyRequests { .. })
+        ));
+    }
+
+    /// A billed miss gives back its own poll only: the polls of the same token
+    /// that were answered for this client stay counted, so mixing misses in
+    /// does not raise the per-token limit (#3082).
+    #[test]
+    fn a_missed_poll_keeps_the_answered_polls_of_its_token() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 3,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let peer: Option<IpAddr> = Some("198.51.100.83".parse().unwrap());
+        let token = "3082-mixed-token";
+        let key = poll_rate_limit_key(token, None, peer);
+
+        for _ in 0..2 {
+            check_poll_rate_limit(&cfg, token, None, peer).expect("answered poll");
+        }
+        // The same token, answered 404 this time (another tenant, say).
+        check_poll_rate_limit(&cfg, token, None, peer).expect("admitted before the lookup");
+        let _ = poll_miss(&cfg, None, peer, token);
+        assert!(POLL_LIMITER.contains(&key));
+        check_poll_rate_limit(&cfg, token, None, peer).expect("the one slot the miss gave back");
+        assert!(matches!(
+            check_poll_rate_limit(&cfg, token, None, peer),
+            Err(RestError::TooManyRequests { .. })
+        ));
+    }
+
+    /// A miss that cannot be billed to a client keeps its per-token bucket, so
+    /// a caller with neither a principal nor a peer address stays limited per
+    /// token.
+    #[test]
+    fn an_unbilled_miss_keeps_its_per_token_bucket() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 1,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let invented = "3082-anonymous-token";
+        check_poll_rate_limit(&cfg, invented, None, None).expect("first poll");
+        let _ = poll_miss(&cfg, None, None, invented);
+        assert!(POLL_LIMITER.contains(&poll_rate_limit_key(invented, None, None)));
+        assert!(matches!(
+            check_poll_rate_limit(&cfg, invented, None, None),
+            Err(RestError::TooManyRequests { .. })
+        ));
     }
 
     #[test]
