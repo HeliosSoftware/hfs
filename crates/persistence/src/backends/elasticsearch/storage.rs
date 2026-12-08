@@ -3024,12 +3024,99 @@ impl ReindexTarget for ElasticsearchBackend {
         Ok((ids, next))
     }
 
-    /// Elasticsearch upserts documents by `_id`, so a page rebuild keeps the
-    /// document of a `contained[]` entry the resource has since dropped; the
-    /// driver deletes the page's entries first for a writer that answers
-    /// `false` (#2278).
+    /// Elasticsearch upserts top-level documents by `_id`, so a page rebuild
+    /// keeps the document of a `contained[]` entry the resource has since
+    /// dropped; the driver calls [`Self::clear_stale_entries_for_live_resources`]
+    /// for a writer that answers `false` (#2278).
     fn page_write_replaces_all_entries(&self) -> bool {
         false
+    }
+
+    /// Removes only stale `contained[]` documents for live `resources` during a
+    /// `clearExisting` rebuild.
+    ///
+    /// Top-level documents are never deleted before `write_search_entries_page`:
+    /// `_bulk` upserts them atomically under the same `_id` using
+    /// `reindex_refresh` (typically `refresh=false`), whereas `_delete_by_query`
+    /// runs with `refresh=true`. Deleting the top-level document first dropped
+    /// live resources from search until the next refresh and left rebuilt pages
+    /// invisible when a run was cancelled or failed midway. Still-present
+    /// `contained[]` entries are excluded for the same reason.
+    async fn clear_stale_entries_for_live_resources(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        resources: &[StoredResource],
+    ) -> StorageResult<u64> {
+        if resources.is_empty() {
+            return Ok(0);
+        }
+        let tenant_id = tenant.tenant_id().as_str();
+        let pattern = tenant_index_pattern(self, tenant_id);
+
+        // Cap both container ids and kept contained `_id`s per request so each
+        // query stays well below Elasticsearch's `index.max_terms_count`
+        // (65_536) without building per-entry bool clauses.
+        const MAX_KEEP_IDS_PER_REQUEST: usize = 16_384;
+
+        let mut deleted = 0;
+        let mut container_ids: Vec<&str> = Vec::new();
+        let mut keep_ids: Vec<String> = Vec::new();
+
+        for resource in resources {
+            let kept: Vec<String> = resource
+                .content()
+                .get("contained")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let ct = entry.get("resourceType").and_then(|v| v.as_str())?;
+                    let lid = entry.get("id").and_then(|v| v.as_str())?;
+                    if ct.is_empty() || lid.is_empty() {
+                        return None;
+                    }
+                    Some(Self::document_id(
+                        ct,
+                        &contained_resource_id(resource.id(), lid),
+                    ))
+                })
+                .collect();
+
+            if !container_ids.is_empty()
+                && (container_ids.len() >= DELETE_IDS_PER_REQUEST
+                    || keep_ids.len() + kept.len() > MAX_KEEP_IDS_PER_REQUEST)
+            {
+                deleted += clear_stale_contained_batch(
+                    self,
+                    tenant_id,
+                    &pattern,
+                    resource_type,
+                    &container_ids,
+                    &keep_ids,
+                )
+                .await?;
+                container_ids.clear();
+                keep_ids.clear();
+            }
+
+            container_ids.push(resource.id());
+            keep_ids.extend(kept);
+        }
+
+        if !container_ids.is_empty() {
+            deleted += clear_stale_contained_batch(
+                self,
+                tenant_id,
+                &pattern,
+                resource_type,
+                &container_ids,
+                &keep_ids,
+            )
+            .await?;
+        }
+
+        Ok(deleted)
     }
 
     /// Deletes the resource's document and every contained document derived
@@ -3425,6 +3512,45 @@ fn tenant_index_pattern(backend: &ElasticsearchBackend, tenant_id: &str) -> Stri
 /// delete is: transient failures are retried ([`send_write_with_retry`]), and a
 /// `200` that does not say how many documents it deleted is not a delete of `0`
 /// (#1382). `what` names the delete in error messages.
+/// Deletes `is_contained` documents for `container_ids` of `resource_type`,
+/// excluding the deterministic `_id`s in `keep_ids` so still-present contained
+/// entries stay searchable while `_bulk` writes with `reindex_refresh=false`.
+async fn clear_stale_contained_batch(
+    backend: &ElasticsearchBackend,
+    tenant_id: &str,
+    pattern: &str,
+    resource_type: &str,
+    container_ids: &[&str],
+    keep_ids: &[String],
+) -> StorageResult<u64> {
+    let mut bool_query = serde_json::Map::new();
+    bool_query.insert(
+        "filter".to_string(),
+        json!([
+            { "term": { "tenant_id": tenant_id } },
+            { "term": { "is_contained": true } },
+            { "term": { "container_type": resource_type } },
+            { "terms": { "container_id": container_ids } }
+        ]),
+    );
+    if !keep_ids.is_empty() {
+        bool_query.insert(
+            "must_not".to_string(),
+            json!([{ "ids": { "values": keep_ids } }]),
+        );
+    }
+    delete_by_query_scoped(
+        backend,
+        pattern,
+        json!({ "query": { "bool": bool_query } }),
+        &format!(
+            "clear stale contained documents of {} {resource_type} resource(s)",
+            container_ids.len()
+        ),
+    )
+    .await
+}
+
 async fn delete_by_query_scoped(
     backend: &ElasticsearchBackend,
     index: &str,
