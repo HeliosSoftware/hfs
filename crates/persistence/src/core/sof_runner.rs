@@ -530,7 +530,7 @@ pub struct NativeRelation {
     pub source: NativeRelationSource,
     /// Optional per-relation peek slice (`Some` only for `View` relations under
     /// peek). Kept per relation rather than on [`NativeSqlQuery::filters`] so
-    /// each leaf ViewDefinition can carry its own cursor range.
+    /// each leaf ViewDefinition can carry its own cursor range or cohort ID list.
     pub slice: Option<ViewSlice>,
 }
 
@@ -541,9 +541,10 @@ pub enum PeekOrder {
     /// subject has its own top-level `ORDER BY`).
     #[default]
     Preserve,
-    /// Wrap the subject in `SELECT * FROM (<subject>) AS peek_q ORDER BY ... LIMIT <max_rows>`
-    /// so row order is deterministic across repeated peek requests (PG sorts
-    /// by `peek_q::text COLLATE "C"`; SQLite sorts by `1..=columns`).
+    /// Wrap the subject in `SELECT * FROM (<subject>) AS __hfs_peek_q ORDER BY ... LIMIT <max_rows>`
+    /// so row order is deterministic across repeated peek requests (PostgreSQL
+    /// sorts by `ROW(__hfs_peek_q.*)::text COLLATE "C"`; SQLite sorts by
+    /// `1..=columns`).
     Canonical {
         /// Number of output columns from the validation run (used by SQLite).
         columns: usize,

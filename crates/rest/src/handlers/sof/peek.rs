@@ -763,14 +763,15 @@ const VALIDATION_MIN_BUDGET: Duration = Duration::from_millis(250);
 /// views using `resolve()` therefore keep `basis` per reach while reporting
 /// `complete=?0` and `fidelity=subset`.
 pub fn view_uses_resolve(view: &Value) -> bool {
-    /// `resolve` (with optional FHIRPath backtick quoting) followed by optional
-    /// whitespace and `(`: FHIRPath allows whitespace between a function name
-    /// and its argument list, and backticks around identifiers.
+    /// `resolve` followed by optional whitespace and `(`, or any FHIRPath
+    /// backtick-delimited identifier (treated conservatively because delimited
+    /// identifiers allow Unicode escapes such as `` `\u0072esolve`() `` — S3).
     fn calls_resolve(s: &str) -> bool {
-        let stripped = s.replace('`', "");
-        stripped
-            .match_indices("resolve")
-            .any(|(i, m)| stripped[i + m.len()..].trim_start().starts_with('('))
+        if s.contains('`') {
+            return true;
+        }
+        s.match_indices("resolve")
+            .any(|(i, m)| s[i + m.len()..].trim_start().starts_with('('))
     }
 
     fn value_contains_resolve(v: &Value) -> bool {
@@ -3068,6 +3069,8 @@ mod tests {
             json!({"select": [{"column": [{"name": "p", "path": "subject.resolve\t(\n).id"}]}]}),
             json!({"select": [{"column": [{"name": "p", "path": "subject.`resolve`().id"}]}]}),
             json!({"select": [{"column": [{"name": "p", "path": "subject.`resolve` ( ).id"}]}]}),
+            json!({"select": [{"column": [{"name": "p", "path": "subject.`\\u0072esolve`().id"}]}]}),
+            json!({"select": [{"column": [{"name": "p", "path": "subject.`any_escaped_ident`().id"}]}]}),
             json!({"select": [{"forEach": "subject.resolve()", "column": [{"name": "id", "path": "id"}]}]}),
             json!({"select": [{"forEachOrNull": "subject.resolve()", "column": [{"name": "id", "path": "id"}]}]}),
             json!({"select": [{"repeat": ["item.resolve()"], "column": [{"name": "id", "path": "id"}]}]}),

@@ -1956,6 +1956,7 @@ impl PostgresBackend {
 
     /// Runs `EXPLAIN (FORMAT JSON)` on the composed and peek-wrapped native
     /// SQL query statement with its bound parameters.
+    #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub async fn explain_sql_query(
         &self,
@@ -1969,6 +1970,7 @@ impl PostgresBackend {
 
     /// Runs `EXPLAIN (FORMAT JSON)` on the production cohort compartment ID
     /// query with its bound parameters.
+    #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub async fn explain_cohort_resource_ids(
         &self,

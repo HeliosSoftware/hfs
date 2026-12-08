@@ -452,7 +452,10 @@ Prefer: peek, wait=5
   wall-clock deadline (`min(wait, HFS_SOF_PEEK_MAX_WAIT_SECS,
   HFS_REQUEST_TIMEOUT − 1 s)` minus a 250 ms format reserve). Because pages are
   separate statements, a peek is not a point-in-time snapshot; writes behind
-  the cursor while the peek runs may not appear.
+  the cursor while the peek runs may not appear. The documented `wait` bound
+  holds for the default non-blocking audit sink configuration; when audit is
+  configured in `block` mode, peek waits to record the `AuditEvent` rather than
+  dropping or skipping audit.
 - **SQL Query and SQL View Libraries**: both stored and inline
   (`subjectResource`) Libraries support peek under one shared wall-clock
   deadline. Peek runs an empty-slice validation pass first so SQL and compile

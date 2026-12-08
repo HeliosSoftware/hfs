@@ -2831,4 +2831,362 @@ mod sof_peek_tests {
         assert_eq!(dict.get("stop").map(String::as_str), Some("scan"));
         assert!(!dict.contains_key("patients"));
     }
+
+    /// S6: Stored `subjectReference` lookup runs under the shared `Prefer: peek`
+    /// deadline and returns `200 OK` with `stop=time, rows=0` within
+    /// `wait + 0.5 s` when storage stalls.
+    #[tokio::test]
+    async fn stored_subject_reference_lookup_stalling_returns_200_stop_time_within_wait() {
+        use axum::{Router, routing::post};
+        use helios_persistence::core::search::{SearchProvider, SearchResult};
+        use helios_persistence::core::{Backend, BackendCapability, BackendKind};
+        use helios_persistence::error::{BackendError, StorageResult};
+        use helios_persistence::types::{SearchQuery, StoredResource};
+
+        #[derive(Debug)]
+        struct SlowSubjectStorage {
+            inner: Arc<SqliteBackend>,
+        }
+        #[async_trait]
+        impl Backend for SlowSubjectStorage {
+            type Connection = <SqliteBackend as Backend>::Connection;
+
+            fn kind(&self) -> BackendKind {
+                self.inner.kind()
+            }
+            fn name(&self) -> &'static str {
+                "slow-subject-storage"
+            }
+            fn capabilities(&self) -> Vec<BackendCapability> {
+                self.inner.capabilities()
+            }
+            fn supports(&self, capability: BackendCapability) -> bool {
+                self.inner.supports(capability)
+            }
+            async fn acquire(&self) -> Result<Self::Connection, BackendError> {
+                self.inner.acquire().await
+            }
+            async fn release(&self, conn: Self::Connection) {
+                self.inner.release(conn).await
+            }
+            async fn health_check(&self) -> Result<(), BackendError> {
+                self.inner.health_check().await
+            }
+            async fn initialize(&self) -> Result<(), BackendError> {
+                self.inner.initialize().await
+            }
+            async fn migrate(&self) -> Result<(), BackendError> {
+                self.inner.migrate().await
+            }
+        }
+        #[async_trait]
+        impl ResourceStorage for SlowSubjectStorage {
+            fn backend_name(&self) -> &'static str {
+                "slow-subject-storage"
+            }
+            fn sof_runner(&self) -> Option<Arc<dyn SofRunner>> {
+                self.inner.sof_runner()
+            }
+            async fn create(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                resource: Value,
+                fhir_version: FhirVersion,
+            ) -> StorageResult<StoredResource> {
+                self.inner
+                    .create(tenant, resource_type, resource, fhir_version)
+                    .await
+            }
+            async fn create_or_update(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                id: &str,
+                resource: Value,
+                fhir_version: FhirVersion,
+            ) -> StorageResult<(StoredResource, bool)> {
+                self.inner
+                    .create_or_update(tenant, resource_type, id, resource, fhir_version)
+                    .await
+            }
+            async fn read(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                id: &str,
+            ) -> StorageResult<Option<StoredResource>> {
+                if resource_type == "Library" {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                self.inner.read(tenant, resource_type, id).await
+            }
+            async fn update(
+                &self,
+                tenant: &TenantContext,
+                current: &StoredResource,
+                resource: Value,
+            ) -> StorageResult<StoredResource> {
+                self.inner.update(tenant, current, resource).await
+            }
+            async fn delete(
+                &self,
+                tenant: &TenantContext,
+                resource_type: &str,
+                id: &str,
+            ) -> StorageResult<()> {
+                self.inner.delete(tenant, resource_type, id).await
+            }
+            async fn count(
+                &self,
+                tenant: &TenantContext,
+                resource_type: Option<&str>,
+            ) -> StorageResult<u64> {
+                self.inner.count(tenant, resource_type).await
+            }
+        }
+        #[async_trait]
+        impl SearchProvider for SlowSubjectStorage {
+            async fn search(
+                &self,
+                tenant: &TenantContext,
+                query: &SearchQuery,
+            ) -> StorageResult<SearchResult> {
+                self.inner.search(tenant, query).await
+            }
+            async fn search_count(
+                &self,
+                tenant: &TenantContext,
+                query: &SearchQuery,
+            ) -> StorageResult<u64> {
+                self.inner.search_count(tenant, query).await
+            }
+            fn search_param_registry(
+                &self,
+                tenant: &TenantContext,
+            ) -> Arc<parking_lot::RwLock<helios_fhir::search::SearchParameterRegistry>>
+            {
+                self.inner.search_param_registry(tenant)
+            }
+        }
+
+        let inner = Arc::new(SqliteBackend::in_memory().unwrap());
+        inner.init_schema().unwrap();
+        let runner = inner.sof_runner().unwrap();
+        let storage = Arc::new(SlowSubjectStorage { inner });
+        let mut config = ServerConfig::for_testing();
+        config.request_timeout = 30;
+        let state = helios_rest::AppState::new(storage, config).with_sof_runner(runner);
+        let router = Router::new()
+            .route(
+                "/$sql-run",
+                post(helios_rest::handlers::sof::sql_run_handler::<SlowSubjectStorage>),
+            )
+            .with_state(state);
+        let server = TestServer::new(router).unwrap();
+
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "subjectReference", "valueReference": {"reference": "Library/slow-lib"}},
+                {"name": "_format", "valueCode": "json"}
+            ]
+        });
+        let started = Instant::now();
+        let resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=1"))
+            .json(&body)
+            .await;
+        let elapsed = started.elapsed();
+
+        resp.assert_status(StatusCode::OK);
+        assert!(
+            elapsed <= Duration::from_millis(1500),
+            "stalled stored subject lookup must answer within wait + 0.5 s, took {elapsed:?}"
+        );
+        let dict = parse_rfc8941_dict(resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(dict.get("complete").map(String::as_str), Some("?0"));
+        assert_eq!(dict.get("stop").map(String::as_str), Some("time"));
+        assert_eq!(dict.get("basis").map(String::as_str), Some("prefix"));
+        assert_eq!(dict.get("rows").map(String::as_str), Some("0"));
+        assert_eq!(
+            resp.header("preference-applied").to_str().unwrap(),
+            "peek=prefix, wait=1"
+        );
+        assert!(
+            resp.header("vary")
+                .to_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("prefer")
+        );
+    }
+
+    /// S7: Cheap request checks (`bind_supplied_params`, `check_max_nodes`, and
+    /// scopes for already-known inline `context` ViewDefinitions) run before
+    /// `build_plan`, so bad requests get the same 400/403/422 even when graph
+    /// resolution would otherwise stall under `Prefer: peek`.
+    #[tokio::test]
+    async fn library_peek_rejects_bad_params_max_nodes_and_forbidden_context_before_slow_build_plan()
+     {
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount(&mock)
+            .await;
+
+        let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let backend = SqliteBackend::with_config(
+            ":memory:",
+            helios_persistence::backends::sqlite::SqliteBackendConfig {
+                data_dir: Some(data_dir),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        backend.init_schema().unwrap();
+        let sink = CollectorSink::default();
+        let auth = Arc::new(AuthMiddlewareState {
+            provider: Arc::new(StubProvider),
+            config: Arc::new(AuthConfig::default()),
+            audit_sink: Arc::new(sink.clone()),
+            audit_source_observer: "Device/test".to_string(),
+            audit_exclusion_filter: ExclusionFilter::new(vec![]),
+            tenant_url_routing: false,
+            sessions: None,
+            public_base_url: "http://localhost:8080".to_string(),
+        });
+        let audit = Arc::new(AuditMiddlewareState {
+            sink: Arc::new(sink.clone()),
+            config: AuditConfig::default(),
+            exclusion_filter: ExclusionFilter::new(Vec::new()),
+        });
+        let mut config = ServerConfig::for_testing();
+        config.terminology_server = Some(mock.uri());
+        config.request_timeout = 30;
+        config.sof_sqlquery_max_vds = 2;
+        let app = helios_rest::create_app_with_auth(
+            backend,
+            config,
+            AuthConfig::default(),
+            Some(auth),
+            Some(audit),
+        );
+        let server = TestServer::new(app).unwrap();
+
+        // 1. Missing required Library.parameter -> 400 before stalled terminology fetch.
+        let lib_missing_param = json!({
+            "resourceType": "Library",
+            "status": "active",
+            "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+            "parameter": [{"name": "min_age", "use": "in", "min": 1, "max": "1", "type": "integer"}],
+            "relatedArtifact": [{
+                "type": "depends-on",
+                "label": "vs",
+                "resource": "http://example.org/ValueSet/stalled-vs"
+            }],
+            "content": [{"contentType": "application/sql", "data": B64.encode(b"SELECT code FROM vs WHERE :min_age > 0")}]
+        });
+        let body_missing_param = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "subjectResource", "resource": lib_missing_param},
+                {"name": "_format", "valueCode": "json"}
+            ]
+        });
+        let started = Instant::now();
+        let resp_param = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer system/*.rs"),
+            )
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=1"))
+            .json(&body_missing_param)
+            .await;
+        resp_param.assert_status(StatusCode::BAD_REQUEST);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // 2. Direct distinct depends-on targets > sof_sqlquery_max_vds (2) -> 422 before stall.
+        let lib_too_many = json!({
+            "resourceType": "Library",
+            "status": "active",
+            "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+            "relatedArtifact": [
+                {"type": "depends-on", "label": "vs1", "resource": "http://example.org/ValueSet/s1"},
+                {"type": "depends-on", "label": "vs2", "resource": "http://example.org/ValueSet/s2"},
+                {"type": "depends-on", "label": "vs3", "resource": "http://example.org/ValueSet/s3"}
+            ],
+            "content": [{"contentType": "application/sql", "data": B64.encode(b"SELECT code FROM vs1")}]
+        });
+        let body_too_many = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "subjectResource", "resource": lib_too_many},
+                {"name": "_format", "valueCode": "json"}
+            ]
+        });
+        let started = Instant::now();
+        let resp_many = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer system/*.rs"),
+            )
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=1"))
+            .json(&body_too_many)
+            .await;
+        resp_many.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // 3. Unpermitted inline context ViewDefinition (Patient) alongside stalled
+        // ValueSet -> audited 403 Forbidden before build_plan stalls.
+        sink.events.lock().unwrap().clear();
+        let pt_vd = titled_patient_view();
+        let lib_forbidden = json!({
+            "resourceType": "Library",
+            "status": "active",
+            "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+            "relatedArtifact": [
+                {"type": "depends-on", "label": "vs", "resource": "http://example.org/ValueSet/stalled-vs"},
+                {"type": "depends-on", "label": "pts", "resource": pt_vd["url"]}
+            ],
+            "content": [{"contentType": "application/sql", "data": B64.encode(b"SELECT p.patient_id FROM pts p JOIN vs ON p.gender = vs.code")}]
+        });
+        let body_forbidden = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "subjectResource", "resource": lib_forbidden},
+                {"name": "context", "resource": pt_vd},
+                {"name": "_format", "valueCode": "json"}
+            ]
+        });
+        let started = Instant::now();
+        let resp_forb = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer system/ValueSet.rs"),
+            )
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=1"))
+            .json(&body_forbidden)
+            .await;
+        resp_forb.assert_status(StatusCode::FORBIDDEN);
+        assert!(started.elapsed() <= Duration::from_millis(1500));
+        let forb_events: Vec<Value> = sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .filter(|e| event_details(e, "audit-operation") == ["sql-run"])
+            .collect();
+        assert_eq!(forb_events.len(), 1);
+        assert_eq!(forb_events[0]["outcome"], json!("8"));
+    }
 }

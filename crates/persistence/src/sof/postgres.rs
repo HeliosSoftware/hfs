@@ -611,6 +611,7 @@ fn pg_cohort_compartment_sql() -> &'static str {
 
 /// Runs `EXPLAIN (FORMAT JSON)` on the production cohort compartment ID query
 /// ([`pg_cohort_compartment_sql`]) with its bound parameters.
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) async fn explain_cohort_resource_ids(
     pool: &Pool,
     fhir_version: FhirVersion,

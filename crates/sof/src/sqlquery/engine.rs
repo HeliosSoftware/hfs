@@ -385,8 +385,15 @@ impl InMemorySqlEngine {
         Arc::clone(&self.cancelled)
     }
 
+    /// Clears the persistent cancellation flag after a statement succeeded and
+    /// its timeout watchdog has stopped, preventing a boundary-fired watchdog
+    /// from poisoning subsequent operations on the same engine (S2).
+    pub fn clear_cancelled(&self) {
+        self.cancelled.store(false, Ordering::Release);
+    }
+
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::Acquire)
     }
 
     fn check_cancelled(&self) -> Result<(), SqlQueryError> {
@@ -570,6 +577,7 @@ impl InMemorySqlEngine {
                     .map(|c| json_to_sqlite_value(&row, c))
                     .collect();
                 let param_refs: Vec<&dyn ToSql> = params.iter().map(|v| v as &dyn ToSql).collect();
+                self.check_cancelled()?;
                 stmt.execute(params_from_iter(param_refs))?;
             }
             self.check_cancelled()?;

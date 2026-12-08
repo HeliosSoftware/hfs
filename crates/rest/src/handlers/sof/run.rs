@@ -199,8 +199,194 @@ where
         })?
         .unwrap_or_default();
 
+    // Parse `Prefer: peek` before resolving any stored subject so stored
+    // `subjectReference` / `subjectCanonical` lookups share the same
+    // request-entry deadline (S6). Malformed peek preferences still pass
+    // through `authorize_reads` before returning 400. Inline `resource` runs
+    // ignore peek.
+    let peek_enabled = state.config().sof_peek_enabled;
+    let peek_settings = super::peek::PeekSettings::from_config(state.config());
+    let peek_result = if body_params.inline_resources.is_empty()
+        && state.sof_runner().is_some_and(|r| r.supports_slices())
+    {
+        super::peek::PeekRequest::from_headers(
+            &headers,
+            &peek_settings,
+            state.config().request_timeout,
+        )
+    } else {
+        Ok(None)
+    };
+
     let subject_ref = build_subject_ref(&query_params, &body_params, body_value.as_ref());
-    let subject = resolve_subject(&state, tenant.context(), &subject_ref, "$sql-run").await?;
+    let subject_opt = if subject_ref.resource.is_none()
+        && let Ok(Some(ref peek)) = peek_result
+    {
+        let peek_deadline = request_entry
+            + std::time::Duration::from_secs(peek.effective_wait_secs)
+                .saturating_sub(super::peek::FORMAT_RESERVE);
+        if let Some(rem) = super::peek::remaining_until(peek_deadline) {
+            match tokio::time::timeout(
+                rem,
+                resolve_subject(&state, tenant.context(), &subject_ref, "$sql-run"),
+            )
+            .await
+            {
+                Ok(res) => Some(res?),
+                Err(_elapsed) => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        Some(resolve_subject(&state, tenant.context(), &subject_ref, "$sql-run").await?)
+    };
+
+    let Some(subject) = subject_opt else {
+        let peek = peek_result
+            .expect("peek_result is Ok when subject lookup was peek-bounded")
+            .expect("peek_result is Some when subject lookup was peek-bounded");
+        let (synthetic_resource, synthetic_source) =
+            if let Some(ref reference) = subject_ref.reference {
+                let res = match reference.split_once('/') {
+                    Some((rt, id)) => serde_json::json!({"resourceType": rt, "id": id}),
+                    None => Value::Null,
+                };
+                (res, super::subject::SubjectSource::Reference)
+            } else if let Some(ref canonical) = subject_ref.canonical {
+                (
+                    serde_json::json!({"url": canonical}),
+                    super::subject::SubjectSource::Canonical,
+                )
+            } else {
+                (Value::Null, super::subject::SubjectSource::Inline)
+            };
+        let peek_audit = peek.audit_details();
+        super::authz::authorize_reads(
+            &state,
+            tenant.context(),
+            principal.as_ref(),
+            "$sql-run",
+            super::authz::AuditedSubject {
+                resource: &synthetic_resource,
+                source: synthetic_source,
+                version_id: None,
+            },
+            &[],
+            std::iter::empty::<&str>(),
+            Some(&peek_audit),
+        )
+        .await?;
+
+        let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+        if helios_sof::fhir_format::accept_requires_unsupported_fhir_xml(accept) {
+            return Err(RestError::NotAcceptable {
+                message: "the application/fhir+xml representation is not supported; \
+                          use application/fhir+json"
+                    .to_string(),
+            });
+        }
+        let params = merge_params(query_params, &body_params);
+        if params.source.is_some() {
+            return Err(RestError::BadRequest {
+                message: "the 'source' parameter is not supported by this server".to_string(),
+            });
+        }
+        let raw_limit = body_value
+            .as_ref()
+            .map(super::peek::extract_raw_body_limit)
+            .transpose()?
+            .flatten()
+            .or_else(|| params.limit.map(|n| n as i128));
+        let _ = super::peek::validate_peek_limit_raw(raw_limit)?;
+        if peek.mode == super::peek::PeekMode::Cohort
+            && peek.strict
+            && (state.sof_runner().is_none_or(|r| !r.supports_cohort())
+                || subject_ref
+                    .reference
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("ViewDefinition/")))
+        {
+            return Err(RestError::UnprocessableEntity {
+                message:
+                    "Prefer: peek=cohort is not available for this request with handling=strict"
+                        .to_string(),
+            });
+        }
+
+        let format = resolve_format(params.format.as_deref(), &headers);
+        let include_header = params
+            .header
+            .as_deref()
+            .map(|h| !matches!(h.to_ascii_lowercase().as_str(), "false" | "0"))
+            .unwrap_or(true);
+        let is_fhir_format = matches!(format.as_str(), "fhir" | "application/fhir+json");
+        let content_type = if is_fhir_format {
+            None
+        } else {
+            Some(
+                parse_content_type(&format, include_header).ok_or_else(|| {
+                    RestError::BadRequest {
+                        message: format!(
+                            "unsupported _format value '{format}'; supported: csv, json, ndjson, parquet, arrow, fhir"
+                        ),
+                    }
+                })?,
+            )
+        };
+        let wants_envelope = !is_fhir_format && accept_has_mime(accept, FHIR_JSON_MIME);
+        let runner_label = state
+            .config()
+            .sof_runner_header
+            .then(|| state.sof_runner().map(|r| r.runner_name()))
+            .flatten();
+        let elapsed_ms = u64::try_from(request_entry.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let receipt = super::peek::PeekReceipt::compute_library(super::peek::LibraryReceiptInput {
+            all_leaves_whole: false,
+            stop: super::peek::StopReason::Time,
+            monotone: false,
+            volatile: false,
+            uses_resolve: false,
+            embedded_sql_view: false,
+            multi_relation: false,
+            applied_mode: super::peek::AppliedPeekMode::Prefix,
+            rows: 0,
+            resources: 0,
+            elapsed_ms,
+            effective_wait_secs: peek.effective_wait_secs,
+        });
+        receipt.log();
+        let mut response = match content_type {
+            Some(ct) => {
+                let empty = helios_sof::ProcessedResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                };
+                let body = helios_sof::format_output_with_schema(empty, ct, None, &[])
+                    .map_err(map_sof_lib_error_to_rest)?;
+                buffered_response(
+                    content_type_headers(ct).0,
+                    body,
+                    wants_envelope,
+                    runner_label,
+                    &format,
+                )?
+            }
+            None => {
+                let mut val = serde_json::json!({"resourceType": "Parameters"});
+                crate::responses::subsetting::add_subsetted_tag(&mut val);
+                let body = serde_json::to_vec(&val).map_err(|e| RestError::InternalError {
+                    message: format!("failed to serialize FHIR Parameters: {e}"),
+                })?;
+                build_response(StatusCode::OK, FHIR_JSON_MIME, body, runner_label, "fhir")
+            }
+        };
+        receipt.apply_headers(response.headers_mut());
+        if peek_enabled {
+            append_vary_prefer(response.headers_mut());
+        }
+        return Ok(response);
+    };
 
     // #821: an inline `subjectResource` ViewDefinition is linted structurally
     // before it reaches either execution path below — the storage-backed
@@ -215,24 +401,6 @@ where
     if subject.kind == SubjectKind::ViewDefinition && subject_ref.resource.is_some() {
         lint_inline_view_definition(&subject.resource)?;
     }
-
-    // Parse `Prefer: peek` for stored ViewDefinition and Library runs on a
-    // slice-capable runner before authz so valid requests carry pre-run peek
-    // audit details, while malformed peek preferences still pass through
-    // `authorize_reads` (auditing the request like other parameter errors)
-    // before returning 400. Inline `resource` runs ignore peek.
-    let peek_settings = super::peek::PeekSettings::from_config(state.config());
-    let peek_result = if body_params.inline_resources.is_empty()
-        && state.sof_runner().is_some_and(|r| r.supports_slices())
-    {
-        super::peek::PeekRequest::from_headers(
-            &headers,
-            &peek_settings,
-            state.config().request_timeout,
-        )
-    } else {
-        Ok(None)
-    };
 
     // A ViewDefinition reads the resource type it names, so that type needs
     // the same Search grant a plain search on it would. Inline `resource`
@@ -292,7 +460,6 @@ where
     let requested_version =
         get_content_type_fhir_version(&headers).or_else(|| get_accept_fhir_version(&headers));
 
-    let peek_enabled = state.config().sof_peek_enabled;
     let mut response = match subject.kind {
         SubjectKind::ViewDefinition => {
             let peek_request = peek_result?;

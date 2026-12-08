@@ -144,6 +144,7 @@ pub(super) async fn run_sql_query(
 
 /// Runs `EXPLAIN (FORMAT JSON)` on the composed and peek-wrapped production
 /// statement for `query` with its bound parameters.
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) async fn explain_sql_query(
     pool: &Pool,
     fhir_version: FhirVersion,
@@ -255,17 +256,20 @@ async fn execute(
         column_types.push(fhir_type);
     }
 
-    if let Some(deadline) = peek_deadline {
-        let exec_ms = remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?;
-        tx.batch_execute(&format!("SET LOCAL statement_timeout = {exec_ms}"))
-            .await?;
-    }
-
+    // S4: Bind parameters first, then refresh `statement_timeout` and recheck
+    // the peek deadline immediately before `tx.query` so expiry returns
+    // `Timeout` cleanly through the transaction rollback path.
     let boxed = bind(params);
     let refs: Vec<&(dyn ToSql + Sync)> = boxed
         .iter()
         .map(|p| p.as_ref() as &(dyn ToSql + Sync))
         .collect();
+    if let Some(deadline) = peek_deadline {
+        let exec_ms = remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?;
+        tx.batch_execute(&format!("SET LOCAL statement_timeout = {exec_ms}"))
+            .await?;
+        let _ = remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?;
+    }
     let fetched = tx.query(&statement, &refs).await?;
 
     let mut rows = Vec::with_capacity(fetched.len().min(max_rows));

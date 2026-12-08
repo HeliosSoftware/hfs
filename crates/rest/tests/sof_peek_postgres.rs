@@ -604,6 +604,35 @@ mod sof_peek_postgres_tests {
             .await
             .expect("explain composed and wrapped sliced query");
 
+        fn index_cond_has_resource_id_predicate(cond: &str) -> bool {
+            // Require a standalone `id` column comparison (`(id >`, `(id <=`,
+            // `(id =`, etc.), never matching `tenant_id` or `resource_id` (S8).
+            let bytes = cond.as_bytes();
+            for (idx, _) in cond.match_indices("id") {
+                let prev_ok =
+                    idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+                let after = idx + 2;
+                let next_ok = after == bytes.len()
+                    || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+                if prev_ok && next_ok {
+                    let rest = cond[after..].trim_start();
+                    if rest.starts_with('>') || rest.starts_with('<') || rest.starts_with('=') {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        assert!(!index_cond_has_resource_id_predicate(
+            "((tenant_id = $1) AND (resource_type = $2))"
+        ));
+        assert!(index_cond_has_resource_id_predicate(
+            "((tenant_id = $1) AND (resource_type = $2) AND (id > $3) AND (id <= $4))"
+        ));
+        assert!(index_cond_has_resource_id_predicate(
+            "((tenant_id = $1) AND (resource_type = $2) AND (id = ANY ($3::text[])))"
+        ));
+
         fn has_id_index_scan(node: &Value) -> bool {
             let is_index_scan = node
                 .get("Node Type")
@@ -614,7 +643,7 @@ mod sof_peek_postgres_tests {
             let index_cond_has_id = node
                 .get("Index Cond")
                 .and_then(Value::as_str)
-                .is_some_and(|c| c.contains("id"));
+                .is_some_and(index_cond_has_resource_id_predicate);
             if is_index_scan && index_cond_has_id {
                 return true;
             }

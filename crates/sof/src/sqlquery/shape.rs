@@ -14,10 +14,11 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query, Select,
-    SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, TableWithJoins,
-    UnaryOperator, Value, Visit, Visitor, WildcardAdditionalOptions,
+    ArrayElemTypeDef, BinaryOperator, DataType, Distinct, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
+    NamedWindowExpr, ObjectName, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
+    Statement, TableFactor, TableWithJoins, UnaryOperator, Value, Visit, Visitor,
+    WildcardAdditionalOptions, WindowFrameBound,
 };
 use sqlparser::parser::Parser;
 
@@ -391,9 +392,11 @@ fn is_allowlisted_expr(expr: &Expr, dialect: NativeDialect) -> bool {
     match expr {
         Expr::Identifier(ident) => !is_bare_volatile_keyword(ident),
         Expr::CompoundIdentifier(_) => true,
-        Expr::Value(_) => true,
+        Expr::Value(val) => !is_volatile_string_value(val, dialect),
         Expr::TypedString { data_type, value } => {
-            !(dialect == NativeDialect::Postgres && is_volatile_pg_typed_string(data_type, value))
+            !is_volatile_string_literal(value, dialect)
+                && !(dialect == NativeDialect::Postgres
+                    && is_volatile_pg_typed_string(data_type, value))
         }
         Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => {
             is_allowlisted_expr(inner, dialect)
@@ -603,8 +606,8 @@ fn single_part_ident(name: &ObjectName) -> Option<&Ident> {
 }
 
 /// Scans the entire AST (including CTEs, subqueries, ORDER BY, HAVING, etc.)
-/// for any volatile function, bare SQL time keyword, or PostgreSQL volatile
-/// date/time cast or typed string.
+/// for any volatile function, bare SQL time keyword, volatile datetime string
+/// literal, or PostgreSQL volatile date/time cast or typed string.
 fn has_volatile_call(query: &Query, dialect: NativeDialect) -> bool {
     struct VolatileVisitor {
         dialect: NativeDialect,
@@ -617,9 +620,13 @@ fn has_volatile_call(query: &Query, dialect: NativeDialect) -> bool {
                 Expr::Identifier(ident) if is_bare_volatile_keyword(ident) => {
                     ControlFlow::Break(())
                 }
+                Expr::Value(val) if is_volatile_string_value(val, self.dialect) => {
+                    ControlFlow::Break(())
+                }
                 Expr::TypedString { data_type, value }
-                    if self.dialect == NativeDialect::Postgres
-                        && is_volatile_pg_typed_string(data_type, value) =>
+                    if is_volatile_string_literal(value, self.dialect)
+                        || (self.dialect == NativeDialect::Postgres
+                            && is_volatile_pg_typed_string(data_type, value)) =>
                 {
                     ControlFlow::Break(())
                 }
@@ -649,7 +656,9 @@ fn is_bare_volatile_keyword(ident: &Ident) -> bool {
 }
 
 fn is_volatile_function(func: &Function) -> bool {
-    let Some(ident) = single_part_ident(&func.name) else {
+    // Match on the last segment so schema-qualified calls like
+    // `pg_catalog.now()` are also recognised as volatile (S1).
+    let Some(ident) = func.name.0.last() else {
         return false;
     };
     let lower = ident.value.to_ascii_lowercase();
@@ -672,8 +681,8 @@ fn is_volatile_function(func: &Function) -> bool {
         return arg_count < 2;
     }
     // SQLite date/time functions are pure only when every argument is a column
-    // reference or a non-'now' literal (no expressions, concatenations,
-    // placeholders, or missing arguments).
+    // reference or a non-'now'/'subsec'/'subsecond' literal (no expressions,
+    // concatenations, placeholders, or missing arguments).
     if matches!(
         lower.as_str(),
         "date" | "time" | "datetime" | "julianday" | "strftime" | "unixepoch" | "timediff"
@@ -681,6 +690,13 @@ fn is_volatile_function(func: &Function) -> bool {
         return sqlite_datetime_is_volatile(&lower, &func.args);
     }
     false
+}
+
+fn is_sqlite_volatile_datetime_word(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "now" | "subsec" | "subsecond"
+    )
 }
 
 fn sqlite_datetime_is_volatile(lower: &str, args: &FunctionArguments) -> bool {
@@ -696,7 +712,7 @@ fn sqlite_datetime_is_volatile(lower: &str, args: &FunctionArguments) -> bool {
     }
     !list.args.iter().all(|arg| match arg {
         FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
-            expr_is_pure_column_or_safe_literal(e, |s| !s.trim().eq_ignore_ascii_case("now"))
+            expr_is_pure_column_or_safe_literal(e, |s| !is_sqlite_volatile_datetime_word(s))
         }
         _ => false,
     })
@@ -720,6 +736,20 @@ fn is_datetime_data_type(dt: &DataType) -> bool {
     }
 }
 
+fn is_datetime_array_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Array(elem) => match elem {
+            ArrayElemTypeDef::AngleBracket(inner)
+            | ArrayElemTypeDef::SquareBracket(inner, _)
+            | ArrayElemTypeDef::Parenthesis(inner) => {
+                is_datetime_data_type(inner) || is_datetime_array_type(inner)
+            }
+            ArrayElemTypeDef::None => false,
+        },
+        _ => false,
+    }
+}
+
 fn is_pg_volatile_datetime_word(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
@@ -727,11 +757,40 @@ fn is_pg_volatile_datetime_word(raw: &str) -> bool {
     )
 }
 
+fn is_volatile_string_literal(raw: &str, dialect: NativeDialect) -> bool {
+    match dialect {
+        NativeDialect::Sqlite => is_sqlite_volatile_datetime_word(raw),
+        NativeDialect::Postgres => is_pg_volatile_datetime_word(raw),
+    }
+}
+
+fn string_literal_text(val: &Value) -> Option<&str> {
+    match val {
+        Value::SingleQuotedString(s)
+        | Value::DoubleQuotedString(s)
+        | Value::EscapedStringLiteral(s)
+        | Value::UnicodeStringLiteral(s)
+        | Value::NationalStringLiteral(s)
+        | Value::SingleQuotedRawStringLiteral(s)
+        | Value::DoubleQuotedRawStringLiteral(s) => Some(s.as_str()),
+        Value::DollarQuotedString(dq) => Some(dq.value.as_str()),
+        _ => None,
+    }
+}
+
+fn is_volatile_string_value(val: &Value, dialect: NativeDialect) -> bool {
+    string_literal_text(val).is_some_and(|s| is_volatile_string_literal(s, dialect))
+}
+
 fn is_volatile_pg_typed_string(data_type: &DataType, value: &str) -> bool {
-    is_datetime_data_type(data_type) && is_pg_volatile_datetime_word(value)
+    (is_datetime_data_type(data_type) || is_datetime_array_type(data_type))
+        && is_pg_volatile_datetime_word(value)
 }
 
 fn is_volatile_pg_datetime_cast(data_type: &DataType, expr: &Expr) -> bool {
+    if is_datetime_array_type(data_type) {
+        return true;
+    }
     is_datetime_data_type(data_type)
         && !expr_is_pure_column_or_safe_literal(expr, |s| !is_pg_volatile_datetime_word(s))
 }
@@ -915,6 +974,43 @@ fn count_set_expr_relation_uses(
                     label_weights,
                     frames,
                 ));
+            }
+            for named in &select.named_window {
+                if let NamedWindowExpr::WindowSpec(spec) = &named.1 {
+                    for expr in &spec.partition_by {
+                        total = total.saturating_add(count_expr_subquery_uses(
+                            expr,
+                            dialect,
+                            label_weights,
+                            frames,
+                        ));
+                    }
+                    for ob in &spec.order_by {
+                        total = total.saturating_add(count_expr_subquery_uses(
+                            &ob.expr,
+                            dialect,
+                            label_weights,
+                            frames,
+                        ));
+                    }
+                    if let Some(frame) = &spec.window_frame {
+                        for bound in [&frame.start_bound]
+                            .into_iter()
+                            .chain(frame.end_bound.iter())
+                        {
+                            if let WindowFrameBound::Preceding(Some(expr))
+                            | WindowFrameBound::Following(Some(expr)) = bound
+                            {
+                                total = total.saturating_add(count_expr_subquery_uses(
+                                    expr,
+                                    dialect,
+                                    label_weights,
+                                    frames,
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             total
         }
@@ -1659,7 +1755,8 @@ mod tests {
             }
         }
 
-        // PostgreSQL volatile date/time casts and typed strings (R2).
+        // PostgreSQL volatile date/time casts, typed strings, qualified calls,
+        // implicit string coercions, and datetime array casts (R2, S1).
         for sql in [
             "SELECT id, 'now'::timestamptz FROM pts",
             "SELECT id, TIMESTAMP 'now' FROM pts",
@@ -1668,11 +1765,28 @@ mod tests {
             "SELECT id, CAST('yesterday' AS timestamptz) FROM pts",
             "SELECT id, ('n'||'ow')::timestamptz FROM pts",
             "SELECT id, CAST(:when AS date) FROM pts",
+            "SELECT id FROM pts WHERE CAST(birth_date AS date) > 'yesterday'",
+            "WITH c AS (SELECT 'now' AS t) SELECT t::timestamptz FROM c",
+            "SELECT pg_catalog.now() FROM pts",
+            "SELECT ('{now}'::timestamp[])[1] FROM pts",
         ] {
             let s = classify_query_shape(sql, NativeDialect::Postgres);
             assert!(!s.row_wise, "PG `{sql}` must not be row_wise");
             assert!(!s.monotone, "PG `{sql}` must not be monotone");
             assert!(s.volatile, "PG `{sql}` must be volatile");
+        }
+
+        // SQLite volatile literals via CTEs and `subsec`/`subsecond` modifiers (S1).
+        for sql in [
+            "WITH c AS (SELECT 'now' AS t) SELECT datetime(t) FROM c",
+            "SELECT datetime('subsec') FROM pts",
+            "SELECT datetime('2024-01-01', 'subsecond') FROM pts",
+            "SELECT pg_catalog.now() FROM pts",
+        ] {
+            let s = classify_query_shape(sql, NativeDialect::Sqlite);
+            assert!(!s.row_wise, "SQLite `{sql}` must not be row_wise");
+            assert!(!s.monotone, "SQLite `{sql}` must not be monotone");
+            assert!(s.volatile, "SQLite `{sql}` must be volatile");
         }
 
         // Positive controls: static PG date/time casts and column casts stay pure.
@@ -1777,6 +1891,14 @@ mod tests {
             (
                 "SELECT * FROM pts, json_each((SELECT max(code) FROM obs))",
                 NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT id, count(*) OVER w FROM pts WINDOW w AS (PARTITION BY (SELECT max(id) FROM obs))",
+                NativeDialect::Sqlite,
+            ),
+            (
+                "SELECT id, count(*) OVER w FROM pts WINDOW w AS (ORDER BY (SELECT max(id) FROM obs))",
+                NativeDialect::Postgres,
             ),
         ] {
             let s = classify_query_shape_with_weights(sql, dialect, &weights);

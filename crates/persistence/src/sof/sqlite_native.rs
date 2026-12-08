@@ -15,7 +15,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use helios_fhir::FhirVersion;
 use helios_sof::sqlquery::{MAX_SQL_VALUE_BYTES, QueryResult, SqlQueryError, read_query_result};
@@ -83,19 +83,15 @@ pub(super) async fn run_sql_query(
         },
     )
     .await?;
-    let exec_deadline = match peek_deadline {
-        Some(deadline) => {
-            if deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .is_none()
-            {
-                return Err(SqlQueryError::Timeout { secs: timeout_secs });
-            }
-            deadline
+    if let Some(deadline) = peek_deadline {
+        if deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .is_none()
+        {
+            return Err(SqlQueryError::Timeout { secs: timeout_secs });
         }
-        None => Instant::now() + timeout,
-    };
+    }
     let max_rows = query.max_rows;
     let composed = ComposedQuery {
         sql: wrap_peek_order(composed.sql, query.peek_order, max_rows),
@@ -111,7 +107,8 @@ pub(super) async fn run_sql_query(
             &pool,
             composed,
             max_rows,
-            exec_deadline,
+            timeout,
+            peek_deadline,
             timeout_secs,
             cancelled,
         )
@@ -153,13 +150,26 @@ fn execute(
     pool: &Pool<SqliteConnectionManager>,
     composed: ComposedQuery,
     max_rows: usize,
-    deadline: Instant,
+    timeout: Duration,
+    peek_deadline: Option<Instant>,
     timeout_secs: u64,
     cancelled: Arc<AtomicBool>,
 ) -> Result<QueryResult, SqlQueryError> {
     let mut conn = pool.get().map_err(|e| {
         SqlQueryError::SourceUnavailable(format!("failed to acquire SQLite connection: {e}"))
     })?;
+    // S4: For non-peek runs, the statement budget starts *after* `pool.get()`
+    // inside the worker (exact pre-H4 timing). Only peek carries an absolute
+    // request-entry deadline.
+    let deadline = match peek_deadline {
+        Some(deadline) => {
+            if Instant::now() >= deadline {
+                return Err(SqlQueryError::Timeout { secs: timeout_secs });
+            }
+            deadline
+        }
+        None => Instant::now() + timeout,
+    };
 
     let refused: Arc<OnceLock<String>> = Arc::default();
     let record = Arc::clone(&refused);
@@ -280,7 +290,8 @@ mod tests {
                 params: Vec::new(),
             },
             10,
-            Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(30),
+            None,
             30,
             Arc::new(AtomicBool::new(false)),
         )

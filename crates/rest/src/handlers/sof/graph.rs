@@ -44,7 +44,7 @@
 //! see the `#[cfg(test)]` module below.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -765,6 +765,35 @@ fn max_nodes_error(count: usize, max_vds: usize) -> RestError {
 /// The final assertion on a finished plan: [`build_plan`] already stops at the
 /// first node past [`SubjectNode::max_nodes`], and this stays so that any plan
 /// is checked however it was built.
+/// Checks `depends_on` count and distinct direct target count against
+/// `max_vds` before `build_plan` starts fetching external dependencies (S7).
+pub(crate) fn check_direct_depends_on_limits(
+    subject_identity: Option<&str>,
+    depends_on: &[DependsOnView],
+    max_vds: usize,
+) -> Result<(), RestError> {
+    let max_depends_on = super::input_limits::max_depends_on(max_vds);
+    if depends_on.len() > max_depends_on {
+        return Err(super::input_limits::depends_on_limit_error(
+            subject_identity.unwrap_or("<subject>"),
+            depends_on.len(),
+            max_depends_on,
+        ));
+    }
+    let mut unique: HashSet<&str> = HashSet::with_capacity(depends_on.len());
+    for dep in depends_on {
+        // Leave self-cycles for `build_plan`'s cycle diagnostic.
+        if subject_identity.is_some_and(|id| id == dep.url) {
+            return Ok(());
+        }
+        unique.insert(dep.url.as_str());
+    }
+    if unique.len() > max_vds {
+        return Err(max_nodes_error(unique.len(), max_vds));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_max_nodes(plan: &GraphPlan, max_vds: usize) -> Result<(), RestError> {
     let count = plan.node_count();
     if count > max_vds {
@@ -1696,12 +1725,37 @@ impl<F: FnOnce()> Drop for EngineCancelGuard<F> {
     }
 }
 
+/// Converts a 1-based `(line, column)` `sqlparser` [`Location`] (counting
+/// Unicode characters, `\n` starting a new line) into a UTF-8 byte offset in
+/// `sql`.
+fn location_to_byte_offset(sql: &str, loc: sqlparser::tokenizer::Location) -> Option<usize> {
+    let mut cur_line = 1u64;
+    let mut cur_col = 1u64;
+    for (byte_idx, ch) in sql.char_indices() {
+        if cur_line == loc.line && cur_col == loc.column {
+            return Some(byte_idx);
+        }
+        if ch == '\n' {
+            cur_line += 1;
+            cur_col = 1;
+        } else {
+            cur_col += 1;
+        }
+    }
+    if cur_line == loc.line && cur_col == loc.column {
+        Some(sql.len())
+    } else {
+        None
+    }
+}
+
 /// Wraps a validated embedded-SQLite subject query with the canonical peek row
-/// order and row limit.
+/// order and row limit without re-serializing its AST (S5).
 ///
-/// Re-serializes the single parsed `Statement::Query` via `sqlparser` rather
-/// than interpolating raw text so trailing semicolons and SQL comments
-/// (`-- note`, `/* end */`) cannot break the subquery wrapper.
+/// Tokenizes the validated SQL with `SQLiteDialect`, drops trailing
+/// whitespace, comment, and semicolon tokens, and slices the original string
+/// up to the end of the last kept token so SQLite-specific syntax (`0x1F`,
+/// `NOTNULL`, quoted column names like `s."1+2"`) is preserved verbatim.
 fn wrap_embedded_peek_order(
     subject_sql: &str,
     peek_order: PeekOrder,
@@ -1709,23 +1763,34 @@ fn wrap_embedded_peek_order(
 ) -> Result<String, SqlQueryError> {
     match peek_order {
         PeekOrder::Canonical { columns } if columns > 0 => {
-            let stmts = sqlparser::parser::Parser::parse_sql(
-                &sqlparser::dialect::SQLiteDialect {},
-                subject_sql,
-            )
-            .map_err(|e| {
-                SqlQueryError::Internal(format!(
-                    "failed to re-parse validated SQL for canonical peek wrapper: {e}"
-                ))
-            })?;
-            let inner = match stmts.as_slice() {
-                [sqlparser::ast::Statement::Query(query)] => query.to_string(),
-                _ => {
-                    return Err(SqlQueryError::Internal(
-                        "expected a single SELECT query for canonical peek wrapper".to_string(),
-                    ));
-                }
+            use sqlparser::dialect::SQLiteDialect;
+            use sqlparser::tokenizer::{Token, Tokenizer};
+
+            let tokens = Tokenizer::new(&SQLiteDialect {}, subject_sql)
+                .tokenize_with_location()
+                .map_err(|e| {
+                    SqlQueryError::Internal(format!(
+                        "failed to tokenize validated SQL for canonical peek wrapper: {e}"
+                    ))
+                })?;
+            let last_kept = tokens.iter().rev().find(|t| {
+                !matches!(
+                    t.token,
+                    Token::Whitespace(_) | Token::SemiColon | Token::EOF
+                )
+            });
+            let Some(last) = last_kept else {
+                return Err(SqlQueryError::Internal(
+                    "expected a non-empty SELECT query for canonical peek wrapper".to_string(),
+                ));
             };
+            let end_byte =
+                location_to_byte_offset(subject_sql, last.span.end).ok_or_else(|| {
+                    SqlQueryError::Internal(
+                        "failed to map token end location for canonical peek wrapper".to_string(),
+                    )
+                })?;
+            let inner = &subject_sql[..end_byte];
             let ordinals = (1..=columns)
                 .map(|i| i.to_string())
                 .collect::<Vec<_>>()
@@ -1742,13 +1807,15 @@ fn wrap_embedded_peek_order(
 /// Aborts the timeout watchdog and interrupts the SQLite engine if the future
 /// owning `run_select_with_timeout` is dropped before completion.
 struct SelectWatchdogGuard<F: FnOnce()> {
-    watchdog: tokio::task::JoinHandle<()>,
+    watchdog: Option<tokio::task::JoinHandle<()>>,
     on_abort: Option<F>,
 }
 
 impl<F: FnOnce()> Drop for SelectWatchdogGuard<F> {
     fn drop(&mut self) {
-        self.watchdog.abort();
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.abort();
+        }
         if let Some(cancel) = self.on_abort.take() {
             cancel();
         }
@@ -1759,6 +1826,11 @@ impl<F: FnOnce()> Drop for SelectWatchdogGuard<F> {
 /// (mirrors the exact mechanism `$sql-run` has always used for the
 /// subject's own query), returning ownership of `engine` alongside the
 /// result so the caller can keep using it for the next node.
+///
+/// S2: On success, sets the per-call `done` flag, aborts and awaits the
+/// watchdog task, and clears the engine cancel flag so a timeout firing right
+/// at the completion boundary can never poison subsequent SqlView
+/// materialization on the same engine.
 async fn run_select_with_timeout(
     engine: InMemorySqlEngine,
     sql: String,
@@ -1767,19 +1839,23 @@ async fn run_select_with_timeout(
     budget: Duration,
     timeout_secs: u64,
 ) -> Result<(InMemorySqlEngine, QueryResult), SqlQueryError> {
+    let done = Arc::new(AtomicBool::new(false));
+    let watchdog_done = Arc::clone(&done);
     let watchdog_flag = engine.cancel_flag();
     let watchdog_interrupt = engine.interrupt_handle();
     let drop_flag = engine.cancel_flag();
     let drop_interrupt = engine.interrupt_handle();
     let watchdog = tokio::spawn(async move {
         tokio::time::sleep(budget).await;
-        watchdog_flag.store(true, Ordering::Relaxed);
-        watchdog_interrupt.interrupt();
+        if !watchdog_done.load(Ordering::Acquire) {
+            watchdog_flag.store(true, Ordering::Release);
+            watchdog_interrupt.interrupt();
+        }
     });
     let mut guard = SelectWatchdogGuard {
-        watchdog,
+        watchdog: Some(watchdog),
         on_abort: Some(move || {
-            drop_flag.store(true, Ordering::Relaxed);
+            drop_flag.store(true, Ordering::Release);
             drop_interrupt.interrupt();
         }),
     };
@@ -1790,10 +1866,18 @@ async fn run_select_with_timeout(
     })
     .await
     .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?;
+    done.store(true, Ordering::Release);
     guard.on_abort = None;
+    if let Some(handle) = guard.watchdog.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
     drop(guard);
     match exec_result {
-        Ok(r) => Ok((engine, r)),
+        Ok(r) => {
+            engine.clear_cancelled();
+            Ok((engine, r))
+        }
         Err(e) if e.to_string().contains("interrupted") => {
             Err(SqlQueryError::Timeout { secs: timeout_secs })
         }
@@ -3937,8 +4021,9 @@ mod tests {
         );
     }
 
-    /// R8: Embedded SQLite canonical wrapper re-serializes the parsed query so
-    /// trailing semicolons and SQL comments do not break the subquery.
+    /// R8 / S5: Embedded SQLite canonical wrapper preserves raw SQLite syntax
+    /// (`0x1F`, `NOTNULL`, `s."1+2"`) while stripping trailing semicolons and
+    /// comments (`; -- note`, `/* end */`) without AST re-serialization.
     #[tokio::test]
     async fn embedded_canonical_peek_wrapper_survives_trailing_comments() {
         let plan = wide_leaf_plan();
@@ -3967,6 +4052,108 @@ mod tests {
             assert_eq!(result.rows.len(), 2);
             assert_eq!(result.rows[0][0], Some(json!("id0")));
             assert_eq!(result.rows[1][0], Some(json!("id1")));
+        }
+
+        // S5: SQLite-specific syntax preserved verbatim (never re-serialized).
+        exec_limits.peek_order = PeekOrder::Canonical { columns: 2 };
+        for (sql, expected_first_col) in [
+            ("SELECT 0x1F AS hex_val, id FROM p; -- hex", json!(31)),
+            (
+                "SELECT id, gender FROM p WHERE id NOTNULL /* end */",
+                json!("id0"),
+            ),
+            (
+                "SELECT s.\"1+2\", s.gender FROM (SELECT id AS \"1+2\", gender FROM p) s;",
+                json!("id0"),
+            ),
+        ] {
+            let wrapped = wrap_embedded_peek_order(sql, PeekOrder::Canonical { columns: 2 }, 10)
+                .unwrap_or_else(|e| panic!("wrap failed for `{sql}`: {e:?}"));
+            assert!(
+                !wrapped.contains("-- hex") && !wrapped.contains("/* end */"),
+                "trailing comments must be stripped: {wrapped}"
+            );
+            let (result, _) = execute_plan_counting(
+                &runner,
+                &tenant,
+                &ViewFilters::default(),
+                &plan,
+                sql,
+                &[],
+                exec_limits,
+                LeafSlices::Unbounded,
+                &materialized,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("canonical wrapper execution failed for `{sql}`: {e:?}"));
+            assert_eq!(result.rows.len(), 2, "for `{sql}`");
+            assert_eq!(result.rows[0][0], Some(expected_first_col), "for `{sql}`");
+        }
+    }
+
+    /// S2: At the timeout boundary, a successful `run_select_with_timeout`
+    /// never leaves `engine.cancel_flag()` poisoned for subsequent `SqlView`
+    /// materialization on the same engine.
+    #[tokio::test]
+    async fn select_watchdog_boundary_never_poisons_sqlview_materialization() {
+        let exec_limits = limits(100, 100);
+        for iter in 0..40 {
+            let engine = InMemorySqlEngine::open().expect("engine");
+            let schema = TableSchema {
+                columns: vec![ColumnSchema {
+                    name: "id".to_string(),
+                    fhir_type: helios_sof::ColumnFhirType::String("id".to_string()),
+                    ansi: None,
+                }],
+            };
+            engine.create_table("src", &schema).expect("create_table");
+            let rows =
+                futures::stream::iter(vec![Ok(json!({"id": "p-1"})), Ok(json!({"id": "p-2"}))]);
+            let (engine, _) = engine
+                .insert_rows("src", &schema, Box::pin(rows), 10)
+                .await
+                .expect("insert");
+
+            // Use a tiny boundary budget (`0..=200 us`) where the watchdog can
+            // race directly with the fast `SELECT id FROM src`.
+            let budget = Duration::from_micros((iter % 5) * 50);
+            match run_select_with_timeout(
+                engine,
+                "SELECT id FROM src".to_string(),
+                Vec::new(),
+                10,
+                budget,
+                1,
+            )
+            .await
+            {
+                Ok((returned_engine, result)) => {
+                    assert_eq!(result.rows.len(), 2);
+                    // Subsequent SqlView materialization on `returned_engine`
+                    // MUST succeed even if the watchdog raced at the boundary.
+                    let returned_engine =
+                        materialize_query_result(returned_engine, "sv_out", result, &exec_limits)
+                            .await
+                            .expect(
+                                "SqlView materialization after successful select must not fail",
+                            );
+                    let (_, verify) = run_select_with_timeout(
+                        returned_engine,
+                        "SELECT count(*) AS n FROM sv_out".to_string(),
+                        Vec::new(),
+                        10,
+                        Duration::from_secs(5),
+                        5,
+                    )
+                    .await
+                    .expect("follow-up select on materialized SqlView must succeed");
+                    assert_eq!(verify.rows, vec![vec![Some(json!(2))]]);
+                }
+                Err(SqlQueryError::Timeout { .. }) => {
+                    // Genuine timeout before select completed is allowed for tiny budgets.
+                }
+                Err(other) => panic!("unexpected error at boundary: {other:?}"),
+            }
         }
     }
 }
