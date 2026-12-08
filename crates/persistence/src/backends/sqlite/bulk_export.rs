@@ -657,6 +657,19 @@ impl BulkExportStorage for SqliteBackend {
         Ok(count as u64)
     }
 
+    async fn count_active_exports_all_tenants(&self) -> StorageResult<u64> {
+        let conn = self.get_connection()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bulk_export_jobs
+                 WHERE status IN ('accepted', 'in-progress')",
+                [],
+                |row| row.get(0),
+            )
+            .or_query_error("Failed to count active exports")?;
+        Ok(count as u64)
+    }
+
     async fn count_exports_by_status(
         &self,
         tenant: &TenantContext,
@@ -1989,6 +2002,40 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(backend.count_active_exports(&tenant).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn count_active_exports_all_tenants_spans_tenants_and_skips_finished_jobs() {
+        let backend = create_test_backend();
+        let tenant_a = create_test_tenant();
+        let tenant_b = TenantContext::new(
+            TenantId::new("other-tenant"),
+            TenantPermissions::full_access(),
+        );
+        assert_eq!(backend.count_active_exports_all_tenants().await.unwrap(), 0);
+
+        backend
+            .start_export(&tenant_a, test_input(ExportRequest::system()))
+            .await
+            .unwrap();
+        backend
+            .start_export(&tenant_a, test_input(ExportRequest::system()))
+            .await
+            .unwrap();
+        let cancelled = backend
+            .start_export(&tenant_b, test_input(ExportRequest::system()))
+            .await
+            .unwrap();
+        backend
+            .start_export(&tenant_b, test_input(ExportRequest::system()))
+            .await
+            .unwrap();
+        assert_eq!(backend.count_active_exports_all_tenants().await.unwrap(), 4);
+
+        backend.cancel_export(&tenant_b, &cancelled).await.unwrap();
+        assert_eq!(backend.count_active_exports_all_tenants().await.unwrap(), 3);
+        assert_eq!(backend.count_active_exports(&tenant_a).await.unwrap(), 2);
+        assert_eq!(backend.count_active_exports(&tenant_b).await.unwrap(), 1);
     }
 
     #[tokio::test]

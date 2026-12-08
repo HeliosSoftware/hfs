@@ -832,6 +832,23 @@ where
                 retry_after_secs: Some(cfg.retry_after_secs),
             });
         }
+        // Server-wide concurrency cap for a caller without a principal, whose
+        // tenant is whatever it named.
+        if principal.is_none() {
+            let active = jobs
+                .count_active_submissions_all_tenants()
+                .await
+                .map_err(RestError::from)?;
+            if active >= cfg.max_concurrent_anonymous as u64 {
+                return Err(RestError::TooManyRequests {
+                    message: format!(
+                        "too many concurrent submissions across all tenants for requests without authentication (max {})",
+                        cfg.max_concurrent_anonymous
+                    ),
+                    retry_after_secs: Some(cfg.retry_after_secs),
+                });
+            }
+        }
         let requires_token = cfg.requires_access_token != "false";
         jobs.create_submission(ctx, &sub_id, None)
             .await

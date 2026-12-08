@@ -2717,6 +2717,116 @@ mod sof_pg_runner_tests {
             .await;
         assert!(result.is_err(), "invalid view must be rejected up front");
     }
+
+    /// #3124: a `repeat` traversal has the limits of the in-process engine.
+    /// A path listed twice doubles the rows with every level of the data;
+    /// past `MAX_REPEAT_NODES` nodes for one resource the view is refused,
+    /// and under it every visit is still returned.
+    #[cfg(feature = "R4")]
+    #[tokio::test]
+    async fn test_pg_repeat_traversal_is_bounded_per_resource() {
+        use helios_persistence::core::sof_runner::SofError;
+        use helios_sof::MAX_REPEAT_NODES;
+
+        fn chain(levels: usize) -> Value {
+            let mut item = json!({"linkId": format!("level-{levels}")});
+            for level in (1..levels).rev() {
+                item = json!({"linkId": format!("level-{level}"), "item": [item]});
+            }
+            json!([item])
+        }
+        fn flat(count: usize) -> Value {
+            Value::Array(
+                (0..count)
+                    .map(|index| json!({"linkId": format!("item-{index}")}))
+                    .collect(),
+            )
+        }
+        fn repeat(paths: &[&str]) -> Value {
+            json!({
+                "resourceType": "ViewDefinition",
+                "resource": "QuestionnaireResponse",
+                "status": "active",
+                "select": [{
+                    "repeat": paths,
+                    "column": [{"path": "linkId", "name": "link_id", "type": "string"}],
+                }],
+            })
+        }
+        async fn store(backend: &PostgresBackend, tenant: &TenantContext, id: &str, item: Value) {
+            backend
+                .create(
+                    tenant,
+                    "QuestionnaireResponse",
+                    json!({
+                        "resourceType": "QuestionnaireResponse",
+                        "id": id,
+                        "status": "completed",
+                        "item": item,
+                    }),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed QuestionnaireResponse");
+        }
+        async fn row_count(
+            backend: &PostgresBackend,
+            tenant: &TenantContext,
+            view: Value,
+        ) -> Result<usize, SofError> {
+            let runner = backend.sof_runner().expect("in-DB runner");
+            let mut rows = runner
+                .run_view(tenant, view, ViewFilters::default())
+                .await?;
+            let mut count = 0;
+            while let Some(row) = rows.next().await {
+                row?;
+                count += 1;
+            }
+            Ok(count)
+        }
+        fn assert_node_limit(result: Result<usize, SofError>) {
+            match result {
+                Err(SofError::InvalidViewDefinition(message)) => assert_eq!(
+                    message,
+                    format!("repeat traversal collected more than {MAX_REPEAT_NODES} nodes")
+                ),
+                other => panic!("expected the node limit refusal, got {other:?}"),
+            }
+        }
+
+        let backend = create_backend().await;
+
+        let shallow = test_tenant();
+        store(&backend, &shallow, "shallow", chain(5)).await;
+        assert_eq!(
+            row_count(&backend, &shallow, repeat(&["item"]))
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            row_count(&backend, &shallow, repeat(&["item", "item"]))
+                .await
+                .unwrap(),
+            62
+        );
+
+        let deep = test_tenant();
+        store(&backend, &deep, "deep", chain(16)).await;
+        assert_node_limit(row_count(&backend, &deep, repeat(&["item", "item"])).await);
+
+        let wide = test_tenant();
+        let each = MAX_REPEAT_NODES / 2 + 1000;
+        store(&backend, &wide, "first", flat(each)).await;
+        store(&backend, &wide, "second", flat(each)).await;
+        assert_eq!(
+            row_count(&backend, &wide, repeat(&["item"])).await.unwrap(),
+            2 * each
+        );
+        store(&backend, &wide, "over", flat(MAX_REPEAT_NODES + 1)).await;
+        assert_node_limit(row_count(&backend, &wide, repeat(&["item"])).await);
+    }
 }
 
 /// #1752: the export reader (`SofRunner::for_export_job`) reads a view in
