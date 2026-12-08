@@ -44,6 +44,7 @@ mod capability;
 mod compartments;
 mod conformance;
 mod editor;
+mod framing;
 mod history;
 mod i18n;
 mod limits;
@@ -74,6 +75,8 @@ mod tenants;
 mod vd_complete;
 
 pub use bulk_import::set_bulk_submit_trusted_providers;
+pub use framing::set_frame_ancestors;
+pub use helios_ui_chrome::framing::{FrameAncestors, InvalidFrameAncestor};
 pub use login::{LoginRuntime, SignedIn, set_interactive_login};
 pub use tenants::{
     TenantPurgeHook, register_tenant_purge_export_jobs, register_tenant_purge_hook,
@@ -1768,6 +1771,7 @@ pub fn mount_with_conformance_source_and_runtime(
     write_observer: Option<Arc<dyn helios_persistence::core::WriteObserver>>,
 ) -> Router {
     let nl_enabled = nl.enabled;
+    let framing_headers = framing::FramingHeaders::new(&framing::installed());
     let mut parsed_self_base = reqwest::Url::parse(&self_base_url)
         .expect("UI mount requires a valid HTTP(S) self base URL");
     let trimmed_path = parsed_self_base.path().trim_end_matches('/').to_string();
@@ -2144,6 +2148,13 @@ pub fn mount_with_conformance_source_and_runtime(
         // The embedded assets and the handlers that choose their own policy
         // keep it.
         .layer(middleware::from_fn(no_store_pages))
+        // Outermost, so the refusals and redirects of the layers above carry
+        // the framing policy like every page, fragment and asset does.
+        .layer(middleware::from_fn(
+            move |request: axum::extract::Request, next: middleware::Next| {
+                framing::restrict_framing(framing_headers.clone(), request, next)
+            },
+        ))
         .with_state(state)
         // Registered after the UI layers so neither arm of `/` picks them up:
         // the redirect needs none, and `POST /` (FHIR batch) must reach the
