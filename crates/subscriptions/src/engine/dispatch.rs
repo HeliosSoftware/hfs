@@ -29,6 +29,8 @@ pub struct DispatchSnapshot {
     pub per_subscription_queue_capacity: usize,
     pub max_pending_notifications_per_tenant: usize,
     pub dispatch_concurrency: usize,
+    /// Channel attempts one tenant may hold or wait for at once.
+    pub dispatch_concurrency_per_tenant: usize,
     pub handshake_concurrency: usize,
     pub ingress_queued: usize,
     pub evaluating_events: usize,
@@ -208,11 +210,18 @@ struct Inner {
     /// Resident notifications per tenant, against
     /// `max_pending_notifications_per_tenant`.
     tenant_resident: HashMap<String, usize>,
+    /// Attempt slots per tenant, against `dispatch_concurrency_per_tenant`.
+    /// An entry lives while an attempt of that tenant runs or waits.
+    tenant_attempts: HashMap<String, TenantAttempts>,
     /// Resource events waiting for evaluation per tenant, against
     /// `event_queue_capacity_per_tenant`.
     tenant_ingress: HashMap<String, usize>,
     activations: HashMap<Key, Activation>,
     closed: bool,
+}
+struct TenantAttempts {
+    users: usize,
+    slots: Arc<Semaphore>,
 }
 impl Inner {
     fn release_tenant_ingress(&mut self, tenant: &str) {
@@ -515,12 +524,21 @@ impl SchedulerState {
         self: &Arc<Self>,
         snapshot: &SubscriptionSnapshot,
     ) -> Option<AttemptGuard> {
-        let permit = tokio::select! {
+        let mut share = TenantAttemptLease::join(self, &snapshot.subscription.tenant_id)?;
+        // The tenant's slot comes first, so a tenant at its share waits
+        // without holding, or queueing for, a slot other tenants could use.
+        let slots = Arc::clone(&share.slots);
+        let (tenant, permit) = tokio::select! {
             biased;
             _ = self.closed() => return None,
             _ = snapshot.generation.cancelled() => return None,
-            permit = Arc::clone(&self.attempts).acquire_owned() => permit.ok()?,
+            permits = async {
+                let tenant = slots.acquire_owned().await.ok()?;
+                let global = Arc::clone(&self.attempts).acquire_owned().await.ok()?;
+                Some((tenant, global))
+            } => permits?,
         };
+        share.permit = Some(tenant);
         let mut inner = self.lock();
         if inner.closed || snapshot.generation.is_cancelled() {
             return None;
@@ -529,6 +547,7 @@ impl SchedulerState {
         Some(AttemptGuard {
             state: Arc::clone(self),
             _permit: permit,
+            _share: share,
         })
     }
     pub(super) async fn run<F: std::future::Future>(
@@ -589,10 +608,56 @@ impl Drop for WorkerLease {
 pub(super) struct AttemptGuard {
     state: Arc<SchedulerState>,
     _permit: OwnedSemaphorePermit,
+    _share: TenantAttemptLease,
 }
 impl Drop for AttemptGuard {
     fn drop(&mut self) {
         self.state.lock().stats.active_attempts -= 1;
+    }
+}
+/// One attempt's claim on its tenant's share of the attempt slots, from the
+/// moment it starts waiting. Dropping it frees the tenant's slot, which wakes
+/// that tenant's next waiter, and retires the tenant's entry with its last
+/// user.
+struct TenantAttemptLease {
+    state: Arc<SchedulerState>,
+    tenant: String,
+    slots: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+impl TenantAttemptLease {
+    fn join(state: &Arc<SchedulerState>, tenant: &str) -> Option<Self> {
+        let mut inner = state.lock();
+        if inner.closed {
+            return None;
+        }
+        let share = inner.stats.dispatch_concurrency_per_tenant;
+        let entry = inner
+            .tenant_attempts
+            .entry(tenant.to_string())
+            .or_insert_with(|| TenantAttempts {
+                users: 0,
+                slots: Arc::new(Semaphore::new(share)),
+            });
+        entry.users += 1;
+        Some(Self {
+            state: Arc::clone(state),
+            tenant: tenant.to_string(),
+            slots: Arc::clone(&entry.slots),
+            permit: None,
+        })
+    }
+}
+impl Drop for TenantAttemptLease {
+    fn drop(&mut self) {
+        self.permit.take();
+        let mut inner = self.state.lock();
+        if let Some(entry) = inner.tenant_attempts.get_mut(&self.tenant) {
+            entry.users -= 1;
+            if entry.users == 0 {
+                inner.tenant_attempts.remove(&self.tenant);
+            }
+        }
     }
 }
 /// A running activation. Dropping it removes the activation's entry, which
@@ -649,6 +714,9 @@ impl SchedulerOwner {
                             .max_pending_notifications_per_tenant
                             .unwrap_or(config.max_pending_notifications),
                         dispatch_concurrency: config.dispatch_concurrency,
+                        dispatch_concurrency_per_tenant: config
+                            .dispatch_concurrency_per_tenant
+                            .unwrap_or(config.dispatch_concurrency),
                         handshake_concurrency: config.handshake_concurrency,
                         ingress_queued: 0,
                         evaluating_events: 0,
@@ -671,6 +739,7 @@ impl SchedulerOwner {
                     },
                     queues: HashMap::new(),
                     tenant_resident: HashMap::new(),
+                    tenant_attempts: HashMap::new(),
                     tenant_ingress: HashMap::new(),
                     activations: HashMap::new(),
                     closed: false,
@@ -1554,6 +1623,151 @@ mod tests {
         let second = second.await.unwrap();
         assert_eq!(state.snapshot().active_attempts, 1);
         drop(second);
+        assert_eq!(state.snapshot().active_attempts, 0);
+    }
+
+    fn two_tenant_engine(dispatch_concurrency: usize) -> SubscriptionEngine {
+        let engine = SubscriptionEngine::new(
+            SubscriptionConfig {
+                dispatch_concurrency,
+                allow_private_endpoints: true,
+                ..Default::default()
+            },
+            "http://localhost".into(),
+        );
+        for tenant in ["noisy", "quiet"] {
+            engine.topic_registry().add_topic(
+                tenant,
+                TopicDefinition {
+                    canonical_url: "topic".into(),
+                    title: None,
+                    resource_triggers: vec![],
+                    can_filter_by: vec![],
+                    notification_shape: vec![],
+                },
+            );
+        }
+        engine
+    }
+    fn subscribe(engine: &SubscriptionEngine, tenant: &str, id: &str) -> SubscriptionSnapshot {
+        let resource = crate::manager::tests::build_subscription_json(
+            "topic",
+            "rest-hook",
+            Some("http://localhost/hook"),
+        );
+        engine
+            .manager()
+            .register(tenant, id, &resource, FhirVersion::default())
+            .unwrap();
+        engine.manager().get_snapshot(tenant, id).unwrap()
+    }
+
+    /// One tenant's attempts stop at its share of the attempt slots, so
+    /// another tenant's attempt starts while the first tenant's are held.
+    #[tokio::test]
+    async fn one_tenant_cannot_hold_every_attempt_slot() {
+        let engine = two_tenant_engine(4);
+        let state = &engine.scheduler.state;
+        assert_eq!(state.snapshot().dispatch_concurrency, 4);
+        assert_eq!(state.snapshot().dispatch_concurrency_per_tenant, 2);
+        let a = subscribe(&engine, "noisy", "a");
+        let b = subscribe(&engine, "noisy", "b");
+        let c = subscribe(&engine, "noisy", "c");
+        let q = subscribe(&engine, "quiet", "a");
+
+        let first = state.attempt(&a).await.expect("within the share");
+        let second = state.attempt(&b).await.expect("within the share");
+        let third = state.attempt(&c);
+        tokio::pin!(third);
+        assert!(futures::poll!(&mut third).is_pending());
+        assert_eq!(state.snapshot().active_attempts, 2);
+
+        let quiet = state
+            .attempt(&q)
+            .await
+            .expect("the other tenant still has a slot");
+        assert_eq!(state.snapshot().active_attempts, 3);
+        assert!(futures::poll!(&mut third).is_pending());
+
+        drop(first);
+        let third = third.await.expect("a released slot goes to the waiter");
+        assert_eq!(state.snapshot().active_attempts, 3);
+
+        drop(second);
+        drop(third);
+        drop(quiet);
+        assert_eq!(state.snapshot().active_attempts, 0);
+        assert!(state.lock().tenant_attempts.is_empty());
+    }
+
+    /// A tenant waiting for its own share does not queue for the shared
+    /// slots, so it cannot delay another tenant that arrives later.
+    #[tokio::test]
+    async fn tenant_at_its_share_does_not_queue_ahead_of_another_tenant() {
+        let engine = two_tenant_engine(2);
+        let state = &engine.scheduler.state;
+        assert_eq!(state.snapshot().dispatch_concurrency_per_tenant, 1);
+        let a = subscribe(&engine, "noisy", "a");
+        let b = subscribe(&engine, "noisy", "b");
+        let q = subscribe(&engine, "quiet", "a");
+        let r = subscribe(&engine, "quiet", "b");
+
+        let held = state.attempt(&a).await.unwrap();
+        let noisy_waiter = state.attempt(&b);
+        tokio::pin!(noisy_waiter);
+        assert!(futures::poll!(&mut noisy_waiter).is_pending());
+
+        let quiet = state.attempt(&q).await.unwrap();
+        assert_eq!(state.snapshot().active_attempts, 2);
+        drop(quiet);
+        assert!(futures::poll!(&mut noisy_waiter).is_pending());
+        let quiet = state.attempt(&r).await.unwrap();
+        assert_eq!(state.snapshot().active_attempts, 2);
+
+        drop(held);
+        drop(quiet);
+        let noisy = noisy_waiter.await.unwrap();
+        assert_eq!(state.snapshot().active_attempts, 1);
+        drop(noisy);
+        assert!(state.lock().tenant_attempts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn abandoned_and_cancelled_attempt_waiters_release_their_tenant_claim() {
+        let engine = two_tenant_engine(2);
+        let state = &engine.scheduler.state;
+        let a = subscribe(&engine, "noisy", "a");
+        let b = subscribe(&engine, "noisy", "b");
+        let c = subscribe(&engine, "noisy", "c");
+        let users = || state.lock().tenant_attempts.get("noisy").map(|t| t.users);
+
+        let held = state.attempt(&a).await.unwrap();
+        {
+            let abandoned = state.attempt(&b);
+            tokio::pin!(abandoned);
+            assert!(futures::poll!(&mut abandoned).is_pending());
+            assert_eq!(users(), Some(2));
+        }
+        assert_eq!(users(), Some(1));
+
+        let cancelled = state.attempt(&b);
+        tokio::pin!(cancelled);
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        engine.manager().deregister("noisy", "b");
+        assert!(cancelled.await.is_none());
+        assert_eq!(users(), Some(1));
+
+        drop(held);
+        assert_eq!(users(), None);
+
+        let held = state.attempt(&a).await.expect("the slot is free again");
+        let closing = state.attempt(&c);
+        tokio::pin!(closing);
+        assert!(futures::poll!(&mut closing).is_pending());
+        state.close();
+        assert!(closing.await.is_none());
+        drop(held);
+        assert_eq!(users(), None);
         assert_eq!(state.snapshot().active_attempts, 0);
     }
 

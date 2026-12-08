@@ -1459,6 +1459,16 @@ fn subscription_dispatch_config(
             fallback.max(1),
         ));
     }
+    // Unset keeps the engine's default, half the dispatch concurrency.
+    const TENANT_ATTEMPTS: &str = "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY_PER_TENANT";
+    if let Some(raw) = lookup(TENANT_ATTEMPTS) {
+        let fallback = config.dispatch_concurrency / 2;
+        config.dispatch_concurrency_per_tenant = Some(subscription_dispatch_limit(
+            TENANT_ATTEMPTS,
+            Some(&raw),
+            fallback.max(1),
+        ));
+    }
     // Unset keeps the engine's default, half the event queue.
     const TENANT_INGRESS_SHARE: &str = "HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY_PER_TENANT";
     if let Some(raw) = lookup(TENANT_INGRESS_SHARE) {
@@ -1469,6 +1479,12 @@ fn subscription_dispatch_config(
             fallback.max(1),
         ));
     }
+    const TENANT_SUBSCRIPTIONS: &str = "HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT";
+    config.max_subscriptions_per_tenant = subscription_dispatch_limit(
+        TENANT_SUBSCRIPTIONS,
+        lookup(TENANT_SUBSCRIPTIONS).as_deref(),
+        config.max_subscriptions_per_tenant,
+    );
     // Unlike the limits above, 0 is valid here: it disables the `$events` history.
     if let Some(raw) = lookup("HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE") {
         match raw.trim().parse::<usize>() {
@@ -1802,7 +1818,33 @@ mod subscription_dispatch_config_tests {
             defaults.per_subscription_queue_capacity
         );
         assert_eq!(actual.dispatch_concurrency, defaults.dispatch_concurrency);
+        assert_eq!(
+            actual.dispatch_concurrency_per_tenant,
+            defaults.dispatch_concurrency / 2
+        );
         assert_eq!(actual.handshake_concurrency, defaults.handshake_concurrency);
+    }
+
+    #[test]
+    fn tenant_attempt_share_env_is_wired_and_kept_within_the_concurrency() {
+        let share = |raw: &str| {
+            let config = subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| match name {
+                    "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY" => Some("8".to_string()),
+                    "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY_PER_TENANT" => Some(raw.to_string()),
+                    _ => None,
+                },
+            );
+            helios_subscriptions::SubscriptionEngine::new(config, "https://example.org/fhir".into())
+                .dispatch_snapshot()
+                .dispatch_concurrency_per_tenant
+        };
+        assert_eq!(share(" 3 "), 3);
+        assert_eq!(share("8"), 8, "one tenant may be given every slot");
+        assert_eq!(share("9"), 8);
+        assert_eq!(share("0"), 4);
+        assert_eq!(share("many"), 4);
     }
 
     #[test]
@@ -1847,6 +1889,28 @@ mod subscription_dispatch_config_tests {
     }
 
     #[test]
+    fn max_subscriptions_per_tenant_env_rejects_zero_and_garbage() {
+        let limit = |raw: Option<&str>| {
+            subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| {
+                    (name == "HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT")
+                        .then(|| raw.map(str::to_string))
+                        .flatten()
+                },
+            )
+            .max_subscriptions_per_tenant
+        };
+        let default =
+            helios_subscriptions::SubscriptionConfig::default().max_subscriptions_per_tenant;
+        assert_eq!(limit(None), default);
+        assert_eq!(limit(Some(" 25 ")), 25);
+        assert_eq!(limit(Some("0")), default);
+        assert_eq!(limit(Some("many")), default);
+        assert_eq!(limit(Some("-1")), default);
+    }
+
+    #[test]
     fn dispatch_env_wires_all_five_limits_and_engine_normalization() {
         let config = subscription_dispatch_config(
             helios_subscriptions::SubscriptionConfig::default(),
@@ -1858,11 +1922,13 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS" => "3",
                         "HFS_SUBSCRIPTION_PER_SUBSCRIPTION_QUEUE_CAPACITY" => "9",
                         "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY" => "2",
+                        "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY" => "1",
                         "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS" => "4",
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE" => "0",
                         "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => "4096",
+                        "HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT" => "5",
                         _ => panic!("unknown dispatch setting: {name}"),
                     }
                     .to_string(),
@@ -1885,7 +1951,9 @@ mod subscription_dispatch_config_tests {
             "the share is kept at least one subscription's queue"
         );
         assert_eq!(actual.dispatch_concurrency, 2);
+        assert_eq!(actual.dispatch_concurrency_per_tenant, 2);
         assert_eq!(actual.handshake_concurrency, 1);
+        assert_eq!(engine.manager().max_subscriptions_per_tenant(), 5);
     }
 
     #[test]
