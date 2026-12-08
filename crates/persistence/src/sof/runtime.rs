@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::core::sof_runner::{SofError, ViewFilters, ViewSlice};
 
-use super::compile_view::build_plan;
+use super::compile_view::build_plan_with_version_pin;
 use super::compiler::{CompileTarget, CompiledQuery, OutputLimitStrategy, SqlDialect, dialect_for};
 use super::emit::emit_plan;
 use super::ir::{CompartmentFilter, LitValue, PlanNode, ResourceFilter};
@@ -50,12 +50,22 @@ impl SqlRunPlan {
         dialect: SqlDialect,
         fhir_version: FhirVersion,
     ) -> Result<Self, SofError> {
+        Self::compile_with_version_pin(view, dialect, fhir_version, false)
+    }
+
+    pub(super) fn compile_with_version_pin(
+        view: &Value,
+        dialect: SqlDialect,
+        fhir_version: FhirVersion,
+        version_pinned: bool,
+    ) -> Result<Self, SofError> {
         let target = match dialect {
             SqlDialect::Sqlite => CompileTarget::Sqlite,
             SqlDialect::Postgres => CompileTarget::Postgres,
         };
         let dial = dialect_for(dialect);
-        let (plan, constants) = build_plan(view, dial.as_ref(), target, fhir_version)?;
+        let (plan, constants) =
+            build_plan_with_version_pin(view, dial.as_ref(), target, fhir_version, version_pinned)?;
         // Emission can reject a computed source (#1862). Check before any
         // group I/O and before an empty-group result could bypass that error.
         emit_plan(&plan, dial.as_ref())?;
@@ -191,8 +201,9 @@ where
 {
     // A run restricted to one stored version (#2254) reads the view in that
     // version too: its field types and compartment definitions apply.
+    let version_pinned = filters.fhir_version.is_some();
     let fhir_version = filters.fhir_version.unwrap_or(fhir_version);
-    let plan = SqlRunPlan::compile(view, dialect, fhir_version)?;
+    let plan = SqlRunPlan::compile_with_version_pin(view, dialect, fhir_version, version_pinned)?;
     if !filters.group.is_empty() {
         let documents = load_groups(filters.group.clone()).await?;
         if !resolve_group_filter(&mut filters, &documents) {
@@ -219,8 +230,9 @@ where
 {
     // A run restricted to one stored version (#2254) reads the view in that
     // version too: its field types and compartment definitions apply.
+    let version_pinned = filters.fhir_version.is_some();
     let fhir_version = filters.fhir_version.unwrap_or(fhir_version);
-    let plan = SqlRunPlan::compile(view, dialect, fhir_version)?;
+    let plan = SqlRunPlan::compile_with_version_pin(view, dialect, fhir_version, version_pinned)?;
     if !filters.group.is_empty() {
         let documents = load_groups(filters.group.clone()).await?;
         if !resolve_group_filter(&mut filters, &documents) {

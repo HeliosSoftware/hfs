@@ -65,6 +65,20 @@ pub mod mongodb;
 
 use helios_fhir::FhirVersion;
 
+/// All FHIR versions compiled into this build.
+pub(super) fn enabled_fhir_versions() -> &'static [FhirVersion] {
+    &[
+        #[cfg(feature = "R4")]
+        FhirVersion::R4,
+        #[cfg(feature = "R4B")]
+        FhirVersion::R4B,
+        #[cfg(feature = "R5")]
+        FhirVersion::R5,
+        #[cfg(feature = "R6")]
+        FhirVersion::R6,
+    ]
+}
+
 /// Thin alias for [`helios_fhir::get_field_type`] — keeps existing
 /// `super::lookup_field_type(...)` call sites inside this crate working
 /// without sprinkling the `helios_fhir::` prefix everywhere.

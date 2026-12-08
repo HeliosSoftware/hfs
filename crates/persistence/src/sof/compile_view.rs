@@ -52,6 +52,18 @@ pub fn build_plan(
     target: super::compiler::CompileTarget,
     fhir_version: FhirVersion,
 ) -> Result<(PlanNode, Vec<LitValue>), SofError> {
+    build_plan_with_version_pin(view_json, dialect, target, fhir_version, false)
+}
+
+/// Like [`build_plan`], with `version_pinned` indicating whether the scan SQL
+/// filters rows to `fhir_version` (`AND r.fhir_version = $N`).
+pub(super) fn build_plan_with_version_pin(
+    view_json: &Value,
+    dialect: &dyn super::dialect::Dialect,
+    target: super::compiler::CompileTarget,
+    fhir_version: FhirVersion,
+    version_pinned: bool,
+) -> Result<(PlanNode, Vec<LitValue>), SofError> {
     let resource_type = view_json
         .get("resource")
         .and_then(|v| v.as_str())
@@ -85,6 +97,7 @@ pub fn build_plan(
         resource_type.clone(),
         fhir_version,
     );
+    env.version_pinned = version_pinned;
     populate_constants(view_json, &mut env)?;
 
     // Top-level where filters apply to the resource row, before any unnest.

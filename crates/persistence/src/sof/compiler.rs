@@ -1921,4 +1921,125 @@ mod tests {
         );
         assert!(unfenced.sql.contains("@>"), "{}", unfenced.sql);
     }
+
+    #[cfg(all(feature = "R4", feature = "R5"))]
+    #[test]
+    fn test_cross_version_cardinality_disagreement_stays_generic_until_version_pinned() {
+        use super::super::compile_view::build_plan_with_version_pin;
+        use super::super::dialect::PgDialect;
+        use super::super::emit::emit_plan;
+
+        // List.subject is 0..1 in R4 and 0..* in R5; Encounter.class is 1..1 in R4 and 0..* in R5.
+        let list_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "List",
+            "status": "active",
+            "select": [{"column": [{"name": "subj", "path": "subject.reference", "type": "string"}]}]
+        });
+        let (unpinned_plan, _) = build_plan_with_version_pin(
+            &list_view,
+            &PgDialect,
+            CompileTarget::Postgres,
+            FhirVersion::R4,
+            false,
+        )
+        .unwrap();
+        let unpinned_sql = emit_plan(&unpinned_plan, &PgDialect).unwrap().sql;
+        assert!(
+            unpinned_sql.contains("coalesce("),
+            "unpinned R4+R5 List.subject must keep coalesce fallback:\n{unpinned_sql}"
+        );
+
+        let (pinned_plan, _) = build_plan_with_version_pin(
+            &list_view,
+            &PgDialect,
+            CompileTarget::Postgres,
+            FhirVersion::R4,
+            true,
+        )
+        .unwrap();
+        let pinned_sql = emit_plan(&pinned_plan, &PgDialect).unwrap().sql;
+        assert!(
+            !pinned_sql.contains("coalesce("),
+            "pinned R4 List.subject may use single traversal:\n{pinned_sql}"
+        );
+
+        // Reverse direction: R5 default scanning R4 rows for `List.subject.where(...).exists()`.
+        let list_where = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "List",
+            "status": "active",
+            "where": [{"path": "subject.where(reference = 'Patient/p1').exists()"}],
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let (unpinned_r5, _) = build_plan_with_version_pin(
+            &list_where,
+            &PgDialect,
+            CompileTarget::Postgres,
+            FhirVersion::R5,
+            false,
+        )
+        .unwrap();
+        let unpinned_r5_sql = emit_plan(&unpinned_r5, &PgDialect).unwrap().sql;
+        assert!(
+            !unpinned_r5_sql.contains("@>"),
+            "unpinned R4+R5 List.subject.where(...) must keep EXISTS:\n{unpinned_r5_sql}"
+        );
+
+        let (pinned_r5, _) = build_plan_with_version_pin(
+            &list_where,
+            &PgDialect,
+            CompileTarget::Postgres,
+            FhirVersion::R5,
+            true,
+        )
+        .unwrap();
+        let pinned_r5_sql = emit_plan(&pinned_r5, &PgDialect).unwrap().sql;
+        assert!(
+            pinned_r5_sql.contains("@>"),
+            "pinned R5 List.subject.where(...) may use @>:\n{pinned_r5_sql}"
+        );
+
+        // Encounter.class (1..1 in R4 vs 0..* in R5).
+        let enc_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Encounter",
+            "status": "active",
+            "select": [{"column": [{"name": "cls", "path": "class.code", "type": "code"}]}]
+        });
+        let (unpinned_enc, _) = build_plan_with_version_pin(
+            &enc_view,
+            &PgDialect,
+            CompileTarget::Postgres,
+            FhirVersion::R4,
+            false,
+        )
+        .unwrap();
+        assert!(
+            emit_plan(&unpinned_enc, &PgDialect)
+                .unwrap()
+                .sql
+                .contains("coalesce(")
+        );
+
+        // Fields with identical cardinality across R4 and R5 still take fast paths unpinned.
+        let obs_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "code.coding.where(code = '5905-5').exists()"}],
+            "select": [{"column": [{"name": "subj", "path": "subject.reference", "type": "string"}]}]
+        });
+        let (obs_plan, _) = build_plan_with_version_pin(
+            &obs_view,
+            &PgDialect,
+            CompileTarget::Postgres,
+            FhirVersion::R4,
+            false,
+        )
+        .unwrap();
+        let obs_sql = emit_plan(&obs_plan, &PgDialect).unwrap().sql;
+        assert!(!obs_sql.contains("coalesce("), "{obs_sql}");
+        assert!(obs_sql.contains("@>"), "{obs_sql}");
+    }
 }

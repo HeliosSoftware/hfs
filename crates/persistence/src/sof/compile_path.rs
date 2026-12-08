@@ -68,6 +68,12 @@ pub struct CompileEnv {
     /// FHIR version for the field-type lookup tables. Defaults to R4 when
     /// the caller doesn't supply one.
     pub fhir_version: FhirVersion,
+    /// True when the scan SQL explicitly restricts rows to `fhir_version`
+    /// (`AND r.fhir_version = $N`). When `false`, schema-driven shortcuts
+    /// (`first_is_array`, PostgreSQL `@>` containment) only fire when the
+    /// field cardinality/type agrees across every compiled FHIR version, so
+    /// mixed-version tenants never misread rows stored under another version.
+    pub version_pinned: bool,
     /// FHIR type of each `forEach` / `repeat` focus (`fe1.value`,
     /// `rec1.node`, …), registered by the view compiler as it builds the
     /// iteration chain. Foci absent from the map have an unknown type.
@@ -98,6 +104,7 @@ impl CompileEnv {
             next_where_alias: 0,
             resource_type: String::new(),
             fhir_version: FhirVersion::default_enabled(),
+            version_pinned: false,
             focus_types: HashMap::new(),
         }
     }
@@ -863,10 +870,14 @@ struct SchemaArrayFocus {
     elem_type: String,
 }
 
-/// Resolves every `PathStep::Field` of `focus` through the FHIR schema and
-/// returns the step chain and leaf element type when `focus` is a plain-field
-/// `JsonPath` containing at least one schema-proven array step.
-fn schema_array_focus_steps(focus: &SqlExpr, env: &CompileEnv) -> Option<SchemaArrayFocus> {
+/// Resolves every `PathStep::Field` of `focus` through the given FHIR version's
+/// schema and returns the step chain and leaf element type when `focus` is a
+/// plain-field `JsonPath` containing at least one schema-proven array step.
+fn schema_array_focus_steps_for_version(
+    focus: &SqlExpr,
+    env: &CompileEnv,
+    version: FhirVersion,
+) -> Option<SchemaArrayFocus> {
     let SqlExpr::JsonPath { root, path, .. } = focus else {
         return None;
     };
@@ -880,7 +891,7 @@ fn schema_array_focus_steps(focus: &SqlExpr, env: &CompileEnv) -> Option<SchemaA
         let PathStep::Field(name) = step else {
             return None;
         };
-        let (ty, is_array) = super::lookup_field_type(env.fhir_version, &current, name)?;
+        let (ty, is_array) = super::lookup_field_type(version, &current, name)?;
         if is_array && first_array_idx.is_none() {
             first_array_idx = Some(idx);
         }
@@ -902,7 +913,10 @@ fn schema_array_focus_steps(focus: &SqlExpr, env: &CompileEnv) -> Option<SchemaA
 /// - `predicate` is a conjunction of `field = 'literal'` (on single non-array
 ///   string-primitive fields of the leaf element type) and/or nested positive
 ///   `WhereExists` expressions that themselves produced a containment pattern
-///   rooted on a single direct child array field of the leaf element.
+///   rooted on a single direct child array field of the leaf element;
+/// - when `!env.version_pinned`, every other compiled FHIR version that defines
+///   the root field agrees on the step cardinalities and string-primitive leaf
+///   fields.
 fn try_build_pg_contains_pattern(
     focus: &SqlExpr,
     iter_root: &str,
@@ -913,13 +927,14 @@ fn try_build_pg_contains_pattern(
         first_array_idx,
         steps,
         elem_type,
-    } = schema_array_focus_steps(focus, env)?;
+    } = schema_array_focus_steps_for_version(focus, env, env.fhir_version)?;
     let mut conjuncts = Vec::new();
     collect_and_conjuncts(predicate, &mut conjuncts);
     if conjuncts.is_empty() {
         return None;
     }
     let mut obj = serde_json::Map::new();
+    let mut leaf_string_fields = Vec::new();
     for conj in conjuncts {
         match conj {
             SqlExpr::BinOp {
@@ -953,6 +968,7 @@ fn try_build_pg_contains_pattern(
                     }
                 } else {
                     obj.insert(field_name.clone(), serde_json::Value::String(lit.clone()));
+                    leaf_string_fields.push(field_name.clone());
                 }
             }
             SqlExpr::WhereExists {
@@ -980,6 +996,34 @@ fn try_build_pg_contains_pattern(
     }
     if obj.is_empty() {
         return None;
+    }
+    if !env.version_pinned {
+        let SqlExpr::JsonPath { root, .. } = focus else {
+            return None;
+        };
+        let start_type = focus_fhir_type(root, env)?;
+        let first_field = steps.first()?.0.as_str();
+        for &other_ver in super::enabled_fhir_versions() {
+            if other_ver == env.fhir_version {
+                continue;
+            }
+            // Only versions where this resource/field exists can hold rows
+            // matching it under another schema shape.
+            if super::lookup_field_type(other_ver, &start_type, first_field).is_none() {
+                continue;
+            }
+            let other = schema_array_focus_steps_for_version(focus, env, other_ver)?;
+            if other.first_array_idx != first_array_idx || other.steps != steps {
+                return None;
+            }
+            for field_name in &leaf_string_fields {
+                let (other_ty, other_is_array) =
+                    super::lookup_field_type(other_ver, &other.elem_type, field_name)?;
+                if other_is_array || !is_json_string_fhir_type(other_ty) {
+                    return None;
+                }
+            }
+        }
     }
     // Wrap from the leaf step back up to `first_array_idx` so every step from
     // `first_array_idx` onward is encoded inside the JSONB containment literal.
@@ -1014,7 +1058,8 @@ fn collect_and_conjuncts<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
 
 /// Resolves whether the first `PathStep::Field` of `path` relative to `root`
 /// is repeating in the FHIR schema (`Some(true)` = array, `Some(false)` =
-/// singleton, `None` = unknown focus type or unresolved field).
+/// singleton, `None` = unknown focus type, unresolved field, or inconsistent
+/// cardinality across compiled FHIR versions on an unfiltered scan).
 pub(super) fn resolve_first_is_array(
     root: &str,
     path: &JsonPath,
@@ -1025,8 +1070,21 @@ pub(super) fn resolve_first_is_array(
         PathStep::Field(name) => Some(name.as_str()),
         _ => None,
     })?;
-    super::lookup_field_type(env.fhir_version, &start_type, first_field)
-        .map(|(_, is_array)| is_array)
+    let (_, is_array) = super::lookup_field_type(env.fhir_version, &start_type, first_field)?;
+    if !env.version_pinned {
+        for &other_ver in super::enabled_fhir_versions() {
+            if other_ver == env.fhir_version {
+                continue;
+            }
+            if let Some((_, other_is_array)) =
+                super::lookup_field_type(other_ver, &start_type, first_field)
+                && other_is_array != is_array
+            {
+                return None;
+            }
+        }
+    }
+    Some(is_array)
 }
 
 fn lower_indexer(
