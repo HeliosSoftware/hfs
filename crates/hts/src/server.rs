@@ -95,6 +95,16 @@ where
 {
     let cors = build_cors(config);
 
+    let allowed_hosts =
+        crate::allowed_hosts::AllowedHosts::new(&config.host, &config.allowed_hosts);
+    if !allowed_hosts.is_enforced() && config.allowed_hosts.trim().is_empty() {
+        tracing::warn!(
+            host = %config.host,
+            "The Host header of requests is not checked on this bind address; \
+             set HTS_ALLOWED_HOSTS to the names this server is reached by"
+        );
+    }
+
     if state.max_expansion_size_ceiling < state.max_expansion_size {
         tracing::warn!(
             max_expansion_size = state.max_expansion_size,
@@ -325,6 +335,11 @@ where
         .layer(CompressionLayer::new())
         // Observability: `/metrics` (state-free) + per-request metrics/trace span.
         .merge(helios_observability::metrics::router())
+        // Refuse a request addressed to a host this server does not answer
+        // to, on every route, `/ui` and `/metrics` included.
+        .layer(axum::middleware::from_fn(move |request, next| {
+            crate::allowed_hosts::refuse_unknown_hosts(allowed_hosts.clone(), request, next)
+        }))
         .layer(axum::middleware::from_fn(
             helios_observability::middleware::track,
         ))

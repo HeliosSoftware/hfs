@@ -8341,8 +8341,33 @@ mod bulk_submit_worker {
                 .count_active_submissions(&t)
                 .await
                 .expect("count active"),
+            1,
+            "a completed submission keeps its slot while its manifest is still queued"
+        );
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+            .await
+            .expect("claim")
+            .expect("the seeded manifest is claimable");
+        assert_eq!(
+            backend
+                .count_active_submissions(&t)
+                .await
+                .expect("count active"),
+            1,
+            "and while that manifest is being processed"
+        );
+        backend
+            .fail_manifest(&lease, "worker gave up")
+            .await
+            .expect("fail manifest");
+        assert_eq!(
+            backend
+                .count_active_submissions(&t)
+                .await
+                .expect("count active"),
             0,
-            "a completed submission must free its slot"
+            "a completed submission with no manifest left to run must free its slot"
         );
 
         let expired = backend
@@ -8355,6 +8380,68 @@ mod bulk_submit_worker {
             .await
             .expect("expiry scan");
         assert!(!fresh.iter().any(|e| e.id == id));
+    }
+
+    #[tokio::test]
+    async fn the_all_tenant_active_count_spans_tenants() {
+        let backend = make_prefix_backend(Arc::new(MockS3Client::with_buckets(&["test-bucket"])));
+        let a = tenant("tenant-a");
+        let b = tenant("tenant-b");
+        let (id_a, _) = seed(&backend, &a).await;
+        seed(&backend, &b).await;
+        seed(&backend, &b).await;
+
+        assert_eq!(
+            backend
+                .count_active_submissions_all_tenants()
+                .await
+                .expect("count across tenants"),
+            3
+        );
+        assert_eq!(
+            backend
+                .count_active_submissions(&b)
+                .await
+                .expect("count active"),
+            2
+        );
+
+        backend
+            .complete_submission(&a, &id_a)
+            .await
+            .expect("complete submission");
+        assert_eq!(
+            backend
+                .count_active_submissions_all_tenants()
+                .await
+                .expect("count across tenants"),
+            3,
+            "a completed submission keeps its place while its manifest is still queued"
+        );
+        // Claim until the completed submission's manifest comes up; the
+        // others stay claimed, which still counts.
+        loop {
+            let lease = backend
+                .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+                .await
+                .expect("claim")
+                .expect("the completed submission's manifest is claimable");
+            if lease.submission_id == id_a {
+                backend
+                    .fail_manifest(&lease, "worker gave up")
+                    .await
+                    .expect("fail manifest");
+                break;
+            }
+        }
+        assert_eq!(
+            backend
+                .count_active_submissions_all_tenants()
+                .await
+                .expect("count across tenants"),
+            2,
+            "a completed submission with no manifest left to run must free its place"
+        );
     }
 
     /// Counts the objects that are not part of any submission, i.e. what a
