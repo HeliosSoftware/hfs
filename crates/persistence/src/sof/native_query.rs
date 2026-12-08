@@ -375,42 +375,56 @@ impl Composer<'_> {
         ));
         match self.dialect {
             SqlDialect::Postgres => {
-                // Pick a barrier column alias that cannot collide with any
-                // projected column name of this view (case-insensitively).
-                let mut barrier = format!("{RESERVED_RELATION_PREFIX}barrier");
-                while seen.iter().any(|col| col.eq_ignore_ascii_case(&barrier)) {
-                    barrier.push('_');
+                // PostgreSQL limits a subquery targetlist to
+                // `MaxTupleAttributeNumber` (1664) entries. Skip the extra
+                // barrier column if a view already occupies all 1664 slots.
+                const PG_MAX_TARGET_COLUMNS: usize = 1664;
+                if output_names.len() >= PG_MAX_TARGET_COLUMNS {
+                    self.ctes.push(format!(
+                        "{node} AS (SELECT {} FROM {raw})",
+                        projection.join(", "),
+                    ));
+                } else {
+                    // Pick a barrier column alias that cannot collide with any
+                    // projected column name of this view (case-insensitively).
+                    let mut barrier = format!("{RESERVED_RELATION_PREFIX}barrier");
+                    while seen.iter().any(|col| col.eq_ignore_ascii_case(&barrier)) {
+                        barrier.push('_');
+                    }
+                    let qbarrier = quoted(&barrier)?;
+                    let qsub = quoted(&format!("{RESERVED_RELATION_PREFIX}p_{index}"))?;
+                    // PostgreSQL narrow-projection barrier: placing
+                    // `pg_catalog.generate_series(1, 1)` in the inner
+                    // targetlist sets `hasTargetSRFs = true` with an exact
+                    // `rows = 1` planner support function, `IMMUTABLE`, and
+                    // `PARALLEL SAFE`. This produces three measured planner
+                    // effects (pinned by plan tests on PostgreSQL 16 and 18 in
+                    // `postgres_native`):
+                    //
+                    // 1. Blocks `pull_up_simple_subquery`, keeping the full
+                    //    `r.data` JSONB document out of Hash Joins, Sorts, and
+                    //    HashAggregates so only the narrow projected columns
+                    //    cross the view boundary.
+                    // 2. Fixes the 1-group cardinality collapse caused by the
+                    //    1-row lateral `jsonb_extract_path` scan:
+                    //    `estimate_num_groups` sizes `GROUP BY` from the
+                    //    subquery's row estimate instead of `rows = 1`,
+                    //    yielding hash/merge joins without needing
+                    //    `enable_nestloop = off`.
+                    // 3. Stays `PARALLEL SAFE` (`Parallel Seq/Index Scan`,
+                    //    `Parallel Hash Join`, `Parallel Partial
+                    //    HashAggregate`) while PostgreSQL still pushes outer
+                    //    `WHERE` predicates on non-SRF columns down past the
+                    //    barrier into the view scan.
+                    //
+                    // The outer `SELECT` drops the barrier column so `SELECT *`
+                    // on the view's label never exposes it.
+                    self.ctes.push(format!(
+                        "{node} AS (SELECT {} FROM (SELECT {}, pg_catalog.generate_series(1, 1) AS {qbarrier} FROM {raw}) AS {qsub})",
+                        output_names.join(", "),
+                        projection.join(", "),
+                    ));
                 }
-                let qbarrier = quoted(&barrier)?;
-                let qsub = quoted(&format!("{RESERVED_RELATION_PREFIX}p_{index}"))?;
-                // PostgreSQL narrow-projection barrier: placing
-                // `generate_series(1, 1)` in the inner targetlist sets
-                // `hasTargetSRFs = true` with an exact `rows = 1` planner
-                // support function, `IMMUTABLE`, and `PARALLEL SAFE`. This
-                // produces three measured planner effects (pinned by plan
-                // tests on PostgreSQL 16 and 18 in `postgres_native`):
-                //
-                // 1. Blocks `pull_up_simple_subquery`, keeping the full
-                //    `r.data` JSONB document out of Hash Joins, Sorts, and
-                //    HashAggregates so only the narrow projected columns cross
-                //    the view boundary.
-                // 2. Fixes the 1-group cardinality collapse caused by the
-                //    1-row lateral `jsonb_extract_path` scan: `estimate_num_groups`
-                //    sizes `GROUP BY` from the subquery's row estimate instead
-                //    of `rows = 1`, yielding hash/merge joins without needing
-                //    `enable_nestloop = off`.
-                // 3. Stays `PARALLEL SAFE` (`Parallel Seq/Index Scan`,
-                //    `Parallel Hash Join`, `Parallel Partial HashAggregate`)
-                //    while PostgreSQL still pushes outer `WHERE` predicates on
-                //    non-SRF columns down past the barrier into the view scan.
-                //
-                // The outer `SELECT` drops the barrier column so `SELECT *` on
-                // the view's label never exposes it.
-                self.ctes.push(format!(
-                    "{node} AS (SELECT {} FROM (SELECT {}, generate_series(1, 1) AS {qbarrier} FROM {raw}) AS {qsub})",
-                    output_names.join(", "),
-                    projection.join(", "),
-                ));
             }
             SqlDialect::Sqlite => {
                 self.ctes.push(format!(
@@ -701,7 +715,7 @@ mod tests {
         .unwrap();
         assert!(
             pg.sql.contains(
-                "\"__sof_node_0\" AS (SELECT \"id\", \"__sof_barrier\" FROM (SELECT \"c0\" AS \"id\", \"c1\" AS \"__sof_barrier\", generate_series(1, 1) AS \"__sof_barrier_\" FROM \"__sof_raw_0\") AS \"__sof_p_0\")"
+                "\"__sof_node_0\" AS (SELECT \"id\", \"__sof_barrier\" FROM (SELECT \"c0\" AS \"id\", \"c1\" AS \"__sof_barrier\", pg_catalog.generate_series(1, 1) AS \"__sof_barrier_\" FROM \"__sof_raw_0\") AS \"__sof_p_0\")"
             ),
             "{}",
             pg.sql
@@ -717,5 +731,47 @@ mod tests {
         .await
         .unwrap();
         assert!(!sqlite.sql.contains("generate_series"), "{}", sqlite.sql);
+    }
+
+    #[tokio::test]
+    async fn postgres_barrier_is_omitted_at_1664_column_limit() {
+        let cols: Vec<Value> = (0..1664)
+            .map(|i| serde_json::json!({"name": format!("c_{i}"), "path": "id", "type": "id"}))
+            .collect();
+        let view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": cols}]
+        });
+        let query = NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "wide".to_string(),
+                labels: vec!["wide".to_string()],
+                source: NativeRelationSource::View(view),
+                slice: None,
+            }],
+            sql: "SELECT * FROM wide LIMIT 1".to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 1,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+        };
+        let pg = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !pg.sql.contains("generate_series"),
+            "1664-column view must skip barrier to avoid PG MaxTupleAttributeNumber error"
+        );
     }
 }

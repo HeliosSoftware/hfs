@@ -244,6 +244,14 @@ fn needs_pg_detoast_fence(project_cols: &[Column], body: &PlanNode) -> bool {
     false
 }
 
+/// True when `focus` reads `r.data` after unnest lowering — including bare root
+/// `ColRef(RESOURCE_ID_COLUMN)`, which `emit_pg_unnest_source_with_id` falls
+/// back to `r.data->'id'` inside `CASE WHEN jsonb_typeof(...)`.
+fn unnest_focus_reads_root_data(focus: &SqlExpr) -> bool {
+    matches!(focus, SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN)
+        || count_root_data_reads(focus) > 0
+}
+
 /// Conservative upper bound on how many SQL references to `r.data` lowering
 /// `expr` emits (saturated once > 1).
 fn count_root_data_reads(expr: &SqlExpr) -> usize {
@@ -305,9 +313,19 @@ fn count_root_data_reads(expr: &SqlExpr) -> usize {
         }
         SqlExpr::Boundary { source, .. } => count_root_data_reads(source).saturating_mul(2),
         SqlExpr::WhereExists {
-            focus, predicate, ..
+            focus,
+            predicate,
+            contains_pattern,
+            ..
         } => {
-            if count_root_data_reads(focus) > 0 || count_root_data_reads(predicate) > 0 {
+            if contains_pattern.is_some() {
+                // PG JSONB `@>` containment reads the focus prefix once (and
+                // embeds predicate literals into the JSONB pattern).
+                usize::from(matches!(
+                    focus.as_ref(),
+                    SqlExpr::JsonPath { root, .. } if root == "r.data"
+                ))
+            } else if unnest_focus_reads_root_data(focus) || count_root_data_reads(predicate) > 0 {
                 2
             } else {
                 0
@@ -319,7 +337,7 @@ fn count_root_data_reads(expr: &SqlExpr) -> usize {
             projection,
             ..
         } => {
-            if count_root_data_reads(focus) > 0
+            if unnest_focus_reads_root_data(focus)
                 || count_root_data_reads(predicate) > 0
                 || count_root_data_reads(projection) > 0
             {
@@ -330,7 +348,7 @@ fn count_root_data_reads(expr: &SqlExpr) -> usize {
         }
         SqlExpr::CollectionAgg { root, .. } => usize::from(root == "r.data") * 2,
         SqlExpr::JoinAggregate { outer_focus, .. } => {
-            if count_root_data_reads(outer_focus) > 0 {
+            if unnest_focus_reads_root_data(outer_focus) {
                 2
             } else {
                 0
@@ -2957,7 +2975,11 @@ fn emit_pg_unnest_source_with_id_pin(
         let inner = lower_expr(source, &mut ctx)?;
         format!("({inner})::jsonb")
     };
-    let memoize_guard = if pin_root_id && resource_id_col == "res.id" && raw.contains("r.data") {
+    let reads_root_data = match source {
+        SqlExpr::JsonPath { root, .. } => root == "r.data",
+        _ => raw.contains("r.data"),
+    };
+    let memoize_guard = if pin_root_id && resource_id_col == "res.id" && reads_root_data {
         // PostgreSQL estimates ndistinct=200 for `r.data` emitted by
         // `Function Scan on jsonb_extract_path` (no pg_statistic entry), so
         // it wraps `LATERAL jsonb_array_elements(...)` in a `Memoize` node

@@ -1851,4 +1851,74 @@ mod tests {
             vec![ColumnDecode::Json, ColumnDecode::Json, ColumnDecode::Text]
         );
     }
+
+    #[test]
+    fn test_foreach_foreach_or_null_and_repeat_on_root_id_compile() {
+        for key in ["forEach", "forEachOrNull"] {
+            let view = json!({
+                "resourceType": "ViewDefinition",
+                "resource": "Patient",
+                "status": "active",
+                "select": [{
+                    key: "id",
+                    "column": [{"name": "key", "path": "$this", "type": "id"}]
+                }]
+            });
+            let pg = compile_pg(view.clone()).expect("PG must compile forEach/forEachOrNull on id");
+            assert!(pg.sql.contains("r.data->'id'"), "{}", pg.sql);
+            let sq = compile(view).expect("SQLite must compile forEach/forEachOrNull on id");
+            assert!(sq.sql.contains("'$.id'"), "{}", sq.sql);
+        }
+
+        let repeat_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{
+                "repeat": ["id"],
+                "column": [{"name": "key", "path": "$this", "type": "id"}]
+            }]
+        });
+        compile_pg(repeat_view.clone()).expect("PG must compile repeat on id");
+        compile(repeat_view).expect("SQLite must compile repeat on id");
+    }
+
+    #[test]
+    fn test_pg_detoast_fence_accounts_for_root_id_where_exists_and_containment() {
+        // `id.where($this = 'p1').exists()` falls back to `r.data->'id'` inside
+        // CASE WHEN jsonb_typeof(...) (4 reads) + 1 read for `gender` -> MUST fence.
+        let fenced = compile_pg(json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "where": [{"path": "id.where($this = 'p1').exists()"}],
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "gender", "path": "gender", "type": "code"}
+            ]}]
+        }))
+        .unwrap();
+        assert!(
+            fenced.sql.contains("jsonb_extract_path(res.data"),
+            "expected detoast fence for id.where(...) + gender:\n{}",
+            fenced.sql
+        );
+
+        // `id` (native r.id = 0 r.data reads) + a single `@>` containment
+        // WhereExists (1 r.data read) -> 1 read total -> skips detoast fence.
+        let unfenced = compile_pg(json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "code.coding.where(code = '5905-5').exists()"}],
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        }))
+        .unwrap();
+        assert!(
+            !unfenced.sql.contains("jsonb_extract_path"),
+            "expected direct scan for id + single @> containment:\n{}",
+            unfenced.sql
+        );
+        assert!(unfenced.sql.contains("@>"), "{}", unfenced.sql);
+    }
 }

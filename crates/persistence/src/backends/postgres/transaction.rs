@@ -1187,6 +1187,15 @@ async fn flush_pending(
     tenant_id: &str,
     pending: &[PendingCreate],
 ) -> StorageResult<Option<DeferredConflict>> {
+    for p in pending {
+        debug_assert!(
+            !p.data.is_object()
+                || p.data.get("id").and_then(|v| v.as_str()) == Some(p.id.as_str()),
+            "PostgreSQL flush_pending data.id invariant violated: column id={:?}, data.id={:?}",
+            p.id,
+            p.data.get("id")
+        );
+    }
     let resource_types: Vec<&str> = pending.iter().map(|p| p.resource_type.as_str()).collect();
     let ids: Vec<&str> = pending.iter().map(|p| p.id.as_str()).collect();
     let version_ids: Vec<&str> = pending.iter().map(|p| p.version_id.as_str()).collect();

@@ -365,28 +365,30 @@ fn read_clause_columns_and_iter(
             env.root_alias = parent_focus.to_string();
             let expr = compile_fhirpath_expr(s, env)?;
             env.root_alias = prev_root;
-            match expr {
-                SqlExpr::JsonPath { path, .. } => {
-                    let descends = path.0.iter().any(|step| matches!(step, PathStep::Field(_)));
-                    let names_resource = parent_focus == format!("{ROOT_ALIAS}.data")
-                        && matches!(
-                            path.0.as_slice(),
-                            [PathStep::Field(name)] if *name == env.resource_type
-                        );
-                    if !descends || names_resource {
-                        return Err(SofError::InvalidViewDefinition(format!(
-                            "repeat path '{s}' does not descend: it returns the node it starts \
-                             from, so the traversal would never end"
-                        )));
-                    }
-                    step_paths.push(path);
+            let path = match expr {
+                SqlExpr::JsonPath { path, .. } => path,
+                SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+                    super::ir::JsonPath(vec![PathStep::Field("id".to_string())])
                 }
                 _ => {
                     return Err(SofError::Uncompilable {
                         reason: format!("repeat path '{s}' must be a simple JSON path"),
                     });
                 }
+            };
+            let descends = path.0.iter().any(|step| matches!(step, PathStep::Field(_)));
+            let names_resource = parent_focus == format!("{ROOT_ALIAS}.data")
+                && matches!(
+                    path.0.as_slice(),
+                    [PathStep::Field(name)] if *name == env.resource_type
+                );
+            if !descends || names_resource {
+                return Err(SofError::InvalidViewDefinition(format!(
+                    "repeat path '{s}' does not descend: it returns the node it starts \
+                     from, so the traversal would never end"
+                )));
             }
+            step_paths.push(path);
         }
         // A descent the schema stops after one level is a `forEach`, which
         // streams row by row; a recursive CTE builds its whole seed level
@@ -472,6 +474,9 @@ fn read_clause_columns_and_iter(
         env.root_alias = prev_root;
         let path = match path_expr? {
             SqlExpr::JsonPath { path, .. } => path,
+            SqlExpr::ColRef(name) if name == super::compile_path::RESOURCE_ID_COLUMN => {
+                super::ir::JsonPath(vec![PathStep::Field("id".to_string())])
+            }
             _ => {
                 return Err(SofError::Uncompilable {
                     reason: format!("forEach path '{src}' must be a simple JSON path"),
