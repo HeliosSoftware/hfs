@@ -443,6 +443,38 @@ pub async fn value_set_the_terminology_server_cannot_expand_rejects_the_write(fa
         .assert_status(StatusCode::NOT_FOUND);
 }
 
+pub async fn terminology_server_error_body_is_not_relayed(factory: Factory) {
+    let ts = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/ValueSet/$expand"))
+        .respond_with(ResponseTemplate::new(502).set_body_raw(
+            "<html><body>internal-host.corp: stack trace at db.rs:12</body></html>",
+            "text/html",
+        ))
+        .mount(&ts)
+        .await;
+    let Some(h) = start(factory, Some(&ts)).await else {
+        return;
+    };
+    let response = h
+        .run(sql_lib(
+            "inline",
+            None,
+            SEMI_JOIN,
+            &[("pts", VD_URL), ("cardio", VS_URL)],
+        ))
+        .await;
+    response.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+    let text = response.text();
+    assert!(text.contains("could not resolve depends-on"), "{text}");
+    assert!(
+        text.contains("Terminology server returned HTTP 502"),
+        "{text}"
+    );
+    assert!(!text.contains("internal-host"), "{text}");
+    assert!(!text.contains("stack trace"), "{text}");
+}
+
 pub async fn no_terminology_server_rejects_a_value_set_dependency(factory: Factory) {
     let Some(h) = start(factory, None).await else {
         return;
@@ -592,6 +624,7 @@ macro_rules! sof_terminology_e2e_suite {
             concept_map_dependency_left_joins_with_no_map_rows,
             inline_library_is_expanded_for_the_request_only,
             value_set_the_terminology_server_cannot_expand_rejects_the_write,
+            terminology_server_error_body_is_not_relayed,
             no_terminology_server_rejects_a_value_set_dependency,
             unsupported_concept_map_rejects_the_write,
             sql_export_reads_the_persisted_value_set_table,
