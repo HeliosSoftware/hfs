@@ -124,53 +124,39 @@ async fn a_patient_filter_leaves_the_planner_alone() {
 
 /// Two "views" in the shape flat views compile to: every column an
 /// expression over the one-row `LATERAL (… OFFSET 0)` subquery, the second
-/// grouped by that column, joined on it as a SQL Query would.
+/// grouped by that column, joined on it as a SQL Query would. On PostgreSQL
+/// 16 the planner estimates one group and, unguarded, loops over it.
 const VIEW_COLUMN_JOIN: &str = "SELECT count(b.n) FROM \
     (SELECT r.k FROM generate_series(1, 50000) AS g(i) \
        CROSS JOIN LATERAL (SELECT g.i::text AS k OFFSET 0) r) a \
-    LEFT JOIN \
+    JOIN \
     (SELECT r.k, count(*) AS n FROM generate_series(1, 50000) AS g(i) \
        CROSS JOIN LATERAL (SELECT g.i::text AS k OFFSET 0) r GROUP BY r.k) b \
     ON b.k = a.k";
 
-/// `(node type, join type)` of every join node of the statement's plan.
-async fn joins(tx: &tokio_postgres::Transaction<'_>) -> Vec<(String, String)> {
-    fn walk(node: &Value, out: &mut Vec<(String, String)>) {
-        if let (Some(kind), Some(join)) = (
-            node.get("Node Type").and_then(Value::as_str),
-            node.get("Join Type").and_then(Value::as_str),
-        ) {
-            out.push((kind.to_string(), join.to_string()));
+/// Node type of the join between the two "views": the topmost join node of
+/// the statement's plan. The joins of each view with its `LATERAL`
+/// subquery sit below it.
+async fn views_join(tx: &tokio_postgres::Transaction<'_>) -> String {
+    fn topmost_join(node: &Value) -> Option<String> {
+        if node.get("Join Type").is_some() {
+            return node
+                .get("Node Type")
+                .and_then(Value::as_str)
+                .map(str::to_string);
         }
-        for child in node
-            .get("Plans")
+        node.get("Plans")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-        {
-            walk(child, out);
-        }
+            .find_map(topmost_join)
     }
     let plan: Value = tx
         .query_one(&format!("EXPLAIN (FORMAT JSON) {VIEW_COLUMN_JOIN}"), &[])
         .await
         .expect("EXPLAIN")
         .get(0);
-    let mut out = Vec::new();
-    walk(&plan[0]["Plan"], &mut out);
-    out
-}
-
-/// The outer join between the two "views": the one join node that is not
-/// the inner join of a view with its `LATERAL` subquery.
-fn outer_join(joins: &[(String, String)]) -> (String, String) {
-    let outer: Vec<_> = joins
-        .iter()
-        .filter(|(_, join)| join != "Inner")
-        .cloned()
-        .collect();
-    assert_eq!(outer.len(), 1, "one outer join expected: {joins:?}");
-    outer[0].clone()
+    topmost_join(&plan[0]["Plan"]).expect("a join between the views")
 }
 
 #[tokio::test]
@@ -179,14 +165,14 @@ async fn a_join_on_view_columns_is_hashed_or_merged_under_the_guard() {
     let tx = client.transaction().await.expect("begin");
 
     // The one-group estimate makes the unguarded plan a nested loop that
-    // compares every row with every group.
-    let (kind, _) = outer_join(&joins(&tx).await);
+    // compares every row with every group (checked on PostgreSQL 16).
+    let kind = views_join(&tx).await;
     assert_eq!(kind, "Nested Loop", "unguarded plan");
 
     apply_planner_guard(&tx, &ViewFilters::default())
         .await
         .expect("guard");
-    let (kind, _) = outer_join(&joins(&tx).await);
+    let kind = views_join(&tx).await;
     assert!(
         kind == "Hash Join" || kind == "Merge Join",
         "guarded plan joins with {kind}"
