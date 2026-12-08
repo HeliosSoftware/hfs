@@ -150,10 +150,10 @@ use helios_persistence::core::{
 use helios_persistence::perf;
 use helios_persistence::search::{
     DEFERRED_REINDEX_BATCH_SIZE, ReindexError, ReindexOperation, ReindexProgress, ReindexRequest,
-    ReindexStatus, TenantSearchRegistries,
+    ReindexStatus,
 };
 #[cfg(feature = "elasticsearch")]
-use helios_persistence::search::{ReindexSource, ReindexTarget};
+use helios_persistence::search::{ReindexSource, ReindexTarget, TenantSearchRegistries};
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 
 #[cfg(feature = "elasticsearch")]
@@ -607,6 +607,7 @@ impl Primary {
         }
     }
 
+    #[cfg(feature = "elasticsearch")]
     fn registries(&self) -> Arc<TenantSearchRegistries> {
         match self {
             Self::Sqlite(b) => b.tenant_registries().clone(),
