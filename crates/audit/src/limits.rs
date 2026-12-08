@@ -20,7 +20,10 @@
 use helios_fhir::Element;
 
 use crate::balp::code_systems;
-use crate::fhir_model::{AuditEvent, AuditEventAgent, AuditEventEntity, AuditEventSource};
+use crate::fhir_model::{
+    AuditEvent, AuditEventAgent, AuditEventEntity, AuditEventSource, Identifier, Reference,
+    String as FhirString, Uri,
+};
 use crate::helpers::{boolean, coding, entity_detail, fhir_string, reference};
 use crate::metrics;
 
@@ -98,10 +101,14 @@ fn fits(event: &AuditEvent) -> bool {
 /// of type [`TRUNCATED_DETAIL`] stating the original size:
 ///
 /// 1. Narrative, contained resources and extensions are removed,
-///    `outcomeDesc` is capped, and each entity keeps only `what`, `type`,
-///    `role` and `lifecycle`.
+///    `outcomeDesc` is capped, each entity keeps only `what`, `type`, `role`
+///    and `lifecycle`, and the strings of every entity's `what` and of every
+///    agent's `who`, `name` and `altId` are capped at [`MAX_VALUE_BYTES`].
+///    One oversized reference therefore costs only its own tail: the event
+///    still says who did what.
 /// 2. Only `id`, `meta`, `type`, `subtype`, `action`, `recorded`, `outcome`
-///    and `source` are kept, with one agent carrying the `requestor` flag.
+///    and `source` are kept, with one agent carrying the first agent's
+///    capped `who` and its `requestor` flag.
 /// 3. A fixed-shape event with a new id and the original `recorded` time.
 ///
 /// Each reduced event is counted in `audit_events_truncated_total` with
@@ -122,6 +129,44 @@ pub fn bound_event(event: AuditEvent, sink: &str) -> AuditEvent {
         "Audit event exceeded the size limit and was truncated"
     );
     reduce(event, size)
+}
+
+fn cap_string(value: &mut Option<FhirString>) {
+    if let Some(element) = value.as_mut() {
+        element.value = element.value.take().map(|value| cut(value).0);
+    }
+}
+
+fn cap_uri(value: &mut Option<Uri>) {
+    if let Some(element) = value.as_mut() {
+        element.value = element.value.take().map(|value| cut(value).0);
+    }
+}
+
+/// `reference` reduced to its identifying strings, each capped at
+/// [`MAX_VALUE_BYTES`]: `reference`, `type`, `display` and the `system` and
+/// `value` of `identifier`.
+fn bounded_reference(reference: Reference) -> Reference {
+    let mut bounded = Reference {
+        reference: reference.reference,
+        r#type: reference.r#type,
+        display: reference.display,
+        identifier: reference.identifier.map(|identifier| {
+            let mut identifier = Identifier {
+                system: identifier.system,
+                value: identifier.value,
+                ..Default::default()
+            };
+            cap_uri(&mut identifier.system);
+            cap_string(&mut identifier.value);
+            Box::new(identifier)
+        }),
+        ..Default::default()
+    };
+    cap_string(&mut bounded.reference);
+    cap_uri(&mut bounded.r#type);
+    cap_string(&mut bounded.display);
+    bounded
 }
 
 fn reduce(mut event: AuditEvent, size: usize) -> AuditEvent {
@@ -146,7 +191,7 @@ fn reduce(mut event: AuditEvent, size: usize) -> AuditEvent {
         .unwrap_or_default()
         .into_iter()
         .map(|entity| AuditEventEntity {
-            what: entity.what,
+            what: entity.what.map(bounded_reference),
             r#type: entity.r#type,
             role: entity.role,
             lifecycle: entity.lifecycle,
@@ -155,16 +200,21 @@ fn reduce(mut event: AuditEvent, size: usize) -> AuditEvent {
         .collect();
     entities.push(marker.clone());
     event.entity = Some(entities);
+    for agent in event.agent.iter_mut().flatten() {
+        agent.who = agent.who.take().map(bounded_reference);
+        cap_string(&mut agent.name);
+        cap_string(&mut agent.alt_id);
+    }
     if fits(&event) {
         return event;
     }
 
-    let requestor = event
-        .agent
+    let first_agent = event.agent.as_mut().and_then(|agents| agents.first_mut());
+    let requestor = first_agent
         .as_ref()
-        .and_then(|agents| agents.first())
         .and_then(|agent| agent.requestor.value)
         .unwrap_or(false);
+    let who = first_agent.and_then(|agent| agent.who.take());
     let event = AuditEvent {
         id: event.id,
         meta: event.meta,
@@ -175,6 +225,7 @@ fn reduce(mut event: AuditEvent, size: usize) -> AuditEvent {
         outcome: event.outcome,
         source: event.source,
         agent: Some(vec![AuditEventAgent {
+            who,
             requestor: boolean(requestor),
             ..Default::default()
         }]),
@@ -314,8 +365,37 @@ mod tests {
     }
 
     #[test]
-    fn bound_event_falls_back_to_the_event_header_when_an_agent_is_oversized() {
+    fn bound_event_caps_an_oversized_reference_and_keeps_who_did_what() {
+        // What a batch entry records for a create whose `subject.reference`
+        // is as long as the client cares to make it.
         let event = AuditEventBuilder::new("Device/hfs")
+            .action(AuditAction::Create)
+            .outcome("0")
+            .resource("Observation", "obs-1")
+            .patient(format!("Patient/{}", "p".repeat(4 * MAX_EVENT_BYTES)))
+            .agent("probe-client", None, true)
+            .tenant("acme")
+            .build();
+        let id = event.id.clone();
+        let agent_before = serde_json::to_value(&event).unwrap()["agent"].clone();
+
+        let bounded = bound_event(event, "file");
+
+        assert!(json_len(&bounded) <= MAX_EVENT_BYTES);
+        assert_eq!(bounded.id, id);
+        assert!(truncation_note(&bounded).is_some());
+        let json = serde_json::to_value(&bounded).unwrap();
+        assert_eq!(json["agent"], agent_before);
+        assert_eq!(json["entity"][0]["what"]["reference"], "Observation/obs-1");
+        let patient = json["entity"][1]["what"]["reference"].as_str().unwrap();
+        assert_eq!(patient.len(), MAX_VALUE_BYTES);
+        assert!(patient.starts_with("Patient/ppp"));
+        assert!(patient.ends_with(TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn bound_event_caps_an_oversized_agent_and_keeps_the_entities() {
+        let mut event = AuditEventBuilder::new("Device/hfs")
             .action(AuditAction::Read)
             .outcome("0")
             .resource("Patient", "123")
@@ -324,8 +404,41 @@ mod tests {
                 Some("n".repeat(4 * MAX_EVENT_BYTES)),
                 true,
             )
+            .build();
+        event.agent.as_mut().unwrap()[0].who = Some(reference(&format!(
+            "Practitioner/{}",
+            "w".repeat(4 * MAX_EVENT_BYTES)
+        )));
+
+        let bounded = bound_event(event, "file");
+
+        assert!(json_len(&bounded) <= MAX_EVENT_BYTES);
+        let json = serde_json::to_value(&bounded).unwrap();
+        let who = json["agent"][0]["who"]["reference"].as_str().unwrap();
+        assert_eq!(who.len(), MAX_VALUE_BYTES);
+        assert!(who.starts_with("Practitioner/www"));
+        assert!(who.ends_with(TRUNCATION_MARKER));
+        let name = json["agent"][0]["name"].as_str().unwrap();
+        assert_eq!(name.len(), MAX_VALUE_BYTES);
+        assert_eq!(json["entity"][0]["what"]["reference"], "Patient/123");
+    }
+
+    #[test]
+    fn bound_event_falls_back_to_the_event_header_when_an_agent_stays_oversized() {
+        use crate::fhir_model::AuditEventAgentNetwork;
+
+        let mut event = AuditEventBuilder::new("Device/hfs")
+            .action(AuditAction::Read)
+            .outcome("0")
+            .resource("Patient", "123")
+            .agent("Practitioner/dr-smith", Some("Dr Smith".to_string()), true)
             .tenant("acme")
             .build();
+        // A field the first step does not cap.
+        event.agent.as_mut().unwrap()[0].network = Some(AuditEventAgentNetwork {
+            address: Some(fhir_string("a".repeat(4 * MAX_EVENT_BYTES))),
+            ..Default::default()
+        });
         let id = event.id.clone();
 
         let bounded = bound_event(event, "database");
@@ -337,7 +450,12 @@ mod tests {
         assert_eq!(json["action"], "R");
         assert_eq!(json["outcome"], "0");
         assert_eq!(json["agent"][0]["requestor"], true);
+        assert_eq!(
+            json["agent"][0]["who"]["reference"],
+            "Practitioner/dr-smith"
+        );
         assert!(json["agent"][0].get("name").is_none());
+        assert!(json["agent"][0].get("network").is_none());
         assert_eq!(json["meta"]["tag"][0]["code"], "acme");
         assert_eq!(json["source"]["observer"]["reference"], "Device/hfs");
     }

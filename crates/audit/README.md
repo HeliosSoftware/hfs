@@ -411,7 +411,7 @@ An event is lost only when a policy or a failure says so, and each loss is count
 One event cannot grow with the request that caused it:
 
 - `AuditEventBuilder` caps `outcome_desc` and every `detail` name and value at 4 KiB. A longer value is cut and ends in `...[truncated]`.
-- The file, database and CloudWatch sinks bound the serialized event at 64 KiB before writing. A larger event is not dropped: it is reduced (free-form entity fields first, then everything but the event header) and carries an entity detail of type `truncated` stating its original size.
+- The file, database and CloudWatch sinks bound the serialized event at 64 KiB before writing. A larger event is not dropped: it is reduced (free-form entity fields are removed and the references that say who did what are capped at 4 KiB each; if that is not enough, everything but the event header and the first agent's identity) and carries an entity detail of type `truncated` stating its original size.
 - The CloudWatch sink sends a batch in one `PutLogEvents` call. If the service refuses the call, the events are sent again one call each, so an event the service will not take costs only itself. A call that never reached the service is not retried.
 
 The bounds are constants in `limits.rs` (`MAX_VALUE_BYTES`, `MAX_EVENT_BYTES`), not configuration.
