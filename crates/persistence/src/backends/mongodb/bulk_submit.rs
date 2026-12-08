@@ -64,6 +64,7 @@ use crate::core::bulk_submit_worker::{
 };
 use crate::error::{
     BackendError, BulkSubmitError, QueryErrorExt, ResourceError, StorageError, StorageResult,
+    mongodb_error_code,
 };
 use crate::tenant::{TenantContext, TenantId, TenantPermissions};
 
@@ -82,6 +83,13 @@ pub(crate) const ENTRY_RESULTS_COLLECTION: &str = "bulk_entry_results";
 pub(crate) const CHANGES_COLLECTION: &str = "bulk_submission_changes";
 /// Finalized status-manifest artifacts.
 pub(crate) const SUBMIT_FILES_COLLECTION: &str = "bulk_submit_files";
+/// Short-lived cross-instance lock document for serializing manifest claims.
+pub(crate) const SUBMIT_LOCKS_COLLECTION: &str = "bulk_submit_locks";
+
+const CLAIM_LOCK_ID: &str = "claim_queue";
+const CLAIM_LOCK_TTL_SECS: i64 = 5;
+const CLAIM_LOCK_WAIT_BUDGET: StdDuration = StdDuration::from_secs(2);
+const DUPLICATE_KEY_CODE: i32 = 11000;
 
 /// How many eligible manifests a single claim attempt will race for before
 /// giving up and reporting "nothing available".
@@ -680,6 +688,13 @@ impl MongoBackend {
             .get_database()
             .await?
             .collection(SUBMIT_FILES_COLLECTION))
+    }
+
+    async fn submit_locks(&self) -> StorageResult<Collection<Document>> {
+        Ok(self
+            .get_database()
+            .await?
+            .collection(SUBMIT_LOCKS_COLLECTION))
     }
 
     /// Loads a submission document, or `SubmissionNotFound`.
@@ -1998,14 +2013,92 @@ impl MongoBackend {
     }
 }
 
-#[async_trait]
-impl SubmitClaimStrategy for MongoBackend {
-    async fn claim_next_manifest(
+fn eligible_manifest_filter(now: DateTime<Utc>) -> Document {
+    // Eligible: has something to fetch, and is either untouched or held by a
+    // worker that stopped heartbeating. A `processing` manifest with no lease
+    // is not eligible: a synchronous `process_entries` caller is ingesting it
+    // right now, having promoted it from `pending` without taking a lease
+    // (#1530). `$lt` never matches a null or missing `lease_expiry`.
+    doc! {
+        "manifest_url": { "$ne": null },
+        "$or": [
+            { "status": ManifestStatus::Pending.to_string() },
+            {
+                "status": ManifestStatus::Processing.to_string(),
+                "lease_expiry": { "$lt": to_bson_time(now) },
+            },
+        ],
+    }
+}
+
+impl MongoBackend {
+    /// Acquires a short-lived single-document lease on `bulk_submit_locks` so
+    /// claims across separate server instances serialize their `distinct` +
+    /// candidate scan + CAS swap without requiring multi-document transactions.
+    /// Returns `Ok(None)` if the wait budget expires, letting the caller fall
+    /// back to the CAS-based scan loop rather than deadlocking.
+    async fn acquire_claim_lock(&self) -> StorageResult<Option<String>> {
+        let locks = self.submit_locks().await?;
+        let token = Uuid::new_v4().to_string();
+        let deadline = tokio::time::Instant::now() + CLAIM_LOCK_WAIT_BUDGET;
+        let mut backoff_ms: u64 = 5;
+
+        loop {
+            let now = now_at_bson_precision();
+            let lock_expiry = now + chrono::Duration::seconds(CLAIM_LOCK_TTL_SECS);
+            let res = locks
+                .find_one_and_update(
+                    doc! {
+                        "_id": CLAIM_LOCK_ID,
+                        "$or": [
+                            { "lease_expiry": { "$lt": to_bson_time(now) } },
+                            { "lease_expiry": Bson::Null },
+                        ],
+                    },
+                    doc! {
+                        "$set": {
+                            "owner": &token,
+                            "lease_expiry": to_bson_time(lock_expiry),
+                        },
+                    },
+                )
+                .upsert(true)
+                .await;
+            match res {
+                Ok(_) => return Ok(Some(token)),
+                Err(e) if mongodb_error_code(&e) == Some(DUPLICATE_KEY_CODE) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms + 5).min(25);
+                }
+                Err(e) => {
+                    return Err(internal_error(format!("acquire submit claim lock: {e}")));
+                }
+            }
+        }
+    }
+
+    async fn release_claim_lock(&self, token: &str) {
+        if let Ok(locks) = self.submit_locks().await {
+            let _ = locks
+                .update_one(
+                    doc! { "_id": CLAIM_LOCK_ID, "owner": token },
+                    doc! { "$set": { "lease_expiry": BsonDateTime::from_millis(0) } },
+                )
+                .await;
+        }
+    }
+
+    async fn claim_next_manifest_locked(
         &self,
         worker_id: &WorkerId,
         lease_duration: StdDuration,
     ) -> StorageResult<Option<ManifestLease>> {
         let manifests = self.manifests().await?;
+        // Read after the lock: a lease another worker took while this one
+        // waited must count as live below.
         let now = Utc::now();
         // Rounded to what BSON stores, so the expiry the worker reasons about is
         // exactly the one a reclaiming worker compares against.
@@ -2013,21 +2106,7 @@ impl SubmitClaimStrategy for MongoBackend {
             + chrono::Duration::from_std(lease_duration)
                 .unwrap_or_else(|_| chrono::Duration::seconds(60));
 
-        // Eligible: has something to fetch, and is either untouched or held by a
-        // worker that stopped heartbeating. A `processing` manifest with no lease
-        // is not eligible: a synchronous `process_entries` caller is ingesting it
-        // right now, having promoted it from `pending` without taking a lease
-        // (#1530). `$lt` never matches a null or missing `lease_expiry`.
-        let eligible = doc! {
-            "manifest_url": { "$ne": null },
-            "$or": [
-                { "status": ManifestStatus::Pending.to_string() },
-                {
-                    "status": ManifestStatus::Processing.to_string(),
-                    "lease_expiry": { "$lt": to_bson_time(now) },
-                },
-            ],
-        };
+        let eligible = eligible_manifest_filter(now);
         // A tenant that already holds a live lease waits behind the tenants
         // that hold none: one tenant's slow origins cannot take every worker
         // while another tenant's manifests queue. Arrival order within each
@@ -2051,22 +2130,15 @@ impl SubmitClaimStrategy for MongoBackend {
         // more than `CLAIM_CANDIDATES` manifests queued would otherwise fill
         // the window and hide everyone behind it.
         //
-        // Idle workers poll on the same cadence, so several of them scan the
-        // same queue at the same instant and all read the same "nobody is
-        // busy". The swap settles it: losing one means another worker took
-        // that manifest a moment ago, so its tenant is busy now and the rest
-        // of its manifests are passed over. When a lost swap leaves nothing
-        // else to take, the scan is repeated without the tenants found busy,
-        // a bounded number of times.
+        // The claim lock above normally serializes `distinct` and the swap;
+        // losing a swap still marks that tenant busy as a fallback when the
+        // distributed lock wait budget expires under heavy contention.
         for _ in 0..IDLE_TENANT_SCANS {
             let mut idle = eligible.clone();
             idle.insert(
                 "tenant_id",
                 doc! { "$nin": busy_tenants.iter().cloned().collect::<Vec<_>>() },
             );
-            // With nobody busy this scan already covers every tenant, so the
-            // arrival-order scan below would only repeat it: an idle worker's
-            // poll of an empty queue stays at two reads.
             let scans_every_tenant = busy_tenants.is_empty();
             let mut lost_a_swap = false;
             for candidate in self.claim_candidates(idle).await? {
@@ -2107,6 +2179,45 @@ impl SubmitClaimStrategy for MongoBackend {
         }
 
         Ok(None)
+    }
+}
+
+#[async_trait]
+impl SubmitClaimStrategy for MongoBackend {
+    async fn claim_next_manifest(
+        &self,
+        worker_id: &WorkerId,
+        lease_duration: StdDuration,
+    ) -> StorageResult<Option<ManifestLease>> {
+        // Serialize workers sharing this backend in memory, mirroring SQLite's
+        // claim lock and PostgreSQL's `pg_advisory_xact_lock`. Without a lock
+        // spanning `distinct` and `claim_candidates`, a second worker whose
+        // `distinct` ran before the first worker's CAS swap can run its
+        // candidate scan *after* the swap, skip the already-claimed head of
+        // the busy tenant's backlog, and claim the busy tenant's second
+        // manifest with no CAS conflict.
+        let _local_guard = self.submit_claim_lock.lock().await;
+
+        // Fast path for idle polls: an empty queue costs one read and zero
+        // lock writes.
+        let manifests = self.manifests().await?;
+        if manifests
+            .find_one(eligible_manifest_filter(Utc::now()))
+            .await
+            .or_query_error("probe claimable manifests")?
+            .is_none()
+        {
+            return Ok(None);
+        }
+
+        let lock_token = self.acquire_claim_lock().await?;
+        let outcome = self
+            .claim_next_manifest_locked(worker_id, lease_duration)
+            .await;
+        if let Some(token) = lock_token.as_deref() {
+            self.release_claim_lock(token).await;
+        }
+        outcome
     }
 
     async fn heartbeat(&self, lease: &ManifestLease) -> Result<DateTime<Utc>, LeaseError> {

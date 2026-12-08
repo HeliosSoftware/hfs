@@ -180,6 +180,10 @@ pub struct MongoBackend {
     /// Shared (`Arc`) so the clones the bulk-submit stream driver hands its
     /// batch writer tasks register their writes where the lease keeper looks.
     pub(super) manifest_writes: Arc<super::bulk_submit::ManifestWritesInFlight>,
+    /// Serializes `claim_next_manifest` calls within this backend instance so
+    /// concurrent local workers do not race between reading busy tenants and
+    /// scanning candidates.
+    pub(super) submit_claim_lock: Arc<tokio::sync::Mutex<()>>,
     config: MongoBackendConfig,
     /// Lazily initialized MongoDB client. MongoDB clients own their connection
     /// pools, so each backend instance must reuse one client. Wrapped in an
@@ -1444,6 +1448,7 @@ impl MongoBackend {
             probe_cache: super::probe_cache::ProbeCache::default(),
             composite_marker_cache: Arc::default(),
             manifest_writes: Arc::default(),
+            submit_claim_lock: Arc::default(),
             config,
             client: Arc::new(OnceCell::new()),
             pool_stats,

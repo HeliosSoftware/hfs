@@ -4254,6 +4254,7 @@ async fn mongodb_integration_purge_tenant_data_leaves_no_tenant_rows() {
         "login_sessions",
         "missing_params_fingerprints",
         "schema_version",
+        "bulk_submit_locks",
     ];
     // Tenant-keyed collections this test seeds, so they must hold rows first.
     const SEEDED: &[&str] = &[
@@ -16152,6 +16153,81 @@ mod bulk_submit {
             &create_tenant("claim-fairness-other"),
         )
         .await;
+    }
+
+    /// Simultaneous claims from two separate `MongoBackend` instances sharing a
+    /// database (modeling two server pods) must still land on different tenants
+    /// rather than letting a second worker's stale `distinct` scan past the
+    /// first worker's claimed manifest.
+    #[tokio::test]
+    async fn test_simultaneous_claims_across_separate_backends_land_on_different_tenants() {
+        use helios_persistence::core::bulk_submit_worker::SubmitClaimStrategy;
+
+        let Some(uri) = shared_mongo::connection_string().await else {
+            return;
+        };
+        let db_name = build_test_database_name("submit_claim_cross_instance");
+        let make = || MongoBackendConfig {
+            connection_string: uri.clone(),
+            database_name: db_name.clone(),
+            data_dir: Some(repo_data_dir()),
+            ..Default::default()
+        };
+        let Some(backend_a) = build_backend(make()).await else {
+            return;
+        };
+        let Some(backend_b) = build_backend(make()).await else {
+            return;
+        };
+        let busy = create_tenant("claim-cross-busy");
+        let other = create_tenant("claim-cross-other");
+        let backlog = SubmissionId::generate("claim-cross-backlog");
+        backend_a
+            .create_submission(&busy, &backlog, None)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            backend_a
+                .add_manifest(
+                    &busy,
+                    &backlog,
+                    Some(&format!("http://provider/{i}.json")),
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let single = SubmissionId::generate("claim-cross-single");
+        backend_a
+            .create_submission(&other, &single, None)
+            .await
+            .unwrap();
+        backend_a
+            .add_manifest(&other, &single, Some("http://provider/other.json"), None)
+            .await
+            .unwrap();
+
+        let lease = std::time::Duration::from_secs(300);
+        let w1 = WorkerId::new("cross-worker-1");
+        let w2 = WorkerId::new("cross-worker-2");
+        for round in 0..20 {
+            let (a, b) = tokio::join!(
+                backend_a.claim_next_manifest(&w1, lease),
+                backend_b.claim_next_manifest(&w2, lease),
+            );
+            let a = a.unwrap().expect("two manifests are claimable");
+            let b = b.unwrap().expect("two manifests are claimable");
+            let mut claimed = [a.submission_id.clone(), b.submission_id.clone()];
+            claimed.sort_by_key(|id| *id != backlog);
+            assert_eq!(
+                claimed,
+                [backlog.clone(), single.clone()],
+                "round {round}: cross-instance simultaneous claims land on different tenants"
+            );
+            assert!(SubmitClaimStrategy::release(&backend_a, a).await.unwrap());
+            assert!(SubmitClaimStrategy::release(&backend_b, b).await.unwrap());
+        }
     }
 
     #[async_trait::async_trait]
