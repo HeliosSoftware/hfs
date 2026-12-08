@@ -110,8 +110,9 @@ fn server(sessions: Arc<SessionStore>) -> TestServer {
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 const SEC_FETCH_MODE: HeaderName = HeaderName::from_static("sec-fetch-mode");
 
+/// The store is `Secure`, so it issues and reads the `__Host-` name (#3338).
 fn session_cookie() -> HeaderValue {
-    HeaderValue::from_str(&format!("hfs_session={SESSION_ID}")).unwrap()
+    HeaderValue::from_str(&format!("__Host-hfs_session={SESSION_ID}")).unwrap()
 }
 
 fn last_seen(store: &SessionStore) -> Instant {

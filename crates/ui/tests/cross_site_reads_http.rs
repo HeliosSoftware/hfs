@@ -46,8 +46,13 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const SESSION_ID: &str = "sess-test-1";
 
 /// Installs a fresh session store as the process-wide login and mounts the
-/// UI on it.
+/// UI on it. The store is `Secure`, so its cookie is `__Host-hfs_session`.
 fn app() -> (Router, Arc<SessionStore>) {
+    app_with_cookie_secure(true)
+}
+
+/// [`app`], with `HFS_UI_LOGIN_COOKIE_SECURE` as given.
+fn app_with_cookie_secure(cookie_secure: bool) -> (Router, Arc<SessionStore>) {
     let sessions = Arc::new(SessionStore::new(LoginConfig {
         client_id: "hfs-web".to_string(),
         client_secret: None,
@@ -56,7 +61,7 @@ fn app() -> (Router, Arc<SessionStore>) {
         authorization_endpoint: "https://idp.example.com/auth".to_string(),
         token_endpoint: "https://idp.example.com/token".to_string(),
         end_session_endpoint: None,
-        cookie_secure: true,
+        cookie_secure,
     }));
     helios_ui::set_interactive_login(helios_ui::LoginRuntime {
         sessions: Arc::clone(&sessions),
@@ -115,10 +120,18 @@ fn last_seen(sessions: &SessionStore) -> Instant {
         .last_seen
 }
 
-/// `GET path` with the session cookie and the given extra headers.
-async fn signed_in_get(app: &Router, path: &str, extra: &[(&str, &str)]) -> StatusCode {
-    let mut request =
-        Request::get(path).header(header::COOKIE, format!("hfs_session={SESSION_ID}"));
+/// `GET path` with the session cookie, under the name `sessions` issues it
+/// (#3338), and the given extra headers.
+async fn signed_in_get(
+    app: &Router,
+    sessions: &SessionStore,
+    path: &str,
+    extra: &[(&str, &str)],
+) -> StatusCode {
+    let mut request = Request::get(path).header(
+        header::COOKIE,
+        format!("{}={SESSION_ID}", sessions.config().session_cookie()),
+    );
     for (name, value) in extra {
         request = request.header(*name, *value);
     }
@@ -138,6 +151,7 @@ async fn a_sub_resource_read_from_a_sibling_site_is_refused_and_leaves_the_sessi
     for mode in ["no-cors", "cors"] {
         let status = signed_in_get(
             &app,
+            &sessions,
             "/ui/status",
             &[("sec-fetch-site", "same-site"), ("sec-fetch-mode", mode)],
         )
@@ -159,6 +173,7 @@ async fn a_read_naming_another_origin_is_refused() {
 
     let status = signed_in_get(
         &app,
+        &sessions,
         "/ui/status",
         &[
             ("origin", "http://sibling.localhost:8080"),
@@ -178,6 +193,7 @@ async fn a_navigation_from_a_sibling_site_still_opens_the_page() {
 
     let status = signed_in_get(
         &app,
+        &sessions,
         "/ui/status",
         &[
             ("sec-fetch-site", "same-site"),
@@ -196,6 +212,7 @@ async fn the_pages_own_reads_are_untouched() {
 
     let same_origin = signed_in_get(
         &app,
+        &sessions,
         "/ui/status",
         &[
             ("sec-fetch-site", "same-origin"),
@@ -204,7 +221,7 @@ async fn the_pages_own_reads_are_untouched() {
     )
     .await;
     assert_eq!(same_origin, StatusCode::OK);
-    let no_browser_headers = signed_in_get(&app, "/ui/status", &[]).await;
+    let no_browser_headers = signed_in_get(&app, &sessions, "/ui/status", &[]).await;
     assert_eq!(no_browser_headers, StatusCode::OK);
 }
 
@@ -216,6 +233,7 @@ async fn an_asset_requested_by_a_sibling_site_is_not_refused() {
 
     let status = signed_in_get(
         &app,
+        &sessions,
         "/ui/assets/app.css",
         &[
             ("sec-fetch-site", "same-site"),
@@ -224,6 +242,41 @@ async fn an_asset_requested_by_a_sibling_site_is_not_refused() {
     )
     .await;
     assert_ne!(status, StatusCode::FORBIDDEN);
+}
+
+/// With `HFS_UI_LOGIN_COOKIE_SECURE=false` the session cookie is plain
+/// `hfs_session`; the same rule applies to it.
+#[tokio::test]
+async fn the_rule_follows_the_cookie_name_of_a_store_that_is_not_secure() {
+    let _serial = SERIAL.lock().await;
+    let (app, sessions) = app_with_cookie_secure(false);
+    let seeded = seed_session(&sessions);
+    assert_eq!(sessions.config().session_cookie(), "hfs_session");
+
+    let sibling_read = signed_in_get(
+        &app,
+        &sessions,
+        "/ui/status",
+        &[
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-mode", "no-cors"),
+        ],
+    )
+    .await;
+    assert_eq!(sibling_read, StatusCode::FORBIDDEN);
+    assert_eq!(last_seen(&sessions), seeded);
+
+    let own_read = signed_in_get(
+        &app,
+        &sessions,
+        "/ui/status",
+        &[
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-mode", "cors"),
+        ],
+    )
+    .await;
+    assert_eq!(own_read, StatusCode::OK);
 }
 
 /// Without the session cookie there is nothing to ride: the request is

@@ -119,7 +119,7 @@ async fn a_session_cookie_alone_authenticates_as_the_session_user() {
         .get("/Patient")
         .add_header(
             COOKIE,
-            HeaderValue::from_str(&format!("hfs_lang=es; hfs_session={id}")).unwrap(),
+            HeaderValue::from_str(&format!("hfs_lang=es; __Host-hfs_session={id}")).unwrap(),
         )
         .await;
     response.assert_status(StatusCode::OK);
@@ -138,7 +138,49 @@ async fn an_unknown_session_cookie_is_unauthorized() {
     let (store, _) = store_with_session();
     let response = server(Some(store))
         .get("/Patient")
-        .add_header(COOKIE, HeaderValue::from_static("hfs_session=nope"))
+        .add_header(COOKIE, HeaderValue::from_static("__Host-hfs_session=nope"))
+        .await;
+    response.assert_status(StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_unprefixed_cookie_name_is_not_a_session_when_the_cookie_is_secure() {
+    let (store, id) = store_with_session();
+    let response = server(Some(store))
+        .get("/Patient")
+        .add_header(
+            COOKIE,
+            HeaderValue::from_str(&format!("hfs_session={id}")).unwrap(),
+        )
+        .await;
+    response.assert_status(StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_unprefixed_cookie_beside_the_real_one_does_not_displace_it() {
+    let (store, id) = store_with_session();
+    let response = server(Some(store))
+        .get("/Patient")
+        .add_header(
+            COOKIE,
+            HeaderValue::from_str(&format!("hfs_session=planted; __Host-hfs_session={id}"))
+                .unwrap(),
+        )
+        .await;
+    response.assert_status(StatusCode::OK);
+    assert_eq!(response.text(), "demo-sub");
+}
+
+#[tokio::test]
+async fn two_session_cookies_are_treated_as_none() {
+    let (store, id) = store_with_session();
+    let response = server(Some(store))
+        .get("/Patient")
+        .add_header(
+            COOKIE,
+            HeaderValue::from_str(&format!("__Host-hfs_session={id}; __Host-hfs_session={id}"))
+                .unwrap(),
+        )
         .await;
     response.assert_status(StatusCode::UNAUTHORIZED);
 }
@@ -150,7 +192,7 @@ async fn a_cross_site_request_never_rides_the_session_cookie() {
         .get("/Patient")
         .add_header(
             COOKIE,
-            HeaderValue::from_str(&format!("hfs_session={id}")).unwrap(),
+            HeaderValue::from_str(&format!("__Host-hfs_session={id}")).unwrap(),
         )
         .add_header(SEC_FETCH_SITE, HeaderValue::from_static("cross-site"))
         .await;
@@ -163,7 +205,7 @@ async fn a_cross_site_request_never_rides_the_session_cookie() {
 async fn a_write_from_a_sibling_site_never_rides_the_session_cookie() {
     let (store, id) = store_with_session();
     let server = server(Some(store));
-    let cookie = HeaderValue::from_str(&format!("hfs_session={id}")).unwrap();
+    let cookie = HeaderValue::from_str(&format!("__Host-hfs_session={id}")).unwrap();
 
     server
         .post("/Patient")
@@ -201,7 +243,7 @@ async fn a_write_from_a_sibling_site_never_rides_the_session_cookie() {
 async fn a_write_from_the_public_origin_rides_the_cookie_behind_a_host_rewriting_proxy() {
     let (store, id) = store_with_session();
     let server = server(Some(store));
-    let cookie = HeaderValue::from_str(&format!("hfs_session={id}")).unwrap();
+    let cookie = HeaderValue::from_str(&format!("__Host-hfs_session={id}")).unwrap();
     let post = |origin: &'static str| {
         server
             .post("/Patient")
@@ -231,7 +273,7 @@ async fn an_explicit_bearer_wins_over_the_session_cookie() {
         .get("/Patient")
         .add_header(
             COOKIE,
-            HeaderValue::from_str(&format!("hfs_session={id}")).unwrap(),
+            HeaderValue::from_str(&format!("__Host-hfs_session={id}")).unwrap(),
         )
         .add_header(
             axum::http::header::AUTHORIZATION,
@@ -250,7 +292,7 @@ async fn without_a_session_store_the_cookie_is_ignored() {
         .get("/Patient")
         .add_header(
             COOKIE,
-            HeaderValue::from_str(&format!("hfs_session={id}")).unwrap(),
+            HeaderValue::from_str(&format!("__Host-hfs_session={id}")).unwrap(),
         )
         .await;
     response.assert_status(StatusCode::UNAUTHORIZED);

@@ -5,7 +5,9 @@
 use crate::evaluator::EvaluationContext;
 use crate::fhir_type_hierarchy::{capitalize_first_letter, is_fhir_primitive_type};
 use crate::parser::TypeSpecifier;
-use helios_fhir::{FhirComplexTypeProvider, FhirResourceTypeProvider, FhirVersion};
+use helios_fhir::{
+    FhirComplexTypeProvider, FhirPrimitiveTypeProvider, FhirResourceTypeProvider, FhirVersion,
+};
 use helios_fhirpath_support::{EvaluationError, EvaluationResult};
 
 /// Handles type operations for FHIR resources, supporting is/as operators.
@@ -63,6 +65,171 @@ pub fn is_complex_type_for_version(type_name: &str, fhir_version: &FhirVersion) 
     }
 }
 
+/// The model (namespace) a type belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypeModel {
+    Fhir,
+    System,
+}
+
+/// What a type specifier names, once its name has been looked up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedTypeName {
+    /// A type that the model has. The name is spelled as the model spells it.
+    Known(TypeModel),
+    /// No model has a type of this name. Type names are case sensitive, so
+    /// `FHIR.String` and `patient` are unknown.
+    Unknown {
+        name: String,
+        /// The name is a type's name in another case (`patient`), not a name
+        /// that nothing has (`Bogus`).
+        differs_in_case_only: bool,
+    },
+    /// A namespace other than `FHIR` and `System`. It is left to the
+    /// per-operation code.
+    Unchecked,
+}
+
+/// The types of the System model.
+const SYSTEM_TYPE_NAMES: [&str; 11] = [
+    "Any",
+    "Boolean",
+    "String",
+    "Integer",
+    "Long",
+    "Integer64",
+    "Decimal",
+    "Date",
+    "DateTime",
+    "Time",
+    "Quantity",
+];
+
+/// Returns `true` if the FHIR model of `fhir_version` has a type spelled
+/// exactly `name`.
+fn is_fhir_type_name(name: &str, fhir_version: &FhirVersion) -> bool {
+    if is_abstract_resource_base(name) {
+        return true;
+    }
+    macro_rules! version_has {
+        ($module:ident) => {
+            helios_fhir::$module::PrimitiveTypes::get_primitive_type_names().contains(&name)
+                || helios_fhir::$module::ComplexTypes::get_complex_type_names().contains(&name)
+                || helios_fhir::$module::Resource::get_resource_type_names().contains(&name)
+        };
+    }
+    match fhir_version {
+        #[cfg(feature = "R4")]
+        FhirVersion::R4 => version_has!(r4),
+        #[cfg(feature = "R4B")]
+        FhirVersion::R4B => version_has!(r4b),
+        #[cfg(feature = "R5")]
+        FhirVersion::R5 => version_has!(r5),
+        #[cfg(feature = "R6")]
+        FhirVersion::R6 => version_has!(r6),
+        #[allow(unreachable_patterns)]
+        _ => false, // For versions not enabled by feature flags
+    }
+}
+
+/// Looks up the type a type specifier names.
+///
+/// A qualified name (`FHIR.string`, `System.String`) names a type of its
+/// model. An unqualified name is a FHIR type if there is one of that name,
+/// otherwise a System type. Names are compared case sensitively: `string` is
+/// `FHIR.string`, `String` is `System.String`, and `FHIR.String` is unknown.
+pub(crate) fn resolve_type_name(
+    type_spec: &TypeSpecifier,
+    context: &EvaluationContext,
+) -> ResolvedTypeName {
+    let (namespace, name) = match type_spec {
+        TypeSpecifier::QualifiedIdentifier(ns, Some(name)) => {
+            (Some(clean_identifier(ns)), clean_identifier(name))
+        }
+        TypeSpecifier::QualifiedIdentifier(name, None) => {
+            let name = clean_identifier(name);
+            match name.split_once('.') {
+                Some((ns, rest)) => (Some(ns.to_string()), clean_identifier(rest)),
+                None => (None, name),
+            }
+        }
+    };
+
+    let is_fhir = || is_fhir_type_name(&name, &context.fhir_version);
+    let is_system = || SYSTEM_TYPE_NAMES.contains(&name.as_str());
+    let model = match namespace.as_deref() {
+        Some(ns) if ns.eq_ignore_ascii_case("FHIR") => is_fhir().then_some(TypeModel::Fhir),
+        Some(ns) if ns.eq_ignore_ascii_case("System") => is_system().then_some(TypeModel::System),
+        Some(_) => return ResolvedTypeName::Unchecked,
+        None if is_fhir() => Some(TypeModel::Fhir),
+        None => is_system().then_some(TypeModel::System),
+    };
+    match model {
+        Some(model) => ResolvedTypeName::Known(model),
+        None => ResolvedTypeName::Unknown {
+            differs_in_case_only: is_fhir_primitive_type(&name)
+                || is_resource_type_for_version(&name, &context.fhir_version)
+                || is_complex_type_for_version(&name, &context.fhir_version)
+                || ABSTRACT_RESOURCE_BASES
+                    .iter()
+                    .chain(SYSTEM_TYPE_NAMES.iter())
+                    .any(|known| known.eq_ignore_ascii_case(&name)),
+            name: match namespace {
+                Some(ns) => format!("{}.{}", ns, name),
+                None => name,
+            },
+        },
+    }
+}
+
+/// The error for a type specifier that names no type.
+pub(crate) fn unknown_type_error(name: &str) -> EvaluationError {
+    EvaluationError::InvalidTypeSpecifier(format!("The type '{}' is unknown", name))
+}
+
+/// The model of a value's type, when the value says which it is.
+///
+/// A primitive that carries no type information is a System value (a literal,
+/// or the result of a function). An object with neither type information nor a
+/// `resourceType` gives `None`.
+pub(crate) fn value_type_model(value: &EvaluationResult) -> Option<TypeModel> {
+    let from_info = |type_info: &Option<helios_fhirpath_support::TypeInfoResult>,
+                     default: Option<TypeModel>| match type_info {
+        Some(info) if info.namespace == "FHIR" => Some(TypeModel::Fhir),
+        Some(info) if info.namespace == "System" => Some(TypeModel::System),
+        Some(_) => None,
+        None => default,
+    };
+    match value {
+        EvaluationResult::Boolean(_, type_info, _)
+        | EvaluationResult::Integer(_, type_info, _)
+        | EvaluationResult::Integer64(_, type_info, _)
+        | EvaluationResult::Decimal(_, type_info, _)
+        | EvaluationResult::OutOfRangeDecimal(_, type_info, _)
+        | EvaluationResult::String(_, type_info, _)
+        | EvaluationResult::Date(_, type_info, _)
+        | EvaluationResult::DateTime(_, type_info, _)
+        | EvaluationResult::Time(_, type_info, _)
+        | EvaluationResult::Quantity(_, _, type_info, _) => {
+            from_info(type_info, Some(TypeModel::System))
+        }
+        EvaluationResult::Object { map, type_info } => from_info(
+            type_info,
+            map.contains_key("resourceType").then_some(TypeModel::Fhir),
+        ),
+        EvaluationResult::Collection { .. } | EvaluationResult::Empty => None,
+    }
+}
+
+/// Returns `true` if `value` is known to be of the other model than the one
+/// `resolved` names, so that it cannot be of that type.
+pub(crate) fn is_of_other_model(value: &EvaluationResult, resolved: &ResolvedTypeName) -> bool {
+    match (resolved, value_type_model(value)) {
+        (ResolvedTypeName::Known(target), Some(model)) => *target != model,
+        _ => false,
+    }
+}
+
 /// Determines if a value is of a specified FHIR or System type (context-aware version)
 ///
 /// # Arguments
@@ -79,6 +246,15 @@ pub fn is_of_type_with_context(
     type_spec: &TypeSpecifier,
     context: &EvaluationContext,
 ) -> Result<bool, EvaluationError> {
+    // A FHIR value is not of a System type, nor a System value of a FHIR
+    // type, and a name that no model has is an error.
+    let resolved = resolve_type_name(type_spec, context);
+    if let ResolvedTypeName::Unknown { name, .. } = &resolved {
+        return Err(unknown_type_error(name));
+    }
+    if is_of_other_model(value, &resolved) {
+        return Ok(false);
+    }
     let (target_namespace, target_type) =
         extract_namespace_and_type_with_context(type_spec, context)?;
     match value {
