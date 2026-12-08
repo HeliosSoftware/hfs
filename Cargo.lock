@@ -3328,7 +3328,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "helios-audit"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3348,7 +3348,7 @@ dependencies = [
 
 [[package]]
 name = "helios-auth"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3370,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "helios-cds-hooks"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "helios-fhir"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "chrono",
  "clap",
@@ -3401,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "helios-fhir-gen"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "chrono",
  "clap",
@@ -3414,7 +3414,7 @@ dependencies = [
 
 [[package]]
 name = "helios-fhir-macro"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -3424,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "helios-fhir-validator"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "async-trait",
  "clap",
@@ -3440,7 +3440,7 @@ dependencies = [
 
 [[package]]
 name = "helios-fhirpath"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "axum",
  "axum-test",
@@ -3479,14 +3479,14 @@ dependencies = [
 
 [[package]]
 name = "helios-fhirpath-support"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "rust_decimal",
 ]
 
 [[package]]
 name = "helios-hfs"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3519,7 +3519,7 @@ dependencies = [
 
 [[package]]
 name = "helios-hts"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3537,6 +3537,7 @@ dependencies = [
  "helios-hts-ui",
  "helios-observability",
  "helios-persistence",
+ "indexmap 2.14.2",
  "octofhir-ucum",
  "r2d2",
  "r2d2_sqlite",
@@ -3564,7 +3565,7 @@ dependencies = [
 
 [[package]]
 name = "helios-hts-ui"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "askama",
  "async-trait",
@@ -3591,7 +3592,7 @@ dependencies = [
 
 [[package]]
 name = "helios-observability"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "async-trait",
  "axum",
@@ -3611,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "helios-persistence"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3676,7 +3677,7 @@ dependencies = [
 
 [[package]]
 name = "helios-rest"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -3747,7 +3748,7 @@ dependencies = [
 
 [[package]]
 name = "helios-serde"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "helios-fhir",
  "helios-fhir-macro",
@@ -3763,7 +3764,7 @@ dependencies = [
 
 [[package]]
 name = "helios-serde-support"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "erased-serde",
  "serde",
@@ -3772,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "helios-sof"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3817,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "helios-subscriptions"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3841,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "helios-ui"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "askama",
  "async-stream",
@@ -3886,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "helios-ui-chrome"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "askama",
  "fluent-bundle",
@@ -6313,7 +6314,7 @@ dependencies = [
 
 [[package]]
 name = "pysof"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "chrono",
  "csv",
@@ -7282,15 +7283,17 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.144"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56177480b00303e689183f110b4e727bb4211d692c62d4fcd16d02be93077d40"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.2",
  "itoa",
  "memchr",
- "ryu",
+ "serde",
  "serde_core",
+ "zmij",
 ]
 
 [[package]]
