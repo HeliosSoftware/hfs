@@ -1448,11 +1448,16 @@ async fn execute_plan_native(
                     },
                     None => (view.clone(), declared),
                 };
-                // In non-peek full mode, push selective clinical code equalities
-                // (`code` / `vaccineCode`) from a single-table SQL WHERE into
-                // the leaf ViewDefinition so the native runner can apply its
+                // In non-peek, bounded-materialization full mode (skipping
+                // `$sql-export` jobs where `bound_materialization` is false),
+                // push selective clinical code equalities (`code` /
+                // `vaccineCode`) from a single-table SQL WHERE into the leaf
+                // ViewDefinition so the native runner can apply its
                 // `search_index` prefilter while keeping the full SQL WHERE.
-                let pushed = (!limits.peek && leaf_slice.is_none() && subject_only)
+                let pushed = (!limits.peek
+                    && limits.bound_materialization
+                    && leaf_slice.is_none()
+                    && subject_only)
                     .then(|| labels_by_target.get(internal_name))
                     .flatten()
                     .and_then(|labels| match labels.as_slice() {

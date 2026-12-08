@@ -42,24 +42,27 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 ///
 /// `None` is returned when:
 ///
-/// - the SQL cannot be tokenized (the SQL engine reports that error itself);
+/// - the SQL cannot be tokenized or parsed as a single query (the SQL engine
+///   reports that error itself);
 /// - it uses `NATURAL JOIN`, which joins on every column name two tables
 ///   share;
+/// - it binds positional column aliases (`FROM t AS p(a, b)`) on an external
+///   dependency table, which depend on column order;
+/// - it contains a bare identifier matching an external dependency relation's
+///   exposed name or alias (e.g., PostgreSQL whole-row references like
+///   `row_to_json(o)`, `to_jsonb(o)`, `o::text`, `ROW(o)`, or `SELECT o`);
 /// - it selects a wildcard (`*` or `t.*`) that cannot be proven to expand only
 ///   closed CTEs or closed derived subqueries (queries whose own column lists
-///   do not expand any external dependency table with a wildcard). A `*` after
-///   `(` is an aggregate argument (`count(*)`) and any other `*` is a
-///   multiplication; neither reads a column list.
+///   do not expand any external dependency table with a wildcard). `COUNT(*)`
+///   is allowed and ordinary multiplication is not a wildcard.
 ///
-/// Uses the same [`SQLiteDialect`] the SQL engine itself speaks, falling back
-/// to [`PostgreSqlDialect`] only for wildcard closure parsing when the SQL
-/// uses PostgreSQL-specific syntax (e.g. `TIMESTAMPTZ`, `EXTRACT`).
+/// Uses [`SQLiteDialect`] first, falling back to [`PostgreSqlDialect`] when
+/// the SQL uses PostgreSQL-specific syntax (e.g. `TIMESTAMPTZ`, `EXTRACT`,
+/// `DISTINCT ON`).
 pub fn referenced_identifiers(sql: &str) -> Option<HashSet<String>> {
     let dialect = SQLiteDialect {};
     let tokens = Tokenizer::new(&dialect, sql).tokenize().ok()?;
     let mut identifiers = HashSet::new();
-    let mut previous: Option<&Token> = None;
-    let mut has_wildcard = false;
     for token in &tokens {
         match token {
             Token::Whitespace(_) => continue,
@@ -78,21 +81,20 @@ pub fn referenced_identifiers(sql: &str) -> Option<HashSet<String>> {
             | Token::UnicodeStringLiteral(text) => {
                 identifiers.insert(text.to_lowercase());
             }
-            Token::Mul if is_wildcard_position(previous) => has_wildcard = true,
             _ => {}
         }
-        previous = Some(token);
     }
-    if has_wildcard && !wildcards_are_closed_over_ctes(sql) {
+    if !sql_is_projection_safe(sql) {
         return None;
     }
     Some(identifiers)
 }
 
-/// Returns `true` when `sql` parses as a single query and every `*` / `q.*`
-/// wildcard in it expands only CTEs or derived subqueries whose own column
-/// lists are closed (never expanding any external table via a wildcard).
-fn wildcards_are_closed_over_ctes(sql: &str) -> bool {
+/// Returns `true` when `sql` parses as a single query and every wildcard,
+/// positional column alias, and whole-row reference is closed over CTEs or
+/// derived subqueries (never depending on unreferenced columns or column
+/// positions of any external dependency table).
+fn sql_is_projection_safe(sql: &str) -> bool {
     let parsed = Parser::parse_sql(&SQLiteDialect {}, sql)
         .or_else(|_| Parser::parse_sql(&PostgreSqlDialect {}, sql));
     let Ok(statements) = parsed else {
@@ -101,28 +103,38 @@ fn wildcards_are_closed_over_ctes(sql: &str) -> bool {
     let [Statement::Query(query)] = statements.as_slice() else {
         return false;
     };
-    query_wildcards_closed(query, &HashSet::new())
+    query_is_projection_safe(query, &HashSet::new(), &HashSet::new())
 }
 
-fn query_wildcards_closed(query: &Query, outer_closed: &HashSet<String>) -> bool {
+fn query_is_projection_safe(
+    query: &Query,
+    outer_closed: &HashSet<String>,
+    outer_external: &HashSet<String>,
+) -> bool {
     let mut local_closed = outer_closed.clone();
     if let Some(with) = &query.with {
         if with.recursive {
             return false;
         }
         for cte in &with.cte_tables {
-            if !query_wildcards_closed(&cte.query, &local_closed) {
+            if !query_is_projection_safe(&cte.query, &local_closed, outer_external) {
                 return false;
             }
             local_closed.insert(normalized_ident(&cte.alias.name));
         }
     }
-    if !set_expr_wildcards_closed(&query.body, &local_closed) {
+    let mut query_external = outer_external.clone();
+    if !set_expr_is_projection_safe(
+        &query.body,
+        &local_closed,
+        outer_external,
+        &mut query_external,
+    ) {
         return false;
     }
-    // Check any subqueries or expression-position wildcards inside ORDER BY /
-    // LIMIT / LIMIT BY / OFFSET / FETCH expressions.
-    let mut visitor = NestedQueryChecker::new(&local_closed);
+    // Check any subqueries, expression-position wildcards, or whole-row refs
+    // inside ORDER BY / LIMIT / LIMIT BY / OFFSET / FETCH expressions.
+    let mut visitor = NestedQueryChecker::new(&local_closed, &query_external);
     if let Some(order_by) = &query.order_by
         && order_by.visit(&mut visitor).is_break()
     {
@@ -149,15 +161,25 @@ fn query_wildcards_closed(query: &Query, outer_closed: &HashSet<String>) -> bool
     true
 }
 
-fn set_expr_wildcards_closed(body: &SetExpr, closed: &HashSet<String>) -> bool {
+fn set_expr_is_projection_safe(
+    body: &SetExpr,
+    closed: &HashSet<String>,
+    outer_external: &HashSet<String>,
+    exposed_external: &mut HashSet<String>,
+) -> bool {
     match body {
-        SetExpr::Select(select) => select_wildcards_closed(select, closed),
-        SetExpr::Query(inner) => query_wildcards_closed(inner, closed),
+        SetExpr::Select(select) => {
+            select_is_projection_safe(select, closed, outer_external, exposed_external)
+        }
+        SetExpr::Query(inner) => query_is_projection_safe(inner, closed, outer_external),
         SetExpr::SetOperation { left, right, .. } => {
-            set_expr_wildcards_closed(left, closed) && set_expr_wildcards_closed(right, closed)
+            let mut left_ext = outer_external.clone();
+            let mut right_ext = outer_external.clone();
+            set_expr_is_projection_safe(left, closed, outer_external, &mut left_ext)
+                && set_expr_is_projection_safe(right, closed, outer_external, &mut right_ext)
         }
         SetExpr::Values(values) => {
-            let mut visitor = NestedQueryChecker::new(closed);
+            let mut visitor = NestedQueryChecker::new(closed, outer_external);
             values.visit(&mut visitor).is_continue()
         }
         _ => false,
@@ -169,12 +191,14 @@ struct FromSource {
     is_closed: bool,
 }
 
-fn collect_from_sources(
-    twj: &TableWithJoins,
+fn collect_from_sources<'a>(
+    twj: &'a TableWithJoins,
     closed: &HashSet<String>,
+    outer_external: &HashSet<String>,
     out: &mut Vec<FromSource>,
+    on_exprs: &mut Vec<&'a Expr>,
 ) -> bool {
-    if !collect_table_factor(&twj.relation, closed, out) {
+    if !collect_table_factor(&twj.relation, closed, outer_external, out, on_exprs) {
         return false;
     }
     for join in &twj.joins {
@@ -195,26 +219,23 @@ fn collect_from_sources(
         if let Some(c) = constraint {
             match c {
                 JoinConstraint::Natural => return false,
-                JoinConstraint::On(expr) => {
-                    let mut visitor = NestedQueryChecker::new(closed);
-                    if expr.visit(&mut visitor).is_break() {
-                        return false;
-                    }
-                }
+                JoinConstraint::On(expr) => on_exprs.push(expr),
                 JoinConstraint::Using(_) | JoinConstraint::None => {}
             }
         }
-        if !collect_table_factor(&join.relation, closed, out) {
+        if !collect_table_factor(&join.relation, closed, outer_external, out, on_exprs) {
             return false;
         }
     }
     true
 }
 
-fn collect_table_factor(
-    factor: &TableFactor,
+fn collect_table_factor<'a>(
+    factor: &'a TableFactor,
     closed: &HashSet<String>,
+    outer_external: &HashSet<String>,
     out: &mut Vec<FromSource>,
+    on_exprs: &mut Vec<&'a Expr>,
 ) -> bool {
     match factor {
         TableFactor::Table {
@@ -230,7 +251,7 @@ fn collect_table_factor(
             let exposed_name = alias
                 .as_ref()
                 .map(|a| normalized_ident(&a.name))
-                .or_else(|| single_ident_normalized(name));
+                .or_else(|| last_ident_normalized(name));
             out.push(FromSource {
                 exposed_name,
                 is_closed,
@@ -243,7 +264,7 @@ fn collect_table_factor(
             alias,
             ..
         } => {
-            if !query_wildcards_closed(subquery, closed) {
+            if !query_is_projection_safe(subquery, closed, outer_external) {
                 return false;
             }
             out.push(FromSource {
@@ -255,7 +276,7 @@ fn collect_table_factor(
         TableFactor::NestedJoin {
             table_with_joins,
             alias: None,
-        } => collect_from_sources(table_with_joins, closed, out),
+        } => collect_from_sources(table_with_joins, closed, outer_external, out, on_exprs),
         _ => false,
     }
 }
@@ -279,10 +300,35 @@ fn single_ident_normalized(name: &ObjectName) -> Option<String> {
     }
 }
 
-fn select_wildcards_closed(select: &Select, closed: &HashSet<String>) -> bool {
+fn last_ident_normalized(name: &ObjectName) -> Option<String> {
+    name.0.last().map(normalized_ident)
+}
+
+fn select_is_projection_safe(
+    select: &Select,
+    closed: &HashSet<String>,
+    outer_external: &HashSet<String>,
+    exposed_external: &mut HashSet<String>,
+) -> bool {
     let mut sources = Vec::new();
+    let mut on_exprs = Vec::new();
     for twj in &select.from {
-        if !collect_from_sources(twj, closed, &mut sources) {
+        if !collect_from_sources(twj, closed, outer_external, &mut sources, &mut on_exprs) {
+            return false;
+        }
+    }
+    let mut local_external = outer_external.clone();
+    for source in &sources {
+        if !source.is_closed
+            && let Some(name) = &source.exposed_name
+        {
+            local_external.insert(name.to_lowercase());
+            exposed_external.insert(name.to_lowercase());
+        }
+    }
+    for expr in on_exprs {
+        let mut visitor = NestedQueryChecker::new(closed, &local_external);
+        if expr.visit(&mut visitor).is_break() {
             return false;
         }
     }
@@ -311,14 +357,14 @@ fn select_wildcards_closed(select: &Select, closed: &HashSet<String>) -> bool {
                 }
             }
             SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
-                let mut visitor = NestedQueryChecker::new(closed);
+                let mut visitor = NestedQueryChecker::new(closed, &local_external);
                 if expr.visit(&mut visitor).is_break() {
                     return false;
                 }
             }
         }
     }
-    let mut visitor = NestedQueryChecker::new(closed);
+    let mut visitor = NestedQueryChecker::new(closed, &local_external);
     if let Some(distinct) = &select.distinct
         && distinct.visit(&mut visitor).is_break()
     {
@@ -352,18 +398,24 @@ fn select_wildcards_closed(select: &Select, closed: &HashSet<String>) -> bool {
 /// Visits expressions owned by a single `Select` / `Query` clause to ensure:
 /// - any nested subquery (`EXISTS (SELECT * ...)`, `IN (SELECT * ...)`, scalar
 ///   subquery) is checked once with its own CTE scope (avoiding re-visiting
-///   inner subqueries under an outer scope); and
+///   inner subqueries under an outer scope);
 /// - any wildcard inside an expression (`row_to_json(o.*)`, `ROW(o.*)`,
-///   `(o.*)::text`, `concat_ws('|', o.*)`) disables pruning, except `COUNT(*)`.
+///   `(o.*)::text`, `concat_ws('|', o.*)`) disables pruning, except `COUNT(*)`;
+/// - any bare identifier matching an external dependency relation's exposed
+///   name or alias (`row_to_json(o)`, `to_jsonb(o)`, `o::text`, `ROW(o)`,
+///   `SELECT o`) disables pruning, since PostgreSQL resolves it as a whole-row
+///   composite reference whose shape changes if columns are dropped.
 struct NestedQueryChecker<'a> {
     closed: &'a HashSet<String>,
+    external_names: &'a HashSet<String>,
     query_depth: usize,
 }
 
 impl<'a> NestedQueryChecker<'a> {
-    fn new(closed: &'a HashSet<String>) -> Self {
+    fn new(closed: &'a HashSet<String>, external_names: &'a HashSet<String>) -> Self {
         Self {
             closed,
+            external_names,
             query_depth: 0,
         }
     }
@@ -377,7 +429,8 @@ fn function_has_disallowed_wildcard(name: &ObjectName, args: &FunctionArguments)
     let FunctionArguments::List(list) = args else {
         return false;
     };
-    let allow_unqualified_star = is_count_function(name);
+    let allow_unqualified_star =
+        is_count_function(name) && list.args.len() == 1 && list.duplicate_treatment.is_none();
     for arg in &list.args {
         let arg_expr = match arg {
             FunctionArg::Unnamed(e)
@@ -399,7 +452,7 @@ impl Visitor for NestedQueryChecker<'_> {
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         let depth = self.query_depth;
         self.query_depth += 1;
-        if depth == 0 && !query_wildcards_closed(query, self.closed) {
+        if depth == 0 && !query_is_projection_safe(query, self.closed, self.external_names) {
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
@@ -419,25 +472,13 @@ impl Visitor for NestedQueryChecker<'_> {
             Expr::Function(func) if function_has_disallowed_wildcard(&func.name, &func.args) => {
                 ControlFlow::Break(())
             }
+            Expr::Identifier(ident)
+                if self.external_names.contains(&ident.value.to_lowercase()) =>
+            {
+                ControlFlow::Break(())
+            }
             _ => ControlFlow::Continue(()),
         }
-    }
-}
-
-/// True when a `*` that follows `previous` may be a column wildcard (including
-/// `SELECT DISTINCT ON (...) *`, where `*` follows `)`). Ordinary
-/// multiplication `(a + b) * c` is confirmed as non-wildcard by the AST check.
-fn is_wildcard_position(previous: Option<&Token>) -> bool {
-    match previous {
-        None | Some(Token::Comma | Token::Period | Token::RParen) => true,
-        Some(Token::Word(word)) => {
-            word.quote_style.is_none()
-                && matches!(
-                    word.keyword,
-                    Keyword::SELECT | Keyword::DISTINCT | Keyword::ALL
-                )
-        }
-        _ => false,
     }
 }
 
@@ -791,12 +832,46 @@ mod tests {
 
     #[test]
     fn positional_column_alias_on_external_relation_disables_pruning() {
-        assert!(
-            referenced_identifiers(
-                "WITH q AS (SELECT p.key AS gender FROM patients AS p(key)) SELECT * FROM q"
-            )
-            .is_none()
-        );
+        for sql in [
+            "WITH q AS (SELECT p.key AS gender FROM patients AS p(key)) SELECT * FROM q",
+            // Without any wildcard at all:
+            "SELECT p.birthDate FROM patients AS p(birthDate)",
+            "SELECT p.a, p.b FROM patients AS p(a, b)",
+            "SELECT p.k FROM patients p(k) WHERE p.k = 'x'",
+        ] {
+            assert!(
+                referenced_identifiers(sql).is_none(),
+                "positional alias must disable pruning: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_row_references_to_external_tables_disable_pruning() {
+        for sql in [
+            "SELECT row_to_json(o) FROM obs o",
+            "SELECT to_jsonb(o) AS j FROM obs o",
+            "SELECT o::text FROM obs o",
+            "SELECT ROW(o) FROM obs o",
+            "SELECT o FROM obs o",
+            "SELECT row_to_json(obs) FROM obs",
+            "SELECT o.id FROM obs o ORDER BY o::text",
+            "SELECT o.id FROM obs o WHERE (SELECT row_to_json(o)) IS NOT NULL",
+            "SELECT o.id FROM obs o JOIN cond c ON o::text = c::text",
+        ] {
+            assert!(
+                referenced_identifiers(sql).is_none(),
+                "whole-row reference must disable pruning: {sql}"
+            );
+        }
+
+        // Whole-row reference to a closed CTE with explicit columns is safe.
+        let ids = referenced_identifiers(
+            "WITH a AS (SELECT o.id FROM obs o) SELECT row_to_json(a) FROM a",
+        )
+        .expect("whole-row reference on closed CTE does not expand obs");
+        assert!(ids.contains("id"));
+        assert!(!ids.contains("status"));
     }
 
     #[test]
