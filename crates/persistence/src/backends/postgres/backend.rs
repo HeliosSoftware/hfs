@@ -1987,6 +1987,31 @@ impl PostgresBackend {
             resource_type,
             patient_ids,
             cap,
+            false,
+        )
+        .await
+    }
+
+    /// Runs `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` on the production cohort
+    /// compartment ID query with its bound parameters.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn explain_cohort_resource_ids_analyze(
+        &self,
+        fhir_version: FhirVersion,
+        tenant: &crate::tenant::TenantContext,
+        resource_type: &str,
+        patient_ids: &[String],
+        cap: usize,
+    ) -> Result<serde_json::Value, crate::core::sof_runner::SofError> {
+        crate::sof::postgres::explain_cohort_resource_ids(
+            &self.pool,
+            fhir_version,
+            tenant,
+            resource_type,
+            patient_ids,
+            cap,
+            true,
         )
         .await
     }

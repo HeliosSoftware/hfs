@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 use futures::StreamExt;
 use helios_fhir::FhirVersion;
-use helios_persistence::core::ResourceStorage;
 use helios_persistence::core::sof_runner::{
     CohortSource, PageBound, PeekOrder, SofError, SofRunner, ViewFilters, ViewSlice,
 };
@@ -261,11 +260,15 @@ impl PeekRequest {
     }
 
     /// Returns the pre-run peek details to attach to the `$sql-run` `AuditEvent`.
+    ///
+    /// `patients_requested` stays `None` by default; the SQL Query handler sets
+    /// it to the clamped applied `K` only when a server-picked cohort is
+    /// actually applied.
     pub fn audit_details(&self) -> PeekAuditDetails {
         PeekAuditDetails {
             basis_requested: self.mode.as_str(),
             wait_secs: self.effective_wait_secs,
-            patients_requested: self.patients,
+            patients_requested: None,
         }
     }
 }
@@ -568,6 +571,7 @@ impl PeekReceipt {
             PeekBasis::Prefix | PeekBasis::Cohort => PeekFidelity::Subset,
         };
         let complete = basis == PeekBasis::All && stop == StopReason::End;
+        debug_assert!(!complete || fidelity == PeekFidelity::Exact);
         Self {
             complete,
             stop,
@@ -611,6 +615,7 @@ impl PeekReceipt {
             && input.stop == StopReason::End
             && !input.volatile
             && !input.uses_resolve;
+        debug_assert!(!complete || fidelity == PeekFidelity::Exact);
         let joins =
             (basis != PeekBasis::All && input.multi_relation).then_some(PeekJoins::Unaligned);
         Self {
@@ -630,16 +635,29 @@ impl PeekReceipt {
 
     /// Computes the receipt for a SQL Query / SQL View Library cohort peek:
     /// - `basis=cohort`, `patients=K'`, `Preference-Applied: peek=cohort`.
-    /// - `fidelity=subset` iff `monotone`, `!volatile`, `!uses_resolve`,
-    ///   `!any_leaf_capped`, and not an embedded `SqlView` under a partial slice;
-    ///   otherwise `estimate`. Never `exact`.
-    /// - `joins=unaligned` iff `multi_relation` and (`any_leaf_capped` or
-    ///   `has_prefix_non_compartment`).
     /// - `complete=?1` iff `caller_picked`, `!cohort_truncated`,
     ///   `!any_leaf_capped`, `!volatile`, `!uses_resolve`, and `stop == End`.
+    /// - `fidelity=exact` iff the full caller cohort ran without truncation or
+    ///   leaf capping (`!partial_slice`), `stop ∈ {End, Rows}`, `!volatile`,
+    ///   and `!uses_resolve` (preserving the invariant `complete=?1 ⇒
+    ///   fidelity=exact` for every basis); else `subset` iff `monotone`,
+    ///   `!volatile`, `!uses_resolve`, `!any_leaf_capped`, and not an embedded
+    ///   `SqlView` under a partial slice; otherwise `estimate`.
+    /// - `joins=unaligned` iff `multi_relation` and (`any_leaf_capped` or
+    ///   `has_prefix_non_compartment`).
     pub fn compute_cohort(input: CohortReceiptInput) -> Self {
         let partial_slice = !input.caller_picked || input.cohort_truncated || input.any_leaf_capped;
-        let fidelity = if input.monotone
+        let complete = !partial_slice
+            && !input.volatile
+            && !input.uses_resolve
+            && input.stop == StopReason::End;
+        let fidelity = if !partial_slice
+            && matches!(input.stop, StopReason::End | StopReason::Rows)
+            && !input.volatile
+            && !input.uses_resolve
+        {
+            PeekFidelity::Exact
+        } else if input.monotone
             && !input.volatile
             && !input.uses_resolve
             && !input.any_leaf_capped
@@ -649,12 +667,7 @@ impl PeekReceipt {
         } else {
             PeekFidelity::Estimate
         };
-        let complete = input.caller_picked
-            && !input.cohort_truncated
-            && !input.any_leaf_capped
-            && !input.volatile
-            && !input.uses_resolve
-            && input.stop == StopReason::End;
+        debug_assert!(!complete || fidelity == PeekFidelity::Exact);
         let joins = (input.multi_relation
             && (input.any_leaf_capped || input.has_prefix_non_compartment))
             .then_some(PeekJoins::Unaligned);
@@ -1231,7 +1244,6 @@ fn hit_row_cap(returned_len: usize, limit: usize, config_max_rows: usize) -> boo
 /// Prepared cohort slices and metadata for a single OneShot cohort execution.
 struct PreparedCohort {
     slices: HashMap<String, ViewSlice>,
-    exec_filters: ViewFilters,
     patients: usize,
     caller_picked: bool,
     cohort_truncated: bool,
@@ -1247,13 +1259,12 @@ enum CohortPrep {
     TimedOut,
 }
 
-/// Resolves cohort patient IDs and per-leaf slices (`ViewSlice::Ids` for
+/// Resolves cohort patient references and per-leaf slices (`ViewSlice::Ids` for
 /// Patient / Patient-compartment leaves; prefix `Range` or `Ids([])` for
 /// non-compartment leaves) under `deadline`.
 #[allow(clippy::too_many_arguments)]
 async fn prepare_cohort_slices(
     runner: &Arc<dyn SofRunner>,
-    storage: Option<&dyn ResourceStorage>,
     tenant: &TenantContext,
     base_filters: &ViewFilters,
     leaves: &[LeafDescriptor],
@@ -1263,74 +1274,75 @@ async fn prepare_cohort_slices(
 ) -> Result<CohortPrep, SqlQueryError> {
     let caller_picked = !base_filters.patient.is_empty() || !base_filters.group.is_empty();
 
-    // 1. Determine the patient cohort IDs (bare IDs, sorted bytewise, deduped).
-    let (cohort_ids, cohort_truncated) = if caller_picked {
-        let mut group_docs = Vec::with_capacity(base_filters.group.len());
-        if !base_filters.group.is_empty() {
-            let Some(store) = storage else {
-                return Err(SqlQueryError::Internal(
-                    "storage backend required to resolve caller Group for cohort peek".to_string(),
-                ));
+    // 1. Determine the patient cohort references (sorted bytewise, deduped).
+    // Caller-picked references keep their original `Patient/` structure and are
+    // normalized once via the same rule `runtime.rs` uses (`Patient/` added
+    // only when absent) so `Patient/Patient/p` is never stripped twice.
+    let (cohort_refs, cohort_truncated, first_k_budget_capped) = if caller_picked {
+        let group_docs = if !base_filters.group.is_empty() {
+            let Some(rem) = remaining_until(deadline) else {
+                return Ok(CohortPrep::TimedOut);
             };
-            for g_ref in &base_filters.group {
-                let Some(rem) = remaining_until(deadline) else {
-                    return Ok(CohortPrep::TimedOut);
-                };
-                let id = g_ref.strip_prefix("Group/").unwrap_or(g_ref);
-                match tokio::time::timeout(rem, store.read(tenant, "Group", id)).await {
-                    Ok(Ok(Some(stored))) => {
-                        if base_filters
-                            .fhir_version
-                            .is_none_or(|v| stored.fhir_version() == v)
-                        {
-                            group_docs.push(stored.into_content());
-                        }
-                    }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(err)) => return Err(map_bound_error(SofError::from_storage(err))),
-                    Err(_elapsed) => return Ok(CohortPrep::TimedOut),
-                }
-            }
-        }
-        // Keep `runtime.rs` combination rule: union of resolved Group Patient
-        // members and explicit `patient` references.
-        let mut ids: Vec<String> = Vec::new();
-        if !base_filters.group.is_empty() {
-            for r in
-                helios_sof::resolve_group_members_to_patient_refs(&base_filters.group, &group_docs)
+            let budgeted = runner.with_statement_timeout(rem);
+            let active = budgeted.as_deref().unwrap_or(runner.as_ref());
+            match tokio::time::timeout(
+                rem,
+                active.load_live_groups(tenant, base_filters.fhir_version, &base_filters.group),
+            )
+            .await
             {
-                ids.push(r.strip_prefix("Patient/").unwrap_or(&r).to_string());
+                Ok(Ok(docs)) => docs,
+                Ok(Err(SofError::Timeout(_))) | Err(_) => return Ok(CohortPrep::TimedOut),
+                Ok(Err(e)) => return Err(map_bound_error(e)),
+            }
+        } else {
+            Vec::new()
+        };
+        // Keep `runtime.rs` combination rule: union of live Group Patient
+        // members and explicit `patient` references.
+        let mut refs: Vec<String> = Vec::new();
+        if !base_filters.group.is_empty() {
+            refs.extend(helios_sof::resolve_group_members_to_patient_refs(
+                &base_filters.group,
+                &group_docs,
+            ));
+        }
+        refs.extend(base_filters.patient.iter().cloned());
+        for r in &mut refs {
+            if !r.starts_with("Patient/") {
+                *r = format!("Patient/{r}");
             }
         }
-        for r in &base_filters.patient {
-            ids.push(r.strip_prefix("Patient/").unwrap_or(r).to_string());
-        }
-        ids.sort();
-        ids.dedup();
-        let truncated = ids.len() > cohort.max_patients;
+        refs.sort();
+        refs.dedup();
+        let truncated = refs.len() > cohort.max_patients;
         if truncated {
-            ids.truncate(cohort.max_patients);
+            refs.truncate(cohort.max_patients);
         }
-        (ids, truncated)
+        (refs, truncated, false)
     } else {
         let Some(rem) = remaining_until(deadline) else {
             return Ok(CohortPrep::TimedOut);
         };
         let budgeted = runner.with_statement_timeout(rem);
         let active = budgeted.as_deref().unwrap_or(runner.as_ref());
-        let first_k = match tokio::time::timeout(
+        let (first_k, has_more) = match tokio::time::timeout(
             rem,
             active.cohort_resource_ids(
                 tenant,
                 cohort.fhir_version,
                 "Patient",
-                CohortSource::FirstK(cohort.patients_k),
+                CohortSource::FirstK {
+                    k: cohort.patients_k,
+                    stored_version: base_filters.fhir_version,
+                    since: base_filters.since,
+                },
                 cohort.patients_k,
             ),
         )
         .await
         {
-            Ok(Ok(Some((ids, _has_more)))) => ids,
+            Ok(Ok(Some((ids, has_more)))) => (ids, has_more),
             Ok(Ok(None)) => {
                 return Err(SqlQueryError::Internal(
                     "cohort runner returned None for FirstK(Patient)".to_string(),
@@ -1339,13 +1351,17 @@ async fn prepare_cohort_slices(
             Ok(Err(SofError::Timeout(_))) | Err(_) => return Ok(CohortPrep::TimedOut),
             Ok(Err(e)) => return Err(map_bound_error(e)),
         };
-        (first_k, false)
+        // If the runner reported `capped = true` before reaching `patients_k`
+        // (e.g. MongoDB's 8 MiB BSON `$in` budget), mark the cohort capped so
+        // `stop=scan` is emitted alongside the shrunk `patients=K'`.
+        let budget_capped = has_more && first_k.len() < cohort.patients_k;
+        (first_k, false, budget_capped)
     };
 
-    let patients = cohort_ids.len();
+    let patients = cohort_refs.len();
     let mut slices: HashMap<String, ViewSlice> = HashMap::with_capacity(leaves.len());
     let mut resources = 0usize;
-    let mut any_leaf_capped = false;
+    let mut any_leaf_capped = first_k_budget_capped;
     let mut has_prefix_non_compartment = false;
 
     // Cache per `(resource_type, leaf_cap)` within this request to avoid
@@ -1361,18 +1377,18 @@ async fn prepare_cohort_slices(
             None => config.max_resources,
         };
         if leaf.resource_type == "Patient" {
-            if cohort_ids.is_empty() {
+            if cohort_refs.is_empty() {
                 slices.insert(leaf.internal_name.clone(), ViewSlice::Ids(Arc::from([])));
                 continue;
             }
             if !caller_picked {
                 // Server-picked `FirstK` IDs are already live Patient IDs in
                 // bytewise order; enforce `leaf_cap` without a second query.
-                let capped = cohort_ids.len() > leaf_cap;
+                let capped = cohort_refs.len() > leaf_cap;
                 let kept = if capped {
-                    &cohort_ids[..leaf_cap]
+                    &cohort_refs[..leaf_cap]
                 } else {
-                    &cohort_ids[..]
+                    &cohort_refs[..]
                 };
                 any_leaf_capped |= capped;
                 resources = resources.saturating_add(kept.len());
@@ -1393,7 +1409,7 @@ async fn prepare_cohort_slices(
                             tenant,
                             cohort.fhir_version,
                             "Patient",
-                            CohortSource::Patients(&cohort_ids),
+                            CohortSource::Patients(&cohort_refs),
                             leaf_cap,
                         ),
                     )
@@ -1423,7 +1439,7 @@ async fn prepare_cohort_slices(
         // Non-Patient leaf: check compartment membership.
         let is_compartment = is_patient_compartment_type(cohort.fhir_version, &leaf.resource_type);
         if is_compartment {
-            if cohort_ids.is_empty() {
+            if cohort_refs.is_empty() {
                 slices.insert(leaf.internal_name.clone(), ViewSlice::Ids(Arc::from([])));
                 continue;
             }
@@ -1442,7 +1458,7 @@ async fn prepare_cohort_slices(
                         tenant,
                         cohort.fhir_version,
                         &leaf.resource_type,
-                        CohortSource::Patients(&cohort_ids),
+                        CohortSource::Patients(&cohort_refs),
                         leaf_cap,
                     ),
                 )
@@ -1455,12 +1471,16 @@ async fn prepare_cohort_slices(
                 id_cache.insert(key, fetched.clone());
                 fetched
             };
-            if let Some((ids, capped)) = resolved {
-                any_leaf_capped |= capped;
-                resources = resources.saturating_add(ids.len());
-                slices.insert(leaf.internal_name.clone(), ViewSlice::Ids(ids));
-                continue;
-            }
+            let Some((ids, capped)) = resolved else {
+                return Err(SqlQueryError::Internal(format!(
+                    "cohort runner returned None for Patient-compartment leaf '{}'",
+                    leaf.resource_type
+                )));
+            };
+            any_leaf_capped |= capped;
+            resources = resources.saturating_add(ids.len());
+            slices.insert(leaf.internal_name.clone(), ViewSlice::Ids(ids));
+            continue;
         }
 
         // Non-compartment leaf:
@@ -1510,18 +1530,8 @@ async fn prepare_cohort_slices(
         }
     }
 
-    // On SQLite/PostgreSQL, clear caller `patient`/`group` filters once
-    // resolved into per-leaf `ViewSlice::Ids` so the compiled view SQL uses
-    // the explicit ID slice without re-running correlated `search_index` EXISTS.
-    let mut exec_filters = base_filters.clone();
-    if caller_picked && runner.native_sql_dialect().is_some() {
-        exec_filters.patient.clear();
-        exec_filters.group.clear();
-    }
-
     Ok(CohortPrep::Ready(PreparedCohort {
         slices,
-        exec_filters,
         patients,
         caller_picked,
         cohort_truncated,
@@ -1546,12 +1556,14 @@ pub(crate) async fn run_library_prefix_peek(
     config: LibraryPeekConfig,
     materialized: &AtomicUsize,
 ) -> Result<LibraryPeekOutcome, SqlQueryError> {
+    let dialect = runner.native_sql_dialect().unwrap_or(NativeDialect::Sqlite);
+    let shape = classify_library_plan(plan, subject_sql, dialect);
     run_library_peek(
         runner,
-        None,
         tenant,
         base_filters,
         plan,
+        shape,
         subject_sql,
         subject_bindings,
         config,
@@ -1578,10 +1590,10 @@ pub(crate) async fn run_library_prefix_peek(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_library_peek(
     runner: &Arc<dyn SofRunner>,
-    storage: Option<&dyn ResourceStorage>,
     tenant: &TenantContext,
     base_filters: &ViewFilters,
     plan: &GraphPlan,
+    shape: LibraryPlanShape,
     subject_sql: &str,
     subject_bindings: &[BoundParam],
     config: LibraryPeekConfig,
@@ -1590,8 +1602,6 @@ pub(crate) async fn run_library_peek(
 ) -> Result<LibraryPeekOutcome, SqlQueryError> {
     let budget = Duration::from_secs(config.effective_wait_secs).saturating_sub(FORMAT_RESERVE);
     let deadline = config.entry + budget;
-    let dialect = runner.native_sql_dialect().unwrap_or(NativeDialect::Sqlite);
-    let shape = classify_library_plan(plan, subject_sql, dialect);
 
     let leaves: Vec<LeafDescriptor> = plan
         .nodes
@@ -1753,7 +1763,6 @@ pub(crate) async fn run_library_peek(
 
         match prepare_cohort_slices(
             runner,
-            storage,
             tenant,
             base_filters,
             &leaves,
@@ -1805,7 +1814,13 @@ pub(crate) async fn run_library_peek(
                         column_types: val_column_types,
                         rows: Vec::new(),
                     };
-                    return Ok(finish(empty, leaf_schemas, StopReason::Time, false, 0));
+                    return Ok(finish_cohort(
+                        empty,
+                        leaf_schemas,
+                        StopReason::Time,
+                        prep.any_leaf_capped,
+                        0,
+                    ));
                 };
 
                 let cohort_limits = ExecLimits {
@@ -1818,17 +1833,32 @@ pub(crate) async fn run_library_peek(
                     peek_order,
                 };
 
+                // B14 / B4: When a caller cohort was neither truncated nor
+                // capped on any leaf, execute the ordinary filtered statement
+                // (caller `patient`/`group` filters alone, no `ViewSlice::Ids`)
+                // under the peek deadline, `max_rows`, and canonical wrapper so
+                // the result is the full run itself (`complete=?1, fidelity=exact`).
+                // Otherwise execute the sliced form while keeping `base_filters`
+                // intact so rows whose membership changed between probe and
+                // execution can never appear.
+                let leaf_slices =
+                    if prep.caller_picked && !prep.cohort_truncated && !prep.any_leaf_capped {
+                        LeafSlices::Unbounded
+                    } else {
+                        LeafSlices::Bounded(&prep.slices)
+                    };
+
                 return match tokio::time::timeout(
                     rem,
                     execute_plan_counting(
                         runner,
                         tenant,
-                        &prep.exec_filters,
+                        base_filters,
                         plan,
                         subject_sql,
                         subject_bindings,
                         cohort_limits,
-                        LeafSlices::Bounded(&prep.slices),
+                        leaf_slices,
                         materialized,
                     ),
                 )
@@ -4046,13 +4076,13 @@ mod tests {
             "complete=?0, stop=end, basis=cohort, fidelity=subset, patients=5, rows=12, resources=17, elapsed-ms=42"
         );
 
-        // 2. Caller-picked untruncated uncapped pure cohort with stop=end -> complete=?1, still subset (never exact).
+        // 2. Caller-picked untruncated uncapped pure cohort with stop=end -> complete=?1, fidelity=exact (B14).
         let r2 = PeekReceipt::compute_cohort(CohortReceiptInput {
             caller_picked: true,
             ..base
         });
         assert!(r2.complete);
-        assert_eq!(r2.fidelity, PeekFidelity::Subset);
+        assert_eq!(r2.fidelity, PeekFidelity::Exact);
         assert_eq!(r2.joins, None);
 
         // 3. Caller-picked truncated cohort -> complete=?0.
@@ -4084,7 +4114,7 @@ mod tests {
         });
         assert_eq!(r5.joins, Some(PeekJoins::Unaligned));
 
-        // 6. Volatile or resolve() or non-monotone -> fidelity=estimate, complete=?0.
+        // 6. Volatile or resolve() or non-monotone (partial) -> fidelity=estimate, complete=?0.
         for inp in [
             CohortReceiptInput {
                 caller_picked: true,
@@ -4112,7 +4142,7 @@ mod tests {
             assert!(!r.complete);
         }
 
-        // 7. Caller-picked non-monotone aggregate (untruncated, uncapped, stop=end) -> complete=?1, fidelity=estimate.
+        // 7. Caller-picked non-monotone aggregate (untruncated, uncapped, stop=end) -> complete=?1, fidelity=exact (B14).
         let r7 = PeekReceipt::compute_cohort(CohortReceiptInput {
             caller_picked: true,
             monotone: false,
@@ -4120,6 +4150,201 @@ mod tests {
             ..base
         });
         assert!(r7.complete);
-        assert_eq!(r7.fidelity, PeekFidelity::Estimate);
+        assert_eq!(r7.fidelity, PeekFidelity::Exact);
+    }
+
+    /// B14: Exhaustive check that no receipt builder (`compute`,
+    /// `compute_library`, `compute_cohort`) can ever produce `complete=?1`
+    /// with a fidelity other than `exact`.
+    #[test]
+    fn receipt_invariant_complete_implies_exact_across_all_bases() {
+        let stops = [
+            StopReason::End,
+            StopReason::Rows,
+            StopReason::Scan,
+            StopReason::Time,
+        ];
+        for end_reached in [false, true] {
+            for stop in stops {
+                let r = PeekReceipt::compute(end_reached, stop, 10, 20, 5, 5);
+                if r.complete {
+                    assert_eq!(
+                        r.fidelity,
+                        PeekFidelity::Exact,
+                        "compute violated invariant: {r:?}"
+                    );
+                }
+                let r_res = r.with_resolve_caveat();
+                assert!(!r_res.complete);
+            }
+        }
+        for all_leaves_whole in [false, true] {
+            for stop in stops {
+                for monotone in [false, true] {
+                    for volatile in [false, true] {
+                        for uses_resolve in [false, true] {
+                            for embedded_sql_view in [false, true] {
+                                for multi_relation in [false, true] {
+                                    let r = PeekReceipt::compute_library(LibraryReceiptInput {
+                                        all_leaves_whole,
+                                        stop,
+                                        monotone,
+                                        volatile,
+                                        uses_resolve,
+                                        embedded_sql_view,
+                                        multi_relation,
+                                        applied_mode: AppliedPeekMode::Prefix,
+                                        rows: 10,
+                                        resources: 20,
+                                        elapsed_ms: 5,
+                                        effective_wait_secs: 5,
+                                    });
+                                    if r.complete {
+                                        assert_eq!(
+                                            r.fidelity,
+                                            PeekFidelity::Exact,
+                                            "compute_library violated invariant: {r:?}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for caller_picked in [false, true] {
+            for cohort_truncated in [false, true] {
+                for any_leaf_capped in [false, true] {
+                    for has_prefix_non_compartment in [false, true] {
+                        for stop in stops {
+                            for monotone in [false, true] {
+                                for volatile in [false, true] {
+                                    for uses_resolve in [false, true] {
+                                        for embedded_sql_view in [false, true] {
+                                            for multi_relation in [false, true] {
+                                                let r = PeekReceipt::compute_cohort(
+                                                    CohortReceiptInput {
+                                                        patients: 3,
+                                                        caller_picked,
+                                                        cohort_truncated,
+                                                        any_leaf_capped,
+                                                        has_prefix_non_compartment,
+                                                        stop,
+                                                        monotone,
+                                                        volatile,
+                                                        uses_resolve,
+                                                        embedded_sql_view,
+                                                        multi_relation,
+                                                        rows: 10,
+                                                        resources: 20,
+                                                        elapsed_ms: 5,
+                                                        effective_wait_secs: 5,
+                                                    },
+                                                );
+                                                if r.complete {
+                                                    assert_eq!(
+                                                        r.fidelity,
+                                                        PeekFidelity::Exact,
+                                                        "compute_cohort violated invariant: {r:?}"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// B8: When `cohort_resource_ids` returns `Ok(None)` for a Patient-compartment
+    /// leaf (`Observation`), `prepare_cohort_slices` fails closed with
+    /// `SqlQueryError::Internal` instead of falling back to `Ids([])` or prefix.
+    #[tokio::test]
+    async fn cohort_compartment_leaf_returning_none_fails_closed() {
+        use helios_persistence::core::sof_runner::RowStream;
+        use helios_persistence::tenant::{TenantId, TenantPermissions};
+
+        struct NoneForObsRunner;
+        #[async_trait::async_trait]
+        impl SofRunner for NoneForObsRunner {
+            fn runner_name(&self) -> &'static str {
+                "none-for-obs-mock"
+            }
+            fn supports_slices(&self) -> bool {
+                true
+            }
+            fn supports_cohort(&self) -> bool {
+                true
+            }
+            async fn cohort_resource_ids(
+                &self,
+                _tenant: &TenantContext,
+                _fhir_version: FhirVersion,
+                resource_type: &str,
+                source: CohortSource<'_>,
+                _cap: usize,
+            ) -> Result<Option<(Vec<String>, bool)>, SofError> {
+                match (resource_type, source) {
+                    ("Patient", CohortSource::FirstK { .. }) => {
+                        Ok(Some((vec!["p-1".to_string()], false)))
+                    }
+                    ("Observation", _) => Ok(None),
+                    _ => Ok(Some((Vec::new(), false))),
+                }
+            }
+            async fn run_view(
+                &self,
+                _tenant: &TenantContext,
+                _view_definition: Value,
+                _filters: ViewFilters,
+            ) -> Result<RowStream, SofError> {
+                Ok(Box::pin(futures::stream::empty()))
+            }
+        }
+
+        let runner: Arc<dyn SofRunner> = Arc::new(NoneForObsRunner);
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let leaves = vec![LeafDescriptor {
+            internal_name: "__sof_node_0".to_string(),
+            resource_type: "Observation".to_string(),
+            max_slice_page: None,
+        }];
+        let config = LibraryPeekConfig {
+            limit: 10,
+            config_max_rows: 100,
+            max_source_rows_per_vd: 1000,
+            entry: Instant::now(),
+            effective_wait_secs: 5,
+            max_resources: 100,
+            first_page_size: 16,
+        };
+        let cohort = LibraryCohortConfig {
+            fhir_version: FhirVersion::R4,
+            patients_k: 5,
+            max_patients: 50,
+        };
+        let err = match prepare_cohort_slices(
+            &runner,
+            &tenant,
+            &ViewFilters::default(),
+            &leaves,
+            config,
+            cohort,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("Ok(None) on compartment leaf must fail closed with Internal"),
+        };
+        assert!(
+            matches!(err, SqlQueryError::Internal(_)),
+            "expected SqlQueryError::Internal, got {err:?}"
+        );
     }
 }

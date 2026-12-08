@@ -69,11 +69,18 @@ struct WatchedConnection {
 
 impl WatchedConnection {
     fn new(
-        mut conn: r2d2::PooledConnection<SqliteConnectionManager>,
+        conn: r2d2::PooledConnection<SqliteConnectionManager>,
         abandoned: impl Fn() -> bool + Send + 'static,
         budget: Option<Duration>,
     ) -> Self {
-        let deadline = budget.map(|budget| Instant::now() + budget);
+        Self::with_deadline(conn, abandoned, budget.map(|b| Instant::now() + b))
+    }
+
+    fn with_deadline(
+        mut conn: r2d2::PooledConnection<SqliteConnectionManager>,
+        abandoned: impl Fn() -> bool + Send + 'static,
+        deadline: Option<Instant>,
+    ) -> Self {
         let stop = move || abandoned() || deadline.is_some_and(|at| Instant::now() >= at);
         if let Err(e) = conn.progress_handler(ABANDON_CHECK_OPS, Some(stop)) {
             tracing::warn!(error = %e, "could not watch a SQL-on-FHIR statement for abandonment");
@@ -178,6 +185,25 @@ impl SofRunner for SqliteInDbRunner {
         !self.search_offloaded
     }
 
+    async fn load_live_groups(
+        &self,
+        tenant: &TenantContext,
+        stored_version: Option<FhirVersion>,
+        group_refs: &[String],
+    ) -> Result<Vec<Value>, SofError> {
+        if group_refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        load_group_documents(
+            self.pool.clone(),
+            tenant.tenant_id().to_string(),
+            stored_version.map(|v| v.as_mime_param()),
+            self.statement_timeout,
+            group_refs.to_vec(),
+        )
+        .await
+    }
+
     async fn cohort_resource_ids(
         &self,
         tenant: &TenantContext,
@@ -189,127 +215,63 @@ impl SofRunner for SqliteInDbRunner {
         if !self.supports_cohort() {
             return Ok(None);
         }
-        let budget = self.statement_timeout;
-        if budget.is_some_and(|b| b.is_zero()) {
+        let deadline = self.statement_timeout.map(|b| Instant::now() + b);
+        if deadline.is_some_and(|at| Instant::now() >= at) {
             return Err(SofError::Timeout(
                 "sqlite cohort_resource_ids time budget expired".to_string(),
             ));
         }
 
-        enum QueryPlan {
-            FirstK {
-                limit: usize,
-            },
-            PatientIds {
-                ids_json: String,
-                limit: usize,
-            },
-            Compartment {
-                params_json: String,
-                refs_json: String,
-                limit: usize,
-            },
-        }
-
-        let plan = match source {
-            CohortSource::FirstK(k) => QueryPlan::FirstK { limit: k.min(cap) },
-            CohortSource::Patients(patient_ids) => {
-                if resource_type == "Patient" {
-                    let mut bare: Vec<String> = patient_ids
-                        .iter()
-                        .map(|p| p.strip_prefix("Patient/").unwrap_or(p).to_string())
-                        .collect();
-                    bare.sort();
-                    bare.dedup();
-                    if bare.is_empty() {
-                        return Ok(Some((Vec::new(), false)));
-                    }
-                    let ids_json = serde_json::to_string(&bare).map_err(|e| {
-                        SofError::Backend(format!("encode cohort patient ids: {e}"))
-                    })?;
-                    QueryPlan::PatientIds {
-                        ids_json,
-                        limit: cap,
-                    }
-                } else {
-                    let params =
-                        helios_fhir::compartment_params(fhir_version, "Patient", resource_type);
-                    if params.is_empty() {
-                        return Ok(None);
-                    }
-                    let mut refs: Vec<String> = patient_ids
-                        .iter()
-                        .map(|p| {
-                            let bare = p.strip_prefix("Patient/").unwrap_or(p);
-                            format!("Patient/{bare}")
-                        })
-                        .collect();
-                    refs.sort();
-                    refs.dedup();
-                    if refs.is_empty() {
-                        return Ok(Some((Vec::new(), false)));
-                    }
-                    let params_json = serde_json::to_string(params).map_err(|e| {
-                        SofError::Backend(format!("encode compartment params: {e}"))
-                    })?;
-                    let refs_json = serde_json::to_string(&refs).map_err(|e| {
-                        SofError::Backend(format!("encode cohort patient refs: {e}"))
-                    })?;
-                    QueryPlan::Compartment {
-                        params_json,
-                        refs_json,
-                        limit: cap,
-                    }
-                }
-            }
-        };
-
-        let pool = self.pool.clone();
         let tenant_id = tenant.tenant_id().to_string();
-        let resource_type = resource_type.to_string();
-        tokio::task::spawn_blocking(move || {
-            let conn = pool.get().map_err(|e| {
-                SofError::Storage(format!("failed to acquire SQLite connection: {e}"))
-            })?;
-            let conn = WatchedConnection::new(conn, || false, budget);
-            let mut ids = Vec::new();
-            let limit = match plan {
-                QueryPlan::FirstK { limit } => {
-                    let probe = i64::try_from(limit)
-                        .unwrap_or(i64::MAX - 1)
-                        .min(i64::MAX - 1)
-                        + 1;
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT id FROM resources \
-                             WHERE tenant_id = ?1 \
-                               AND resource_type = ?2 \
-                               AND is_deleted = 0 \
-                             ORDER BY id COLLATE BINARY \
-                             LIMIT ?3",
-                        )
-                        .map_err(|e| conn.statement_error("prepare cohort FirstK SQL", e))?;
-                    let mut rows = stmt
-                        .query(rusqlite::params![tenant_id, resource_type, probe])
-                        .map_err(|e| conn.statement_error("cohort FirstK query failed", e))?;
-                    while let Some(row) = rows
-                        .next()
-                        .map_err(|e| conn.statement_error("cohort FirstK row failed", e))?
-                    {
-                        ids.push(
-                            row.get::<_, String>(0)
-                                .map_err(|e| SofError::Backend(format!("decode cohort id: {e}")))?,
-                        );
+        let (sql, params, limit, context): (String, Vec<SqliteParam>, usize, &'static str) =
+            match source {
+                CohortSource::FirstK {
+                    k,
+                    stored_version,
+                    since,
+                } => {
+                    let limit = k.min(cap);
+                    let probe = probe_limit_i64(limit);
+                    let mut sql = String::from(
+                        "SELECT id FROM resources \
+                         WHERE tenant_id = ?1 \
+                           AND resource_type = ?2 \
+                           AND is_deleted = 0",
+                    );
+                    let mut params = vec![
+                        SqliteParam::Text(tenant_id),
+                        SqliteParam::Text(resource_type.to_string()),
+                    ];
+                    if let Some(version) = stored_version {
+                        params.push(SqliteParam::Text(version.as_mime_param().to_string()));
+                        sql.push_str(&format!(" AND fhir_version = ?{}", params.len()));
                     }
-                    limit
+                    if let Some(since) = since {
+                        params.push(SqliteParam::Text(since.to_rfc3339()));
+                        sql.push_str(&format!(" AND last_updated >= ?{}", params.len()));
+                    }
+                    params.push(SqliteParam::Int(probe));
+                    sql.push_str(&format!(
+                        " ORDER BY id COLLATE BINARY LIMIT ?{}",
+                        params.len()
+                    ));
+                    (sql, params, limit, "cohort FirstK")
                 }
-                QueryPlan::PatientIds { ids_json, limit } => {
-                    let probe = i64::try_from(limit)
-                        .unwrap_or(i64::MAX - 1)
-                        .min(i64::MAX - 1)
-                        + 1;
-                    let mut stmt = conn
-                        .prepare(
+                CohortSource::Patients(patient_ids) => {
+                    if resource_type == "Patient" {
+                        let mut bare: Vec<String> = patient_ids
+                            .iter()
+                            .map(|p| p.strip_prefix("Patient/").unwrap_or(p).to_string())
+                            .collect();
+                        bare.sort();
+                        bare.dedup();
+                        if bare.is_empty() {
+                            return Ok(Some((Vec::new(), false)));
+                        }
+                        let ids_json = serde_json::to_string(&bare).map_err(|e| {
+                            SofError::Backend(format!("encode cohort patient ids: {e}"))
+                        })?;
+                        let sql = String::from(
                             "SELECT id FROM resources \
                              WHERE tenant_id = ?1 \
                                AND resource_type = 'Patient' \
@@ -317,32 +279,41 @@ impl SofRunner for SqliteInDbRunner {
                                AND id IN (SELECT value FROM json_each(?2)) \
                              ORDER BY id COLLATE BINARY \
                              LIMIT ?3",
-                        )
-                        .map_err(|e| conn.statement_error("prepare cohort PatientIds SQL", e))?;
-                    let mut rows = stmt
-                        .query(rusqlite::params![tenant_id, ids_json, probe])
-                        .map_err(|e| conn.statement_error("cohort PatientIds query failed", e))?;
-                    while let Some(row) = rows
-                        .next()
-                        .map_err(|e| conn.statement_error("cohort PatientIds row failed", e))?
-                    {
-                        ids.push(row.get::<_, String>(0).map_err(|e| {
-                            SofError::Backend(format!("decode cohort patient id: {e}"))
-                        })?);
-                    }
-                    limit
-                }
-                QueryPlan::Compartment {
-                    params_json,
-                    refs_json,
-                    limit,
-                } => {
-                    let probe = i64::try_from(limit)
-                        .unwrap_or(i64::MAX - 1)
-                        .min(i64::MAX - 1)
-                        + 1;
-                    let mut stmt = conn
-                        .prepare(
+                        );
+                        let params = vec![
+                            SqliteParam::Text(tenant_id),
+                            SqliteParam::Text(ids_json),
+                            SqliteParam::Int(probe_limit_i64(cap)),
+                        ];
+                        (sql, params, cap, "cohort PatientIds")
+                    } else {
+                        let comp_params =
+                            helios_fhir::compartment_params(fhir_version, "Patient", resource_type);
+                        if comp_params.is_empty() {
+                            return Ok(None);
+                        }
+                        let mut refs: Vec<String> = patient_ids
+                            .iter()
+                            .map(|p| {
+                                if p.starts_with("Patient/") {
+                                    p.clone()
+                                } else {
+                                    format!("Patient/{p}")
+                                }
+                            })
+                            .collect();
+                        refs.sort();
+                        refs.dedup();
+                        if refs.is_empty() {
+                            return Ok(Some((Vec::new(), false)));
+                        }
+                        let params_json = serde_json::to_string(comp_params).map_err(|e| {
+                            SofError::Backend(format!("encode compartment params: {e}"))
+                        })?;
+                        let refs_json = serde_json::to_string(&refs).map_err(|e| {
+                            SofError::Backend(format!("encode cohort patient refs: {e}"))
+                        })?;
+                        let sql = String::from(
                             "SELECT DISTINCT resource_id FROM search_index \
                              WHERE tenant_id = ?1 \
                                AND resource_type = ?2 \
@@ -351,31 +322,24 @@ impl SofRunner for SqliteInDbRunner {
                                AND value_reference IN (SELECT value FROM json_each(?4)) \
                              ORDER BY resource_id COLLATE BINARY \
                              LIMIT ?5",
-                        )
-                        .map_err(|e| conn.statement_error("prepare cohort compartment SQL", e))?;
-                    let mut rows = stmt
-                        .query(rusqlite::params![
-                            tenant_id,
-                            resource_type,
-                            params_json,
-                            refs_json,
-                            probe
-                        ])
-                        .map_err(|e| conn.statement_error("cohort compartment query failed", e))?;
-                    while let Some(row) = rows
-                        .next()
-                        .map_err(|e| conn.statement_error("cohort compartment row failed", e))?
-                    {
-                        ids.push(row.get::<_, String>(0).map_err(|e| {
-                            SofError::Backend(format!("decode cohort resource_id: {e}"))
-                        })?);
+                        );
+                        let params = vec![
+                            SqliteParam::Text(tenant_id),
+                            SqliteParam::Text(resource_type.to_string()),
+                            SqliteParam::Text(params_json),
+                            SqliteParam::Text(refs_json),
+                            SqliteParam::Int(probe_limit_i64(cap)),
+                        ];
+                        (sql, params, cap, "cohort compartment")
                     }
-                    limit
                 }
             };
-            let capped = ids.len() > limit;
-            ids.truncate(limit);
-            Ok(Some((ids, capped)))
+
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = acquire_sqlite_conn(&pool, deadline, context)?;
+            let conn = WatchedConnection::with_deadline(conn, || false, deadline);
+            query_sqlite_ids_capped(&conn, &sql, &params, limit, context).map(Some)
         })
         .await
         .map_err(|e| SofError::Backend(format!("sqlite cohort_resource_ids task failed: {e}")))?
@@ -392,17 +356,15 @@ impl SofRunner for SqliteInDbRunner {
         let tenant_id = tenant.tenant_id().to_string();
         let resource_type = resource_type.to_string();
         let after = after.to_string();
-        let budget = self.statement_timeout;
-        if budget.is_some_and(|b| b.is_zero()) {
+        let deadline = self.statement_timeout.map(|b| Instant::now() + b);
+        if deadline.is_some_and(|at| Instant::now() >= at) {
             return Err(SofError::Timeout(
                 "sqlite peek_page_bound time budget expired".to_string(),
             ));
         }
         tokio::task::spawn_blocking(move || {
-            let conn = pool.get().map_err(|e| {
-                SofError::Storage(format!("failed to acquire SQLite connection: {e}"))
-            })?;
-            let conn = WatchedConnection::new(conn, || false, budget);
+            let conn = acquire_sqlite_conn(&pool, deadline, "peek_page_bound")?;
+            let conn = WatchedConnection::with_deadline(conn, || false, deadline);
             let max_i64 = i64::try_from(max).unwrap_or(i64::MAX - 1).min(i64::MAX - 1);
             let probe_limit = max_i64 + 1;
             let mut stmt = conn
@@ -563,6 +525,84 @@ impl SofRunner for SqliteInDbRunner {
     }
 }
 
+/// Computes `limit + 1` safely as `i64` for `LIMIT cap + 1` probes.
+fn probe_limit_i64(limit: usize) -> i64 {
+    i64::try_from(limit)
+        .unwrap_or(i64::MAX - 1)
+        .min(i64::MAX - 1)
+        + 1
+}
+
+/// Acquires a pooled SQLite connection bounded by an optional absolute
+/// `deadline`, checking the deadline both before and after `pool.get_timeout`
+/// so a probe that missed its budget never starts.
+fn acquire_sqlite_conn(
+    pool: &Pool<SqliteConnectionManager>,
+    deadline: Option<Instant>,
+    context: &str,
+) -> Result<r2d2::PooledConnection<SqliteConnectionManager>, SofError> {
+    match deadline {
+        Some(at) => {
+            let Some(rem) = at
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(SofError::Timeout(format!(
+                    "{context}: time budget expired before acquiring connection"
+                )));
+            };
+            let conn = pool.get_timeout(rem).map_err(|e| {
+                if Instant::now() >= at {
+                    SofError::Timeout(format!(
+                        "{context}: timed out waiting for SQLite connection"
+                    ))
+                } else {
+                    SofError::Storage(format!("failed to acquire SQLite connection: {e}"))
+                }
+            })?;
+            if Instant::now() >= at {
+                return Err(SofError::Timeout(format!(
+                    "{context}: time budget expired after acquiring connection"
+                )));
+            }
+            Ok(conn)
+        }
+        None => pool
+            .get()
+            .map_err(|e| SofError::Storage(format!("failed to acquire SQLite connection: {e}"))),
+    }
+}
+
+/// Runs a `LIMIT (limit + 1)` single-column ID query on `conn` and returns
+/// `(ids_truncated_to_limit, capped)`.
+fn query_sqlite_ids_capped(
+    conn: &WatchedConnection,
+    sql: &str,
+    params: &[SqliteParam],
+    limit: usize,
+    context: &str,
+) -> Result<(Vec<String>, bool), SofError> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| conn.statement_error(&format!("prepare {context} SQL"), e))?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(params.iter()))
+        .map_err(|e| conn.statement_error(&format!("{context} query failed"), e))?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| conn.statement_error(&format!("{context} row failed"), e))?
+    {
+        ids.push(
+            row.get::<_, String>(0)
+                .map_err(|e| SofError::Backend(format!("decode {context} id: {e}")))?,
+        );
+    }
+    let capped = ids.len() > limit;
+    ids.truncate(limit);
+    Ok((ids, capped))
+}
+
 /// SQL for [`SqliteInDbRunner::peek_page_bound`]: walks the primary key
 /// `(tenant_id, resource_type, id)` in `BINARY` order for up to `max + 1`
 /// live resources after `after`, returning `(count, through, has_more)` in
@@ -582,11 +622,15 @@ pub(super) async fn load_group_documents(
     budget: Option<Duration>,
     group_refs: Vec<String>,
 ) -> Result<Vec<Value>, SofError> {
+    let deadline = budget.map(|b| Instant::now() + b);
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        return Err(SofError::Timeout(
+            "sqlite group lookup time budget expired".to_string(),
+        ));
+    }
     tokio::task::spawn_blocking(move || {
-        let conn = pool
-            .get()
-            .map_err(|e| SofError::Storage(format!("failed to get sqlite connection: {e}")))?;
-        let conn = WatchedConnection::new(conn, || false, budget);
+        let conn = acquire_sqlite_conn(&pool, deadline, "group lookup")?;
+        let conn = WatchedConnection::with_deadline(conn, || false, deadline);
         let version_clause = stored_version
             .map(|v| format!(" AND fhir_version = '{v}'"))
             .unwrap_or_default();
@@ -601,6 +645,11 @@ pub(super) async fn load_group_documents(
             .map_err(|e| conn.statement_error("prepare failed", e))?;
         let mut groups = Vec::with_capacity(group_refs.len());
         for reference in &group_refs {
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                return Err(SofError::Timeout(
+                    "sqlite group lookup time budget expired".to_string(),
+                ));
+            }
             let id = reference.strip_prefix("Group/").unwrap_or(reference);
             let res: rusqlite::Result<Vec<u8>> =
                 stmt.query_row([tenant_id.as_str(), id], |row| row.get(0));
@@ -1349,5 +1398,71 @@ mod tests {
         .unwrap();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0]["id"], "live");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cohort_setup_bounds_pool_checkout_and_rejects_expired_deadline() {
+        let pool = group_test_pool();
+        let runner = SqliteInDbRunner::new(pool.clone())
+            .with_statement_timeout(Duration::from_millis(40))
+            .unwrap();
+        let tenant = crate::tenant::TenantContext::new(
+            crate::tenant::TenantId::new("tenant"),
+            crate::tenant::TenantPermissions::full_access(),
+        );
+
+        // Hold the pool's only connection so bounded pool.get_timeout must fire
+        // instead of blocking for r2d2's default 30 s checkout timeout.
+        let held = pool.get().unwrap();
+
+        let started = Instant::now();
+        let cohort_err = runner
+            .cohort_resource_ids(
+                &tenant,
+                FhirVersion::R4,
+                "Patient",
+                CohortSource::FirstK {
+                    k: 5,
+                    stored_version: None,
+                    since: None,
+                },
+                5,
+            )
+            .await
+            .expect_err("held pool must time out under statement budget");
+        assert!(
+            matches!(cohort_err, SofError::Timeout(_)),
+            "expected Timeout, got {cohort_err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "bounded pool checkout took too long: {:?}",
+            started.elapsed()
+        );
+
+        let started = Instant::now();
+        let group_err = runner
+            .load_live_groups(&tenant, None, &["Group/g1".to_string()])
+            .await
+            .expect_err("held pool must time out load_live_groups under statement budget");
+        assert!(
+            matches!(group_err, SofError::Timeout(_)),
+            "expected Timeout, got {group_err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "bounded group pool checkout took too long: {:?}",
+            started.elapsed()
+        );
+
+        drop(held);
+
+        // An already-expired deadline must never acquire or start a probe.
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        let err = acquire_sqlite_conn(&pool, Some(past), "expired-probe")
+            .expect_err("expired deadline must fail before checkout");
+        assert!(matches!(err, SofError::Timeout(_)), "{err:?}");
     }
 }

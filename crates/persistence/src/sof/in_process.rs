@@ -2176,7 +2176,11 @@ mod tests {
                     &tenant(),
                     FhirVersion::R4,
                     "Patient",
-                    crate::core::sof_runner::CohortSource::FirstK(5),
+                    crate::core::sof_runner::CohortSource::FirstK {
+                        k: 5,
+                        stored_version: None,
+                        since: None,
+                    },
                     5,
                 )
                 .await

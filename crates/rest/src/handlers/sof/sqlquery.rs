@@ -297,10 +297,14 @@ where
         )
         .await?;
         let caller_has_cohort_filter = !filters.patient.is_empty() || !filters.group.is_empty();
+        let patient_grant_ok = caller_has_cohort_filter
+            || super::authz::check_read_scopes(principal, "$sql-run", std::iter::once("Patient"))
+                .is_ok();
         if peek.mode == super::peek::PeekMode::Cohort
             && peek.strict
             && (!runner.supports_cohort()
-                || (runner.runner_name() == "mongo-indb" && caller_has_cohort_filter))
+                || (caller_has_cohort_filter && !runner.supports_caller_cohort())
+                || !patient_grant_ok)
         {
             return Err(RestError::UnprocessableEntity {
                 message:
@@ -340,13 +344,14 @@ where
     super::graph::check_max_nodes(&plan, max_vds)?;
 
     // Determine whether this Library peek will run in cohort mode so
-    // server-picked cohorts include `Patient` and `peek-patients-requested`
-    // in the pre-run authorization check and AuditEvent.
+    // server-picked cohorts include `Patient` and the clamped
+    // `peek-patients-requested` in the pre-run authorization check and
+    // AuditEvent.
     let cohort_fhir_version = filters
         .fhir_version
         .unwrap_or(state.config().default_fhir_version);
     let caller_has_cohort_filter = !filters.patient.is_empty() || !filters.group.is_empty();
-    let mongo_caller_filter = runner.runner_name() == "mongo-indb" && caller_has_cohort_filter;
+    let caller_cohort_ok = !caller_has_cohort_filter || runner.supports_caller_cohort();
     let has_patient_compartment_leaf =
         super::peek::plan_has_patient_compartment_leaf(&plan, cohort_fhir_version);
     let patient_grant_ok = caller_has_cohort_filter
@@ -355,13 +360,18 @@ where
     let cohort_available = runner.supports_cohort()
         && has_patient_compartment_leaf
         && patient_grant_ok
-        && !mongo_caller_filter;
-    let plan_is_row_wise = if peek_result.as_ref().is_ok_and(Option::is_some) {
+        && caller_cohort_ok;
+    let plan_shape = if peek_result.as_ref().is_ok_and(Option::is_some) {
         let dialect = native_sql.unwrap_or(NativeDialect::Sqlite);
-        super::peek::classify_library_plan(&plan, &library.sql, dialect).row_wise
+        Some(super::peek::classify_library_plan(
+            &plan,
+            &library.sql,
+            dialect,
+        ))
     } else {
-        false
+        None
     };
+    let plan_is_row_wise = plan_shape.as_ref().is_some_and(|s| s.row_wise);
     let use_cohort = peek_result
         .as_ref()
         .ok()
@@ -372,6 +382,11 @@ where
             super::peek::PeekMode::Prefix => false,
         });
     let server_picked_cohort = use_cohort && !caller_has_cohort_filter;
+    let applied_patients_k = peek_result.as_ref().ok().and_then(Option::as_ref).map(|p| {
+        p.patients
+            .unwrap_or(super::peek::PEEK_DEFAULT_PATIENTS)
+            .min(peek_settings.max_patients)
+    });
 
     // Every leaf ViewDefinition in the plan reads the resource type it names,
     // and every terminology dependency its kind. A server-picked cohort also
@@ -382,12 +397,8 @@ where
         .and_then(Option::as_ref)
         .map(super::peek::PeekRequest::audit_details);
     if server_picked_cohort {
-        if let Some(audit) = peek_audit.as_mut() {
-            audit.patients_requested = Some(
-                audit
-                    .patients_requested
-                    .unwrap_or(super::peek::PEEK_DEFAULT_PATIENTS),
-            );
+        if let (Some(audit), Some(k)) = (peek_audit.as_mut(), applied_patients_k) {
+            audit.patients_requested = Some(k);
         }
     }
     super::authz::authorize_reads(
@@ -435,18 +446,15 @@ where
         };
         let cohort_cfg = use_cohort.then(|| super::peek::LibraryCohortConfig {
             fhir_version: cohort_fhir_version,
-            patients_k: peek
-                .patients
-                .unwrap_or(super::peek::PEEK_DEFAULT_PATIENTS)
-                .min(peek_settings.max_patients),
+            patients_k: applied_patients_k.expect("applied_patients_k is Some when peek is Some"),
             max_patients: peek_settings.max_patients,
         });
         super::peek::run_library_peek(
             &runner,
-            Some(state.storage()),
             tenant.context(),
             &filters,
             &plan,
+            plan_shape.expect("plan_shape is Some when peek is Some"),
             &library.sql,
             &bindings,
             config,

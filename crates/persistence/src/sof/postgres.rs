@@ -152,6 +152,22 @@ impl SofRunner for PgInDbRunner {
         !self.search_offloaded && self.export_page_size.is_none()
     }
 
+    async fn load_live_groups(
+        &self,
+        tenant: &TenantContext,
+        stored_version: Option<FhirVersion>,
+        group_refs: &[String],
+    ) -> Result<Vec<Value>, SofError> {
+        load_group_documents(
+            &self.pool,
+            tenant.tenant_id().as_str(),
+            stored_version.map(|v| v.as_mime_param()),
+            self.statement_timeout,
+            group_refs,
+        )
+        .await
+    }
+
     async fn cohort_resource_ids(
         &self,
         tenant: &TenantContext,
@@ -169,165 +185,117 @@ impl SofRunner for PgInDbRunner {
             ));
         }
 
-        let tenant_id = tenant.tenant_id().as_str();
-        match source {
-            CohortSource::FirstK(k) => {
-                let limit = k.min(cap);
-                let probe = i64::try_from(limit)
-                    .unwrap_or(i64::MAX - 1)
-                    .min(i64::MAX - 1)
-                    + 1;
-                let mut client = acquire(&self.pool).await?;
-                let tx = begin_read_only_tx(&mut client, self.statement_timeout).await?;
-                let result = async {
-                    let stmt = tx
-                        .prepare(
+        let tenant_id = tenant.tenant_id().to_string();
+        let (sql, params, limit, context): (String, Vec<PgParam>, usize, &'static str) =
+            match source {
+                CohortSource::FirstK {
+                    k,
+                    stored_version,
+                    since,
+                } => {
+                    let limit = k.min(cap);
+                    let probe = pg_probe_limit_i64(limit);
+                    let mut sql = String::from(
+                        "SELECT id FROM resources \
+                         WHERE tenant_id = $1 \
+                           AND resource_type = $2 \
+                           AND is_deleted = FALSE",
+                    );
+                    let mut params = vec![
+                        PgParam::Text(tenant_id),
+                        PgParam::Text(resource_type.to_string()),
+                    ];
+                    if let Some(version) = stored_version {
+                        params.push(PgParam::Text(version.as_mime_param().to_string()));
+                        sql.push_str(&format!(" AND fhir_version = ${}", params.len()));
+                    }
+                    if let Some(since) = since {
+                        params.push(PgParam::Timestamp(since));
+                        sql.push_str(&format!(" AND last_updated >= ${}", params.len()));
+                    }
+                    params.push(PgParam::Int(probe));
+                    sql.push_str(&format!(
+                        " ORDER BY id COLLATE \"C\" LIMIT ${}",
+                        params.len()
+                    ));
+                    (sql, params, limit, "cohort FirstK")
+                }
+                CohortSource::Patients(patient_ids) => {
+                    if resource_type == "Patient" {
+                        let mut bare: Vec<String> = patient_ids
+                            .iter()
+                            .map(|p| p.strip_prefix("Patient/").unwrap_or(p).to_string())
+                            .collect();
+                        bare.sort();
+                        bare.dedup();
+                        if bare.is_empty() {
+                            return Ok(Some((Vec::new(), false)));
+                        }
+                        let sql = String::from(
                             "SELECT id FROM resources \
                              WHERE tenant_id = $1 \
-                               AND resource_type = $2 \
+                               AND resource_type = 'Patient' \
                                AND is_deleted = FALSE \
+                               AND id = ANY($2::text[]) \
                              ORDER BY id COLLATE \"C\" \
                              LIMIT $3",
-                        )
-                        .await
-                        .map_err(|e| {
-                            pg_statement_error(
-                                "failed to prepare cohort FirstK SQL",
-                                &e,
-                                pg_error_text(&e),
-                            )
-                        })?;
-                    let rows = tx
-                        .query(&stmt, &[&tenant_id, &resource_type, &probe])
-                        .await
-                        .map_err(|e| {
-                            pg_statement_error("cohort FirstK query failed", &e, pg_error_text(&e))
-                        })?;
-                    let mut ids = Vec::with_capacity(rows.len().min(limit));
-                    for row in rows.iter().take(limit) {
-                        ids.push(
-                            row.try_get::<_, String>(0)
-                                .map_err(|e| SofError::Backend(format!("decode cohort id: {e}")))?,
                         );
-                    }
-                    Ok(Some((ids, rows.len() > limit)))
-                }
-                .await;
-                let _ = tx.rollback().await;
-                result
-            }
-            CohortSource::Patients(patient_ids) => {
-                if resource_type == "Patient" {
-                    let mut bare: Vec<String> = patient_ids
-                        .iter()
-                        .map(|p| p.strip_prefix("Patient/").unwrap_or(p).to_string())
-                        .collect();
-                    bare.sort();
-                    bare.dedup();
-                    if bare.is_empty() {
-                        return Ok(Some((Vec::new(), false)));
-                    }
-                    let probe = i64::try_from(cap).unwrap_or(i64::MAX - 1).min(i64::MAX - 1) + 1;
-                    let mut client = acquire(&self.pool).await?;
-                    let tx = begin_read_only_tx(&mut client, self.statement_timeout).await?;
-                    let result = async {
-                        let stmt = tx
-                            .prepare(
-                                "SELECT id FROM resources \
-                                 WHERE tenant_id = $1 \
-                                   AND resource_type = 'Patient' \
-                                   AND is_deleted = FALSE \
-                                   AND id = ANY($2::text[]) \
-                                 ORDER BY id COLLATE \"C\" \
-                                 LIMIT $3",
-                            )
-                            .await
-                            .map_err(|e| {
-                                pg_statement_error(
-                                    "failed to prepare cohort PatientIds SQL",
-                                    &e,
-                                    pg_error_text(&e),
-                                )
-                            })?;
-                        let rows = tx
-                            .query(&stmt, &[&tenant_id, &bare, &probe])
-                            .await
-                            .map_err(|e| {
-                                pg_statement_error(
-                                    "cohort PatientIds query failed",
-                                    &e,
-                                    pg_error_text(&e),
-                                )
-                            })?;
-                        let mut ids = Vec::with_capacity(rows.len().min(cap));
-                        for row in rows.iter().take(cap) {
-                            ids.push(row.try_get::<_, String>(0).map_err(|e| {
-                                SofError::Backend(format!("decode cohort patient id: {e}"))
-                            })?);
+                        let params = vec![
+                            PgParam::Text(tenant_id),
+                            PgParam::TextArray(bare),
+                            PgParam::Int(pg_probe_limit_i64(cap)),
+                        ];
+                        (sql, params, cap, "cohort PatientIds")
+                    } else {
+                        let comp_params =
+                            helios_fhir::compartment_params(fhir_version, "Patient", resource_type);
+                        if comp_params.is_empty() {
+                            return Ok(None);
                         }
-                        Ok(Some((ids, rows.len() > cap)))
-                    }
-                    .await;
-                    let _ = tx.rollback().await;
-                    result
-                } else {
-                    let params =
-                        helios_fhir::compartment_params(fhir_version, "Patient", resource_type);
-                    if params.is_empty() {
-                        return Ok(None);
-                    }
-                    let mut refs: Vec<String> = patient_ids
-                        .iter()
-                        .map(|p| {
-                            let bare = p.strip_prefix("Patient/").unwrap_or(p);
-                            format!("Patient/{bare}")
-                        })
-                        .collect();
-                    refs.sort();
-                    refs.dedup();
-                    if refs.is_empty() {
-                        return Ok(Some((Vec::new(), false)));
-                    }
-                    let param_names: Vec<String> =
-                        params.iter().map(|s| (*s).to_string()).collect();
-                    let probe = i64::try_from(cap).unwrap_or(i64::MAX - 1).min(i64::MAX - 1) + 1;
-                    let mut client = acquire(&self.pool).await?;
-                    let tx = begin_read_only_tx(&mut client, self.statement_timeout).await?;
-                    let result = async {
-                        let stmt = tx.prepare(pg_cohort_compartment_sql()).await.map_err(|e| {
-                            pg_statement_error(
-                                "failed to prepare cohort compartment SQL",
-                                &e,
-                                pg_error_text(&e),
-                            )
-                        })?;
-                        let rows = tx
-                            .query(
-                                &stmt,
-                                &[&tenant_id, &resource_type, &param_names, &refs, &probe],
-                            )
-                            .await
-                            .map_err(|e| {
-                                pg_statement_error(
-                                    "cohort compartment query failed",
-                                    &e,
-                                    pg_error_text(&e),
-                                )
-                            })?;
-                        let mut ids = Vec::with_capacity(rows.len().min(cap));
-                        for row in rows.iter().take(cap) {
-                            ids.push(row.try_get::<_, String>(0).map_err(|e| {
-                                SofError::Backend(format!("decode cohort resource_id: {e}"))
-                            })?);
+                        let mut refs: Vec<String> = patient_ids
+                            .iter()
+                            .map(|p| {
+                                if p.starts_with("Patient/") {
+                                    p.clone()
+                                } else {
+                                    format!("Patient/{p}")
+                                }
+                            })
+                            .collect();
+                        refs.sort();
+                        refs.dedup();
+                        if refs.is_empty() {
+                            return Ok(Some((Vec::new(), false)));
                         }
-                        Ok(Some((ids, rows.len() > cap)))
+                        let param_names: Vec<String> =
+                            comp_params.iter().map(|s| (*s).to_string()).collect();
+                        let params = vec![
+                            PgParam::Text(tenant_id),
+                            PgParam::Text(resource_type.to_string()),
+                            PgParam::TextArray(param_names),
+                            PgParam::TextArray(refs),
+                            PgParam::Int(pg_probe_limit_i64(cap)),
+                        ];
+                        (
+                            pg_cohort_compartment_sql().to_string(),
+                            params,
+                            cap,
+                            "cohort compartment",
+                        )
                     }
-                    .await;
-                    let _ = tx.rollback().await;
-                    result
                 }
-            }
-        }
+            };
+
+        query_pg_ids_capped(
+            &self.pool,
+            self.statement_timeout,
+            &sql,
+            params,
+            limit,
+            context,
+        )
+        .await
+        .map(Some)
     }
 
     async fn peek_page_bound(
@@ -594,9 +562,61 @@ fn pg_peek_bound_sql() -> &'static str {
     "SELECT\n  count(*) FILTER (WHERE rn <= $5) AS page_count,\n  max(id COLLATE \"C\") FILTER (WHERE rn <= $5) AS through_id,\n  (count(*) > $5) AS has_more\nFROM (\n  SELECT id, row_number() OVER (ORDER BY id COLLATE \"C\") AS rn\n  FROM (\n    SELECT id FROM resources\n    WHERE tenant_id = $1\n      AND resource_type = $2\n      AND is_deleted = FALSE\n      AND id COLLATE \"C\" > $3\n    ORDER BY id COLLATE \"C\"\n    LIMIT $4\n  ) s\n) p"
 }
 
+/// Computes `limit + 1` safely as `i64` for `LIMIT cap + 1` probes.
+fn pg_probe_limit_i64(limit: usize) -> i64 {
+    i64::try_from(limit)
+        .unwrap_or(i64::MAX - 1)
+        .min(i64::MAX - 1)
+        + 1
+}
+
+/// Runs a `LIMIT (limit + 1)` single-column ID query inside a read-only
+/// transaction with optional `statement_timeout`, returning
+/// `(ids_truncated_to_limit, capped)`.
+async fn query_pg_ids_capped(
+    pool: &Pool,
+    budget: Option<Duration>,
+    sql: &str,
+    params: Vec<PgParam>,
+    limit: usize,
+    context: &str,
+) -> Result<(Vec<String>, bool), SofError> {
+    let mut client = acquire(pool).await?;
+    let tx = begin_read_only_tx(&mut client, budget).await?;
+    let result = async {
+        let stmt = tx.prepare(sql).await.map_err(|e| {
+            pg_statement_error(
+                &format!("failed to prepare {context} SQL"),
+                &e,
+                pg_error_text(&e),
+            )
+        })?;
+        let boxed = box_params(params);
+        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed
+            .iter()
+            .map(|p| &**p as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let rows = tx.query(&stmt, &refs).await.map_err(|e| {
+            pg_statement_error(&format!("{context} query failed"), &e, pg_error_text(&e))
+        })?;
+        let mut ids = Vec::with_capacity(rows.len().min(limit));
+        for row in rows.iter().take(limit) {
+            ids.push(
+                row.try_get::<_, String>(0)
+                    .map_err(|e| SofError::Backend(format!("decode {context} id: {e}")))?,
+            );
+        }
+        Ok((ids, rows.len() > limit))
+    }
+    .await;
+    let _ = tx.rollback().await;
+    result
+}
+
 /// SQL for [`PgInDbRunner::cohort_resource_ids`] on Patient-compartment types:
-/// seeks `idx_search_reference` on `(tenant_id, resource_type, param_name, value_reference)`
-/// with `value_reference IS NOT NULL` and sorts distinct `resource_id COLLATE "C"`.
+/// seeks `idx_search_reference_pattern` on
+/// `(tenant_id, resource_type, param_name, value_reference)` with
+/// `value_reference IS NOT NULL` and sorts distinct `resource_id COLLATE "C"`.
 fn pg_cohort_compartment_sql() -> &'static str {
     "SELECT DISTINCT resource_id COLLATE \"C\" \
      FROM search_index \
@@ -609,7 +629,8 @@ fn pg_cohort_compartment_sql() -> &'static str {
      LIMIT $5"
 }
 
-/// Runs `EXPLAIN (FORMAT JSON)` on the production cohort compartment ID query
+/// Runs `EXPLAIN (FORMAT JSON)` (or `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`
+/// when `analyze` is `true`) on the production cohort compartment ID query
 /// ([`pg_cohort_compartment_sql`]) with its bound parameters.
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) async fn explain_cohort_resource_ids(
@@ -619,6 +640,7 @@ pub(crate) async fn explain_cohort_resource_ids(
     resource_type: &str,
     patient_ids: &[String],
     cap: usize,
+    analyze: bool,
 ) -> Result<Value, SofError> {
     let params = helios_fhir::compartment_params(fhir_version, "Patient", resource_type);
     if params.is_empty() {
@@ -630,15 +652,23 @@ pub(crate) async fn explain_cohort_resource_ids(
     let mut refs: Vec<String> = patient_ids
         .iter()
         .map(|p| {
-            let bare = p.strip_prefix("Patient/").unwrap_or(p);
-            format!("Patient/{bare}")
+            if p.starts_with("Patient/") {
+                p.clone()
+            } else {
+                format!("Patient/{p}")
+            }
         })
         .collect();
     refs.sort();
     refs.dedup();
-    let probe = i64::try_from(cap).unwrap_or(i64::MAX - 1).min(i64::MAX - 1) + 1;
+    let probe = pg_probe_limit_i64(cap);
     let tenant_id = tenant.tenant_id().as_str();
-    let explain_sql = format!("EXPLAIN (FORMAT JSON)\n{}", pg_cohort_compartment_sql());
+    let explain_prefix = if analyze {
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)"
+    } else {
+        "EXPLAIN (FORMAT JSON)"
+    };
+    let explain_sql = format!("{explain_prefix}\n{}", pg_cohort_compartment_sql());
     let mut client = acquire(pool).await?;
     let tx = begin_read_only_tx(&mut client, None).await?;
     let result = async {

@@ -68,10 +68,21 @@ pub enum ViewSlice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CohortSource<'a> {
     /// Select up to `k` live resource IDs of `resource_type` (typically
-    /// `"Patient"`) in bytewise ID order.
-    FirstK(usize),
+    /// `"Patient"`) in bytewise ID order, applying optional `stored_version`
+    /// and `since` filters before `LIMIT`.
+    FirstK {
+        /// Maximum number of live resources to pick.
+        k: usize,
+        /// Restrict to resources stored under this FHIR version, if pinned.
+        stored_version: Option<helios_fhir::FhirVersion>,
+        /// Include only resources with `last_updated >= since`, if set.
+        since: Option<chrono::DateTime<chrono::Utc>>,
+    },
     /// Select live resource IDs of `resource_type` belonging to the
-    /// compartment of any of these patient IDs (bare IDs or `Patient/<id>`).
+    /// compartment of any of these patient references. References are
+    /// normalized once using the same rules as `ViewFilters::patient`
+    /// (`strip_prefix("Patient/")` once for `Patient` owner IDs; `Patient/`
+    /// added only if missing for compartment reference lookups).
     Patients(&'a [String]),
 }
 
@@ -765,6 +776,32 @@ pub trait SofRunner: Send + Sync {
     /// composites and in-process/S3 runners report `false`.
     fn supports_cohort(&self) -> bool {
         false
+    }
+
+    /// Whether this runner supports caller-filtered (`patient`/`group`) cohort
+    /// peeks alongside slices.
+    ///
+    /// Defaults to `self.supports_cohort() && self.native_sql_dialect().is_some()`:
+    /// SQLite and PostgreSQL evaluate caller filters natively in SQL, whereas
+    /// MongoDB delegates `patient`/`group` filters to an in-process fallback
+    /// without slice support.
+    fn supports_caller_cohort(&self) -> bool {
+        self.supports_cohort() && self.native_sql_dialect().is_some()
+    }
+
+    /// Loads live, tenant-scoped, optional-version-filtered `Group` resources
+    /// for `group_refs` (`Group/<id>` or bare `<id>`), using the same Group
+    /// loader as the runner's ordinary SQL-on-FHIR execution path.
+    ///
+    /// Respects any budget installed via
+    /// [`with_statement_timeout`](Self::with_statement_timeout).
+    async fn load_live_groups(
+        &self,
+        _tenant: &TenantContext,
+        _stored_version: Option<helios_fhir::FhirVersion>,
+        _group_refs: &[String],
+    ) -> Result<Vec<Value>, SofError> {
+        Ok(Vec::new())
     }
 
     /// Resolves up to `cap` live resource IDs of `resource_type` for a cohort

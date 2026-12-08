@@ -44,6 +44,43 @@ use super::emit::repeat_limit_refusal;
 /// `$facet` document stays well below MongoDB's 16 MiB BSON document limit.
 pub const MONGO_UNION_MAX_SLICE_PAGE: usize = 1024;
 
+/// Byte budget (8 MiB, half of MongoDB's 16 MiB BSON document limit) for any
+/// `$in` array sent to MongoDB (leaf `ViewSlice::Ids` and cohort ID/reference
+/// probes), leaving headroom for surrounding query stages and BSON framing.
+pub const MONGO_IN_LIST_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Conservative per-element BSON overhead for one string in an array:
+/// 1-byte type tag + up to 10-byte index cstring + NUL + 4-byte length + NUL,
+/// rounded up to 24 bytes to cover document/array framing.
+const BSON_STR_ELEMENT_OVERHEAD: usize = 24;
+
+/// Conservative BSON byte size of one string entry inside an `$in` array.
+pub(crate) fn bson_string_array_element_bytes(s: &str) -> usize {
+    s.len().saturating_add(BSON_STR_ELEMENT_OVERHEAD)
+}
+
+/// Conservative total BSON byte size of a string slice sent in an `$in` array.
+pub(crate) fn bson_in_list_bytes(items: &[String]) -> usize {
+    items.iter().fold(0usize, |acc, item| {
+        acc.saturating_add(bson_string_array_element_bytes(item))
+    })
+}
+
+/// Truncates `items` in place so its conservative BSON `$in` array size stays
+/// at or below `max_bytes`. Returns `true` if at least one item was dropped.
+pub(crate) fn truncate_in_list_to_bson_budget(items: &mut Vec<String>, max_bytes: usize) -> bool {
+    let mut used = 0usize;
+    for (keep, item) in items.iter().enumerate() {
+        let entry = bson_string_array_element_bytes(item);
+        if used.saturating_add(entry) > max_bytes {
+            items.truncate(keep);
+            return true;
+        }
+        used += entry;
+    }
+    false
+}
+
 /// MongoDB server error codes that report an expired time budget.
 const MONGO_MAX_TIME_MS_EXPIRED: i32 = 50;
 const MONGO_EXCEEDED_TIME_LIMIT: i32 = 262;
@@ -419,15 +456,28 @@ impl SofRunner for MongoInDbRunner {
         }
         let deadline = self.statement_timeout.map(|b| Instant::now() + b);
         match source {
-            CohortSource::FirstK(k) => {
+            CohortSource::FirstK {
+                k,
+                stored_version,
+                since,
+            } => {
                 let limit = k.min(cap);
                 let probe_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
                 let collection = self.resources().await?;
-                let filter = doc! {
+                let mut filter = doc! {
                     "tenant_id": tenant.tenant_id().as_str(),
                     "resource_type": resource_type,
                     "is_deleted": false,
                 };
+                if let Some(version) = stored_version {
+                    filter.insert("fhir_version", version.as_mime_param());
+                }
+                if let Some(since) = since {
+                    filter.insert(
+                        "last_updated",
+                        doc! { "$gte": BsonDateTime::from_millis(since.timestamp_millis()) },
+                    );
+                }
                 let mut hint_name = initial_slice_hint(false);
                 let mut cursor = loop {
                     let mut op = collection
@@ -451,6 +501,7 @@ impl SofRunner for MongoInDbRunner {
                     }
                 };
                 let mut ids = Vec::with_capacity(limit.min(1024));
+                let mut used_bytes = 0usize;
                 let mut capped = false;
                 while cursor
                     .advance()
@@ -467,6 +518,12 @@ impl SofRunner for MongoInDbRunner {
                     let id = doc
                         .get_str("id")
                         .map_err(|e| SofError::Backend(format!("cohort FirstK missing id: {e}")))?;
+                    let entry_bytes = bson_string_array_element_bytes(id);
+                    if used_bytes.saturating_add(entry_bytes) > MONGO_IN_LIST_MAX_BYTES {
+                        capped = true;
+                        break;
+                    }
+                    used_bytes += entry_bytes;
                     ids.push(id.to_owned());
                 }
                 Ok(Some((ids, capped)))
@@ -479,8 +536,10 @@ impl SofRunner for MongoInDbRunner {
                         .collect();
                     bare.sort();
                     bare.dedup();
+                    let input_capped =
+                        truncate_in_list_to_bson_budget(&mut bare, MONGO_IN_LIST_MAX_BYTES);
                     if bare.is_empty() {
-                        return Ok(Some((Vec::new(), false)));
+                        return Ok(Some((Vec::new(), input_capped)));
                     }
                     let probe_limit = i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX);
                     let collection = self.resources().await?;
@@ -502,7 +561,8 @@ impl SofRunner for MongoInDbRunner {
                         .await
                         .map_err(|e| pipeline_error("cohort PatientIds", e))?;
                     let mut ids = Vec::with_capacity(cap.min(1024));
-                    let mut capped = false;
+                    let mut used_bytes = 0usize;
+                    let mut capped = input_capped;
                     while cursor
                         .advance()
                         .await
@@ -518,6 +578,12 @@ impl SofRunner for MongoInDbRunner {
                         let id = doc.get_str("id").map_err(|e| {
                             SofError::Backend(format!("cohort PatientIds missing id: {e}"))
                         })?;
+                        let entry_bytes = bson_string_array_element_bytes(id);
+                        if used_bytes.saturating_add(entry_bytes) > MONGO_IN_LIST_MAX_BYTES {
+                            capped = true;
+                            break;
+                        }
+                        used_bytes += entry_bytes;
                         ids.push(id.to_owned());
                     }
                     Ok(Some((ids, capped)))
@@ -530,14 +596,19 @@ impl SofRunner for MongoInDbRunner {
                     let mut refs: Vec<String> = patient_ids
                         .iter()
                         .map(|p| {
-                            let bare = p.strip_prefix("Patient/").unwrap_or(p);
-                            format!("Patient/{bare}")
+                            if p.starts_with("Patient/") {
+                                p.clone()
+                            } else {
+                                format!("Patient/{p}")
+                            }
                         })
                         .collect();
                     refs.sort();
                     refs.dedup();
+                    let input_capped =
+                        truncate_in_list_to_bson_budget(&mut refs, MONGO_IN_LIST_MAX_BYTES);
                     if refs.is_empty() {
-                        return Ok(Some((Vec::new(), false)));
+                        return Ok(Some((Vec::new(), input_capped)));
                     }
                     let param_names: Vec<&str> = params.to_vec();
                     let collection = self.search_index().await?;
@@ -576,8 +647,9 @@ impl SofRunner for MongoInDbRunner {
                     };
 
                     let mut ids = Vec::with_capacity(cap.min(1024));
+                    let mut used_bytes = 0usize;
                     let mut last: Option<String> = None;
-                    let mut capped = false;
+                    let mut capped = input_capped;
                     while cursor
                         .advance()
                         .await
@@ -598,6 +670,12 @@ impl SofRunner for MongoInDbRunner {
                             capped = true;
                             break;
                         }
+                        let entry_bytes = bson_string_array_element_bytes(id);
+                        if used_bytes.saturating_add(entry_bytes) > MONGO_IN_LIST_MAX_BYTES {
+                            capped = true;
+                            break;
+                        }
+                        used_bytes += entry_bytes;
                         let owned = id.to_owned();
                         last = Some(owned.clone());
                         ids.push(owned);
@@ -670,6 +748,13 @@ impl SofRunner for MongoInDbRunner {
             }
             Some(ViewSlice::Ids(ids)) if ids.is_empty() => {
                 return Ok(Box::pin(futures::stream::empty()));
+            }
+            Some(ViewSlice::Ids(ids)) if bson_in_list_bytes(ids) > MONGO_IN_LIST_MAX_BYTES => {
+                return Err(SofError::Uncompilable {
+                    reason: format!(
+                        "ViewSlice::Ids exceeds MongoDB {MONGO_IN_LIST_MAX_BYTES}-byte BSON $in budget"
+                    ),
+                });
             }
             _ => {}
         }
@@ -1011,5 +1096,74 @@ mod tests {
 
         assert_eq!(initial_slice_hint(false), RESOURCES_LIVENESS_INDEX);
         assert_eq!(initial_slice_hint(true), RESOURCES_IDENTITY_INDEX);
+    }
+
+    #[test]
+    fn mongo_runner_capability_reports_no_caller_cohort() {
+        use super::*;
+
+        let runner = MongoInDbRunner::new(Arc::new(OnceCell::new()), MongoBackendConfig::default());
+        assert!(runner.supports_cohort());
+        assert!(!runner.supports_caller_cohort());
+    }
+
+    #[test]
+    fn bson_in_list_budget_truncates_oversized_short_and_long_id_lists() {
+        use super::*;
+
+        let mut short: Vec<String> = (0..100).map(|i| format!("p-{i:04}")).collect();
+        assert!(!truncate_in_list_to_bson_budget(
+            &mut short,
+            MONGO_IN_LIST_MAX_BYTES
+        ));
+        assert_eq!(short.len(), 100);
+        assert!(bson_in_list_bytes(&short) <= MONGO_IN_LIST_MAX_BYTES);
+
+        // 200 entries of 64 KiB each (~12.8 MiB) must be truncated strictly
+        // within the 8 MiB BSON budget.
+        let mut long_ids: Vec<String> = (0..200)
+            .map(|i| format!("id-{i:03}-{}", "x".repeat(65_536)))
+            .collect();
+        assert!(truncate_in_list_to_bson_budget(
+            &mut long_ids,
+            MONGO_IN_LIST_MAX_BYTES
+        ));
+        assert!(long_ids.len() < 200 && !long_ids.is_empty());
+        assert!(bson_in_list_bytes(&long_ids) <= MONGO_IN_LIST_MAX_BYTES);
+    }
+
+    #[tokio::test]
+    async fn run_view_rejects_oversized_ids_slice_before_connecting() {
+        use super::*;
+        use crate::tenant::{TenantId, TenantPermissions};
+        use serde_json::json;
+
+        let runner = MongoInDbRunner::new(Arc::new(OnceCell::new()), MongoBackendConfig::default());
+        let tenant = TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access());
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [{"name": "id", "path": "id"}]}]
+        });
+        let oversized: Arc<[String]> = (0..200)
+            .map(|i| format!("id-{i:03}-{}", "y".repeat(65_536)))
+            .collect::<Vec<_>>()
+            .into();
+        let err = match runner
+            .run_view(
+                &tenant,
+                view,
+                ViewFilters {
+                    slice: Some(ViewSlice::Ids(oversized)),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("oversized ViewSlice::Ids must fail before hitting MongoDB"),
+        };
+        assert!(matches!(err, SofError::Uncompilable { .. }), "{err:?}");
     }
 }
