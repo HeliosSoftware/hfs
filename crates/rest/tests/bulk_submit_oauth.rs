@@ -283,7 +283,7 @@ async fn a_destination_named_for_the_provider_may_receive_the_token() {
     let files = other_origin().await;
     let discovery = vec![format!("{idp}/.well-known/smart-configuration")];
     let entry = format!("{idp}=>{files}");
-    let provider = provider(&[&entry], &[&idp]);
+    let provider = provider(&[&entry], &[&idp, &files]);
 
     let token = provider
         .token(
@@ -330,7 +330,7 @@ async fn one_providers_token_is_withheld_from_another_providers_destinations() {
     let (idp_b, _, token_hits_b) = spawn_idp(None).await;
     let files_b = other_origin().await;
     let entry_b = format!("{idp_b}=>{files_b}");
-    let provider = provider(&[&idp_a, &entry_b], &[&idp_a, &idp_b]);
+    let provider = provider(&[&idp_a, &entry_b], &[&idp_a, &idp_b, &files_b]);
     let discovery_a = vec![format!("{idp_a}/.well-known/smart-configuration")];
     let discovery_b = vec![format!("{idp_b}/.well-known/smart-configuration")];
 
