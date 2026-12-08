@@ -480,7 +480,7 @@ Prefer: peek, wait=5
   in slice order plus occurrence ordinals; `unionAll` and `repeat`
   ViewDefinitions emit rows in a deterministic per-page order. For Library
   subjects without a top-level `ORDER BY`, peek wraps the statement in a
-  canonical sort (`ORDER BY peek_q::text COLLATE "C"` with
+  canonical sort (`ORDER BY ROW(__hfs_peek_q.*)::text COLLATE "C"` with
   `SET LOCAL max_parallel_workers_per_gather = 0` on PostgreSQL; `ORDER BY
   1..n` on SQLite), so peek row order may differ from a non-peek run while
   `complete=?1` remains a multiset claim. When the subject carries its own
@@ -490,10 +490,13 @@ Prefer: peek, wait=5
   `datetime('now')`, session functions), no ties under its `ORDER BY`, no inner
   `LIMIT` without a total order, and no order-sensitive aggregate without an
   `ORDER BY`. `_limit` defaults to `100` (`1..=1000`).
-- **Semi-joins, volatile calls, and `resolve()`**:
+- **Semi-joins, deduplication, volatile calls, and `resolve()`**:
   - Semi-joins (`EXISTS`, `IN (SELECT ...)`, `ANY`/`ALL`), outer joins,
-    `EXCEPT`/`INTERSECT`, aggregates, windows, `LIMIT`/`OFFSET`, and
-    unrecognised constructs are classified as non-monotone and report
+    `DISTINCT`, deduplicating `UNION` (without `ALL`), `EXCEPT`/`INTERSECT`,
+    aggregates, windows, `LIMIT`/`OFFSET`, and unrecognised constructs are
+    classified as non-monotone and report `fidelity=estimate` whenever
+    `basis != all` (`UNION ALL` stays monotone). On embedded backends
+    (MongoDB, S3), a plan containing a SQL View also reports
     `fidelity=estimate` whenever `basis != all`.
   - Any volatile call forces `fidelity=estimate` and `complete=?0` in every
     mode, even when every leaf is exhausted.

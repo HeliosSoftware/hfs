@@ -1,9 +1,10 @@
 //! Reusable inline `sql-query` Library peek assertions shared across REST
 //! integration suites (PostgreSQL, MongoDB, S3 MinIO, and composites).
 //!
-//! Each backend suite seeds Patients (`p-000`..`p-009`) and Observations
-//! (`o-000`..`o-009`, referencing `Patient/p-00i`), builds a `TestServer`, and
-//! invokes [`assert_inline_library_peek_contract`].
+//! Each backend suite seeds `n` Patients (`p-0000`..`p-{n-1}`) and `n`
+//! Observations (`o-0000`..`o-{n-1}`, referencing `Patient/p-{i:04}`), builds
+//! a `TestServer`, and invokes [`assert_inline_library_peek_contract`] (plus
+//! [`assert_inline_library_peek_capped_join`] with a small `max_resources`).
 
 #![allow(dead_code)]
 
@@ -261,7 +262,7 @@ pub async fn assert_inline_library_peek_contract(
         let dict_join = parse_rfc8941_dict(resp_join.header("x-hfs-peek").to_str().unwrap());
         assert_eq!(dict_join.get("basis").map(String::as_str), Some("all"));
         assert_eq!(dict_join.get("complete").map(String::as_str), Some("?1"));
-        assert!(dict_join.get("joins").is_none());
+        assert!(!dict_join.contains_key("joins"));
     }
 
     // 5. Non-peek inline Library emits NO X-HFS-Peek and NO Preference-Applied.
@@ -273,4 +274,44 @@ pub async fn assert_inline_library_peek_contract(
     resp_plain.assert_status(StatusCode::OK);
     assert!(resp_plain.maybe_header("x-hfs-peek").is_none());
     assert!(resp_plain.maybe_header("preference-applied").is_none());
+}
+
+/// Runs a capped multi-relation join peek against `server` (configured with
+/// `sof_peek_max_resources = max_resources`, strictly less than the seeded
+/// count) and asserts `basis=prefix`, `stop=scan`, `fidelity=subset`,
+/// `joins=unaligned`, and `complete=?0`.
+pub async fn assert_inline_library_peek_capped_join(
+    server: &TestServer,
+    tenant_id: &str,
+    max_resources: usize,
+) {
+    let tid = HeaderValue::from_str(tenant_id).expect("tenant header");
+    let pt_vd = patient_view("http://example.org/ViewDefinition/shared-capped-pts");
+    let obs_vd = observation_view("http://example.org/ViewDefinition/shared-capped-obs");
+
+    let body_join = inline_library_parameters(
+        "SELECT p.patient_id, o.obs_id FROM pts p INNER JOIN obs o ON p.patient_id = o.patient_id",
+        &[("pts", pt_vd), ("obs", obs_vd)],
+        "json",
+        Some(100),
+    );
+    let resp = server
+        .post("/$sql-run")
+        .add_header(X_TENANT_ID, tid)
+        .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+        .json(&body_join)
+        .await;
+    resp.assert_status(StatusCode::OK);
+    let dict = parse_rfc8941_dict(resp.header("x-hfs-peek").to_str().unwrap());
+    assert_eq!(dict.get("basis").map(String::as_str), Some("prefix"));
+    assert_eq!(dict.get("stop").map(String::as_str), Some("scan"));
+    assert_eq!(dict.get("fidelity").map(String::as_str), Some("subset"));
+    assert_eq!(dict.get("joins").map(String::as_str), Some("unaligned"));
+    assert_eq!(dict.get("complete").map(String::as_str), Some("?0"));
+    assert_eq!(
+        dict.get("resources").map(String::as_str),
+        Some((max_resources * 2).to_string().as_str())
+    );
+    let rows: Vec<Value> = serde_json::from_str(&resp.text()).unwrap();
+    assert_eq!(rows.len(), max_resources);
 }

@@ -53,10 +53,12 @@ limits, read the
 [stored-data ordering contract](../../../book/src/ch06-sql-on-fhir.md#hfs-stored-data-ordering).
 For `$sql-run` `Prefer: peek` on ViewDefinitions and SQL Query / SQL View
 Libraries — RowWise vs OneShot ladder modes, positive-allowlist shape
-classification (`crates/sof/src/sqlquery/shape.rs`, semi-joins → `estimate`,
-volatile and `resolve()` caveats), receipt fields (`complete`, `stop`, `basis`,
-`fidelity`, `joins=unaligned`), canonical peek ordering (`peek_q::text COLLATE "C"`
-with `SET LOCAL max_parallel_workers_per_gather = 0` on PostgreSQL; `ORDER BY 1..n`
+classification (`crates/sof/src/sqlquery/shape.rs`, semi-joins / `DISTINCT` /
+deduplicating `UNION` → `estimate`, `UNION ALL` stays monotone, volatile and
+`resolve()` caveats), receipt fields (`complete`, `stop`, `basis`,
+`fidelity`, `joins=unaligned`), canonical peek ordering
+(`ROW(__hfs_peek_q.*)::text COLLATE "C"` with
+`SET LOCAL max_parallel_workers_per_gather = 0` on PostgreSQL; `ORDER BY 1..n`
 on SQLite) and G4 determinism conditions — see the
 [Peek subsection](../../../book/src/ch06-sql-on-fhir.md#peek-prefer-peek).
 

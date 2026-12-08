@@ -1298,10 +1298,10 @@ mod sof_peek_tests {
             c.sof_peek_max_resources = 50;
         })
         .await;
-        seed_patients_and_obs(&backend, 10).await;
+        seed_patients_and_obs(&backend, 16).await;
         let pt_vd = titled_patient_view();
 
-        // 1. `SELECT * FROM pts` with _limit=100 -> reads all 10, complete=?1, exact.
+        // 1. `SELECT * FROM pts` with _limit=100 -> reads all 16, complete=?1, exact.
         let body = inline_lib_body(
             "SELECT * FROM pts",
             &[("pts", pt_vd.clone())],
@@ -1320,12 +1320,14 @@ mod sof_peek_tests {
         assert_eq!(dict.get("stop").map(String::as_str), Some("end"));
         assert_eq!(dict.get("basis").map(String::as_str), Some("all"));
         assert_eq!(dict.get("fidelity").map(String::as_str), Some("exact"));
-        assert_eq!(dict.get("rows").map(String::as_str), Some("10"));
-        assert_eq!(dict.get("resources").map(String::as_str), Some("10"));
-        assert!(dict.get("joins").is_none());
+        assert_eq!(dict.get("rows").map(String::as_str), Some("16"));
+        assert_eq!(dict.get("resources").map(String::as_str), Some("16"));
+        assert!(!dict.contains_key("joins"));
 
-        // 2. `_limit=1` where page 1 (p-0000, p-0001) yields 0 rows and page 2
-        // yields matching rows (p-0004, p-0005...) so RowWise walks multiple pages.
+        // 2. `_limit=1` where page 1 (p-0000..p-0001, 2 resources) yields 0 rows
+        // and page 2 (p-0002..p-0009, 8 resources) yields matching rows, leaving
+        // p-0010..p-0015 unread -> RowWise stops at basis=prefix, resources=10
+        // (distinct from OneShot, whose rung 2 would read 8 resources p-0000..p-0007).
         let sparse_body = inline_lib_body(
             "SELECT patient_id, family FROM pts WHERE patient_id >= 'p-0004'",
             &[("pts", pt_vd.clone())],
@@ -1342,12 +1344,65 @@ mod sof_peek_tests {
         let sparse_dict = parse_rfc8941_dict(sparse.header("x-hfs-peek").to_str().unwrap());
         assert_eq!(sparse_dict.get("rows").map(String::as_str), Some("1"));
         assert_eq!(sparse_dict.get("stop").map(String::as_str), Some("rows"));
+        assert_eq!(sparse_dict.get("basis").map(String::as_str), Some("prefix"));
+        assert_eq!(
+            sparse_dict.get("fidelity").map(String::as_str),
+            Some("subset")
+        );
+        assert_eq!(sparse_dict.get("resources").map(String::as_str), Some("10"));
         assert_eq!(sparse_dict.get("complete").map(String::as_str), Some("?0"));
         let csv_text = sparse.text();
         let csv_lines: Vec<&str> = csv_text.lines().collect();
         assert_eq!(csv_lines.len(), 2);
         assert_eq!(csv_lines[0], "patient_id,family");
         assert!(csv_lines[1].starts_with("p-0004,"));
+
+        // 2b. R12: `_limit=1` where page 1 yields *exactly* 1 row (`p-0001`),
+        // so RowWise must read page 2 to discover whether a second row exists.
+        let one_hit_two_total = inline_lib_body(
+            "SELECT patient_id, family FROM pts WHERE patient_id IN ('p-0001', 'p-0003')",
+            &[("pts", pt_vd.clone())],
+            "json",
+            Some(1),
+        );
+        let one_hit_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&one_hit_two_total)
+            .await;
+        one_hit_resp.assert_status(StatusCode::OK);
+        let oh_dict = parse_rfc8941_dict(one_hit_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(oh_dict.get("rows").map(String::as_str), Some("1"));
+        assert_eq!(oh_dict.get("stop").map(String::as_str), Some("rows"));
+        assert_eq!(oh_dict.get("basis").map(String::as_str), Some("prefix"));
+        assert_eq!(oh_dict.get("resources").map(String::as_str), Some("10"));
+        assert_eq!(oh_dict.get("complete").map(String::as_str), Some("?0"));
+        let oh_rows: Vec<Value> = serde_json::from_str(&one_hit_resp.text()).unwrap();
+        assert_eq!(oh_rows.len(), 1);
+        assert_eq!(oh_rows[0]["patient_id"], json!("p-0001"));
+
+        // And when page 1 yields the *only* matching row in the entire type,
+        // RowWise drains all pages to prove stop=end, basis=all, complete=?1.
+        let one_hit_sole = inline_lib_body(
+            "SELECT patient_id, family FROM pts WHERE patient_id = 'p-0001'",
+            &[("pts", pt_vd.clone())],
+            "json",
+            Some(1),
+        );
+        let sole_resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&one_hit_sole)
+            .await;
+        sole_resp.assert_status(StatusCode::OK);
+        let sole_dict = parse_rfc8941_dict(sole_resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(sole_dict.get("rows").map(String::as_str), Some("1"));
+        assert_eq!(sole_dict.get("stop").map(String::as_str), Some("end"));
+        assert_eq!(sole_dict.get("basis").map(String::as_str), Some("all"));
+        assert_eq!(sole_dict.get("resources").map(String::as_str), Some("16"));
+        assert_eq!(sole_dict.get("complete").map(String::as_str), Some("?1"));
 
         // 3. `_limit=1` on an empty resource type preserves CSV column names.
         let empty_vd = json!({
@@ -1415,8 +1470,8 @@ mod sof_peek_tests {
 
         let mut peek_rows: Vec<Value> = serde_json::from_str(&peek_resp.text()).unwrap();
         let mut plain_rows: Vec<Value> = serde_json::from_str(&plain_resp.text()).unwrap();
-        peek_rows.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
-        plain_rows.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+        peek_rows.sort_by_key(ToString::to_string);
+        plain_rows.sort_by_key(ToString::to_string);
         assert_eq!(peek_rows, plain_rows);
         assert_eq!(peek_rows.len(), 6);
     }
@@ -1492,7 +1547,7 @@ mod sof_peek_tests {
         assert_eq!(ad.get("stop").map(String::as_str), Some("scan"));
         assert_eq!(ad.get("fidelity").map(String::as_str), Some("estimate"));
         assert_eq!(ad.get("complete").map(String::as_str), Some("?0"));
-        assert!(ad.get("joins").is_none());
+        assert!(!ad.contains_key("joins"));
         let agg_rows: Vec<Value> = serde_json::from_str(&agg_resp.text()).unwrap();
         assert_eq!(agg_rows, vec![json!({"n": 4})]);
 
@@ -1813,5 +1868,194 @@ mod sof_peek_tests {
             "malformed Prefer: peek on Library must write a sql-run AuditEvent before 400"
         );
         assert!(event_details(&bad_events[0], "peek-requested").is_empty());
+    }
+
+    /// R1: A stalled terminology fetch during Phase 1 (`build_plan`) under
+    /// `Prefer: peek, wait=1` times out under the shared deadline, audits, and
+    /// returns `200 OK` with `stop=time, rows=0` within `wait + 0.5 s`.
+    #[tokio::test]
+    async fn library_peek_stalled_terminology_graph_build_answers_200_within_wait_budget() {
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount(&mock)
+            .await;
+
+        let (server, _backend) = create_server_with(|c| {
+            c.terminology_server = Some(mock.uri());
+            c.request_timeout = 30;
+        })
+        .await;
+
+        let lib = json!({
+            "resourceType": "Library",
+            "status": "active",
+            "type": {"coding": [{"system": LIB_TYPE_SYSTEM, "code": "sql-query"}]},
+            "relatedArtifact": [{
+                "type": "depends-on",
+                "label": "vs",
+                "resource": "http://example.org/ValueSet/stalled-vs"
+            }],
+            "content": [{
+                "contentType": "application/sql",
+                "data": B64.encode(b"SELECT code FROM vs")
+            }]
+        });
+        let body = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "subjectResource", "resource": lib},
+                {"name": "_format", "valueCode": "json"},
+                {"name": "_limit", "valueInteger": 10}
+            ]
+        });
+
+        let started = Instant::now();
+        let resp = server
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek, wait=1"))
+            .json(&body)
+            .await;
+        let elapsed = started.elapsed();
+
+        resp.assert_status(StatusCode::OK);
+        assert!(
+            elapsed <= Duration::from_millis(1500),
+            "stalled terminology peek must answer within wait + 0.5 s, took {elapsed:?}"
+        );
+        let dict = parse_rfc8941_dict(resp.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(dict.get("complete").map(String::as_str), Some("?0"));
+        assert_eq!(dict.get("stop").map(String::as_str), Some("time"));
+        assert_eq!(dict.get("basis").map(String::as_str), Some("prefix"));
+        assert_eq!(dict.get("rows").map(String::as_str), Some("0"));
+        assert_eq!(dict.get("resources").map(String::as_str), Some("0"));
+        assert_eq!(
+            resp.header("preference-applied").to_str().unwrap(),
+            "peek=prefix, wait=1"
+        );
+        assert_eq!(resp.header("cache-control").to_str().unwrap(), "no-store");
+        let rows: Vec<Value> = serde_json::from_str(&resp.text()).unwrap();
+        assert!(rows.is_empty());
+    }
+
+    /// R10: Under `Prefer: peek`, any supplied `_limit` outside `1..=1000`
+    /// (`-1`, `0`, `1001`, `4294967297`) returns `400 Bad Request` whether it
+    /// arrives on the URL or in the `Parameters` body (for both Library and
+    /// ViewDefinition subjects).
+    #[tokio::test]
+    async fn peek_rejects_out_of_range_limit_from_url_and_body_before_narrowing() {
+        let (server, backend) = create_server_with(|_| {}).await;
+        seed_patients_and_obs(&backend, 3).await;
+        let pt_vd = titled_patient_view();
+
+        let base_lib_body =
+            inline_lib_body("SELECT * FROM pts", &[("pts", pt_vd.clone())], "json", None);
+
+        // Library URL `_limit` out of range.
+        for bad_url_limit in ["-1", "0", "1001", "4294967297"] {
+            let resp = server
+                .post(&format!("/$sql-run?_limit={bad_url_limit}"))
+                .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+                .add_header(PREFER, HeaderValue::from_static("peek"))
+                .json(&base_lib_body)
+                .await;
+            resp.assert_status(StatusCode::BAD_REQUEST);
+        }
+
+        // Library body `_limit` out of range.
+        for bad_body_limit in [-1_i64, 0, 1001, 4_294_967_297] {
+            let mut body = base_lib_body.clone();
+            body["parameter"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": "_limit", "valueInteger": bad_body_limit}));
+            let resp = server
+                .post("/$sql-run")
+                .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+                .add_header(PREFER, HeaderValue::from_static("peek"))
+                .json(&body)
+                .await;
+            resp.assert_status(StatusCode::BAD_REQUEST);
+        }
+
+        // ViewDefinition body `_limit` out of range (including -1 and 4294967297).
+        for bad_body_limit in [-1_i64, 0, 1001, 4_294_967_297] {
+            let vd_body = json!({
+                "resourceType": "Parameters",
+                "parameter": [
+                    {"name": "subjectResource", "resource": patient_view()},
+                    {"name": "_format", "valueCode": "json"},
+                    {"name": "_limit", "valueInteger": bad_body_limit}
+                ]
+            });
+            let resp = server
+                .post("/$sql-run")
+                .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+                .add_header(PREFER, HeaderValue::from_static("peek"))
+                .json(&vd_body)
+                .await;
+            resp.assert_status(StatusCode::BAD_REQUEST);
+        }
+    }
+
+    /// R12: G1 stand-in for a multi-relation Library — `resources` read stays
+    /// flat when the dataset grows 10x (100 vs 1,000 per relation).
+    #[tokio::test]
+    async fn g1_standin_multi_relation_library_resources_stays_flat_1x_vs_10x() {
+        let pt_vd = titled_patient_view();
+        let obs_vd = titled_obs_view();
+        let join_body = inline_lib_body(
+            "SELECT p.patient_id, o.obs_id FROM pts p INNER JOIN obs o ON p.patient_id = o.patient_id",
+            &[("pts", pt_vd), ("obs", obs_vd)],
+            "json",
+            Some(20),
+        );
+
+        let (server_1x, backend_1x) = create_server_with(|c| {
+            c.sof_peek_first_page_size = Some(64);
+        })
+        .await;
+        seed_patients_and_obs(&backend_1x, 100).await;
+
+        let resp_1x = server_1x
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&join_body)
+            .await;
+        resp_1x.assert_status(StatusCode::OK);
+        let d1 = parse_rfc8941_dict(resp_1x.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(d1.get("stop").map(String::as_str), Some("rows"));
+        assert_eq!(d1.get("basis").map(String::as_str), Some("prefix"));
+        assert_eq!(d1.get("joins").map(String::as_str), Some("unaligned"));
+        assert_eq!(d1.get("rows").map(String::as_str), Some("20"));
+        let res_1x: usize = d1["resources"].parse().unwrap();
+
+        let (server_10x, backend_10x) = create_server_with(|c| {
+            c.sof_peek_first_page_size = Some(64);
+        })
+        .await;
+        seed_patients_and_obs(&backend_10x, 1_000).await;
+
+        let resp_10x = server_10x
+            .post("/$sql-run")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .add_header(PREFER, HeaderValue::from_static("peek"))
+            .json(&join_body)
+            .await;
+        resp_10x.assert_status(StatusCode::OK);
+        let d10 = parse_rfc8941_dict(resp_10x.header("x-hfs-peek").to_str().unwrap());
+        assert_eq!(d10.get("stop").map(String::as_str), Some("rows"));
+        assert_eq!(d10.get("basis").map(String::as_str), Some("prefix"));
+        assert_eq!(d10.get("joins").map(String::as_str), Some("unaligned"));
+        assert_eq!(d10.get("rows").map(String::as_str), Some("20"));
+        let res_10x: usize = d10["resources"].parse().unwrap();
+
+        assert_eq!(res_1x, 128);
+        assert_eq!(
+            res_10x, res_1x,
+            "multi-relation peek resources must stay flat from 1x ({res_1x}) to 10x ({res_10x})"
+        );
     }
 }

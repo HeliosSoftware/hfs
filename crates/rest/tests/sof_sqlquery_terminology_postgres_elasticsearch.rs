@@ -205,4 +205,9 @@ async fn postgres_elasticsearch_composite_inline_library_prefix_peek() {
         .await;
     sof_peek_library::assert_inline_library_peek_contract(&harness.server, &harness.tenant, 8, 8)
         .await;
+    let capped = harness.server_with_config(|c| {
+        c.sof_peek_max_resources = 3;
+        c.sof_peek_first_page_size = Some(2);
+    });
+    sof_peek_library::assert_inline_library_peek_capped_join(&capped, &harness.tenant, 3).await;
 }

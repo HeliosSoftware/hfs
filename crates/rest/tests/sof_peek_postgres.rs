@@ -418,6 +418,13 @@ mod sof_peek_postgres_tests {
 
         // Shared inline Library peek assertions.
         super::sof_peek_library::assert_inline_library_peek_contract(&server, &tid, 15, 15).await;
+        let mut capped_config = ServerConfig::for_testing();
+        capped_config.request_timeout = 30;
+        capped_config.sof_peek_first_page_size = Some(2);
+        capped_config.sof_peek_max_resources = 4;
+        let capped_server = create_test_server(Arc::clone(&backend), capped_config);
+        super::sof_peek_library::assert_inline_library_peek_capped_join(&capped_server, &tid, 4)
+            .await;
 
         let tenant_hdr = HeaderValue::from_str(&tid).unwrap();
         let pt_vd =
@@ -509,10 +516,48 @@ mod sof_peek_postgres_tests {
             "G4: repeated OneShot Library peek at stop=rows must return identical rows and order"
         );
 
-        // 3. EXPLAIN assertion: sliced CTE uses an index scan on `resources`.
+        // 2b. R8: PostgreSQL canonical ordering (`ROW(__hfs_peek_q.*)::text COLLATE "C"`)
+        // survives duplicate output columns named `peek_q` or `__hfs_peek_q`.
+        for sql in [
+            "SELECT patient_id AS peek_q, gender AS peek_q FROM pts",
+            "SELECT patient_id AS __hfs_peek_q, gender AS __hfs_peek_q FROM pts",
+        ] {
+            let dup_body = super::sof_peek_library::inline_library_parameters(
+                sql,
+                &[(
+                    "pts",
+                    super::sof_peek_library::patient_view(
+                        "http://example.org/ViewDefinition/pg-lib-dup-pts",
+                    ),
+                )],
+                "json",
+                Some(5),
+            );
+            let dup_first = rw_server
+                .post("/$sql-run")
+                .add_header(X_TENANT_ID, HeaderValue::from_str(&tid).unwrap())
+                .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+                .json(&dup_body)
+                .await;
+            dup_first.assert_status(StatusCode::OK);
+            let dup_second = rw_server
+                .post("/$sql-run")
+                .add_header(X_TENANT_ID, HeaderValue::from_str(&tid).unwrap())
+                .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+                .json(&dup_body)
+                .await;
+            dup_second.assert_status(StatusCode::OK);
+            assert_eq!(
+                dup_first.text(),
+                dup_second.text(),
+                "R8: canonical ordering must succeed and be repeatable for `{sql}`"
+            );
+        }
+
+        // 3. R12: EXPLAIN assertion on the composed and wrapped production
+        // statement with bound parameters: sliced CTE uses an index scan with
+        // an Index Cond referencing `id`.
         let client = backend.get_client().await.expect("pg client");
-        // Seed enough filler rows across another tenant or same tenant so the
-        // planner prefers the index over a tiny-table Seq Scan, and ANALYZE.
         let explain_tid = format!("pg-peek-explain-{}", Uuid::new_v4().simple());
         let explain_ctx = tenant(&explain_tid);
         for i in 0..400 {
@@ -520,7 +565,7 @@ mod sof_peek_postgres_tests {
                 .create(
                     &explain_ctx,
                     "Patient",
-                    json!({"resourceType": "Patient", "id": format!("ep-{i:04}")}),
+                    json!({"resourceType": "Patient", "id": format!("ep-{i:04}"), "gender": "female"}),
                     FhirVersion::R4,
                 )
                 .await
@@ -531,28 +576,67 @@ mod sof_peek_postgres_tests {
             .await
             .expect("analyze resources");
 
-        let plan_row = client
-            .query_one(
-                "EXPLAIN (FORMAT JSON) \
-                 SELECT * FROM ( \
-                   WITH \"__sof_raw_0\"(\"c0\") AS ( \
-                     SELECT r.id FROM resources r \
-                     WHERE r.tenant_id = $1 AND r.resource_type = $2 AND r.is_deleted = FALSE \
-                       AND r.id COLLATE \"C\" > $3 AND r.id COLLATE \"C\" <= $4 \
-                   ) \
-                   SELECT \"c0\" AS \"id\" FROM \"__sof_raw_0\" \
-                 ) AS peek_q ORDER BY peek_q::text COLLATE \"C\" LIMIT 101",
-                &[&explain_tid, &"Patient", &"", &"ep-0010"],
-            )
+        let explain_query = helios_persistence::core::sof_runner::NativeSqlQuery {
+            relations: vec![helios_persistence::core::sof_runner::NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "pts".to_string(),
+                labels: vec!["pts".to_string()],
+                source: helios_persistence::core::sof_runner::NativeRelationSource::View(
+                    flat_patient_view(),
+                ),
+                slice: Some(helios_persistence::core::sof_runner::ViewSlice::Range {
+                    after: "ep-0001".to_string(),
+                    through: "ep-0010".to_string(),
+                }),
+            }],
+            sql: "SELECT id, gender FROM pts".to_string(),
+            bindings: Vec::new(),
+            filters: helios_persistence::core::sof_runner::ViewFilters::default(),
+            max_rows: 101,
+            timeout: Duration::from_secs(5),
+            peek: true,
+            peek_order: helios_persistence::core::sof_runner::PeekOrder::Canonical { columns: 2 },
+        };
+        let plan_json = backend
+            .explain_sql_query(FhirVersion::R4, &explain_ctx, explain_query)
             .await
-            .expect("explain sliced cte");
-        let plan_json: Value = plan_row.get(0);
-        let plan_text = plan_json.to_string();
+            .expect("explain composed and wrapped sliced query");
+
+        fn has_id_index_scan(node: &Value) -> bool {
+            let is_index_scan = node
+                .get("Node Type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| {
+                    matches!(t, "Index Scan" | "Index Only Scan" | "Bitmap Index Scan")
+                });
+            let index_cond_has_id = node
+                .get("Index Cond")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("id"));
+            if is_index_scan && index_cond_has_id {
+                return true;
+            }
+            if let Some(plan) = node.get("Plan")
+                && has_id_index_scan(plan)
+            {
+                return true;
+            }
+            if let Some(plans) = node.get("Plans").and_then(Value::as_array)
+                && plans.iter().any(has_id_index_scan)
+            {
+                return true;
+            }
+            if let Some(arr) = node.as_array()
+                && arr.iter().any(has_id_index_scan)
+            {
+                return true;
+            }
+            false
+        }
+
         assert!(
-            plan_text.contains("Index Scan")
-                || plan_text.contains("Index Only Scan")
-                || plan_text.contains("Bitmap Index Scan"),
-            "expected PostgreSQL EXPLAIN on sliced CTE to use an index scan, got:\n{plan_text}"
+            has_id_index_scan(&plan_json),
+            "expected PostgreSQL EXPLAIN on composed+wrapped sliced query to use an index scan with an Index Cond on `id`, got:\n{plan_json}"
         );
     }
 }
