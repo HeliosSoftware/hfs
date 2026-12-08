@@ -820,7 +820,10 @@ pub(crate) fn check_direct_depends_on_limits(
         unique.insert(dep.url.as_str());
     }
     if unique.len() > max_vds {
-        return Err(max_nodes_error(unique.len(), max_vds));
+        // Report the node the walk would stop at, the first one past the
+        // limit, as `build_plan` does, so the message does not depend on
+        // whether this pre-check or the walk caught the excess (#1804).
+        return Err(max_nodes_error(max_vds.saturating_add(1), max_vds));
     }
     Ok(())
 }
