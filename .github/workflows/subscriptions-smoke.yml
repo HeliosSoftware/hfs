@@ -314,6 +314,7 @@ jobs:
           echo "HFS_SUBSCRIPTION_SMTP_PORT=$MP_SMTP_PORT" >> $GITHUB_ENV
           echo "HFS_SUBSCRIPTION_SMTP_ENCRYPTION=none" >> $GITHUB_ENV
           echo "HFS_SUBSCRIPTION_SMTP_FROM=hfs@smoke.test" >> $GITHUB_ENV
+          echo "HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS=example.test" >> $GITHUB_ENV
           echo "MAILPIT_HTTP_URL=http://$DOCKER_HOST_IP:$MP_HTTP_PORT" >> $GITHUB_ENV
 
       - name: Install websocat

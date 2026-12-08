@@ -17,7 +17,7 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use tracing::{debug, warn};
 
 use crate::channels::{ChannelDispatcher, DispatchResult};
-use crate::config::{SmtpEncryption, SmtpSettings};
+use crate::config::{ANY_RECIPIENT_DOMAIN, SmtpEncryption, SmtpSettings};
 use crate::error::SubscriptionError;
 use crate::manager::{ActiveSubscription, PayloadContent};
 
@@ -133,6 +133,13 @@ impl EmailChannel {
             Ok(mb) => mb,
             Err(msg) => return Ok(DispatchResult::PermanentError(msg)),
         };
+        if let Err(msg) = check_recipient_domains(
+            endpoint,
+            &subscription.channel.headers,
+            &self.settings.allowed_recipient_domains,
+        ) {
+            return Ok(DispatchResult::PermanentError(msg));
+        }
 
         // 2. Payload / MIME policy.
         let payload_mime = subscription
@@ -364,6 +371,48 @@ fn parse_mailto(endpoint: &str) -> Result<Mailbox, String> {
         .map_err(|e| format!("invalid email recipient '{address}': {e}"))
 }
 
+/// Checks every address an email Subscription would have the server mail,
+/// the `mailto:` endpoint and a `Cc` header, against the operator's
+/// recipient domains ([`SmtpSettings::allowed_recipient_domains`]).
+///
+/// An address that cannot be parsed is refused, since its domain cannot be
+/// judged. With an [`ANY_RECIPIENT_DOMAIN`] entry nothing is checked.
+pub(crate) fn check_recipient_domains(
+    endpoint: &str,
+    headers: &[String],
+    allowed_domains: &[String],
+) -> Result<(), String> {
+    if allowed_domains
+        .iter()
+        .any(|domain| domain.trim() == ANY_RECIPIENT_DOMAIN)
+    {
+        return Ok(());
+    }
+    let to = parse_mailto(endpoint)?;
+    require_allowed_domain(&to, allowed_domains)?;
+    if let Some(cc) = HeaderOverrides::from_subscription(headers).cc {
+        let cc = cc
+            .parse::<Mailbox>()
+            .map_err(|e| format!("invalid Cc: address: {e}"))?;
+        require_allowed_domain(&cc, allowed_domains)?;
+    }
+    Ok(())
+}
+
+fn require_allowed_domain(mailbox: &Mailbox, allowed_domains: &[String]) -> Result<(), String> {
+    let domain = mailbox.email.domain();
+    if allowed_domains
+        .iter()
+        .any(|allowed| allowed.trim().eq_ignore_ascii_case(domain))
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "email recipient domain '{domain}' is not one this server may send to \
+         (HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS)"
+    ))
+}
+
 fn render_subject(
     subscription: &ActiveSubscription,
     default_template: &Option<String>,
@@ -539,7 +588,19 @@ mod tests {
             allow_from_override: false,
             default_subject: None,
             timeout_secs: 10,
+            allowed_recipient_domains: vec!["example.test".into()],
         }
+    }
+
+    fn smtp_settings_allowing(domains: &[&str]) -> SmtpSettings {
+        SmtpSettings {
+            allowed_recipient_domains: domains.iter().map(|d| d.to_string()).collect(),
+            ..smtp_settings(SmtpEncryption::None)
+        }
+    }
+
+    fn domains(list: &[&str]) -> Vec<String> {
+        list.iter().map(|d| d.to_string()).collect()
     }
 
     fn sub(
@@ -873,6 +934,182 @@ mod tests {
         );
         let result = channel.dispatch(&s, &native_bundle()).await.unwrap();
         assert!(matches!(result, DispatchResult::PermanentError(_)));
+    }
+
+    #[test]
+    fn recipient_domains_admit_only_listed_domains() {
+        let allowed = domains(&["example.test", "Hospital.Example"]);
+        assert!(check_recipient_domains("mailto:nurse@example.test", &[], &allowed).is_ok());
+        assert!(check_recipient_domains("mailto:nurse@EXAMPLE.TEST", &[], &allowed).is_ok());
+        assert!(check_recipient_domains("mailto:ops@hospital.example", &[], &allowed).is_ok());
+        assert!(
+            check_recipient_domains("mailto:nurse@example.test?subject=hello", &[], &allowed)
+                .is_ok()
+        );
+
+        let err =
+            check_recipient_domains("mailto:anyone@elsewhere.example", &[], &allowed).unwrap_err();
+        assert!(err.contains("elsewhere.example"), "{err}");
+        assert!(
+            err.contains("HFS_SUBSCRIPTION_SMTP_ALLOWED_RECIPIENT_DOMAINS"),
+            "{err}"
+        );
+
+        for refused in [
+            "mailto:nurse@sub.example.test",
+            "mailto:nurse@example.test.elsewhere.example",
+            "mailto:nurse@notexample.test",
+            "mailto:not-an-email-address",
+            "mailto:nurse@example.test,anyone@elsewhere.example",
+            "http://example.test",
+        ] {
+            assert!(
+                check_recipient_domains(refused, &[], &allowed).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn recipient_domains_cover_the_cc_header() {
+        let allowed = domains(&["example.test"]);
+        let to = "mailto:nurse@example.test";
+        assert!(
+            check_recipient_domains(to, &["Cc: audit@example.test".to_string()], &allowed).is_ok()
+        );
+        assert!(
+            check_recipient_domains(
+                to,
+                &["Reply-To: reply@elsewhere.example".to_string()],
+                &allowed
+            )
+            .is_ok()
+        );
+        for header in [
+            "Cc: third-party@elsewhere.example",
+            "cc: third-party@elsewhere.example",
+            "Cc: audit@example.test, third-party@elsewhere.example",
+            "Cc: not-an-address",
+        ] {
+            assert!(
+                check_recipient_domains(to, &[header.to_string()], &allowed).is_err(),
+                "{header}"
+            );
+        }
+        let last_wins = [
+            "Cc: audit@example.test".to_string(),
+            "Cc: third-party@elsewhere.example".to_string(),
+        ];
+        assert!(check_recipient_domains(to, &last_wins, &allowed).is_err());
+    }
+
+    #[test]
+    fn no_recipient_domain_admits_no_recipient() {
+        assert!(check_recipient_domains("mailto:nurse@example.test", &[], &[]).is_err());
+    }
+
+    #[test]
+    fn the_any_entry_admits_every_recipient() {
+        let any = domains(&["example.test", "*"]);
+        assert!(check_recipient_domains("mailto:anyone@elsewhere.example", &[], &any).is_ok());
+        assert!(
+            check_recipient_domains(
+                "mailto:nurse@example.test",
+                &["Cc: third-party@elsewhere.example".to_string()],
+                &any
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_sends_nothing_to_a_recipient_outside_the_allowed_domains() {
+        let transport = CapturingTransport::new();
+        let channel = EmailChannel::with_transport(
+            transport.clone(),
+            smtp_settings_allowing(&["example.test"]),
+        );
+        let s = sub(
+            Some("mailto:anyone@elsewhere.example"),
+            PayloadContent::IdOnly,
+            vec![],
+            None,
+        );
+        for result in [
+            channel.dispatch(&s, &native_bundle()).await.unwrap(),
+            channel.handshake(&s, &native_bundle()).await.unwrap(),
+        ] {
+            match result {
+                DispatchResult::PermanentError(msg) => {
+                    assert!(msg.contains("elsewhere.example"), "{msg}")
+                }
+                other => panic!("expected PermanentError, got {other:?}"),
+            }
+        }
+        assert!(transport.take_sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_sends_nothing_when_the_cc_is_outside_the_allowed_domains() {
+        let transport = CapturingTransport::new();
+        let channel = EmailChannel::with_transport(
+            transport.clone(),
+            smtp_settings_allowing(&["example.test"]),
+        );
+        let s = sub(
+            Some("mailto:nurse@example.test"),
+            PayloadContent::IdOnly,
+            vec!["Cc: third-party@elsewhere.example".into()],
+            None,
+        );
+        let result = channel.dispatch(&s, &native_bundle()).await.unwrap();
+        assert!(matches!(result, DispatchResult::PermanentError(_)));
+        assert!(transport.take_sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_sends_nothing_when_no_recipient_domain_is_configured() {
+        let transport = CapturingTransport::new();
+        let channel = EmailChannel::with_transport(transport.clone(), smtp_settings_allowing(&[]));
+        let s = sub(
+            Some("mailto:nurse@example.test"),
+            PayloadContent::IdOnly,
+            vec![],
+            None,
+        );
+        let result = channel.dispatch(&s, &native_bundle()).await.unwrap();
+        assert!(matches!(result, DispatchResult::PermanentError(_)));
+        assert!(transport.take_sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_delivers_to_an_allowed_recipient_and_cc() {
+        let transport = CapturingTransport::new();
+        let channel = EmailChannel::with_transport(
+            transport.clone(),
+            smtp_settings_allowing(&["example.test", "hospital.example"]),
+        );
+        let s = sub(
+            Some("mailto:nurse@example.test"),
+            PayloadContent::IdOnly,
+            vec!["Cc: audit@hospital.example".into()],
+            None,
+        );
+        let result = channel.dispatch(&s, &native_bundle()).await.unwrap();
+        assert!(matches!(result, DispatchResult::Success));
+        let sent = transport.take_sent();
+        assert_eq!(sent.len(), 1);
+        let recipients: Vec<String> = sent[0]
+            .envelope()
+            .to()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            recipients,
+            ["nurse@example.test", "audit@hospital.example"],
+            "{recipients:?}"
+        );
     }
 
     #[tokio::test]

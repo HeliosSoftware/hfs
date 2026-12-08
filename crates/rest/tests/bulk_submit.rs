@@ -15,9 +15,9 @@ use helios_persistence::backends::local_fs::LocalFsOutputStore;
 use helios_persistence::backends::sqlite::{SqliteBackend, SqliteBackendConfig};
 use helios_persistence::core::{
     BulkSubmitJobStore, BulkSubmitProvider, DefaultSubmitWorker, ExportOutputStore, ExportPartKey,
-    ManifestPhase, ManifestPublicationStatus, RemoteFile, RemoteManifest, ResourceStorage,
-    SubmissionId, SubmitClaimStrategy, SubmitFileRecord, SubmitInputFetcher, SubmitWorkerStorage,
-    WorkerId, submission_output_job_id,
+    ManifestPhase, ManifestPublicationStatus, ManifestStatus, RemoteFile, RemoteManifest,
+    ResourceStorage, SubmissionId, SubmitClaimStrategy, SubmitFileRecord, SubmitInputFetcher,
+    SubmitWorkerStorage, WorkerId, submission_output_job_id,
 };
 use helios_persistence::error::StorageResult;
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
@@ -755,6 +755,180 @@ async fn test_drained_submission_frees_its_concurrency_slot() {
             .status_code(),
         StatusCode::TOO_MANY_REQUESTS,
         "a submission with work in flight must still count toward the cap"
+    );
+}
+
+/// A kick-off that carries a manifest and closes the submission in the same
+/// request still has that manifest to ingest, so it holds a concurrency slot
+/// until the manifest finishes. Closing a submission does not take its queued
+/// work out of the count.
+#[tokio::test]
+async fn test_completed_submission_holds_its_slot_while_its_manifest_is_queued() {
+    let (server, backend, fetcher, output, _tmp) = create_submit_server_with(
+        mock_fetcher(),
+        BulkSubmitConfig {
+            max_concurrent_per_tenant: 1,
+            max_concurrent_anonymous: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert_eq!(
+        server
+            .post("/$bulk-submit")
+            .json(&kickoff_body_with_status("one-shot-1", "completed"))
+            .await
+            .status_code(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        backend
+            .count_active_submissions_all_tenants()
+            .await
+            .expect("count across tenants"),
+        1,
+        "a closed submission with a queued manifest still counts"
+    );
+
+    let refused = server
+        .post("/$bulk-submit")
+        .json(&kickoff_body_with_status("one-shot-2", "completed"))
+        .await;
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.text()
+    );
+    // The per-tenant cap is not what refuses a caller that names a new tenant.
+    let refused = server
+        .post("/$bulk-submit")
+        .add_header("x-tenant-id", "another-tenant")
+        .json(&kickoff_body_with_status("one-shot-2", "completed"))
+        .await;
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.text()
+    );
+
+    drain_submit(&backend, &fetcher, &output).await;
+    assert_eq!(
+        backend
+            .count_active_submissions_all_tenants()
+            .await
+            .expect("count across tenants"),
+        0
+    );
+    assert_eq!(
+        server
+            .post("/$bulk-submit")
+            .json(&kickoff_body_with_status("one-shot-2", "completed"))
+            .await
+            .status_code(),
+        StatusCode::OK,
+        "the slot frees once the closed submission's manifest has run"
+    );
+}
+
+/// A drained submission holds no slot (#850), so a further manifest on it is
+/// admitted on the same terms as a new submission: refused while the tenant
+/// is at its cap, and refused before `replacesManifestUrl` retires anything.
+#[tokio::test]
+async fn test_new_manifest_on_a_drained_submission_is_held_to_the_cap() {
+    let (server, backend, fetcher, output, _tmp) = create_submit_server_with(
+        mock_fetcher(),
+        BulkSubmitConfig {
+            max_concurrent_per_tenant: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let another_manifest = |replaces: bool| {
+        let mut body = kickoff_body_at("https://provider/manifest-2.json");
+        if replaces {
+            body["parameter"]
+                .as_array_mut()
+                .expect("parameters")
+                .push(json!({
+                    "name": "replacesManifestUrl",
+                    "valueUrl": "https://provider/manifest.json"
+                }));
+        }
+        body
+    };
+
+    // `it-1` ingests to the end and stays open; `other` then takes the slot.
+    assert_eq!(
+        server
+            .post("/$bulk-submit")
+            .json(&kickoff_body())
+            .await
+            .status_code(),
+        StatusCode::OK
+    );
+    drain_submit(&backend, &fetcher, &output).await;
+    assert_eq!(
+        server
+            .post("/$bulk-submit")
+            .json(&kickoff_body_with_status("other", "in-progress"))
+            .await
+            .status_code(),
+        StatusCode::OK
+    );
+
+    for replaces in [false, true] {
+        let refused = server
+            .post("/$bulk-submit")
+            .json(&another_manifest(replaces))
+            .await;
+        assert_eq!(
+            refused.status_code(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "replaces={replaces}: {}",
+            refused.text()
+        );
+    }
+    let tenant = TenantContext::new(
+        TenantId::new("test-tenant"),
+        TenantPermissions::full_access(),
+    );
+    let it_1 = SubmissionId::new("http://ehr|ehr-1", "it-1");
+    let manifests = backend
+        .list_manifests(&tenant, &it_1)
+        .await
+        .expect("list manifests");
+    assert_eq!(
+        manifests.len(),
+        1,
+        "a refused kick-off must add no manifest"
+    );
+    assert_eq!(
+        manifests[0].status,
+        ManifestStatus::Completed,
+        "a refused kick-off must not retire the manifest it names"
+    );
+
+    // With the slot free again the same request is admitted.
+    drain_submit(&backend, &fetcher, &output).await;
+    assert_eq!(
+        server
+            .post("/$bulk-submit")
+            .json(&another_manifest(false))
+            .await
+            .status_code(),
+        StatusCode::OK
+    );
+    // And a submission with a manifest in flight takes further ones freely.
+    assert_eq!(
+        server
+            .post("/$bulk-submit")
+            .json(&kickoff_body_at("https://provider/manifest-3.json"))
+            .await
+            .status_code(),
+        StatusCode::OK
     );
 }
 
@@ -2764,5 +2938,98 @@ async fn test_capability_statement_lists_submit_exactly_where_served() {
     assert_eq!(
         submit_statuses(&disabled).await,
         [StatusCode::NOT_IMPLEMENTED; 2]
+    );
+}
+
+/// #2711: without authentication the tenant is whatever the caller names, so
+/// a kick-off without a principal is also held to a server-wide cap that
+/// counts submissions across all tenants. Naming a new tenant per kick-off
+/// does not get around it, and a slot frees when a closed submission's
+/// manifest has run.
+#[tokio::test]
+async fn test_anonymous_kickoffs_share_one_cap_across_invented_tenants() {
+    let (server, backend, fetcher, output, _tmp) = create_submit_server_with(
+        mock_fetcher(),
+        BulkSubmitConfig {
+            max_concurrent_anonymous: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    for tenant in ["invented-1", "invented-2"] {
+        assert_eq!(
+            server
+                .post("/$bulk-submit")
+                .add_header("x-tenant-id", tenant)
+                .json(&kickoff_body_with_status("sub-1", "in-progress"))
+                .await
+                .status_code(),
+            StatusCode::OK,
+            "kick-off for {tenant}"
+        );
+    }
+    assert_eq!(
+        backend
+            .count_active_submissions_all_tenants()
+            .await
+            .expect("count across tenants"),
+        2
+    );
+
+    let refused = server
+        .post("/$bulk-submit")
+        .add_header("x-tenant-id", "invented-3")
+        .json(&kickoff_body_with_status("sub-1", "in-progress"))
+        .await;
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.text()
+    );
+    assert!(refused.headers().get("retry-after").is_some());
+    let invented = TenantContext::new(
+        TenantId::new("invented-3"),
+        TenantPermissions::full_access(),
+    );
+    assert_eq!(
+        backend
+            .count_active_submissions(&invented)
+            .await
+            .expect("count for the refused tenant"),
+        0,
+        "a refused kick-off must not create a submission"
+    );
+
+    assert_eq!(
+        server
+            .post("/$bulk-submit")
+            .add_header("x-tenant-id", "invented-1")
+            .json(&status_only_body("sub-1", "completed"))
+            .await
+            .status_code(),
+        StatusCode::OK
+    );
+    let still_refused = server
+        .post("/$bulk-submit")
+        .add_header("x-tenant-id", "invented-3")
+        .json(&kickoff_body_with_status("sub-1", "in-progress"))
+        .await;
+    assert_eq!(
+        still_refused.status_code(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a closed submission keeps its place while its manifest is queued"
+    );
+    drain_submit(&backend, &fetcher, &output).await;
+    assert_eq!(
+        server
+            .post("/$bulk-submit")
+            .add_header("x-tenant-id", "invented-3")
+            .json(&kickoff_body_with_status("sub-1", "in-progress"))
+            .await
+            .status_code(),
+        StatusCode::OK,
+        "a closed submission must free its place once its manifest has run"
     );
 }
