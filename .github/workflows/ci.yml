@@ -105,8 +105,8 @@ jobs:
     # Bound the whole job so a genuine hang fails fast instead of parking a
     # runner for hours. Healthy runs on the slowest runner (the old Windows
     # agent) took ~105-115 min, so 120 cancelled good runs; 180 left headroom.
-    # 300 adds the wait for a Docker host slot (up to 120 min); the test step
-    # carries its own 150-minute bound.
+    # 300 adds the wait for a Docker host slot (up to 120 min); the two test
+    # steps carry their own bounds.
     timeout-minutes: 300
     steps:
       - name: Verify DOCKER_HOST is set
@@ -239,9 +239,8 @@ jobs:
           mode: preflight
           min-free-gb: ${{ runner.os == 'Linux' && '90' || '175' }}
 
-      # The build and the test run are separate steps so each gets its own
-      # timing, and the run splits `mongodb_tests` into its own lane. See
-      # .github/scripts/test-rust.sh.
+      # The build and the two test phases are separate steps so each gets its
+      # own timing. See .github/scripts/test-rust.sh.
       #
       # The build step reports its peak memory (process RAM and swap, from the
       # container's cgroup) in the job summary and uploads cargo's `--timings`
@@ -260,9 +259,30 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      # Everything that starts no container: unit tests, doc-tests and the
+      # ~370 of ~430 integration targets docker-free-tests.py lists. Before the
+      # slot, not inside it: the job used to hold one of the host's two slots
+      # for the whole test step, and the jobs behind it waited on their agents
+      # with nothing running (21 minutes on average, 2026-11-29..12-07). If
+      # this step fails the job stops here and takes no slot.
+      #
+      # `--all-features` enables R5, so this is the one job where the R5 FHIRPath
+      # conformance suite is live rather than compiled to its `#[cfg(not(R5))]`
+      # no-op twin. HFS_REQUIRE_R5 makes that a hard requirement here: if the
+      # feature ever stops being enabled, `r5_suite_must_not_be_a_noop` fails
+      # instead of the suite quietly verifying nothing (issue #307).
+      - name: Run tests that need no Docker
+        shell: bash
+        timeout-minutes: 120
+        env:
+          HFS_REQUIRE_R5: "1"
+          HFS_TEST_PLAN: ${{ runner.temp }}/test-plan.txt
+        run: bash .github/scripts/test-rust.sh run-local
+
       # Cap how many testcontainer suites share the Docker host; see
-      # .github/scripts/docker-host-slot.sh. Taken after the build, which
-      # needs no containers, so a waiting job has already done that work.
+      # .github/scripts/docker-host-slot.sh. Taken after the build and the
+      # tests above, which need no containers, so a waiting job has already
+      # done that work and holds the slot only for the tests that use the host.
       # `vars.DOCKER_HOST_TEST_SLOTS` overrides the default of 2 (0 = no cap).
       - name: Wait for a Docker host slot
         # Not when "Select tests" found no selected test that starts a
@@ -273,12 +293,11 @@ jobs:
           DOCKER_HOST_TEST_SLOTS: ${{ vars.DOCKER_HOST_TEST_SLOTS }}
         run: bash .github/scripts/docker-host-slot.sh acquire
 
-      # `--all-features` enables R5, so this is the one job where the R5 FHIRPath
-      # conformance suite is live rather than compiled to its `#[cfg(not(R5))]`
-      # no-op twin. HFS_REQUIRE_R5 makes that a hard requirement here: if the
-      # feature ever stops being enabled, `r5_suite_must_not_be_a_noop` fails
-      # instead of the suite quietly verifying nothing (issue #307).
-      - name: Run tests with all features
+      # The tests that start containers, with `mongodb_tests` in its own lane.
+      - name: Run tests that need Docker
+        # Not when "Select tests" found no selected test that starts a
+        # container, as for the slot above.
+        if: steps.plan.outputs.docker != 'false'
         shell: bash
         # The step's own bound, now that the job's has room for the slot wait.
         timeout-minutes: 150
@@ -312,7 +331,7 @@ jobs:
           # suite pass vacuously for its entire existence (#390).
           RUN_MINIO_S3_ES_TESTS: "1"
           HFS_TEST_PLAN: ${{ runner.temp }}/test-plan.txt
-        run: bash .github/scripts/test-rust.sh run
+        run: bash .github/scripts/test-rust.sh run-docker
 
       # The MinIO suite as a whole stays opt-in (RUN_MINIO_S3_TESTS) because the
       # full S3 resource-CRUD tests are slow. The per-user settings subset is not
@@ -366,6 +385,19 @@ jobs:
         shell: bash
         run: bash .github/scripts/docker-host-slot.sh release
 
+      # On a pull request this job is the only one that starts containers, so
+      # it reaps them itself instead of leaving that to `cleanup-test-containers`.
+      # That job took 12 seconds but had to wait for an agent first (19 minutes
+      # at the median, over five hours at the 90th percentile, 2026-11-29..12-07),
+      # and the run was not finished until it had.
+      - name: Reap this run's testcontainers
+        if: always() && github.event_name == 'pull_request'
+        uses: ./.github/actions/reap-test-containers
+
+      - name: GC the Docker host
+        if: always() && github.event_name == 'pull_request'
+        uses: ./.github/actions/docker-host-gc
+
       # Last step, and non-fatal by construction. `clean: false` above keeps the
       # target dir warm across runs, which is what makes this job fit in 120
       # minutes — but cargo never evicts the artifacts a bump or a toolchain
@@ -390,18 +422,14 @@ jobs:
     # leg's live Mongo container mid-suite); it now runs only on its own
     # schedule, under its own run_id.
     needs: [test-rust, coverage]
-    if: always()
-    env:
-      # Orphan sweep only. Must comfortably exceed the longest CI job runtime so
-      # a *concurrent* run's live containers on the shared docker host are never
-      # killed mid-test. The extended beta/nightly legs run ~90 minutes, so 90
-      # was not enough; 180 matches the docker-host-gc default.
-      MAX_CONTAINER_AGE_MIN: 180
+    # Not on a pull request: `test-rust` is the only job that starts containers
+    # there, and reaps them in its own last steps.
+    if: always() && github.event_name != 'pull_request'
     steps:
-      # Only the composite action is needed here, not the tree — a cone-mode
+      # Only the composite actions are needed here, not the tree — a cone-mode
       # sparse checkout keeps this job as cheap as it was before it had any
       # checkout at all.
-      - name: Check out the Docker host GC action
+      - name: Check out the cleanup actions
         uses: actions/checkout@v7
         with:
           # Into its own directory, never the shared runner checkout. A sparse
@@ -417,47 +445,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Reap this run's testcontainers
-        run: |
-          # testcontainers-rs removes a container only from `Drop for
-          # ContainerAsync`, and every suite parks its container in a `static
-          # OnceCell` — statics are never dropped, so even a fully green run
-          # leaks one container per test binary. The `watchdog` feature does not
-          # help: it fires on SIGTERM/SIGINT/SIGQUIT, not on normal exit or on
-          # the SIGKILL an OOM-kill delivers. Reaping here is the only cleanup.
-          #
-          # The test helpers stamp `github.run_id`, which is exactly what makes
-          # them reapable. No age guard: these are *this* run's containers, and
-          # by construction they are only minutes old.
-          #
-          # `-v` is load-bearing. The postgres/elasticsearch/mongo images all
-          # declare VOLUME in their Dockerfiles, so every testcontainer gets an
-          # anonymous volume — and plain `docker rm -f` leaves it behind
-          # forever. That is what filled the shared host's 200G ZFS quota until
-          # containerd could not even write meta.db and *every* container start
-          # failed with "disk quota exceeded". `-v` removes only anonymous
-          # volumes; named volumes are never touched.
-          docker ps -aq --filter "label=github.run_id=${{ github.run_id }}" \
-            | xargs -r docker rm -fv || true
-
-      - name: Sweep orphaned testcontainers from dead runs
-        run: |
-          # Backstop for containers the run_id filter cannot see: leaks from runs
-          # that died before reaching this job, and the few suites that don't
-          # stamp github.run_id. testcontainers-rs unconditionally applies
-          # `org.testcontainers.managed-by=testcontainers` to every container, so
-          # that label plus an age guard is a safe net.
-          now=$(date +%s)
-          reaped=0
-          for id in $(docker ps -q --filter "label=org.testcontainers.managed-by=testcontainers"); do
-            started=$(docker inspect -f '{{.State.StartedAt}}' "$id" 2>/dev/null) || continue
-            age_min=$(( (now - $(date -d "$started" +%s)) / 60 ))
-            if [ "$age_min" -ge "$MAX_CONTAINER_AGE_MIN" ]; then
-              echo "Reaping orphan $id (age ${age_min}m)"
-              docker rm -fv "$id" || true
-              reaped=$((reaped + 1))
-            fi
-          done
-          echo "Swept ${reaped} orphaned testcontainer(s)."
+        uses: ./.gc-actions/.github/actions/reap-test-containers
 
       # Last, so it runs after the reaps above have released this run's volumes.
       # `ci.yml` fires on every push and PR, which makes this the sweep that
@@ -483,7 +471,11 @@ jobs:
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
     runs-on: [self-hosted, "${{ matrix.os }}"]
-    needs: [test-rust]
+    # No `needs: [test-rust]`: this job builds pysof itself and uses nothing
+    # `test-rust` produces. Waiting for it only meant queueing for an agent a
+    # second time, after the ~50 minutes of `test-rust`, for a one-minute job
+    # (20 minutes at the median, over six hours at the 90th percentile,
+    # 2026-11-29..12-07). The tag-only `build` still needs both.
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -1234,7 +1226,8 @@ jobs:
     # (HeliosSoftware/Hl7.Fhir.FhirPath.Validator) ships no macOS build, and
     # the FHIRPath crate's own tests run on Windows in windows-nightly.yml.
     runs-on: [self-hosted, Linux]
-    needs: [test-rust]
+    # No `needs: [test-rust]`, for the reason given on `test-python`: it builds
+    # `fhirpath-server` itself.
     # This job had no ceiling at all, so a hang held a scarce self-hosted
     # runner until GitHub's 6h default fired. Green runs are ~15-20 min (#287).
     timeout-minutes: 45
@@ -1647,7 +1640,22 @@ jobs:
             // Comments are stripped first: the corpus carries commented-out tests
             // (testMatchesUnicodeCharacters), and demanding a result for a test that is
             // not live would make this gate permanently and unfixably red.
-            const xml = fs.readFileSync(xmlPath, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+            //
+            // <hacker> is stripped too (#3480). Upstream wraps the tests written to
+            // break engines (ReDoS, exponential growth, deep nesting) in <hacker>, not
+            // in <tests> directly, "so that a runner that reads tests/group/test doesn't
+            // run it by mistake", and the validator is such a runner: it never produces
+            // a result for them. The count is printed so the exclusion stays visible.
+            let hackerTests = 0;
+            const xml = fs.readFileSync(xmlPath, 'utf8')
+              .replace(/<!--[\s\S]*?-->/g, '')
+              .replace(/<hacker\b[^>]*>[\s\S]*?<\/hacker>/g, block => {
+                hackerTests += (block.match(/<test\s+name="/g) || []).length;
+                return '';
+              });
+            if (hackerTests) {
+              core.info(`Manifest: ${hackerTests} test(s) inside <hacker> are not part of this gate; the validator does not run that group.`);
+            }
             const expected = [];
             const re = /<group\s+name="([^"]+)"|<test\s+name="([^"]+)"([^>]*)>/g;
             let m, group = null;

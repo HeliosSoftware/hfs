@@ -223,6 +223,8 @@ chart-legend-history-loading = history loading
 # primary). Shown in the chart area; the notice line below explains it.
 chart-counts-unsupported = Resource counts are not available for this storage backend.
 chart-counts-unsupported-note = This storage backend cannot count stored resources, so no totals or chart are shown. This does not mean the tenant is empty.
+chart-withheld = Resource figures are not shown without a verified sign-in.
+chart-withheld-note = No totals or chart are shown: this request carries no verified sign-in, so the server cannot tell which tenant's figures it may show. This does not mean the tenant is empty.
 # #1078: when the figures on the page were read. $time is a UTC time,
 # prefixed with the date when it is not today (e.g. "14:02:31 UTC").
 chart-as-of = As of { $time }.
@@ -287,6 +289,8 @@ history-metadata-hidden = { $count ->
    *[other] { $count } metadata changes hidden
 }
 history-textual = Show full text diff
+history-changes-truncated = Only the first { $count } field changes are shown; these versions differ in more.
+history-textual-truncated = Only the first { $count } lines are shown; these versions are too different for a complete line-by-line view.
 history-only-metadata = Only metadata changed between these versions.
 history-identical = These two versions are identical.
 history-deleted = { $version } is a deletion — there is nothing to diff against.
@@ -2028,7 +2032,9 @@ hts-home-chart-hint-series-5xx = 5xx responses only
 ## Bearer-only authentication (#1560): auth is on, no browser sign-in configured
 auth-bearer-only = Authentication is enabled on this server, but no browser sign-in is configured. Pages that call the FHIR API from the browser — Resources, Batch / Transaction, saved queries and preferences — are refused with 401. Set HFS_UI_LOGIN_CLIENT_ID to enable the sign-in, or use the API directly with a bearer token.
 auth-admin-scope = This page manages tenants and bulk-import submissions for the whole server. Your sign-in does not carry a system-level scope with the permission it needs (system/*.r to view, system/*.c to create, system/*.d to delete), so the request was refused.
+auth-admin-tenant-bound = This page manages tenants and bulk-import submissions for the whole server. Your sign-in is bound to one tenant, so it cannot administer the server whatever scopes it holds. Sign in with a system-level account that carries no tenant claim.
 auth-unverified-session = This server could not verify the access token behind your sign-in, so it cannot tell which tenant you may see and this page was refused. Sign out and sign in again; if it keeps happening, ask the administrator to check the server's token validation settings (issuer, audience and signing keys).
+auth-tenant-claim-refused = Your sign-in is verified, but the tenant named in its access token is not one this server can serve (the claim is malformed or names a tenant reserved for internal use), so this page was refused. Ask the administrator to check the tenant claim your identity provider issues for your account.
 batch-sign-in-required = This server has no browser sign-in configured, so this page cannot authenticate the request. Set HFS_UI_LOGIN_CLIENT_ID to execute bundles from here.
 batch-too-large = The bundle is larger than this server accepts. Split it into smaller bundles, or raise HFS_MAX_BODY_SIZE on the server.
 batch-connection-dropped = The connection closed before the server answered. If your session has expired, sign in again; the bundle may also be larger than this server accepts.
