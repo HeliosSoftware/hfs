@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# pr-wait - block until an HFS pull request needs attention or its CI is green.
+#
+# Usage: pr-wait <pr-number|url> [--repo owner/name] [--until green|any-change]
+#                [--interval seconds] [--timeout seconds]
+#
+# Prints one line per real event. Exit codes:
+#   0  --until condition met (CI green on the current head, or PR merged)
+#   1  needs you: a check failed, conflicts, a new comment/review, head moved,
+#      PR closed, or cancelled checks that nobody re-ran
+#   2  bad input or the GitHub API could not be read
+#   3  timed out with CI still running
+#
+# REST only. On this repo `gh pr checks --json` does not exist in older gh
+# builds (it prints usage and exits 0), and `gh pr view --comments` fails on a
+# Projects-classic GraphQL error, so neither is used here.
+
+set -u
+
+repo="HeliosSoftware/hfs"
+until_cond="green"
+interval=180
+timeout=10800
+pr=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo) repo="${2:-}"; shift 2 ;;
+    --until) until_cond="${2:-}"; shift 2 ;;
+    --interval) interval="${2:-}"; shift 2 ;;
+    --timeout) timeout="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "pr-wait: unknown option $1" >&2; exit 2 ;;
+    *) pr="$1"; shift ;;
+  esac
+done
+
+# Accept a PR URL: take owner/name and the number from it.
+if [[ "$pr" =~ github\.com/([^/]+/[^/]+)/pull/([0-9]+) ]]; then
+  repo="${BASH_REMATCH[1]}"
+  pr="${BASH_REMATCH[2]}"
+fi
+pr="${pr#\#}"
+if ! [[ "$pr" =~ ^[0-9]+$ ]]; then
+  echo "pr-wait: need a PR number or URL" >&2
+  exit 2
+fi
+case "$until_cond" in green|any-change) ;; *) echo "pr-wait: --until must be green or any-change" >&2; exit 2 ;; esac
+if ! [[ "$interval" =~ ^[0-9]+$ && "$timeout" =~ ^[0-9]+$ ]] || [ "$interval" -lt 30 ]; then
+  echo "pr-wait: --interval (>= 30) and --timeout are whole seconds" >&2
+  exit 2
+fi
+command -v gh >/dev/null && command -v jq >/dev/null || { echo "pr-wait: needs gh and jq" >&2; exit 2; }
+
+say() { printf '%s PR #%s: %s\n' "$(date -u +%H:%M:%SZ)" "$pr" "$*"; }
+
+# One watcher per PR: every watcher on an account shares one rate limit.
+lock="${TMPDIR:-/tmp}/pr-wait-${repo//\//-}-$pr.pid"
+if [ -f "$lock" ] && kill -0 "$(cat "$lock" 2>/dev/null)" 2>/dev/null; then
+  echo "pr-wait: pid $(cat "$lock") already watches PR #$pr; not starting a second watcher" >&2
+  exit 2
+fi
+echo $$ > "$lock"
+trap 'rm -f "$lock"' EXIT
+
+api() { gh api "$@" 2>/dev/null; }
+
+# Comments, review comments and reviews, as "kind id login" lines.
+activity() {
+  {
+    api "repos/$repo/issues/$pr/comments?per_page=100" --paginate \
+      --jq '.[] | "comment \(.id) \(.user.login)"'
+    api "repos/$repo/pulls/$pr/comments?per_page=100" --paginate \
+      --jq '.[] | "review-comment \(.id) \(.user.login)"'
+    api "repos/$repo/pulls/$pr/reviews?per_page=100" --paginate \
+      --jq '.[] | "review \(.id) \(.user.login) \(.state)"'
+  } | sort
+}
+
+start=$(date +%s)
+api_failures=0
+first=1
+head=""
+seen_activity=""
+reported=""      # check names already reported as failed/cancelled, one per line
+green_polls=0
+last_summary=""
+last_merge_state=""
+
+while :; do
+  pull=$(api "repos/$repo/pulls/$pr")
+  if [ -z "$pull" ]; then
+    api_failures=$((api_failures + 1))
+    if [ "$api_failures" -ge 5 ]; then
+      say "could not read the PR five times in a row (rate limit? run: gh api rate_limit --jq .resources.core)"
+      exit 2
+    fi
+    sleep "$interval"
+    continue
+  fi
+  api_failures=0
+
+  state=$(jq -r .state <<<"$pull")
+  merged=$(jq -r .merged <<<"$pull")
+  sha=$(jq -r .head.sha <<<"$pull")
+  merge_state=$(jq -r .mergeable_state <<<"$pull")
+
+  if [ "$merged" = "true" ]; then say "merged"; exit 0; fi
+  if [ "$state" != "open" ]; then say "closed without merging"; exit 1; fi
+
+  if [ -z "$head" ]; then
+    head="$sha"
+    seen_activity=$(activity)
+    say "watching head ${sha:0:9} (until $until_cond, poll ${interval}s)"
+  elif [ "$sha" != "$head" ]; then
+    say "head moved ${head:0:9} -> ${sha:0:9}; start pr-wait again for the new head"
+    exit 1
+  fi
+
+  if [ "$merge_state" != "$last_merge_state" ]; then
+    case "$merge_state" in
+      dirty) say "conflicts with the base branch (mergeable_state=dirty)"; exit 1 ;;
+      behind) say "behind the base branch (mergeable_state=behind)" ;;
+    esac
+    last_merge_state="$merge_state"
+  fi
+
+  now_activity=$(activity)
+  new_activity=$(comm -13 <(printf '%s\n' "$seen_activity") <(printf '%s\n' "$now_activity") | sed '/^$/d')
+  if [ -n "$new_activity" ]; then
+    while read -r kind id login rest; do
+      say "new $kind by $login${rest:+ ($rest)} [id $id]"
+    done <<<"$new_activity"
+    exit 1
+  fi
+
+  runs=$(api "repos/$repo/commits/$sha/check-runs?per_page=100" --paginate --jq '.check_runs[]' | jq -s .)
+  if [ -z "$runs" ]; then
+    sleep "$interval"
+    continue
+  fi
+
+  total=$(jq 'length' <<<"$runs")
+  pending=$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")
+  failed=$(jq -r '.[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "action_required" or .conclusion == "startup_failure") | "\(.name)\t\(.conclusion)\t\(.html_url)"' <<<"$runs")
+  cancelled=$(jq -r '.[] | select(.conclusion == "cancelled") | .name' <<<"$runs")
+
+  if [ -n "$failed" ]; then
+    while IFS=$'\t' read -r name conclusion url; do
+      say "check FAILED: $name ($conclusion) $url"
+    done <<<"$failed"
+    exit 1
+  fi
+
+  if [ -n "$cancelled" ]; then
+    while read -r name; do
+      if ! grep -qxF "$name" <<<"$reported"; then
+        say "check cancelled: $name (waiting to see whether it is re-run)"
+        reported="$reported"$'\n'"$name"
+      fi
+    done <<<"$cancelled"
+  fi
+
+  summary="$((total - pending))/$total checks complete"
+  if [ "$summary" != "$last_summary" ]; then
+    [ "$until_cond" = "any-change" ] && [ "$first" -eq 0 ] && { say "$summary"; exit 0; }
+    say "$summary"
+    last_summary="$summary"
+  fi
+
+  # The check set grows mid-run: matrix jobs appear only after the jobs they
+  # need have passed. "Everything complete" must hold on two polls in a row,
+  # with the same number of checks, before it counts.
+  if [ "$total" -gt 0 ] && [ "$pending" -eq 0 ]; then
+    green_polls=$((green_polls + 1))
+    if [ "$green_polls" -ge 2 ]; then
+      if [ -n "$cancelled" ]; then
+        say "all checks finished but still cancelled: $(tr '\n' ',' <<<"$cancelled" | sed 's/,$//')"
+        exit 1
+      fi
+      case "$merge_state" in
+        behind) say "CI green on ${sha:0:9} ($total checks); branch is BEHIND base" ;;
+        *) say "CI green on ${sha:0:9} ($total checks)" ;;
+      esac
+      exit 0
+    fi
+  else
+    green_polls=0
+  fi
+
+  first=0
+  if [ $(( $(date +%s) - start )) -ge "$timeout" ]; then
+    say "timed out after ${timeout}s with $pending checks still running; start pr-wait again"
+    exit 3
+  fi
+  if [ "$green_polls" -ge 1 ]; then sleep 60; else sleep "$interval"; fi
+done

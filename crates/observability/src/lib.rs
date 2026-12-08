@@ -32,6 +32,9 @@
 //!   PostgreSQL connection pools (ceiling, open, idle, waiting callers),
 //!   sampled at scrape time from sources the server registers (#1907). Only
 //!   a fixed `pool` label.
+//! - [`auth_metrics`] — a counter of authenticated requests served from the
+//!   default tenant because the token carried no tenant claim (#2704). No
+//!   labels.
 //! - [`panics`] — answers a request whose handler panicked with `500` and an
 //!   OperationOutcome instead of a closed connection, and logs it (#3145).
 //! - [`shutdown`] — the SIGINT/SIGTERM future every server drains on.
@@ -66,6 +69,8 @@
 //! - OTLP *metrics* are expected to be produced by an OpenTelemetry Collector
 //!   scraping `/metrics`; the app itself only pushes OTLP *traces*.
 
+pub mod auth_metrics;
+pub mod bootstrap_metrics;
 pub mod composite_metrics;
 pub mod dashboard;
 pub mod dashboard_counters;

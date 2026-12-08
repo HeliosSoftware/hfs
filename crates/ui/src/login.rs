@@ -32,7 +32,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use chrono::Utc;
-use helios_auth::{AccessOutcome, PENDING_COOKIE, SESSION_COOKIE, SessionStore};
+use helios_auth::{AccessOutcome, SessionStore};
 use serde::Deserialize;
 
 use crate::WebState;
@@ -107,7 +107,8 @@ pub(crate) async fn require_session(
     // once with a session the API had just discarded — one stale page showing
     // a raw 401 before the next navigation redirected — so the gate now settles
     // the session's fate before anything renders.
-    let session = match helios_auth::cookie_value(request.headers(), SESSION_COOKIE) {
+    let session_cookie = login.sessions.config().session_cookie();
+    let session = match helios_auth::cookie_value(request.headers(), session_cookie) {
         Some(id) => match login.sessions.access_token(&id).await {
             AccessOutcome::Token(token) => login.sessions.get(&id).map(|session| (session, token)),
             AccessOutcome::NoSession => None,
@@ -213,10 +214,12 @@ fn administrative_permission(method: &axum::http::Method) -> helios_auth::SmartP
 
 /// Middleware: with a login installed, an administrative route is reached
 /// only when the principal [`require_session`] stamped from the session's
-/// verified token carries a `system/*` scope with the method's permission.
-/// Anything else is answered `403` with the shell's notice. Without a login
-/// installed this is a no-op: the bearer-only posture refuses these routes
-/// elsewhere, and with authentication off nothing can be asked.
+/// verified token carries no tenant claim and holds a `system/*` scope with
+/// the method's permission. A token bound to a tenant is refused on every
+/// method, as on the JSON `/admin/tenants` API. Anything else is answered
+/// `403` with the shell's notice. Without a login installed this is a no-op:
+/// the bearer-only posture refuses these routes elsewhere, and with
+/// authentication off nothing can be asked.
 pub(crate) async fn require_system_scope(
     State(state): State<WebState>,
     request: Request,
@@ -226,26 +229,28 @@ pub(crate) async fn require_system_scope(
         return next.run(request).await;
     }
     let permission = administrative_permission(request.method());
-    let allowed = request
-        .extensions()
-        .get::<helios_auth::Principal>()
-        .is_some_and(|principal| principal.scopes.has_system_scope(permission));
-    match allowed {
-        true => next.run(request).await,
-        false => {
-            let locale = request
-                .extensions()
-                .get::<crate::i18n::RequestLocale>()
-                .copied()
-                .unwrap_or_default();
-            (
-                StatusCode::FORBIDDEN,
-                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                crate::i18n::I18n::new(locale).t("auth-admin-scope"),
-            )
-                .into_response()
+    let principal = request.extensions().get::<helios_auth::Principal>();
+    let refusal = match principal {
+        Some(principal) if principal.tenant_id().is_some_and(|t| !t.is_empty()) => {
+            Some("auth-admin-tenant-bound")
         }
-    }
+        Some(principal) if principal.scopes.has_system_scope(permission) => None,
+        _ => Some("auth-admin-scope"),
+    };
+    let Some(notice) = refusal else {
+        return next.run(request).await;
+    };
+    let locale = request
+        .extensions()
+        .get::<crate::i18n::RequestLocale>()
+        .copied()
+        .unwrap_or_default();
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        crate::i18n::I18n::new(locale).t(notice),
+    )
+        .into_response()
 }
 
 /// Stamped by [`require_session`] next to the identity-only principal when
@@ -304,11 +309,16 @@ pub(crate) async fn login(
     let next = query.next.as_deref().unwrap_or("/ui");
     let (pending_id, authorize_url) = login.sessions.begin(next).await;
     tracing::info!(next = %next, "web login started; redirecting to the identity provider");
-    let secure = login.sessions.config().cookie_secure;
+    let config = login.sessions.config();
     let mut response = Redirect::to(&authorize_url).into_response();
     append_cookie(
         &mut response,
-        &cookie(PENDING_COOKIE, &pending_id, Some(600), secure),
+        &cookie(
+            config.pending_cookie(),
+            &pending_id,
+            Some(600),
+            config.cookie_secure,
+        ),
     );
     response
 }
@@ -334,13 +344,16 @@ pub(crate) async fn callback(
     let Some(login) = state.login.as_ref() else {
         return not_configured();
     };
-    let secure = login.sessions.config().cookie_secure;
+    let config = login.sessions.config();
+    let secure = config.cookie_secure;
+    let pending_cookie = config.pending_cookie();
 
     if let Some(error) = query.error {
         let detail = query.error_description.unwrap_or_default();
         return login_failed(
             StatusCode::BAD_REQUEST,
             &format!("the identity provider refused the login: {error} {detail}"),
+            pending_cookie,
             secure,
         );
     }
@@ -348,13 +361,15 @@ pub(crate) async fn callback(
         return login_failed(
             StatusCode::BAD_REQUEST,
             "the callback carried no code or state",
+            pending_cookie,
             secure,
         );
     };
-    let Some(pending_id) = helios_auth::cookie_value(request.headers(), PENDING_COOKIE) else {
+    let Some(pending_id) = helios_auth::cookie_value(request.headers(), pending_cookie) else {
         return login_failed(
             StatusCode::BAD_REQUEST,
             "no login is pending in this browser — start again from /ui/login",
+            pending_cookie,
             secure,
         );
     };
@@ -373,12 +388,17 @@ pub(crate) async fn callback(
             let mut response = Redirect::to(&next).into_response();
             append_cookie(
                 &mut response,
-                &cookie(SESSION_COOKIE, &session.id, None, secure),
+                &cookie(config.session_cookie(), &session.id, None, secure),
             );
-            append_cookie(&mut response, &cookie(PENDING_COOKIE, "", Some(0), secure));
+            append_cookie(&mut response, &cookie(pending_cookie, "", Some(0), secure));
             response
         }
-        Err(err) => login_failed(StatusCode::BAD_REQUEST, &err.to_string(), secure),
+        Err(err) => login_failed(
+            StatusCode::BAD_REQUEST,
+            &err.to_string(),
+            pending_cookie,
+            secure,
+        ),
     }
 }
 
@@ -389,7 +409,8 @@ pub(crate) async fn logout(State(state): State<WebState>, request: Request) -> R
         return not_configured();
     };
     let secure = login.sessions.config().cookie_secure;
-    let session_id = helios_auth::cookie_value(request.headers(), SESSION_COOKIE);
+    let session_cookie = login.sessions.config().session_cookie();
+    let session_id = helios_auth::cookie_value(request.headers(), session_cookie);
     let end_session = match session_id.as_deref() {
         Some(id) => login.sessions.logout(id).await,
         None => None,
@@ -415,7 +436,7 @@ pub(crate) async fn logout(State(state): State<WebState>, request: Request) -> R
         "web logout; session cleared"
     );
     let mut response = Redirect::to(&target).into_response();
-    append_cookie(&mut response, &cookie(SESSION_COOKIE, "", Some(0), secure));
+    append_cookie(&mut response, &cookie(session_cookie, "", Some(0), secure));
     response
 }
 
@@ -427,14 +448,14 @@ fn not_configured() -> Response {
         .into_response()
 }
 
-fn login_failed(status: StatusCode, detail: &str, secure: bool) -> Response {
+fn login_failed(status: StatusCode, detail: &str, pending_cookie: &str, secure: bool) -> Response {
     let mut response = (
         status,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
         format!("Login failed: {detail}"),
     )
         .into_response();
-    append_cookie(&mut response, &cookie(PENDING_COOKIE, "", Some(0), secure));
+    append_cookie(&mut response, &cookie(pending_cookie, "", Some(0), secure));
     response
 }
 
@@ -478,11 +499,15 @@ mod tests {
 
     #[test]
     fn session_cookie_is_httponly_lax_and_secure_by_default() {
-        let c = cookie(SESSION_COOKIE, "abc", None, true);
-        assert_eq!(c, "hfs_session=abc; Path=/; HttpOnly; SameSite=Lax; Secure");
-        let dev = cookie(SESSION_COOKIE, "abc", None, false);
-        assert!(!dev.contains("Secure"));
-        let cleared = cookie(SESSION_COOKIE, "", Some(0), true);
+        let c = cookie(helios_auth::HOST_SESSION_COOKIE, "abc", None, true);
+        assert_eq!(
+            c,
+            "__Host-hfs_session=abc; Path=/; HttpOnly; SameSite=Lax; Secure"
+        );
+        assert!(!c.contains("Domain"));
+        let dev = cookie(helios_auth::SESSION_COOKIE, "abc", None, false);
+        assert_eq!(dev, "hfs_session=abc; Path=/; HttpOnly; SameSite=Lax");
+        let cleared = cookie(helios_auth::HOST_SESSION_COOKIE, "", Some(0), true);
         assert!(cleared.ends_with("Max-Age=0"));
     }
 }
@@ -501,7 +526,7 @@ pub(crate) async fn session_authorization(
     headers: &axum::http::HeaderMap,
 ) -> Option<String> {
     let login = state.login.as_ref()?;
-    let id = helios_auth::cookie_value(headers, SESSION_COOKIE)?;
+    let id = helios_auth::cookie_value(headers, login.sessions.config().session_cookie())?;
     match login.sessions.access_token(&id).await {
         AccessOutcome::Token(token) => Some(format!("Bearer {token}")),
         AccessOutcome::NoSession => None,
@@ -632,18 +657,18 @@ mod selfcall_tests {
     async fn session_authorization_is_the_session_bearer_only_for_a_valid_cookie() {
         let state = web_state(Some(store()));
         assert_eq!(
-            session_authorization(&state, &cookie("hfs_lang=es; hfs_session=sess-1")).await,
+            session_authorization(&state, &cookie("hfs_lang=es; __Host-hfs_session=sess-1")).await,
             Some(format!("Bearer {TOKEN}"))
         );
         assert_eq!(session_authorization(&state, &HeaderMap::new()).await, None);
         assert_eq!(
-            session_authorization(&state, &cookie("hfs_session=nope")).await,
+            session_authorization(&state, &cookie("__Host-hfs_session=nope")).await,
             None
         );
         // No login installed: the cookie means nothing.
         let no_login = web_state(None);
         assert_eq!(
-            session_authorization(&no_login, &cookie("hfs_session=sess-1")).await,
+            session_authorization(&no_login, &cookie("__Host-hfs_session=sess-1")).await,
             None
         );
     }
@@ -652,7 +677,7 @@ mod selfcall_tests {
     async fn caller_for_prefers_the_browser_header_then_the_session_then_nothing() {
         let state = web_state(Some(store()));
 
-        let mut both = cookie("hfs_session=sess-1");
+        let mut both = cookie("__Host-hfs_session=sess-1");
         both.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer browser-token"),
@@ -664,7 +689,7 @@ mod selfcall_tests {
         );
         assert_eq!(caller.tenant, "clinic-a");
 
-        let caller = caller_for(&state, &cookie("hfs_session=sess-1"), "clinic-a").await;
+        let caller = caller_for(&state, &cookie("__Host-hfs_session=sess-1"), "clinic-a").await;
         assert_eq!(
             caller.authorization.as_deref(),
             Some(format!("Bearer {TOKEN}").as_str())
@@ -690,7 +715,7 @@ mod selfcall_tests {
         let state = web_state(Some(store()));
 
         // Session cookie, no browser header: the session's bearer goes on.
-        let sent = built_headers(&state, &cookie("hfs_session=sess-1")).await;
+        let sent = built_headers(&state, &cookie("__Host-hfs_session=sess-1")).await;
         assert_eq!(
             sent.get("authorization").and_then(|v| v.to_str().ok()),
             Some(format!("Bearer {TOKEN}").as_str())
@@ -701,7 +726,7 @@ mod selfcall_tests {
         );
 
         // The browser's own header still wins, verbatim.
-        let mut both = cookie("hfs_session=sess-1");
+        let mut both = cookie("__Host-hfs_session=sess-1");
         both.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer browser-token"),
@@ -770,14 +795,14 @@ mod selfcall_tests {
         };
 
         // Same order as every other page: the session's bearer goes on.
-        let sent = import_headers(&state, &to_self, &cookie("hfs_session=sess-1")).await;
+        let sent = import_headers(&state, &to_self, &cookie("__Host-hfs_session=sess-1")).await;
         assert_eq!(
             sent.get("authorization").and_then(|v| v.to_str().ok()),
             Some(format!("Bearer {TOKEN}").as_str())
         );
 
         // The browser's own header still wins.
-        let mut both = cookie("hfs_session=sess-1");
+        let mut both = cookie("__Host-hfs_session=sess-1");
         both.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer browser-token"),
@@ -794,7 +819,7 @@ mod selfcall_tests {
             recipient_base_url: "https://recipient.example".to_string(),
             ..Default::default()
         };
-        let sent = import_headers(&state, &elsewhere, &cookie("hfs_session=sess-1")).await;
+        let sent = import_headers(&state, &elsewhere, &cookie("__Host-hfs_session=sess-1")).await;
         assert!(sent.get("authorization").is_none());
     }
 }
