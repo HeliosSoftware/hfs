@@ -1,0 +1,287 @@
+//! With authentication off, a state-changing request a browser marks as
+//! coming from another origin is refused with `403`, through the full
+//! middleware stack assembled in `create_app_with_config`:
+//!
+//! - a `POST` with no `Content-Type` (sent without a preflight) and a
+//!   preflighted `DELETE` / `PUT` from another origin store nothing;
+//! - an origin listed in `HFS_CORS_ORIGINS` may write, `*` lists none;
+//! - requests without browser provenance headers, same-origin requests,
+//!   reads and search by `POST` are not affected;
+//! - with authentication on the rule is not mounted.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::body::Bytes;
+use axum::http::StatusCode;
+use axum_test::TestServer;
+use helios_audit::ExclusionFilter;
+use helios_auth::{AuthConfig, AuthError, AuthProvider, Principal};
+use helios_persistence::backends::sqlite::{SqliteBackend, SqliteBackendConfig};
+use helios_rest::{AuthMiddlewareState, ServerConfig};
+use serde_json::{Value, json};
+
+const TENANT: &str = "test-tenant";
+const EVIL_ORIGIN: &str = "http://evil.test:18200";
+const APP_ORIGIN: &str = "https://app.example";
+
+/// An in-memory SQLite backend with the spec SearchParameters loaded.
+fn backend() -> SqliteBackend {
+    let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("data"))
+        .unwrap_or_else(|| PathBuf::from("data"));
+    let backend_config = SqliteBackendConfig {
+        data_dir: Some(data_dir),
+        ..Default::default()
+    };
+    let backend = SqliteBackend::with_config(":memory:", backend_config)
+        .expect("Failed to create SQLite backend");
+    backend.init_schema().expect("Failed to init schema");
+    backend
+}
+
+/// CORS on, as in the default configuration, with the given origins.
+fn config(cors_origins: &str) -> ServerConfig {
+    ServerConfig {
+        default_tenant: TENANT.to_string(),
+        enable_cors: true,
+        cors_origins: cors_origins.to_string(),
+        ..ServerConfig::for_testing()
+    }
+}
+
+fn server(cors_origins: &str) -> TestServer {
+    let app = helios_rest::create_app_with_config(backend(), config(cors_origins));
+    TestServer::new(app).expect("test server")
+}
+
+fn patient(family: &str) -> Value {
+    json!({
+        "resourceType": "Patient",
+        "name": [{"family": family}]
+    })
+}
+
+async fn put_patient(server: &TestServer, id: &str) {
+    let mut body = patient("Stored");
+    body["id"] = json!(id);
+    let response = server
+        .put(&format!("/Patient/{id}"))
+        .add_header("x-tenant-id", TENANT)
+        .content_type("application/fhir+json")
+        .json(&body)
+        .await;
+    assert_eq!(response.status_code(), StatusCode::CREATED);
+}
+
+async fn read_status(server: &TestServer, id: &str) -> StatusCode {
+    server
+        .get(&format!("/Patient/{id}"))
+        .add_header("x-tenant-id", TENANT)
+        .await
+        .status_code()
+}
+
+fn assert_refused(response: &axum_test::TestResponse) {
+    assert_eq!(response.status_code(), StatusCode::FORBIDDEN);
+    let outcome: Value = response.json();
+    assert_eq!(outcome["resourceType"], "OperationOutcome");
+    assert_eq!(outcome["issue"][0]["code"], "forbidden");
+}
+
+#[tokio::test]
+async fn an_untyped_cross_site_post_creates_nothing() {
+    let server = server("*");
+    let body = Bytes::from(patient("ChromiumNoCors").to_string());
+
+    let response = server
+        .post("/Patient")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .bytes(body.clone())
+        .await;
+    assert_refused(&response);
+
+    let search = server
+        .get("/Patient")
+        .add_header("x-tenant-id", TENANT)
+        .await;
+    assert_eq!(search.status_code(), StatusCode::OK);
+    let bundle: Value = search.json();
+    assert!(
+        bundle["entry"].as_array().is_none_or(|e| e.is_empty()),
+        "the refused create was stored: {bundle}"
+    );
+
+    let direct = server
+        .post("/Patient")
+        .add_header("x-tenant-id", TENANT)
+        .bytes(body)
+        .await;
+    assert_eq!(direct.status_code(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_cross_site_delete_and_update_change_nothing() {
+    let server = server("*");
+    put_patient(&server, "xo1").await;
+
+    let delete = server
+        .delete("/Patient/xo1")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .await;
+    assert_refused(&delete);
+    assert_eq!(read_status(&server, "xo1").await, StatusCode::OK);
+
+    let mut body = patient("Overwritten");
+    body["id"] = json!("xo2");
+    let update = server
+        .put("/Patient/xo2")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("sec-fetch-site", "same-site")
+        .content_type("application/fhir+json")
+        .json(&body)
+        .await;
+    assert_refused(&update);
+    assert_eq!(read_status(&server, "xo2").await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn without_sec_fetch_site_the_origin_has_to_name_the_host() {
+    let server = server("*");
+    put_patient(&server, "h1").await;
+
+    let foreign = server
+        .delete("/Patient/h1")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("host", "hfs.example:8080")
+        .await;
+    assert_refused(&foreign);
+    assert_eq!(read_status(&server, "h1").await, StatusCode::OK);
+
+    let same = server
+        .delete("/Patient/h1")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", "http://hfs.example:8080")
+        .add_header("host", "hfs.example:8080")
+        .await;
+    assert_ne!(same.status_code(), StatusCode::FORBIDDEN);
+    assert!(same.status_code().is_success(), "{}", same.status_code());
+}
+
+#[tokio::test]
+async fn same_origin_and_non_browser_writes_are_not_affected() {
+    let server = server("*");
+    put_patient(&server, "s1").await;
+
+    let same_origin = server
+        .delete("/Patient/s1")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("sec-fetch-site", "same-origin")
+        .await;
+    assert!(
+        same_origin.status_code().is_success(),
+        "{}",
+        same_origin.status_code()
+    );
+}
+
+#[tokio::test]
+async fn a_listed_origin_may_write() {
+    let server = server(APP_ORIGIN);
+
+    let listed = server
+        .post("/Patient")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", APP_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .content_type("application/fhir+json")
+        .json(&patient("Listed"))
+        .await;
+    assert_eq!(listed.status_code(), StatusCode::CREATED);
+
+    let unlisted = server
+        .post("/Patient")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .content_type("application/fhir+json")
+        .json(&patient("Unlisted"))
+        .await;
+    assert_refused(&unlisted);
+}
+
+#[tokio::test]
+async fn cross_site_reads_and_search_by_post_are_not_refused() {
+    let server = server("*");
+    put_patient(&server, "r1").await;
+
+    let read = server
+        .get("/Patient/r1")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .await;
+    assert_eq!(read.status_code(), StatusCode::OK);
+
+    let search = server
+        .post("/Patient/_search")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .content_type("application/x-www-form-urlencoded")
+        .bytes(Bytes::from_static(b"_id=r1"))
+        .await;
+    assert_eq!(search.status_code(), StatusCode::OK);
+}
+
+/// Rejects every bearer.
+struct RejectingProvider;
+
+#[async_trait]
+impl AuthProvider for RejectingProvider {
+    async fn authenticate(&self, _authorization_header: &str) -> Result<Principal, AuthError> {
+        Err(AuthError::InvalidSignature)
+    }
+
+    fn name(&self) -> &str {
+        "rejecting"
+    }
+}
+
+#[tokio::test]
+async fn with_authentication_on_the_bearer_decides_not_the_origin() {
+    let auth = Arc::new(AuthMiddlewareState {
+        provider: Arc::new(RejectingProvider),
+        config: Arc::new(AuthConfig::default()),
+        audit_sink: Arc::new(helios_audit::sinks::NullSink),
+        audit_source_observer: "Device/test".to_string(),
+        audit_exclusion_filter: ExclusionFilter::new(vec![]),
+        tenant_url_routing: false,
+        sessions: None,
+        public_base_url: "http://localhost:8080".to_string(),
+    });
+    let app = helios_rest::create_app_with_auth(
+        backend(),
+        config("*"),
+        AuthConfig::default(),
+        Some(auth),
+        None,
+    );
+    let server = TestServer::new(app).expect("test server");
+
+    let response = server
+        .delete("/Patient/a1")
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .await;
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+}
