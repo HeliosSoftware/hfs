@@ -330,6 +330,13 @@ impl TenantExtractor {
             // never calls `validate()`, and collapsing to a reserved default
             // would put every unauthenticated request in the shared tenant.
             reject_reserved_tenant(&config.default_tenant, TenantSource::Default)?;
+            tracing::debug!(
+                sub = %principal.subject(),
+                iss = %principal.issuer(),
+                tenant = %config.default_tenant,
+                "Authenticated token carries no tenant claim; serving the default tenant"
+            );
+            helios_observability::auth_metrics::record_tenant_claim_fallback();
             return Ok(TenantExtractor::new_with_url_route(
                 &config.default_tenant,
                 TenantSource::Default,

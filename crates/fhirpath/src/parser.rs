@@ -471,6 +471,19 @@ impl fmt::Display for Literal {
     }
 }
 
+/// A postfix step, applied to the expression on its left once the whole run
+/// of steps is parsed.
+enum Postfix {
+    Invocation(Invocation),
+    Indexer(Expression),
+}
+
+/// [`Postfix`] for the span-tracking parser.
+enum SpannedPostfix {
+    Invocation(SpannedInvocation),
+    Indexer(SpannedExpression),
+}
+
 /// Helper function to remove backticks from identifiers if present
 fn clean_backtick_identifier(id: &str) -> String {
     if id.starts_with('`') && id.ends_with('`') && id.len() >= 3 {
@@ -1229,32 +1242,28 @@ pub fn parser<'src>()
                             .or_not(), // Make arguments optional
                     ),
                 )
-                .map(|(name, params_opt)| {
-                    // Create the correct Invocation based on whether params were found
-                    let invocation = match params_opt {
-                        Some(params) => Invocation::Function(name, params),
-                        None => Invocation::Member(name),
-                    };
-                    // Return the closure
-                    Box::new(move |left: Expression| {
-                        Expression::Invocation(Box::new(left), invocation.clone())
-                    }) as Box<dyn Fn(Expression) -> Expression>
+                .map(|(name, params_opt)| match params_opt {
+                    Some(params) => Postfix::Invocation(Invocation::Function(name, params)),
+                    None => Postfix::Invocation(Invocation::Member(name)),
                 }),
             // Indexer
             expr.clone()
                 .delimited_by(just('[').padded(), just(']').padded())
-                .map(|idx| {
-                    Box::new(move |left: Expression| {
-                        Expression::Indexer(Box::new(left), Box::new(idx.clone()))
-                    }) as Box<dyn Fn(Expression) -> Expression>
-                }),
+                .map(Postfix::Indexer),
         ))
         .boxed(); // Box the choice result
 
         let atom_with_postfix = atom
             .clone()
             .then(postfix_op.repeated().collect::<Vec<_>>())
-            .map(|(left, ops)| ops.into_iter().fold(left, |acc, op| op(acc)));
+            .map(|(left, ops)| {
+                ops.into_iter().fold(left, |acc, op| match op {
+                    Postfix::Invocation(invocation) => {
+                        Expression::Invocation(Box::new(acc), invocation)
+                    }
+                    Postfix::Indexer(index) => Expression::Indexer(Box::new(acc), Box::new(index)),
+                })
+            });
 
         // Prefix operators (Polarity)
         let prefix_op = choice((just('+').to('+'), just('-').to('-'))).padded();
@@ -2033,44 +2042,37 @@ pub fn spanned_parser<'src>()
                         ),
                     )
                     .map_with(|(name, params_opt), extra| {
-                        let op_end = extra.span().end;
                         let invocation = match params_opt {
                             Some(params) => SpannedInvocation::Function(name, params),
                             None => SpannedInvocation::Member(name),
                         };
-                        Box::new(move |left: SpannedExpression| {
-                            let start = left.span.position;
-                            make_spanned(
-                                SpannedExprKind::Invocation(Box::new(left), invocation.clone()),
-                                start,
-                                op_end,
-                            )
-                        })
-                            as Box<dyn Fn(SpannedExpression) -> SpannedExpression>
+                        (SpannedPostfix::Invocation(invocation), extra.span().end)
                     }),
                 // Indexer
                 spanned_expr
                     .clone()
                     .delimited_by(just('[').padded(), just(']').padded())
-                    .map_with(|idx, extra| {
-                        let op_end = extra.span().end;
-                        Box::new(move |left: SpannedExpression| {
-                            let start = left.span.position;
-                            make_spanned(
-                                SpannedExprKind::Indexer(Box::new(left), Box::new(idx.clone())),
-                                start,
-                                op_end,
-                            )
-                        })
-                            as Box<dyn Fn(SpannedExpression) -> SpannedExpression>
-                    }),
+                    .map_with(|idx, extra| (SpannedPostfix::Indexer(idx), extra.span().end)),
             ))
             .boxed();
 
             let atom_with_postfix = atom
                 .clone()
                 .then(postfix_op.repeated().collect::<Vec<_>>())
-                .map(|(left, ops)| ops.into_iter().fold(left, |acc, op| op(acc)));
+                .map(|(left, ops)| {
+                    ops.into_iter().fold(left, |acc, (op, op_end)| {
+                        let start = acc.span.position;
+                        let kind = match op {
+                            SpannedPostfix::Invocation(invocation) => {
+                                SpannedExprKind::Invocation(Box::new(acc), invocation)
+                            }
+                            SpannedPostfix::Indexer(index) => {
+                                SpannedExprKind::Indexer(Box::new(acc), Box::new(index))
+                            }
+                        };
+                        make_spanned(kind, start, op_end)
+                    })
+                });
 
             // Prefix operators (Polarity)
             let prefix_op = choice((just('+').to('+'), just('-').to('-'))).padded();

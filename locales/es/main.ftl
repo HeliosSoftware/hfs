@@ -218,6 +218,8 @@ chart-approximate-history-note = Aproximado: contado a partir de las escrituras 
 chart-legend-history-loading = cargando historial
 chart-counts-unsupported = Los recuentos de recursos no están disponibles para este backend de almacenamiento.
 chart-counts-unsupported-note = Este backend de almacenamiento no puede contar los recursos almacenados, por lo que no se muestran totales ni gráfico. Esto no significa que el tenant esté vacío.
+chart-withheld = Las cifras de recursos no se muestran sin un inicio de sesión verificado.
+chart-withheld-note = No se muestran totales ni gráfico: esta petición no lleva un inicio de sesión verificado, así que el servidor no puede saber de qué tenant puede mostrar las cifras. Esto no significa que el tenant esté vacío.
 # #1078: cuándo se leyeron las cifras de la página. $time es una hora UTC,
 # precedida de la fecha cuando no es de hoy (p. ej. "14:02:31 UTC").
 chart-as-of = Última lectura: { $time }.
@@ -275,6 +277,8 @@ history-metadata-hidden = { $count ->
    *[other] { $count } cambios de metadatos ocultos
 }
 history-textual = Ver diff de texto completo
+history-changes-truncated = Solo se muestran los primeros { $count } cambios de campo; estas versiones difieren en más.
+history-textual-truncated = Solo se muestran las primeras { $count } líneas; estas versiones son demasiado distintas para una vista completa línea por línea.
 history-only-metadata = Entre estas versiones solo cambiaron los metadatos.
 history-identical = Estas dos versiones son idénticas.
 history-deleted = { $version } es una eliminación — no hay contra qué comparar.
@@ -1910,6 +1914,7 @@ hts-home-chart-hint-series-5xx = solo respuestas 5xx
 ## Autenticación solo con bearer (#1560): auth activa, sin inicio de sesión de navegador
 auth-bearer-only = La autenticación está habilitada en este servidor, pero no hay un inicio de sesión de navegador configurado. Las páginas que llaman a la API FHIR desde el navegador — Recursos, Batch / Transaction, consultas guardadas y preferencias — se rechazan con 401. Configura HFS_UI_LOGIN_CLIENT_ID para habilitar el inicio de sesión, o usa la API directamente con un token bearer.
 auth-admin-scope = Esta página administra los tenants y los envíos de importación masiva de todo el servidor. Tu inicio de sesión no incluye un ámbito de sistema con el permiso necesario (system/*.r para ver, system/*.c para crear, system/*.d para borrar), así que la petición se ha rechazado.
+auth-admin-tenant-bound = Esta página administra los tenants y los envíos de importación masiva de todo el servidor. Tu inicio de sesión está vinculado a un tenant, así que no puede administrar el servidor sean cuales sean sus ámbitos. Inicia sesión con una cuenta de sistema que no tenga claim de tenant.
 auth-unverified-session = Este servidor no ha podido verificar el token de acceso de tu inicio de sesión, así que no puede saber qué tenant puedes ver y esta página se ha rechazado. Cierra la sesión y vuelve a iniciarla; si sigue ocurriendo, pide al administrador que revise la validación de tokens del servidor (emisor, audiencia y claves de firma).
 auth-tenant-claim-refused = Tu inicio de sesión está verificado, pero el tenant indicado en su token de acceso no es uno que este servidor pueda servir (el claim está mal formado o nombra un tenant reservado para uso interno), así que esta página se ha rechazado. Pide al administrador que revise el claim de tenant que tu proveedor de identidad emite para tu cuenta.
 batch-sign-in-required = Este servidor no tiene un inicio de sesión de navegador configurado, así que esta página no puede autenticar la petición. Configura HFS_UI_LOGIN_CLIENT_ID para ejecutar bundles desde aquí.
