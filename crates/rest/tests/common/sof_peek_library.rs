@@ -172,7 +172,7 @@ pub async fn assert_inline_library_peek_contract(
     let resp_all = server
         .post("/$sql-run")
         .add_header(X_TENANT_ID, tid.clone())
-        .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+        .add_header(PREFER, HeaderValue::from_static("peek, wait=4"))
         .json(&body_all)
         .await;
     resp_all.assert_status(StatusCode::OK);
@@ -187,7 +187,7 @@ pub async fn assert_inline_library_peek_contract(
     );
     assert_eq!(
         resp_all.header("preference-applied").to_str().unwrap(),
-        "peek=prefix, wait=5"
+        "peek=prefix, wait=4"
     );
     assert_eq!(
         resp_all.header(header::CACHE_CONTROL).to_str().unwrap(),
@@ -298,7 +298,7 @@ pub async fn assert_inline_library_peek_capped_join(
     let resp = server
         .post("/$sql-run")
         .add_header(X_TENANT_ID, tid)
-        .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=5"))
+        .add_header(PREFER, HeaderValue::from_static("peek=prefix, wait=4"))
         .json(&body_join)
         .await;
     resp.assert_status(StatusCode::OK);
@@ -382,13 +382,13 @@ pub async fn assert_inline_library_cohort_contract(
         let lenient = server
             .post("/$sql-run")
             .add_header(X_TENANT_ID, tid.clone())
-            .add_header(PREFER, HeaderValue::from_static("peek=cohort, wait=5"))
+            .add_header(PREFER, HeaderValue::from_static("peek=cohort, wait=4"))
             .json(&join_body)
             .await;
         lenient.assert_status(StatusCode::OK);
         assert_eq!(
             lenient.header("preference-applied").to_str().unwrap(),
-            "peek=prefix, wait=5"
+            "peek=prefix, wait=4"
         );
 
         let strict = server
@@ -396,7 +396,7 @@ pub async fn assert_inline_library_cohort_contract(
             .add_header(X_TENANT_ID, tid)
             .add_header(
                 PREFER,
-                HeaderValue::from_static("peek=cohort, handling=strict, wait=5"),
+                HeaderValue::from_static("peek=cohort, handling=strict, wait=4"),
             )
             .json(&join_body)
             .await;
@@ -410,14 +410,14 @@ pub async fn assert_inline_library_cohort_contract(
         .add_header(X_TENANT_ID, tid.clone())
         .add_header(
             PREFER,
-            HeaderValue::from_static("peek=cohort; patients=3, wait=5"),
+            HeaderValue::from_static("peek=cohort; patients=3, wait=4"),
         )
         .json(&join_body)
         .await;
     resp.assert_status(StatusCode::OK);
     assert_eq!(
         resp.header("preference-applied").to_str().unwrap(),
-        "peek=cohort, wait=5"
+        "peek=cohort, wait=4"
     );
     let dict = parse_rfc8941_dict(resp.header("x-hfs-peek").to_str().unwrap());
     assert_eq!(dict.get("basis").map(String::as_str), Some("cohort"));
@@ -433,13 +433,13 @@ pub async fn assert_inline_library_cohort_contract(
     let auto_resp = server
         .post("/$sql-run")
         .add_header(X_TENANT_ID, tid.clone())
-        .add_header(PREFER, HeaderValue::from_static("peek, wait=5"))
+        .add_header(PREFER, HeaderValue::from_static("peek, wait=4"))
         .json(&join_body)
         .await;
     auto_resp.assert_status(StatusCode::OK);
     assert_eq!(
         auto_resp.header("preference-applied").to_str().unwrap(),
-        "peek=cohort, wait=5"
+        "peek=cohort, wait=4"
     );
     let auto_dict = parse_rfc8941_dict(auto_resp.header("x-hfs-peek").to_str().unwrap());
     assert_eq!(auto_dict.get("basis").map(String::as_str), Some("cohort"));
@@ -453,7 +453,7 @@ pub async fn assert_inline_library_cohort_contract(
     let caller_resp = server
         .post("/$sql-run")
         .add_header(X_TENANT_ID, tid)
-        .add_header(PREFER, HeaderValue::from_static("peek=cohort, wait=5"))
+        .add_header(PREFER, HeaderValue::from_static("peek=cohort, wait=4"))
         .json(&caller_body)
         .await;
     caller_resp.assert_status(StatusCode::OK);
@@ -464,7 +464,7 @@ pub async fn assert_inline_library_cohort_contract(
     if caller_filter_uses_prefix {
         assert_eq!(
             caller_resp.header("preference-applied").to_str().unwrap(),
-            "peek=prefix, wait=5"
+            "peek=prefix, wait=4"
         );
         assert_ne!(
             caller_dict.get("basis").map(String::as_str),
@@ -474,7 +474,7 @@ pub async fn assert_inline_library_cohort_contract(
     } else {
         assert_eq!(
             caller_resp.header("preference-applied").to_str().unwrap(),
-            "peek=cohort, wait=5"
+            "peek=cohort, wait=4"
         );
         assert_eq!(caller_dict.get("basis").map(String::as_str), Some("cohort"));
         assert_eq!(caller_dict.get("patients").map(String::as_str), Some("1"));

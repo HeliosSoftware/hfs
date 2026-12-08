@@ -186,7 +186,10 @@ impl SofRunner for PgInDbRunner {
         }
 
         let tenant_id = tenant.tenant_id().to_string();
-        let (sql, params, limit, context): (String, Vec<PgParam>, usize, &'static str) =
+        // The LIMIT probe binds as a native `int8` (`probe`), never through
+        // `PgParam::Int`: `box_params` binds those as text for JSON
+        // comparisons, and PostgreSQL types a `LIMIT $n` parameter as bigint.
+        let (sql, params, probe, limit, context): (String, Vec<PgParam>, i64, usize, &'static str) =
             match source {
                 CohortSource::FirstK {
                     k,
@@ -213,12 +216,11 @@ impl SofRunner for PgInDbRunner {
                         params.push(PgParam::Timestamp(since));
                         sql.push_str(&format!(" AND last_updated >= ${}", params.len()));
                     }
-                    params.push(PgParam::Int(probe));
                     sql.push_str(&format!(
                         " ORDER BY id COLLATE \"C\" LIMIT ${}",
-                        params.len()
+                        params.len() + 1
                     ));
-                    (sql, params, limit, "cohort FirstK")
+                    (sql, params, probe, limit, "cohort FirstK")
                 }
                 CohortSource::Patients(patient_ids) => {
                     if resource_type == "Patient" {
@@ -240,12 +242,14 @@ impl SofRunner for PgInDbRunner {
                              ORDER BY id COLLATE \"C\" \
                              LIMIT $3",
                         );
-                        let params = vec![
-                            PgParam::Text(tenant_id),
-                            PgParam::TextArray(bare),
-                            PgParam::Int(pg_probe_limit_i64(cap)),
-                        ];
-                        (sql, params, cap, "cohort PatientIds")
+                        let params = vec![PgParam::Text(tenant_id), PgParam::TextArray(bare)];
+                        (
+                            sql,
+                            params,
+                            pg_probe_limit_i64(cap),
+                            cap,
+                            "cohort PatientIds",
+                        )
                     } else {
                         let comp_params =
                             helios_fhir::compartment_params(fhir_version, "Patient", resource_type);
@@ -274,11 +278,11 @@ impl SofRunner for PgInDbRunner {
                             PgParam::Text(resource_type.to_string()),
                             PgParam::TextArray(param_names),
                             PgParam::TextArray(refs),
-                            PgParam::Int(pg_probe_limit_i64(cap)),
                         ];
                         (
                             pg_cohort_compartment_sql().to_string(),
                             params,
+                            pg_probe_limit_i64(cap),
                             cap,
                             "cohort compartment",
                         )
@@ -291,6 +295,7 @@ impl SofRunner for PgInDbRunner {
             self.statement_timeout,
             &sql,
             params,
+            probe,
             limit,
             context,
         )
@@ -572,12 +577,14 @@ fn pg_probe_limit_i64(limit: usize) -> i64 {
 
 /// Runs a `LIMIT (limit + 1)` single-column ID query inside a read-only
 /// transaction with optional `statement_timeout`, returning
-/// `(ids_truncated_to_limit, capped)`.
+/// `(ids_truncated_to_limit, capped)`. `probe` is the last parameter, bound
+/// as `int8` for the statement's `LIMIT`.
 async fn query_pg_ids_capped(
     pool: &Pool,
     budget: Option<Duration>,
     sql: &str,
     params: Vec<PgParam>,
+    probe: i64,
     limit: usize,
     context: &str,
 ) -> Result<(Vec<String>, bool), SofError> {
@@ -591,7 +598,8 @@ async fn query_pg_ids_capped(
                 pg_error_text(&e),
             )
         })?;
-        let boxed = box_params(params);
+        let mut boxed = box_params(params);
+        boxed.push(Box::new(probe));
         let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed
             .iter()
             .map(|p| &**p as &(dyn tokio_postgres::types::ToSql + Sync))

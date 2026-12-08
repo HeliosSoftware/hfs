@@ -607,6 +607,8 @@ mod sof_peek_postgres_tests {
         fn index_cond_has_resource_id_predicate(cond: &str) -> bool {
             // Require a standalone `id` column comparison (`(id >`, `(id <=`,
             // `(id =`, etc.), never matching `tenant_id` or `resource_id` (S8).
+            // PostgreSQL may render the column with a cast, as in
+            // `((id)::text > 'ep-0001'::text)`.
             let bytes = cond.as_bytes();
             for (idx, _) in cond.match_indices("id") {
                 let prev_ok =
@@ -615,7 +617,14 @@ mod sof_peek_postgres_tests {
                 let next_ok = after == bytes.len()
                     || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
                 if prev_ok && next_ok {
-                    let rest = cond[after..].trim_start();
+                    let mut rest = &cond[after..];
+                    for cast in [")::text", "::text"] {
+                        if let Some(stripped) = rest.strip_prefix(cast) {
+                            rest = stripped;
+                            break;
+                        }
+                    }
+                    let rest = rest.trim_start();
                     if rest.starts_with('>') || rest.starts_with('<') || rest.starts_with('=') {
                         return true;
                     }
@@ -631,6 +640,12 @@ mod sof_peek_postgres_tests {
         ));
         assert!(index_cond_has_resource_id_predicate(
             "((tenant_id = $1) AND (resource_type = $2) AND (id = ANY ($3::text[])))"
+        ));
+        assert!(index_cond_has_resource_id_predicate(
+            "((tenant_id = 't'::text) AND ((id)::text > 'ep-0001'::text))"
+        ));
+        assert!(!index_cond_has_resource_id_predicate(
+            "((tenant_id)::text = 't'::text)"
         ));
 
         fn has_id_index_scan(node: &Value) -> bool {
