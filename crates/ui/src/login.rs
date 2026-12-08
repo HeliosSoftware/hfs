@@ -128,7 +128,15 @@ pub(crate) async fn require_session(
                 .authenticate(&format!("Bearer {token}"))
                 .await
             {
-                Ok(verified) => verified,
+                Ok(verified) => {
+                    if helios_persistence::tenant::TenantId::from_claim(verified.tenant_id())
+                        .is_err()
+                    {
+                        request.extensions_mut().insert(Unverified);
+                        request.extensions_mut().insert(RefusedTenantClaim);
+                    }
+                    verified
+                }
                 Err(_) => {
                     // No verified claim says which tenant this session may
                     // read, so it is given none: see
@@ -260,6 +268,13 @@ pub(crate) async fn require_system_scope(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Unverified;
 
+/// Stamped by [`require_session`] next to [`Unverified`] when the provider
+/// accepted the session's token but its tenant claim is malformed or names a
+/// reserved tenant. The FHIR API refuses such a token, so the session is
+/// bound to no tenant; the marker only selects the notice that says why.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RefusedTenantClaim;
+
 /// The pages that render a tenant's figures from process state rather than
 /// through a self-call the FHIR API authorizes: the Home dashboard and the
 /// subscription inventory.
@@ -272,7 +287,9 @@ fn reads_tenant_state_directly(path: &str) -> bool {
 /// shell's notice. Falling back to the server default tenant would show that
 /// tenant's figures to a user whose token may be bound to another one, while
 /// the API answers the same session `401`. Every other page still renders:
-/// its data comes through self-calls the API refuses itself.
+/// its data comes through self-calls the API refuses itself. A session whose
+/// verified token carries a tenant claim the API refuses is held to the same
+/// rule, with a notice naming the claim instead.
 pub(crate) async fn refuse_unverified_tenant_reads(request: Request, next: Next) -> Response {
     if request.extensions().get::<Unverified>().is_none()
         || !reads_tenant_state_directly(request.uri().path())
@@ -284,10 +301,14 @@ pub(crate) async fn refuse_unverified_tenant_reads(request: Request, next: Next)
         .get::<crate::i18n::RequestLocale>()
         .copied()
         .unwrap_or_default();
+    let notice = match request.extensions().get::<RefusedTenantClaim>() {
+        Some(_) => "auth-tenant-claim-refused",
+        None => "auth-unverified-session",
+    };
     (
         StatusCode::FORBIDDEN,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        crate::i18n::I18n::new(locale).t("auth-unverified-session"),
+        crate::i18n::I18n::new(locale).t(notice),
     )
         .into_response()
 }
