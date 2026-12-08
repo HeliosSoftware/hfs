@@ -285,10 +285,26 @@ impl SubscriptionConfig {
             Some(share) => share,
             None => self.max_pending_notifications / 2,
         };
-        self.max_pending_notifications_per_tenant = Some(share.clamp(
+        let effective = share.clamp(
             self.per_subscription_queue_capacity,
             self.max_pending_notifications,
-        ));
+        );
+        if effective != share {
+            tracing::warn!(
+                setting = "max_pending_notifications_per_tenant",
+                configured = share,
+                effective,
+                "Subscription per-tenant notification share is outside its range; clamping"
+            );
+        }
+        if share < effective && effective == self.max_pending_notifications {
+            tracing::warn!(
+                per_subscription_queue_capacity = self.per_subscription_queue_capacity,
+                max_pending_notifications = self.max_pending_notifications,
+                "Subscription per-tenant notification share equals the global notification budget; tenants are not isolated from each other"
+            );
+        }
+        self.max_pending_notifications_per_tenant = Some(effective);
         let half = (self.dispatch_concurrency / 2).max(1);
         let attempt_share = match self.dispatch_concurrency_per_tenant {
             Some(share) if share == 0 || share > tokio::sync::Semaphore::MAX_PERMITS => {
@@ -515,6 +531,46 @@ mod tests {
         assert_eq!(config.event_queue_capacity, 2);
         assert_eq!(config.dispatch_concurrency, 1);
         assert_eq!(config.handshake_concurrency, 1);
+    }
+
+    fn tenant_share(budget: usize, per_subscription: usize, share: Option<usize>) -> usize {
+        SubscriptionConfig {
+            max_pending_notifications: budget,
+            per_subscription_queue_capacity: per_subscription,
+            max_pending_notifications_per_tenant: share,
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits()
+        .max_pending_notifications_per_tenant
+        .expect("normalization resolves the share")
+    }
+
+    #[test]
+    fn tenant_share_is_kept_between_the_subscription_capacity_and_the_budget() {
+        assert_eq!(tenant_share(1024, 32, None), 512);
+        assert_eq!(tenant_share(1024, 32, Some(100)), 100);
+        assert_eq!(tenant_share(1024, 32, Some(1024)), 1024);
+        assert_eq!(tenant_share(1024, 32, Some(4096)), 1024);
+        assert_eq!(tenant_share(1024, 32, Some(8)), 32);
+        assert_eq!(tenant_share(1024, 32, Some(0)), 512);
+        assert_eq!(tenant_share(32, 32, None), 32);
+        assert_eq!(tenant_share(32, 64, Some(4)), 32);
+        assert_eq!(tenant_share(32, 20, None), 20);
+    }
+
+    #[test]
+    fn a_normalized_tenant_share_is_stable() {
+        let once = SubscriptionConfig {
+            max_pending_notifications: 32,
+            per_subscription_queue_capacity: 32,
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        let twice = once.clone().normalize_dispatch_limits();
+        assert_eq!(
+            twice.max_pending_notifications_per_tenant,
+            once.max_pending_notifications_per_tenant
+        );
     }
 
     #[test]
