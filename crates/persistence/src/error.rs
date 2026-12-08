@@ -882,6 +882,16 @@ impl BackendError {
 /// The client text of a server-side storage fault; the detail is logged.
 pub const INTERNAL_STORAGE_TEXT: &str = "internal storage error; the server log has the detail";
 
+/// The client text of a transaction whose commit outcome could not be learned;
+/// the backend detail is logged.
+pub const COMMIT_OUTCOME_UNKNOWN_TEXT: &str = "the outcome of the storage commit is unknown: the change may or may not be stored; \
+     check the stored state before retrying";
+
+/// The client text of a transaction the backend rolled back; the backend
+/// detail is logged.
+pub const TRANSACTION_ROLLED_BACK_TEXT: &str =
+    "the storage transaction was rolled back; the server log has the detail";
+
 impl StorageError {
     /// Whether this error is a transient backend failure; see
     /// [`BackendError::is_unavailable`].
@@ -892,12 +902,36 @@ impl StorageError {
     /// The text a client may see for this error, by the rule the REST error
     /// path applies: a server-side fault (internal, query, serialization,
     /// migration, configuration, timeout) is [`INTERNAL_STORAGE_TEXT`] with the
-    /// detail logged at `warn`; an unavailable backend keeps the message its
-    /// backend worded for clients; any other error is about the request
-    /// and keeps its text. For outputs other than the HTTP error body: receipts,
-    /// job status, UI alerts, audit outcome descriptions.
+    /// detail logged at `warn`; a transaction the backend aborted, rolled back
+    /// or could not confirm is a fixed sentence per variant, without the
+    /// backend's `reason`, which is logged at `warn`; an unavailable backend
+    /// keeps the message its backend worded for clients; any other error is
+    /// about the request and keeps its text. For outputs other than the HTTP
+    /// error body: receipts, job status, UI alerts, audit outcome descriptions.
     pub fn client_text(&self) -> String {
         match self {
+            StorageError::Transaction(
+                transaction @ (TransactionError::Transient { .. }
+                | TransactionError::CommitOutcomeUnknown { .. }
+                | TransactionError::RolledBack { .. }
+                | TransactionError::TooLargeForCache { .. }),
+            ) => {
+                tracing::warn!(error = %self, "storage error withheld from a client-visible output");
+                match transaction {
+                    TransactionError::Transient { attempts, .. } => format!(
+                        "the storage backend aborted the write on a transient error after \
+                         {attempts} attempt(s); retry the request"
+                    ),
+                    TransactionError::CommitOutcomeUnknown { .. } => {
+                        COMMIT_OUTCOME_UNKNOWN_TEXT.to_string()
+                    }
+                    TransactionError::TooLargeForCache { entries, .. } => format!(
+                        "the transaction ({entries} entries) did not fit in the storage engine \
+                         cache and was rolled back"
+                    ),
+                    _ => TRANSACTION_ROLLED_BACK_TEXT.to_string(),
+                }
+            }
             StorageError::Backend(
                 BackendError::Internal { .. }
                 | BackendError::QueryError { .. }
@@ -1849,6 +1883,42 @@ mod tests {
             id: "p1".to_string(),
         });
         assert_eq!(not_found.client_text(), not_found.to_string());
+    }
+
+    #[test]
+    fn client_text_withholds_the_backend_reason_of_a_failed_transaction() {
+        const DRIVER_DETAIL: &str = "WriteConflict on fhir.resources at 10.0.3.7:27017";
+        let transient = StorageError::Transaction(TransactionError::Transient {
+            attempts: 6,
+            reason: DRIVER_DETAIL.to_string(),
+        });
+        let unknown = StorageError::Transaction(TransactionError::CommitOutcomeUnknown {
+            reason: DRIVER_DETAIL.to_string(),
+        });
+        let rolled_back = StorageError::Transaction(TransactionError::RolledBack {
+            reason: DRIVER_DETAIL.to_string(),
+        });
+        let too_large = StorageError::Transaction(TransactionError::TooLargeForCache {
+            cause: TooLargeForCacheCause::WriteSetTooLarge,
+            entries: 250,
+            reason: DRIVER_DETAIL.to_string(),
+        });
+
+        for error in [&transient, &unknown, &rolled_back, &too_large] {
+            assert!(error.to_string().contains(DRIVER_DETAIL), "{error}");
+            let text = error.client_text();
+            assert!(!text.contains("WriteConflict"), "{text}");
+            assert!(!text.contains("10.0.3.7"), "{text}");
+            assert!(!text.contains("fhir.resources"), "{text}");
+        }
+        assert!(transient.client_text().contains("6 attempt(s)"));
+        assert!(transient.client_text().contains("retry the request"));
+        assert_eq!(unknown.client_text(), COMMIT_OUTCOME_UNKNOWN_TEXT);
+        assert_eq!(rolled_back.client_text(), TRANSACTION_ROLLED_BACK_TEXT);
+        assert!(too_large.client_text().contains("250 entries"));
+
+        let timeout = StorageError::Transaction(TransactionError::Timeout { timeout_ms: 30_000 });
+        assert_eq!(timeout.client_text(), timeout.to_string());
     }
 
     #[test]
