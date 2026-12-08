@@ -332,6 +332,9 @@ fn normalize_source(resource: &serde_json::Value) -> serde_json::Value {
 /// Default number of events remembered per subscription.
 const DEFAULT_EVENT_HISTORY_SIZE: usize = 100;
 
+/// Default number of Subscriptions one tenant may have registered at once.
+pub const DEFAULT_MAX_SUBSCRIPTIONS_PER_TENANT: usize = 1000;
+
 /// Result of an `$events` range query (see [`SubscriptionManager::events_in_range`]).
 #[derive(Debug, Clone)]
 pub struct EventQuery {
@@ -457,6 +460,14 @@ pub struct SubscriptionManager {
 
     /// Whether an email Subscription may carry a `From` header.
     email_from_override_allowed: bool,
+
+    /// Registered subscriptions per tenant. An entry changes only while the
+    /// `subscriptions` entry it accounts for is held, so the count never
+    /// drifts from the index.
+    tenant_counts: DashMap<String, usize>,
+
+    /// Most subscriptions one tenant may have registered at once.
+    max_subscriptions_per_tenant: usize,
 }
 
 impl SubscriptionManager {
@@ -472,6 +483,8 @@ impl SubscriptionManager {
             event_history_size: DEFAULT_EVENT_HISTORY_SIZE,
             email_recipient_domains: Vec::new(),
             email_from_override_allowed: false,
+            tenant_counts: DashMap::new(),
+            max_subscriptions_per_tenant: DEFAULT_MAX_SUBSCRIPTIONS_PER_TENANT,
         }
     }
 
@@ -495,6 +508,76 @@ impl SubscriptionManager {
     pub fn with_event_history_size(mut self, size: usize) -> Self {
         self.event_history_size = size;
         self
+    }
+
+    /// Sets how many subscriptions one tenant may have registered at once.
+    pub fn with_max_subscriptions_per_tenant(mut self, limit: usize) -> Self {
+        self.max_subscriptions_per_tenant = limit;
+        self
+    }
+
+    /// Most subscriptions one tenant may have registered at once.
+    pub fn max_subscriptions_per_tenant(&self) -> usize {
+        self.max_subscriptions_per_tenant
+    }
+
+    /// Number of subscriptions currently registered for a tenant, whatever
+    /// their status.
+    pub fn tenant_subscription_count(&self, tenant_id: &str) -> usize {
+        self.tenant_counts
+            .get(tenant_id)
+            .map_or(0, |count| *count.value())
+    }
+
+    /// Whether registering `subscription_id` for the tenant would pass the
+    /// per-tenant limit. A subscription that is already registered always
+    /// fits: re-registering it replaces its entry. `None` stands for a
+    /// subscription that has no id yet and is therefore new.
+    ///
+    /// This is an advisory answer for callers that want to refuse a write
+    /// before it is stored; [`Self::register`] enforces the limit itself.
+    pub fn check_tenant_capacity(
+        &self,
+        tenant_id: &str,
+        subscription_id: Option<&str>,
+    ) -> Result<(), SubscriptionError> {
+        if let Some(subscription_id) = subscription_id {
+            let key = (tenant_id.to_string(), subscription_id.to_string());
+            if self.subscriptions.contains_key(&key) {
+                return Ok(());
+            }
+        }
+        if self.tenant_subscription_count(tenant_id) >= self.max_subscriptions_per_tenant {
+            return Err(SubscriptionError::TenantLimitReached {
+                limit: self.max_subscriptions_per_tenant,
+            });
+        }
+        Ok(())
+    }
+
+    /// Takes one of the tenant's registration slots. Called with the vacant
+    /// `subscriptions` entry held.
+    fn reserve_tenant_slot(&self, tenant_id: &str) -> Result<(), SubscriptionError> {
+        let mut count = self.tenant_counts.entry(tenant_id.to_string()).or_insert(0);
+        if *count >= self.max_subscriptions_per_tenant {
+            return Err(SubscriptionError::TenantLimitReached {
+                limit: self.max_subscriptions_per_tenant,
+            });
+        }
+        *count += 1;
+        Ok(())
+    }
+
+    /// Returns one of the tenant's registration slots. Called with the
+    /// occupied `subscriptions` entry held.
+    fn release_tenant_slot(&self, tenant_id: &str) {
+        if let Entry::Occupied(mut count) = self.tenant_counts.entry(tenant_id.to_string()) {
+            if *count.get() <= 1 {
+                count.remove();
+            } else {
+                *count.get_mut() -= 1;
+            }
+        }
     }
 
     /// Registers a subscription from a FHIR Subscription resource JSON.
@@ -663,6 +746,7 @@ impl SubscriptionManager {
                 (snapshot, true)
             }
             Entry::Vacant(entry) => {
+                self.reserve_tenant_slot(tenant_id)?;
                 let snapshot = registered.snapshot();
                 entry.insert(registered);
                 (snapshot, false)
@@ -689,6 +773,7 @@ impl SubscriptionManager {
         let removed = match self.subscriptions.entry(key) {
             Entry::Occupied(entry) => {
                 entry.get().generation.invalidate();
+                self.release_tenant_slot(tenant_id);
                 entry.remove();
                 true
             }
@@ -3217,5 +3302,156 @@ pub(crate) mod tests {
             .expect("register");
         assert_eq!(sub.status, SubscriptionStatusCode::EnteredInError);
         assert!(sub.status.is_terminal());
+    }
+
+    fn limited_manager(limit: usize) -> SubscriptionManager {
+        let registry = create_test_registry("t1");
+        registry.add_topic(
+            "t2",
+            registry
+                .get_topic("t1", "http://example.org/topic/encounter-start")
+                .expect("test topic"),
+        );
+        SubscriptionManager::new(registry, vec!["rest-hook".to_string()])
+            .with_max_subscriptions_per_tenant(limit)
+    }
+
+    fn register_default(
+        manager: &SubscriptionManager,
+        tenant_id: &str,
+        subscription_id: &str,
+    ) -> Result<ActiveSubscription, SubscriptionError> {
+        manager.register(
+            tenant_id,
+            subscription_id,
+            &default_subscription_json(),
+            FhirVersion::default(),
+        )
+    }
+
+    #[test]
+    fn a_tenant_cannot_register_more_subscriptions_than_the_limit() {
+        let manager = limited_manager(2);
+        register_default(&manager, "t1", "a").expect("first");
+        register_default(&manager, "t1", "b").expect("second");
+
+        let refused = register_default(&manager, "t1", "c").unwrap_err();
+        assert!(
+            matches!(refused, SubscriptionError::TenantLimitReached { limit: 2 }),
+            "{refused}"
+        );
+        let message = refused.to_string();
+        assert!(message.contains("maximum of 2"), "{message}");
+        assert!(
+            message.contains("HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT"),
+            "{message}"
+        );
+        assert!(manager.get_subscription("t1", "c").is_none());
+        assert_eq!(manager.tenant_subscription_count("t1"), 2);
+        assert_eq!(manager.all_subscriptions().len(), 2);
+    }
+
+    #[test]
+    fn the_subscription_limit_is_counted_per_tenant() {
+        let manager = limited_manager(1);
+        register_default(&manager, "t1", "a").expect("t1");
+        register_default(&manager, "t2", "a").expect("t2 has its own count");
+        assert!(register_default(&manager, "t1", "b").is_err());
+        assert!(register_default(&manager, "t2", "b").is_err());
+        assert_eq!(manager.tenant_subscription_count("t1"), 1);
+        assert_eq!(manager.tenant_subscription_count("t2"), 1);
+        assert_eq!(manager.tenant_subscription_count("t3"), 0);
+    }
+
+    #[test]
+    fn re_registering_at_the_limit_keeps_the_slot() {
+        let manager = limited_manager(2);
+        register_default(&manager, "t1", "a").expect("first");
+        register_default(&manager, "t1", "b").expect("second");
+
+        for _ in 0..3 {
+            manager
+                .register(
+                    "t1",
+                    "a",
+                    &subscription_with_status("off"),
+                    FhirVersion::default(),
+                )
+                .expect("an update of a registered subscription always fits");
+        }
+        assert_eq!(manager.tenant_subscription_count("t1"), 2);
+        assert!(register_default(&manager, "t1", "c").is_err());
+    }
+
+    #[test]
+    fn deregistering_frees_the_slot() {
+        let manager = limited_manager(1);
+        register_default(&manager, "t1", "a").expect("first");
+        assert!(register_default(&manager, "t1", "b").is_err());
+
+        assert!(manager.deregister("t1", "a"));
+        assert_eq!(manager.tenant_subscription_count("t1"), 0);
+        assert!(!manager.deregister("t1", "a"));
+        assert_eq!(manager.tenant_subscription_count("t1"), 0);
+
+        register_default(&manager, "t1", "b").expect("the freed slot is reusable");
+        assert_eq!(manager.tenant_subscription_count("t1"), 1);
+    }
+
+    #[test]
+    fn a_refused_registration_takes_no_slot() {
+        let manager = limited_manager(1);
+        let unsupported =
+            SubscriptionManager::new(create_test_registry("t1"), vec!["websocket".to_string()])
+                .with_max_subscriptions_per_tenant(1);
+        assert!(register_default(&unsupported, "t1", "bad").is_err());
+        assert_eq!(unsupported.tenant_subscription_count("t1"), 0);
+
+        assert!(register_default(&manager, "unknown-tenant", "bad").is_err());
+        assert_eq!(manager.tenant_subscription_count("unknown-tenant"), 0);
+        register_default(&manager, "t1", "a").expect("the slot is still free");
+    }
+
+    #[test]
+    fn check_tenant_capacity_matches_what_register_would_do() {
+        let manager = limited_manager(1);
+        manager
+            .check_tenant_capacity("t1", None)
+            .expect("room below the limit");
+        register_default(&manager, "t1", "a").expect("first");
+
+        manager
+            .check_tenant_capacity("t1", Some("a"))
+            .expect("a registered subscription always fits");
+        assert!(matches!(
+            manager.check_tenant_capacity("t1", Some("b")),
+            Err(SubscriptionError::TenantLimitReached { limit: 1 })
+        ));
+        assert!(manager.check_tenant_capacity("t1", None).is_err());
+        manager
+            .check_tenant_capacity("t2", None)
+            .expect("another tenant has its own count");
+    }
+
+    #[test]
+    fn concurrent_registrations_never_pass_the_limit() {
+        const LIMIT: usize = 5;
+        let manager = Arc::new(limited_manager(LIMIT));
+        let handles: Vec<_> = (0..32)
+            .map(|index| {
+                let manager = Arc::clone(&manager);
+                std::thread::spawn(move || {
+                    register_default(&manager, "t1", &format!("sub-{index}")).is_ok()
+                })
+            })
+            .collect();
+        let accepted = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("registration thread"))
+            .filter(|accepted| *accepted)
+            .count();
+        assert_eq!(accepted, LIMIT);
+        assert_eq!(manager.tenant_subscription_count("t1"), LIMIT);
+        assert_eq!(manager.all_subscriptions().len(), LIMIT);
     }
 }

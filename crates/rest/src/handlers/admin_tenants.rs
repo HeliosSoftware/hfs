@@ -423,6 +423,17 @@ where
             &id,
         )
         .await?;
+        // The SQL-on-FHIR export jobs and their output are held by the export
+        // controller, which neither call around this one reaches.
+        if let Some(controller) = state.export_controller() {
+            controller
+                .purge_tenant(&id)
+                .map_err(|e| RestError::InternalError {
+                    message: format!(
+                        "failed to delete the SQL-on-FHIR export output of tenant {id}: {e}"
+                    ),
+                })?;
+        }
         let removed = state.storage().purge_tenant_data(&id).await?;
         // On a MongoDB or S3 primary the export jobs live in a SQLite
         // sidecar that the purge above does not reach.

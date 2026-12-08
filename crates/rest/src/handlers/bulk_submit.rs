@@ -766,6 +766,9 @@ where
     let sub_id = SubmissionId::new(req.submitter_key(), req.submission_id.clone());
     let ctx = tenant.context();
 
+    // Whether this request creates the submission (and so already passed the
+    // concurrency caps below).
+    let mut created = false;
     // Reject further submissions for a terminal submitter+submissionId.
     if let Some(existing_status) = jobs
         .get_submission_status(ctx, &sub_id)
@@ -815,40 +818,8 @@ where
             });
         }
     } else {
-        // Per-tenant concurrency cap.
-        let active = jobs
-            .count_active_submissions(ctx)
-            .await
-            .map_err(RestError::from)?;
-        if active >= cfg.max_concurrent_per_tenant as u64 {
-            return Err(RestError::TooManyRequests {
-                message: format!(
-                    "too many concurrent submissions for this tenant (max {})",
-                    cfg.max_concurrent_per_tenant
-                ),
-                // A slot frees when an in-flight submission finishes, which no
-                // one can time; the advertised poll cadence is the best hint
-                // available and keeps retries off a tight loop.
-                retry_after_secs: Some(cfg.retry_after_secs),
-            });
-        }
-        // Server-wide concurrency cap for a caller without a principal, whose
-        // tenant is whatever it named.
-        if principal.is_none() {
-            let active = jobs
-                .count_active_submissions_all_tenants()
-                .await
-                .map_err(RestError::from)?;
-            if active >= cfg.max_concurrent_anonymous as u64 {
-                return Err(RestError::TooManyRequests {
-                    message: format!(
-                        "too many concurrent submissions across all tenants for requests without authentication (max {})",
-                        cfg.max_concurrent_anonymous
-                    ),
-                    retry_after_secs: Some(cfg.retry_after_secs),
-                });
-            }
-        }
+        check_submission_caps(jobs.as_ref(), ctx, principal.as_ref(), cfg).await?;
+        created = true;
         let requires_token = cfg.requires_access_token != "false";
         jobs.create_submission(ctx, &sub_id, None)
             .await
@@ -862,6 +833,47 @@ where
         )
         .await
         .map_err(RestError::from)?;
+    }
+
+    // A drained submission — it has manifests and all are terminal — holds no
+    // place under the caps, and a new manifest makes it count again, so it is
+    // admitted on the same terms as a new submission. One still awaiting its
+    // first manifest, or with a manifest in flight, already holds its place.
+    // Checked before `replacesManifestUrl` is applied, so that a refusal
+    // changes nothing.
+    if !created && req.manifest_url.is_some() {
+        let manifests = jobs
+            .list_manifests(ctx, &sub_id)
+            .await
+            .map_err(RestError::from)?;
+        let queued = |status: ManifestStatus| {
+            matches!(status, ManifestStatus::Pending | ManifestStatus::Processing)
+        };
+        let drained = !manifests.is_empty() && !manifests.iter().any(|m| queued(m.status));
+        if drained {
+            check_submission_caps(jobs.as_ref(), ctx, principal.as_ref(), cfg).await?;
+        }
+        // A submission holds one place under those caps however many
+        // manifests it carries, so the manifests it may have queued at once
+        // are capped separately. One this kick-off replaces leaves the queue
+        // and is not counted.
+        let queued_after_replace = manifests
+            .iter()
+            .filter(|m| {
+                queued(m.status)
+                    && (req.replaces_manifest_url.is_none()
+                        || m.manifest_url != req.replaces_manifest_url)
+            })
+            .count();
+        if queued_after_replace >= cfg.max_queued_manifests_per_submission as usize {
+            return Err(RestError::TooManyRequests {
+                message: format!(
+                    "too many manifests queued on submission {sub_id} (max {})",
+                    cfg.max_queued_manifests_per_submission
+                ),
+                retry_after_secs: Some(cfg.retry_after_secs),
+            });
+        }
     }
 
     // replacesManifestUrl: supersede prior manifests with this URL (+ roll back).
@@ -952,6 +964,55 @@ where
     }
 
     kickoff_accepted(&sub_id)
+}
+
+/// Refuses a kick-off that would start work beyond the concurrency caps: the
+/// per-tenant cap, and for a caller without a principal the server-wide one.
+///
+/// Called whenever a kick-off makes a submission start to count — when it
+/// creates one, and when it adds a manifest to a drained one — not for a
+/// submission that already holds its place.
+async fn check_submission_caps(
+    jobs: &dyn helios_persistence::core::BulkSubmitJobStore,
+    ctx: &TenantContext,
+    principal: Option<&Principal>,
+    cfg: &BulkSubmitConfig,
+) -> RestResult<()> {
+    // Per-tenant concurrency cap.
+    let active = jobs
+        .count_active_submissions(ctx)
+        .await
+        .map_err(RestError::from)?;
+    if active >= cfg.max_concurrent_per_tenant as u64 {
+        return Err(RestError::TooManyRequests {
+            message: format!(
+                "too many concurrent submissions for this tenant (max {})",
+                cfg.max_concurrent_per_tenant
+            ),
+            // A slot frees when an in-flight submission finishes, which no
+            // one can time; the advertised poll cadence is the best hint
+            // available and keeps retries off a tight loop.
+            retry_after_secs: Some(cfg.retry_after_secs),
+        });
+    }
+    // Server-wide concurrency cap for a caller without a principal, whose
+    // tenant is whatever it named.
+    if principal.is_none() {
+        let active = jobs
+            .count_active_submissions_all_tenants()
+            .await
+            .map_err(RestError::from)?;
+        if active >= cfg.max_concurrent_anonymous as u64 {
+            return Err(RestError::TooManyRequests {
+                message: format!(
+                    "too many concurrent submissions across all tenants for requests without authentication (max {})",
+                    cfg.max_concurrent_anonymous
+                ),
+                retry_after_secs: Some(cfg.retry_after_secs),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The `200` a `$bulk-submit` kick-off answers once it has been applied.
@@ -2064,7 +2125,17 @@ mod tests {
 
     #[test]
     fn test_refuses_a_routing_file_request_header() {
-        for name in ["Host", "range", "Proxy-Authorization"] {
+        for name in [
+            "Host",
+            "range",
+            "Proxy-Authorization",
+            "X-Forwarded-Host",
+            "forwarded",
+            "X-Original-URL",
+            "X-Rewrite-URL",
+            "X-HTTP-Method-Override",
+            "X-Real-IP",
+        ] {
             let body = json!({"resourceType": "Parameters", "parameter": [
                 param("submitter", "valueIdentifier", json!({"value": "e"})),
                 param("submissionId", "valueString", json!("s")),

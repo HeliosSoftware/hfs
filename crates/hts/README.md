@@ -2,7 +2,7 @@
 
 A FHIR Terminology Server built in Rust, implementing the [HL7 FHIR Terminology Service](http://hl7.org/fhir/terminology-service.html) specification. HTS runs as a standalone binary and can be wired into any of the other Helios Software binaries via a single environment variable:
 
-- [HFS](../hfs/README.md) - `HFS_TERMINOLOGY_SERVER` enables `:in`/`:not-in` search modifiers and FHIRPath `memberOf()`/`subsumes()` ([details](../hfs/README.md#configuration))
+- [HFS](../hfs/README.md) - `HFS_TERMINOLOGY_SERVER` enables the `:in` and token `:below`/`:above` search modifiers (`:not-in` is not implemented) and FHIRPath `memberOf()`/`subsumes()` ([details](../hfs/README.md#configuration))
 - [FHIRPath CLI and Server](../fhirpath/README.md) - `FHIRPATH_TERMINOLOGY_SERVER` powers terminology-aware FHIRPath evaluation ([details](../fhirpath/README.md#terminology-service-integration))
 - [SOF CLI and Server](../sof/README.md) - `SOF_TERMINOLOGY_SERVER` enables FHIRPath terminology functions inside ViewDefinitions ([details](../sof/README.md#configuration))
 
@@ -127,6 +127,8 @@ docker run -p 8090:8090 \
   -e HTS_BOOTSTRAP_DIR= \
   ghcr.io/heliossoftware/hts:latest
 ```
+
+A bootstrap file is imported once and skipped while it is unchanged. A resource in it is left out when a resource created through the REST API holds its canonical URL and version (or, for a ConceptMap, its id). The file is then still recorded, together with the resources it left out, and later startups only check whether those REST resources still exist: the file is imported again at the first startup after one of them is deleted. While resources are left out, each startup logs a warning naming the files, and `/metrics` reports `hts_bootstrap_refused_files` and `hts_bootstrap_refused_resources` (both `0` when nothing is left out; absent when `HTS_BOOTSTRAP_DIR` is empty).
 
 See [Environment Variables](#environment-variables) for all available configuration options.
 
@@ -356,6 +358,8 @@ Usage: hts run [OPTIONS]
 Options:
       --port <PORT>                Server port [env: HTS_SERVER_PORT=] [default: 8090]
       --host <HOST>                Host to bind [env: HTS_SERVER_HOST=] [default: 127.0.0.1]
+      --allowed-hosts <HOSTS>      Host names requests may be addressed to (comma-separated,
+                                   or * for any) [env: HTS_ALLOWED_HOSTS=] [default: ]
       --log-level <LOG_LEVEL>      Log level (error, warn, info, debug, trace)
                                    [env: HTS_LOG_LEVEL=] [default: info]
       --database-url <URL>         Database URL [env: HTS_DATABASE_URL=] [default: ./data/hts.db]
@@ -377,6 +381,7 @@ Options:
 |----------|---------|-------------|
 | `HTS_SERVER_PORT` | 8090 | Server port |
 | `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind |
+| `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `HTS_SERVER_HOST` is a loopback address, and then only `localhost` and loopback addresses are allowed; any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HTS, list the public name here. |
 | `HTS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HTS_DATABASE_URL` | ./data/hts.db | SQLite database file path |
 | `HTS_STORAGE_BACKEND` | sqlite | Storage backend (`sqlite` or `postgres`) |
@@ -903,11 +908,14 @@ HFS propagates the URL to its embedded FHIRPath engine as `FHIRPATH_TERMINOLOGY_
 | Feature | Delegation |
 |---------|-----------|
 | FHIR search `:in` modifier | `POST /ValueSet/$expand` - expands the ValueSet, then filters results |
-| FHIR search `:not-in` modifier | `POST /ValueSet/$expand` - expands the ValueSet, then excludes matches |
+| FHIR search `:below` / `:above` on a `system\|code` value | `POST /ValueSet/$expand` - expands the code hierarchy, then filters results |
+| FHIR search `:not-in` modifier | Not implemented: answered `501 Not Implemented` |
 | FHIRPath `memberOf()` | `POST /ValueSet/$validate-code` |
 | FHIRPath `subsumes()` | `POST /CodeSystem/$subsumes` |
 
 Without `HFS_TERMINOLOGY_SERVER`, these features fail with a clear error naming the variable to set — the search modifiers return `501 Not Implemented`, and the FHIRPath functions raise an evaluation error. They deliberately do not fall back to a public terminology server or to a silent `false`, because both would send codes to a server the operator never chose, or quietly produce wrong answers.
+
+When HTS is set but a search expansion fails, HFS answers according to the request's `Prefer: handling` (#3466); a search entry in a batch or transaction Bundle follows the Bundle request's. With `Prefer: handling=strict` the search fails with an OperationOutcome: `400` when HTS answers `404` (unknown ValueSet) or another `4xx`, `422` when it answers `422` (an expansion above `HTS_MAX_EXPANSION_SIZE`, default 3500, with issue code `too-costly`, or for example a circular ValueSet reference), `501` when it answers `501`, and `503` (with `Retry-After`) when HTS cannot be reached, answers `401`, `403`, `429` or another `5xx`, or answers something that is not an expansion. Under lenient handling (the default) the parameter is dropped and the first searchset page reports it in a `search.mode = outcome` warning entry; a `_summary=count` answer has no entries to carry it, so count with `handling=strict` when an over-count matters. An expansion with no codes is not a failure: the parameter then matches nothing. See [helios-rest](../rest/README.md) for the full search behavior, including chained and `_has` parameters.
 
 ## Terminology Support
 

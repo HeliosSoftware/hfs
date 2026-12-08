@@ -26,7 +26,8 @@ use crate::core::bulk_export_output::{
 use crate::error::{BackendError, StorageError, StorageResult};
 use crate::tenant::{TenantContext, tenant_path_segment};
 
-use super::client::S3Api;
+use super::backend::S3Backend;
+use super::client::{S3Api, S3ClientError};
 
 /// Manifest access-token posture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +330,16 @@ fn s3_err(message: String) -> StorageError {
     })
 }
 
+/// Classifies an S3 client failure the way the S3 backend does, so a throttled
+/// or unreachable object store is `Unavailable` instead of `Internal`.
+///
+/// The operation and the object key or prefix go to the log; the returned
+/// error carries neither.
+fn client_err(operation: &'static str, key: &str, error: S3ClientError) -> StorageError {
+    tracing::warn!(operation, key, "S3 export output request failed");
+    S3Backend::map_s3_client_error(error)
+}
+
 #[async_trait]
 impl ExportOutputStore for S3OutputStore {
     async fn open_writer(&self, key: &ExportPartKey) -> StorageResult<ExportPartWriter> {
@@ -389,7 +400,7 @@ impl ExportOutputStore for S3OutputStore {
                 None,
             )
             .await
-            .map_err(|e| s3_err(format!("upload {object_key}: {e:?}")))?;
+            .map_err(|e| client_err("upload", &object_key, e))?;
         // Best-effort cleanup of the scratch file.
         let _ = tokio::fs::remove_file(&path).await;
 
@@ -424,7 +435,7 @@ impl ExportOutputStore for S3OutputStore {
                     .client
                     .presign_get(&self.bucket, &object_key, effective_ttl)
                     .await
-                    .map_err(|e| s3_err(format!("presign {object_key}: {e:?}")))?;
+                    .map_err(|e| client_err("presign", &object_key, e))?;
                 Ok(DownloadUrl {
                     url,
                     requires_access_token: false,
@@ -442,8 +453,11 @@ impl ExportOutputStore for S3OutputStore {
             .client
             .get_object(&self.bucket, &object_key)
             .await
-            .map_err(|e| s3_err(format!("get {object_key}: {e:?}")))?
-            .ok_or_else(|| s3_err(format!("export object not found: {object_key}")))?;
+            .map_err(|e| client_err("get", &object_key, e))?
+            .ok_or_else(|| {
+                tracing::warn!(key = %object_key, "export object not found");
+                s3_err("export object not found".to_string())
+            })?;
         Ok(Box::pin(std::io::Cursor::new(data.bytes)))
     }
 
@@ -459,12 +473,12 @@ impl ExportOutputStore for S3OutputStore {
                 .client
                 .list_objects(&self.bucket, &prefix, continuation.as_deref(), Some(1000))
                 .await
-                .map_err(|e| s3_err(format!("list {prefix}: {e:?}")))?;
+                .map_err(|e| client_err("list", &prefix, e))?;
             for item in &page.items {
                 self.client
                     .delete_object(&self.bucket, &item.key)
                     .await
-                    .map_err(|e| s3_err(format!("delete {}: {e:?}", item.key)))?;
+                    .map_err(|e| client_err("delete", &item.key, e))?;
             }
             match page.next_continuation_token {
                 Some(token) => continuation = Some(token),
@@ -489,12 +503,12 @@ impl ExportOutputStore for S3OutputStore {
                 .client
                 .list_objects(&self.bucket, &prefix, continuation.as_deref(), Some(1000))
                 .await
-                .map_err(|e| s3_err(format!("list {prefix}: {e:?}")))?;
+                .map_err(|e| client_err("list", &prefix, e))?;
             for item in &page.items {
                 self.client
                     .delete_object(&self.bucket, &item.key)
                     .await
-                    .map_err(|e| s3_err(format!("delete {}: {e:?}", item.key)))?;
+                    .map_err(|e| client_err("delete", &item.key, e))?;
             }
             match page.next_continuation_token {
                 Some(token) => continuation = Some(token),
@@ -513,6 +527,10 @@ async fn delete_dir_idempotent(dir: &Path) -> StorageResult<()> {
         Err(e) => Err(s3_err(format!("remove scratch dir {}: {e}", dir.display()))),
     }
 }
+
+#[cfg(test)]
+#[path = "output_store_error_tests.rs"]
+mod error_tests;
 
 #[cfg(test)]
 mod tests {

@@ -128,7 +128,7 @@ async fn a_signed_in_page_is_not_stored_by_the_browser() {
     let response = app
         .oneshot(
             Request::get("/ui/status")
-                .header(header::COOKIE, format!("hfs_session={}", session.id))
+                .header(header::COOKIE, format!("__Host-hfs_session={}", session.id))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -146,7 +146,7 @@ async fn a_signed_in_htmx_fragment_is_not_stored_by_the_browser() {
     let response = app
         .oneshot(
             Request::get("/ui/status")
-                .header(header::COOKIE, format!("hfs_session={}", session.id))
+                .header(header::COOKIE, format!("__Host-hfs_session={}", session.id))
                 .header("hx-request", "true")
                 .body(Body::empty())
                 .unwrap(),
@@ -202,7 +202,7 @@ async fn the_same_page_asked_again_after_sign_out_is_answered_by_the_gate() {
     let _serial = SERIAL.lock().await;
     let (app, sessions) = app();
     let session = seeded_session(&sessions);
-    let cookie = format!("hfs_session={}", session.id);
+    let cookie = format!("__Host-hfs_session={}", session.id);
 
     let page = app
         .clone()

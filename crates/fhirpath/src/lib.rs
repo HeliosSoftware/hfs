@@ -301,6 +301,7 @@ mod terminology_functions;
 #[cfg(test)]
 mod terminology_stub;
 mod trace_function;
+mod tree_depth;
 mod type_function;
 pub mod type_inference;
 mod work_budget;
@@ -487,6 +488,10 @@ const DEEP_PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// covered below ~250. The
 /// depth is accumulated along the parenthesis path, so wrapping a chain in
 /// parentheses or function arguments does not reset it.
+///
+/// The limit is applied twice: to a count taken from the source text before
+/// parsing, which keeps an over-long expression away from the parser, and to
+/// the depth of the parsed tree, which is what the walkers recurse into.
 pub const MAX_EXPRESSION_DEPTH: usize = 250;
 
 /// Words that act as binary operators when they are not a member name.
@@ -815,12 +820,22 @@ fn check_depths(expression: &str) -> Result<usize, String> {
         Err(format!(
             "nesting exceeds the maximum depth of {MAX_NESTING_DEPTH}"
         ))
-    } else if chain > MAX_EXPRESSION_DEPTH {
+    } else {
+        check_chain_depth(chain).map(|()| nesting)
+    }
+}
+
+/// The refusal message when `depth` is past [`MAX_EXPRESSION_DEPTH`]. Applied
+/// to the count [`scan_depths`] takes from the text before parsing, and again
+/// to the depth of the tree the parser built, so the limit holds even where
+/// the scan and the grammar read the text differently.
+fn check_chain_depth(depth: usize) -> Result<(), String> {
+    if depth > MAX_EXPRESSION_DEPTH {
         Err(format!(
             "operator nesting exceeds the maximum depth of {MAX_EXPRESSION_DEPTH}"
         ))
     } else {
-        Ok(nesting)
+        Ok(())
     }
 }
 
@@ -863,7 +878,7 @@ fn nesting_diagnostic(expression: &str, message: String) -> ParseDiagnostic {
 pub fn parse_expression(expression: &str) -> Result<parser::Expression, String> {
     let depth = check_depths(expression)
         .map_err(|message| format!("Failed to parse FHIRPath expression: {message}"))?;
-    run_parse(depth, || {
+    let parsed = run_parse(depth, || {
         use chumsky::Parser;
         parser::parser()
             .parse(expression)
@@ -874,7 +889,10 @@ pub fn parse_expression(expression: &str) -> Result<parser::Expression, String> 
                     expression, e
                 )
             })
-    })
+    })?;
+    check_chain_depth(tree_depth::expression_depth(&parsed))
+        .map_err(|message| format!("Failed to parse FHIRPath expression: {message}"))?;
+    Ok(parsed)
 }
 
 /// A single parse error from [`parse_expression_diagnostics`], with its span
@@ -927,7 +945,7 @@ pub fn parse_expression_diagnostics(
 ) -> Result<parser::Expression, Vec<ParseDiagnostic>> {
     let depth = check_depths(expression)
         .map_err(|message| vec![nesting_diagnostic(expression, message)])?;
-    run_parse(depth, || {
+    let parsed = run_parse(depth, || {
         use chumsky::Parser;
         parser::parser()
             .parse(expression)
@@ -945,9 +963,12 @@ pub fn parse_expression_diagnostics(
                             message: error.to_string(),
                         }
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             })
-    })
+    })?;
+    check_chain_depth(tree_depth::expression_depth(&parsed))
+        .map_err(|message| vec![nesting_diagnostic(expression, message)])?;
+    Ok(parsed)
 }
 
 /// Converts a UTF-8 byte offset into `s` (assumed to already fall on a
@@ -993,7 +1014,7 @@ pub fn parse_expression_spanned(
 ) -> Result<parser::SpannedExpression, Vec<ParseDiagnostic>> {
     let depth = check_depths(expression)
         .map_err(|message| vec![nesting_diagnostic(expression, message)])?;
-    run_parse(depth, || {
+    let parsed = run_parse(depth, || {
         use chumsky::Parser;
         parser::spanned_parser()
             .parse(expression)
@@ -1011,9 +1032,12 @@ pub fn parse_expression_spanned(
                             message: error.to_string(),
                         }
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             })
-    })
+    })?;
+    check_chain_depth(tree_depth::spanned_expression_depth(&parsed))
+        .map_err(|message| vec![nesting_diagnostic(expression, message)])?;
+    Ok(parsed)
 }
 
 /// Converts a byte-offset [`parser::ExprSpan`] (as produced by
