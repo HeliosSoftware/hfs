@@ -701,6 +701,70 @@ impl SubmitClaimStrategy for S3Backend {
     }
 }
 
+impl S3Backend {
+    /// Counts submissions with work in flight, for one tenant or, with
+    /// `None`, across all tenants.
+    async fn active_submission_count(&self, tenant_id: Option<&str>) -> StorageResult<u64> {
+        if !self.supports_bulk_submit_worker() {
+            return Ok(0);
+        }
+        // Counted from the worker index rather than by listing `bulk/submit/`,
+        // whose prefix also contains every archived NDJSON line and entry
+        // result. Submissions written before the index existed carry no entry
+        // and so do not count toward the cap; that under-counts an old backlog
+        // rather than wrongly rejecting new work.
+        let open: Vec<SubmitIndexEntry> = self
+            .list_index_entries(REGISTRY_NAMESPACE)
+            .await?
+            .into_iter()
+            .filter(|entry| {
+                tenant_id.is_none_or(|tenant_id| entry.tenant_id == tenant_id)
+                    && matches!(
+                        entry.status,
+                        Some(SubmissionStatus::InProgress | SubmissionStatus::Complete)
+                    )
+            })
+            .collect();
+        if open.is_empty() {
+            return Ok(0);
+        }
+        // The claim queue holds one entry per pending/processing manifest, so
+        // queue presence is "work in flight", for a `complete` submission as
+        // much as an open one: the kick-off that closed it may have queued a
+        // manifest in the same request. An open submission with no queue
+        // entry counts only while it has no manifests at all (awaiting its
+        // first kick-off); with every manifest terminal it is drained and
+        // holds no slot. A closed one with no queue entry never counts.
+        let queued: std::collections::HashSet<(String, String, String)> = self
+            .list_index_entries(QUEUE_NAMESPACE)
+            .await?
+            .into_iter()
+            .filter(|entry| tenant_id.is_none_or(|tenant_id| entry.tenant_id == tenant_id))
+            .map(|entry| (entry.tenant_id, entry.submitter, entry.submission_id))
+            .collect();
+        let mut active = 0u64;
+        for entry in open {
+            if queued.contains(&(
+                entry.tenant_id.clone(),
+                entry.submitter.clone(),
+                entry.submission_id.clone(),
+            )) {
+                active += 1;
+                continue;
+            }
+            if entry.status != Some(SubmissionStatus::InProgress) {
+                continue;
+            }
+            let tenant = tenant_from_id(&entry.tenant_id);
+            let id = SubmissionId::new(entry.submitter, entry.submission_id);
+            if self.list_manifests(&tenant, &id).await?.is_empty() {
+                active += 1;
+            }
+        }
+        Ok(active)
+    }
+}
+
 #[async_trait]
 impl SubmitWorkerStorage for S3Backend {
     async fn get_manifest_for_worker(
@@ -1182,50 +1246,12 @@ impl SubmitWorkerStorage for S3Backend {
     }
 
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64> {
-        if !self.supports_bulk_submit_worker() {
-            return Ok(0);
-        }
-        // Counted from the worker index rather than by listing `bulk/submit/`,
-        // whose prefix also contains every archived NDJSON line and entry
-        // result. Submissions written before the index existed carry no entry
-        // and so do not count toward the cap; that under-counts an old backlog
-        // rather than wrongly rejecting new work.
-        let tenant_id = tenant.tenant_id().as_str();
-        let open: Vec<SubmitIndexEntry> = self
-            .list_index_entries(REGISTRY_NAMESPACE)
-            .await?
-            .into_iter()
-            .filter(|entry| {
-                entry.tenant_id == tenant_id && entry.status == Some(SubmissionStatus::InProgress)
-            })
-            .collect();
-        if open.is_empty() {
-            return Ok(0);
-        }
-        // The claim queue holds one entry per pending/processing manifest, so
-        // queue presence is "work in flight". An open submission with no queue
-        // entry counts only while it has no manifests at all (awaiting its
-        // first kick-off); with every manifest terminal it is drained and
-        // holds no slot.
-        let queued: std::collections::HashSet<(String, String)> = self
-            .list_index_entries(QUEUE_NAMESPACE)
-            .await?
-            .into_iter()
-            .filter(|entry| entry.tenant_id == tenant_id)
-            .map(|entry| (entry.submitter, entry.submission_id))
-            .collect();
-        let mut active = 0u64;
-        for entry in open {
-            if queued.contains(&(entry.submitter.clone(), entry.submission_id.clone())) {
-                active += 1;
-                continue;
-            }
-            let id = SubmissionId::new(entry.submitter, entry.submission_id);
-            if self.list_manifests(tenant, &id).await?.is_empty() {
-                active += 1;
-            }
-        }
-        Ok(active)
+        self.active_submission_count(Some(tenant.tenant_id().as_str()))
+            .await
+    }
+
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
+        self.active_submission_count(None).await
     }
 
     async fn list_expired_submissions(

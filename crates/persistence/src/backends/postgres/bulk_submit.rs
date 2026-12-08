@@ -1747,7 +1747,7 @@ impl PostgresBackend {
                             "issue": [{
                                 "severity": "error",
                                 "code": "exception",
-                                "diagnostics": error.to_string()
+                                "diagnostics": error.client_text()
                             }]
                         }),
                     ),
@@ -3333,21 +3333,70 @@ impl SubmitWorkerStorage for PostgresBackend {
     }
 
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64> {
+        // Two terms. The first is the open submissions that hold a place:
+        // no manifests yet, or one still pending or processing. The second is
+        // the `complete` submissions with a manifest still pending or
+        // processing; it starts from those manifests, not from the
+        // submissions, so that completed submissions kept until the TTL sweep
+        // are not each looked up on every kick-off.
         let client = self.get_client().await?;
         let row = client
             .query_one(
-                "SELECT COUNT(*) FROM bulk_submissions s
-                 WHERE s.tenant_id = $1 AND s.status = 'in-progress'
-                   AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
-                                    WHERE m.tenant_id = s.tenant_id
-                                      AND m.submitter = s.submitter
-                                      AND m.submission_id = s.submission_id)
-                        OR EXISTS (SELECT 1 FROM bulk_manifests m
-                                   WHERE m.tenant_id = s.tenant_id
-                                     AND m.submitter = s.submitter
-                                     AND m.submission_id = s.submission_id
-                                     AND m.status IN ('pending', 'processing')))",
+                "SELECT
+                  (SELECT COUNT(*) FROM bulk_submissions s
+                   WHERE s.tenant_id = $1 AND s.status = 'in-progress'
+                     AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                                      WHERE m.tenant_id = s.tenant_id
+                                        AND m.submitter = s.submitter
+                                        AND m.submission_id = s.submission_id)
+                          OR EXISTS (SELECT 1 FROM bulk_manifests m
+                                     WHERE m.tenant_id = s.tenant_id
+                                       AND m.submitter = s.submitter
+                                       AND m.submission_id = s.submission_id
+                                       AND m.status IN ('pending', 'processing'))))
+                  + (SELECT COUNT(*) FROM (
+                       SELECT DISTINCT m.tenant_id, m.submitter, m.submission_id
+                       FROM bulk_manifests m
+                       CROSS JOIN bulk_submissions s
+                       WHERE m.tenant_id = $1 AND m.status IN ('pending', 'processing')
+                         AND s.tenant_id = m.tenant_id
+                         AND s.submitter = m.submitter
+                         AND s.submission_id = m.submission_id
+                         AND s.status = 'complete') AS queued_on_complete)",
                 &[&tenant.tenant_id().as_str()],
+            )
+            .await
+            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+        let count: i64 = row.get(0);
+        Ok(count.max(0) as u64)
+    }
+
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_one(
+                "SELECT
+                  (SELECT COUNT(*) FROM bulk_submissions s
+                   WHERE s.status = 'in-progress'
+                     AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                                      WHERE m.tenant_id = s.tenant_id
+                                        AND m.submitter = s.submitter
+                                        AND m.submission_id = s.submission_id)
+                          OR EXISTS (SELECT 1 FROM bulk_manifests m
+                                     WHERE m.tenant_id = s.tenant_id
+                                       AND m.submitter = s.submitter
+                                       AND m.submission_id = s.submission_id
+                                       AND m.status IN ('pending', 'processing'))))
+                  + (SELECT COUNT(*) FROM (
+                       SELECT DISTINCT m.tenant_id, m.submitter, m.submission_id
+                       FROM bulk_manifests m
+                       CROSS JOIN bulk_submissions s
+                       WHERE m.status IN ('pending', 'processing')
+                         AND s.tenant_id = m.tenant_id
+                         AND s.submitter = m.submitter
+                         AND s.submission_id = m.submission_id
+                         AND s.status = 'complete') AS queued_on_complete)",
+                &[],
             )
             .await
             .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
