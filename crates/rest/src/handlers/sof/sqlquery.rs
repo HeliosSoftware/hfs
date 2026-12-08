@@ -255,10 +255,16 @@ where
             Some(&peek_audit),
         )
         .await?;
-        if peek.mode == super::peek::PeekMode::Cohort && peek.strict {
+        let caller_has_cohort_filter = !filters.patient.is_empty() || !filters.group.is_empty();
+        if peek.mode == super::peek::PeekMode::Cohort
+            && peek.strict
+            && (!runner.supports_cohort()
+                || (runner.runner_name() == "mongo-indb" && caller_has_cohort_filter))
+        {
             return Err(RestError::UnprocessableEntity {
-                message: "Prefer: peek=cohort is not supported on this server with handling=strict"
-                    .to_string(),
+                message:
+                    "Prefer: peek=cohort is not available for this request with handling=strict"
+                        .to_string(),
             });
         }
         let include_header = params
@@ -308,13 +314,57 @@ where
 
     super::graph::check_max_nodes(&plan, max_vds)?;
 
+    // Determine whether this Library peek will run in cohort mode so
+    // server-picked cohorts include `Patient` and `peek-patients-requested`
+    // in the pre-run authorization check and AuditEvent.
+    let cohort_fhir_version = filters
+        .fhir_version
+        .unwrap_or(state.config().default_fhir_version);
+    let caller_has_cohort_filter = !filters.patient.is_empty() || !filters.group.is_empty();
+    let mongo_caller_filter = runner.runner_name() == "mongo-indb" && caller_has_cohort_filter;
+    let has_patient_compartment_leaf =
+        super::peek::plan_has_patient_compartment_leaf(&plan, cohort_fhir_version);
+    let patient_grant_ok = caller_has_cohort_filter
+        || super::authz::check_read_scopes(principal, "$sql-run", std::iter::once("Patient"))
+            .is_ok();
+    let cohort_available = runner.supports_cohort()
+        && has_patient_compartment_leaf
+        && patient_grant_ok
+        && !mongo_caller_filter;
+    let plan_is_row_wise = if peek_result.as_ref().is_ok_and(Option::is_some) {
+        let dialect = native_sql.unwrap_or(NativeDialect::Sqlite);
+        super::peek::classify_library_plan(&plan, &library.sql, dialect).row_wise
+    } else {
+        false
+    };
+    let use_cohort = peek_result
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .is_some_and(|p| match p.mode {
+            super::peek::PeekMode::Cohort => cohort_available,
+            super::peek::PeekMode::Auto => !plan_is_row_wise && cohort_available,
+            super::peek::PeekMode::Prefix => false,
+        });
+    let server_picked_cohort = use_cohort && !caller_has_cohort_filter;
+
     // Every leaf ViewDefinition in the plan reads the resource type it names,
-    // and every terminology dependency its kind.
-    let peek_audit = peek_result
+    // and every terminology dependency its kind. A server-picked cohort also
+    // lists Patient IDs, so `Patient` is included in `authorize_reads`.
+    let mut peek_audit = peek_result
         .as_ref()
         .ok()
         .and_then(Option::as_ref)
         .map(super::peek::PeekRequest::audit_details);
+    if server_picked_cohort {
+        if let Some(audit) = peek_audit.as_mut() {
+            audit.patients_requested = Some(
+                audit
+                    .patients_requested
+                    .unwrap_or(super::peek::PEEK_DEFAULT_PATIENTS),
+            );
+        }
+    }
     super::authz::authorize_reads(
         &state,
         tenant.context(),
@@ -322,7 +372,7 @@ where
         "$sql-run",
         super::authz::AuditedSubject::from(&subject),
         &plan.dependencies,
-        super::authz::plan_resource_types(&plan),
+        super::authz::plan_resource_types(&plan).chain(server_picked_cohort.then_some("Patient")),
         peek_audit.as_ref(),
     )
     .await?;
@@ -350,10 +400,11 @@ where
         ),
         RestError,
     > = if let Some(peek) = peek_request {
-        if peek.mode == super::peek::PeekMode::Cohort && peek.strict {
+        if peek.mode == super::peek::PeekMode::Cohort && !cohort_available && peek.strict {
             return Err(RestError::UnprocessableEntity {
-                message: "Prefer: peek=cohort is not supported on this server with handling=strict"
-                    .to_string(),
+                message:
+                    "Prefer: peek=cohort is not available for this request with handling=strict"
+                        .to_string(),
             });
         }
         if !matches!(format.as_str(), "fhir" | "application/fhir+json")
@@ -377,14 +428,24 @@ where
             max_resources: peek_settings.max_resources,
             first_page_size: peek_settings.first_page_size,
         };
-        super::peek::run_library_prefix_peek(
+        let cohort_cfg = use_cohort.then(|| super::peek::LibraryCohortConfig {
+            fhir_version: cohort_fhir_version,
+            patients_k: peek
+                .patients
+                .unwrap_or(super::peek::PEEK_DEFAULT_PATIENTS)
+                .min(peek_settings.max_patients),
+            max_patients: peek_settings.max_patients,
+        });
+        super::peek::run_library_peek(
             &runner,
+            Some(state.storage()),
             tenant.context(),
             &filters,
             &plan,
             &library.sql,
             &bindings,
             config,
+            cohort_cfg,
             &materialized,
         )
         .await

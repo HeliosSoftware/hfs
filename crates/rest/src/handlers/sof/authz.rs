@@ -294,6 +294,9 @@ where
             .detail("peek-requested", "true")
             .detail("peek-basis-requested", peek.basis_requested)
             .detail("peek-wait", peek.wait_secs.to_string());
+        if let Some(patients) = peek.patients_requested {
+            event = event.detail("peek-patients-requested", patients.to_string());
+        }
     }
     if let Some(principal) = principal {
         event = event.principal(principal);

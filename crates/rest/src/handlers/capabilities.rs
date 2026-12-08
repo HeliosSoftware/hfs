@@ -445,12 +445,17 @@ fn build_rest_operations<S: ResourceStorage + Send + Sync + 'static>(
             && state.config().request_timeout >= 2
             && runner.supports_slices()
         {
-            op["extension"] = serde_json::json!([
-                {
+            let mut peek_exts = vec![serde_json::json!({
+                "url": crate::handlers::sof::peek::SOF_PEEK_EXTENSION_URL,
+                "valueCode": "prefix"
+            })];
+            if runner.supports_cohort() {
+                peek_exts.push(serde_json::json!({
                     "url": crate::handlers::sof::peek::SOF_PEEK_EXTENSION_URL,
-                    "valueCode": "prefix"
-                }
-            ]);
+                    "valueCode": "cohort"
+                }));
+            }
+            op["extension"] = serde_json::Value::Array(peek_exts);
         }
         ops.push(op);
     }
