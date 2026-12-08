@@ -464,12 +464,20 @@ impl PostgresTransaction {
         // bundle pays this twice (BEGIN and COMMIT), plus once more on the
         // rollback paths.
         let mut guarded = GuardedClient::new(client, backend.cleanup_tracker.clone(), None);
-        let begin = if plan.is_some() || pin_read_committed {
+        let mut begin = String::from(if plan.is_some() || pin_read_committed {
             "BEGIN ISOLATION LEVEL READ COMMITTED"
         } else {
             "BEGIN"
-        };
-        guarded.batch_execute(begin).await.map_err(|e| {
+        });
+        // Read by the stored-view trigger function (`sof_views.rs`). In the
+        // same round trip as `BEGIN`, and only where the triggers exist.
+        if options.defer_stored_views && backend.stored_views_enabled() {
+            begin.push_str(&format!(
+                "; SET LOCAL {} = 'on'",
+                crate::sof::stored_view::DEFER_SETTING
+            ));
+        }
+        guarded.batch_execute(&begin).await.map_err(|e| {
             StorageError::Transaction(TransactionError::RolledBack {
                 reason: format!("Failed to begin transaction: {}", e),
             })

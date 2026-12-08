@@ -95,6 +95,10 @@ page issues an off-origin request.
 back as a cheap `304` while a rebuilt one is always re-fetched rather than served
 stale.
 
+Pages and htmx fragments are served with `Cache-Control: no-store` unless the
+handler sets its own policy, so the browser never redisplays one from its cache
+(for example on Back after sign-out) without asking the server.
+
 To update htmx, replace `assets/htmx.min.js` with the new pinned release and
 note the version bump in the commit.
 

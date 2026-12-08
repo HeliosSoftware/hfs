@@ -14,8 +14,7 @@ use crate::{
     get_newest_enabled_fhir_version,
     lint::{Diagnostic, Severity, lint_view_definition},
     parse_view_definition_for_version as sof_parse_view_definition_for_version,
-    process_view_definition, run_view_definition_with_options,
-    run_view_definition_with_options_remote,
+    process_view_definition, run_blocking,
 };
 use axum::{
     Json,
@@ -513,7 +512,8 @@ pub async fn sql_run_handler(
     // structured rows. `_limit` is applied at the row level to match the
     // flat-format pipeline's `apply_pagination_to_result`.
     if let Some(view_json) = view_json_for_fhir {
-        let mut processed = process_view_definition(view_definition, bundle)?;
+        let mut processed =
+            run_blocking(move || process_view_definition(view_definition, bundle)).await?;
         if let Some(limit) = validated_params.limit {
             processed.rows.truncate(limit);
         }
@@ -536,7 +536,8 @@ pub async fn sql_run_handler(
     {
         // Use multi-file Parquet generation
         let declared = view_definition.try_declared_columns()?;
-        let processed_result = process_view_definition(view_definition, bundle)?;
+        let processed_result =
+            run_blocking(move || process_view_definition(view_definition, bundle)).await?;
 
         // Get max file size in bytes
         let max_file_size_bytes = validated_params
@@ -617,24 +618,25 @@ pub async fn sql_run_handler(
         // CSV-fragile (line-splits assumed no embedded newlines).
         // Remote `resolve()` (trusted-server prefetch) is configured via
         // SOF_RESOLVE_* env vars; when inactive this is a no-op fast path.
+        //
+        // The engine itself runs on the blocking pool, so the request timeout
+        // can answer while it works and the run is cancelled when this future
+        // is dropped.
         let remote_config = crate::RemoteResolveConfig::from_env();
-        let filtered_output = if remote_config.is_active() {
-            run_view_definition_with_options_remote(
-                view_definition,
-                bundle,
-                validated_params.format,
-                run_options,
-                &remote_config,
-            )
-            .await?
-        } else {
-            run_view_definition_with_options(
-                view_definition,
-                bundle,
-                validated_params.format,
-                run_options,
-            )?
+        let bundle = match run_options.since {
+            Some(since) => crate::filter_bundle_by_since(bundle, since)?,
+            None => bundle,
         };
+        let external = if remote_config.is_active() {
+            crate::prefetch_external_resources(&bundle, &remote_config).await
+        } else {
+            Vec::new()
+        };
+        let format = validated_params.format;
+        let filtered_output = run_blocking(move || {
+            crate::run_view_definition_inner(view_definition, bundle, format, run_options, external)
+        })
+        .await?;
 
         // Determine the MIME type for the response: each format's native
         // media type per the SoF v2 Common Operation Behavior table

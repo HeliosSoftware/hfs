@@ -42,6 +42,11 @@ pub enum TerminologyExpansion {
     /// The expansion failed and the caller's policy is to go on without the
     /// filter: the whole chained / `_has` parameter is dropped from the search.
     Dropped,
+    /// The expansion failed and the caller's policy is to refuse the search
+    /// rather than run it without the filter (`Prefer: handling=strict`,
+    /// #3466): the resolver fails with a search error naming the parameter,
+    /// and this message — why the expansion failed — is part of it.
+    Failed(String),
 }
 
 /// Expands a terminology-backed modifier (`:in`, token `:above` / `:below`) on
@@ -57,7 +62,21 @@ pub enum TerminologyExpansion {
 pub trait TerminologyExpander: Send + Sync {
     /// Expands `value` — the parameter's raw value as the client wrote it,
     /// commas included — for `modifier`, which is `:in`, `:above` or `:below`.
-    async fn expand(&self, modifier: &SearchModifier, value: &str) -> TerminologyExpansion;
+    ///
+    /// `param` names the parameter as the client wrote it, less the modifier:
+    /// the whole chain (`subject.gender`, `subject:Patient.gender`) or `_has`
+    /// key (`_has:Observation:subject:code`, every level of a nested one), for
+    /// the caller's errors, logs and outcome entries.
+    ///
+    /// A failed expansion is [`TerminologyExpansion::Dropped`] when the
+    /// caller goes on without the filter, or [`TerminologyExpansion::Failed`]
+    /// when it wants the search refused.
+    async fn expand(
+        &self,
+        param: &str,
+        modifier: &SearchModifier,
+        value: &str,
+    ) -> TerminologyExpansion;
 }
 
 /// Judges each search a chained or `_has` search runs on a resource type
@@ -341,8 +360,8 @@ fn intersect(mut sets: Vec<HashSet<String>>) -> HashSet<String> {
 }
 
 /// The resolver's internal page size. A balance between round trips and
-/// per-page memory; correctness never depends on it — [`search_all_pages`]
-/// drains every page.
+/// per-page memory; correctness never depends on it — [`HopPages`] and
+/// [`search_all_ids`] drain every page.
 const RESOLVER_PAGE: u32 = 1000;
 
 /// Most ids one hop may collect ([`search_all_ids`]). Every hop is drained
@@ -351,10 +370,6 @@ const RESOLVER_PAGE: u32 = 1000;
 /// on a large tenant, holds every match of every hop at once. The same
 /// ceiling MongoDB puts on its result id sets.
 const MAX_HOP_IDS: usize = 300_000;
-
-/// Most resources one hop may collect ([`search_all_pages`]), which keeps
-/// whole resource bodies rather than ids.
-const MAX_HOP_RESOURCES: usize = 100_000;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -378,7 +393,7 @@ pub(crate) fn hop_too_large(count: usize, max: usize) -> StorageError {
 
 /// The id ceiling of one hop, for a provider's
 /// [`SearchProvider::search_reference_values`]: that read answers a `_has`
-/// hop in one pass, without [`search_all_ids`] or [`search_all_pages`], so it
+/// hop in one pass, without [`search_all_ids`] or [`HopPages`], so it
 /// holds the ceiling itself. Read it on the calling task, before any
 /// `spawn_blocking`: a test lowers it with a task-local.
 pub(crate) fn max_hop_ids() -> usize {
@@ -408,44 +423,115 @@ fn check_hop_ids(count: usize) -> StorageResult<()> {
 /// correctness never depends on the size — the chunks' matches are unioned.
 const CHAIN_VALUE_CHUNK: usize = 250;
 
-/// Every match of `query`, across every page. The resolver's intermediate
-/// searches feed id rewrites, so letting a backend apply its default page
-/// size silently truncated every hop of every chain at 100 matches — both
-/// `patient.gender=female` and `=male` answered total=100 on a 21k-row
-/// Synthea set (#645).
-async fn search_all_pages<S>(
-    storage: &S,
-    tenant: &TenantContext,
-    mut query: SearchQuery,
-) -> StorageResult<Vec<crate::types::StoredResource>>
-where
-    S: SearchProvider + ?Sized,
-{
-    let mut items = Vec::new();
-    let mut offset: u32 = 0;
-    let mut seen_cursors = HashSet::new();
-    // These are fresh internal queries. Leave their default sort in place so
-    // each backend's cursor encodes the same order it used for the first page.
-    query.offset = None;
-    query.cursor = None;
-    loop {
-        let mut page = query.clone().with_count(RESOLVER_PAGE);
+/// Most chunk searches the reference hops of one chained parameter may issue,
+/// over all of its hops and their candidate parent types. A hop is searched
+/// [`CHAIN_VALUE_CHUNK`] references at a time, once per candidate parent
+/// type, so [`MAX_HOP_IDS`] alone lets every hop run 1,200 of them per type.
+/// This is what one hop at that ceiling takes through one parent type: such
+/// a hop is bounded by its ids as before, and the budget refuses the walks
+/// that several hops or several candidate types would multiply past it.
+const MAX_CHAIN_FAN_OUT: usize = MAX_HOP_IDS.div_ceil(CHAIN_VALUE_CHUNK);
+
+#[cfg(test)]
+tokio::task_local! {
+    static FAN_OUT_OVERRIDE: usize;
+}
+
+/// [`MAX_CHAIN_FAN_OUT`], or a lower ceiling a test installed for the
+/// duration of one future.
+fn max_chain_fan_out() -> usize {
+    #[cfg(test)]
+    if let Ok(lowered) = FAN_OUT_OVERRIDE.try_with(|c| *c) {
+        return lowered;
+    }
+    MAX_CHAIN_FAN_OUT
+}
+
+/// The searches the reference hops of one chained parameter may still issue.
+struct FanOut {
+    left: usize,
+}
+
+impl FanOut {
+    /// The whole budget of one chained parameter ([`MAX_CHAIN_FAN_OUT`]).
+    fn new() -> Self {
+        Self {
+            left: max_chain_fan_out(),
+        }
+    }
+
+    /// Takes the searches a hop of `values` references or ids needs across
+    /// `types` candidate types, one per chunk and type. A hop that needs more
+    /// than are left is refused (`422`) before any of its searches runs; the
+    /// error carries the hop's width and the widest hop the budget still
+    /// allowed.
+    fn spend(&mut self, values: usize, types: usize) -> StorageResult<()> {
+        let searches = values.div_ceil(CHAIN_VALUE_CHUNK).saturating_mul(types);
+        if searches > self.left {
+            let max = (self.left / types.max(1)).saturating_mul(CHAIN_VALUE_CHUNK);
+            return Err(hop_too_large(values, max));
+        }
+        self.left -= searches;
+        Ok(())
+    }
+}
+
+/// Every match of one internal search, a page at a time: the caller reads
+/// what it needs from a page and drops it before asking for the next, so the
+/// search holds one page of resource bodies however many resources match.
+///
+/// The resolver's intermediate searches feed id rewrites, so letting a backend
+/// apply its default page size silently truncated every hop of every chain at
+/// 100 matches — both `patient.gender=female` and `=male` answered total=100
+/// on a 21k-row Synthea set (#645).
+struct HopPages {
+    query: SearchQuery,
+    offset: u32,
+    seen_cursors: HashSet<String>,
+    done: bool,
+}
+
+impl HopPages {
+    fn new(mut query: SearchQuery) -> Self {
+        // These are fresh internal queries. Leave their default sort in place
+        // so each backend's cursor encodes the same order it used for the
+        // first page.
+        query.offset = None;
+        query.cursor = None;
+        Self {
+            query,
+            offset: 0,
+            seen_cursors: HashSet::new(),
+            done: false,
+        }
+    }
+
+    /// The next page of matches, or `None` after the last one.
+    async fn next_page<S>(
+        &mut self,
+        storage: &S,
+        tenant: &TenantContext,
+    ) -> StorageResult<Option<Vec<crate::types::StoredResource>>>
+    where
+        S: SearchProvider + ?Sized,
+    {
+        if self.done {
+            return Ok(None);
+        }
+        let mut page = self.query.clone().with_count(RESOLVER_PAGE);
         // Cursor pages never carry an offset. The offset below is used only if
         // a provider reports more rows without supplying a cursor.
-        if page.cursor.is_none() && offset > 0 {
-            page.offset = Some(offset);
+        if page.cursor.is_none() && self.offset > 0 {
+            page.offset = Some(self.offset);
         }
         let result = storage.search(tenant, &page).await?;
         let got = result.resources.items.len();
         let has_next = result.has_next();
         let next_cursor = result.next_cursor().cloned();
-        items.extend(result.resources.items);
-        let max = hop_cap(MAX_HOP_RESOURCES);
-        if items.len() > max {
-            return Err(hop_too_large(items.len(), max));
-        }
+        let items = result.resources.items;
         if !has_next {
-            return Ok(items);
+            self.done = true;
+            return Ok(Some(items));
         }
         if got == 0 {
             return Err(StorageError::Backend(
@@ -457,7 +543,7 @@ where
                 },
             ));
         }
-        offset = offset.checked_add(got as u32).ok_or_else(|| {
+        self.offset = self.offset.checked_add(got as u32).ok_or_else(|| {
             StorageError::Backend(crate::error::BackendError::Internal {
                 backend_name: "chain_resolver".to_string(),
                 message: "chain search result offset overflowed".to_string(),
@@ -465,7 +551,7 @@ where
             })
         })?;
         if let Some(cursor) = next_cursor {
-            if !seen_cursors.insert(cursor.clone()) {
+            if !self.seen_cursors.insert(cursor.clone()) {
                 return Err(StorageError::Backend(
                     crate::error::BackendError::Internal {
                         backend_name: "chain_resolver".to_string(),
@@ -474,11 +560,12 @@ where
                     },
                 ));
             }
-            query.cursor = Some(cursor);
-            query.offset = None;
+            self.query.cursor = Some(cursor);
+            self.query.offset = None;
         } else {
-            query.cursor = None;
+            self.query.cursor = None;
         }
+        Ok(Some(items))
     }
 }
 
@@ -561,7 +648,8 @@ where
 ///
 /// `None` when the terminal parameter was dropped by the terminology expander
 /// ([`TerminologyExpansion::Dropped`]): the chain then no longer constrains the
-/// search.
+/// search. An error when the expander answered
+/// [`TerminologyExpansion::Failed`].
 async fn resolve_forward_chain<S>(
     storage: &S,
     tenant: &TenantContext,
@@ -681,10 +769,11 @@ where
             expander,
             &terminal_types[0],
             terminal_param,
+            &forward_chain_display(param),
             &raw,
             &mut terminal,
         )
-        .await;
+        .await?;
         if !expanded {
             return Ok(None);
         }
@@ -731,6 +820,7 @@ where
         &parent_types_per_hop,
         current_refs,
         options,
+        FanOut::new(),
     )
     .await
     .map(Some)
@@ -789,6 +879,7 @@ where
             .collect(),
     )?;
     let mut current_refs: Vec<String> = Vec::new();
+    let mut fan_out = FanOut::new();
     for (target, ids) in terminal_types.iter().zip(referenced) {
         let Some((_, scope)) = admitted.iter().find(|(t, _)| t == target) else {
             continue;
@@ -796,7 +887,7 @@ where
         // The `_has` yields the ids its sources *refer to*. Only those of
         // resources that exist are reached by the chain, as a terminal
         // search's matches are and a top-level `_has`'s final search is.
-        let live = existing_ids(storage, tenant, scope, ids).await?;
+        let live = existing_ids(storage, tenant, scope, ids, &mut fan_out).await?;
         current_refs.extend(live.into_iter().map(|id| format!("{target}/{id}")));
     }
     if current_refs.is_empty() {
@@ -810,6 +901,7 @@ where
         &parent_types_per_hop,
         current_refs,
         options,
+        fan_out,
     )
     .await
     .map(Some)
@@ -817,12 +909,14 @@ where
 
 /// The distinct ids among `ids` of resources that exist in the tenant and
 /// match `scope` (a query on their type that the hop guard may have narrowed),
-/// read without resource bodies, `CHAIN_VALUE_CHUNK` ids per search.
+/// read without resource bodies, `CHAIN_VALUE_CHUNK` ids per search. The
+/// searches are taken from `fan_out`.
 async fn existing_ids<S>(
     storage: &S,
     tenant: &TenantContext,
     scope: &SearchQuery,
     ids: Vec<String>,
+    fan_out: &mut FanOut,
 ) -> StorageResult<Vec<String>>
 where
     S: SearchProvider + ?Sized,
@@ -832,6 +926,7 @@ where
         .into_iter()
         .filter(|id| seen.insert(id.clone()))
         .collect();
+    fan_out.spend(ids.len(), 1)?;
     let mut live = Vec::new();
     for chunk in ids.chunks(CHAIN_VALUE_CHUNK) {
         let query = scope.clone().with_parameter(SearchParameter {
@@ -849,6 +944,14 @@ where
 
 /// The candidate types each hop of a forward chain starts from, and the
 /// candidate types its last hop reaches.
+///
+/// A hop starts only from the types that define its reference parameter: the
+/// others cannot refer to anything through it, and behind an untyped hop over
+/// an any-type reference (`Provenance?target.patient.…`) they are nearly
+/// every resource type, each of which would be searched once per chunk
+/// (#3554). When none defines it the unfiltered set is kept, so an
+/// unregistered custom parameter still gets a permissive try, as the terminal
+/// parameter does.
 fn hop_target_types(
     registry: &SearchParameterRegistry,
     base_type: &str,
@@ -857,6 +960,14 @@ fn hop_target_types(
     let mut parents: Vec<Vec<String>> = Vec::with_capacity(hops.len());
     let mut current: Vec<String> = vec![base_type.to_string()];
     for hop in hops {
+        let defined: Vec<String> = current
+            .iter()
+            .filter(|t| registry.get_param(t, &hop.reference_param).is_some())
+            .cloned()
+            .collect();
+        if !defined.is_empty() {
+            current = defined;
+        }
         parents.push(current.clone());
         current = match &hop.target_type {
             Some(t) => vec![t.clone()],
@@ -886,6 +997,10 @@ fn hop_target_types(
 /// references its last hop reached: for each reference hop, finds the parents
 /// pointing at the refs, across every candidate parent type. Returns the ids
 /// of the chain's base type.
+///
+/// Every hop takes its searches from `fan_out`, so the walk as a whole issues
+/// no more than the chained parameter's budget and a hop too wide for what is
+/// left is refused before it is searched.
 async fn walk_back_out<S>(
     storage: &S,
     tenant: &TenantContext,
@@ -893,6 +1008,7 @@ async fn walk_back_out<S>(
     parent_types_per_hop: &[Vec<String>],
     mut current_refs: Vec<String>,
     options: ChainResolveOptions<'_>,
+    mut fan_out: FanOut,
 ) -> StorageResult<Vec<String>>
 where
     S: SearchProvider + ?Sized,
@@ -916,6 +1032,7 @@ where
                 .map(|t| (t.clone(), SearchQuery::new(t)))
                 .collect(),
         )?;
+        fan_out.spend(current_refs.len(), parents.len())?;
         for (parent_type, scope) in &parents {
             for chunk in current_refs.chunks(CHAIN_VALUE_CHUNK) {
                 let values: Vec<SearchValue> = chunk.iter().map(SearchValue::eq).collect();
@@ -965,7 +1082,8 @@ where
 ///
 /// `None` when the terminal parameter was dropped by the terminology expander
 /// ([`TerminologyExpansion::Dropped`]), at this level or a nested one: the
-/// whole `_has` then no longer constrains the search.
+/// whole `_has` then no longer constrains the search. An error when the
+/// expander answered [`TerminologyExpansion::Failed`] at any level.
 async fn resolve_reverse_chain_level<S>(
     storage: &S,
     tenant: &TenantContext,
@@ -1056,10 +1174,11 @@ where
                 expander,
                 &reverse_chain.source_type,
                 search_param,
+                &format!("{level}{search_param}"),
                 raw_value,
                 &mut terminal,
             )
-            .await;
+            .await?;
             if !expanded {
                 return Ok(None);
             }
@@ -1109,23 +1228,35 @@ where
         return Ok(Some(ids));
     }
 
-    let items = search_all_pages(storage, tenant, source_query).await?;
-
     // `_has` extracts `Reference` values only, which do not depend on the
     // FHIR version; the version decides only which dates are `instant`s.
     let extractor = SearchParameterExtractor::new(
         storage.search_param_registry(tenant),
         FhirVersion::default_enabled(),
     );
-    for resource in items {
-        let refs = extract_references(
-            &extractor,
-            storage,
-            tenant,
-            &resource,
-            &reverse_chain.reference_param,
-        );
-        refs.iter().for_each(|reference| keep(reference));
+    // The hop keeps the distinct references of its sources, as the index read
+    // above does, and each page of sources only while it is read: the ceiling
+    // is on those references, however many resources carry them.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut pages = HopPages::new(source_query);
+    while let Some(page) = pages.next_page(storage, tenant).await? {
+        for resource in &page {
+            let refs = extract_references(
+                &extractor,
+                storage,
+                tenant,
+                resource,
+                &reverse_chain.reference_param,
+            );
+            for reference in refs {
+                if seen.contains(&reference) {
+                    continue;
+                }
+                keep(&reference);
+                seen.insert(reference);
+                check_hop_ids(seen.len())?;
+            }
+        }
     }
     Ok(Some(ids))
 }
@@ -1310,23 +1441,29 @@ struct TerminalSearch {
 /// Expands the terminology-backed modifier of `terminal` through `expander`,
 /// turning it into the plain token search a direct `code:in` becomes: the
 /// expansion is parsed like any terminal value. `raw` is the value as the
-/// client wrote it. Returns false when the expander dropped the parameter.
+/// client wrote it; `display` the parameter as the client wrote it, less the
+/// modifier — the whole chain or `_has` key — which the expander is given and
+/// the error names. Returns false when the expander dropped the parameter,
+/// and an error naming the parameter when the expansion failed and the caller
+/// wants the search refused ([`TerminologyExpansion::Failed`]).
+#[allow(clippy::too_many_arguments)]
 async fn expand_terminal<S>(
     storage: &S,
     tenant: &TenantContext,
     expander: &dyn TerminologyExpander,
     resource_type: &str,
     param_name: &str,
+    display: &str,
     raw: &str,
     terminal: &mut TerminalSearch,
-) -> bool
+) -> StorageResult<bool>
 where
     S: SearchProvider + ?Sized,
 {
     let Some(modifier) = terminal.modifier.clone() else {
-        return true;
+        return Ok(true);
     };
-    match expander.expand(&modifier, raw).await {
+    match expander.expand(display, &modifier, raw).await {
         TerminologyExpansion::Tokens(tokens) => {
             let reg = storage.search_param_registry(tenant);
             let registry = reg.read();
@@ -1343,10 +1480,13 @@ where
                 modifier: None,
                 values,
             };
-            true
+            Ok(true)
         }
-        TerminologyExpansion::Unchanged => true,
-        TerminologyExpansion::Dropped => false,
+        TerminologyExpansion::Unchanged => Ok(true),
+        TerminologyExpansion::Dropped => Ok(false),
+        TerminologyExpansion::Failed(reason) => Err(query_error(format!(
+            "terminology expansion failed for '{display}:{modifier}={raw}': {reason}"
+        ))),
     }
 }
 
@@ -1552,6 +1692,23 @@ mod tests {
                 has_previous: false,
             },
         )
+    }
+
+    /// Every match of `query`, across every page, bodies and all.
+    async fn search_all_pages<S>(
+        storage: &S,
+        tenant: &TenantContext,
+        query: SearchQuery,
+    ) -> StorageResult<Vec<StoredResource>>
+    where
+        S: SearchProvider + ?Sized,
+    {
+        let mut pages = HopPages::new(query);
+        let mut items = Vec::new();
+        while let Some(page) = pages.next_page(storage, tenant).await? {
+            items.extend(page);
+        }
+        Ok(items)
     }
 
     async fn drain_scripted(storage: &ScriptedPages, ids_only: bool) -> StorageResult<Vec<String>> {
@@ -3257,6 +3414,7 @@ mod tests {
     struct FakeExpander {
         answer: TerminologyExpansion,
         calls: std::sync::Mutex<Vec<(String, String)>>,
+        params: std::sync::Mutex<Vec<String>>,
     }
 
     impl FakeExpander {
@@ -3264,21 +3422,34 @@ mod tests {
             Self {
                 answer,
                 calls: std::sync::Mutex::new(Vec::new()),
+                params: std::sync::Mutex::new(Vec::new()),
             }
         }
 
+        /// `(modifier, value)` of every call.
         fn calls(&self) -> Vec<(String, String)> {
             self.calls.lock().unwrap().clone()
+        }
+
+        /// The parameter name every call was given, as the client wrote it.
+        fn params(&self) -> Vec<String> {
+            self.params.lock().unwrap().clone()
         }
     }
 
     #[async_trait::async_trait]
     impl TerminologyExpander for FakeExpander {
-        async fn expand(&self, modifier: &SearchModifier, value: &str) -> TerminologyExpansion {
+        async fn expand(
+            &self,
+            param: &str,
+            modifier: &SearchModifier,
+            value: &str,
+        ) -> TerminologyExpansion {
             self.calls
                 .lock()
                 .unwrap()
                 .push((modifier.to_string(), value.to_string()));
+            self.params.lock().unwrap().push(param.to_string());
             self.answer.clone()
         }
     }
@@ -3358,7 +3529,7 @@ mod tests {
             ["p80", "p90", "pf"]
         );
 
-        // Dropped (the caller fails open): the chain no longer constrains.
+        // Dropped (lenient handling): the chain no longer constrains.
         let expander = FakeExpander::new(TerminologyExpansion::Dropped);
         let q = forward_modified(
             "Procedure",
@@ -3382,8 +3553,72 @@ mod tests {
         assert!(run_with(&b, &t, &q, &expander).await.unwrap().is_empty());
         assert_eq!(expander.calls(), vec![]);
 
+        // #3466: Dropped on a `_has` terminal: the `_has` no longer constrains.
+        let expander = FakeExpander::new(TerminologyExpansion::Dropped);
+        let q = has("Patient", "Procedure", "subject", "status:below", "s|c");
+        let all_patients = run_with(&b, &t, &q, &expander).await.unwrap();
+        let unfiltered = run_with(&b, &t, &SearchQuery::new("Patient"), &expander)
+            .await
+            .unwrap();
+        assert_eq!(all_patients, unfiltered);
+        assert!(all_patients.contains(&"pf".to_string()));
+
+        // #3466: Failed (the caller refuses the search) is an error naming the
+        // parameter and the reason, on a forward chain …
+        let expander = FakeExpander::new(TerminologyExpansion::Failed("too-costly".into()));
+        let q = forward_modified(
+            "Procedure",
+            &[("subject", "Patient", "gender")],
+            SearchModifier::In,
+            &["http://vs"],
+        );
+        match run_with(&b, &t, &q, &expander).await {
+            Err(StorageError::Search(SearchError::QueryParseError { message })) => {
+                assert!(
+                    message.contains("'subject:Patient.gender:in=http://vs'"),
+                    "{message}"
+                );
+                assert!(message.contains("too-costly"), "{message}");
+            }
+            other => panic!("expected a QueryParseError, got {other:?}"),
+        }
+
+        // … on a `_has` terminal …
+        let q = has("Patient", "Procedure", "subject", "status:below", "s|c");
+        match run_with(&b, &t, &q, &expander).await {
+            Err(StorageError::Search(SearchError::QueryParseError { message })) => {
+                assert!(
+                    message.contains("'_has:Procedure:subject:status:below=s|c'"),
+                    "{message}"
+                );
+                assert!(message.contains("too-costly"), "{message}");
+            }
+            other => panic!("expected a QueryParseError, got {other:?}"),
+        }
+
+        // … and not at all when the terminal needs no expansion.
+        let q = forward_modified(
+            "Procedure",
+            &[("subject", "Patient", "general-practitioner")],
+            SearchModifier::Below,
+            &["Practitioner/x"],
+        );
+        assert!(run_with(&b, &t, &q, &expander).await.unwrap().is_empty());
+        assert_eq!(
+            expander.calls(),
+            [
+                ("in".to_string(), "http://vs".to_string()),
+                ("below".to_string(), "s|c".to_string())
+            ]
+        );
+        assert_eq!(
+            expander.params(),
+            ["subject:Patient.gender", "_has:Procedure:subject:status"]
+        );
+
         // `:not-in` cannot be expanded: unanswerable with a server too, but
         // only once it is known to be valid for the terminal's type.
+        let expander = FakeExpander::new(TerminologyExpansion::Dropped);
         for (q, valid) in [
             (
                 has(
@@ -3420,6 +3655,66 @@ mod tests {
             }
         }
         assert_eq!(expander.calls(), vec![]);
+    }
+
+    /// #3466: a failed expansion on the terminal of a nested `_has`, or of a
+    /// chain ending in `_has`, refuses the search naming the whole key when
+    /// the caller wants it refused, and lifts the whole parameter when it goes
+    /// on without the filter.
+    #[tokio::test]
+    async fn failed_and_dropped_expansion_on_nested_and_chain_to_has() {
+        let b = backend();
+        let t = tenant();
+        seed_chain_to_has(&b, &t).await;
+
+        // Patient?_has:Encounter:subject:_has:Observation:encounter:code:in=http://vs
+        let mut nested = SearchQuery::new("Patient");
+        nested.reverse_chains.push(ReverseChainedParameter::nested(
+            "Encounter",
+            "subject",
+            has_terminal("Observation", "encounter", "code:in", "http://vs"),
+        ));
+        // Encounter?patient._has:Observation:subject:code:in=http://vs
+        let chained = chain_to_has(
+            "Encounter",
+            &[("patient", None)],
+            has_terminal("Observation", "subject", "code:in", "http://vs"),
+        );
+        let cases = [
+            (
+                &nested,
+                "_has:Encounter:subject:_has:Observation:encounter:code",
+                SearchQuery::new("Patient"),
+            ),
+            (
+                &chained,
+                "patient._has:Observation:subject:code",
+                SearchQuery::new("Encounter"),
+            ),
+        ];
+        for (query, key, unconstrained) in cases {
+            // Failed: an error naming the whole key and the reason.
+            let expander = FakeExpander::new(TerminologyExpansion::Failed("HTTP 404".into()));
+            match run_with(&b, &t, query, &expander).await {
+                Err(StorageError::Search(SearchError::QueryParseError { message })) => {
+                    assert!(
+                        message.contains(&format!("'{key}:in=http://vs'")),
+                        "{message}"
+                    );
+                    assert!(message.contains("HTTP 404"), "{message}");
+                }
+                other => panic!("expected a QueryParseError for {key}, got {other:?}"),
+            }
+            assert_eq!(expander.params(), [key]);
+
+            // Dropped: the parameter no longer constrains the search.
+            let expander = FakeExpander::new(TerminologyExpansion::Dropped);
+            let ids = run_with(&b, &t, query, &expander).await.unwrap();
+            let all = run_with(&b, &t, &unconstrained, &expander).await.unwrap();
+            assert!(!all.is_empty());
+            assert_eq!(ids, all, "{key}");
+            assert_eq!(expander.params(), [key]);
+        }
     }
 
     /// #1339: an error on the terminal parameter of a nested `_has` names the
@@ -3565,37 +3860,451 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_hop_past_its_ceiling_is_refused_not_truncated() {
-        for ids_only in [true, false] {
-            let storage = ScriptedPages::new(vec![
-                scripted_page(&["a", "b"], Some("c1"), true),
-                scripted_page(&["c", "d"], None, false),
-            ]);
-            let result = HOP_CAP_OVERRIDE
-                .scope(3, drain_scripted(&storage, ids_only))
-                .await;
-            assert!(
-                matches!(
-                    result,
-                    Err(StorageError::Search(SearchError::TooManyResults {
-                        count: 4,
-                        max: 3
-                    }))
-                ),
-                "ids_only={ids_only}: {result:?}"
-            );
+    #[test]
+    fn fan_out_budget_counts_one_search_per_chunk_and_type() {
+        let mut fan_out = FanOut { left: 10 };
+        fan_out.spend(0, 3).unwrap();
+        assert_eq!(fan_out.left, 10);
+        fan_out.spend(1, 1).unwrap();
+        assert_eq!(fan_out.left, 9);
+        fan_out.spend(CHAIN_VALUE_CHUNK, 2).unwrap();
+        assert_eq!(fan_out.left, 7);
+        fan_out.spend(CHAIN_VALUE_CHUNK + 1, 3).unwrap();
+        assert_eq!(fan_out.left, 1);
 
-            let storage = ScriptedPages::new(vec![
-                scripted_page(&["a", "b"], Some("c1"), true),
-                scripted_page(&["c"], None, false),
-            ]);
-            let drained = HOP_CAP_OVERRIDE
-                .scope(3, drain_scripted(&storage, ids_only))
+        let refused = fan_out.spend(CHAIN_VALUE_CHUNK + 1, 1);
+        assert!(
+            matches!(
+                refused,
+                Err(StorageError::Search(SearchError::TooManyResults { count, max }))
+                    if count == CHAIN_VALUE_CHUNK + 1 && max == CHAIN_VALUE_CHUNK
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(fan_out.left, 1, "a refused hop takes nothing");
+        let refused = fan_out.spend(1, 2);
+        assert!(
+            matches!(
+                refused,
+                Err(StorageError::Search(SearchError::TooManyResults {
+                    count: 1,
+                    max: 0
+                }))
+            ),
+            "{refused:?}"
+        );
+        fan_out.spend(CHAIN_VALUE_CHUNK, 1).unwrap();
+        assert_eq!(fan_out.left, 0);
+    }
+
+    #[test]
+    fn fan_out_default_budget_is_one_hop_at_the_id_ceiling_through_one_type() {
+        let mut fan_out = FanOut::new();
+        assert_eq!(fan_out.left, MAX_CHAIN_FAN_OUT);
+        fan_out.spend(MAX_HOP_IDS, 1).unwrap();
+        assert_eq!(fan_out.left, 0);
+        // A second hop, or a second candidate type, of that width does not fit.
+        assert!(fan_out.spend(1, 1).is_err());
+        assert!(FanOut::new().spend(MAX_HOP_IDS, 2).is_err());
+        assert!(FanOut::new().spend(MAX_HOP_IDS / 2, 2).is_ok());
+    }
+
+    /// #3554: an untyped hop over an any-type reference starts the next hop
+    /// only from the types that define its reference parameter, so the chain
+    /// costs one search per chunk of each of those, not of every resource
+    /// type, and fits a budget that all of them together would not.
+    #[tokio::test]
+    async fn a_hop_is_searched_only_on_types_that_define_its_reference() {
+        let b = backend();
+        let t = tenant();
+        let (parents, _) = {
+            let reg = b.search_param_registry(&t);
+            let registry = reg.read();
+            let hops = [
+                ChainedParameter {
+                    reference_param: "target".to_string(),
+                    target_type: None,
+                    target_param: String::new(),
+                    has: None,
+                },
+                ChainedParameter {
+                    reference_param: "patient".to_string(),
+                    target_type: None,
+                    target_param: "gender".to_string(),
+                    has: None,
+                },
+            ];
+            let types = hop_target_types(&registry, "Provenance", &hops);
+            for parent in &types.0[1] {
+                assert!(registry.get_param(parent, "patient").is_some(), "{parent}");
+            }
+            // A parameter no candidate defines keeps every candidate.
+            let unknown = [ChainedParameter {
+                reference_param: "no-such-param".to_string(),
+                target_type: None,
+                target_param: "gender".to_string(),
+                has: None,
+            }];
+            assert_eq!(
+                hop_target_types(&registry, "Provenance", &unknown).0,
+                [["Provenance".to_string()]]
+            );
+            types
+        };
+        assert_eq!(parents[0], ["Provenance"]);
+        let with_patient = parents[1].len();
+        assert!(parents[1].iter().any(|p| p == "Observation"));
+        assert!(!parents[1].iter().any(|p| p == "Patient" || p == "Binary"));
+
+        // 600 references (three chunks) behind the any-type hop.
+        const PATIENTS: usize = 600;
+        for i in 0..PATIENTS {
+            b.create(
+                &t,
+                "Patient",
+                json!({ "resourceType": "Patient", "id": format!("p{i}"), "gender": "female" }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        }
+        for (resource_type, body) in [
+            (
+                "Observation",
+                json!({ "resourceType": "Observation", "id": "o1", "status": "final",
+                        "subject": { "reference": "Patient/p599" } }),
+            ),
+            (
+                "Provenance",
+                json!({ "resourceType": "Provenance", "id": "v1",
+                        "target": [{ "reference": "Observation/o1" }] }),
+            ),
+            (
+                "Provenance",
+                json!({ "resourceType": "Provenance", "id": "v2",
+                        "target": [{ "reference": "Patient/p0" }] }),
+            ),
+        ] {
+            b.create(&t, resource_type, body, FhirVersion::default())
                 .await
                 .unwrap();
-            assert_eq!(drained, ["a", "b", "c"], "ids_only={ids_only}");
         }
+        let query = SearchQuery::new("Provenance").with_parameter(SearchParameter {
+            name: "target".to_string(),
+            param_type: SearchParamType::Reference,
+            modifier: None,
+            values: vec![SearchValue::eq("female")],
+            chain: vec![
+                ChainedParameter {
+                    reference_param: "target".to_string(),
+                    target_type: None,
+                    target_param: "patient".to_string(),
+                    has: None,
+                },
+                ChainedParameter {
+                    reference_param: "patient".to_string(),
+                    target_type: None,
+                    target_param: "gender".to_string(),
+                    has: None,
+                },
+            ],
+            components: vec![],
+        });
+
+        // Resolves under the default budget.
+        let resolved = resolve_chains(&b, &t, &query).await.unwrap();
+        assert_positive_id_rewrite(&resolved, &["v1"]);
+
+        // Exactly one search per chunk and defining type, plus the one of
+        // the hop back to Provenance.
+        let needed = 3 * with_patient + 1;
+        let refused = FAN_OUT_OVERRIDE
+            .scope(needed - 1, resolve_chains(&b, &t, &query))
+            .await;
+        assert!(too_many(&refused).is_some(), "{refused:?}");
+        let resolved = FAN_OUT_OVERRIDE
+            .scope(needed, resolve_chains(&b, &t, &query))
+            .await
+            .unwrap();
+        assert_positive_id_rewrite(&resolved, &["v1"]);
+    }
+
+    /// A hop wider than the searches left is refused, with the hop's width and
+    /// the widest hop that would have fitted, and resolves once it fits.
+    #[tokio::test]
+    async fn a_hop_needing_more_searches_than_the_fan_out_ceiling_is_refused() {
+        let b = backend();
+        let t = tenant();
+        // 600 references: three chunks of 250.
+        const PATIENTS: usize = 600;
+        for i in 0..PATIENTS {
+            b.create(
+                &t,
+                "Patient",
+                json!({ "resourceType": "Patient", "id": format!("p{i}"), "gender": "female" }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+            b.create(
+                &t,
+                "Observation",
+                json!({ "resourceType": "Observation", "id": format!("o{i}"), "status": "final",
+                        "subject": { "reference": format!("Patient/p{i}") } }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        }
+        let query = forward(
+            "Observation",
+            &[("subject", "Patient", "gender")],
+            &["female"],
+        );
+
+        let refused = FAN_OUT_OVERRIDE
+            .scope(2, resolve_chains(&b, &t, &query))
+            .await;
+        assert_eq!(
+            too_many(&refused),
+            Some((PATIENTS, 2 * CHAIN_VALUE_CHUNK)),
+            "{refused:?}"
+        );
+
+        let resolved = FAN_OUT_OVERRIDE
+            .scope(3, resolve_chains(&b, &t, &query))
+            .await
+            .unwrap();
+        let ids: usize = resolved
+            .parameters
+            .iter()
+            .filter(|p| p.name == "_id")
+            .map(|p| p.values.len())
+            .sum();
+        assert_eq!(ids, PATIENTS);
+    }
+
+    /// The ceiling is the chained parameter's, not one hop's: each hop of this
+    /// two-hop chain needs two searches, and three do not cover both.
+    #[tokio::test]
+    async fn the_fan_out_ceiling_is_shared_by_the_hops_of_a_chain() {
+        let b = backend();
+        let t = tenant();
+        const N: usize = 300;
+        for i in 0..N {
+            b.create(
+                &t,
+                "Patient",
+                json!({ "resourceType": "Patient", "id": format!("p{i}"), "gender": "female" }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+            b.create(
+                &t,
+                "Encounter",
+                json!({ "resourceType": "Encounter", "id": format!("e{i}"), "status": "finished",
+                        "subject": { "reference": format!("Patient/p{i}") } }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+            b.create(
+                &t,
+                "Observation",
+                json!({ "resourceType": "Observation", "id": format!("o{i}"), "status": "final",
+                        "encounter": { "reference": format!("Encounter/e{i}") } }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        }
+        let query = forward(
+            "Observation",
+            &[
+                ("encounter", "Encounter", "subject"),
+                ("subject", "Patient", "gender"),
+            ],
+            &["female"],
+        );
+
+        let refused = FAN_OUT_OVERRIDE
+            .scope(3, resolve_chains(&b, &t, &query))
+            .await;
+        assert_eq!(
+            too_many(&refused),
+            Some((N, CHAIN_VALUE_CHUNK)),
+            "{refused:?}"
+        );
+
+        let resolved = FAN_OUT_OVERRIDE
+            .scope(4, resolve_chains(&b, &t, &query))
+            .await
+            .unwrap();
+        let ids: usize = resolved
+            .parameters
+            .iter()
+            .filter(|p| p.name == "_id")
+            .map(|p| p.values.len())
+            .sum();
+        assert_eq!(ids, N);
+    }
+
+    #[tokio::test]
+    async fn a_hop_past_its_ceiling_is_refused_not_truncated() {
+        let storage = ScriptedPages::new(vec![
+            scripted_page(&["a", "b"], Some("c1"), true),
+            scripted_page(&["c", "d"], None, false),
+        ]);
+        let result = HOP_CAP_OVERRIDE
+            .scope(3, drain_scripted(&storage, true))
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(StorageError::Search(SearchError::TooManyResults {
+                    count: 4,
+                    max: 3
+                }))
+            ),
+            "{result:?}"
+        );
+
+        let storage = ScriptedPages::new(vec![
+            scripted_page(&["a", "b"], Some("c1"), true),
+            scripted_page(&["c"], None, false),
+        ]);
+        let drained = HOP_CAP_OVERRIDE
+            .scope(3, drain_scripted(&storage, true))
+            .await
+            .unwrap();
+        assert_eq!(drained, ["a", "b", "c"]);
+    }
+
+    /// The pages of an internal search are handed over one at a time, and the
+    /// search ends with the page that reports no successor.
+    #[tokio::test]
+    async fn hop_pages_are_handed_over_one_at_a_time() {
+        let storage = ScriptedPages::new(vec![
+            scripted_page(&["a", "b"], Some("c1"), true),
+            scripted_page(&["c"], None, false),
+        ]);
+        let t = tenant();
+        let mut pages = HopPages::new(SearchQuery::new("Patient"));
+        let ids = |page: Option<Vec<StoredResource>>| -> Option<Vec<String>> {
+            page.map(|items| items.iter().map(|r| r.id().to_string()).collect())
+        };
+
+        let first = pages.next_page(&storage, &t).await.unwrap();
+        assert_eq!(ids(first), Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(storage.calls.lock().unwrap().len(), 1);
+
+        let second = pages.next_page(&storage, &t).await.unwrap();
+        assert_eq!(ids(second), Some(vec!["c".to_string()]));
+        assert_eq!(
+            *storage.calls.lock().unwrap(),
+            [(None, None), (Some("c1".to_string()), None)]
+        );
+
+        assert!(pages.next_page(&storage, &t).await.unwrap().is_none());
+        assert_eq!(storage.calls.lock().unwrap().len(), 2);
+    }
+
+    async fn seed_observations_of(
+        b: &SqliteBackend,
+        t: &TenantContext,
+        observations: usize,
+        patients: usize,
+    ) {
+        for i in 0..observations {
+            b.create(
+                t,
+                "Observation",
+                json!({ "resourceType": "Observation", "id": format!("o{i}"), "status": "final",
+                        "subject": { "reference": format!("Patient/p{}", i % patients) } }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// A `_has` hop drained page by page is bounded by the distinct
+    /// references its sources yield, not by how many sources match: far more
+    /// sources than the ceiling, spread over several internal pages, resolve
+    /// when they refer to no more resources than the ceiling allows.
+    #[tokio::test]
+    async fn a_paged_has_hop_is_bounded_by_its_references_not_its_sources() {
+        let b = backend();
+        let t = tenant();
+        const OBSERVATIONS: usize = 2 * RESOLVER_PAGE as usize + 50;
+        seed_observations_of(&b, &t, OBSERVATIONS, 3).await;
+        let query = has("Patient", "Observation", "subject", "status", "final");
+
+        let paged = NoReferenceHook::new(&b);
+        let resolved = HOP_CAP_OVERRIDE
+            .scope(3, resolve_chains(&paged, &t, &query))
+            .await
+            .unwrap();
+        assert_positive_id_rewrite(&resolved, &["p0", "p1", "p2"]);
+        assert_eq!(
+            paged.searches_of("Observation"),
+            3,
+            "the sources are read in pages of {RESOLVER_PAGE}"
+        );
+
+        let refused = HOP_CAP_OVERRIDE
+            .scope(2, resolve_chains(&NoReferenceHook::new(&b), &t, &query))
+            .await;
+        assert_eq!(too_many(&refused), Some((3, 2)), "{refused:?}");
+    }
+
+    /// The paged `_has` hop is refused at the same point, with the same
+    /// count, as the one read from the reference index.
+    #[tokio::test]
+    async fn a_paged_has_hop_is_refused_where_the_indexed_one_is() {
+        let b = backend();
+        let t = tenant();
+        seed_observations_of(&b, &t, 10, 5).await;
+        let query = has("Patient", "Observation", "subject", "status", "final");
+
+        for cap in [4, 5] {
+            let indexed = HOP_CAP_OVERRIDE
+                .scope(cap, resolve_chains(&b, &t, &query))
+                .await;
+            let paged = HOP_CAP_OVERRIDE
+                .scope(cap, resolve_chains(&NoReferenceHook::new(&b), &t, &query))
+                .await;
+            if cap == 4 {
+                assert_eq!(too_many(&indexed), Some((5, 4)), "{indexed:?}");
+                assert_eq!(too_many(&paged), Some((5, 4)), "{paged:?}");
+            } else {
+                let expected = ["p0", "p1", "p2", "p3", "p4"];
+                assert_positive_id_rewrite(&indexed.unwrap(), &expected);
+                assert_positive_id_rewrite(&paged.unwrap(), &expected);
+            }
+        }
+    }
+
+    /// A reference several sources share is yielded once.
+    #[tokio::test]
+    async fn a_paged_has_hop_yields_each_reference_once() {
+        let b = backend();
+        let t = tenant();
+        seed_observations_of(&b, &t, 6, 2).await;
+        let query = has("Patient", "Observation", "subject", "status", "final");
+
+        let resolved = resolve_chains(&NoReferenceHook::new(&b), &t, &query)
+            .await
+            .unwrap();
+        let mut ids: Vec<&str> = resolved
+            .parameters
+            .iter()
+            .filter(|p| p.name == "_id")
+            .flat_map(|p| p.values.iter().map(|v| v.value.as_str()))
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["p0", "p1"]);
     }
 
     fn too_many(result: &StorageResult<SearchQuery>) -> Option<(usize, usize)> {
@@ -3608,8 +4317,8 @@ mod tests {
     }
 
     /// A `_has` hop the provider answers from its reference index
-    /// (`search_reference_values`) never reaches `search_all_pages`, and has
-    /// the hop's ceiling all the same.
+    /// (`search_reference_values`) never pages through the source resources,
+    /// and has the hop's ceiling all the same.
     #[tokio::test]
     async fn a_has_hop_read_from_the_reference_index_has_the_ceiling() {
         let b = backend();

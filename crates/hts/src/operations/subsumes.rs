@@ -59,6 +59,7 @@ async fn process_subsumes<B: TerminologyBackend>(
     state: &AppState<B>,
     params: Vec<Value>,
 ) -> Result<Value, HtsError> {
+    super::params::ensure_scalar_params_within_limit(&params)?;
     // ── Resolve (system, codeA, codeB) from one of two input forms ───────────
     //
     // Form 1: bare `codeA` + `codeB` + shared `system` parameter.
