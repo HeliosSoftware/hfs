@@ -634,12 +634,21 @@ mod tests {
                        FROM filtered f LEFT JOIN first_res r ON r.order_id = f.order_id) \
             SELECT count(*) FROM joined";
         let found = idents(sql).expect("wildcards only expand closed CTEs");
-        for name in ["order_id", "stay_id", "ordered_at", "discharged_at", "resulted_at"] {
+        for name in [
+            "order_id",
+            "stay_id",
+            "ordered_at",
+            "discharged_at",
+            "resulted_at",
+        ] {
             assert!(found.contains(&name.to_string()), "{name} in {found:?}");
         }
         // Unreferenced view columns are not in the set and will be pruned.
         for unused in ["order_status", "test_code", "admitted_at", "result_id"] {
-            assert!(!found.contains(&unused.to_string()), "{unused} in {found:?}");
+            assert!(
+                !found.contains(&unused.to_string()),
+                "{unused} in {found:?}"
+            );
         }
 
         // Qualified wildcard on a closed CTE joined with an external table
@@ -765,16 +774,11 @@ mod tests {
     #[test]
     fn quoted_mixed_case_cte_does_not_close_unquoted_external_table() {
         assert!(
-            referenced_identifiers(
-                "WITH \"Obs\" AS (SELECT id FROM other_view) SELECT * FROM obs"
-            )
-            .is_none()
+            referenced_identifiers("WITH \"Obs\" AS (SELECT id FROM other_view) SELECT * FROM obs")
+                .is_none()
         );
         assert!(
-            referenced_identifiers(
-                "WITH obs AS (SELECT 1 AS x) SELECT * FROM \"Obs\""
-            )
-            .is_none()
+            referenced_identifiers("WITH obs AS (SELECT 1 AS x) SELECT * FROM \"Obs\"").is_none()
         );
         // Exact quoted match IS closed.
         let ids = referenced_identifiers(

@@ -9,7 +9,12 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
 use tokio_postgres::NoTls;
 
-async fn start_pg(tag: &str) -> (testcontainers::ContainerAsync<Postgres>, tokio_postgres::Client) {
+async fn start_pg(
+    tag: &str,
+) -> (
+    testcontainers::ContainerAsync<Postgres>,
+    tokio_postgres::Client,
+) {
     let run_id = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
     let container = crate::container_cleanup::with_cleanup_label(
         Postgres::default()

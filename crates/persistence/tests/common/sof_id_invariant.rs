@@ -18,7 +18,9 @@ use helios_persistence::core::bulk_submit::{
     BulkProcessingOptions, BulkSubmitProvider, NdjsonEntry, SubmissionId,
 };
 use helios_persistence::core::sof_runner::{SofRunner, ViewFilters};
-use helios_persistence::core::storage::{ConditionalCreateResult, ConditionalStorage, ResourceStorage};
+use helios_persistence::core::storage::{
+    ConditionalCreateResult, ConditionalStorage, ResourceStorage,
+};
 use helios_persistence::core::transaction::{
     BundleEntry, BundleMethod, BundleProvider, Transaction, TransactionOptions, TransactionProvider,
 };
@@ -269,7 +271,10 @@ where
         )
         .await
         .expect("bulk process_entries");
-    assert!(bulk_results.iter().all(|r| r.is_success()), "{bulk_results:?}");
+    assert!(
+        bulk_results.iter().all(|r| r.is_success()),
+        "{bulk_results:?}"
+    );
     for r in &bulk_results {
         if let Some(id) = &r.resource_id {
             live_ids.insert(id.clone());

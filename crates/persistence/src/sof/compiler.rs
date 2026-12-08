@@ -767,7 +767,8 @@ mod tests {
         });
         let q = compile_pg(singleton).unwrap();
         assert!(
-            q.sql.contains("r.data#>>'{subject,reference}' AS \"subject_ref\""),
+            q.sql
+                .contains("r.data#>>'{subject,reference}' AS \"subject_ref\""),
             "{}",
             q.sql
         );
@@ -1539,8 +1540,10 @@ mod tests {
             );
             let q = compile_pg(nested_eq).unwrap();
             let expected_json = serde_json::json!([{"use": value}]).to_string();
-            let expected_pg_lit =
-                super::super::dialect::Dialect::string_literal(&super::super::dialect::PgDialect, &expected_json);
+            let expected_pg_lit = super::super::dialect::Dialect::string_literal(
+                &super::super::dialect::PgDialect,
+                &expected_json,
+            );
             assert!(
                 q.sql.contains(&format!("@> {expected_pg_lit}::jsonb")),
                 "postgres where(=) {value:?}: {}",

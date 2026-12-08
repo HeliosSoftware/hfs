@@ -1189,8 +1189,7 @@ async fn flush_pending(
 ) -> StorageResult<Option<DeferredConflict>> {
     for p in pending {
         debug_assert!(
-            !p.data.is_object()
-                || p.data.get("id").and_then(|v| v.as_str()) == Some(p.id.as_str()),
+            !p.data.is_object() || p.data.get("id").and_then(|v| v.as_str()) == Some(p.id.as_str()),
             "PostgreSQL flush_pending data.id invariant violated: column id={:?}, data.id={:?}",
             p.id,
             p.data.get("id")
