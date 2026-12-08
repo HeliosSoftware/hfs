@@ -846,15 +846,33 @@ where
             .list_manifests(ctx, &sub_id)
             .await
             .map_err(RestError::from)?;
-        let drained = !manifests.is_empty()
-            && !manifests.iter().any(|m| {
-                matches!(
-                    m.status,
-                    ManifestStatus::Pending | ManifestStatus::Processing
-                )
-            });
+        let queued = |status: ManifestStatus| {
+            matches!(status, ManifestStatus::Pending | ManifestStatus::Processing)
+        };
+        let drained = !manifests.is_empty() && !manifests.iter().any(|m| queued(m.status));
         if drained {
             check_submission_caps(jobs.as_ref(), ctx, principal.as_ref(), cfg).await?;
+        }
+        // A submission holds one place under those caps however many
+        // manifests it carries, so the manifests it may have queued at once
+        // are capped separately. One this kick-off replaces leaves the queue
+        // and is not counted.
+        let queued_after_replace = manifests
+            .iter()
+            .filter(|m| {
+                queued(m.status)
+                    && (req.replaces_manifest_url.is_none()
+                        || m.manifest_url != req.replaces_manifest_url)
+            })
+            .count();
+        if queued_after_replace >= cfg.max_queued_manifests_per_submission as usize {
+            return Err(RestError::TooManyRequests {
+                message: format!(
+                    "too many manifests queued on submission {sub_id} (max {})",
+                    cfg.max_queued_manifests_per_submission
+                ),
+                retry_after_secs: Some(cfg.retry_after_secs),
+            });
         }
     }
 
