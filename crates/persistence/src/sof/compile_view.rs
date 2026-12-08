@@ -366,7 +366,21 @@ fn read_clause_columns_and_iter(
             let expr = compile_fhirpath_expr(s, env)?;
             env.root_alias = prev_root;
             match expr {
-                SqlExpr::JsonPath { path, .. } => step_paths.push(path),
+                SqlExpr::JsonPath { path, .. } => {
+                    let descends = path.0.iter().any(|step| matches!(step, PathStep::Field(_)));
+                    let names_resource = parent_focus == format!("{ROOT_ALIAS}.data")
+                        && matches!(
+                            path.0.as_slice(),
+                            [PathStep::Field(name)] if *name == env.resource_type
+                        );
+                    if !descends || names_resource {
+                        return Err(SofError::InvalidViewDefinition(format!(
+                            "repeat path '{s}' does not descend: it returns the node it starts \
+                             from, so the traversal would never end"
+                        )));
+                    }
+                    step_paths.push(path);
+                }
                 _ => {
                     return Err(SofError::Uncompilable {
                         reason: format!("repeat path '{s}' must be a simple JSON path"),
@@ -1351,6 +1365,43 @@ mod tests {
                 plan_recurses(resource, select.clone()),
                 "{resource}: {select}"
             );
+        }
+    }
+
+    /// A `repeat:` path that returns the node it starts from never ends: the
+    /// focus itself, or the resource's own type name at the resource.
+    #[test]
+    fn repeat_path_that_does_not_descend_is_refused() {
+        use serde_json::json;
+        let plan = |select: serde_json::Value| {
+            let view =
+                json!({"resourceType":"ViewDefinition","resource":"Questionnaire","select":select});
+            build_plan(
+                &view,
+                &SqliteDialect,
+                crate::sof::compiler::CompileTarget::Sqlite,
+                FhirVersion::R4,
+            )
+        };
+        let column = json!([{"path":"linkId","name":"c"}]);
+        for paths in [
+            json!(["$this"]),
+            json!(["Questionnaire"]),
+            json!(["item", "$this"]),
+            json!(["item", "Questionnaire"]),
+        ] {
+            let err = plan(json!([{"repeat": paths.clone(), "column": column.clone()}]))
+                .expect_err("a self-returning path is refused");
+            assert!(
+                matches!(&err, SofError::InvalidViewDefinition(m) if m.contains("does not descend")),
+                "{paths}: {err:?}"
+            );
+        }
+        for select in [
+            json!([{"repeat": ["item"], "column": column.clone()}]),
+            json!([{"repeat": ["item", "item"], "column": column.clone()}]),
+        ] {
+            assert!(plan(select.clone()).is_ok(), "{select}");
         }
     }
 }

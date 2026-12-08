@@ -96,7 +96,7 @@ async fn failed_callback(accept_language: &str) -> (StatusCode, Vec<String>, Str
     let response = app
         .oneshot(
             Request::get(format!("/ui/callback?code=abc&state={state}"))
-                .header(header::COOKIE, format!("hfs_login={pending_id}"))
+                .header(header::COOKIE, format!("__Host-hfs_login={pending_id}"))
                 .header(header::ACCEPT_LANGUAGE, accept_language)
                 .body(Body::empty())
                 .unwrap(),
@@ -136,11 +136,11 @@ async fn an_unreachable_token_endpoint_is_answered_502_with_a_fixed_sentence() {
     assert!(
         cookies
             .iter()
-            .any(|c| c.starts_with("hfs_login=;") && c.contains("Max-Age=0")),
+            .any(|c| c.starts_with("__Host-hfs_login=;") && c.contains("Max-Age=0")),
         "{cookies:?}"
     );
     assert!(
-        !cookies.iter().any(|c| c.starts_with("hfs_session=")),
+        !cookies.iter().any(|c| c.contains("hfs_session=")),
         "{cookies:?}"
     );
 }

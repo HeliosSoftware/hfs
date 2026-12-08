@@ -91,18 +91,21 @@ pub enum FileTokenError {
         origin: String,
     },
     /// The request's destination is neither the token endpoint's origin nor a
-    /// trusted provider origin, so the token obtained there was withheld.
+    /// destination the operator named for that token endpoint, so the token
+    /// obtained there was withheld.
     UntrustedDestination {
         /// Origin of the URL the request was for.
         destination: String,
         /// Origin of the token endpoint that issued the token.
         token_origin: String,
     },
-    /// The Data Provider at `origin` is not mapped to the submission's
+    /// A URL at `origin` is not at a location mapped to the submission's
     /// tenant (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`), so HFS does not spend its
-    /// outbound client identity there on that tenant's behalf.
+    /// outbound client identity, or a token obtained with it, there on that
+    /// tenant's behalf.
     UnboundProvider {
-        /// The metadata URL or token endpoint, reduced to its origin.
+        /// The metadata URL, the token endpoint or the request's
+        /// destination, reduced to its origin.
         origin: String,
         /// The tenant the submission belongs to.
         tenant: String,
@@ -124,7 +127,8 @@ impl std::fmt::Display for FileTokenError {
             } => write!(
                 f,
                 "the token is withheld from {destination}: it is not the token endpoint's origin \
-                 ({token_origin}) and HFS_BULK_SUBMIT_TRUSTED_PROVIDERS does not list it"
+                 ({token_origin}) and HFS_BULK_SUBMIT_TRUSTED_PROVIDERS does not name it as a \
+                 destination of that provider ({token_origin}=>{destination})"
             ),
             Self::UnboundProvider { origin, tenant } => write!(
                 f,
