@@ -513,7 +513,7 @@ mod tests {
     async fn the_widest_plan_runs_under_the_caller_sql_limits_with_margin() {
         let (backend, tenant) = widest_plan_backend().await;
         let pool = backend.pool();
-        let composed = compose_widest_plan(&tenant.tenant_id().to_string()).await;
+        let composed = compose_widest_plan(tenant.tenant_id().as_ref()).await;
         let sql = composed.sql.clone();
 
         let result = tokio::task::spawn_blocking({
@@ -534,14 +534,10 @@ mod tests {
             "the composed statement is {} bytes",
             sql.len()
         );
-        for (limit, lowered) in [(
-            Limit::SQLITE_LIMIT_COMPOUND_SELECT,
-            MAX_SQL_COMPOUND_SELECT_TERMS,
-        )] {
-            let value = lowered / WIDEST_PLAN_MARGIN as i32;
-            if let Err(e) = prepares_with(&pool, &sql, limit, value) {
-                panic!("{limit:?} = {value}: {e}");
-            }
+        let limit = Limit::SQLITE_LIMIT_COMPOUND_SELECT;
+        let value = MAX_SQL_COMPOUND_SELECT_TERMS / WIDEST_PLAN_MARGIN as i32;
+        if let Err(e) = prepares_with(&pool, &sql, limit, value) {
+            panic!("{limit:?} = {value}: {e}");
         }
     }
 
@@ -553,7 +549,7 @@ mod tests {
     async fn measure_the_widest_plan() {
         let (backend, tenant) = widest_plan_backend().await;
         let pool = backend.pool();
-        let composed = compose_widest_plan(&tenant.tenant_id().to_string()).await;
+        let composed = compose_widest_plan(tenant.tenant_id().as_ref()).await;
         println!(
             "widest plan: {WIDEST_PLAN_VIEWS} views of {WIDEST_PLAN_COLUMNS} columns: \
              {} bytes (limit {MAX_SQL_STATEMENT_BYTES}), {} bound slots",
