@@ -75,7 +75,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use helios_persistence::core::bulk_submit_input::{error_chain, redact_url};
+use helios_persistence::core::bulk_submit_input::{
+    error_chain, is_refused_outbound_header, redact_url,
+};
 use helios_persistence::core::{
     FileTokenError, FileTokenProvider, RemoteManifest, SubmitInputFetcher,
 };
@@ -98,46 +100,17 @@ const FILE_ENCRYPTION_TYPE_JWE: &str = "jwe";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether a `fileRequestHeader` name is refused on a kick-off and skipped
-/// on a stored submission: `Host` decides which backend answers on an origin
-/// that routes by it, so the trusted-provider check on the URL would not;
-/// the range and encoding headers are the fetcher's own resume and framing
-/// logic; the hop-by-hop headers belong to one connection. The forwarding
-/// headers (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`) and the URL and method
-/// rewrite headers (`X-Original-URL`, `X-Rewrite-URL`,
-/// `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) change the
-/// host, path or method on an origin whose proxy or framework trusts them.
-/// Credentials (`Authorization`) stay allowed: carrying them is what the
-/// parameter is for.
+/// on a stored submission: every name [`is_refused_outbound_header`] refuses
+/// (`Host`, the framing, hop-by-hop, forwarding and rewrite headers), plus
+/// `Range`, `If-Range` and `Accept-Encoding`, which are the fetcher's own
+/// resume and framing logic. Credentials (`Authorization`) stay allowed:
+/// carrying them is what the parameter is for.
 pub fn is_refused_file_request_header(name: &str) -> bool {
     let name = name.trim();
-    name.eq_ignore_ascii_case("host")
-        || name.eq_ignore_ascii_case("forwarded")
-        || name.eq_ignore_ascii_case("x-real-ip")
-        || name.eq_ignore_ascii_case("x-original-url")
-        || name.eq_ignore_ascii_case("x-rewrite-url")
-        || name.eq_ignore_ascii_case("x-http-method-override")
-        || name.eq_ignore_ascii_case("x-http-method")
-        || name.eq_ignore_ascii_case("x-method-override")
+    is_refused_outbound_header(name)
         || name.eq_ignore_ascii_case("range")
         || name.eq_ignore_ascii_case("if-range")
         || name.eq_ignore_ascii_case("accept-encoding")
-        || name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("te")
-        || name.eq_ignore_ascii_case("trailer")
-        || name.eq_ignore_ascii_case("upgrade")
-        || name.eq_ignore_ascii_case("keep-alive")
-        || has_prefix_ignore_ascii_case(name, "proxy-")
-        || has_prefix_ignore_ascii_case(name, "x-forwarded-")
-}
-
-/// Whether `name` starts with `prefix`, ASCII case-insensitively. Compared by
-/// bytes: a `str` slice panics when the cut falls inside a character.
-fn has_prefix_ignore_ascii_case(name: &str, prefix: &str) -> bool {
-    name.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// Default idle time allowed between two reads of a response before the read
@@ -1126,7 +1099,10 @@ impl FileRequest {
     }
 
     /// Sends the GET. A transport failure is [`Retry::Transient`]; a request
-    /// that cannot even be built (no token) is [`Retry::Fatal`].
+    /// that cannot even be built (no token) is [`Retry::Fatal`], and so is a
+    /// host that resolved only to refused addresses. That last failure reads,
+    /// to the submitter, like any other transport failure: which name
+    /// resolved inward stays in the server log.
     async fn send(
         &self,
         accept_encoding: &str,
@@ -1139,7 +1115,11 @@ impl FileRequest {
         rb.send().await.map_err(|e| {
             let message = format!("file GET {} failed: {}", self.shown_url, error_chain(&e));
             if crate::bulk_submit_egress::is_blocked_resolution(&e) {
-                Retry::Fatal(message)
+                Retry::Fatal(submitter_text(
+                    self.detail_to_submitter,
+                    &self.shown_url,
+                    message,
+                ))
             } else {
                 Retry::Transient(message)
             }
@@ -1838,6 +1818,9 @@ mod tests {
             "Keep-Alive",
             "Proxy-Authorization",
             "proxy-connection",
+            "range",
+            " If-Range ",
+            "ACCEPT-ENCODING",
             "Forwarded",
             "forwarded",
             "X-Forwarded-Host",
@@ -2743,17 +2726,15 @@ mod tests {
         );
 
         // A name that resolves to loopback is refused when the client
-        // connects, and is not retried.
+        // connects, and is not retried. The submitter is not told why.
         let named = format!("http://localhost:{port}/file.ndjson");
         let err = stream_err(
             fetcher
                 .open_file_stream(&tenant(), &named, &[], false, &[], None)
                 .await,
         );
-        assert!(
-            err.contains("localhost is not a permitted destination"),
-            "{err}"
-        );
+        assert!(!err.contains("is not a permitted destination"), "{err}");
+        assert!(err.contains("the reason is in the server log"), "{err}");
         assert!(requests.lock().unwrap().is_empty(), "no request was sent");
 
         fetcher
@@ -2761,6 +2742,45 @@ mod tests {
             .fetch_manifest(&tenant(), &format!("{base}/manifest.json"), &[], &[], None)
             .await
             .expect("private networks allowed");
+    }
+
+    /// The receipt of a failed file fetch with the host name taken out, so
+    /// two hosts can be compared.
+    fn receipt_without_host(error: &str, host: &str) -> String {
+        assert!(error.contains(host), "{error}");
+        error.replace(host, "HOST")
+    }
+
+    #[tokio::test]
+    async fn test_a_name_that_resolves_inward_reads_like_a_name_that_does_not_resolve() {
+        const INWARD: &str = "localhost";
+        const UNRESOLVABLE: &str = "no-such-host.invalid";
+        let (base, requests) = scripted_server(vec![Scripted::ok(b"{}")]).await;
+        let port = base.rsplit(':').next().unwrap();
+        let fetcher = HttpSubmitInputFetcher::new(None, "system/*.rs".to_string())
+            .with_retry_policy(1, Duration::from_millis(10));
+        let key = json!({"coding": {"code": "jwe"}, "value": B64URL.encode([7u8; 32])});
+
+        for encryption_key in [None, Some(&key)] {
+            let mut receipts = Vec::new();
+            for host in [INWARD, UNRESOLVABLE] {
+                let url = format!("http://{host}:{port}/file.ndjson?sig=secret123");
+                let err = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    fetcher.open_file_stream(&tenant(), &url, &[], false, &[], encryption_key),
+                )
+                .await
+                .expect("the fetch fails instead of hanging");
+                let err = stream_err(err);
+                assert!(!err.contains("permitted destination"), "{err}");
+                assert!(!err.contains("dns error"), "{err}");
+                assert!(!err.contains("secret123"), "{err}");
+                assert!(err.contains("the reason is in the server log"), "{err}");
+                receipts.push(receipt_without_host(&err, host));
+            }
+            assert_eq!(receipts[0], receipts[1]);
+        }
+        assert!(requests.lock().unwrap().is_empty(), "no request was sent");
     }
 
     #[tokio::test]
