@@ -16,6 +16,7 @@ use crate::fhir_model::AuditEvent;
 use async_trait::async_trait;
 use helios_fhir::FhirVersion;
 
+use crate::limits;
 use crate::metrics;
 use crate::sink::AuditSink;
 
@@ -122,6 +123,7 @@ impl DatabaseSink {
 #[async_trait]
 impl AuditSink for DatabaseSink {
     async fn record(&self, event: AuditEvent) {
+        let event = limits::bound_event(event, self.name());
         let value = match serde_json::to_value(&event) {
             Ok(v) => v,
             Err(e) => {
@@ -230,6 +232,41 @@ mod tests {
         // Verify it's a valid AuditEvent by checking for key fields
         assert!(events[0]["id"].is_string());
         assert!(events[0]["recorded"].is_string());
+    }
+
+    #[tokio::test]
+    async fn test_oversized_event_is_truncated_beside_a_normal_one() {
+        use crate::fhir_model::AuditEventEntity;
+        use crate::helpers::fhir_string;
+
+        let mock = Arc::new(MockStorage::new());
+        let sink = DatabaseSink::new(
+            Arc::clone(&mock) as Arc<dyn AuditStorage>,
+            FhirVersion::default(),
+        );
+
+        let oversized = AuditEventBuilder::new("Device/hfs")
+            .action(AuditAction::Execute)
+            .resource("Patient", "big")
+            .entity(AuditEventEntity {
+                description: Some(fhir_string("x".repeat(4 * limits::MAX_EVENT_BYTES))),
+                ..Default::default()
+            })
+            .build();
+        let normal = AuditEventBuilder::new("Device/hfs")
+            .action(AuditAction::Read)
+            .resource("Patient", "123")
+            .build();
+        sink.record_batch(vec![oversized, normal]).await;
+
+        let events = mock.events.lock().await;
+        assert_eq!(events.len(), 2);
+        let stored: Vec<String> = events.iter().map(|e| e.to_string()).collect();
+        assert!(stored.iter().all(|s| s.len() <= limits::MAX_EVENT_BYTES));
+        assert_eq!(events[0]["entity"][0]["what"]["reference"], "Patient/big");
+        assert!(stored[0].contains(limits::TRUNCATED_DETAIL));
+        assert_eq!(events[1]["entity"][0]["what"]["reference"], "Patient/123");
+        assert!(!stored[1].contains(limits::TRUNCATED_DETAIL));
     }
 
     #[tokio::test]
