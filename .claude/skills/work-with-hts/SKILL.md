@@ -22,7 +22,8 @@ HTS_DATABASE_URL=./my-terminology.db HTS_SERVER_PORT=9090 cargo run --bin hts
 | Variable | Default | Description |
 |---|---|---|
 | `HTS_SERVER_PORT` | `8090` | Server port |
-| `HTS_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `HTS_SERVER_HOST` | `127.0.0.1` | Host to bind. A non-loopback bind logs a startup warning unless `HTS_API_TOKEN` is set |
+| `HTS_API_TOKEN` | none | Shared bearer token (`--api-token`). When set, every `PUT`/`DELETE`/`PATCH`, `POST /CodeSystem`, `POST /ValueSet`, `POST /ConceptMap`, `POST /import` and `POST /ui/hts/import` need `Authorization: Bearer <token>`, else `401` with `WWW-Authenticate: Bearer` and an OperationOutcome. Reads, the read operations sent by `POST` (`$closure` and the `POST /` batch included) and `/health`, `/metrics` stay open. Unset or empty: every route open. Compared in constant time, never logged |
 | `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind |
 | `HTS_LOG_LEVEL` | `info` | Log level: error, warn, info, debug, trace |
 | `HTS_DATABASE_URL` | `./data/hts.db` | SQLite file path or PostgreSQL connection URL |
@@ -58,6 +59,8 @@ When `HTS_BOOTSTRAP_DIR` points at a directory, HTS synchronizes recognized file
 | closure | POST | `/ConceptMap/$closure` |
 | import bundle | POST | `/import` |
 | CRUD | GET/POST/PUT/DELETE | `/CodeSystem/:id`, `/ValueSet/:id`, `/ConceptMap/:id` |
+
+`$translate` without `url` answers only from the matching ConceptMaps of the strongest authority rank (#3225): when a map owned by its package or written by a native importer (`authority_rank` 0; the SNOMED CT association-refset maps are ranked this way) matches, maps of unknown provenance (`/import`, CRUD, CLI bundles; a `NULL` rank counts as unknown) add no targets. That hides a local map from the same code to another code system too: pass `targetSystem` or `url` to reach it. With `url`, only that map answers. See `crates/hts/docs/ig-publisher-compatibility.md` §2a.
 
 REST writes cannot replace package content (#2898). `PUT` on a row whose
 `authority_rank` is `AUTHORITY_OWNER` (imported from a package whose

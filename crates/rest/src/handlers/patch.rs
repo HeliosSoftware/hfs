@@ -17,7 +17,8 @@ use axum::{
 };
 use helios_auth::{FhirOperation, Principal, SmartScopePolicy};
 use helios_persistence::core::{
-    ConditionalStorage, PatchFormat, ResourceStorage, SearchProvider, patch_tests_stored_content,
+    ConditionalStorage, PatchFormat, ResourceStorage, SearchProvider, StoredContentUse,
+    patch_stored_content_use,
 };
 use helios_persistence::search::SearchParameterRegistry;
 use helios_persistence::types::StoredResource;
@@ -41,11 +42,14 @@ use crate::state::AppState;
 ///
 /// A patch is authorized as an update, and an update grant is not a grant to
 /// read. Two things about a patch answer what the resource holds: the patched
-/// resource in the response, and a patch that tests stored content (see
-/// [`patch_tests_stored_content`]), whose success or failure confirms a value
-/// even when no body is returned. Both need `read` on the type, confined to
-/// the launch patient's compartment when that grant rests on a `patient/`
-/// scope. Without a principal (authentication disabled) nothing is withheld.
+/// resource in the response, and a patch that uses stored content (see
+/// [`patch_stored_content_use`]). One that tests it confirms a value by its
+/// success or failure even when no body is returned; one that relocates it
+/// (a JSON Patch `copy` or `move`) can have the value quoted back by a
+/// validation failure of the patched resource (#3485). Both need `read` on
+/// the type, confined to the launch patient's compartment when that grant
+/// rests on a `patient/` scope. Without a principal (authentication disabled)
+/// nothing is withheld.
 pub(crate) struct StoredContentGrant(Option<PatientCompartment>);
 
 impl StoredContentGrant {
@@ -68,51 +72,59 @@ impl StoredContentGrant {
             .is_some_and(|compartment| !compartment.is_confined())
     }
 
-    /// Refuses, with `403`, a patch that tests the content of `existing` when
-    /// the grant does not cover reading it.
-    pub(crate) fn admit_tests_on(
+    /// Refuses, with `403`, a patch that tests or relocates the content of
+    /// `existing` when the grant does not cover reading it.
+    pub(crate) fn admit_use_of(
         &self,
         registry: impl FnOnce() -> Arc<RwLock<SearchParameterRegistry>>,
         existing: &StoredResource,
         patch: &PatchFormat,
     ) -> RestResult<()> {
-        if !patch_tests_stored_content(patch) {
+        let Some(usage) = patch_stored_content_use(patch) else {
             return Ok(());
-        }
+        };
         match &self.0 {
             Some(compartment) => compartment.assert_member(
                 registry,
                 existing.fhir_version(),
                 existing.content(),
-                "a patch that tests the stored content",
+                &format!("a patch that {} the stored content", verb(usage)),
             ),
-            None => Err(tests_need_read(existing.resource_type(), None)),
+            None => Err(use_needs_read(existing.resource_type(), None, usage)),
         }
     }
 
-    /// [`Self::admit_tests_on`] for a patch whose target is not loaded before
+    /// [`Self::admit_use_of`] for a patch whose target is not loaded before
     /// the patch is evaluated: a conditional patch, and a Bundle entry.
     /// Membership of a compartment cannot be judged first there, so a grant
     /// that rests on a `patient/` scope is refused too. `entry` names the
     /// Bundle entry the refusal is about.
-    pub(crate) fn admit_unseen_tests(
+    pub(crate) fn admit_unseen_use(
         &self,
         resource_type: &str,
         patch: &PatchFormat,
         entry: Option<&str>,
     ) -> RestResult<()> {
-        if !patch_tests_stored_content(patch) || self.is_unconfined() {
+        let Some(usage) = patch_stored_content_use(patch) else {
+            return Ok(());
+        };
+        if self.is_unconfined() {
             return Ok(());
         }
         if self.0.is_none() {
-            return Err(tests_need_read(resource_type, entry));
+            return Err(use_needs_read(resource_type, entry, usage));
         }
         let location = entry.map(|entry| format!(" ({entry})")).unwrap_or_default();
+        let verb = verb(usage);
+        let moment = match usage {
+            StoredContentUse::Tests => "the test runs",
+            StoredContentUse::Relocates => "the patch is applied",
+        };
         Err(RestError::Forbidden {
             message: format!(
-                "A patch that tests stored content of {resource_type}{location} is not available \
+                "A patch that {verb} stored content of {resource_type}{location} is not available \
                  here under a patient/ read scope: the target cannot be confined to the launch \
-                 patient's compartment before the test runs; use PATCH {resource_type}/[id]"
+                 patient's compartment before {moment}; use PATCH {resource_type}/[id]"
             ),
         })
     }
@@ -132,15 +144,29 @@ impl StoredContentGrant {
     }
 }
 
-/// The `403` for a patch that tests stored content without a `read` grant.
-fn tests_need_read(resource_type: &str, entry: Option<&str>) -> RestError {
+fn verb(usage: StoredContentUse) -> &'static str {
+    match usage {
+        StoredContentUse::Tests => "tests",
+        StoredContentUse::Relocates => "relocates",
+    }
+}
+
+/// The `403` for a patch that tests or relocates stored content without a
+/// `read` grant.
+fn use_needs_read(resource_type: &str, entry: Option<&str>, usage: StoredContentUse) -> RestError {
     let location = entry.map(|entry| format!(" ({entry})")).unwrap_or_default();
+    let reason = match usage {
+        StoredContentUse::Tests => {
+            "the patch tests stored content (a JSON Patch 'test' operation or a FHIRPath where() \
+             predicate), and its outcome tells what the resource holds"
+        }
+        StoredContentUse::Relocates => {
+            "the patch relocates stored content (a JSON Patch 'copy' or 'move' operation), and \
+             its outcome can tell what the resource holds"
+        }
+    };
     RestError::Forbidden {
-        message: format!(
-            "Insufficient scope for read on {resource_type}{location}: the patch tests stored \
-             content (a JSON Patch 'test' operation or a FHIRPath where() predicate), and its \
-             outcome tells what the resource holds"
-        ),
+        message: format!("Insufficient scope for read on {resource_type}{location}: {reason}"),
     }
 }
 
@@ -151,8 +177,9 @@ fn tests_need_read(resource_type: &str, entry: Option<&str>) -> RestError {
 /// The patched resource is returned only to a caller that may read it: one
 /// whose token holds `update` without `read` on the type is answered as with
 /// `Prefer: return=minimal` (or with the OperationOutcome it asked for), and
-/// a patch that tests stored content is refused with `403`. See
-/// `StoredContentGrant`.
+/// a patch that tests or relocates stored content (a JSON Patch `test`,
+/// `copy` or `move`, a FHIRPath `where()` predicate) is refused with `403`.
+/// See `StoredContentGrant`.
 ///
 /// # HTTP Request
 ///
@@ -242,7 +269,7 @@ where
     )?;
 
     let read = StoredContentGrant::of(principal.as_ref().map(|p| &p.0), &resource_type);
-    read.admit_tests_on(
+    read.admit_use_of(
         || state.storage().search_param_registry(tenant.context()),
         &existing,
         &patch_format,
@@ -489,7 +516,7 @@ where
     let patch_format = parse_patch_format(content_type, &body)?;
 
     let read = StoredContentGrant::of(principal.as_ref().map(|p| &p.0), &resource_type);
-    read.admit_unseen_tests(&resource_type, &patch_format, None)?;
+    read.admit_unseen_use(&resource_type, &patch_format, None)?;
 
     let prepared = state
         .storage()
