@@ -2043,6 +2043,209 @@ mod es_integration {
         );
     }
 
+    /// Contained entries that are still present in `contained[]` but no longer
+    /// extract any search values (for example after a parameter change or value
+    /// removal) are not rewritten by `_bulk`, so `clearExisting` must delete
+    /// their stale ES documents rather than preserving them in `must_not`. Also
+    /// verifies that dropping all contained entries (N -> 0) deletes them all.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn elasticsearch_clear_existing_deletes_unindexed_and_dropped_contained_entries() {
+        use helios_persistence::core::SearchProvider;
+        use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+        use helios_persistence::types::{
+            ContainedMode, ContainedReturn, SearchParamType, SearchParameter, SearchQuery,
+            SearchValue,
+        };
+
+        let registries = Arc::new(TenantSearchRegistries::base_only());
+        {
+            let mut reg = registries.base().write();
+            reg.register(SearchParameterDefinition {
+                url: "http://test.local/SearchParameter/Patient-gender".to_string(),
+                code: "gender".to_string(),
+                name: Some("gender".to_string()),
+                description: None,
+                param_type: SearchParamType::Token,
+                expression: "Patient.gender".to_string(),
+                base: vec!["Patient".to_string()],
+                target: None,
+                component: None,
+                status: SearchParameterStatus::Active,
+                source: SearchParameterSource::Config,
+                modifier: None,
+                multiple_or: None,
+                multiple_and: None,
+                comparator: None,
+                xpath: None,
+            })
+            .unwrap();
+            reg.register(SearchParameterDefinition {
+                url: "http://test.local/SearchParameter/Organization-name".to_string(),
+                code: "name".to_string(),
+                name: Some("name".to_string()),
+                description: None,
+                param_type: SearchParamType::String,
+                expression: "Organization.name".to_string(),
+                base: vec!["Organization".to_string()],
+                target: None,
+                component: None,
+                status: SearchParameterStatus::Active,
+                source: SearchParameterSource::Config,
+                modifier: None,
+                multiple_or: None,
+                multiple_and: None,
+                comparator: None,
+                xpath: None,
+            })
+            .unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = offloaded_sqlite_source(&dir);
+        let es = Arc::new(
+            create_backend_with_registry("30s", WriteRefreshPolicy::False, registries.clone())
+                .await,
+        );
+        let tenant = create_tenant("unindexed-contained-es");
+
+        // `p1`: `#keep` stays indexed; `#unindexed` stays in `contained[]` in
+        // the source but without `name`, so it extracts zero search values.
+        let p1_es = json!({
+            "resourceType": "Patient",
+            "id": "p1",
+            "gender": "female",
+            "contained": [
+                {"resourceType": "Organization", "id": "keep", "name": "KeepOrg"},
+                {"resourceType": "Organization", "id": "unindexed", "name": "StaleOrg"}
+            ],
+            "managingOrganization": {"reference": "#keep"}
+        });
+        let p1_source = json!({
+            "resourceType": "Patient",
+            "id": "p1",
+            "gender": "female",
+            "contained": [
+                {"resourceType": "Organization", "id": "keep", "name": "KeepOrg"},
+                {"resourceType": "Organization", "id": "unindexed"}
+            ],
+            "managingOrganization": {"reference": "#keep"}
+        });
+
+        // `p2`: drops all contained entries (2 -> 0).
+        let p2_es = json!({
+            "resourceType": "Patient",
+            "id": "p2",
+            "gender": "female",
+            "contained": [
+                {"resourceType": "Organization", "id": "gone1", "name": "GoneOne"},
+                {"resourceType": "Organization", "id": "gone2", "name": "GoneTwo"}
+            ]
+        });
+        let p2_source = json!({
+            "resourceType": "Patient",
+            "id": "p2",
+            "gender": "female"
+        });
+
+        source
+            .create(&tenant, "Patient", p1_source, FhirVersion::default())
+            .await
+            .unwrap();
+        source
+            .create(&tenant, "Patient", p2_source, FhirVersion::default())
+            .await
+            .unwrap();
+        es.create(&tenant, "Patient", p1_es, FhirVersion::default())
+            .await
+            .unwrap();
+        es.create(&tenant, "Patient", p2_es, FhirVersion::default())
+            .await
+            .unwrap();
+        es.refresh_index(tenant.tenant_id().as_str(), "Patient")
+            .await
+            .unwrap();
+        es.refresh_index(tenant.tenant_id().as_str(), "Organization")
+            .await
+            .unwrap();
+
+        let contained_org = |name: &str| {
+            let mut query = SearchQuery::new("Organization").with_parameter(SearchParameter {
+                name: "name".to_string(),
+                param_type: SearchParamType::String,
+                modifier: None,
+                values: vec![SearchValue::eq(name)],
+                chain: vec![],
+                components: vec![],
+            });
+            query.contained = ContainedMode::On;
+            query.contained_return = ContainedReturn::Contained;
+            query
+        };
+        for name in ["KeepOrg", "StaleOrg", "GoneOne", "GoneTwo"] {
+            assert_eq!(
+                es.search(&tenant, &contained_org(name))
+                    .await
+                    .unwrap()
+                    .resources
+                    .items
+                    .len(),
+                1,
+                "expected seeded contained org {name}"
+            );
+        }
+
+        let op = ReindexOperation::with_parts(
+            source.clone(),
+            vec![source.clone(), es.clone()],
+            registries,
+        );
+        let job = op
+            .start(
+                tenant.clone(),
+                ReindexRequest::for_types(vec!["Patient"]).clear_existing(),
+                None,
+            )
+            .await
+            .unwrap();
+        let progress = wait_finished(&op, &job).await;
+        assert_eq!(progress.status, ReindexStatus::Completed, "{progress:?}");
+
+        assert_eq!(female_patient_ids(&es, &tenant).await, ["p1", "p2"]);
+        assert_eq!(
+            es.search(&tenant, &contained_org("KeepOrg"))
+                .await
+                .unwrap()
+                .resources
+                .items
+                .len(),
+            1,
+            "retained indexed contained entry must stay searchable"
+        );
+        assert_eq!(
+            es.search(&tenant, &contained_org("StaleOrg"))
+                .await
+                .unwrap()
+                .resources
+                .items
+                .len(),
+            0,
+            "contained entry with zero extracted values must have its stale ES doc deleted"
+        );
+        for gone in ["GoneOne", "GoneTwo"] {
+            assert_eq!(
+                es.search(&tenant, &contained_org(gone))
+                    .await
+                    .unwrap()
+                    .resources
+                    .items
+                    .len(),
+                0,
+                "dropped contained entry {gone} must be deleted on N -> 0 drop"
+            );
+        }
+    }
+
     /// The client timeout for backends on the shared test node. Every test
     /// creates its own indices there, and Elasticsearch applies index creations
     /// one at a time, so with the whole binary running at once on a busy runner
@@ -2063,6 +2266,14 @@ mod es_integration {
         refresh_interval: &str,
         write_refresh: WriteRefreshPolicy,
     ) -> ElasticsearchBackend {
+        create_backend_with_registry(refresh_interval, write_refresh, build_search_registry()).await
+    }
+
+    async fn create_backend_with_registry(
+        refresh_interval: &str,
+        write_refresh: WriteRefreshPolicy,
+        search_registry: Arc<TenantSearchRegistries>,
+    ) -> ElasticsearchBackend {
         let es = shared_es().await;
         let unique_prefix = format!("hfs_{}", uuid::Uuid::new_v4().simple());
 
@@ -2076,7 +2287,6 @@ mod es_integration {
             ..Default::default()
         };
 
-        let search_registry = build_search_registry();
         let backend = ElasticsearchBackend::with_shared_registry(config, search_registry)
             .expect("Failed to create ElasticsearchBackend");
 
