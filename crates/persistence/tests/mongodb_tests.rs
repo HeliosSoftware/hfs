@@ -4279,6 +4279,7 @@ async fn mongodb_integration_purge_tenant_data_leaves_no_tenant_rows() {
         "login_sessions",
         "missing_params_fingerprints",
         "schema_version",
+        "bulk_submit_locks",
     ];
     // Tenant-keyed collections this test seeds, so they must hold rows first.
     const SEEDED: &[&str] = &[
@@ -16198,6 +16199,252 @@ mod bulk_submit {
             &create_tenant("claim-fairness-other"),
         )
         .await;
+    }
+
+    /// Simultaneous claims from two separate `MongoBackend` instances sharing a
+    /// database (modeling two server pods) must still land on different tenants
+    /// rather than letting a second worker's stale `distinct` scan past the
+    /// first worker's claimed manifest.
+    #[tokio::test]
+    async fn test_simultaneous_claims_across_separate_backends_land_on_different_tenants() {
+        use helios_persistence::core::bulk_submit_worker::SubmitClaimStrategy;
+
+        let Some(uri) = shared_mongo::connection_string().await else {
+            return;
+        };
+        let db_name = build_test_database_name("submit_claim_cross_instance");
+        let make = || MongoBackendConfig {
+            connection_string: uri.clone(),
+            database_name: db_name.clone(),
+            data_dir: Some(repo_data_dir()),
+            ..Default::default()
+        };
+        let Some(backend_a) = build_backend(make()).await else {
+            return;
+        };
+        let Some(backend_b) = build_backend(make()).await else {
+            return;
+        };
+        let busy = create_tenant("claim-cross-busy");
+        let other = create_tenant("claim-cross-other");
+        let backlog = SubmissionId::generate("claim-cross-backlog");
+        backend_a
+            .create_submission(&busy, &backlog, None)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            backend_a
+                .add_manifest(
+                    &busy,
+                    &backlog,
+                    Some(&format!("http://provider/{i}.json")),
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let single = SubmissionId::generate("claim-cross-single");
+        backend_a
+            .create_submission(&other, &single, None)
+            .await
+            .unwrap();
+        backend_a
+            .add_manifest(&other, &single, Some("http://provider/other.json"), None)
+            .await
+            .unwrap();
+
+        let lease = std::time::Duration::from_secs(300);
+        let w1 = WorkerId::new("cross-worker-1");
+        let w2 = WorkerId::new("cross-worker-2");
+        for round in 0..20 {
+            let (a, b) = tokio::join!(
+                backend_a.claim_next_manifest(&w1, lease),
+                backend_b.claim_next_manifest(&w2, lease),
+            );
+            let a = a.unwrap().expect("two manifests are claimable");
+            let b = b.unwrap().expect("two manifests are claimable");
+            let mut claimed = [a.submission_id.clone(), b.submission_id.clone()];
+            claimed.sort_by_key(|id| *id != backlog);
+            assert_eq!(
+                claimed,
+                [backlog.clone(), single.clone()],
+                "round {round}: cross-instance simultaneous claims land on different tenants"
+            );
+            assert!(SubmitClaimStrategy::release(&backend_a, a).await.unwrap());
+            assert!(SubmitClaimStrategy::release(&backend_b, b).await.unwrap());
+        }
+    }
+
+    /// Two tenants each carrying a multi-manifest backlog must still split
+    /// across separate backend instances on simultaneous claims (a case where
+    /// symmetric optimistic claim-and-revert can drop both into arrival-order
+    /// fallback and double-assign one tenant).
+    #[tokio::test]
+    async fn test_simultaneous_claims_across_two_multi_manifest_tenants() {
+        use helios_persistence::core::bulk_submit_worker::SubmitClaimStrategy;
+
+        let Some(uri) = shared_mongo::connection_string().await else {
+            return;
+        };
+        let db_name = build_test_database_name("submit_claim_two_backlogs");
+        let make = || MongoBackendConfig {
+            connection_string: uri.clone(),
+            database_name: db_name.clone(),
+            data_dir: Some(repo_data_dir()),
+            ..Default::default()
+        };
+        let Some(backend_a) = build_backend(make()).await else {
+            return;
+        };
+        let Some(backend_b) = build_backend(make()).await else {
+            return;
+        };
+        let tenant_a = create_tenant("claim-backlog-a");
+        let tenant_b = create_tenant("claim-backlog-b");
+        let sub_a = SubmissionId::generate("claim-sub-a");
+        let sub_b = SubmissionId::generate("claim-sub-b");
+        backend_a
+            .create_submission(&tenant_a, &sub_a, None)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            backend_a
+                .add_manifest(
+                    &tenant_a,
+                    &sub_a,
+                    Some(&format!("http://provider/a-{i}.json")),
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        backend_a
+            .create_submission(&tenant_b, &sub_b, None)
+            .await
+            .unwrap();
+        for i in 0..20 {
+            backend_a
+                .add_manifest(
+                    &tenant_b,
+                    &sub_b,
+                    Some(&format!("http://provider/b-{i}.json")),
+                    None,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        let lease = std::time::Duration::from_secs(300);
+        let w1 = WorkerId::new("multi-worker-1");
+        let w2 = WorkerId::new("multi-worker-2");
+        for round in 0..20 {
+            let (a, b) = tokio::join!(
+                backend_a.claim_next_manifest(&w1, lease),
+                backend_b.claim_next_manifest(&w2, lease),
+            );
+            let a = a.unwrap().expect("two tenants have claimable manifests");
+            let b = b.unwrap().expect("two tenants have claimable manifests");
+            assert_ne!(
+                a.tenant.tenant_id(),
+                b.tenant.tenant_id(),
+                "round {round}: two multi-manifest tenants must not double-assign one tenant"
+            );
+            assert!(SubmitClaimStrategy::release(&backend_a, a).await.unwrap());
+            assert!(SubmitClaimStrategy::release(&backend_b, b).await.unwrap());
+        }
+    }
+
+    /// Covers the distributed claim lock's lifecycle invariants:
+    /// 1. A live lock held beyond the wait budget causes `claim_next_manifest`
+    ///    to return `Ok(None)` rather than claiming unlocked.
+    /// 2. A stale owner token cannot release a lock owned by another holder.
+    /// 3. An expired lock (simulating a crashed holder) is stolen cleanly.
+    #[tokio::test]
+    async fn test_claim_lock_takeover_fencing_and_timeout() {
+        use helios_persistence::core::bulk_submit_worker::SubmitClaimStrategy;
+        use mongodb::bson::{DateTime as BsonDateTime, doc};
+
+        let Some(backend) = create_backend("submit_claim_lock_lifecycle").await else {
+            return;
+        };
+        let tenant = create_tenant("claim-lock-tenant");
+        let sub = SubmissionId::generate("claim-lock-sub");
+        backend
+            .create_submission(&tenant, &sub, None)
+            .await
+            .unwrap();
+        backend
+            .add_manifest(&tenant, &sub, Some("http://provider/0.json"), None)
+            .await
+            .unwrap();
+
+        let db = purge_raw_db(&backend).await;
+        let locks = db.collection::<mongodb::bson::Document>("bulk_submit_locks");
+        let future_ms = (chrono::Utc::now() + chrono::Duration::seconds(60)).timestamp_millis();
+        locks
+            .insert_one(doc! {
+                "_id": "claim_queue",
+                "owner": "live-holder",
+                "lease_expiry": BsonDateTime::from_millis(future_ms),
+            })
+            .await
+            .unwrap();
+
+        let lease = std::time::Duration::from_secs(300);
+        let worker = WorkerId::new("lock-test-worker");
+
+        // 1. Wait-budget expiry defers to the next poll instead of claiming unlocked.
+        let deferred = backend.claim_next_manifest(&worker, lease).await.unwrap();
+        assert!(
+            deferred.is_none(),
+            "live claim lock must not be bypassed after wait budget expires"
+        );
+
+        // 2. A stale owner token cannot clear the live holder's lock.
+        locks
+            .update_one(
+                doc! { "_id": "claim_queue", "owner": "stale-holder" },
+                doc! { "$set": { "lease_expiry": BsonDateTime::from_millis(0) } },
+            )
+            .await
+            .unwrap();
+        let still_held = locks
+            .find_one(doc! { "_id": "claim_queue" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_held.get_str("owner").unwrap(), "live-holder");
+        assert_eq!(
+            still_held
+                .get_datetime("lease_expiry")
+                .unwrap()
+                .timestamp_millis(),
+            future_ms
+        );
+
+        // 3. Once the crashed holder's lease expires, the worker steals the lock and claims.
+        let expired_ms = (chrono::Utc::now() - chrono::Duration::seconds(10)).timestamp_millis();
+        locks
+            .update_one(
+                doc! { "_id": "claim_queue", "owner": "live-holder" },
+                doc! { "$set": { "lease_expiry": BsonDateTime::from_millis(expired_ms) } },
+            )
+            .await
+            .unwrap();
+        let claimed = backend
+            .claim_next_manifest(&worker, lease)
+            .await
+            .unwrap()
+            .expect("expired claim lock should be stolen and manifest claimed");
+        assert_eq!(claimed.submission_id, sub);
+        assert!(
+            SubmitClaimStrategy::release(&backend, claimed)
+                .await
+                .unwrap()
+        );
     }
 
     #[async_trait::async_trait]
