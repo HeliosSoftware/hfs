@@ -727,9 +727,11 @@ impl BulkExportStorage for SqliteBackend {
     }
 
     async fn purge_tenant_exports(&self, tenant_id: &str) -> StorageResult<u64> {
-        let mut conn = self.get_connection()?;
+        let conn = self.get_connection()?;
+        let _secure_delete = super::wal::SecureDeleteGuard::enable(&conn)
+            .or_query_error("Failed to enable secure delete for export purge")?;
         let tx = conn
-            .transaction()
+            .unchecked_transaction()
             .or_query_error("Failed to start export purge")?;
         for sql in [
             "DELETE FROM bulk_export_files
@@ -748,6 +750,9 @@ impl BulkExportStorage for SqliteBackend {
             .or_query_error("Failed to purge export jobs")?;
         tx.commit()
             .or_query_error("Failed to commit export purge")?;
+        if self.wal_path().is_some() {
+            super::wal::checkpoint_after_purge(&conn, tenant_id);
+        }
         Ok(jobs as u64)
     }
 }

@@ -467,7 +467,9 @@ other than the common ones.
   OR list on any backend. Token hierarchy therefore requires `HFS_TERMINOLOGY_SERVER`.
 - **`:in` / `:not-in`** — handled at the REST layer: `:in` is expanded against a terminology
   server before the query reaches the backend; `:not-in` returns `501 Not Implemented`. No
-  backend resolves these natively.
+  backend resolves these natively. When an `:in` or token `:above`/`:below` expansion fails,
+  `Prefer: handling=strict` fails the search (`400`/`422`/`501`/`503`) and lenient handling drops
+  the parameter with a searchset warning (#3466; see [`crates/rest/README.md`](../rest/README.md)).
 - **Chained / `_has`** — chained and reverse-chained parameters are resolved by the persistence
   layer's backend-agnostic resolver (`search::resolve_chains`): each hop is one plain `search()`
   against the backend, and the result is folded into an `_id` filter
