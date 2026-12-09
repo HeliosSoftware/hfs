@@ -94,7 +94,7 @@ actually reads are in `crates/hts/src/operations/`.
 | ValueSet `$expand` | `GET/POST /ValueSet/$expand`, `/{id}/$expand` | Expansion browser with filter, flat/tree, pagination, language, designations, supplements, `tx-resource`; 422 `too-costly` needs an `X-TOO-COSTLY-THRESHOLD` escape hatch. `url=http://fhir.org/VCL?v1=<percent-encoded VCL>` expands a VCL expression (see `work-with-hts`); VCL is not advertised in `/metadata` and the UI has no VCL input yet |
 | ValueSet `$validate-code` | `GET/POST /ValueSet/$validate-code`, `/{id}/$validate-code` | Membership validator with `tx-resource`, version pins, language |
 | ValueSet `$batch-validate-code` | `POST /ValueSet/$batch-validate-code` | Bulk validation grid with inherited defaults + per-row overrides |
-| ConceptMap `$translate` | `GET/POST /ConceptMap/$translate`, `/{id}/$translate` | Forward/reverse translation with match grid, equivalence/relationship column |
+| ConceptMap `$translate` | `GET/POST /ConceptMap/$translate`, `/{id}/$translate` | Forward/reverse translation with match grid, equivalence/relationship column. Without `url`, only the strongest-ranked matching maps answer (an owner-ranked map hides unattributed ones); show `originMap` per match |
 | ConceptMap `$closure` | `POST /ConceptMap/$closure` | Stateless hierarchy edge builder — must be labeled non-persistent |
 | Root batch | `POST /` | Bundle workbench limited to the three supported entry URLs (see §7 for design, §10 for behavior) |
 | Import | `POST /import` | JSON Bundle upload with counts + non-fatal error list (no XML) |
