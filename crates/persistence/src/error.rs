@@ -882,6 +882,16 @@ impl BackendError {
 /// The client text of a server-side storage fault; the detail is logged.
 pub const INTERNAL_STORAGE_TEXT: &str = "internal storage error; the server log has the detail";
 
+/// The client text of a transaction whose commit outcome could not be learned;
+/// the backend detail is logged.
+pub const COMMIT_OUTCOME_UNKNOWN_TEXT: &str = "the outcome of the storage commit is unknown: the change may or may not be stored; \
+     check the stored state before retrying";
+
+/// The client text of a transaction the backend rolled back; the backend
+/// detail is logged.
+pub const TRANSACTION_ROLLED_BACK_TEXT: &str =
+    "the storage transaction was rolled back; the server log has the detail";
+
 impl StorageError {
     /// Whether this error is a transient backend failure; see
     /// [`BackendError::is_unavailable`].
@@ -892,12 +902,36 @@ impl StorageError {
     /// The text a client may see for this error, by the rule the REST error
     /// path applies: a server-side fault (internal, query, serialization,
     /// migration, configuration, timeout) is [`INTERNAL_STORAGE_TEXT`] with the
-    /// detail logged at `warn`; an unavailable backend keeps the message its
-    /// backend worded for clients; any other error is about the request
-    /// and keeps its text. For outputs other than the HTTP error body: receipts,
-    /// job status, UI alerts, audit outcome descriptions.
+    /// detail logged at `warn`; a transaction the backend aborted, rolled back
+    /// or could not confirm is a fixed sentence per variant, without the
+    /// backend's `reason`, which is logged at `warn`; an unavailable backend
+    /// keeps the message its backend worded for clients; any other error is
+    /// about the request and keeps its text. For outputs other than the HTTP
+    /// error body: receipts, job status, UI alerts, audit outcome descriptions.
     pub fn client_text(&self) -> String {
         match self {
+            StorageError::Transaction(
+                transaction @ (TransactionError::Transient { .. }
+                | TransactionError::CommitOutcomeUnknown { .. }
+                | TransactionError::RolledBack { .. }
+                | TransactionError::TooLargeForCache { .. }),
+            ) => {
+                tracing::warn!(error = %self, "storage error withheld from a client-visible output");
+                match transaction {
+                    TransactionError::Transient { attempts, .. } => format!(
+                        "the storage backend aborted the write on a transient error after \
+                         {attempts} attempt(s); retry the request"
+                    ),
+                    TransactionError::CommitOutcomeUnknown { .. } => {
+                        COMMIT_OUTCOME_UNKNOWN_TEXT.to_string()
+                    }
+                    TransactionError::TooLargeForCache { entries, .. } => format!(
+                        "the transaction ({entries} entries) did not fit in the storage engine \
+                         cache and was rolled back"
+                    ),
+                    _ => TRANSACTION_ROLLED_BACK_TEXT.to_string(),
+                }
+            }
             StorageError::Backend(
                 BackendError::Internal { .. }
                 | BackendError::QueryError { .. }
@@ -1320,6 +1354,26 @@ fn postgres_unavailable(context: &str, detail: &dyn std::fmt::Display) -> Backen
     BackendError::Unavailable {
         backend_name: "postgres".to_string(),
         message: with_context(context, POSTGRES_UNAVAILABLE_TEXT),
+    }
+}
+
+/// A [`BackendError::Unavailable`] for a `health_check` whose probe query
+/// failed. The driver text goes to the log and the message is the operation
+/// and the fixed client text, because every layer serves an `Unavailable`
+/// message to the client.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn health_check_unavailable(
+    backend_name: &str,
+    detail: &dyn std::fmt::Display,
+) -> BackendError {
+    tracing::warn!(
+        backend = backend_name,
+        error = %detail,
+        "backend health check failed"
+    );
+    BackendError::Unavailable {
+        backend_name: backend_name.to_string(),
+        message: with_context("Health check failed", CONNECTION_FAILED_TEXT),
     }
 }
 
@@ -1832,6 +1886,42 @@ mod tests {
     }
 
     #[test]
+    fn client_text_withholds_the_backend_reason_of_a_failed_transaction() {
+        const DRIVER_DETAIL: &str = "WriteConflict on fhir.resources at 10.0.3.7:27017";
+        let transient = StorageError::Transaction(TransactionError::Transient {
+            attempts: 6,
+            reason: DRIVER_DETAIL.to_string(),
+        });
+        let unknown = StorageError::Transaction(TransactionError::CommitOutcomeUnknown {
+            reason: DRIVER_DETAIL.to_string(),
+        });
+        let rolled_back = StorageError::Transaction(TransactionError::RolledBack {
+            reason: DRIVER_DETAIL.to_string(),
+        });
+        let too_large = StorageError::Transaction(TransactionError::TooLargeForCache {
+            cause: TooLargeForCacheCause::WriteSetTooLarge,
+            entries: 250,
+            reason: DRIVER_DETAIL.to_string(),
+        });
+
+        for error in [&transient, &unknown, &rolled_back, &too_large] {
+            assert!(error.to_string().contains(DRIVER_DETAIL), "{error}");
+            let text = error.client_text();
+            assert!(!text.contains("WriteConflict"), "{text}");
+            assert!(!text.contains("10.0.3.7"), "{text}");
+            assert!(!text.contains("fhir.resources"), "{text}");
+        }
+        assert!(transient.client_text().contains("6 attempt(s)"));
+        assert!(transient.client_text().contains("retry the request"));
+        assert_eq!(unknown.client_text(), COMMIT_OUTCOME_UNKNOWN_TEXT);
+        assert_eq!(rolled_back.client_text(), TRANSACTION_ROLLED_BACK_TEXT);
+        assert!(too_large.client_text().contains("250 entries"));
+
+        let timeout = StorageError::Transaction(TransactionError::Timeout { timeout_ms: 30_000 });
+        assert_eq!(timeout.client_text(), timeout.to_string());
+    }
+
+    #[test]
     fn test_storage_error_display() {
         let err = StorageError::Resource(ResourceError::NotFound {
             resource_type: "Patient".to_string(),
@@ -2054,6 +2144,32 @@ mod tests {
             }
             other => panic!("expected ConnectionFailed, got {other:?}"),
         }
+    }
+
+    /// A failed health-check probe carries the driver's text, which can name
+    /// the database file or the server address; the message is the operation
+    /// and the fixed client text, and the detail is logged once.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_health_check_unavailable_leaves_the_detail_to_the_log() {
+        let detail = "unable to open database file: /srv/hfs/secret.db";
+        match health_check_unavailable("sqlite", &detail) {
+            BackendError::Unavailable {
+                backend_name,
+                message,
+            } => {
+                assert_eq!(backend_name, "sqlite");
+                assert_eq!(
+                    message,
+                    "Health check failed: the database could not be reached; retry the request"
+                );
+                assert!(!message.contains("secret"));
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        assert!(logs_contain("backend health check failed"));
+        assert!(logs_contain("/srv/hfs/secret.db"));
     }
 
     #[cfg(feature = "postgres")]
