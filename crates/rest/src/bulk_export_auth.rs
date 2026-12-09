@@ -5,8 +5,7 @@
 //! entirely and never reach this trait.
 
 use async_trait::async_trait;
-use helios_auth::Principal;
-use helios_auth::scope::{ResourceTypeSpec, ScopeContext, SmartPermissions};
+use helios_auth::{AccessScope, FhirOperation, Principal, SmartScopePolicy};
 use helios_persistence::core::ExportFileMetadata;
 use helios_persistence::tenant::TenantContext;
 
@@ -34,7 +33,7 @@ impl std::error::Error for ExportAuthError {}
 mod tests {
     use super::*;
     use chrono::Utc;
-    use helios_auth::{Principal, ScopeSet};
+    use helios_auth::{LaunchContext, ScopeSet};
     use helios_persistence::core::{ExportFileMetadata, ExportJobId, ExportPartKey};
     use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 
@@ -58,7 +57,68 @@ mod tests {
             file_type: "output".to_string(),
             line_count: 0,
             job_owner_subject: owner_sub.map(str::to_string),
+            job_confined_to_patient: None,
         }
+    }
+
+    fn make_launched_principal(subject: &str, scopes: &str, patient: &str) -> Principal {
+        Principal {
+            launch_context: Some(LaunchContext {
+                patient: Some(patient.to_string()),
+                ..Default::default()
+            }),
+            ..make_principal(subject, scopes)
+        }
+    }
+
+    fn make_confined_file_meta(resource_type: &str, patient: &str) -> ExportFileMetadata {
+        ExportFileMetadata {
+            job_confined_to_patient: Some(patient.to_string()),
+            ..make_file_meta(resource_type, Some("owner"))
+        }
+    }
+
+    async fn download(principal: &Principal, file_meta: &ExportFileMetadata) -> bool {
+        BearerScopeAuth
+            .authorize_download(
+                Some(principal),
+                &test_tenant(),
+                file_meta.job_owner_subject.as_deref(),
+                file_meta,
+            )
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_patient_scope_downloads_only_a_job_confined_to_its_launch_patient() {
+        let confined = make_confined_file_meta("Observation", "pA");
+        for scopes in ["patient/*.rs", "patient/Observation.rs"] {
+            let same = make_launched_principal("owner", scopes, "pA");
+            assert!(download(&same, &confined).await, "{scopes}");
+            let another = make_launched_principal("owner", scopes, "pB");
+            assert!(!download(&another, &confined).await, "{scopes}");
+            let unconfined = make_file_meta("Observation", Some("owner"));
+            assert!(!download(&same, &unconfined).await, "{scopes}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_type_granted_only_by_a_patient_scope_needs_the_job_confined_to_that_patient() {
+        let confined = make_confined_file_meta("Observation", "pA");
+        let mixed_other = make_launched_principal("owner", "user/Patient.rs patient/*.rs", "pB");
+        assert!(!download(&mixed_other, &confined).await);
+        let mixed_same = make_launched_principal("owner", "user/Patient.rs patient/*.rs", "pA");
+        assert!(download(&mixed_same, &confined).await);
+        let unrestricted = make_principal("owner", "user/Observation.rs");
+        assert!(download(&unrestricted, &confined).await);
+    }
+
+    #[tokio::test]
+    async fn a_wildcard_reader_outside_patient_downloads_a_confined_job() {
+        let confined = make_confined_file_meta("Observation", "pA");
+        let wildcard = make_principal("other", "system/*.rs");
+        assert!(download(&wildcard, &confined).await);
     }
 
     fn test_tenant() -> TenantContext {
@@ -137,14 +197,15 @@ mod tests {
             )
             .await;
         assert!(matches!(result, Err(ExportAuthError::Forbidden(_))));
-        // The owner of the job may still download it.
-        let owner = make_principal("owner", "patient/*.rs");
+        // The owner of a job confined to its launch patient may still
+        // download it.
+        let owner = make_launched_principal("owner", "patient/*.rs", "pA");
         let result = auth
             .authorize_download(
                 Some(&owner),
                 &test_tenant(),
                 Some("owner"),
-                &make_file_meta("Patient", Some("owner")),
+                &make_confined_file_meta("Patient", "pA"),
             )
             .await;
         assert!(result.is_ok());
@@ -181,20 +242,11 @@ pub trait ExportFileAuth: Send + Sync {
     ) -> Result<(), ExportAuthError>;
 }
 
-/// Returns true if the principal holds a wildcard scope (`system/*`, `user/*`)
-/// in a context other than `patient/`.
-///
-/// A `patient/*` wildcard spans one patient's compartment, not the tenant, so
-/// it does not override job ownership (#1618).
-fn has_wildcard_scope(principal: &Principal) -> bool {
-    principal.scopes.scopes().iter().any(|s| {
-        s.resource_type == ResourceTypeSpec::Wildcard && s.context != ScopeContext::Patient
-    })
-}
-
 /// The default [`ExportFileAuth`]: requires the kickoff Bearer token, the
-/// job's owner-subject to match (or a `system/*` scope), and a
-/// `system/{ResourceType}.rs` (read) scope covering the file's resource type.
+/// job's owner-subject to match (or a wildcard scope outside `patient/`), and
+/// a read scope covering the file's resource type. A read granted only by a
+/// `patient/` scope covers the file only when the job's kick-off was confined
+/// to the token's own launch patient.
 #[derive(Debug, Clone, Default)]
 pub struct BearerScopeAuth;
 
@@ -213,24 +265,32 @@ impl ExportFileAuth for BearerScopeAuth {
             return Ok(());
         };
 
-        let owns_job = job_owner_subject == Some(principal.subject.as_str());
-        let is_wildcard = has_wildcard_scope(principal);
-        if !owns_job && !is_wildcard {
+        let confined_to_patient = file_meta.job_confined_to_patient.as_deref();
+        if !crate::handlers::bulk_export::owns_job(
+            Some(principal),
+            job_owner_subject,
+            confined_to_patient,
+        ) {
             return Err(ExportAuthError::Forbidden(
                 "principal does not own this export job".to_string(),
             ));
         }
 
-        if !principal
-            .scopes
-            .is_permitted(&file_meta.resource_type, SmartPermissions::READ)
-        {
-            return Err(ExportAuthError::Forbidden(format!(
+        match SmartScopePolicy::check(principal, &file_meta.resource_type, FhirOperation::Read) {
+            Ok(AccessScope::Unrestricted) => Ok(()),
+            Ok(AccessScope::PatientCompartment { patient_id })
+                if confined_to_patient == Some(patient_id.as_str()) =>
+            {
+                Ok(())
+            }
+            Ok(AccessScope::PatientCompartment { .. }) => Err(ExportAuthError::Forbidden(format!(
+                "the patient/ scope that grants read on {} is confined to a launch patient this export job was not started for",
+                file_meta.resource_type
+            ))),
+            Err(_) => Err(ExportAuthError::Forbidden(format!(
                 "missing read scope for {}",
                 file_meta.resource_type
-            )));
+            ))),
         }
-
-        Ok(())
     }
 }

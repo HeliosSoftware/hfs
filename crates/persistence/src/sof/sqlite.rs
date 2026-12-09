@@ -38,6 +38,7 @@ use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
+use super::emit::repeat_limit_refusal;
 use super::runtime::{RuntimeParam, prepare_sql_run};
 
 /// Channel buffer depth of the columnar path, in batches. A batch holds up to
@@ -82,14 +83,19 @@ impl WatchedConnection {
         Self { conn, deadline }
     }
 
-    /// An error of the running statement under `context`: a
-    /// [`SofError::Timeout`] once the budget has passed (the handler
-    /// interrupted it), else a [`SofError::Backend`].
+    /// An error of the running statement under `context`: the
+    /// [`SofError::InvalidViewDefinition`] of a `repeat` traversal refused at
+    /// a limit, a [`SofError::Timeout`] once the budget has passed (the
+    /// handler interrupted it), else a [`SofError::Backend`].
     fn statement_error(&self, context: &str, e: impl std::fmt::Display) -> SofError {
+        let text = e.to_string();
+        if let Some(refusal) = repeat_limit_refusal(&text) {
+            return refusal;
+        }
         if self.deadline.is_some_and(|at| Instant::now() >= at) {
             SofError::Timeout(format!("{context}: the statement exceeded its time budget"))
         } else {
-            SofError::Backend(format!("{context}: {e}"))
+            SofError::Backend(format!("{context}: {text}"))
         }
     }
 }

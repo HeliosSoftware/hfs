@@ -60,6 +60,11 @@ pub struct JobManifest {
     /// it. Absent in manifests written before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_subject: Option<String>,
+    /// Resource types the job's subjects read, so a restarted process keeps
+    /// checking them against whoever reads the output. Absent in manifests
+    /// written before they were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_types: Option<Vec<String>>,
 }
 
 /// One output file inside a [`JobManifest`], mirroring
@@ -479,6 +484,7 @@ mod tests {
                 completed_at: Utc::now(),
                 client_tracking_id: None,
                 owner_subject: None,
+                read_types: None,
             },
         )
         .unwrap();
