@@ -760,8 +760,8 @@ fn search_parameter_epoch_ddl() -> Vec<String> {
          CREATE TRIGGER {SP_EPOCH_TRUNCATE_TRIGGER} AFTER TRUNCATE ON resources
              FOR EACH STATEMENT EXECUTE FUNCTION {SP_EPOCH_TRUNCATE_FUNCTION}()"
     ));
-    // Every tenant by a loose scan of the tenant-first `idx_resources_type`
-    // (one probe per tenant, not a pass over every row), keeping those
+    // Every tenant by a loose scan of the tenant-first `resources_pkey`
+    // (`tenant_id, resource_type, id`; one probe per tenant, not a pass over every row), keeping those
     // that store any SearchParameter row.
     statements.push(format!(
         "WITH RECURSIVE tenant AS (

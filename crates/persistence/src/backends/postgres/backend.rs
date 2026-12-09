@@ -1686,11 +1686,12 @@ impl PostgresBackend {
     /// bulk-submit writers), and a purge removes the row, so two reads that
     /// return the same fingerprint saw the same set of definitions — which is
     /// what lets [`Self::authoritative_extractor`] reuse a registry it built
-    /// earlier instead of decoding every stored definition again. Stricter
-    /// than [`Self::OVERLAY_FINGERPRINT_SQL`] (which only a write's TTL path
-    /// relies on): a delete paired with a create that does not move the
-    /// newest `last_updated` still changes the digest. The epoch form of the
-    /// timestamp keeps the text independent of the session's
+    /// earlier instead of decoding every stored definition again. Unlike
+    /// [`Self::OVERLAY_FINGERPRINT_SQL`] it is derived from the rows
+    /// themselves, so it does not depend on the epoch triggers having fired;
+    /// in turn it misses a raw `UPDATE` of a body that leaves `version_id`
+    /// and `last_updated` alone, which the epoch probe sees. Reading
+    /// `last_updated` as `extract(epoch ...)` keeps the text independent of the session's
     /// `DateStyle`/`TimeZone`. One index-range read of the tenant's
     /// SearchParameter rows (a few hundred microseconds for the ~1,400 `hfs`
     /// seeds) in place of transferring and decoding ~1.5 MB of JSONB.

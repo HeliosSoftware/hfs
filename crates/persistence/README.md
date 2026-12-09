@@ -804,8 +804,14 @@ Past the budget the call fails with `BackendError::Timeout` (`504` on the REST e
 the budget, plus the pool checkout and the handler's earlier work, is below `HFS_REQUEST_TIMEOUT`). The session stays owned by the count until
 PostgreSQL ends it, even if the caller is dropped first (#1826, #1911).
 
-Every indexed write confirms its tenant's SearchParameter overlay with a cheap
-`SELECT COUNT(*), MAX(last_updated)` fingerprint probe. `HFS_PG_SP_FINGERPRINT_TTL_MS`
+Every indexed write confirms its tenant's SearchParameter overlay with a cheap fingerprint
+probe: one primary-key read of the tenant's row in `search_parameter_epoch` (schema v58),
+together with that row's `xmin`. Triggers on `resources` bump the tenant's epoch in the same
+transaction as every insert, update or delete of a `SearchParameter` row, whoever the writer is,
+and a `TRUNCATE resources` bumps every tenant's epoch. A SearchParameter written while triggers
+are disabled (`session_replication_role = replica`, `pg_restore --disable-triggers`, the apply
+side of logical replication) does not move the epoch: a running server notices it only at the
+next full overlay refresh or at restart. `HFS_PG_SP_FINGERPRINT_TTL_MS`
 (default: `0`, every write probes) lets ordinary writes reuse an overlay validated within
 that many milliseconds (for example `1000`) and skip the probe. A SearchParameter written by
 this process invalidates the cache immediately; one committed by another HFS process is seen by

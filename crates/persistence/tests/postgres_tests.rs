@@ -32523,6 +32523,125 @@ mod postgres_integration {
         );
     }
 
+    /// Schema v58: `purge_tenant_data` deletes the tenant's epoch row, so
+    /// re-creating as many SearchParameters as it had before counts the epoch
+    /// back up to the very value a cache may still hold. The probe also reads
+    /// the row's `xmin`, which the re-created row cannot share with the old
+    /// one, so the fingerprint still reads as a change.
+    #[tokio::test]
+    async fn postgres_overlay_probe_changes_across_purge_and_recreate() {
+        let (backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+        let tenant = "sp-epoch-purge";
+        let create_search_parameters = || {
+            let client = &client;
+            async move {
+                for id in ["sp-a", "sp-b", "sp-c"] {
+                    client
+                        .execute(
+                            "INSERT INTO resources
+                                 (tenant_id, resource_type, id, version_id, data, last_updated, is_deleted)
+                             VALUES ($1, 'SearchParameter', $2, '1',
+                                     jsonb_build_object('resourceType', 'SearchParameter', 'id', $2::text),
+                                     now(), FALSE)",
+                            &[&tenant, &id],
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+
+        create_search_parameters().await;
+        let before = overlay_probe(&client, tenant).await;
+        assert_eq!(before.0, 3, "one bump per SearchParameter insert");
+        assert!(before.1.is_some(), "the tenant has an epoch row");
+
+        backend.purge_tenant_data(tenant).await.unwrap();
+        assert_eq!(
+            overlay_probe(&client, tenant).await,
+            (0, None),
+            "the purge removes the tenant's epoch row"
+        );
+
+        create_search_parameters().await;
+        let after = overlay_probe(&client, tenant).await;
+        assert_eq!(
+            after.0, before.0,
+            "the epoch alone counts back up to the value before the purge"
+        );
+        assert_ne!(
+            after.1, before.1,
+            "the re-created row has a new xmin, so the probe still sees a change"
+        );
+        assert_ne!(after, before);
+    }
+
+    /// Schema v58: a raw `UPDATE` that moves a SearchParameter row to another
+    /// tenant changes both tenants' definitions, so it moves both epochs —
+    /// the tenant it left and the one it joined, whether or not that one had
+    /// an epoch row yet — and moving it back does the same.
+    #[tokio::test]
+    async fn postgres_overlay_probe_moves_both_tenants_on_a_tenant_change() {
+        let (_backend, dbname) = isolated_reindex_backend().await;
+        let client = reindex_test_client_for(&dbname).await;
+        let from = "sp-epoch-move-from";
+        let to = "sp-epoch-move-to";
+        client
+            .execute(
+                "INSERT INTO resources
+                     (tenant_id, resource_type, id, version_id, data, last_updated, is_deleted)
+                 VALUES ($1, 'SearchParameter', 'moved', '1',
+                         jsonb_build_object('resourceType', 'SearchParameter', 'id', 'moved'),
+                         now(), FALSE)",
+                &[&from],
+            )
+            .await
+            .unwrap();
+        let from_start = overlay_probe(&client, from).await;
+        let to_start = overlay_probe(&client, to).await;
+        assert_ne!(from_start, (0, None));
+        assert_eq!(
+            to_start,
+            (0, None),
+            "the target tenant has no epoch row yet"
+        );
+
+        let move_row = |source: &'static str, target: &'static str| {
+            let client = &client;
+            async move {
+                let moved = client
+                    .execute(
+                        "UPDATE resources SET tenant_id = $2
+                          WHERE tenant_id = $1 AND resource_type = 'SearchParameter'
+                            AND id = 'moved'",
+                        &[&source, &target],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(moved, 1, "one row moved from {source} to {target}");
+            }
+        };
+
+        move_row(from, to).await;
+        let from_after = overlay_probe(&client, from).await;
+        let to_after = overlay_probe(&client, to).await;
+        assert_ne!(from_after, from_start, "the tenant the row left");
+        assert_ne!(to_after, to_start, "the tenant the row joined");
+
+        move_row(to, from).await;
+        assert_ne!(
+            overlay_probe(&client, from).await,
+            from_after,
+            "moving it back moves the tenant it rejoined"
+        );
+        assert_ne!(
+            overlay_probe(&client, to).await,
+            to_after,
+            "moving it back moves the tenant it left"
+        );
+    }
+
     /// Schema v58 end to end: a SearchParameter create, update and delete
     /// written by raw SQL on another connection — not through any HFS cache
     /// — is seen by this backend's very next write, which indexes with

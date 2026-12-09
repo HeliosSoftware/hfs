@@ -373,6 +373,94 @@ mod reindex_groups_tests {
             .expect("replacement usable");
     }
 
+    /// The single-key lock path sends the shared gate and the resource key
+    /// back to back (`pipelined_gate_and_key`). When the gate statement fails
+    /// (here a `lock_timeout` behind a held exclusive gate), the error
+    /// reported is the gate's, and the key statement, already on the wire,
+    /// takes nothing: the writer's still-open (aborted) transaction holds no
+    /// advisory lock at all, and another session can take the key.
+    #[tokio::test]
+    async fn pipelined_gate_failure_reports_the_gate_and_takes_no_key() {
+        use crate::backends::postgres::lock_protocol::{TENANT_GATE_NAMESPACE, gate_key};
+        use crate::error::{BackendError, StorageError};
+
+        let tenant = "pipelined-gate-fail";
+        let backend = backend(1).await;
+        let observer = self::backend(2).await;
+
+        // Another session holds the tenant's exclusive gate.
+        let mut holder = observer.get_client().await.expect("holder connection");
+        let holder_tx = holder.transaction().await.expect("holder begin");
+        holder_tx
+            .query_one(
+                "SELECT pg_advisory_xact_lock($1, $2)",
+                &[&TENANT_GATE_NAMESPACE, &gate_key(tenant).unwrap()],
+            )
+            .await
+            .expect("holder takes the exclusive gate");
+
+        let mut client = backend.guarded_client().await.expect("writer connection");
+        let transaction = client.transaction().await.expect("writer begin");
+        transaction
+            .batch_execute("SET LOCAL lock_timeout = '200ms'")
+            .await
+            .expect("writer lock_timeout");
+        let pid: i32 = transaction
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("writer pid")
+            .get(0);
+        let err = acquire_shared_write_locks(&transaction, tenant, &[("Patient", "gated")])
+            .await
+            .expect_err("the gate is held, so the gate statement times out");
+        match &err {
+            StorageError::Backend(BackendError::Internal { message, .. }) => {
+                assert!(
+                    message.starts_with("failed to acquire shared write gate lock"),
+                    "the gate's error is the one reported, got {message:?}"
+                );
+                assert!(
+                    message.contains("55P03"),
+                    "the gate's lock_timeout SQLSTATE, got {message:?}"
+                );
+            }
+            other => panic!("expected the gate's Internal lock error, got {other:?}"),
+        }
+
+        // The writer's transaction is still open (aborted, not rolled back):
+        // anything the key statement took would still be held now.
+        let checker = observer.get_client().await.expect("checker connection");
+        let held: i64 = checker
+            .query_one(
+                "SELECT count(*) FROM pg_locks
+                  WHERE pid = $1 AND locktype = 'advisory' AND granted",
+                &[&pid],
+            )
+            .await
+            .expect("inspect writer locks")
+            .get(0);
+        assert_eq!(held, 0, "the failed writer holds no advisory lock");
+        let key_free: bool = checker
+            .query_one(
+                "SELECT pg_try_advisory_xact_lock($1, $2)",
+                &[
+                    &RESOURCE_LOCK_NAMESPACE,
+                    &resource_key(tenant, "Patient", "gated").unwrap(),
+                ],
+            )
+            .await
+            .expect("try the resource key")
+            .get(0);
+        assert!(key_free, "the key statement must not have taken the key");
+
+        drop(transaction);
+        drop(client);
+        holder_tx.rollback().await.expect("holder rollback");
+        timeout(Duration::from_secs(10), backend.wait_postgres_cleanup())
+            .await
+            .expect("failed writer cleaned up");
+    }
+
     #[tokio::test]
     async fn buffer_and_oversized_admission() {
         let backend = backend(2).await.with_reindex_concurrency(4);
@@ -3163,9 +3251,16 @@ impl PostgresBackend {
     /// `25P02` without touching the savepoint stack, which is the state the old
     /// code left before it decided what to do: a `program_limit_exceeded`
     /// still rolls back to `guarded_fts`, retries truncated and releases; any
-    /// other error is still returned with the transaction aborted. A failed
-    /// `SAVEPOINT` makes the other two fail with `25P02` and is reported as
-    /// before.
+    /// other error is still returned with the transaction aborted.
+    ///
+    /// Precondition: `client` must be inside an open transaction. Every
+    /// caller runs it in the mutation's transaction. There a `SAVEPOINT`
+    /// fails only when the transaction is already aborted, which makes the
+    /// other two fail with `25P02` as well, and it is reported as before.
+    /// Outside a transaction the guard does not hold: `SAVEPOINT` fails with
+    /// `25P01` (`no_active_sql_transaction`), but the pipelined FTS statement
+    /// has already been sent and runs, and autocommits, as its own implicit
+    /// transaction before the error is seen.
     pub(super) async fn index_fts_content_guarded<C>(
         &self,
         client: &C,
