@@ -9,6 +9,9 @@ use axum::routing::get;
 use axum::{Json, Router};
 use tower::ServiceExt;
 
+/// The script policy every UI response carries next to the framing policy.
+const SCRIPT_POLICY: &str = "script-src 'self'; object-src 'none'; base-uri 'none'";
+
 fn app() -> Router {
     let fhir = Router::new().route(
         "/Patient",
@@ -47,7 +50,7 @@ fn values(headers: &HeaderMap, name: header::HeaderName) -> Vec<String> {
 fn assert_framing_denied(headers: &HeaderMap, what: &str) {
     assert_eq!(
         values(headers, header::CONTENT_SECURITY_POLICY),
-        ["frame-ancestors 'none'"],
+        ["frame-ancestors 'none'", SCRIPT_POLICY],
         "{what}"
     );
     assert_eq!(values(headers, header::X_FRAME_OPTIONS), ["DENY"], "{what}");

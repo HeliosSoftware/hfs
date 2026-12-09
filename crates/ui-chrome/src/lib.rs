@@ -98,6 +98,10 @@ pub mod json_view;
 /// show a UI inside a frame, and the response header values that say so.
 pub mod framing;
 
+/// The script policy both products answer with: script runs only from the
+/// UI's own origin, never inline.
+pub mod scripting;
+
 /// Locale number formatting (`70,048` / `70.048`) shared by both products:
 /// the plain [`number::integer`]/[`number::decimal`] helpers and the
 /// [`number::fluent_formatter`] each host installs on its Fluent bundles, so

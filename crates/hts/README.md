@@ -204,6 +204,22 @@ cargo build --release -p helios-hts --features R4,R4B,R5,R6,sqlite
 ./target/release/hts
 ```
 
+## Network placement
+
+HTS authenticates no caller. Any peer that can reach the listener can read all
+of its content and change it: CodeSystem, ValueSet and ConceptMap writes,
+transaction Bundles, `POST /import`, `$closure` and the `/ui/hts/import` page.
+An HFS that uses the server (`HFS_TERMINOLOGY_SERVER`) trusts its answers for
+validation, `:in` searches and FHIRPath `memberOf()` / `subsumes()`, so changing
+them changes results for every tenant of that HFS.
+
+- The default bind is `127.0.0.1`. The container image binds `0.0.0.0`, so
+  publish its port only to a private network, or put it behind a proxy that
+  authenticates callers.
+- On any address that is not loopback, HTS logs a warning at startup.
+- `HTS_CORS_ORIGINS` limits which web pages may read answers in a browser. It is
+  not access control.
+
 ## Usage
 
 ### `hts import`
@@ -380,7 +396,7 @@ Options:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HTS_SERVER_PORT` | 8090 | Server port |
-| `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind |
+| `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind. Any other address than loopback is logged as a warning at startup: see [Network placement](#network-placement) |
 | `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `HTS_SERVER_HOST` is a loopback address, and then only `localhost` and loopback addresses are allowed; any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HTS, list the public name here. |
 | `HTS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HTS_DATABASE_URL` | ./data/hts.db | SQLite database file path |
@@ -484,6 +500,8 @@ hts run --storage-backend postgres \
 
 The connection URL takes libpq's TLS parameters: `sslmode` (`disable`, `allow`, `prefer` (the default), `require`, `verify-ca`, `verify-full`), `sslrootcert` (a PEM file of trusted roots, or `system` with `verify-full`; the platform trust store when unset), and `sslcert` / `sslkey` for a client certificate. `prefer` encrypts when the server offers TLS without checking its certificate; use `verify-full` with the database's CA to check both chain and host name. Startup logs whether the link is encrypted.
 
+The URL also takes libpq's `channel_binding` (`disable`, `prefer` (the default), `require`). `prefer` binds the SCRAM password exchange to the TLS session when the server offers it. `require` refuses a connection that was not authenticated with SCRAM-SHA-256-PLUS over TLS, so `sslmode=require&channel_binding=require` resists a man-in-the-middle without a CA file; it needs a server that authenticates the user with a SCRAM password (not `trust`, `cert` or an MD5 password). An unknown value, or `channel_binding=require` with `sslmode=disable`, refuses to start.
+
 ```bash
 hts run --storage-backend postgres \
   --database-url "postgresql://user:pass@db.example.com/hts?sslmode=verify-full&sslrootcert=/etc/hts/db-ca.pem"
@@ -582,8 +600,22 @@ transaction. Bulk imports retain their separate partial-success behavior.
 A bulk import reports an error for a canonical resource already managed through
 REST, preserving its content and history. Use PUT to change that resource.
 
-Imported-only resources can be read, updated and deleted by their assigned ID.
-They have no persistence ETag until a REST write establishes history. An update
+Package content cannot be replaced through REST (#2898). A row is package
+content when the import that wrote it ranked it as owned: a package whose
+`canonical` covers the resource URL, or a native importer (SNOMED CT, LOINC,
+RxNorm, ...) for the CodeSystems it loads. PUT on such a CodeSystem, ValueSet or
+ConceptMap answers **409 Conflict** with an OperationOutcome and changes
+nothing; POST, or PUT under another ID, with the same canonical URL and
+business version answers 409 as well. Publish the change as a new package
+version, or under another canonical URL or version. DELETE stays allowed, so a
+terminology or a bad package can still be removed, and reimporting the package
+afterwards restores its content at the owned rank (under the new ID described
+below). Resources created through REST, rows from an unattributed import, and
+rows imported before the ranking existed stay writable.
+
+Imported-only resources that are not package content can be read, updated and
+deleted by their assigned ID; package content can be read and deleted. They
+have no persistence ETag until a REST write establishes history. An update
 records the imported content as version 1 and the replacement as version 2 in
 one transaction. An If-Match request without a persisted ETag fails with 412
 and makes no changes. A delete creates a persisted tombstone in the same
@@ -1083,4 +1115,4 @@ National Institutes of Health, Department of Health and Human Services.
 
 ---
 
-> **Note:** UCUM and HL7 v2 tables are already included in the HL7 THO NPM package. If you've already run `hts import <tgz>`, no separate import is needed for those two.
+> **Note:** UCUM and HL7 v2 tables are already included in the HL7 THO NPM package. If you've already run `hts import <tgz>`, no separate import is needed for those two. Rows from `--format hl7-v2-tables` are ranked unknown, not owner: an unattributed import can replace them, and on a server that also loads THO, THO's copies answer unversioned reads. The bundled seed loads the v2 tables from THO only. See [ig-publisher-compatibility.md §2a](docs/ig-publisher-compatibility.md).

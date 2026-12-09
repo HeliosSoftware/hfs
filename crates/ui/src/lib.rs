@@ -66,6 +66,7 @@ pub(crate) use helios_ui_chrome::json_view;
 mod sql_libraries;
 mod sql_views;
 mod subscriptions;
+mod terminology_access;
 // Public but hidden: the coordinator's counters and view are what #1849's
 // integration tests and evidence harnesses observe.
 mod cross_site;
@@ -2152,10 +2153,12 @@ pub fn mount_with_conformance_source_and_runtime(
         .layer(middleware::from_fn(limits::enforce_request_timeout))
         // Outside the session gate: a form posted by a page on another site
         // is refused before it can ride the browser's session or, with
-        // authentication off, act for anyone who can reach the UI.
+        // authentication off, act for anyone who can reach the UI. So is a
+        // read that another origin's page sends with the session cookie,
+        // unless it is a navigation.
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            cross_site::refuse_cross_site_writes,
+            cross_site::refuse_cross_site_requests,
         ))
         // Outermost, so the session gate's redirects and every refusal above
         // are covered along with the pages and fragments: none of them is
@@ -2235,6 +2238,10 @@ fn lowercase_ui_prefix(uri: &axum::http::Uri) -> Option<String> {
 /// the conformance reads fall back to that token; every other self-call goes
 /// out with no credential (#2692). Assets make no self-calls and skip the
 /// session lookup.
+///
+/// The terminology server is the one upstream a page asks with the server's
+/// own credentials, so the request also runs with the kinds its caller may
+/// search there in scope ([`terminology_access::TerminologyAccess`]).
 async fn scope_request_authorization(
     State(state): State<WebState>,
     request: axum::extract::Request,
@@ -2246,7 +2253,15 @@ async fn scope_request_authorization(
     let authorization = login::caller_for(&state, request.headers(), "")
         .await
         .authorization;
-    conformance::with_request_authorization(authorization, next.run(request)).await
+    let access = terminology_access::TerminologyAccess::for_request(
+        request.extensions().get::<helios_auth::Principal>(),
+        state.login.is_none() && !bearer_only_auth(),
+    );
+    conformance::with_request_authorization(
+        authorization,
+        terminology_access::scope(access, next.run(request)),
+    )
+    .await
 }
 
 /// The UI routes refused outright to an anonymous caller in the bearer-only
@@ -5270,10 +5285,16 @@ async fn resolve_table_reference(
                     let target = sql_libraries::classify_table_artifact("Library", lib);
                     (target, Some(lib.clone()))
                 }
-                None => match resolve_terminology_reference(state, reference).await {
-                    Some((target, artifact)) => (target, Some(artifact)),
-                    None => (TableTarget::NotFound, None),
-                },
+                None => {
+                    let access = terminology_access::current();
+                    match resolve_terminology_reference(state, reference, access).await {
+                        Some((target, artifact)) => (target, Some(artifact)),
+                        None if state.terminology.is_some() && !access.is_complete() => {
+                            (TableTarget::Withheld, None)
+                        }
+                        None => (TableTarget::NotFound, None),
+                    }
+                }
             }
         }
     }
@@ -5288,11 +5309,20 @@ async fn resolve_table_reference(
 /// configured, it knows neither, or it cannot be reached within the same
 /// 2500ms budget the editor's own `$expand` picker uses — the row then shows
 /// as not found, which is what `$sql-run` would report too.
+///
+/// The lookup goes out with the server's own credentials, so `access` decides
+/// which of the two requests is made at all: neither for a session that may
+/// search neither kind, and never the one for a kind it may not search. Such
+/// a kind also answers `None`.
 async fn resolve_terminology_reference(
     state: &WebState,
     reference: &str,
+    access: terminology_access::TerminologyAccess,
 ) -> Option<(sql_libraries::TableTarget, serde_json::Value)> {
     use helios_sof::sqlquery::TerminologyKind;
+    if access.is_empty() {
+        return None;
+    }
     let base = state.terminology.as_deref()?.trim_end_matches('/');
     let client = editor::terminology_client();
     let timeout = std::time::Duration::from_millis(2500);
@@ -5304,14 +5334,15 @@ async fn resolve_terminology_reference(
             {"name": "count", "valueInteger": 0}
         ]
     });
-    if let Ok(response) = client
-        .post(format!("{base}/ValueSet/$expand"))
-        .header("Content-Type", "application/fhir+json")
-        .header("Accept", "application/fhir+json")
-        .json(&expand)
-        .timeout(timeout)
-        .send()
-        .await
+    if access.value_set
+        && let Ok(response) = client
+            .post(format!("{base}/ValueSet/$expand"))
+            .header("Content-Type", "application/fhir+json")
+            .header("Accept", "application/fhir+json")
+            .json(&expand)
+            .timeout(timeout)
+            .send()
+            .await
         && response.status().is_success()
         && let Ok(value_set) = response.json::<serde_json::Value>().await
         && value_set.get("resourceType").and_then(|t| t.as_str()) == Some("ValueSet")
@@ -5324,6 +5355,9 @@ async fn resolve_terminology_reference(
         return Some((target, value_set));
     }
 
+    if !access.concept_map {
+        return None;
+    }
     let (canonical, version) = sql_libraries::split_canonical_version(reference);
     let mut query = vec![("url", canonical)];
     if let Some(version) = version {
@@ -5630,6 +5664,18 @@ fn table_row_view(i18n: &I18n, row: sql_libraries::TableRow, origin: &str) -> Ta
                 "lib-tables-target-unresolved-detail",
                 "max",
                 MAX_RESOLVED_DEPENDENCIES as i64,
+            )),
+            label: row.label,
+        },
+        sql_libraries::TableTarget::Withheld => TableRowView {
+            chip: i18n.t("lib-tables-target-unresolved"),
+            chip_class: "failed",
+            link_href: None,
+            link_label: None,
+            detail: Some(i18n.t_arg(
+                "lib-tables-target-withheld-detail",
+                "resource",
+                row.resource,
             )),
             label: row.label,
         },
@@ -11470,9 +11516,7 @@ mod tests {
             page.refresh_secs = refresh.secs(moving);
             let html = page.render().expect("index renders");
             assert!(
-                html.contains(&format!(
-                    r#"hx-trigger="every {secs}s [hfsDashCanRefresh()]""#
-                )),
+                html.contains(&format!(r#"hx-trigger="every {secs}s""#)),
                 "moving={moving}"
             );
             assert!(

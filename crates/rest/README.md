@@ -375,7 +375,7 @@ Bulk export is available on the `sqlite`, `postgres`, `sqlite-elasticsearch`, an
 |----------|---------|-------------|
 | `HFS_BULK_EXPORT_ENABLED` | `true` | Master switch — when `false`, all `$export` endpoints return `501` and `/metadata` lists none of them. |
 | `HFS_BULK_EXPORT_OUTPUT_BACKEND` | `local-fs` | Output store: `local-fs` or `s3`. |
-| `HFS_BULK_EXPORT_OUTPUT_DIR` | `${HFS_DATA_DIR}/exports` | Local-FS output root. Job directories and output files created under it are owner-only (`0700` / `0600`) on Unix. |
+| `HFS_BULK_EXPORT_OUTPUT_DIR` | `${HFS_DATA_DIR}/exports` | Local-FS output root. Job directories and output files created under it are owner-only (`0700` / `0600`) on Unix. With `OUTPUT_BACKEND=s3`, parts not yet uploaded are buffered in `export-s3-scratch` under it; that directory is emptied at startup and removed on a graceful shutdown, so each running instance needs its own (#3196). If it cannot be created, a private temporary directory is used, which a crash leaves behind. |
 | `HFS_BULK_EXPORT_S3_BUCKET` | *(none)* | S3 bucket — required when `OUTPUT_BACKEND=s3`. |
 | `HFS_BULK_EXPORT_S3_ENDPOINT` | *(AWS)* | S3-compatible endpoint URL (e.g. MinIO). |
 | `HFS_BULK_EXPORT_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing for S3-compatible providers. Forced on when `HFS_BULK_EXPORT_S3_ENDPOINT` is set. |
@@ -428,11 +428,18 @@ them, and exposes results through a status manifest.
   is throttled with `429` plus a `Retry-After` pointing at the end of the rate window
   (`HFS_BULK_SUBMIT_POLL_RATE_LIMIT` / `_POLL_RATE_WINDOW`). Buckets are per client
   (principal, else peer address, an IPv6 peer by its /64 network per
-  `HFS_RATE_LIMIT_IPV6_PREFIX`) per poll token. A poll that answers `404` (a token
+  `HFS_RATE_LIMIT_IPV6_PREFIX`; behind a reverse proxy listed in
+  `HFS_TRUSTED_PROXIES`, the client address it reports in `X-Forwarded-For`)
+  per poll token. A poll that answers `404` (a token
   that resolves to nothing, or to a submission the client may not see) also spends
   one of the client's `HFS_BULK_SUBMIT_POLL_RATE_LIMIT` misses per window, shared by
   all its tokens and checked before the lookup, so inventing tokens earns a `429`
-  instead of a fresh bucket and a database read each time. A caller with neither a
+  instead of a fresh bucket and a database read each time. Cancel
+  (`DELETE /bulk-submit-status/{poll_token}`) and artifact download
+  (`GET /bulk-submit-file/{poll_token}/{part}`) take the same token and spend the same
+  misses: a `404` for the token on either route counts, and once the budget is spent
+  they answer `429` before the lookup too. An unknown `{part}` of a submission the
+  client may read is not a miss. A caller with neither a
   principal nor a peer address is not billed for misses. Each limiter holds at most
   100,000 buckets; a new key past that is refused with `429` for a window.
 - **Backends**: available on `sqlite`, `postgres`, and their `-elasticsearch`
@@ -489,7 +496,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 |----------|---------|-------------|
 | `HFS_BULK_SUBMIT_ENABLED` | `true` | Master switch — when `false`, all `$bulk-submit` endpoints return `501`. |
 | `HFS_BULK_SUBMIT_OUTPUT_BACKEND` | `local-fs` | Status-artifact store: `local-fs` or `s3`. |
-| `HFS_BULK_SUBMIT_OUTPUT_DIR` | `${HFS_DATA_DIR}/submit` | Local-FS artifact root. Job directories and artifact files created under it are owner-only (`0700` / `0600`) on Unix. |
+| `HFS_BULK_SUBMIT_OUTPUT_DIR` | `${HFS_DATA_DIR}/submit` | Local-FS artifact root. Job directories and artifact files created under it are owner-only (`0700` / `0600`) on Unix. With `OUTPUT_BACKEND=s3`, artifacts not yet uploaded are buffered in `submit-s3-scratch` under it; that directory is emptied at startup and removed on a graceful shutdown, so each running instance needs its own (#3196). If it cannot be created, a private temporary directory is used, which a crash leaves behind. |
 | `HFS_BULK_SUBMIT_S3_BUCKET` | *(none)* | S3 bucket — required when `OUTPUT_BACKEND=s3`. |
 | `HFS_BULK_SUBMIT_S3_ENDPOINT` | *(AWS)* | S3-compatible endpoint URL (e.g. MinIO). Blank is treated as unset. |
 | `HFS_BULK_SUBMIT_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing for S3-compatible providers; forced on when `HFS_BULK_SUBMIT_S3_ENDPOINT` is set. |
@@ -500,7 +507,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_RETRY_AFTER` | `120` | `Retry-After` (seconds) advertised on an in-progress status poll once ingestion has started. |
 | `HFS_BULK_SUBMIT_PRE_INGEST_RETRY_AFTER` | `10` | `Retry-After` (seconds) advertised while the submission is pre-ingest (queued / reading manifest / sizing / downloading). Never above `RETRY_AFTER`, never below `POLL_RATE_WINDOW / POLL_RATE_LIMIT`. |
 | `HFS_BULK_SUBMIT_MANIFEST_PAGE_SIZE` | `1000` | Max `output` + `outcome` + `deleted` entries per status-manifest page; further pages are chained by `link[]` `next`. `0` disables pagination. |
-| `HFS_BULK_SUBMIT_POLL_RATE_LIMIT` | `10` | Status polls allowed per client, per submission, per rate window, and polls answering `404` allowed per client across all tokens per window. `0` disables poll rate limiting. |
+| `HFS_BULK_SUBMIT_POLL_RATE_LIMIT` | `10` | Status polls allowed per client, per submission, per rate window, and poll, cancel and file requests answering `404` for their token allowed per client across all tokens per window. `0` disables poll rate limiting. |
 | `HFS_BULK_SUBMIT_POLL_RATE_WINDOW` | `60` | Sliding window for the poll rate limit, seconds. |
 | `HFS_BULK_SUBMIT_WORKER_CONCURRENCY` | `2` | In-process submit-worker pool size. The same value bounds automatic deferred-reindex generations to `W` active jobs and `2W` resident tenants per `ReindexOperation`; there is no separate reindex-concurrency setting. |
 | `HFS_BULK_SUBMIT_FILE_CONCURRENCY` | `1` | How many of a single manifest's files one worker ingests at once (fan-out). **SQLite always runs at `1` regardless of the configured value** because it serialises writers; a higher fan-out queues batch writes behind one lock until they outlast `busy_timeout` and abort the import (#942). On standalone PostgreSQL, an effective value above `1` runs admitted output files in independent Tokio tasks. Existing standalone PostgreSQL deployments configured above `1` change scheduling on upgrade. Setting `1` restores inline scheduling and also reduces concurrency to one; there is no switch that keeps inline scheduling above `1`. Every other mode, including PostgreSQL plus Elasticsearch, keeps inline scheduling at its current effective concurrency. |
@@ -518,7 +525,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_MIN_STREAM_WINDOW` | `120` | Seconds spent waiting on the origin over which `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC` is averaged. Each window is judged on its own, so a fast start buys no credit for a later crawl. Must be `> 0`. |
 | `HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT` | `600` | Wall-clock budget, in seconds, for fetching one remote Bulk Export manifest. The read timeout above only bounds idle time, so a body that keeps producing bytes never trips it; past this budget the manifest fails with a fetch error and the worker moves on to the next claim. The claim itself prefers tenants holding no live lease, so one tenant cannot take every worker while another tenant waits. |
 | `HFS_BULK_SUBMIT_SIZING_TIMEOUT` | `60` | Wall-clock budget, in seconds, for sizing a manifest's output files (one `HEAD` each) before the ingest. Sizing only feeds the progress percentage, and a slow answer to a `HEAD` is not an error, so nothing else bounds the phase. Past this budget the worker stops sizing, logs a warning naming this setting, and ingests; the manifest does not fail, and its byte total is learned file by file, so the percentage may be missing or move backwards until every file has been opened. Must be `> 0`. |
-| `HFS_BULK_SUBMIT_MAX_ATTEMPTS` | `3` | Claims one manifest may use. A run that crashes the worker, hangs, or loses its lease leaves the manifest to be claimed again; the claim past this cap fails it, with an error artifact saying it was abandoned after N attempts when the output store accepts that write, instead of running it again. A graceful-shutdown release gives its claim back, so rolling restarts do not count. Must be at least 1. |
+| `HFS_BULK_SUBMIT_MAX_ATTEMPTS` | `3` | Claims one manifest may use in a row without making progress. A run that crashes the worker, hangs, or loses its lease leaves the manifest to be claimed again; the claim past this cap fails it, with an error artifact saying it was abandoned after N attempts when the output store accepts that write, instead of running it again. A graceful-shutdown release gives its claim back, so rolling restarts do not count. A run that walks an input file to its end, or commits entries beyond the lines an earlier run of that file reached, clears the count, so only consecutive runs that advance nothing reach the cap (on the S3 backend only a finished file counts as progress). Must be at least 1. |
 | `HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES` | `67108864` (64 MiB) | Ceiling, in decoded bytes, on a Bulk Export manifest the worker fetches; the manifest is read whole, and a body that passes the ceiling fails the manifest as soon as it does. |
 | `HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES` | `1073741824` (1 GiB) | Ceiling, in decoded bytes, on a JWE-encrypted input file, which is buffered whole (the authentication tag trails the ciphertext). Unencrypted NDJSON streams and has no ceiling. Memory per file is about 3.6 times its size; the budget below bounds the total. |
 | `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES` | `0` (four times the ceiling above: 4 GiB) | Memory, in bytes, that the JWE-encrypted input files in flight may hold together across every worker of the process; size the pod from this. A file is held in memory about 3.6 times over while it is downloaded and decrypted (the compact body, the decoded ciphertext and the plaintext at once), so it is charged four times its declared length before its body is read, or four times the ceiling above when the size is not known beforehand (a `gzip` transfer, a `zip` JWE, the JSON serialization). Once decrypted it keeps the size of its plaintext until it has been read. A file whose charge is not free waits for the others, whatever `HFS_BULK_SUBMIT_WORKER_CONCURRENCY` and `HFS_BULK_SUBMIT_FILE_CONCURRENCY` say. Must be `0` or at least four times the ceiling above, so that one file at the ceiling fits; lower the ceiling to lower the budget. |

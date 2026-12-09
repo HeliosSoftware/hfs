@@ -32,6 +32,8 @@
 //!   PostgreSQL connection pools (ceiling, open, idle, waiting callers),
 //!   sampled at scrape time from sources the server registers (#1907). Only
 //!   a fixed `pool` label.
+//! - [`exposure`] — startup warning for a server that authenticates no caller
+//!   and is bound to an address other hosts can reach.
 //! - [`background`] — panic containment for periodic background loops: a
 //!   panicking iteration is logged and counted in
 //!   `hfs_background_task_panics_total{task}` and the loop continues (#3065).
@@ -83,6 +85,7 @@ pub mod dashboard_counters;
 pub mod dashboard_metrics;
 pub mod deferred_index_metrics;
 pub mod egress;
+pub mod exposure;
 pub mod metrics;
 pub mod middleware;
 pub mod mode;

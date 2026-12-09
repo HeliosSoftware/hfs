@@ -57,7 +57,10 @@ async fn listed_origins_are_named_on_pages_and_fragments() {
             .collect();
         assert_eq!(
             policies,
-            ["frame-ancestors 'self' https://portal.example.org"],
+            [
+                "frame-ancestors 'self' https://portal.example.org",
+                "script-src 'self'; object-src 'none'; base-uri 'none'"
+            ],
             "htmx: {htmx}"
         );
         assert!(
