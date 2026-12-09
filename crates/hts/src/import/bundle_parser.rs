@@ -96,9 +96,11 @@ pub const AUTHORITY_UNKNOWN: i32 = 1;
 /// it, rather than reading as an authoritative 0 and pinning a stale copy.
 ///
 /// It must stay strictly greater than every real rank. Note the deliberate
-/// asymmetry: on WRITE, NULL is the *weakest* value (this sentinel); on READ it
-/// coalesces to 0, the *strongest*, so that a database which has not yet
-/// re-imported behaves exactly as it did before the column existed.
+/// asymmetry: on WRITE, NULL is the *weakest* value (this sentinel); on a
+/// CodeSystem or ValueSet READ it coalesces to 0, the *strongest*, so that a
+/// database which has not yet re-imported behaves exactly as it did before the
+/// column existed. ConceptMaps are read differently: [`claims_id`] and
+/// `$translate` without a `url` read a NULL rank as [`AUTHORITY_UNKNOWN`].
 pub const AUTHORITY_UNCLAIMED: i32 = 9;
 
 /// Classify a resource against the canonical base declared by the package that
