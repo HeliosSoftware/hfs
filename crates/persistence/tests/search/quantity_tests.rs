@@ -269,3 +269,79 @@ async fn test_quantity_prefix_boundary_matrix() {
         );
     }
 }
+
+/// A value written with more digits than an `f64` resolves is found by `eq`
+/// on itself as written and excluded by `ne`.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn test_quantity_eq_on_a_value_beyond_f64_precision() {
+    let backend = create_sqlite_backend();
+    let tenant = TenantContext::new(
+        TenantId::new("quantity-beyond-f64"),
+        TenantPermissions::full_access(),
+    );
+    for (id, value, code) in [
+        ("w-full", 63.502931800000006, "kg"),
+        ("w-other", 64.0, "kg"),
+        ("t-full", 0.30000000000000004, "Cel"),
+    ] {
+        backend
+            .create(
+                &tenant,
+                "Observation",
+                json!({
+                    "id": id,
+                    "resourceType": "Observation",
+                    "status": "final",
+                    "code": {"coding": [{"code": "29463-7", "display": "Body weight"}]},
+                    "valueQuantity": {
+                        "value": value,
+                        "unit": code,
+                        "system": "http://unitsofmeasure.org",
+                        "code": code
+                    }
+                }),
+                FhirVersion::default(),
+            )
+            .await
+            .expect("seed Observation");
+    }
+
+    let cases: [(&str, &[&str]); 9] = [
+        ("63.502931800000006", &["w-full"]),
+        ("eq63.502931800000006", &["w-full"]),
+        (
+            "63.502931800000006|http://unitsofmeasure.org|kg",
+            &["w-full"],
+        ),
+        ("63.5029318", &["w-full"]),
+        ("ne63.502931800000006", &["t-full", "w-other"]),
+        (
+            "63502.931800000006|http://unitsofmeasure.org|g",
+            &["w-full"],
+        ),
+        ("63502.9318|http://unitsofmeasure.org|g", &["w-full"]),
+        (
+            "0.30000000000000004|http://unitsofmeasure.org|Cel",
+            &["t-full"],
+        ),
+        ("ne0.30000000000000004|http://unitsofmeasure.org|Cel", &[]),
+    ];
+    for (value, expected) in cases {
+        let query = SearchQuery::new("Observation").with_parameter(SearchParameter {
+            name: "value-quantity".to_string(),
+            param_type: SearchParamType::Quantity,
+            modifier: None,
+            values: vec![SearchValue::parse(value)],
+            chain: vec![],
+            components: vec![],
+        });
+        let result = backend
+            .search(&tenant, &query.with_count(100))
+            .await
+            .unwrap_or_else(|e| panic!("search value-quantity={value} failed: {e}"));
+        let mut ids: Vec<&str> = result.resources.items.iter().map(|r| r.id()).collect();
+        ids.sort();
+        assert_eq!(ids, expected, "value-quantity={value}");
+    }
+}
