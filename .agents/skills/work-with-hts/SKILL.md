@@ -22,14 +22,18 @@ HTS_DATABASE_URL=./my-terminology.db HTS_SERVER_PORT=9090 cargo run --bin hts
 | Variable | Default | Description |
 |---|---|---|
 | `HTS_SERVER_PORT` | `8090` | Server port |
-| `HTS_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `HTS_SERVER_HOST` | `127.0.0.1` | Host to bind. A non-loopback bind logs a startup warning unless `HTS_API_TOKEN` is set |
+| `HTS_API_TOKEN` | none | Shared bearer token (`--api-token`). When set, every `PUT`/`DELETE`/`PATCH`, `POST /CodeSystem`, `POST /ValueSet`, `POST /ConceptMap`, `POST /import` and `POST /ui/hts/import` need `Authorization: Bearer <token>`, else `401` with `WWW-Authenticate: Bearer` and an OperationOutcome. Reads, the read operations sent by `POST` (`$closure` and the `POST /` batch included) and `/health`, `/metrics` stay open. Unset or empty: every route open. Compared in constant time, never logged |
+| `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind |
 | `HTS_LOG_LEVEL` | `info` | Log level: error, warn, info, debug, trace |
 | `HTS_DATABASE_URL` | `./data/hts.db` | SQLite file path or PostgreSQL connection URL |
 | `HTS_STORAGE_BACKEND` | `sqlite` | Storage backend; postgres when built with `--features postgres` |
 | `HTS_BOOTSTRAP_DIR` | none | Directory of terminology files imported on startup |
 | `HTS_MAX_BODY_SIZE` | `10485760` | Max request body size in bytes, applied after decompression |
+| `HTS_MAX_SEARCH_PAGE_BYTES` | `10485760` | Max size in bytes of the entries on one search page; a page that would exceed it ends early with a `next` link, and always holds at least one entry |
 | `HTS_ENABLE_CORS` | `true` | Enable CORS |
 | `HTS_CORS_ORIGINS` | `*` | Allowed CORS origins. A write (`POST /import`, resource create, update or delete, `$closure`) sent by a page on another origin is refused with `403` unless its origin is listed here explicitly; `*` lists none. Reads and non-browser clients are not affected |
+| `HTS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the HTS web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui/hts` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. |
 
 ## Bootstrap Directory Sync
 
@@ -55,6 +59,17 @@ When `HTS_BOOTSTRAP_DIR` points at a directory, HTS synchronizes recognized file
 | closure | POST | `/ConceptMap/$closure` |
 | import bundle | POST | `/import` |
 | CRUD | GET/POST/PUT/DELETE | `/CodeSystem/:id`, `/ValueSet/:id`, `/ConceptMap/:id` |
+
+`$translate` without `url` answers only from the matching ConceptMaps of the strongest authority rank (#3225): when a map owned by its package or written by a native importer (`authority_rank` 0; the SNOMED CT association-refset maps are ranked this way) matches, maps of unknown provenance (`/import`, CRUD, CLI bundles; a `NULL` rank counts as unknown) add no targets. That hides a local map from the same code to another code system too: pass `targetSystem` or `url` to reach it. With `url`, only that map answers. See `crates/hts/docs/ig-publisher-compatibility.md` §2a.
+
+REST writes cannot replace package content (#2898). `PUT` on a row whose
+`authority_rank` is `AUTHORITY_OWNER` (imported from a package whose
+`canonical` covers its URL, or a native importer's CodeSystem) answers `409`
+with an OperationOutcome; `POST` of the same `url|version` is a 409 too. The
+check is `refuse_package_content` in `operations/crud.rs`, reading the rank
+through `CrudTransaction::authority_rank` on each backend. `DELETE` stays
+allowed, and reimporting the package restores the content. REST-created,
+unattributed and unranked rows stay writable.
 
 ## Quick Examples
 
@@ -107,8 +122,10 @@ Known limits: `$validate-code` on a VCL set expands it fully, so large sets (e.g
 
 Set `HFS_TERMINOLOGY_SERVER=http://localhost:8090` on HFS to enable:
 
-- FHIR search `:in` modifier, using ValueSet expansion to filter by code.
+- FHIR search `:in` modifier, and `:below` / `:above` on a token `system|code` value, using ValueSet expansion to filter by code (`:not-in` is not implemented: `501`).
 - FHIRPath `memberOf()` and `subsumes()` delegation through `FHIRPATH_TERMINOLOGY_SERVER`.
+
+When an expansion fails, `Prefer: handling=strict` fails the search with an OperationOutcome (`400` for an HTS `404`/`4xx`, `422` for `422`/`too-costly`, `501` for `501`, `503` when HTS is unreachable or answers `401`/`403`/`429`/`5xx`); lenient handling (the default) drops the parameter and reports it in a `search.mode = outcome` warning entry (#3466, details in `crates/rest/README.md`).
 
 ## Bulk Import CLI
 

@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 mod env_names;
+mod env_values;
 mod worker_shutdown;
 
 use helios_audit::{
@@ -105,13 +106,12 @@ fn is_database_audit_dedicated(config: &AuditConfig, backend_kind: BackendKind) 
     }
 }
 
+/// Reads an on/off setting as `helios_rest::env_value::parse_switch` does.
+/// Unset, blank or unrecognised is `default_value`; startup refuses the
+/// unrecognised values first (`env_values::startup_env_value_errors`).
 #[cfg(feature = "s3")]
 fn parse_env_bool(var: &str, default_value: bool) -> bool {
-    std::env::var(var)
-        .map(|v| {
-            let normalized = v.trim().to_ascii_lowercase();
-            !(normalized == "false" || normalized == "0")
-        })
+    helios_rest::env_value::switch(var, std::env::var(var).ok().as_deref(), default_value)
         .unwrap_or(default_value)
 }
 
@@ -468,23 +468,17 @@ fn is_mongodb_url(url: &str) -> bool {
 /// semantics at the cost of extra latency on each write.
 #[cfg(feature = "elasticsearch")]
 fn composite_sync_mode_from_env() -> helios_persistence::composite::SyncMode {
+    use env_values::CompositeSyncMode;
     use helios_persistence::composite::SyncMode;
-    match std::env::var("HFS_COMPOSITE_SYNC_MODE") {
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "synchronous" | "sync" => SyncMode::Synchronous,
-            "asynchronous" | "async" => SyncMode::Asynchronous,
-            "hybrid" => SyncMode::Hybrid {
-                sync_for_search: true,
-            },
-            other => {
-                tracing::warn!(
-                    value = other,
-                    "Unknown HFS_COMPOSITE_SYNC_MODE; defaulting to asynchronous"
-                );
-                SyncMode::Asynchronous
-            }
+    let mode = std::env::var(env_values::COMPOSITE_SYNC_MODE_VAR)
+        .ok()
+        .and_then(|raw| env_values::parse_composite_sync_mode(&raw).ok().flatten());
+    match mode {
+        Some(CompositeSyncMode::Synchronous) => SyncMode::Synchronous,
+        Some(CompositeSyncMode::Hybrid) => SyncMode::Hybrid {
+            sync_for_search: true,
         },
-        Err(_) => SyncMode::Asynchronous,
+        Some(CompositeSyncMode::Asynchronous) | None => SyncMode::Asynchronous,
     }
 }
 
@@ -605,8 +599,13 @@ fn spawn_secondary_sync_repair(
     let interval = std::time::Duration::from_secs(interval);
     tokio::spawn(async move {
         loop {
-            match composite.repair_secondary_sync_failures(batch).await {
-                Ok(report) if report.examined > 0 => info!(
+            match helios_observability::background::guard(
+                "composite_sync_repair",
+                composite.repair_secondary_sync_failures(batch),
+            )
+            .await
+            {
+                Some(Ok(report)) if report.examined > 0 => info!(
                     examined = report.examined,
                     repaired = report.repaired,
                     still_failing = report.still_failing,
@@ -614,8 +613,10 @@ fn spawn_secondary_sync_repair(
                     remaining = report.remaining,
                     "Secondary sync repair pass finished"
                 ),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("Repair of failed secondary syncs could not run: {e}"),
+                Some(Ok(_)) | None => {}
+                Some(Err(e)) => {
+                    tracing::warn!("Repair of failed secondary syncs could not run: {e}")
+                }
             }
             tokio::time::sleep(interval).await;
         }
@@ -903,14 +904,14 @@ where
 
     let database_name = env("HFS_MONGODB_DATABASE").unwrap_or_else(|| "helios".to_string());
     let max_connections =
-        env("HFS_MONGODB_MAX_CONNECTIONS").and_then(|value| value.parse::<u32>().ok());
+        env("HFS_MONGODB_MAX_CONNECTIONS").and_then(|value| value.trim().parse::<u32>().ok());
     let connect_timeout_ms =
-        env("HFS_MONGODB_CONNECT_TIMEOUT_MS").and_then(|value| value.parse::<u64>().ok());
+        env("HFS_MONGODB_CONNECT_TIMEOUT_MS").and_then(|value| value.trim().parse::<u64>().ok());
     // Bounds how long an operation waits for a usable server. `connect_timeout_ms`
     // only bounds a TCP handshake, so this is what actually decides how quickly an
     // unreachable MongoDB surfaces an error.
-    let server_selection_timeout_ms =
-        env("HFS_MONGODB_SERVER_SELECTION_TIMEOUT_MS").and_then(|value| value.parse::<u64>().ok());
+    let server_selection_timeout_ms = env("HFS_MONGODB_SERVER_SELECTION_TIMEOUT_MS")
+        .and_then(|value| value.trim().parse::<u64>().ok());
     // Bounds `_include`/`_revinclude` resolution per directive (#1061), so a
     // wide reverse-reference set can't grow a searchset Bundle without limit.
     let max_included_resources = env("HFS_MONGODB_MAX_INCLUDED_RESOURCES")
@@ -1173,13 +1174,13 @@ async fn create_audit_mongodb_storage(
 
         let max_connections = std::env::var("HFS_MONGODB_MAX_CONNECTIONS")
             .ok()
-            .and_then(|v| v.parse::<u32>().ok());
+            .and_then(|v| v.trim().parse::<u32>().ok());
         let connect_timeout_ms = std::env::var("HFS_MONGODB_CONNECT_TIMEOUT_MS")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok());
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let server_selection_timeout_ms = std::env::var("HFS_MONGODB_SERVER_SELECTION_TIMEOUT_MS")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok());
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let index_build = match std::env::var("HFS_MONGODB_INDEX_BUILD") {
             Ok(raw) => raw
                 .parse::<IndexBuildMode>()
@@ -1488,6 +1489,7 @@ fn create_sqlite_backend(config: &ServerConfig) -> anyhow::Result<SqliteBackend>
 
 /// Starts the server with MongoDB backend.
 #[cfg(feature = "mongodb")]
+#[cfg_attr(not(feature = "sqlite"), allow(clippy::let_and_return))]
 async fn start_mongodb(
     config: ServerConfig,
     auth_config: AuthConfig,
@@ -1527,11 +1529,12 @@ async fn start_mongodb(
     let ui_bulk_provider: Option<Arc<dyn BulkProviderStore>> = Some(backend.clone());
 
     // MongoDB primary; embedded SQLite sidecar for bulk-export job state.
+    #[cfg(feature = "sqlite")]
+    let export_sidecar = build_embedded_job_store(&config)?;
     let export_bundle = {
         #[cfg(feature = "sqlite")]
         {
-            let jobs = build_embedded_job_store(&config)?;
-            build_bulk_export(&config, backend.clone(), jobs).await?
+            build_bulk_export(&config, backend.clone(), export_sidecar.clone()).await?
         }
         #[cfg(not(feature = "sqlite"))]
         {
@@ -1552,7 +1555,7 @@ async fn start_mongodb(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -1573,7 +1576,7 @@ async fn start_mongodb(
     );
     // Second handle to the same backend for the web UI's tenant-maintenance
     // read/write path (the FHIR app keeps its own).
-    serve(
+    let served = serve(
         app,
         &config,
         serve_audit_state,
@@ -1583,7 +1586,10 @@ async fn start_mongodb(
         Some(observability.observers.clone() as Arc<dyn WriteObserver>),
         None,
     )
-    .await
+    .await;
+    #[cfg(feature = "sqlite")]
+    checkpoint_sqlite_wal_at_shutdown(&export_sidecar).await;
+    served
 }
 
 /// Fallback when mongodb feature is not enabled.
@@ -1631,11 +1637,26 @@ async fn serve(
 
     // Observability: expose `/metrics` (outside the auth layer, so scrapers
     // need no token) and instrument every request with metrics + a trace span.
-    let app = app
-        .merge(helios_observability::metrics::router())
-        .layer(axum::middleware::from_fn(
-            helios_observability::middleware::track,
-        ));
+    let allowed_hosts = helios_rest::middleware::allowed_hosts::AllowedHosts::from_config(config);
+    if !allowed_hosts.is_enforced() && config.allowed_hosts.trim().is_empty() {
+        warn!(
+            host = %config.host,
+            "The Host header of requests is not checked on this bind address; \
+             set HFS_ALLOWED_HOSTS to the names this server is reached by"
+        );
+    }
+    let app = helios_rest::middleware::allowed_hosts::guard(
+        app.merge(helios_observability::metrics::router()),
+        allowed_hosts,
+    )
+    // The FHIR app answers its own panics; this covers the routes merged
+    // around it (web UI, `/metrics`).
+    .layer(axum::middleware::from_fn(
+        helios_observability::panics::catch_panic,
+    ))
+    .layer(axum::middleware::from_fn(
+        helios_observability::middleware::track,
+    ));
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
 
@@ -1682,6 +1703,10 @@ async fn serve(
     if let Some(hook) = shutdown_hook {
         hook().await;
     }
+
+    // The S3 output stores' local scratch holds unuploaded export parts. The
+    // workers that write there have stopped or are about to be dropped.
+    pools.remove_scratch_dirs();
 
     // Flush only once the drain is over. axum awaits the shutdown future above
     // before it stops accepting or winds down a single connection, so a flush
@@ -1781,6 +1806,24 @@ fn ui_absent_routes(app: axum::Router) -> axum::Router {
         .route("/ui/", axum::routing::any(not_found))
 }
 
+/// The pages allowed to show the UI inside a frame, from the value of
+/// `HFS_UI_FRAME_ANCESTORS`: nobody when it is unset or empty, otherwise
+/// `self` and the exact origins it lists. A list with an entry that is
+/// neither is refused as a whole, with a warning, and nobody may frame the UI.
+#[cfg(feature = "ui")]
+fn ui_frame_ancestors(setting: Option<&str>) -> helios_ui::FrameAncestors {
+    match helios_ui::FrameAncestors::parse(setting.unwrap_or_default()) {
+        Ok(policy) => policy,
+        Err(err) => {
+            warn!(
+                error = %err,
+                "HFS_UI_FRAME_ANCESTORS is not a list of origins; no page may frame the UI"
+            );
+            helios_ui::FrameAncestors::none()
+        }
+    }
+}
+
 /// Builds the UI router and merges it onto the FHIR app.
 #[cfg(feature = "ui")]
 fn mount_ui(
@@ -1823,6 +1866,15 @@ fn mount_ui(
         moving_secs: u32::try_from(config.dashboard_refresh_secs).unwrap_or(u32::MAX),
         settled_secs: u32::try_from(config.dashboard_idle_refresh_secs).unwrap_or(u32::MAX),
     });
+    // A tenant purge from the web UI also removes the tenant's SQL-on-FHIR
+    // export jobs and their output, held by the controller the app built.
+    helios_ui::register_tenant_purge_hook(Arc::new(|tenant: &str| {
+        helios_rest::export::purge_tenant_export_jobs(tenant).map_err(|e| e.to_string())
+    }));
+    helios_ui::set_request_timeout(std::time::Duration::from_secs(config.request_timeout));
+    helios_ui::set_frame_ancestors(ui_frame_ancestors(
+        std::env::var("HFS_UI_FRAME_ANCESTORS").ok().as_deref(),
+    ));
     helios_ui::mount_with_body_limit_and_tenant_routing(
         app,
         env!("CARGO_PKG_VERSION"),
@@ -1874,6 +1926,13 @@ async fn init_auth_with_audit(
     tenant_url_routing: bool,
     public_base_url: &str,
 ) -> anyhow::Result<(AuthConfig, Option<Arc<AuthMiddlewareState>>)> {
+    let value_errors = AuthConfig::env_value_errors();
+    if !value_errors.is_empty() {
+        anyhow::bail!(
+            "Invalid auth configuration:\n  - {}",
+            value_errors.join("\n  - ")
+        );
+    }
     let auth_config = AuthConfig::from_env();
 
     if !auth_config.enabled {
@@ -1921,6 +1980,7 @@ async fn init_auth_with_audit(
         issuer = ?auth_config.expected_issuer,
         audience = ?auth_config.expected_audience,
         tenant_claim = %auth_config.tenant_claim,
+        require_tenant_claim = auth_config.require_tenant_claim,
         "Authentication ENABLED"
     );
 
@@ -1953,6 +2013,39 @@ async fn init_auth_with_audit(
     });
 
     Ok((auth_config, Some(auth_state)))
+}
+
+/// Sends every cross-site request the web UI refuses to the audit sink, unless
+/// an audit exclusion rule covers its path and method.
+#[cfg(feature = "ui")]
+fn audit_ui_cross_site_refusals(sink: Arc<dyn AuditSink>) {
+    let config = AuditConfig::from_env();
+    let source_observer = config.source_observer;
+    let exclusions = ExclusionFilter::new(config.exclusions);
+    helios_ui::set_cross_site_refusal_recorder(move |refusal: helios_ui::CrossSiteRefusal| {
+        let sink = Arc::clone(&sink);
+        let source_observer = source_observer.clone();
+        let excluded = exclusions.is_excluded(&refusal.path, &refusal.method);
+        async move {
+            if refusal.suppressed_earlier > 0 {
+                helios_rest::record_suppressed_cross_origin_refusals(
+                    sink.as_ref(),
+                    &source_observer,
+                    refusal.suppressed_earlier,
+                )
+                .await;
+            }
+            if !excluded {
+                helios_rest::record_cross_origin_refusal(
+                    sink.as_ref(),
+                    &source_observer,
+                    &refusal.origin,
+                    refusal.user.as_ref(),
+                )
+                .await;
+            }
+        }
+    });
 }
 
 /// Builds the interactive-login session store when the web UI's IdP client is
@@ -2192,6 +2285,17 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(1);
     }
 
+    let mut env_value_errors = AuditConfig::env_value_errors();
+    env_value_errors.extend(env_values::startup_env_value_errors(|name| {
+        std::env::var(name).ok()
+    }));
+    if !env_value_errors.is_empty() {
+        for error in &env_value_errors {
+            eprintln!("Configuration error: {}", error);
+        }
+        std::process::exit(1);
+    }
+
     let backend_mode = config
         .storage_backend_mode()
         .map_err(|e| anyhow::anyhow!("Invalid storage backend configuration: {}", e))?;
@@ -2216,6 +2320,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize audit subsystem
     let (audit_sink, audit_state) = init_audit(&config, backend_mode).await?;
+    #[cfg(feature = "ui")]
+    audit_ui_cross_site_refusals(Arc::clone(&audit_sink));
 
     // Initialize authentication (with audit bridge if audit is enabled)
     let (auth_config, auth_state) = init_auth_with_audit(
@@ -2390,7 +2496,12 @@ fn spawn_sqlite_wal_maintenance(backend: Arc<SqliteBackend>) {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            if let Err(e) = backend.maintain_wal().await {
+            if let Some(Err(e)) = helios_observability::background::guard(
+                "sqlite_wal_maintenance",
+                backend.maintain_wal(),
+            )
+            .await
+            {
                 tracing::warn!("SQLite WAL maintenance failed; the next pass retries: {e}");
             }
         }
@@ -2429,7 +2540,15 @@ fn spawn_sqlite_search_param_refresh(backend: Arc<SqliteBackend>, config: &Serve
                 Ok(Err(e)) => tracing::warn!(
                     "SearchParameter registry refresh failed; serving the stale cache: {e}"
                 ),
-                Err(e) => tracing::warn!("SearchParameter registry refresh task failed: {e}"),
+                Err(e) => {
+                    if e.is_panic() {
+                        helios_observability::background::record_panic(
+                            "search_param_refresh",
+                            &e.to_string(),
+                        );
+                    }
+                    tracing::warn!("SearchParameter registry refresh task failed: {e}")
+                }
             }
         }
     });
@@ -2449,13 +2568,19 @@ fn spawn_postgres_search_param_refresh(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            match backend.refresh_stored_search_parameters().await {
-                Ok(stored) => {
+            match helios_observability::background::guard(
+                "search_param_refresh",
+                backend.refresh_stored_search_parameters(),
+            )
+            .await
+            {
+                Some(Ok(stored)) => {
                     tracing::debug!(stored, "SearchParameter registry refreshed from storage")
                 }
-                Err(e) => tracing::warn!(
+                Some(Err(e)) => tracing::warn!(
                     "SearchParameter registry refresh failed; serving the stale cache: {e}"
                 ),
+                None => {}
             }
         }
     });
@@ -2551,13 +2676,19 @@ fn spawn_mongodb_search_param_refresh(backend: Arc<MongoBackend>, config: &Serve
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            match backend.refresh_stored_search_parameters().await {
-                Ok(stored) => {
+            match helios_observability::background::guard(
+                "search_param_refresh",
+                backend.refresh_stored_search_parameters(),
+            )
+            .await
+            {
+                Some(Ok(stored)) => {
                     tracing::debug!(stored, "SearchParameter registry refreshed from storage")
                 }
-                Err(e) => tracing::warn!(
+                Some(Err(e)) => tracing::warn!(
                     "SearchParameter registry refresh failed; serving the stale cache: {e}"
                 ),
+                None => {}
             }
         }
     });
@@ -2641,8 +2772,8 @@ fn deferred_index_repair_interval(raw: Option<&str>) -> Option<std::time::Durati
 }
 
 /// Runs `pass` right away and then once per `interval`, for ever: each wait
-/// starts when the previous pass ends, and a pass that fails is logged and
-/// does not end the loop. The first pass is the one that may say the ledger
+/// starts when the previous pass ends, and a pass that fails or panics is
+/// logged and does not end the loop. The first pass is the one that may say the ledger
 /// holds only young chunks ([`log_deferred_index_repair_pass`]).
 #[cfg(feature = "mongodb")]
 async fn run_deferred_index_repair<F, Fut>(
@@ -2660,8 +2791,18 @@ where
     let mut first_pass = true;
     loop {
         let started = std::time::Instant::now();
-        let outcome = pass().await;
-        log_deferred_index_repair_pass(&outcome, first_pass, started.elapsed().as_millis() as u64);
+        let outcome =
+            helios_observability::background::guard("mongodb_deferred_index_repair", async {
+                pass().await
+            })
+            .await;
+        if let Some(outcome) = outcome {
+            log_deferred_index_repair_pass(
+                &outcome,
+                first_pass,
+                started.elapsed().as_millis() as u64,
+            );
+        }
         first_pass = false;
         tokio::time::sleep(interval).await;
     }
@@ -2758,13 +2899,19 @@ fn spawn_s3_search_param_refresh(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            match backend.refresh_stored_search_parameters().await {
-                Ok(stored) => {
+            match helios_observability::background::guard(
+                "search_param_refresh",
+                backend.refresh_stored_search_parameters(),
+            )
+            .await
+            {
+                Some(Ok(stored)) => {
                     tracing::debug!(stored, "SearchParameter registry refreshed from storage")
                 }
-                Err(e) => tracing::warn!(
+                Some(Err(e)) => tracing::warn!(
                     "SearchParameter registry refresh failed; serving the stale cache: {e}"
                 ),
+                None => {}
             }
         }
     });
@@ -2890,7 +3037,7 @@ async fn start_sqlite(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, Some(backend.clone())));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -2924,19 +3071,102 @@ async fn start_sqlite(
     served
 }
 
-/// Constructs an embedded SQLite job store for backends that can't host job
-/// state themselves (MongoDB, S3). Path resolution, in priority order:
+/// Resolves where the embedded SQLite job store lives, in priority order:
 ///
 /// 1. `${HFS_BULK_EXPORT_OUTPUT_DIR}/bulk_export.db` — co-located with local
 ///    output, so single-instance dev / CI runs keep job state next to data.
 /// 2. `${HFS_DATA_DIR}/bulk_export.db` — when explicitly configured.
-/// 3. `${TMPDIR}/hfs-bulk-export-{pid}.db` — last-resort fallback that's
-///    unique per process so parallel HFS instances (e.g. CI smoke jobs running
-///    with `max-parallel`) don't race on a single file. Job state is ephemeral
-///    in this mode — fine for tests; production deployments should configure
-///    one of the persistent options above.
+/// 3. `./data/exports/bulk_export.db` — next to the default local-fs output
+///    directory, so job state survives a restart together with the files it
+///    describes.
+///
+/// The path never depends on the process and is never in the shared temp
+/// directory.
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "mongodb", all(feature = "s3", feature = "elasticsearch"))
+))]
+fn embedded_job_store_path(config: &ServerConfig) -> std::path::PathBuf {
+    const FILE_NAME: &str = "bulk_export.db";
+    if let Some(dir) = &config.bulk_export.output_dir {
+        return std::path::Path::new(dir).join(FILE_NAME);
+    }
+    if let Some(dir) = &config.data_dir {
+        return dir.join(FILE_NAME);
+    }
+    std::path::Path::new("./data/exports").join(FILE_NAME)
+}
+
+/// Creates the job store's parent directory and, on Unix, makes the database
+/// file readable and writable by the server's user only (`0600`).
+///
+/// A missing file is created empty with that mode before SQLite opens it; an
+/// existing file, and any `-wal` / `-shm` companion left next to it, has group
+/// and other access removed. SQLite gives the companions it creates later the
+/// mode of the database file.
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "mongodb", all(feature = "s3", feature = "elasticsearch"))
+))]
+fn prepare_embedded_job_store_file(job_db: &std::path::Path) -> anyhow::Result<()> {
+    if let Some(parent) = job_db.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            anyhow::anyhow!(
+                "create bulk export job DB directory {}: {e}; set \
+                 HFS_BULK_EXPORT_OUTPUT_DIR or HFS_DATA_DIR to a directory the server can write",
+                parent.display()
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(job_db);
+        match created {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => anyhow::bail!(
+                "create bulk export job DB {}: {e}; set HFS_BULK_EXPORT_OUTPUT_DIR or \
+                 HFS_DATA_DIR to a directory the server can write",
+                job_db.display()
+            ),
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = job_db.as_os_str().to_owned();
+            name.push(suffix);
+            let file = std::path::PathBuf::from(name);
+            let Ok(metadata) = std::fs::metadata(&file) else {
+                continue;
+            };
+            if metadata.permissions().mode() & 0o077 != 0 {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).map_err(
+                    |e| {
+                        anyhow::anyhow!(
+                            "restrict bulk export job DB {} to its owner: {e}",
+                            file.display()
+                        )
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Constructs an embedded SQLite job store for backends that can't host job
+/// state themselves (MongoDB, S3), at [`embedded_job_store_path`].
 ///
 /// Isolated from FHIR resource data either way.
+///
+/// The caller keeps the returned backend to fold its WAL back at shutdown with
+/// [`checkpoint_sqlite_wal_at_shutdown`], as the SQLite primary does.
 ///
 /// Only compiled for backends that can't host job state themselves and so need
 /// the sidecar (MongoDB, S3); pure-SQLite/Postgres deployments never call it.
@@ -2944,35 +3174,11 @@ async fn start_sqlite(
     feature = "sqlite",
     any(feature = "mongodb", all(feature = "s3", feature = "elasticsearch"))
 ))]
-fn build_embedded_job_store(config: &ServerConfig) -> anyhow::Result<Arc<dyn BulkExportJobStore>> {
-    let job_db = config
-        .bulk_export
-        .output_dir
-        .clone()
-        .map(|d| format!("{d}/bulk_export.db"))
-        .or_else(|| {
-            config
-                .data_dir
-                .as_ref()
-                .map(|d| format!("{}/bulk_export.db", d.display()))
-        })
-        .unwrap_or_else(|| {
-            let mut path = std::env::temp_dir();
-            path.push(format!("hfs-bulk-export-{}.db", std::process::id()));
-            path.to_string_lossy().into_owned()
-        });
-    if let Some(parent) = std::path::Path::new(&job_db).parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            anyhow::anyhow!(
-                "create bulk export job DB directory {}: {e}",
-                parent.display()
-            )
-        })?;
-    }
+fn build_embedded_job_store(config: &ServerConfig) -> anyhow::Result<Arc<SqliteBackend>> {
+    let job_db = embedded_job_store_path(config);
+    prepare_embedded_job_store_file(&job_db)?;
     let job_backend = SqliteBackend::with_config(
-        &job_db,
+        job_db,
         SqliteBackendConfig {
             fhir_version: config.default_fhir_version,
             data_dir: config.data_dir.clone(),
@@ -2983,9 +3189,70 @@ fn build_embedded_job_store(config: &ServerConfig) -> anyhow::Result<Arc<dyn Bul
     Ok(Arc::new(job_backend))
 }
 
+/// Where an S3 output store buffers its in-flight parts: `name` under the
+/// directory the local-fs store of the same feature would write to, which is
+/// `output_dir` when set and `{data_dir}/{default_subdir}` otherwise.
+#[cfg(any(feature = "s3", test))]
+fn s3_scratch_dir(
+    output_dir: Option<&str>,
+    data_dir: Option<&std::path::Path>,
+    default_subdir: &str,
+    name: &str,
+) -> std::path::PathBuf {
+    let root = match output_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => data_dir
+            .unwrap_or(std::path::Path::new("./data"))
+            .join(default_subdir),
+    };
+    root.join(name)
+}
+
+/// Moves an S3 output store's scratch to `scratch`, a directory with the same
+/// path on every run, after deleting what an earlier run left there. A killed
+/// process cannot clean up after itself, and its unuploaded parts hold
+/// patient data. The store keeps its private temporary directory when
+/// `scratch` is `None` or cannot be prepared.
+///
+/// Either way the directory is handed to the worker pools, which remove it
+/// on a graceful shutdown.
+#[cfg(feature = "s3")]
+fn with_restart_safe_scratch(
+    store: helios_persistence::backends::s3::S3OutputStore,
+    scratch: Option<std::path::PathBuf>,
+) -> helios_persistence::backends::s3::S3OutputStore {
+    use helios_persistence::backends::s3::S3OutputStore;
+
+    let store = match scratch {
+        Some(dir) => match S3OutputStore::reset_scratch_dir(&dir) {
+            Ok(()) => {
+                info!(dir = %dir.display(), "S3 output scratch directory cleared");
+                store.with_scratch_dir(dir)
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    dir = %dir.display(),
+                    "could not prepare the S3 output scratch directory; using a temporary directory instead, which is not cleaned up after a crash"
+                );
+                store
+            }
+        },
+        None => store,
+    };
+    worker_shutdown::pools().own_scratch_dir(store.scratch_dir());
+    store
+}
+
 /// Builds the bulk-export subsystem (output store + file auth + worker pool)
-/// from a caller-supplied job store and resource data provider. Returns `None`
-/// when bulk export is disabled.
+/// from a caller-supplied job store and resource data provider.
+///
+/// With bulk export disabled the bundle is still returned, and its stores are
+/// still registered with the web UI, so a tenant purge deletes the job rows
+/// and output files left from when export was enabled. No worker is spawned,
+/// and the export endpoints keep answering 501 from the configuration flag.
+/// `None` is returned only when export is disabled and the configured output
+/// backend is not compiled into this build.
 ///
 /// The job store is supplied by the caller so it reuses the same backend
 /// instance (and connection pool) that holds the FHIR resources. This means
@@ -3007,9 +3274,6 @@ where
         "Bulk export config: enabled={} output_backend={} requires_access_token={}",
         cfg.enabled, cfg.output_backend, cfg.requires_access_token
     );
-    if !cfg.enabled {
-        return Ok(None);
-    }
 
     // --- Output store ---------------------------------------------------
     let output: Arc<dyn ExportOutputStore> = match cfg.output_backend.as_str() {
@@ -3064,16 +3328,35 @@ where
                         force_path_style,
                     },
                 ));
-                Arc::new(S3OutputStore::new(
+                let store = S3OutputStore::new(
                     client,
                     bucket,
                     config.base_url.clone(),
                     AccessTokenMode::parse(&cfg.requires_access_token),
                     std::time::Duration::from_secs(cfg.file_url_ttl_secs),
-                ))
+                );
+                // A server with export disabled builds this store only for
+                // the tenant purge (#3184). It runs no worker, so it must not
+                // clear a scratch directory another process may be writing.
+                let scratch = (cfg.enabled && !cfg.disable_local_worker).then(|| {
+                    s3_scratch_dir(
+                        cfg.output_dir.as_deref(),
+                        config.data_dir.as_deref(),
+                        "exports",
+                        "export-s3-scratch",
+                    )
+                });
+                Arc::new(with_restart_safe_scratch(store, scratch))
             }
             #[cfg(not(feature = "s3"))]
             {
+                if !cfg.enabled {
+                    warn!(
+                        "Bulk export is disabled and its s3 output backend is not compiled in: \
+                         a tenant purge will not delete bulk-export job rows or output files"
+                    );
+                    return Ok(None);
+                }
                 anyhow::bail!(
                     "HFS_BULK_EXPORT_OUTPUT_BACKEND=s3 requires the 's3' feature. \
                      Build with: cargo build -p helios-hfs --features s3"
@@ -3083,7 +3366,9 @@ where
         other => anyhow::bail!("invalid HFS_BULK_EXPORT_OUTPUT_BACKEND '{other}'"),
     };
 
-    spawn_export_workers(jobs.clone(), data, output.clone(), &cfg);
+    if cfg.enabled {
+        spawn_export_workers(jobs.clone(), data, output.clone(), &cfg);
+    }
     // A tenant purge from the web UI deletes this store's files too (#2279),
     // and this store's job rows, which may sit outside the primary.
     #[cfg(feature = "ui")]
@@ -3125,8 +3410,9 @@ fn wire_reindex(
 /// Builds the deferred bulk-submit hook using the existing submit-worker
 /// concurrency as the per-process automatic reindex limit, plus where to clear
 /// the persisted "this manifest still owes a rebuild" marker when a generation
-/// finishes (#1125). Without a ledger (`None`) nothing is recorded and a
-/// restart cannot resume, as before.
+/// finishes (#1125). Without a ledger (`None`) the marker is never cleared:
+/// that is for tests only, and every startup path goes through
+/// [`automatic_reindex_hook_with_ledger`], which requires one (#3271).
 ///
 /// Split into this function and [`automatic_reindex_hook_with_ledger`] so a
 /// test can read the concrete `ReindexOnFinish`'s `batch_bytes()` (#1499)
@@ -3165,6 +3451,12 @@ fn build_automatic_reindex_hook(
 /// `Arc<dyn DeferredReindexHook>`, the shape every wiring site outside tests
 /// needs. See that function's doc comment for what it configures and why the
 /// two are split (#1499).
+///
+/// `ledger` is the deployment's bulk-submit job store, and is not optional:
+/// a startup path that records the "rebuild owed" marker but hands the hook
+/// nothing to clear it with re-runs every completed rebuild on every restart
+/// (#3271). A store that keeps no marker (S3) is still passed; clearing is a
+/// no-op there.
 #[cfg(any(
     feature = "sqlite",
     feature = "postgres",
@@ -3174,9 +3466,9 @@ fn build_automatic_reindex_hook(
 fn automatic_reindex_hook_with_ledger(
     op: Arc<ReindexOperation>,
     config: &ServerConfig,
-    ledger: Option<Arc<dyn helios_persistence::search::DeferredReindexLedger>>,
+    ledger: Arc<dyn helios_persistence::search::DeferredReindexLedger>,
 ) -> Arc<dyn helios_persistence::core::DeferredReindexHook> {
-    Arc::new(build_automatic_reindex_hook(op, config, ledger))
+    Arc::new(build_automatic_reindex_hook(op, config, Some(ledger)))
 }
 
 /// Ops bundle for a backend that indexes itself — the standalone deployments
@@ -3318,20 +3610,23 @@ fn spawn_export_workers<Dp>(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            match cleanup_jobs
-                .list_expired_exports(chrono::Utc::now(), output_ttl, 100)
-                .await
-            {
-                Ok(expired) => {
-                    for job in expired {
-                        let _ = cleanup_output
-                            .delete_job_outputs(&job.tenant, &job.job_id)
-                            .await;
-                        let _ = cleanup_jobs.delete_export(&job.tenant, &job.job_id).await;
+            helios_observability::background::guard("bulk_export_cleanup", async {
+                match cleanup_jobs
+                    .list_expired_exports(chrono::Utc::now(), output_ttl, 100)
+                    .await
+                {
+                    Ok(expired) => {
+                        for job in expired {
+                            let _ = cleanup_output
+                                .delete_job_outputs(&job.tenant, &job.job_id)
+                                .await;
+                            let _ = cleanup_jobs.delete_export(&job.tenant, &job.job_id).await;
+                        }
                     }
+                    Err(e) => tracing::error!("export cleanup scan failed: {e}"),
                 }
-                Err(e) => tracing::error!("export cleanup scan failed: {e}"),
-            }
+            })
+            .await;
         }
     });
     info!(
@@ -3526,13 +3821,22 @@ async fn build_bulk_submit(
                         force_path_style,
                     },
                 ));
-                Arc::new(S3OutputStore::new(
+                let store = S3OutputStore::new(
                     client,
                     bucket,
                     config.base_url.clone(),
                     AccessTokenMode::parse(&cfg.requires_access_token),
                     std::time::Duration::from_secs(cfg.file_url_ttl_secs),
-                ))
+                );
+                let scratch = (!cfg.disable_local_worker).then(|| {
+                    s3_scratch_dir(
+                        cfg.output_dir.as_deref(),
+                        config.data_dir.as_deref(),
+                        "submit",
+                        "submit-s3-scratch",
+                    )
+                });
+                Arc::new(with_restart_safe_scratch(store, scratch))
             }
             #[cfg(not(feature = "s3"))]
             {
@@ -3570,6 +3874,11 @@ async fn build_bulk_submit(
             "$bulk-submit fetches from any public origin a submitter names; list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS to confine it"
         );
     }
+    if trusted_providers.names_are_resolved_by_a_proxy() {
+        tracing::warn!(
+            "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: $bulk-submit requests go through that proxy, which resolves the host names. A name that resolves here to any loopback, private or link-local address is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS or have the proxy refuse internal destinations"
+        );
+    }
     // Which tenants may have HFS present its outbound identity at which
     // provider (HFS_BULK_SUBMIT_PROVIDER_TENANTS); empty maps none.
     let provider_tenants =
@@ -3581,9 +3890,12 @@ async fn build_bulk_submit(
                 "HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY are set but HFS_BULK_SUBMIT_PROVIDER_TENANTS maps no Data Provider to a tenant: every $bulk-submit kick-off that names an oauthMetadataUrl is refused with 403 until it does (origin=tenant1|tenant2, comma-separated)"
             );
         }
-        if !AuthConfig::from_env().enabled {
+        let auth_enabled = AuthConfig::from_env().enabled;
+        cfg.check_outbound_oauth_auth(auth_enabled)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if !auth_enabled {
             tracing::warn!(
-                "authentication is disabled and $bulk-submit outbound OAuth is configured: any caller can kick off a submission for a tenant mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's providers with its client identity"
+                "HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH is set: authentication is disabled and $bulk-submit outbound OAuth is configured, so any caller can kick off a submission for a tenant mapped in HFS_BULK_SUBMIT_PROVIDER_TENANTS and have HFS fetch from that tenant's providers with its client identity (local development and CI only)"
             );
         }
     } else if !provider_tenants.is_empty() {
@@ -3591,8 +3903,20 @@ async fn build_bulk_submit(
             "HFS_BULK_SUBMIT_PROVIDER_TENANTS has no effect: outbound OAuth is not configured (HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY)"
         );
     }
+    // Which submitter Identifiers each client may use (#2701).
+    let submitters = helios_rest::bulk_submit_submitters::SubmitterClients::parse(&cfg.submitters)
+        .map_err(|e| anyhow::anyhow!("HFS_BULK_SUBMIT_SUBMITTERS is invalid: {e}"))?;
+    match (AuthConfig::from_env().enabled, submitters.is_empty()) {
+        (true, true) => tracing::warn!(
+            "$bulk-submit submitter Identifiers are not bound to clients: any client holding system/bulk-submit can name another Data Provider's submitter and claim its submissionId first; map each client (token sub) to its submitters in HFS_BULK_SUBMIT_SUBMITTERS (client=system|value, comma-separated)"
+        ),
+        (false, false) => tracing::warn!(
+            "HFS_BULK_SUBMIT_SUBMITTERS has no effect: authentication is disabled, so there is no client to bind a submitter to"
+        ),
+        _ => {}
+    }
     #[cfg(feature = "ui")]
-    helios_ui::set_bulk_submit_trusted_providers(&cfg.trusted_providers);
+    helios_ui::set_bulk_submit_trusted_providers(trusted_providers.origins());
     let token_provider: Option<Arc<dyn helios_persistence::core::FileTokenProvider>> = match (
         cfg.client_id.as_deref(),
         cfg.private_key.as_deref(),
@@ -3630,9 +3954,14 @@ async fn build_bulk_submit(
         .with_read_timeout(std::time::Duration::from_secs(cfg.fetch_read_timeout_secs))
         .with_decryption_keys(decryption_keys)
         .with_body_limits(cfg.max_manifest_bytes, cfg.max_encrypted_file_bytes)
+        .with_encrypted_memory_budget(cfg.effective_encrypted_memory_budget_bytes())
         .with_encrypted_file_fetch_timeout(std::time::Duration::from_secs(
             cfg.encrypted_file_fetch_timeout_secs,
         ))
+        .with_min_stream_rate(
+            cfg.min_stream_bytes_per_sec,
+            std::time::Duration::from_secs(cfg.min_stream_window_secs),
+        )
         .with_trusted_providers(trusted_providers),
     );
 
@@ -3713,7 +4042,9 @@ fn spawn_submit_workers(
     }
     let batch_size = cfg.batch_size;
     let manifest_fetch_timeout = std::time::Duration::from_secs(cfg.manifest_fetch_timeout_secs);
+    let sizing_timeout = std::time::Duration::from_secs(cfg.sizing_timeout_secs);
     let max_attempts = cfg.max_attempts;
+    let failed_fetch_budget = std::time::Duration::from_secs(cfg.failed_fetch_budget_secs);
     let max_line_bytes = cfg.max_line_bytes;
     // Batches of one file written concurrently; the engine caps it (SQLite
     // keeps one, PostgreSQL half its pool), and the stream driver keeps the
@@ -3799,7 +4130,9 @@ fn spawn_submit_workers(
                     .with_file_concurrency(file_concurrency)
                     .with_batch_size(batch_size)
                     .with_manifest_fetch_timeout(manifest_fetch_timeout)
+                    .with_sizing_timeout(sizing_timeout)
                     .with_max_attempts(max_attempts)
+                    .with_failed_fetch_budget(failed_fetch_budget)
                     .with_batch_writers(batch_writers)
                     .with_max_line_bytes(max_line_bytes)
                     .with_skip_unchanged(skip_unchanged)
@@ -3838,15 +4171,20 @@ fn spawn_submit_workers(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            let report = helios_persistence::core::bulk_submit_worker::sweep_expired_submissions(
-                cleanup_jobs.as_ref(),
-                cleanup_output.as_ref(),
-                chrono::Utc::now(),
-                output_ttl,
-                100,
+            let report = helios_observability::background::guard(
+                "bulk_submit_cleanup",
+                helios_persistence::core::bulk_submit_worker::sweep_expired_submissions(
+                    cleanup_jobs.as_ref(),
+                    cleanup_output.as_ref(),
+                    chrono::Utc::now(),
+                    output_ttl,
+                    100,
+                ),
             )
             .await;
-            tracing::debug!(?report, "submit cleanup pass finished");
+            if let Some(report) = report {
+                tracing::debug!(?report, "submit cleanup pass finished");
+            }
         }
     });
 
@@ -4045,7 +4383,7 @@ async fn start_sqlite_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, Some(sqlite.clone())));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, sqlite.clone()));
     // Bulk ingestion runs on the SQLite primary's engine, but wrapped so that
     // finished manifests sync their resources into Elasticsearch — the raw
     // primary skips local indexing when search is offloaded, and without the
@@ -4194,7 +4532,7 @@ async fn start_postgres(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, backend.clone()));
     let submit_bundle = build_bulk_submit(
         &config,
         backend.clone(),
@@ -4419,7 +4757,7 @@ async fn start_postgres_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, pg.clone()));
     // Wrapped like sqlite-es: finished manifests sync their ingested
     // resources into Elasticsearch, which the raw primary never does (#882),
     // unless fast-load's post-manifest reindex covers it (#903); rollbacks are
@@ -4481,6 +4819,7 @@ async fn start_postgres_elasticsearch(
 
 /// Starts the server with MongoDB + Elasticsearch composite backend.
 #[cfg(all(feature = "mongodb", feature = "elasticsearch"))]
+#[cfg_attr(not(feature = "sqlite"), allow(clippy::let_and_return))]
 async fn start_mongodb_elasticsearch(
     config: ServerConfig,
     auth_config: AuthConfig,
@@ -4638,14 +4977,15 @@ async fn start_mongodb_elasticsearch(
     let ui_bulk_provider: Option<Arc<dyn BulkProviderStore>> = Some(mongo.clone());
 
     // MongoDB primary; embedded SQLite sidecar for bulk-export job state.
+    #[cfg(feature = "sqlite")]
+    let export_sidecar = build_embedded_job_store(&config)?;
     let export_bundle = {
         #[cfg(feature = "sqlite")]
         {
-            let jobs = build_embedded_job_store(&config)?;
             // The worker searches through `composite` (not the bare `mongo`
             // primary) so a `_typeFilter` runs against Elasticsearch, the
             // index that actually serves search in this deployment.
-            build_bulk_export(&config, composite.clone(), jobs).await?
+            build_bulk_export(&config, composite.clone(), export_sidecar.clone()).await?
         }
         #[cfg(not(feature = "sqlite"))]
         {
@@ -4665,7 +5005,7 @@ async fn start_mongodb_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, mongo.clone()));
     // Bulk submit runs against the MongoDB primary, which hosts its own job
     // state, but wrapped like sqlite-es and pg-es so finished manifests sync
     // their resources into Elasticsearch (#882). The comment this replaces said
@@ -4704,7 +5044,7 @@ async fn start_mongodb_elasticsearch(
     );
     // The UI's tenant-maintenance path goes through the composite (not the
     // bare primary) so a purge also clears the offloaded search documents.
-    serve(
+    let served = serve(
         app,
         &config,
         serve_audit_state,
@@ -4714,7 +5054,10 @@ async fn start_mongodb_elasticsearch(
         Some(observability.observers.clone() as Arc<dyn WriteObserver>),
         Some(composite_shutdown_hook(composite.clone())),
     )
-    .await
+    .await;
+    #[cfg(feature = "sqlite")]
+    checkpoint_sqlite_wal_at_shutdown(&export_sidecar).await;
+    served
 }
 
 /// Fallback when mongodb+elasticsearch features are not both enabled.
@@ -4894,6 +5237,7 @@ async fn start_s3(
 
 /// Starts the server with S3 + Elasticsearch composite backend.
 #[cfg(all(feature = "s3", feature = "elasticsearch"))]
+#[cfg_attr(not(feature = "sqlite"), allow(clippy::let_and_return))]
 async fn start_s3_elasticsearch(
     config: ServerConfig,
     auth_config: AuthConfig,
@@ -5119,14 +5463,15 @@ async fn start_s3_elasticsearch(
     // S3 primary; embedded SQLite sidecar for bulk-export job state. A single
     // builder call covers both the bulk-enabled and bulk-disabled cases, so
     // `ops` and `settings_store` are each consumed exactly once.
+    #[cfg(feature = "sqlite")]
+    let export_sidecar = build_embedded_job_store(&config)?;
     let bulk_export = {
         #[cfg(feature = "sqlite")]
         {
-            let jobs = build_embedded_job_store(&config)?;
             // The worker searches through `composite` (not the bare `s3`
             // primary) so a `_typeFilter` runs against Elasticsearch, the
             // only search index in this deployment.
-            build_bulk_export(&config, composite.clone(), jobs).await?
+            build_bulk_export(&config, composite.clone(), export_sidecar.clone()).await?
         }
         #[cfg(not(feature = "sqlite"))]
         {
@@ -5145,7 +5490,7 @@ async fn start_s3_elasticsearch(
     let reindex_hook = ops
         .reindex
         .clone()
-        .map(|op| automatic_reindex_hook_with_ledger(op, &config, None));
+        .map(|op| automatic_reindex_hook_with_ledger(op, &config, s3.clone()));
     let bulk_submit = if s3.supports_bulk_submit_worker() {
         let submit_jobs = composite_submit_jobs(
             s3.clone(),
@@ -5183,7 +5528,7 @@ async fn start_s3_elasticsearch(
     );
     // The UI's tenant-maintenance path goes through the composite (not the bare
     // primary) so a purge also clears the offloaded search documents.
-    serve(
+    let served = serve(
         app,
         &config,
         serve_audit_state,
@@ -5193,7 +5538,10 @@ async fn start_s3_elasticsearch(
         Some(observability.observers.clone() as Arc<dyn WriteObserver>),
         Some(composite_shutdown_hook(composite.clone())),
     )
-    .await
+    .await;
+    #[cfg(feature = "sqlite")]
+    checkpoint_sqlite_wal_at_shutdown(&export_sidecar).await;
+    served
 }
 
 /// Fallback when s3+elasticsearch features are not both enabled.
@@ -5223,6 +5571,42 @@ mod tests {
     use super::*;
     use helios_audit::AuditConfig;
     use helios_rest::ServerConfig;
+
+    #[test]
+    fn s3_scratch_dir_sits_under_the_local_fs_output_root() {
+        use std::path::{Path, PathBuf};
+
+        assert_eq!(
+            s3_scratch_dir(
+                Some("/data/bulk-export"),
+                Some(Path::new("/app/data")),
+                "exports",
+                "export-s3-scratch"
+            ),
+            PathBuf::from("/data/bulk-export").join("export-s3-scratch")
+        );
+        assert_eq!(
+            s3_scratch_dir(
+                Some("  "),
+                Some(Path::new("/app/data")),
+                "submit",
+                "submit-s3-scratch"
+            ),
+            Path::new("/app/data")
+                .join("submit")
+                .join("submit-s3-scratch")
+        );
+        assert_eq!(
+            s3_scratch_dir(None, None, "exports", "export-s3-scratch"),
+            Path::new("./data")
+                .join("exports")
+                .join("export-s3-scratch")
+        );
+        assert_ne!(
+            s3_scratch_dir(Some("/shared"), None, "exports", "export-s3-scratch"),
+            s3_scratch_dir(Some("/shared"), None, "submit", "submit-s3-scratch")
+        );
+    }
 
     #[test]
     fn redact_urls_drops_credentials_and_keeps_hosts() {
@@ -6514,6 +6898,36 @@ mod tests {
                 "{logged:?}"
             );
         }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_pass_that_panics_does_not_end_the_loop() {
+            let interval = Duration::from_secs(30);
+            let passes = Arc::new(Mutex::new(0_u32));
+            let task = tokio::spawn(run_deferred_index_repair(interval, {
+                let passes = passes.clone();
+                move || {
+                    let passes = passes.clone();
+                    async move {
+                        let pass = {
+                            let mut passes = passes.lock().unwrap();
+                            *passes += 1;
+                            *passes
+                        };
+                        assert!(pass != 2, "the second pass panics");
+                        Ok::<_, StorageError>(DeferredIndexRepairReport::default())
+                    }
+                }
+            }));
+
+            for _ in 0..3 {
+                settle().await;
+                tokio::time::advance(interval).await;
+            }
+            settle().await;
+            assert!(!task.is_finished(), "the loop outlives a panicking pass");
+            assert_eq!(*passes.lock().unwrap(), 4, "passes after the panic");
+            task.abort();
+        }
     }
 
     #[cfg(feature = "mongodb")]
@@ -6823,6 +7237,18 @@ mod tests {
         assert_eq!(postgres_reindex_selection(&config, 8).2, 1);
         config.storage_backend = "invalid".to_string();
         assert_eq!(postgres_reindex_selection(&config, 8).2, 1);
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_frame_ancestors_lets_nobody_frame_the_ui_unless_an_origin_is_listed() {
+        assert!(ui_frame_ancestors(None).is_none());
+        assert!(ui_frame_ancestors(Some("")).is_none());
+        assert_eq!(
+            ui_frame_ancestors(Some("self, https://portal.example.org")).content_security_policy(),
+            "frame-ancestors 'self' https://portal.example.org"
+        );
+        assert!(ui_frame_ancestors(Some("self, *")).is_none());
     }
 
     #[cfg(feature = "ui")]
@@ -7141,6 +7567,229 @@ mod tests {
                  (#1161); nothing recorded means composite_submit_jobs handed the worker \
                  the raw primary"
             );
+        }
+    }
+
+    // ── Tenant purge with bulk export disabled (#3184) ──────────
+
+    #[cfg(feature = "sqlite")]
+    mod disabled_export_purge_3184 {
+        use super::*;
+        use helios_persistence::core::{BulkExportStorage, ExportRequest, StartExportInput};
+        use helios_persistence::tenant::{TenantId, TenantPermissions};
+        use tower::ServiceExt;
+
+        /// With `HFS_BULK_EXPORT_ENABLED=false` the bundle still carries the
+        /// job store and the output store, so a tenant purge deletes the job
+        /// rows of a store that is not the primary (the sidecar of a MongoDB
+        /// or S3 primary) and the files written while export was enabled.
+        #[tokio::test]
+        async fn a_purge_empties_the_job_store_and_output_while_export_is_disabled() {
+            let root = std::env::temp_dir().join(format!(
+                "hfs-3184-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .subsec_nanos()
+            ));
+            let job_dir = root.join("acme").join("job-1");
+            std::fs::create_dir_all(&job_dir).unwrap();
+            std::fs::write(job_dir.join("output-Patient-0-1.ndjson"), "{}\n").unwrap();
+
+            let mut config = ServerConfig::for_testing();
+            config.seed_conformance = false;
+            config.bulk_export.enabled = false;
+            config.bulk_export.output_dir = Some(root.to_string_lossy().into_owned());
+
+            let primary = Arc::new(SqliteBackend::in_memory().unwrap());
+            primary.init_schema().unwrap();
+            let sidecar = Arc::new(SqliteBackend::in_memory().unwrap());
+            sidecar.init_schema().unwrap();
+
+            let acme = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+            let job = sidecar
+                .start_export(
+                    &acme,
+                    StartExportInput {
+                        request: ExportRequest::system(),
+                        transaction_time: chrono::Utc::now(),
+                        request_url: "http://localhost:8080/$export".to_string(),
+                        owner_subject: None,
+                        fhir_version: config.default_fhir_version,
+                    },
+                )
+                .await
+                .unwrap();
+
+            let bundle = build_bulk_export(
+                &config,
+                primary.clone(),
+                sidecar.clone() as Arc<dyn BulkExportJobStore>,
+            )
+            .await
+            .unwrap()
+            .expect("a disabled export still hands the purge its stores");
+
+            let state = helios_rest::AppState::new(primary, config).with_bulk_export(
+                bundle.jobs,
+                bundle.output,
+                bundle.file_auth,
+            );
+            let response = helios_rest::routing::admin_tenants::routes(state)
+                .oneshot(
+                    axum::http::Request::delete("/admin/tenants/acme?purge=true")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert!(
+                sidecar.get_export_status(&acme, &job).await.is_err(),
+                "the job store still holds the purged tenant's export job"
+            );
+            let files_left = root.join("acme").exists();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(
+                !files_left,
+                "the purged tenant's export files are still on disk"
+            );
+        }
+    }
+
+    #[cfg(all(
+        feature = "sqlite",
+        any(feature = "mongodb", all(feature = "s3", feature = "elasticsearch"))
+    ))]
+    mod embedded_job_store {
+        use super::*;
+        use std::path::{Path, PathBuf};
+
+        fn scratch_dir(label: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "hfs_job_store_{label}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn config_with_output_dir(dir: &Path) -> ServerConfig {
+            let mut config = ServerConfig::default();
+            config.bulk_export.output_dir = Some(dir.to_string_lossy().into_owned());
+            config
+        }
+
+        #[test]
+        fn path_defaults_next_to_the_local_output_and_not_in_the_temp_dir() {
+            let path = embedded_job_store_path(&ServerConfig::default());
+            assert_eq!(path, Path::new("./data/exports").join("bulk_export.db"));
+            assert!(!path.starts_with(std::env::temp_dir()), "{path:?}");
+        }
+
+        #[test]
+        fn path_prefers_the_output_dir_then_the_data_dir() {
+            let mut config = ServerConfig {
+                data_dir: Some(PathBuf::from("/srv/hfs")),
+                ..Default::default()
+            };
+            assert_eq!(
+                embedded_job_store_path(&config),
+                Path::new("/srv/hfs").join("bulk_export.db")
+            );
+
+            config.bulk_export.output_dir = Some("/srv/exports".to_string());
+            assert_eq!(
+                embedded_job_store_path(&config),
+                Path::new("/srv/exports").join("bulk_export.db")
+            );
+        }
+
+        #[test]
+        fn prepare_creates_the_missing_parent_directory() {
+            let root = scratch_dir("parent");
+            let job_db = root.join("nested").join("exports").join("bulk_export.db");
+
+            prepare_embedded_job_store_file(&job_db).unwrap();
+
+            assert!(job_db.parent().unwrap().is_dir());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn job_store_opens_in_the_configured_directory_and_reopens_there() {
+            let root = scratch_dir("open");
+            let config = config_with_output_dir(&root);
+
+            drop(build_embedded_job_store(&config).unwrap());
+            assert!(root.join("bulk_export.db").is_file());
+            drop(build_embedded_job_store(&config).unwrap());
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn prepare_creates_the_database_file_owner_only() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = scratch_dir("create");
+            let job_db = root.join("bulk_export.db");
+
+            prepare_embedded_job_store_file(&job_db).unwrap();
+
+            let mode = std::fs::metadata(&job_db).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn prepare_tightens_an_existing_database_and_its_companions() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = scratch_dir("tighten");
+            let job_db = root.join("bulk_export.db");
+            let files = [
+                job_db.clone(),
+                root.join("bulk_export.db-wal"),
+                root.join("bulk_export.db-shm"),
+            ];
+            for file in &files {
+                std::fs::write(file, b"").unwrap();
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+
+            prepare_embedded_job_store_file(&job_db).unwrap();
+
+            for file in &files {
+                let mode = std::fs::metadata(file).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{}: {mode:o}", file.display());
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn job_store_files_stay_owner_only_once_sqlite_has_written_them() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = scratch_dir("sqlite");
+            let store = build_embedded_job_store(&config_with_output_dir(&root)).unwrap();
+
+            for entry in std::fs::read_dir(&root).unwrap() {
+                let entry = entry.unwrap();
+                let mode = entry.metadata().unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0, "{:?}: {mode:o}", entry.file_name());
+            }
+            drop(store);
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }

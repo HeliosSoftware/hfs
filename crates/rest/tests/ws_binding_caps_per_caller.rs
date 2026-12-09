@@ -18,7 +18,7 @@ use axum::response::Response;
 use axum_test::TestServer;
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
-use helios_auth::Principal;
+use helios_auth::{Principal, ScopeSet};
 use helios_fhir::FhirVersion;
 use helios_persistence::backends::sqlite::SqliteBackend;
 use helios_persistence::tenant::TenantId;
@@ -55,6 +55,7 @@ async fn authenticate(mut request: Request, next: Next) -> Response {
         request.extensions_mut().insert(Principal {
             subject,
             issuer: "https://issuer.example".to_string(),
+            scopes: ScopeSet::parse("user/Subscription.r user/Encounter.rs"),
             expires_at: Utc::now() + chrono::Duration::minutes(5),
             ..Default::default()
         });

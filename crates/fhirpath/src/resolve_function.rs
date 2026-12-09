@@ -15,8 +15,12 @@
 //! resolved, a *typed stub* object `{ resourceType: Type }` is returned so that
 //! type filters such as `resolve() is Observation` still behave correctly. Bare or
 //! fragment references that cannot be resolved produce [`EvaluationResult::Empty`].
+//!
+//! A reference of any other shape (a URL whose tail is not `Type/id`, such as a
+//! non-FHIR URL or most canonical URLs) is never matched against the pool and
+//! produces [`EvaluationResult::Empty`].
 
-use crate::evaluator::EvaluationContext;
+use crate::evaluator::{EvaluationContext, RecordIdentity};
 use helios_fhirpath_support::{
     EvaluationError, EvaluationResult, IntoEvaluationResult, TypeInfoResult,
 };
@@ -33,7 +37,7 @@ pub fn resolve_function(
 ) -> Result<EvaluationResult, EvaluationError> {
     // Build the candidate pool once and reuse it for every reference being resolved.
     let candidates = build_candidate_pool(context);
-    let root = context.resolution_root.as_ref();
+    let root = context.resolution_root();
 
     match invocation_base {
         EvaluationResult::Empty => Ok(EvaluationResult::Empty),
@@ -71,9 +75,6 @@ struct Candidate {
     container: Option<RecordIdentity>,
     value: EvaluationResult,
 }
-
-/// The `(resourceType, id)` of a top-level record.
-type RecordIdentity = (Option<String>, Option<String>);
 
 /// Flattens the context resources and their `contained` children into a pool of
 /// candidates that can be matched against a reference.
@@ -185,9 +186,9 @@ enum ParsedReference {
     Fragment(String),
     /// `ResourceType/id` (relative) or an absolute URL whose tail is `Type/id`.
     Typed { resource_type: String, id: String },
-    /// Anything else we can't classify (e.g. a `urn:uuid:` with no type) — best-effort
-    /// match by trailing id only.
-    Other(String),
+    /// Anything else (a URL whose tail is not `Type/id`, `Type/` with an empty id).
+    /// It names no local resource and never resolves.
+    Other,
 }
 
 impl ParsedReference {
@@ -214,7 +215,7 @@ impl ParsedReference {
             return ParsedReference::Fragment(reference.to_string());
         }
 
-        ParsedReference::Other(reference.to_string())
+        ParsedReference::Other
     }
 
     /// The resource type implied by this reference, if any (used for the typed stub).
@@ -230,9 +231,11 @@ impl ParsedReference {
     /// A `#id` (or bare id) matches a resource contained in the record under
     /// evaluation (`root`), never one contained in another record of a pooled
     /// scope; without a root (a single-resource context) any contained one. A
-    /// `Type/id`, and the best-effort trailing-id match, only match top-level
-    /// resources: a contained resource is addressed by `#id`, so another
-    /// record's contained resource must not stand in for a real one.
+    /// `Type/id` only matches a top-level resource of that type and id: a
+    /// contained resource is addressed by `#id`, so another record's contained
+    /// resource must not stand in for a real one. A reference of any other
+    /// shape matches nothing; in particular its last path segment is not
+    /// compared with the `id` of resources of arbitrary type.
     fn find<'a>(
         &self,
         candidates: &'a [Candidate],
@@ -255,14 +258,7 @@ impl ParsedReference {
                         && c.id.as_deref() == Some(id.as_str())
                 })
                 .map(|c| &c.value),
-            ParsedReference::Other(reference) => {
-                // Best-effort: match a candidate whose id is the trailing segment.
-                let tail = reference.rsplit('/').next().unwrap_or(reference);
-                candidates
-                    .iter()
-                    .find(|c| !c.is_contained && c.id.as_deref() == Some(tail))
-                    .map(|c| &c.value)
-            }
+            ParsedReference::Other => None,
         }
     }
 }
@@ -456,6 +452,70 @@ mod tests {
         let candidates: Vec<Candidate> = Vec::new();
         let resolved = resolve_one(&reference("nope"), &candidates);
         assert!(matches!(resolved, EvaluationResult::Empty));
+    }
+
+    #[test]
+    fn untyped_reference_does_not_resolve_by_trailing_id() {
+        let organization = obj(&[
+            ("resourceType", string("Organization")),
+            ("id", string("abc")),
+        ]);
+        let candidates = pool(&[organization]);
+        for untyped in [
+            "https://elsewhere.example/records/abc",
+            "http://loinc.org/vs/abc",
+            "records/abc",
+            "abc/",
+            "Organization/",
+            "/abc",
+        ] {
+            let resolved = resolve_one(&reference(untyped), &candidates);
+            assert!(
+                matches!(resolved, EvaluationResult::Empty),
+                "{untyped} resolved to {resolved:?}"
+            );
+            let resolved = resolve_one(&string(untyped), &candidates);
+            assert!(
+                matches!(resolved, EvaluationResult::Empty),
+                "{untyped} (string) resolved to {resolved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn untyped_reference_does_not_resolve_in_a_single_record_pool_with_root() {
+        let organization = obj(&[
+            ("resourceType", string("Organization")),
+            ("id", string("abc")),
+        ]);
+        let candidates = pool(&[organization]);
+        let root = (Some("Organization".to_string()), Some("abc".to_string()));
+        let resolved = resolve_one_in(
+            &reference("https://elsewhere.example/records/abc"),
+            &candidates,
+            Some(&root),
+        );
+        assert!(matches!(resolved, EvaluationResult::Empty));
+    }
+
+    #[test]
+    fn typed_reference_still_resolves_next_to_a_same_id_resource_of_another_type() {
+        let organization = obj(&[
+            ("resourceType", string("Organization")),
+            ("id", string("abc")),
+        ]);
+        let patient = obj(&[("resourceType", string("Patient")), ("id", string("abc"))]);
+        let candidates = pool(&[organization, patient]);
+        let resolved = resolve_one(&reference("Patient/abc"), &candidates);
+        match resolved {
+            EvaluationResult::Object { map, .. } => {
+                assert_eq!(
+                    string_field(&map, "resourceType").as_deref(),
+                    Some("Patient")
+                );
+            }
+            other => panic!("expected Patient object, got {other:?}"),
+        }
     }
 
     #[test]

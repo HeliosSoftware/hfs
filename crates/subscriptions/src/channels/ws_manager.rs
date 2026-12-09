@@ -18,9 +18,17 @@
 //! has at most [`MAX_CLIENTS_PER_REQUESTER`] clients bound to a subscription,
 //! so it cannot take the places other requesters bind to, and a subscription
 //! has at most [`MAX_CLIENTS_PER_SUBSCRIPTION`] bound clients in all.
+//!
+//! The serialized notifications held for clients, across every tenant and
+//! subscription, are bounded in bytes ([`DEFAULT_MAX_QUEUED_BYTES`] unless
+//! configured). Each notification counts once from the moment it is queued
+//! until the last client lets go of it. A notification that does not fit is
+//! not queued: the clients with the longest backlog are dropped so their
+//! notifications are released, and so are the clients of the subscription
+//! that missed it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -42,9 +50,33 @@ pub const MAX_CLIENTS_PER_REQUESTER: usize = 16;
 /// requesters.
 pub const MAX_CLIENTS_PER_SUBSCRIPTION: usize = 256;
 
+/// Bytes of serialized notifications the clients of one process may hold
+/// between them when no other budget is configured.
+pub const DEFAULT_MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
+
 /// One serialized notification bundle (JSON text). Cloning it shares the
 /// bytes.
 pub type WsPayload = Bytes;
+
+/// The bytes of one notification, counted against the manager's budget until
+/// the last handle to them is dropped.
+struct QueuedPayload {
+    json: Vec<u8>,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl AsRef<[u8]> for QueuedPayload {
+    fn as_ref(&self) -> &[u8] {
+        &self.json
+    }
+}
+
+impl Drop for QueuedPayload {
+    fn drop(&mut self) {
+        self.queued_bytes
+            .fetch_sub(self.json.len(), Ordering::AcqRel);
+    }
+}
 
 /// Sender half given to a connected WebSocket client.
 pub type WsClientSender = mpsc::Sender<WsPayload>;
@@ -79,6 +111,11 @@ impl WsClientReceiver {
     }
 }
 
+/// Notifications waiting in a client's queue.
+fn backlog(sender: &WsClientSender) -> usize {
+    sender.max_capacity() - sender.capacity()
+}
+
 /// One bound client of a subscription.
 struct BoundClient {
     id: String,
@@ -104,6 +141,9 @@ pub struct WebSocketManager {
     clients: DashMap<(String, String), Vec<BoundClient>>,
     /// Notifications a client may have waiting.
     queue_capacity: usize,
+    /// Bytes of the notifications some client still holds.
+    queued_bytes: Arc<AtomicUsize>,
+    max_queued_bytes: usize,
 }
 
 impl WebSocketManager {
@@ -112,6 +152,8 @@ impl WebSocketManager {
         Self {
             clients: DashMap::new(),
             queue_capacity: CLIENT_QUEUE_CAPACITY,
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
         }
     }
 
@@ -120,6 +162,61 @@ impl WebSocketManager {
     pub fn with_queue_capacity(mut self, queue_capacity: usize) -> Self {
         self.queue_capacity = queue_capacity;
         self
+    }
+
+    /// Sets the bytes of serialized notifications all clients may hold
+    /// between them. A notification larger than this is never delivered.
+    pub fn with_max_queued_bytes(mut self, max_queued_bytes: usize) -> Self {
+        self.max_queued_bytes = max_queued_bytes;
+        self
+    }
+
+    /// Bytes of the notifications some client has yet to let go of.
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Acquire)
+    }
+
+    /// Counts `json` against the budget and wraps it so the count is given
+    /// back when the last client drops it. `None` when it does not fit.
+    // `fetch_update` is deprecated from Rust 1.98 in favour of `try_update`,
+    // which is unstable on the 1.90 MSRV.
+    #[allow(deprecated)]
+    fn reserve(&self, json: Vec<u8>) -> Option<WsPayload> {
+        let size = json.len();
+        self.queued_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(size)
+                    .filter(|total| *total <= self.max_queued_bytes)
+            })
+            .ok()?;
+        Some(Bytes::from_owner(QueuedPayload {
+            json,
+            queued_bytes: Arc::clone(&self.queued_bytes),
+        }))
+    }
+
+    /// Drops the clients with the longest backlog, in every tenant and
+    /// subscription, so the notifications queued for them are released when
+    /// their connections close. Returns how many were dropped; none when no
+    /// client has anything queued.
+    fn drop_slowest_clients(&self) -> usize {
+        let mut longest = 0;
+        for entry in self.clients.iter() {
+            for client in entry.value() {
+                longest = longest.max(backlog(&client.sender));
+            }
+        }
+        if longest == 0 {
+            return 0;
+        }
+        let mut dropped = 0;
+        self.clients.retain(|_, clients| {
+            let before = clients.len();
+            clients.retain(|client| backlog(&client.sender) < longest);
+            dropped += before - clients.len();
+            !clients.is_empty()
+        });
+        dropped
     }
 
     /// Registers a new WebSocket client for a subscription, bound by a caller
@@ -246,6 +343,10 @@ impl WebSocketManager {
     /// a client whose queue is full, so one client that stopped reading
     /// cannot retain a copy of every later notification. Returns the number
     /// of clients that received the message.
+    ///
+    /// When the notification does not fit in the byte budget it is queued
+    /// for nobody: the clients with the longest backlog are dropped, as are
+    /// this subscription's clients, which reconnect and replay.
     pub fn send_to_subscription(
         &self,
         tenant_id: &str,
@@ -254,11 +355,11 @@ impl WebSocketManager {
     ) -> usize {
         let key = (tenant_id.to_string(), subscription_id.to_string());
 
-        let Some(mut entry) = self.clients.get_mut(&key) else {
+        if !self.clients.contains_key(&key) {
             return 0;
-        };
-        let payload = match serde_json::to_vec(notification) {
-            Ok(json) => Bytes::from(json),
+        }
+        let json = match serde_json::to_vec(notification) {
+            Ok(json) => json,
             Err(e) => {
                 warn!(
                     tenant_id,
@@ -268,6 +369,28 @@ impl WebSocketManager {
                 );
                 return 0;
             }
+        };
+        let size = json.len();
+        let Some(payload) = self.reserve(json) else {
+            let slowest_dropped = self.drop_slowest_clients();
+            let missed = self
+                .clients
+                .remove(&key)
+                .map_or(0, |(_, clients)| clients.len());
+            warn!(
+                tenant_id,
+                subscription_id,
+                size,
+                queued_bytes = self.queued_bytes(),
+                limit = self.max_queued_bytes,
+                slowest_dropped,
+                missed,
+                "WebSocket notification does not fit in the queued-bytes budget; not sent, lagging clients and this subscription's clients dropped"
+            );
+            return 0;
+        };
+        let Some(mut entry) = self.clients.get_mut(&key) else {
+            return 0;
         };
 
         let mut delivered = 0;
@@ -585,6 +708,132 @@ mod tests {
             queued += 1;
         }
         assert_eq!(queued, CLIENT_QUEUE_CAPACITY);
+    }
+
+    fn filler(size: usize) -> serde_json::Value {
+        json!({"type": "event-notification", "filler": "x".repeat(size)})
+    }
+
+    fn serialized_len(notification: &serde_json::Value) -> usize {
+        serde_json::to_vec(notification).unwrap().len()
+    }
+
+    /// A notification counts once however many clients hold it, and stops
+    /// counting when the last of them lets go (#3076).
+    #[tokio::test]
+    async fn a_notification_counts_once_until_the_last_client_lets_go() {
+        let mgr = WebSocketManager::new();
+        let (_a, mut rx_a) = mgr.register_client("t1", "sub-1").unwrap();
+        let (_b, mut rx_b) = mgr.register_client("t1", "sub-1").unwrap();
+        assert_eq!(mgr.queued_bytes(), 0);
+
+        let notification = filler(1000);
+        let size = serialized_len(&notification);
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &notification), 2);
+        assert_eq!(mgr.queued_bytes(), size);
+
+        drop(rx_a.recv().await.unwrap());
+        assert_eq!(mgr.queued_bytes(), size, "one client still holds it");
+        let held = rx_b.recv().await.unwrap();
+        assert_eq!(mgr.queued_bytes(), size, "held while it is being sent");
+        drop(held);
+        assert_eq!(mgr.queued_bytes(), 0);
+    }
+
+    /// A notification nobody is bound to receive is not counted.
+    #[tokio::test]
+    async fn a_notification_with_no_live_client_is_not_counted() {
+        let mgr = WebSocketManager::new();
+        let (_a, rx_a) = mgr.register_client("t1", "sub-1").unwrap();
+        drop(rx_a);
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &filler(1000)), 0);
+        assert_eq!(mgr.queued_bytes(), 0);
+    }
+
+    /// Clients that never read, one per subscription, cannot make the
+    /// process hold more than the budget: more subscriptions do not buy more
+    /// memory (#3076).
+    #[tokio::test]
+    async fn stalled_clients_on_many_subscriptions_share_one_budget() {
+        let notification = filler(1000);
+        let size = serialized_len(&notification);
+        let budget = size * 20;
+        let mgr = WebSocketManager::new().with_max_queued_bytes(budget);
+        let subscriptions: Vec<String> = (0..8).map(|i| format!("sub-{i}")).collect();
+        let stalled: Vec<_> = subscriptions
+            .iter()
+            .map(|id| mgr.register_client("t1", id).unwrap().1)
+            .collect();
+
+        let mut refused = false;
+        for round in 0..CLIENT_QUEUE_CAPACITY {
+            for id in &subscriptions {
+                let delivered = mgr.send_to_subscription("t1", id, &notification);
+                refused |= delivered == 0;
+                assert!(
+                    mgr.queued_bytes() <= budget,
+                    "round {round}: {} bytes queued, budget {budget}",
+                    mgr.queued_bytes()
+                );
+            }
+        }
+        assert!(refused, "the budget is reached well before any queue fills");
+        assert!(
+            stalled.iter().all(|rx| rx.is_closed()),
+            "every stalled client was dropped"
+        );
+        for id in &subscriptions {
+            assert_eq!(mgr.client_count("t1", id), 0);
+        }
+
+        drop(stalled);
+        assert_eq!(mgr.queued_bytes(), 0, "closing the connections frees it");
+        let (_fresh, mut fresh_rx) = mgr.register_client("t1", "sub-0").unwrap();
+        assert_eq!(mgr.send_to_subscription("t1", "sub-0", &notification), 1);
+        assert_eq!(json(fresh_rx.recv().await.unwrap()), notification);
+    }
+
+    /// When a notification does not fit, the client with the longest backlog
+    /// is dropped wherever it is bound, the subscription that missed the
+    /// notification loses its clients, and a client with nothing queued on
+    /// another subscription stays bound.
+    #[tokio::test]
+    async fn a_refused_notification_drops_the_slowest_and_the_clients_that_missed_it() {
+        let notification = filler(1000);
+        let size = serialized_len(&notification);
+        let mgr = WebSocketManager::new().with_max_queued_bytes(size * 3);
+        let (_stalled, stalled_rx) = mgr.register_client("t1", "stalled").unwrap();
+        let (_idle, idle_rx) = mgr.register_client("t2", "idle").unwrap();
+        let (_target, target_rx) = mgr.register_client("t2", "target").unwrap();
+
+        for _ in 0..3 {
+            assert_eq!(mgr.send_to_subscription("t1", "stalled", &notification), 1);
+        }
+        assert_eq!(mgr.queued_bytes(), size * 3);
+
+        assert_eq!(mgr.send_to_subscription("t2", "target", &notification), 0);
+        assert!(stalled_rx.is_closed(), "the longest backlog is dropped");
+        assert!(target_rx.is_closed(), "its clients missed a notification");
+        assert!(!idle_rx.is_closed(), "an idle client elsewhere is kept");
+        assert_eq!(mgr.client_count("t2", "idle"), 1);
+        assert_eq!(mgr.queued_bytes(), size * 3, "nothing more was queued");
+
+        drop(stalled_rx);
+        assert_eq!(mgr.queued_bytes(), 0);
+        let (_again, mut again_rx) = mgr.register_client("t2", "target").unwrap();
+        assert_eq!(mgr.send_to_subscription("t2", "target", &notification), 1);
+        assert_eq!(json(again_rx.recv().await.unwrap()), notification);
+    }
+
+    /// A notification larger than the whole budget is never queued.
+    #[tokio::test]
+    async fn a_notification_larger_than_the_budget_is_not_queued() {
+        let mgr = WebSocketManager::new().with_max_queued_bytes(100);
+        let (_a, rx_a) = mgr.register_client("t1", "sub-1").unwrap();
+        assert_eq!(mgr.send_to_subscription("t1", "sub-1", &filler(1000)), 0);
+        assert_eq!(mgr.queued_bytes(), 0);
+        assert!(rx_a.is_closed());
+        assert_eq!(mgr.client_count("t1", "sub-1"), 0);
     }
 
     /// A client bound until a deadline receives notifications before it and
