@@ -803,6 +803,14 @@ editor's `/ui/sql/view-definitions/lint` endpoint, and by `validate_view_definit
 `sof-cli` and `pysof` report the same underlying messages (as plain text, not this
 `OperationOutcome` shape).
 
+A view that passes the lint is still refused with `422` before any rows are evaluated when
+its rows cross more than `MAX_CROSSED_ITERATIONS` (8) iterations: sibling `forEach`,
+`forEachOrNull` and `repeat` clauses, each of which multiplies the rows of the others. A
+clause with iterations nested in it counts as those iterations, and a `unionAll` as its
+widest branch. `sof-cli` and `pysof` report it as an invalid ViewDefinition. The HFS
+server's in-database runners apply the same limit; see the
+[view shape limits](../../book/src/ch06-sql-on-fhir.md#view-shape-limits).
+
 ##### Examples
 
 ```bash
