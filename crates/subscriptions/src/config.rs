@@ -106,7 +106,9 @@ pub struct SubscriptionConfig {
     /// Maximum WebSocket connections that may be waiting to send their bind
     /// message at once. A connection holds a slot from the upgrade request
     /// until its bind message arrives or it closes; further upgrades are
-    /// refused while every slot is held. Bound clients do not count.
+    /// refused while every slot is held. Bound clients do not count. One peer,
+    /// and one tenant, holds at most [`Self::ws_unbound_connection_share`] of
+    /// the slots.
     pub ws_max_unbound_connections: usize,
 
     /// How long a WebSocket connection may take to send its bind message.
@@ -244,6 +246,12 @@ impl Default for SubscriptionConfig {
 }
 
 impl SubscriptionConfig {
+    /// Slots of [`Self::ws_max_unbound_connections`] one peer, or one tenant,
+    /// may hold at once: half of them, and at least one.
+    pub fn ws_unbound_connection_share(&self) -> usize {
+        (self.ws_max_unbound_connections / 2).max(1)
+    }
+
     /// Resolve invalid direct-API capacities before constructing channels or
     /// semaphores. This remains synchronous and needs no Tokio runtime.
     pub(crate) fn normalize_dispatch_limits(mut self) -> Self {
@@ -573,6 +581,21 @@ mod tests {
             assert_eq!(config.dispatch_concurrency, default.dispatch_concurrency);
             assert_eq!(config.handshake_concurrency, default.handshake_concurrency);
         }
+    }
+
+    #[test]
+    fn the_unbound_connection_share_is_half_the_slots_and_at_least_one() {
+        let share = |ws_max_unbound_connections| {
+            SubscriptionConfig {
+                ws_max_unbound_connections,
+                ..SubscriptionConfig::default()
+            }
+            .ws_unbound_connection_share()
+        };
+        assert_eq!(share(256), 128);
+        assert_eq!(share(5), 2);
+        assert_eq!(share(2), 1);
+        assert_eq!(share(1), 1);
     }
 
     #[test]

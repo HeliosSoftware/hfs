@@ -27,10 +27,14 @@
 //!
 //! Connections that have not bound yet are limited in number
 //! (`HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS`): an upgrade past the limit
-//! is refused with `503` and `Retry-After`. The allocator keeps the memory
+//! is refused with `503` and `Retry-After`. One peer address holds at most
+//! half of those slots, and so does one tenant when the request is
+//! authenticated, so neither can keep the others from binding; an upgrade
+//! past a share is refused the same way. The allocator keeps the memory
 //! of closed connections in its arenas, so it is asked to return it to the OS
 //! every [`TRIM_AFTER_CLOSED_CONNECTIONS`] closes.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -44,10 +48,11 @@ use axum::{
 use chrono::{DateTime, Utc};
 use helios_auth::Principal;
 use helios_persistence::core::ResourceStorage;
+use helios_subscriptions::{UnboundWsRefusal, UnboundWsSlot};
 use tracing::{debug, info, warn};
 
 use crate::error::{RestError, RestResult};
-use crate::extractors::TenantExtractor;
+use crate::extractors::{PeerIp, TenantExtractor};
 use crate::state::AppState;
 
 /// The largest message or frame the route reads from a client. The protocol
@@ -101,6 +106,19 @@ impl ClosedConnections {
 
 static CLOSED_CONNECTIONS: ClosedConnections = ClosedConnections::new();
 
+/// What the unbound slots of every connection without a recorded peer address
+/// are counted under.
+const UNKNOWN_PEER: &str = "unknown peer";
+
+/// What a connection's unbound slot is counted under: the peer address, an
+/// IPv6 one as its network of `ipv6_prefix` bits.
+fn unbound_slot_peer(peer: Option<IpAddr>, ipv6_prefix: u8) -> String {
+    match peer {
+        Some(ip) => crate::extractors::rate_limit_peer(ip, ipv6_prefix).to_string(),
+        None => UNKNOWN_PEER.to_string(),
+    }
+}
+
 /// WebSocket binding handler.
 ///
 /// The client connects to `/ws/subscriptions/bind` and then sends
@@ -112,6 +130,7 @@ pub async fn ws_bind_handler<S>(
     State(state): State<AppState<S>>,
     tenant: TenantExtractor,
     principal: Option<Extension<Principal>>,
+    PeerIp(peer): PeerIp,
     ws: WebSocketUpgrade,
 ) -> RestResult<Response>
 where
@@ -124,14 +143,33 @@ where
         })?;
 
     let engine = Arc::clone(engine);
-    let unbound = engine.try_reserve_unbound_ws_connection().ok_or_else(|| {
-        warn!("Refusing WebSocket upgrade: too many connections are waiting to bind");
-        RestError::ServiceUnavailable {
-            message: "Too many WebSocket connections are waiting to bind".to_string(),
-        }
-    })?;
-    let base_url = state.public_base_url_for_request(&tenant);
     let request_tenant_id = tenant.tenant_id().to_string();
+    let peer = unbound_slot_peer(peer, state.config().rate_limit_ipv6_prefix);
+    // Without authentication the tenant is whatever the request names, so a
+    // tenant's share would limit nobody the peer's share does not.
+    let slot_tenant = principal.as_ref().map(|_| request_tenant_id.as_str());
+    let unbound = engine
+        .try_reserve_unbound_ws_connection(&peer, slot_tenant)
+        .map_err(|refusal| {
+            let message = match refusal {
+                UnboundWsRefusal::Server => "Too many WebSocket connections are waiting to bind",
+                UnboundWsRefusal::Peer => {
+                    "Too many WebSocket connections from this address are waiting to bind"
+                }
+                UnboundWsRefusal::Tenant => {
+                    "Too many WebSocket connections of this tenant are waiting to bind"
+                }
+            };
+            warn!(
+                peer = %peer,
+                tenant_id = %request_tenant_id,
+                "Refusing WebSocket upgrade: {message}"
+            );
+            RestError::ServiceUnavailable {
+                message: message.to_string(),
+            }
+        })?;
+    let base_url = state.public_base_url_for_request(&tenant);
     let credential_expires_at = principal.map(|Extension(principal)| principal.expires_at);
 
     // Upgrade the HTTP connection to WebSocket.
@@ -194,7 +232,7 @@ async fn handle_ws_connection(
     request_tenant_id: String,
     base_url: String,
     credential_expires_at: Option<DateTime<Utc>>,
-    unbound: tokio::sync::OwnedSemaphorePermit,
+    unbound: UnboundWsSlot,
 ) {
     let token = receive_bind_token(&mut socket, engine.config().ws_bind_timeout).await;
     drop(unbound);
@@ -552,9 +590,20 @@ mod tests {
 
     use super::{
         BindingTokenRejection, CLIENT_TOO_SLOW, CREDENTIAL_EXPIRED, ClosedConnections,
-        TRIM_AFTER_CLOSED_CONNECTIONS, credential_expiry, parse_bind_with_token_message,
-        release_closing, time_until, validate_binding_token_for_request,
+        TRIM_AFTER_CLOSED_CONNECTIONS, UNKNOWN_PEER, credential_expiry,
+        parse_bind_with_token_message, release_closing, time_until, unbound_slot_peer,
+        validate_binding_token_for_request,
     };
+
+    #[test]
+    fn an_unbound_slot_is_counted_under_the_address_or_its_ipv6_network() {
+        let peer = |ip: &str| unbound_slot_peer(Some(ip.parse().expect("an address")), 64);
+        assert_eq!(peer("203.0.113.7"), "203.0.113.7");
+        assert_eq!(peer("::ffff:203.0.113.7"), "203.0.113.7");
+        assert_eq!(peer("2001:db8:1:2::1"), peer("2001:db8:1:2:ffff::9"));
+        assert_ne!(peer("2001:db8:1:2::1"), peer("2001:db8:1:3::1"));
+        assert_eq!(unbound_slot_peer(None, 64), UNKNOWN_PEER);
+    }
 
     #[test]
     fn a_released_client_is_told_why_unless_its_subscription_went_away() {
