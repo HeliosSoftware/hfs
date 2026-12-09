@@ -6278,10 +6278,6 @@ async fn migrate_v52_to_v53(client: &mut deadpool_postgres::Client) -> StorageRe
     Ok(())
 }
 
-/// Fresh denormalized databases do not create ordinary legacy probes. Legacy
-/// writers populate slots; its nullable rows may be folded during a transition,
-/// so family-specific predicates distinguish those from ambiguous unfolded rows.
-/// Ensure these under the startup advisory lock, including a switch to Legacy.
 /// Idempotently ensures the append-only `search_index_dirty` ledger table
 /// exists without bumping `SCHEMA_VERSION`. Any write that leaves local
 /// `search_index` potentially incomplete (deferred indexing, `clearOnly`,
@@ -6289,24 +6285,41 @@ async fn migrate_v52_to_v53(client: &mut deadpool_postgres::Client) -> StorageRe
 /// failures/timeouts) inserts a row inside the same transaction; only a clean,
 /// zero-error `$reindex` clears the marker IDs captured before its scan began.
 pub(super) async fn ensure_search_index_dirty_table(
-    client: &deadpool_postgres::Client,
+    client: &mut deadpool_postgres::Client,
 ) -> StorageResult<()> {
-    client
-        .batch_execute(
-            "CREATE TABLE IF NOT EXISTS search_index_dirty (
-                id BIGSERIAL PRIMARY KEY,
-                tenant_id TEXT NOT NULL,
-                resource_type TEXT NOT NULL,
-                min_affected_at TIMESTAMPTZ
-            );
-            CREATE INDEX IF NOT EXISTS idx_search_index_dirty_lookup
-                ON search_index_dirty (tenant_id, resource_type);",
-        )
+    let tx = client
+        .transaction()
         .await
-        .map_err(|e| pg_error(format!("ensure search_index_dirty table: {e}")))?;
+        .map_err(|e| pg_error(format!("begin search_index_dirty table: {e}")))?;
+    tx.execute("SET LOCAL statement_timeout = 0", &[])
+        .await
+        .map_err(|e| {
+            pg_error(format!(
+                "disable statement timeout for search_index_dirty table: {e}"
+            ))
+        })?;
+    tx.batch_execute(
+        "CREATE TABLE IF NOT EXISTS search_index_dirty (
+            id BIGSERIAL PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            resource_type TEXT NOT NULL,
+            min_affected_at TIMESTAMPTZ
+        );
+        CREATE INDEX IF NOT EXISTS idx_search_index_dirty_lookup
+            ON search_index_dirty (tenant_id, resource_type);",
+    )
+    .await
+    .map_err(|e| pg_error(format!("ensure search_index_dirty table: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| pg_error(format!("commit search_index_dirty table: {e}")))?;
     Ok(())
 }
 
+/// Fresh denormalized databases do not create ordinary legacy probes. Legacy
+/// writers populate slots; its nullable rows may be folded during a transition,
+/// so family-specific predicates distinguish those from ambiguous unfolded rows.
+/// Ensure these under the startup advisory lock, including a switch to Legacy.
 async fn ensure_legacy_composite_index(
     client: &mut deadpool_postgres::Client,
 ) -> StorageResult<()> {
