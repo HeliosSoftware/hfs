@@ -43,6 +43,8 @@
 //! - [`panics`] — answers a request whose handler panicked with `500` and an
 //!   OperationOutcome instead of a closed connection, and logs it (#3145).
 //! - [`shutdown`] — the SIGINT/SIGTERM future every server drains on.
+//! - [`egress`] — which addresses a request to a caller-chosen destination must
+//!   not reach.
 //! - [`redact`] — strips credentials from URLs before they reach logs or
 //!   responses (#2149).
 //!
@@ -82,6 +84,7 @@ pub mod dashboard;
 pub mod dashboard_counters;
 pub mod dashboard_metrics;
 pub mod deferred_index_metrics;
+pub mod egress;
 pub mod exposure;
 pub mod metrics;
 pub mod middleware;

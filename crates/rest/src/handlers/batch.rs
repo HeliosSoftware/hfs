@@ -747,14 +747,14 @@ where
                     }
                     // A PATCH entry is applied inside the storage transaction,
                     // so what it may disclose is judged here: a patch that
-                    // tests stored content needs `read`, and so does the
-                    // patched resource in the response.
+                    // tests or relocates stored content needs `read`, and so
+                    // does the patched resource in the response.
                     if bundle_entry.method == BundleMethod::Patch {
                         let read = StoredContentGrant::of(Some(principal), &resource_type);
                         if let Some(document) = &bundle_entry.resource
                             && let Ok(patch) = decode_bundle_patch_resource(document, fhir_version)
                         {
-                            read.admit_unseen_tests(
+                            read.admit_unseen_use(
                                 &resource_type,
                                 &patch,
                                 Some(&format!("transaction entry {index}")),
@@ -2273,7 +2273,7 @@ where
     };
     let read = StoredContentGrant::of(principal, resource_type);
     if let Err(error) =
-        read.admit_unseen_tests(resource_type, &patch, Some(&format!("batch entry {index}")))
+        read.admit_unseen_use(resource_type, &patch, Some(&format!("batch entry {index}")))
     {
         return entry_failure(error);
     }
