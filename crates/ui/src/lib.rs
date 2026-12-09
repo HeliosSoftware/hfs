@@ -44,6 +44,7 @@ mod capability;
 mod compartments;
 mod conformance;
 mod editor;
+mod framing;
 mod history;
 mod i18n;
 mod limits;
@@ -74,8 +75,14 @@ mod tenants;
 mod vd_complete;
 
 pub use bulk_import::set_bulk_submit_trusted_providers;
+pub use cross_site::{CrossSiteRefusal, set_cross_site_refusal_recorder};
+pub use framing::set_frame_ancestors;
+pub use helios_ui_chrome::framing::{FrameAncestors, InvalidFrameAncestor};
 pub use login::{LoginRuntime, SignedIn, set_interactive_login};
-pub use tenants::{register_tenant_purge_export_jobs, register_tenant_purge_output};
+pub use tenants::{
+    TenantPurgeHook, register_tenant_purge_export_jobs, register_tenant_purge_hook,
+    register_tenant_purge_output,
+};
 
 #[doc(hidden)]
 pub use conformance::{
@@ -371,23 +378,37 @@ where
     }
 }
 
-/// The tenant a signed-in principal is bound to: its token's tenant claim,
-/// else the server default. Without a login installed there is no principal
-/// to bind, and the default applies.
-fn claimed_tenant(state: &WebState, principal: Option<&helios_auth::Principal>) -> String {
-    match principal {
-        Some(principal) if state.login.is_some() => principal
-            .tenant_id
-            .clone()
-            .unwrap_or_else(|| state.default_tenant.clone()),
-        _ => state.default_tenant.clone(),
+/// The tenant a signed-in principal is bound to, derived from its token's
+/// tenant claim by the rule the FHIR API applies
+/// ([`TenantId::from_claim`](helios_persistence::tenant::TenantId::from_claim)):
+/// the claimed tenant, the server default for an absent or empty claim, and
+/// `None` for a claim that is malformed or names a reserved tenant. Without a
+/// login installed there is no principal to bind, and the default applies.
+fn bound_tenant(state: &WebState, principal: Option<&helios_auth::Principal>) -> Option<String> {
+    let Some(principal) = principal.filter(|_| state.login.is_some()) else {
+        return Some(state.default_tenant.clone());
+    };
+    match helios_persistence::tenant::TenantId::from_claim(principal.tenant_id()) {
+        Ok(Some(tenant)) => Some(tenant.as_str().to_string()),
+        Ok(None) => Some(state.default_tenant.clone()),
+        Err(_) => None,
     }
+}
+
+/// The tenant id a request renders under before any stored choice applies:
+/// the one its principal is [bound to](bound_tenant). A principal bound to no
+/// tenant renders under the server default's id, and the session gate has
+/// marked the request so that nothing is read for that id from process state
+/// ([`login::refuse_unverified_tenant_reads`], [`RequestTenant::live_counts`]).
+fn claimed_tenant(state: &WebState, principal: Option<&helios_auth::Principal>) -> String {
+    bound_tenant(state, principal).unwrap_or_else(|| state.default_tenant.clone())
 }
 
 /// Whether this request may act in `choice`. With a login installed the
 /// answer comes from the verified token the session gate stamped: a
 /// `system/*.r` scope spans every registered tenant, as it does for the
 /// `/admin/tenants` roster; anything else is confined to the claimed tenant.
+/// A principal whose claim binds it to no tenant may act in none.
 /// Without a login installed every registered tenant stays selectable, as the
 /// bearer-only posture refuses the selector outright and the open posture has
 /// no principal to confine.
@@ -399,14 +420,14 @@ fn tenant_allowed(
     if state.login.is_none() {
         return true;
     }
-    match principal {
-        Some(principal) => {
+    match (principal, bound_tenant(state, principal)) {
+        (Some(principal), Some(bound)) => {
             principal
                 .scopes
                 .has_system_scope(helios_auth::SmartPermissions::READ)
-                || claimed_tenant(state, Some(principal)) == choice
+                || bound == choice
         }
-        None => false,
+        _ => false,
     }
 }
 
@@ -1765,6 +1786,7 @@ pub fn mount_with_conformance_source_and_runtime(
     write_observer: Option<Arc<dyn helios_persistence::core::WriteObserver>>,
 ) -> Router {
     let nl_enabled = nl.enabled;
+    let framing_headers = framing::FramingHeaders::new(&framing::installed());
     let mut parsed_self_base = reqwest::Url::parse(&self_base_url)
         .expect("UI mount requires a valid HTTP(S) self base URL");
     let trimmed_path = parsed_self_base.path().trim_end_matches('/').to_string();
@@ -2141,6 +2163,13 @@ pub fn mount_with_conformance_source_and_runtime(
         // The embedded assets and the handlers that choose their own policy
         // keep it.
         .layer(middleware::from_fn(no_store_pages))
+        // Outermost, so the refusals and redirects of the layers above carry
+        // the framing policy like every page, fragment and asset does.
+        .layer(middleware::from_fn(
+            move |request: axum::extract::Request, next: middleware::Next| {
+                framing::restrict_framing(framing_headers.clone(), request, next)
+            },
+        ))
         .with_state(state)
         // Registered after the UI layers so neither arm of `/` picks them up:
         // the redirect needs none, and `POST /` (FHIR batch) must reach the
@@ -11441,9 +11470,7 @@ mod tests {
             page.refresh_secs = refresh.secs(moving);
             let html = page.render().expect("index renders");
             assert!(
-                html.contains(&format!(
-                    r#"hx-trigger="every {secs}s [hfsDashCanRefresh()]""#
-                )),
+                html.contains(&format!(r#"hx-trigger="every {secs}s""#)),
                 "moving={moving}"
             );
             assert!(

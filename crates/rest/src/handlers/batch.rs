@@ -102,8 +102,28 @@ fn body_too_large(max_body_size: usize) -> RestError {
     }
 }
 
+/// Checks a transaction PATCH candidate inside the storage transaction: the
+/// write validation every write gets and, for a Subscription or a topic, the
+/// writer's authority over the resource types the topic names (see
+/// `subscription_authority`). The candidate is the document the backend
+/// computed from the row it read inside the transaction, so the document
+/// judged is the document stored.
 struct RestPatchValidator<'a> {
     validation: &'a crate::validation::ValidationService,
+    authority: &'a (dyn Fn(&str, &Value) -> RestResult<()> + Send + Sync),
+    /// The authority refusal of the entry that failed the transaction, kept
+    /// so the bundle answers with it rather than with the `422` a rejected
+    /// candidate is given.
+    authority_refusal: std::sync::Mutex<Option<RestError>>,
+}
+
+impl RestPatchValidator<'_> {
+    fn take_authority_refusal(&self) -> Option<RestError> {
+        self.authority_refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
 }
 
 #[async_trait::async_trait]
@@ -125,7 +145,18 @@ impl PatchCandidateValidator for RestPatchValidator<'_> {
             .await
             .map_err(|error| error.client_outcome().1)?;
         super::sof::reject_unknown_view_definition_resource(resource_type, candidate)
-            .map_err(|error| error.client_outcome().1)
+            .map_err(|error| error.client_outcome().1)?;
+        if super::subscription_authority::is_judged(resource_type)
+            && let Err(refusal) = (self.authority)(resource_type, candidate)
+        {
+            let outcome = refusal.client_outcome().1;
+            *self
+                .authority_refusal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refusal);
+            return Err(outcome);
+        }
+        Ok(())
     }
 }
 
@@ -425,8 +456,9 @@ where
     let tenant = &tenant;
     let correlation = &correlation;
     let progress_ref = &progress;
-    // The Bundle request's `Prefer: handling`, which a history entry honours
-    // like a direct history read does (#2380).
+    // The Bundle request's `Prefer: handling`, which a GET entry honours like
+    // the direct request does: a history read (#2380), a search and a
+    // compartment search (#3466).
     let strict = prefer.is_strict();
 
     // Entries are independent per the FHIR spec ("the server may process the
@@ -976,8 +1008,20 @@ where
         .collect();
 
     // Call the persistence layer
+    let patch_authority = |resource_type: &str, candidate: &Value| {
+        super::subscription_authority::admit_write(
+            state,
+            &tenant,
+            fhir_version,
+            resource_type,
+            candidate,
+            principal,
+        )
+    };
     let patch_validator = RestPatchValidator {
         validation: state.validation(),
+        authority: &patch_authority,
+        authority_refusal: std::sync::Mutex::new(None),
     };
     let result = state
         .storage()
@@ -988,6 +1032,11 @@ where
             Some(&patch_validator),
         )
         .await;
+    if result.is_err()
+        && let Some(refusal) = patch_validator.take_authority_refusal()
+    {
+        return Err(refusal);
+    }
 
     match result {
         Ok(bundle_result) => {
@@ -1396,7 +1445,8 @@ fn transaction_entry_write(
 /// rather than an id. `emit_entry_audit` reads it after everything else.
 ///
 /// `strict` is whether the Bundle request sent `Prefer: handling=strict`, which
-/// a history entry honours like a direct history read does (#2380).
+/// a GET entry honours like the direct request does: a history read (#2380), a
+/// search and a compartment search (#3466).
 #[allow(clippy::too_many_arguments)]
 async fn process_batch_entry<S>(
     state: &AppState<S>,
@@ -2241,8 +2291,11 @@ where
         return entry_failure(error);
     }
 
+    let judged_above = |_: &str, _: &Value| -> RestResult<()> { Ok(()) };
     let validator = RestPatchValidator {
         validation: state.validation(),
+        authority: &judged_above,
+        authority_refusal: std::sync::Mutex::new(None),
     };
     if let Err(outcome) = validator
         .validate_patch_candidate(
@@ -3478,6 +3531,12 @@ impl GetEntryTarget {
 /// history read go through [`execute_vread`] and [`execute_history_bundle`], the
 /// code the direct handlers call (#2380).
 ///
+/// `strict` is the Bundle request's `Prefer: handling=strict`, honoured as the
+/// direct handler honours it: by a history read (#2380), by a search, where an
+/// unknown parameter, an unsupported `_sort` or a failed terminology expansion
+/// becomes this entry's error (#3466), and by a compartment search, where an
+/// unknown parameter does. A read and a vread take no parameters to judge.
+///
 /// `if_none_match` is the entry's `ifNoneMatch`, honoured on an instance read
 /// only (#869): `GET [type]/[id]` answers `If-None-Match` and the other three
 /// targets do not, so neither does their entry. The transaction arm runs an
@@ -3513,7 +3572,12 @@ where
                 chains,
                 &resource_type,
                 pairs,
-                false,
+                // The Bundle request's `Prefer: handling`, honoured as a direct
+                // search honours it: under strict an unknown parameter, an
+                // unsupported `_sort` or a failed terminology expansion of a
+                // `:in` / `:below` / `:above` parameter fails this entry
+                // (#3466) instead of answering a wider searchset.
+                strict,
                 None,
             )
             .await
@@ -3543,7 +3607,9 @@ where
                 &compartment_id,
                 &target_type,
                 pairs,
-                false,
+                // `Prefer: handling`, as for the search entry above: under
+                // strict an unknown parameter fails this entry (#3466).
+                strict,
             )
             .await
             {
@@ -3578,7 +3644,7 @@ where
                     resource_type: resource_type.clone(),
                     id: id.clone(),
                 }),
-                Err(e) => entry_failure(RestError::gone_as_configured(e, state.return_gone())),
+                Err(e) => entry_failure(compartment.read_error(e, state.return_gone())),
             }
         }
         GetEntryTarget::Vread {
@@ -4103,11 +4169,14 @@ fn bundle_method_to_fhir_operation(method: &BundleMethod) -> FhirOperation {
 
 /// A transaction entry that writes a Subscription or a topic is judged by the
 /// writer's authority over the resource types the topic names (see
-/// `subscription_authority`), on the document the entry will store: the
-/// submitted resource of a POST or PUT, or the patched current document of a
-/// PATCH, computed here as the batch arm computes it. An entry the
-/// transaction will refuse anyway (no resource, malformed patch, no match)
-/// is left to it.
+/// `subscription_authority`). The submitted resource of a POST or PUT is the
+/// document the entry will store. A PATCH is judged here on the current
+/// document as it reads before the transaction, patched as the batch arm
+/// patches it, which refuses the bundle before any entry runs; the candidate
+/// the transaction computes from the row it reads is judged again by
+/// [`RestPatchValidator`], and that judgement is the one that binds. An entry
+/// with nothing to judge yet (no resource, malformed patch, no match) is left
+/// to the transaction.
 async fn admit_subscription_authority_entry<S>(
     state: &AppState<S>,
     tenant: &TenantExtractor,
@@ -8390,6 +8459,102 @@ mod tests {
                 "500 body leaked {leak:?}: {message}"
             );
         }
+    }
+
+    /// The authority refusal of a transaction PATCH candidate fails the
+    /// candidate and is kept, so the bundle can answer with it (#3020).
+    #[cfg(feature = "subscriptions")]
+    #[tokio::test]
+    async fn patch_validator_keeps_the_authority_refusal_of_a_judged_candidate() {
+        let validation = crate::validation::ValidationService::new();
+        let judged = std::sync::Mutex::new(Vec::new());
+        let refuse = |resource_type: &str, candidate: &Value| -> RestResult<()> {
+            judged
+                .lock()
+                .unwrap()
+                .push((resource_type.to_string(), candidate.clone()));
+            Err(RestError::Forbidden {
+                message: "no Search grant on Encounter".to_string(),
+            })
+        };
+        let validator = RestPatchValidator {
+            validation: &validation,
+            authority: &refuse,
+            authority_refusal: std::sync::Mutex::new(None),
+        };
+        let tenant = helios_persistence::tenant::TenantContext::system();
+        let candidate = serde_json::json!({"resourceType": "Subscription", "id": "s1"});
+
+        for resource_type in ["Subscription", "SubscriptionTopic", "Basic"] {
+            let outcome = validator
+                .validate_patch_candidate(
+                    &tenant,
+                    FhirVersion::default(),
+                    resource_type,
+                    &candidate,
+                )
+                .await
+                .expect_err("a refused candidate is not stored");
+            assert_eq!(outcome["resourceType"], "OperationOutcome", "{outcome}");
+            assert!(
+                matches!(
+                    validator.take_authority_refusal(),
+                    Some(RestError::Forbidden { message }) if message.contains("Encounter")
+                ),
+                "{resource_type}"
+            );
+            assert!(validator.take_authority_refusal().is_none());
+        }
+        let judged = judged.lock().unwrap();
+        assert_eq!(judged.len(), 3);
+        assert!(judged.iter().all(|(_, seen)| seen == &candidate));
+    }
+
+    /// An admitted candidate, and a candidate of a type that is not judged,
+    /// leave no refusal behind.
+    #[cfg(feature = "subscriptions")]
+    #[tokio::test]
+    async fn patch_validator_keeps_no_refusal_for_an_admitted_or_unjudged_candidate() {
+        let validation = crate::validation::ValidationService::new();
+        let tenant = helios_persistence::tenant::TenantContext::system();
+
+        let admit = |_: &str, _: &Value| -> RestResult<()> { Ok(()) };
+        let validator = RestPatchValidator {
+            validation: &validation,
+            authority: &admit,
+            authority_refusal: std::sync::Mutex::new(None),
+        };
+        validator
+            .validate_patch_candidate(
+                &tenant,
+                FhirVersion::default(),
+                "Subscription",
+                &serde_json::json!({"resourceType": "Subscription", "id": "s1"}),
+            )
+            .await
+            .expect("an admitted candidate passes");
+        assert!(validator.take_authority_refusal().is_none());
+
+        let refuse = |_: &str, _: &Value| -> RestResult<()> {
+            Err(RestError::Forbidden {
+                message: "not consulted".to_string(),
+            })
+        };
+        let validator = RestPatchValidator {
+            validation: &validation,
+            authority: &refuse,
+            authority_refusal: std::sync::Mutex::new(None),
+        };
+        validator
+            .validate_patch_candidate(
+                &tenant,
+                FhirVersion::default(),
+                "Patient",
+                &serde_json::json!({"resourceType": "Patient", "id": "p1"}),
+            )
+            .await
+            .expect("a Patient is not judged");
+        assert!(validator.take_authority_refusal().is_none());
     }
 
     /// #2020 review: prove the admission gate actually gates. With the only

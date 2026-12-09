@@ -295,7 +295,7 @@ fn assert_refreshes_every(dom: &Dom, window: &str, seconds: u32) {
     );
     assert_eq!(
         live.attr("hx-trigger"),
-        Some(format!("every {seconds}s [hfsDashCanRefresh()]").as_str()),
+        Some(format!("every {seconds}s").as_str()),
         "{live:?}"
     );
     assert_eq!(live.attr("hx-select"), Some("#dash-live"), "{live:?}");
@@ -343,11 +343,7 @@ fn assert_watches_while_waiting(dom: &Dom, window: &str) {
     assert_eq!(live.attr("data-dash-refresh"), Some("10"), "{live:?}");
     assert_eq!(live.attr("data-dash-waiting"), Some("1"), "{live:?}");
     assert!(!live.has_attr("data-dash-moving"), "{live:?}");
-    assert_eq!(
-        live.attr("hx-trigger"),
-        Some("every 10s [hfsDashCanRefresh()]"),
-        "{live:?}"
-    );
+    assert_eq!(live.attr("hx-trigger"), Some("every 10s"), "{live:?}");
     assert_eq!(live.attr("hx-select"), Some("#dash-live"), "{live:?}");
     let href = live.attr("hx-get").expect("the watch re-requests the page");
     assert!(href.starts_with("/ui?"), "{href}");

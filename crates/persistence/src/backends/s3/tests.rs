@@ -8158,6 +8158,42 @@ mod bulk_submit_worker {
         );
     }
 
+    /// A file walked to its end clears the manifest's attempt count, so the
+    /// claims spent before it stop counting toward the cap. Recording a file
+    /// that was already recorded is not progress and clears nothing (#3083).
+    #[tokio::test]
+    async fn a_finished_file_clears_the_attempt_count() {
+        let backend = make_prefix_backend(Arc::new(MockS3Client::with_buckets(&["test-bucket"])));
+        let t = tenant("tenant-a");
+        let (_id, _manifest_id) = seed(&backend, &t).await;
+        let lapsed_claim = || async {
+            let lease = backend
+                .claim_next_manifest(&WorkerId::new("worker-1"), Duration::from_millis(1))
+                .await
+                .expect("claim")
+                .expect("a manifest whose lease lapsed is claimable");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            lease
+        };
+
+        assert_eq!(lapsed_claim().await.attempt, 1);
+        let second = lapsed_claim().await;
+        assert_eq!(second.attempt, 2);
+        backend
+            .record_output_file_done(&second, "https://provider.example/a.ndjson")
+            .await
+            .expect("record a completed file");
+
+        let third = lapsed_claim().await;
+        assert_eq!(third.attempt, 1);
+        backend
+            .record_output_file_done(&third, "https://provider.example/a.ndjson")
+            .await
+            .expect("recording a file twice is not an error");
+
+        assert_eq!(lapsed_claim().await.attempt, 2);
+    }
+
     #[tokio::test]
     async fn poll_token_resolves_only_while_the_submission_holds_it() {
         let backend = make_prefix_backend(Arc::new(MockS3Client::with_buckets(&["test-bucket"])));
@@ -8341,8 +8377,33 @@ mod bulk_submit_worker {
                 .count_active_submissions(&t)
                 .await
                 .expect("count active"),
+            1,
+            "a completed submission keeps its slot while its manifest is still queued"
+        );
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+            .await
+            .expect("claim")
+            .expect("the seeded manifest is claimable");
+        assert_eq!(
+            backend
+                .count_active_submissions(&t)
+                .await
+                .expect("count active"),
+            1,
+            "and while that manifest is being processed"
+        );
+        backend
+            .fail_manifest(&lease, "worker gave up")
+            .await
+            .expect("fail manifest");
+        assert_eq!(
+            backend
+                .count_active_submissions(&t)
+                .await
+                .expect("count active"),
             0,
-            "a completed submission must free its slot"
+            "a completed submission with no manifest left to run must free its slot"
         );
 
         let expired = backend
@@ -8390,8 +8451,32 @@ mod bulk_submit_worker {
                 .count_active_submissions_all_tenants()
                 .await
                 .expect("count across tenants"),
+            3,
+            "a completed submission keeps its place while its manifest is still queued"
+        );
+        // Claim until the completed submission's manifest comes up; the
+        // others stay claimed, which still counts.
+        loop {
+            let lease = backend
+                .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+                .await
+                .expect("claim")
+                .expect("the completed submission's manifest is claimable");
+            if lease.submission_id == id_a {
+                backend
+                    .fail_manifest(&lease, "worker gave up")
+                    .await
+                    .expect("fail manifest");
+                break;
+            }
+        }
+        assert_eq!(
+            backend
+                .count_active_submissions_all_tenants()
+                .await
+                .expect("count across tenants"),
             2,
-            "a completed submission must free its place"
+            "a completed submission with no manifest left to run must free its place"
         );
     }
 
