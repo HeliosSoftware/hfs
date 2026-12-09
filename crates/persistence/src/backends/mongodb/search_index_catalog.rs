@@ -45,6 +45,21 @@
 //! bounded on the range end (`gt`, one arm of `ge`/`ne`) seek on its leading
 //! key. It is partial on `value_date`, like `idx_search_date_v3`, so rows
 //! written before #1391 are in it too, with a null end.
+//!
+//! Generation 8 (#2602) adds `idx_search_quantity_high` and
+//! `idx_search_quantity_range`, the quantity rows by interval end.
+//!
+//! Generation 9 (#3438) replaces generation 6's `idx_search_composite_tuple_qty`
+//! ([`superseded_composite_tuple_spec`]) with `idx_search_composite_tuple_qty_v2`:
+//! the same keys, partial on `composite_group` and `value_quantity_value`
+//! instead of on `tuple_code`. A composite quantity row without `tuple_code`
+//! is then a null-`tuple_code` key, so the coverage check of `composite_layout`
+//! finds the unstamped rows with an index seek (a clean tenant: one key per
+//! parameter, no document) instead of fetching every composite quantity row.
+//! The tuple search carries `composite_group: {$exists: true}` so the planner
+//! can prove the new partial filter; its value comparison proves the other
+//! clause. The builder drops the generation-6 index once the generation-9 set
+//! is ready.
 
 use mongodb::{
     IndexModel,
@@ -81,8 +96,13 @@ pub(crate) const QUANTITY_RANGE_HIGH_FIELD: &str = "value_quantity_range_high";
 
 /// The composite search index that composite and filtered sort queries hint.
 pub(crate) const SEARCH_COMPOSITE_INDEX: &str = "idx_search_composite";
-/// Token+quantity composite groups, keyed by the group's token codes.
-pub(crate) const COMPOSITE_TUPLE_INDEX: &str = "idx_search_composite_tuple_qty";
+/// Token+quantity composite groups, keyed by the group's token codes
+/// (generation 9, #3438): every composite quantity row, stamped or not, so an
+/// unstamped one is a null-`tuple_code` key.
+pub(crate) const COMPOSITE_TUPLE_INDEX: &str = "idx_search_composite_tuple_qty_v2";
+/// Generation 6's tuple index, partial on `tuple_code`: superseded by
+/// [`COMPOSITE_TUPLE_INDEX`] and dropped by the builder.
+pub(crate) const SUPERSEDED_COMPOSITE_TUPLE_INDEX: &str = "idx_search_composite_tuple_qty";
 pub(crate) const COMPOSITE_SLOT_PROBE_INDEX: &str = "idx_search_composite_slot_probe";
 pub(crate) const CONTAINED_COMPOSITE_SLOT_PROBE_INDEX: &str =
     "idx_search_contained_composite_slot_probe";
@@ -96,13 +116,17 @@ pub(crate) const CONTAINED_COMPOSITE_SLOT_PROBE_INDEX: &str =
 /// over the stored range `[value_date, value_date_end)` stays covered (#1391).
 /// Generation 5 = generation 4 plus `idx_search_reference_target_v2` over the
 /// absolute-reference side field `value_reference_target` (#2394).
-/// Generation 6 = generation 5 plus [`COMPOSITE_TUPLE_INDEX`] (cq-p3).
+/// Generation 6 = generation 5 plus [`SUPERSEDED_COMPOSITE_TUPLE_INDEX`]
+/// (cq-p3; generation 9 replaced it).
 /// Generation 7 = generation 6 plus [`SEARCH_DATE_END_INDEX`] (#2588).
 /// Generation 8 = generation 7 plus [`SEARCH_QUANTITY_HIGH_INDEX`] and
 /// [`SEARCH_QUANTITY_RANGE_INDEX`] (#2602); quantity rows gain
 /// `value_quantity_high`, backfilled to `value_quantity_value`, and a proper
 /// Range row also `value_quantity_range_high`.
-pub(crate) const SEARCH_INDEX_GENERATION: i32 = 8;
+/// Generation 9 = generation 8 with `idx_search_composite_tuple_qty` replaced
+/// by [`COMPOSITE_TUPLE_INDEX`] (same keys, partial on `composite_group` and
+/// `value_quantity_value`, #3438); rows are unchanged.
+pub(crate) const SEARCH_INDEX_GENERATION: i32 = 9;
 
 /// The generation that writes `value_quantity_high` (#2602). Pinned like
 /// [`DATE_RANGE_GENERATION`]: a database recorded below it has no `Range`
@@ -125,7 +149,8 @@ pub(crate) const DATE_RANGE_GENERATION: i32 = 4;
 const _: () = assert!(DATE_RANGE_GENERATION <= SEARCH_INDEX_GENERATION);
 
 /// The generation that writes `tuple_code` on token+quantity composite rows
-/// ([`COMPOSITE_TUPLE_INDEX`]). Pinned like [`DATE_RANGE_GENERATION`]: a
+/// (and built [`SUPERSEDED_COMPOSITE_TUPLE_INDEX`] over it; generation 9 reads
+/// it through [`COMPOSITE_TUPLE_INDEX`]). Pinned like [`DATE_RANGE_GENERATION`]: a
 /// database recorded below it was last booted by a binary that writes rows
 /// without `tuple_code`, so its `tuple_code` markers are not trusted
 /// (`composite_layout`).
@@ -299,23 +324,19 @@ pub(crate) fn current_specs() -> Vec<SearchIndexSpec> {
             partial: Some(doc! { "value_quantity_range_high": { "$exists": true } }),
             build: IndexBuild::Background,
         },
-        // Generation 6: equality on the group's code, then the quantity range,
-        // then `resource_id` (ESR), so a code+value composite is covered.
-        // `tuple_code` is an array (the bare code and `system|code` of each
-        // coding), hence one entry per form; partial on its presence.
-        SearchIndexSpec {
-            name: COMPOSITE_TUPLE_INDEX,
-            keys: doc! {
-                "tenant_id": 1_i32,
-                "resource_type": 1_i32,
-                "param_name": 1_i32,
-                "tuple_code": 1_i32,
-                "value_quantity_value": 1_i32,
-                "resource_id": 1_i32,
+        // Generation 9 (#3438): equality on the group's code, then the
+        // quantity range, then `resource_id` (ESR), so a code+value composite
+        // is covered. `tuple_code` is an array (the bare code and
+        // `system|code` of each coding), hence one entry per form. Partial on
+        // the composite quantity rows, stamped or not: an unstamped row is a
+        // null-`tuple_code` key the coverage check seeks.
+        composite_tuple_spec(
+            COMPOSITE_TUPLE_INDEX,
+            doc! {
+                "composite_group": { "$exists": true },
+                "value_quantity_value": { "$exists": true },
             },
-            partial: Some(doc! { "tuple_code": { "$exists": true } }),
-            build: IndexBuild::Background,
-        },
+        ),
         value_v2("idx_search_reference_v2", &["value_reference"]),
         // Generation 5 (#2394): partial on `value_reference_target`, which only
         // absolute-URL reference rows carry, so the index grows with the number
@@ -366,6 +387,34 @@ pub(crate) fn current_specs() -> Vec<SearchIndexSpec> {
             build: IndexBuild::Inline,
         },
     ]
+}
+
+/// The keys of the tuple index, generation 6 and 9 alike.
+fn composite_tuple_spec(name: &'static str, partial: Document) -> SearchIndexSpec {
+    SearchIndexSpec {
+        name,
+        keys: doc! {
+            "tenant_id": 1_i32,
+            "resource_type": 1_i32,
+            "param_name": 1_i32,
+            "tuple_code": 1_i32,
+            "value_quantity_value": 1_i32,
+            "resource_id": 1_i32,
+        },
+        partial: Some(partial),
+        build: IndexBuild::Background,
+    }
+}
+
+/// Generation 6's tuple index, partial on `tuple_code` (cq-p3). The builder
+/// drops it once the generation-9 set is ready (#3438). Exact keys, so the
+/// generation 9 -> 8 rollback script pre-builds what a generation-8 binary
+/// expects.
+pub(crate) fn superseded_composite_tuple_spec() -> SearchIndexSpec {
+    composite_tuple_spec(
+        SUPERSEDED_COMPOSITE_TUPLE_INDEX,
+        doc! { "tuple_code": { "$exists": true } },
+    )
 }
 
 /// The generation-1 value indexes the builder drops once their `_v2` twins
@@ -556,6 +605,59 @@ pub(crate) fn contained_rollback_script() -> String {
     )
 }
 
+/// The generation 9 -> 8 rollback (#3438), in two runs chosen by
+/// `HFS_ROLLBACK_STEP`: `prebuild`, while generation 9 still serves, builds
+/// [`superseded_composite_tuple_spec`] so a generation-8 binary finds its tuple
+/// index ready instead of building it with every plan waiting; `finish`, once
+/// no generation-9 instance runs, drops [`COMPOSITE_TUPLE_INDEX`] and lowers a
+/// recorded generation 9 to 8.
+#[allow(dead_code)]
+pub(crate) fn composite_tuple_v2_rollback_script() -> String {
+    let spec = superseded_composite_tuple_spec();
+    let refs = [&spec];
+    let cmd = Bson::Document(create_indexes_command(&refs)).into_relaxed_extjson();
+    let json = serde_json::to_string_pretty(&cmd).expect("createIndexes command serializes");
+    let old = SUPERSEDED_COMPOSITE_TUPLE_INDEX;
+    let new = COMPOSITE_TUPLE_INDEX;
+    let from = SEARCH_INDEX_GENERATION;
+    let to = SEARCH_INDEX_GENERATION - 1;
+    format!(
+        "// Generated from crates/persistence/src/backends/mongodb/search_index_catalog.rs.\n\
+         // Do not edit by hand: a unit test compares this file to the catalog.\n\
+         {MONGOSH_USAGE}\
+         // Rolls search_index generation {from} back to {to} (#3438), in two runs chosen by\n\
+         // HFS_ROLLBACK_STEP:\n\
+         //   prebuild: while generation-{from} instances still serve, builds {old},\n\
+         //     the tuple index a generation-{to} binary expects, in one collection scan; reads and\n\
+         //     writes continue. Without it, a generation-{to} binary builds it itself after boot and\n\
+         //     keeps every search_index plan on its fallback until that build ends.\n\
+         //   finish: once no generation-{from} instance runs, drops {new}\n\
+         //     (\"index not found\" is ignored) and lowers a recorded search_indexes.generation of\n\
+         //     {from} to {to}, so a generation-{from} build that boots again rebuilds it and drops {old}.\n\
+         // Leaves the rows and the tuple_code markers as they are: generation {to} writes tuple_code too.\n\
+         {MONGOSH_SELECT_DATABASE}\
+         if (process.env.HFS_ROLLBACK_STEP === \"prebuild\") {{\n\
+         \x20 printjson(db.runCommand({json}));\n\
+         }} else if (process.env.HFS_ROLLBACK_STEP === \"finish\") {{\n\
+         \x20 try {{\n\
+         \x20   printjson(db.search_index.dropIndex(\"{new}\"));\n\
+         \x20 }} catch (e) {{\n\
+         \x20   if (e.codeName !== \"IndexNotFound\" && e.codeName !== \"NamespaceNotFound\") {{\n\
+         \x20     throw e;\n\
+         \x20   }}\n\
+         \x20   print(\"{new}: \" + e.codeName + \" (nothing to drop)\");\n\
+         \x20 }}\n\
+         \x20 db.schema_version.updateOne(\n\
+         \x20   {{ _id: \"schema_version\", \"search_indexes.generation\": {from} }},\n\
+         \x20   {{ $set: {{ \"search_indexes.generation\": NumberInt({to}) }} }}\n\
+         \x20 );\n\
+         \x20 printjson(db.schema_version.findOne({{ _id: \"schema_version\" }}));\n\
+         }} else {{\n\
+         \x20 throw new Error(\"HFS_ROLLBACK_STEP must be prebuild or finish\");\n\
+         }}\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,7 +694,7 @@ mod tests {
                 COMPOSITE_SLOT_PROBE_INDEX,
             ]
         );
-        assert_eq!(SEARCH_INDEX_GENERATION, 8);
+        assert_eq!(SEARCH_INDEX_GENERATION, 9);
         assert_eq!(COMPOSITE_TUPLE_GENERATION, 6);
         assert_eq!(QUANTITY_RANGE_GENERATION, 8);
     }
@@ -728,6 +830,47 @@ mod tests {
         );
     }
 
+    /// #3438: generation 9 re-keys the tuple index under a new name (a
+    /// changed partial filter under the old name would be
+    /// `IndexKeySpecsConflict`), with the generation-6 keys unchanged.
+    #[test]
+    fn the_tuple_index_keeps_its_keys_under_a_new_name_and_partial_filter() {
+        let current = current_specs()
+            .into_iter()
+            .find(|s| s.name == COMPOSITE_TUPLE_INDEX)
+            .unwrap();
+        let old = superseded_composite_tuple_spec();
+        assert_eq!(current.name, "idx_search_composite_tuple_qty_v2");
+        assert_eq!(old.name, "idx_search_composite_tuple_qty");
+        assert_eq!(current.keys, old.keys);
+        assert_eq!(
+            current.keys.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "tenant_id",
+                "resource_type",
+                "param_name",
+                "tuple_code",
+                "value_quantity_value",
+                "resource_id"
+            ]
+        );
+        assert_eq!(
+            current.partial,
+            Some(doc! {
+                "composite_group": { "$exists": true },
+                "value_quantity_value": { "$exists": true },
+            })
+        );
+        assert_eq!(
+            old.partial,
+            Some(doc! { "tuple_code": { "$exists": true } })
+        );
+        assert!(
+            current_specs().iter().all(|s| s.name != old.name),
+            "the generation-6 tuple index is both superseded and current"
+        );
+    }
+
     #[test]
     fn contained_specs_include_inline_composite_slot_probe() {
         let specs = contained_specs();
@@ -811,6 +954,24 @@ mod tests {
     }
 
     #[test]
+    fn composite_tuple_v2_rollback_script_in_docs_matches_the_catalog() {
+        let on_disk = include_str!("../../../mongodb/composite-tuple-v2-rollback.mongosh.js");
+        assert_eq!(
+            on_disk,
+            composite_tuple_v2_rollback_script(),
+            "crates/persistence/mongodb/composite-tuple-v2-rollback.mongosh.js is stale; \
+             regenerate it from composite_tuple_v2_rollback_script()"
+        );
+        let script = composite_tuple_v2_rollback_script();
+        assert!(script.contains("\"name\": \"idx_search_composite_tuple_qty\""));
+        assert!(
+            script.contains("db.search_index.dropIndex(\"idx_search_composite_tuple_qty_v2\")")
+        );
+        assert!(script.contains("\"search_indexes.generation\": 9 }"));
+        assert!(script.contains("NumberInt(8)"));
+    }
+
+    #[test]
     fn contained_rollback_script_in_docs_matches_the_catalog() {
         let on_disk = include_str!("../../../mongodb/search-index-contained-rollback.mongosh.js");
         assert_eq!(on_disk, contained_rollback_script());
@@ -829,6 +990,18 @@ mod tests {
             assert_eq!(keys.last(), Some(&"resource_id"), "{}", spec.name);
             // The date-end index keeps rows without an end, so it is
             // partial on the start that every date row carries.
+            if spec.name == COMPOSITE_TUPLE_INDEX {
+                // Every composite quantity row, stamped or not (#3438).
+                assert_eq!(
+                    spec.partial,
+                    Some(doc! {
+                        "composite_group": { "$exists": true },
+                        "value_quantity_value": { "$exists": true },
+                    })
+                );
+                assert_eq!(spec.build, IndexBuild::Background);
+                continue;
+            }
             let leading_value = if spec.name == SEARCH_DATE_END_INDEX {
                 "value_date"
             } else if spec.name == SEARCH_QUANTITY_RANGE_INDEX {
@@ -1024,6 +1197,10 @@ mod tests {
                 "search-index-contained-rollback.mongosh.js",
                 contained_rollback_script(),
             ),
+            (
+                "composite-tuple-v2-rollback.mongosh.js",
+                composite_tuple_v2_rollback_script(),
+            ),
         ];
         for (name, script) in &scripts {
             assert!(
@@ -1086,6 +1263,7 @@ mod tests {
             "search-index-v1-rollback.mongosh.js",
             "search-index-contained.mongosh.js",
             "search-index-contained-rollback.mongosh.js",
+            "composite-tuple-v2-rollback.mongosh.js",
         ] {
             assert!(
                 names.contains(&expected),

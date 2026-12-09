@@ -299,8 +299,8 @@ impl TrustedProviders {
 
     /// Why a request to `url` may not be handed to a proxy, or `None` when
     /// it may: with the address rules in force and a proxy set, the host is a
-    /// DNS name that resolves only to loopback, private or link-local
-    /// addresses. Without a proxy the client's own resolver refuses such a
+    /// DNS name with a loopback, private or link-local address among those
+    /// it resolves to. Without a proxy the client's own resolver refuses such a
     /// name when it connects, and this is `None`.
     pub(crate) async fn resolved_refusal(&self, url: &str) -> Option<&'static str> {
         self.resolved_refusal_when(self.names_are_resolved_by_a_proxy(), url)
@@ -348,7 +348,7 @@ impl TrustedProviders {
     /// follows no redirect by itself; it applies the same rules to each hop
     /// of the metadata GET.) With a proxy
     /// set and the address rules in force, a hop to a host not yet visited
-    /// whose name resolves only to private addresses is not followed either.
+    /// whose name resolves to any private address is not followed either.
     /// With no list and private networks allowed, reqwest's default policy
     /// applies.
     pub(crate) fn redirect_policy(&self) -> reqwest::redirect::Policy {
@@ -378,8 +378,8 @@ impl TrustedProviders {
         })
     }
 
-    /// [`Self::require`], and with a proxy set a name that resolves only to
-    /// private addresses as well (see [`Self::resolved_refusal`]).
+    /// [`Self::require`], and with a proxy set a name that resolves to any
+    /// private address as well (see [`Self::resolved_refusal`]).
     async fn require_resolved(&self, origin: &str) -> Result<(), FileTokenError> {
         self.require(origin)?;
         match self.resolved_refusal(origin).await {
@@ -466,7 +466,7 @@ fn has_encoded_separator(path: &str) -> bool {
 }
 
 /// Whether a redirect leads to a host no earlier hop of the request visited
-/// and whose name resolves only to private addresses. The policy cannot
+/// and whose name resolves to any private address. The policy cannot
 /// await, so the lookup blocks the calling thread, for a bounded time.
 fn hop_resolves_inward(attempt: &reqwest::redirect::Attempt<'_>) -> bool {
     let Some(name) = crate::bulk_submit_egress::dns_name(attempt.url()) else {
@@ -750,7 +750,7 @@ impl JwtClientCredentialsTokenProvider {
     /// destination is refused), or that no location mapped to `tenant`
     /// covers. With a
     /// proxy set and the address rules in force, a hop whose name resolves
-    /// only to private addresses is refused as well, as
+    /// to any private address is refused as well, as
     /// [`TrustedProviders::redirect_policy`] does for the clients that
     /// follow redirects themselves.
     async fn require_metadata_hop(
