@@ -285,7 +285,10 @@ the full semantics. The server renders each rail's "Recently used" group
 from `recent`; Compartments is the one exception — it remembers only `last`,
 no group, since its 4-5 definitions would make one noise. With no settings
 store configured there is nothing to render or restore, and every rail opens
-on its page default. A rail's filter box applies to the "Recently used" group
+on its page default. A page opened by a request from another site
+(`cross_site::is_foreign_read`) shows the selection its URL names and records
+nothing: neither the rail's `last`/`recent` nor the Home chart selection
+(#3663). A rail's filter box applies to the "Recently used" group
 as well as the list (a term matching nothing hides the group and its divider):
 the SQL and Search Parameters rails filter server-side and swap the list and
 group via htmx as you type (View Definitions also swaps its pagination, and the

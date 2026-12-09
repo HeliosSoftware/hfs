@@ -4,6 +4,8 @@
 //!
 //! - a `POST` with no `Content-Type` (sent without a preflight) and a
 //!   preflighted `DELETE` / `PUT` from another origin store nothing;
+//! - a `GET` that changes state (`$export` kick-off, `$get-ws-binding-token`)
+//!   from another origin is refused too;
 //! - an origin listed in `HFS_CORS_ORIGINS` may write, `*` lists none;
 //! - requests without browser provenance headers, same-origin requests,
 //!   reads and search by `POST` are not affected;
@@ -241,6 +243,61 @@ async fn cross_site_reads_and_search_by_post_are_not_refused() {
         .bytes(Bytes::from_static(b"_id=r1"))
         .await;
     assert_eq!(search.status_code(), StatusCode::OK);
+}
+
+/// The `GET` routes that change state, as a browser on another origin sends
+/// them once the default CORS configuration has answered its preflight.
+#[tokio::test]
+async fn a_cross_site_get_that_changes_state_is_refused() {
+    let server = server("*");
+
+    for path in ["/$export", "/Patient/$export", "/Group/g1/$export"] {
+        let kick_off = server
+            .get(path)
+            .add_header("x-tenant-id", TENANT)
+            .add_header("prefer", "respond-async")
+            .add_header("origin", EVIL_ORIGIN)
+            .add_header("sec-fetch-site", "cross-site")
+            .await;
+        assert_refused(&kick_off);
+
+        let direct = server
+            .get(path)
+            .add_header("x-tenant-id", TENANT)
+            .add_header("prefer", "respond-async")
+            .await;
+        assert_ne!(direct.status_code(), StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let token = server
+        .get("/Subscription/s1/$get-ws-binding-token")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .await;
+    assert_refused(&token);
+
+    let same_origin = server
+        .get("/Subscription/s1/$get-ws-binding-token")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("sec-fetch-site", "same-origin")
+        .await;
+    assert_ne!(same_origin.status_code(), StatusCode::FORBIDDEN);
+}
+
+/// A listed origin may send them, as it may write.
+#[tokio::test]
+async fn a_listed_origin_may_send_a_get_that_changes_state() {
+    let server = server(APP_ORIGIN);
+
+    let listed = server
+        .get("/$export")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("prefer", "respond-async")
+        .add_header("origin", APP_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .await;
+    assert_ne!(listed.status_code(), StatusCode::FORBIDDEN);
 }
 
 /// Rejects every bearer.
