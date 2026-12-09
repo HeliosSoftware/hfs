@@ -162,7 +162,14 @@ treated as carrying none. The auth middleware
 then treats a request carrying that cookie — and no `Authorization` header of
 its own — as if it had sent `Authorization: Bearer <session access token>`, so
 the pages' browser-originated FHIR calls are validated, scope-checked and
-audited exactly like any bearer. A cross-site request never rides the cookie.
+audited exactly like any bearer. Only a request from this origin rides the
+cookie: one that a page on another origin sent, a sibling subdomain included
+(`Sec-Fetch-Site` other than `same-origin` or `none`, or, without that header,
+an `Origin` that names neither the request's `Host` nor `HFS_BASE_URL`), is
+answered `401` on every method, reads included, and audited as a cross-origin
+refusal (#3182). Under `/ui` such a read is answered `403` unless it is a
+navigation (`Sec-Fetch-Mode: navigate`), so a link from another site to a UI
+page still opens it.
 
 Off unless `HFS_UI_LOGIN_CLIENT_ID` is set (auth must be enabled). With
 authentication enabled and no client id, the UI still renders but every
