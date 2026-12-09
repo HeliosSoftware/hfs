@@ -140,7 +140,8 @@ pub struct SyncStatus {
     /// Whether the sync succeeded.
     pub success: bool,
 
-    /// Error message if failed.
+    /// Error message if failed, as [`StorageError::client_text`] words it:
+    /// bulk-submit copies it into the receipts a submitter downloads.
     pub error: Option<String>,
 
     /// Retry count.
@@ -1151,7 +1152,7 @@ impl SyncManager {
                         1,
                     )
                     .await;
-                last_error = Some(batch_error.to_string());
+                last_error = Some(batch_error.client_text());
                 failed_resource_ids.push(resource_id.to_string());
                 continue;
             }
@@ -1188,7 +1189,7 @@ impl SyncManager {
                             retry_config.max_retries + 2,
                         )
                         .await;
-                    last_error = Some(e.to_string());
+                    last_error = Some(e.client_text());
                     failed_resource_ids.push(resource_id.to_string());
                 }
             }
@@ -1264,7 +1265,7 @@ impl SyncManager {
                     Err(e) => SyncStatus {
                         backend_id,
                         success: false,
-                        error: Some(e.to_string()),
+                        error: Some(e.client_text()),
                         retry_count: retry_config.max_retries,
                         duration: start.elapsed(),
                         failed_resource_ids: Vec::new(),

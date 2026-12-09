@@ -11,8 +11,37 @@ use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::core::bulk_export::ExportJobId;
-use crate::error::StorageResult;
+use crate::error::{BulkExportError, StorageError, StorageResult};
 use crate::tenant::TenantContext;
+
+/// Longest resource-type name the export worker writes a part for.
+const MAX_EXPORT_RESOURCE_TYPE_LEN: usize = 64;
+
+/// Longest `resource_type` or `file_type` an output store accepts in a key.
+const MAX_PART_COMPONENT_LEN: usize = 128;
+
+/// Whether `name` has the shape of a FHIR resource-type name: ASCII letters
+/// and digits only, between 1 and 64 characters.
+///
+/// The export worker exports only the stored types that pass, because the
+/// name becomes part of an output file name, an object key and a download
+/// URL.
+pub fn is_exportable_resource_type(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_EXPORT_RESOURCE_TYPE_LEN
+        && name.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Whether `value` can be embedded in a file name or object key as it
+/// stands: ASCII letters, digits, `-` and `_`, between 1 and 128 characters.
+/// No separator, no `.`, so neither a nested path nor `..` can be spelled.
+fn is_safe_part_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_PART_COMPONENT_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// A stable identifier for a single output part.
 ///
@@ -70,6 +99,28 @@ impl ExportPartKey {
             part_index,
             fencing_token,
         }
+    }
+
+    /// Checks that `resource_type` and `file_type` are safe to embed in a
+    /// file name or object key.
+    ///
+    /// Output stores call this before building any path, key or URL from the
+    /// key, so a name carrying a path separator or `..` is refused instead of
+    /// being joined onto the job directory.
+    pub fn check_components(&self) -> StorageResult<()> {
+        if !is_safe_part_component(&self.resource_type) {
+            return Err(StorageError::BulkExport(
+                BulkExportError::TypeNotExportable {
+                    resource_type: self.resource_type.clone(),
+                },
+            ));
+        }
+        if !is_safe_part_component(&self.file_type) {
+            return Err(StorageError::BulkExport(BulkExportError::InvalidRequest {
+                message: format!("unusable export file type {:?}", self.file_type),
+            }));
+        }
+        Ok(())
     }
 
     /// The `{resource_type}-{part_index}` segment used in download routes.
@@ -312,5 +363,59 @@ mod tests {
     #[tokio::test]
     async fn test_newline_failure_preserves_counts() {
         assert_failed_line_preserves_counts(r#"{"id":"2"}"#.len()).await;
+    }
+
+    #[test]
+    fn exportable_resource_types_are_letters_and_digits() {
+        for ok in ["Patient", "Observation", "OperationOutcome", "Custom2"] {
+            assert!(is_exportable_resource_type(ok), "{ok:?}");
+        }
+        let too_long = "A".repeat(65);
+        for bad in [
+            "",
+            "a/b",
+            "..",
+            "/Patient",
+            "Patient-1",
+            "Patient.json",
+            "Pati ent",
+            "Pati\u{e9}nt",
+            too_long.as_str(),
+        ] {
+            assert!(!is_exportable_resource_type(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn check_components_accepts_export_and_submit_keys() {
+        ExportPartKey::output("t1", ExportJobId::new(), "Patient", 0, 1)
+            .check_components()
+            .unwrap();
+        ExportPartKey::error("t1", ExportJobId::new(), "OperationOutcome", 0, 1)
+            .check_components()
+            .unwrap();
+        let locator = format!("submit-v1-{}", "0f".repeat(32));
+        let mut key = ExportPartKey::output("a/b", ExportJobId::new(), locator, 3, 9);
+        key.file_type = "deleted".to_string();
+        key.check_components().unwrap();
+    }
+
+    #[test]
+    fn check_components_refuses_path_syntax() {
+        for bad in ["", "a/b", "..", ".", "/abs", "a\\b", "C:x", "a.b", "a b"] {
+            let key = ExportPartKey::output("t1", ExportJobId::new(), bad, 0, 1);
+            assert!(
+                matches!(
+                    key.check_components(),
+                    Err(StorageError::BulkExport(
+                        BulkExportError::TypeNotExportable { .. }
+                    ))
+                ),
+                "{bad:?}"
+            );
+            let mut key = ExportPartKey::output("t1", ExportJobId::new(), "Patient", 0, 1);
+            key.file_type = bad.to_string();
+            assert!(key.check_components().is_err(), "{bad:?}");
+        }
     }
 }

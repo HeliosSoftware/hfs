@@ -144,7 +144,7 @@ fn write_parsed_bundle(
             Ok(())
         };
         if let Err(error) = ownership {
-            stats.count_owner_refusal(&error);
+            stats.count_owner_refusal(&error, "CodeSystem", &cs.id, &cs.url, cs.version.as_deref());
             stats
                 .errors
                 .push(format!("CodeSystem '{url}' import failed: {error}"));
@@ -181,7 +181,7 @@ fn write_parsed_bundle(
             Ok(())
         };
         if let Err(e) = &ownership {
-            stats.count_owner_refusal(e);
+            stats.count_owner_refusal(e, "ValueSet", &vs.id, &vs.url, vs.version.as_deref());
         }
         if let Err(e) = ownership.and_then(|()| write_value_set(conn, vs, stats)) {
             stats
@@ -203,7 +203,7 @@ fn write_parsed_bundle(
             Ok(())
         };
         if let Err(e) = &ownership {
-            stats.count_owner_refusal(e);
+            stats.count_owner_refusal(e, "ConceptMap", &cm.id, &cm.url, cm.version.as_deref());
         }
         if let Err(e) = ownership.and_then(|()| write_concept_map(conn, cm, stats)) {
             stats

@@ -31,10 +31,12 @@
 //! top-level field `__feN` that the emitter `$set`s to the unnest source and
 //! then `$unwind`s; `rec_N.node` → `__rec_N`, the unwound `repeat:` node.
 
+use helios_sof::{MAX_REPEAT_DEPTH, MAX_REPEAT_NODES};
 use mongodb::bson::{Bson, Document, doc};
 
 use crate::core::sof_runner::SofError;
 
+use super::emit::{REPEAT_LIMIT_MARKER, repeat_depth_message, repeat_nodes_message};
 use super::ir::{
     BinOp, BoundaryKind, BoundarySide, JsonPath, LitValue, PathStep, PlanNode, RowIndexScope,
     SqlExpr, UnaryOp, nearest_left_scope,
@@ -346,7 +348,14 @@ fn lower_source(
             let traversed: Bson = doc! {
                 "$function": {
                     "body": REPEAT_TRAVERSE_JS,
-                    "args": [seed, doc! { "$literal": bson_paths(&paths) }],
+                    "args": [
+                        seed,
+                        doc! { "$literal": bson_paths(&paths) },
+                        Bson::Int32(MAX_REPEAT_DEPTH as i32),
+                        Bson::Int32(MAX_REPEAT_NODES as i32),
+                        doc! { "$literal": format!("{REPEAT_LIMIT_MARKER}{}", repeat_depth_message()) },
+                        doc! { "$literal": format!("{REPEAT_LIMIT_MARKER}{}", repeat_nodes_message()) },
+                    ],
                     "lang": "js",
                 }
             }
@@ -392,10 +401,15 @@ fn bson_paths(paths: &[Vec<String>]) -> Bson {
 /// Server-side JS for `repeat:` — recursive pre-order traversal of the step
 /// paths from `root`, returning every descendant object node (the root itself
 /// is excluded). Mirrors the reference `recursiveTraverse`.
+///
+/// Throws `tooDeep` when a node sits `maxDepth` levels below `root`, and
+/// `tooMany` before collecting more than `maxNodes` nodes, the limits the
+/// in-process engine applies to the same traversal.
 const REPEAT_TRAVERSE_JS: &str = r#"
-function(root, paths) {
+function(root, paths, maxDepth, maxNodes, tooDeep, tooMany) {
   var out = [];
-  function visit(node) {
+  function visit(node, depth) {
+    if (depth >= maxDepth) { throw new Error(tooDeep); }
     for (var i = 0; i < paths.length; i++) {
       var cur = [node];
       var fields = paths[i];
@@ -413,11 +427,15 @@ function(root, paths) {
       }
       for (var m = 0; m < cur.length; m++) {
         var child = cur[m];
-        if (child && typeof child === 'object') { out.push(child); visit(child); }
+        if (child && typeof child === 'object') {
+          if (out.length >= maxNodes) { throw new Error(tooMany); }
+          out.push(child);
+          visit(child, depth + 1);
+        }
       }
     }
   }
-  if (root && typeof root === 'object') { visit(root); }
+  if (root && typeof root === 'object') { visit(root, 0); }
   return out;
 }
 "#;
@@ -1788,6 +1806,51 @@ mod tests {
         let out = emit_mongo(&plan, &[]).unwrap();
         assert_eq!(seed_of(&out.pipeline, "__rec_0"), "$data");
         assert_eq!(seed_of(&out.pipeline, "__rec_1"), "$data");
+    }
+
+    /// The traversal function is handed the limits of the in-process engine
+    /// and the errors a runner reads back as its refusals.
+    #[test]
+    fn repeat_traversal_is_given_the_depth_and_node_limits() {
+        use crate::sof::emit::repeat_limit_refusal;
+        use helios_sof::{MAX_REPEAT_DEPTH, MAX_REPEAT_NODES};
+
+        let plan = project(
+            recurse(scan(), "r.data", "rec_0"),
+            vec![col("a", path("rec_0.node", &["linkId"]))],
+        );
+        let out = emit_mongo(&plan, &[]).unwrap();
+        let set = out
+            .pipeline
+            .iter()
+            .find_map(|s| {
+                s.get_document("$set")
+                    .ok()
+                    .filter(|d| d.contains_key("__rec_0"))
+            })
+            .expect("the traversal stage");
+        let func = set
+            .get_document("__rec_0")
+            .unwrap()
+            .get_document("$function")
+            .unwrap();
+        let args = func.get_array("args").unwrap();
+        assert_eq!(args.len(), 6);
+        assert_eq!(args[2], Bson::Int32(MAX_REPEAT_DEPTH as i32));
+        assert_eq!(args[3], Bson::Int32(MAX_REPEAT_NODES as i32));
+        for arg in &args[4..] {
+            let thrown = arg.as_document().unwrap().get_str("$literal").unwrap();
+            assert!(repeat_limit_refusal(thrown).is_some(), "{thrown}");
+        }
+        let body = func.get_str("body").unwrap();
+        assert!(
+            body.contains("if (depth >= maxDepth) { throw new Error(tooDeep); }"),
+            "{body}"
+        );
+        assert!(
+            body.contains("if (out.length >= maxNodes) { throw new Error(tooMany); }"),
+            "{body}"
+        );
     }
 
     #[test]

@@ -64,6 +64,7 @@ pub mod error;
 pub mod exclusion;
 pub mod helpers;
 pub mod lifecycle;
+pub mod limits;
 pub mod metrics;
 pub mod middleware;
 pub mod patient;

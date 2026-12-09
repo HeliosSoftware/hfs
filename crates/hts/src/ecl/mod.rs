@@ -111,6 +111,64 @@ pub fn evaluate_hierarchy(
     evaluator::evaluate(conn, system_id, &expr)
 }
 
+/// The most hierarchy terms the filters of one `compose` may carry in total.
+///
+/// [`parser::MAX_FOCUS_CONCEPTS`] bounds one expression; a compose can carry
+/// any number of filters across its `include` and `exclude` clauses, so the
+/// same number bounds their sum.
+pub const MAX_COMPOSE_FOCUS_CONCEPTS: usize = parser::MAX_FOCUS_CONCEPTS;
+
+/// Refuse a `compose` whose filters ask for more than
+/// [`MAX_COMPOSE_FOCUS_CONCEPTS`] hierarchy terms in total.
+///
+/// Every focus concept of a `constraint =` filter counts as one term, and so
+/// does each `is-a`, `descendent-of`, `generalizes` or `is-not-a` filter on
+/// the concept code. A `constraint` value that does not parse counts as
+/// nothing here; evaluating it reports the parse error.
+///
+/// # Errors
+///
+/// Returns `HtsError::TooCostly` when the total passes the limit.
+#[cfg(feature = "sqlite")]
+pub fn check_compose_focus_budget(compose: &serde_json::Value) -> Result<(), HtsError> {
+    let mut total = 0usize;
+    for key in ["include", "exclude"] {
+        let Some(clauses) = compose[key].as_array() else {
+            continue;
+        };
+        for clause in clauses {
+            let Some(filters) = clause["filter"].as_array() else {
+                continue;
+            };
+            for filter in filters {
+                total = total.saturating_add(filter_focus_concepts(filter));
+                if total > MAX_COMPOSE_FOCUS_CONCEPTS {
+                    return Err(HtsError::TooCostly(format!(
+                        "the ValueSet compose filters carry more than the maximum of \
+                         {MAX_COMPOSE_FOCUS_CONCEPTS} hierarchy terms in total"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The hierarchy terms one compose filter asks for.
+#[cfg(feature = "sqlite")]
+fn filter_focus_concepts(filter: &serde_json::Value) -> usize {
+    let property = filter["property"].as_str().unwrap_or("");
+    let op = filter["op"].as_str().unwrap_or("");
+    match (property, op) {
+        ("constraint", "=") => filter["value"]
+            .as_str()
+            .and_then(|ecl| parser::parse(ecl).ok())
+            .map_or(0, |expr| expr.focus_concept_count()),
+        ("concept" | "code", "is-a" | "descendent-of" | "generalizes" | "is-not-a") => 1,
+        _ => 0,
+    }
+}
+
 /// Return the subset of `candidates` that are members of the ECL constraint.
 ///
 /// Evaluates `ecl` against `system_id` and intersects the resulting concept
@@ -139,4 +197,101 @@ pub fn filter_candidates(
         .filter(|c| member_codes.contains(c.as_str()))
         .cloned()
         .collect())
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn chain(terms: usize) -> String {
+        vec!["<< 1"; terms].join(" OR ")
+    }
+
+    fn constraint(ecl: &str) -> Value {
+        json!({"property": "constraint", "op": "=", "value": ecl})
+    }
+
+    fn is_too_costly(compose: &Value) -> bool {
+        match check_compose_focus_budget(compose) {
+            Ok(()) => false,
+            Err(HtsError::TooCostly(_)) => true,
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_compose_without_filters_is_within_budget() {
+        assert!(!is_too_costly(&json!({})));
+        assert!(!is_too_costly(&Value::Null));
+        assert!(!is_too_costly(&json!({"include": [{"system": "s"}]})));
+    }
+
+    #[test]
+    fn one_expression_at_the_limit_is_within_budget() {
+        let compose = json!({"include": [{
+            "system": "s",
+            "filter": [constraint(&chain(MAX_COMPOSE_FOCUS_CONCEPTS))]
+        }]});
+        assert!(!is_too_costly(&compose));
+    }
+
+    #[test]
+    fn filters_of_one_include_are_summed() {
+        let half = constraint(&chain(MAX_COMPOSE_FOCUS_CONCEPTS / 2));
+        let within = json!({"include": [{"system": "s", "filter": [half.clone(), half.clone()]}]});
+        assert!(!is_too_costly(&within));
+
+        let over = json!({"include": [{
+            "system": "s",
+            "filter": [half.clone(), half, constraint("<< 1")]
+        }]});
+        assert!(is_too_costly(&over));
+    }
+
+    #[test]
+    fn includes_and_excludes_are_summed() {
+        let half = json!({
+            "system": "s",
+            "filter": [constraint(&chain(MAX_COMPOSE_FOCUS_CONCEPTS / 2))]
+        });
+        let one = json!({"system": "s", "filter": [constraint("1")]});
+        let compose = json!({"include": [half.clone(), one], "exclude": [half]});
+        assert!(is_too_costly(&compose));
+    }
+
+    #[test]
+    fn each_hierarchy_filter_is_one_term() {
+        let filters = |n: usize| -> Vec<Value> {
+            ["is-a", "descendent-of", "generalizes", "is-not-a"]
+                .iter()
+                .cycle()
+                .take(n)
+                .enumerate()
+                .map(|(i, op)| {
+                    let property = if i % 2 == 0 { "concept" } else { "code" };
+                    json!({"property": property, "op": op, "value": "1"})
+                })
+                .collect()
+        };
+        let within =
+            json!({"include": [{"system": "s", "filter": filters(MAX_COMPOSE_FOCUS_CONCEPTS)}]});
+        assert!(!is_too_costly(&within));
+        let over = json!({"include": [{
+            "system": "s",
+            "filter": filters(MAX_COMPOSE_FOCUS_CONCEPTS + 1)
+        }]});
+        assert!(is_too_costly(&over));
+    }
+
+    #[test]
+    fn other_filters_and_unparseable_constraints_cost_nothing() {
+        let mut filters: Vec<Value> = (0..MAX_COMPOSE_FOCUS_CONCEPTS * 2)
+            .map(|_| json!({"property": "status", "op": "=", "value": "active"}))
+            .collect();
+        filters.push(constraint("<<< broken %%%"));
+        filters.push(constraint(&chain(MAX_COMPOSE_FOCUS_CONCEPTS)));
+        let compose = json!({"include": [{"system": "s", "filter": filters}]});
+        assert!(!is_too_costly(&compose));
+    }
 }

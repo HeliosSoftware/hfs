@@ -63,13 +63,21 @@ curl -o /dev/null -w "%{http_code}\n" http://localhost:8090/ui/hts   # 200 unles
 
 With both wired together:
 
-- FHIR search `:in` modifier on HFS (ValueSet expansion filtering).
+- FHIR search `:in` modifier, and `:below` / `:above` on a token `system|code`
+  value, on HFS (ValueSet expansion filtering), also at the end of a chain or
+  `_has`. `:not-in` is not implemented (`501`).
 - FHIRPath `memberOf()` and `subsumes()` on HFS, delegated through
   `FHIRPATH_TERMINOLOGY_SERVER`.
 - `crates/ui` terminology-proxy handlers (e.g. `/ui/editor/expand`), which
   read HTS through `WebState.terminology` rather than calling it directly
   from the browser.
 
-Without `HFS_TERMINOLOGY_SERVER` set, these features degrade gracefully
-(no terminology-backed filtering / proxy handlers return empty) rather
-than erroring.
+Without `HFS_TERMINOLOGY_SERVER` set, the search modifiers answer
+`501 Not Implemented`, the FHIRPath terminology functions raise an
+evaluation error, and the `crates/ui` proxy handlers return empty (`204`).
+With it set but an expansion failing (unknown ValueSet, HTS `422`
+`too-costly` above `HTS_MAX_EXPANSION_SIZE`, HTS unreachable),
+`Prefer: handling=strict` fails the search with an OperationOutcome
+(`400` / `422` / `501` / `503`); lenient handling (the default) drops the
+parameter and adds a `search.mode = outcome` warning entry to the first
+searchset page (#3466). See `crates/rest/README.md` for the full rules.
