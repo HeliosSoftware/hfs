@@ -728,7 +728,9 @@ inside your own network, list its origin instead.
 When `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set, these requests go
 through that proxy and the proxy resolves the host name. HFS then resolves the
 name itself before each request, and before following a redirect to another
-host, and refuses it when it resolves only to such addresses. It cannot check
+host, and refuses it when it resolves only to such addresses. The submitter
+reads the same error for that name as for any other failed fetch; which name
+resolved inward is in the server log at `warn`. HFS cannot check
 what the proxy resolves: a name only the proxy can resolve, or one that
 answers differently the second time, is the proxy's to refuse, and startup
 logs a `warn` saying so. The proxy's own host may be on a private address.

@@ -488,15 +488,21 @@ impl HttpSubmitInputFetcher {
 
     /// Refuses a URL outside the trusted providers, a literal private
     /// address or, with a proxy set, a name that resolves only to private
-    /// addresses, before any request is sent.
+    /// addresses, before any request is sent. The first two refusals say why:
+    /// the submitter wrote the address or the origin. The last reads like any
+    /// other failed fetch, and which name resolved inward goes to the log at
+    /// `warn` (#3649).
     async fn check_source(&self, url: &str) -> StorageResult<()> {
-        let refusal = match self.trusted_providers.refusal(url) {
-            Some(reason) => Some(reason),
-            None => self.trusted_providers.resolved_refusal(url).await,
-        };
-        match refusal {
+        let shown = redact_url(url);
+        if let Some(reason) = self.trusted_providers.refusal(url) {
+            return Err(Self::err(format!("{shown} {reason}")));
+        }
+        match self.trusted_providers.resolved_refusal(url).await {
             None => Ok(()),
-            Some(reason) => Err(Self::err(format!("{} {reason}", redact_url(url)))),
+            Some(reason) => Err(self.failure(
+                &shown,
+                format!("{shown} {reason} (its host name resolves only to such addresses)"),
+            )),
         }
     }
 
@@ -1789,8 +1795,8 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         if !self.trusted_providers.permits_url(url)
             || self.trusted_providers.resolved_refusal(url).await.is_some()
         {
-            // The GET that follows refuses the URL with the reason; the probe
-            // is best-effort and says nothing.
+            // The GET that follows refuses the URL; the probe is best-effort
+            // and says nothing.
             return Ok(None);
         }
         // Identity encoding on purpose: a gzip Content-Length would be the
