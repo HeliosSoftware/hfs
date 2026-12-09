@@ -4,10 +4,12 @@
 //! request declared and naming the session's user. It used to be recorded as
 //! a missing token, with no user. Which requests are refused does not change.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::routing::get;
 use axum::{Extension, Router};
@@ -28,9 +30,10 @@ const ISSUER: &str = "https://idp.example.com";
 
 const COOKIE: HeaderName = HeaderName::from_static("cookie");
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
-/// The cookie naming the seeded session.
+/// The cookie naming the seeded session: the store marks its cookie `Secure`,
+/// so it carries the `__Host-` prefix (#3181).
 fn session_cookie() -> HeaderValue {
-    HeaderValue::from_static("hfs_session=sess-1")
+    HeaderValue::from_static("__Host-hfs_session=sess-1")
 }
 
 #[derive(Clone, Default)]
@@ -131,6 +134,11 @@ fn store_with_session() -> Arc<SessionStore> {
 /// A one-route API behind the auth middleware, with a seeded session and a
 /// sink that keeps what the middleware records.
 fn server(exclusions: ExclusionFilter) -> (TestServer, CollectorSink) {
+    server_for_peer(exclusions, None)
+}
+
+/// [`server`], with every request arriving from `peer` when one is given.
+fn server_for_peer(exclusions: ExclusionFilter, peer: Option<&str>) -> (TestServer, CollectorSink) {
     let sink = CollectorSink::default();
     let auth = Arc::new(AuthMiddlewareState {
         provider: Arc::new(StubProvider),
@@ -153,6 +161,13 @@ fn server(exclusions: ExclusionFilter) -> (TestServer, CollectorSink) {
             }),
         )
         .layer(axum::middleware::from_fn_with_state(auth, auth_middleware));
+    let app = match peer {
+        Some(peer) => {
+            let peer: SocketAddr = peer.parse().expect("peer address");
+            app.layer(Extension(ConnectInfo(peer)))
+        }
+        None => app,
+    };
     (TestServer::new(app).expect("test server"), sink)
 }
 
@@ -217,7 +232,7 @@ async fn a_refused_request_with_an_unknown_session_cookie_names_no_user() {
     let (server, sink) = server(ExclusionFilter::new(vec![]));
     let response = server
         .get("/Patient")
-        .add_header(COOKIE, HeaderValue::from_static("hfs_session=nope"))
+        .add_header(COOKIE, HeaderValue::from_static("__Host-hfs_session=nope"))
         .add_header(SEC_FETCH_SITE, HeaderValue::from_static("cross-site"))
         .await;
     response.assert_status(StatusCode::UNAUTHORIZED);
@@ -287,4 +302,45 @@ async fn an_excluded_path_records_no_refusal_event() {
         .await
         .assert_status(StatusCode::UNAUTHORIZED);
     assert!(sink.events().is_empty());
+}
+
+/// A request needs no credential to be refused this way, so the refusals
+/// draw on the peer's failed-authentication budget (#2715): the first ten in
+/// a window are recorded, the rest are answered without a sink write.
+#[tokio::test]
+async fn a_flood_of_refused_requests_writes_a_bounded_number_of_events() {
+    let (server, sink) = server_for_peer(ExclusionFilter::new(vec![]), Some("203.0.113.40:40000"));
+    for i in 0..200 {
+        let cookie = HeaderValue::from_str(&format!("__Host-hfs_session=made-up-{i}")).unwrap();
+        let response = server
+            .get("/Patient")
+            .add_header(COOKIE, cookie)
+            .add_header(SEC_FETCH_SITE, HeaderValue::from_static("cross-site"))
+            .await;
+        response.assert_status(StatusCode::UNAUTHORIZED);
+        let body: Value = response.json();
+        assert_eq!(body["issue"][0]["details"]["text"], refused_text());
+    }
+
+    let events = sink.events();
+    assert_eq!(events.len(), 10, "ten events, not one per request");
+    assert!(events.iter().all(|e| e["outcomeDesc"] == refused_text()));
+}
+
+/// The budget is the one a missing or bad bearer draws on, not a second one.
+#[tokio::test]
+async fn refused_requests_and_missing_tokens_from_one_peer_share_a_budget() {
+    let (server, sink) = server_for_peer(ExclusionFilter::new(vec![]), Some("203.0.113.41:40000"));
+    for i in 0..100 {
+        let request = server
+            .get("/Patient")
+            .add_header(SEC_FETCH_SITE, HeaderValue::from_static("cross-site"));
+        let response = if i % 2 == 0 {
+            request.add_header(COOKIE, session_cookie()).await
+        } else {
+            request.await
+        };
+        response.assert_status(StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(sink.events().len(), 10);
 }

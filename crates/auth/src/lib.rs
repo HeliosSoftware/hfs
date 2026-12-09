@@ -53,8 +53,8 @@ pub use principal::{LaunchContext, Principal};
 pub use provider::{AuthProvider, jwks_bearer::JwksBearerAuthProvider};
 pub use scope::{ScopeSet, SmartPermissions};
 pub use session::{
-    AccessOutcome, LoginConfig, PENDING_COOKIE, PersistedPending, PersistedSession, RequestOrigin,
-    SESSION_COOKIE, SaveOutcome, Session, SessionPersistence, SessionPrincipal, SessionStore,
-    cookie_value, discover_endpoints, is_cross_origin, is_cross_site, is_foreign_write,
-    store_timestamp,
+    AccessOutcome, HOST_PENDING_COOKIE, HOST_SESSION_COOKIE, LoginConfig, PENDING_COOKIE,
+    PersistedPending, PersistedSession, RequestOrigin, SESSION_COOKIE, SaveOutcome, Session,
+    SessionPersistence, SessionPrincipal, SessionStore, cookie_value, discover_endpoints,
+    is_cross_origin, is_cross_site, is_foreign_write, store_timestamp,
 };
