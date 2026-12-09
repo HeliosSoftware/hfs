@@ -206,19 +206,42 @@ cargo build --release -p helios-hts --features R4,R4B,R5,R6,sqlite
 
 ## Network placement
 
-HTS authenticates no caller. Any peer that can reach the listener can read all
-of its content and change it: CodeSystem, ValueSet and ConceptMap writes,
-transaction Bundles, `POST /import`, `$closure` and the `/ui/hts/import` page.
+Unless `HTS_API_TOKEN` is set, HTS authenticates no caller. Any peer that can
+reach the listener can read all of its content and change it: CodeSystem,
+ValueSet and ConceptMap writes, `POST /import` and the `/ui/hts/import` page.
 An HFS that uses the server (`HFS_TERMINOLOGY_SERVER`) trusts its answers for
 validation, `:in` searches and FHIRPath `memberOf()` / `subsumes()`, so changing
 them changes results for every tenant of that HFS.
 
 - The default bind is `127.0.0.1`. The container image binds `0.0.0.0`, so
-  publish its port only to a private network, or put it behind a proxy that
-  authenticates callers.
-- On any address that is not loopback, HTS logs a warning at startup.
+  publish its port only to a private network, put it behind a proxy that
+  authenticates callers, or set `HTS_API_TOKEN`.
+- On any address that is not loopback, HTS logs a warning at startup, unless
+  `HTS_API_TOKEN` is set.
 - `HTS_CORS_ORIGINS` limits which web pages may read answers in a browser. It is
   not access control.
+
+### API token
+
+`HTS_API_TOKEN` (or `--api-token`) sets one shared secret. When it is set, every
+request that changes content needs `Authorization: Bearer <token>`:
+
+- `PUT`, `DELETE` and `PATCH` on any path (resource update and delete);
+- `POST /CodeSystem`, `POST /ValueSet`, `POST /ConceptMap` (resource create);
+- `POST /import`;
+- `POST /ui/hts/import`, the web UI's import. The UI passes the caller's
+  `Authorization` header on to `POST /import`. A browser does not add the
+  header to a form post, so the UI import works only through a proxy or client
+  that adds it.
+
+Without it, or with a wrong one, the answer is `401` with
+`WWW-Authenticate: Bearer` and an OperationOutcome (issue code `login`).
+Everything else stays open, the read operations sent by `POST` included:
+`$lookup`, `$validate-code`, `$subsumes`, `$expand`, `$translate`,
+`$batch-validate-code`, `$closure` (HTS computes the closure on each call and
+stores nothing) and the `POST /` batch (which runs only read operations). Unset
+or empty, every route is open as before. The token is compared in constant time
+and never logged; `hts run --help` does not print its value.
 
 ## Usage
 
@@ -368,6 +391,8 @@ hts run --storage-backend postgres \
 
 If `hts import` has not been run first, HTS creates the SQLite file (or `./data/hts.db` by default) and applies the schema automatically on startup. No migrations or init scripts are required. The PostgreSQL backend behaves the same way - the schema is created on first connection if it does not already exist. See [Storage Backends](#storage-backends) for backend details.
 
+On Unix, a SQLite database file HTS creates is owner-only (`0600`), and SQLite gives its `-wal` and `-shm` files the same mode. An existing database file keeps its mode, so when upgrading an existing deployment run `chmod 600` on the database and its `-wal` and `-shm` files yourself.
+
 ```
 Usage: hts run [OPTIONS]
 
@@ -386,6 +411,8 @@ Options:
                                    [default: 10485760]
       --max-expansion-size <N>     Max codes in a ValueSet expansion [env: HTS_MAX_EXPANSION_SIZE=]
                                    [default: 3500]
+      --api-token <API_TOKEN>      Shared bearer token for the routes that change content
+                                   [env: HTS_API_TOKEN]
   -h, --help                       Print help
 ```
 
@@ -396,7 +423,8 @@ Options:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HTS_SERVER_PORT` | 8090 | Server port |
-| `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind. Any other address than loopback is logged as a warning at startup: see [Network placement](#network-placement) |
+| `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind. Any other address than loopback is logged as a warning at startup when `HTS_API_TOKEN` is not set: see [Network placement](#network-placement) |
+| `HTS_API_TOKEN` | (none) | Shared bearer token. When set, resource create, update and delete, `POST /import` and `POST /ui/hts/import` need `Authorization: Bearer <token>` and answer `401` without it; reads and read operations stay open. Unset or empty leaves every route open. See [API token](#api-token) |
 | `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `HTS_SERVER_HOST` is a loopback address, and then only `localhost` and loopback addresses are allowed; any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HTS, list the public name here. |
 | `HTS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HTS_DATABASE_URL` | ./data/hts.db | SQLite database file path |
@@ -507,7 +535,7 @@ hts run --storage-backend postgres \
   --database-url "postgresql://user:pass@db.example.com/hts?sslmode=verify-full&sslrootcert=/etc/hts/db-ca.pem"
 ```
 
-Terminology statements run with a 30 s `statement_timeout`, the same as the HTTP request timeout, so a statement is stopped once its request has timed out. An `options=-c statement_timeout=...` parameter in the URL takes precedence; other `options` are kept. The timeout is for requests: startup migration, the bootstrap import and `hts import` run without it. A `regex` filter value longer than 1,024 bytes is refused with 400. `regex` filters are matched by the server with the Rust `regex` crate on both backends, in time linear in the pattern and the data; a pattern that uses backreferences or lookaround is refused with 400.
+Terminology statements run with a 30 s `statement_timeout`, the same as the HTTP request timeout, so a statement is stopped once its request has timed out. An `options=-c statement_timeout=...` parameter in the URL takes precedence; other `options` are kept. The timeout is for requests: startup migration, the bootstrap import and `hts import` run without it. A `regex` filter value longer than 1,024 bytes is refused with 400. `regex` filters are matched by the server with the Rust `regex` crate on both backends, in time linear in the pattern and the data; a pattern that uses backreferences or lookaround is refused with 400. The matching runs on a blocking thread, not on an async worker, and stops when its request times out or is dropped, so a request is answered `408` at the 30 s request timeout whatever its `regex` filters.
 
 The PostgreSQL pool holds 32 connections. A ValueSet expansion that no cache answers (`$expand`, and `ValueSet/$validate-code` when it has to compute the expansion) runs in one of 8 slots, so that slow expansions cannot occupy the whole pool and `$lookup`, `$validate-code` and reads keep being answered. An expansion waits up to 5 s for a slot without holding a connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`.
 
@@ -906,6 +934,10 @@ curl -X POST http://localhost:8090/ConceptMap/\$translate \
     ]
   }'
 ```
+
+With `url`, only that ConceptMap answers. Without `url`, HTS searches every stored ConceptMap, then keeps only the matches from the maps with the strongest authority rank among those that matched (see [ig-publisher-compatibility.md §2a](docs/ig-publisher-compatibility.md)). If a map from the package that owns its canonical URL matches, or one a native importer wrote from the publisher's own distribution (the SNOMED CT association-refset maps), maps of unknown provenance (`POST /import`, CRUD writes, CLI bundles) do not add targets to the answer. If only maps of unknown provenance match, they all answer. A map stored before ConceptMaps had a rank counts as unknown.
+
+The rank is compared across every map that matches the request, whatever its target code system. For example, an inactive SNOMED CT code that an association refset maps to its replacement is answered by that refset alone, and a local map from the same code to another code system is left out. Pass `targetSystem` (or `url`) to get the local map's targets.
 
 ### Create a CodeSystem
 

@@ -5,7 +5,8 @@
 //! names and every file URL come from the submitter, so each request is one
 //! the server makes on the submitter's behalf. Unless
 //! `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS=true`, none of them may reach a
-//! loopback, private, link-local, shared (CGNAT) or unspecified address:
+//! loopback, private, link-local, shared (CGNAT) or otherwise non-public
+//! address ([`is_blocked_ip`]):
 //!
 //! 1. A URL whose host is such an address literally is refused before any
 //!    request is sent ([`url_is_blocked`]), on the first request and on
@@ -19,10 +20,12 @@
 //! a proxy is set ([`ProxyHosts`]):
 //!
 //! - a name is resolved here before the request is sent and before a redirect
-//!   to another host is followed, and refused when it resolves only to such
-//!   addresses ([`name_resolves_inward`]). The proxy resolves the name again,
-//!   so a name only the proxy can resolve, or one that answers differently
-//!   the second time, is the proxy's to refuse;
+//!   to another host is followed, and refused when any address it resolves
+//!   to is such an address ([`name_resolves_inward`]): the proxy, not this
+//!   check, picks the address it connects to, so a name carrying both a
+//!   public and a private record is refused (#3509). The proxy resolves the
+//!   name again, so a name only the proxy can resolve, or one that answers
+//!   differently the second time, is the proxy's to refuse;
 //! - the proxy's own host is the operator's choice and is resolved without
 //!   the filter.
 //!
@@ -32,7 +35,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -115,24 +118,21 @@ pub(crate) fn dns_name(url: &Url) -> Option<&str> {
     }
 }
 
-/// Whether there is at least one address and every one is blocked.
-fn only_blocked(addrs: impl Iterator<Item = SocketAddr>) -> bool {
-    let mut any = false;
-    for addr in addrs {
-        if !is_blocked_ip(addr.ip()) {
-            return false;
-        }
-        any = true;
-    }
-    any
+/// Whether any of the addresses a name resolved to is blocked. This is the
+/// rule ahead of a proxied request, where the proxy picks the address it
+/// connects to. [`PublicOnlyResolver`] serves the direct path, where the
+/// connection goes to an address that passed, and refuses a name only when
+/// every address is blocked. No address at all is not a refusal.
+fn any_blocked(addrs: impl IntoIterator<Item = SocketAddr>) -> bool {
+    addrs.into_iter().any(|addr| is_blocked_ip(addr.ip()))
 }
 
-/// Whether `host` resolves here, and only to blocked addresses. A name that
+/// Whether `host` resolves here to at least one blocked address. A name that
 /// does not resolve, or not within [`NAME_CHECK_TIMEOUT`], is not refused: a
 /// proxy may be the only resolver that knows it.
 pub(crate) async fn name_resolves_inward(host: &str) -> bool {
     match tokio::time::timeout(NAME_CHECK_TIMEOUT, tokio::net::lookup_host((host, 0))).await {
-        Ok(Ok(addrs)) => only_blocked(addrs),
+        Ok(Ok(addrs)) => any_blocked(addrs),
         _ => false,
     }
 }
@@ -150,7 +150,7 @@ pub(crate) fn name_resolves_inward_blocking(host: &str) -> bool {
         let _ = sender.send(resolved);
     });
     match receiver.recv_timeout(NAME_CHECK_TIMEOUT) {
-        Ok(Ok(addrs)) => only_blocked(addrs.into_iter()),
+        Ok(Ok(addrs)) => any_blocked(addrs),
         _ => false,
     }
 }
@@ -158,36 +158,11 @@ pub(crate) fn name_resolves_inward_blocking(host: &str) -> bool {
 /// Why a URL was refused, after the URL itself.
 pub(crate) const REFUSED_DESTINATION: &str = "is not a permitted destination: loopback, private and link-local addresses are refused unless HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS=true or the origin is listed in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS";
 
-/// Whether `ip` is an address a submitter-chosen request must not reach:
-/// loopback, private, link-local, shared (CGNAT), `0.0.0.0/8` or unspecified,
-/// including the IPv4-mapped IPv6 form of each.
+/// Whether `ip` is an address a submitter-chosen request must not reach: the
+/// rule shared with Subscription deliveries and SQL-on-FHIR remote
+/// `resolve()`, private addresses included.
 pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_v4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_blocked_v4(v4),
-            None => v6.is_loopback() || v6.is_unspecified() || is_v6_private_or_link(&v6),
-        },
-    }
-}
-
-fn is_blocked_v4(v4: Ipv4Addr) -> bool {
-    let [first, second, ..] = v4.octets();
-    // 100.64.0.0/10, shared address space (RFC 6598): carrier NAT, and the
-    // range some clouds put internal services in.
-    let shared = first == 100 && (second & 0xc0) == 64;
-    // 0.0.0.0/8, "this network": Linux connects 0.0.0.0 to the local host.
-    let this_network = first == 0;
-    v4.is_loopback() || v4.is_private() || v4.is_link_local() || shared || this_network
-}
-
-fn is_v6_private_or_link(addr: &Ipv6Addr) -> bool {
-    let first = addr.segments()[0];
-    // fc00::/7, unique local addresses (RFC 4193).
-    let unique_local = (first & 0xfe00) == 0xfc00;
-    // fe80::/10, link-local addresses.
-    let link_local = (first & 0xffc0) == 0xfe80;
-    unique_local || link_local
+    helios_observability::egress::is_blocked_address(ip, false)
 }
 
 /// Whether the host of `url` is a literal blocked address. A DNS name passes
@@ -281,14 +256,26 @@ mod tests {
             "100.127.255.254",
             "0.0.0.0",
             "0.1.2.3",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
             "::1",
             "::",
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
+            "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
             "::ffff:169.254.169.254",
+            "::10.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "2002:a00:1::1",
+            "2001:0:5db8:d822:0:ffff:f5ff:fffe",
         ] {
             assert!(is_blocked_ip(blocked.parse().unwrap()), "{blocked}");
         }
@@ -300,6 +287,7 @@ mod tests {
             "172.32.0.1",
             "2606:4700::1",
             "::ffff:93.184.216.34",
+            "64:ff9b::93.184.216.34",
         ] {
             assert!(!is_blocked_ip(public.parse().unwrap()), "{public}");
         }
@@ -316,6 +304,7 @@ mod tests {
             "http://0/x",
             "http://169.254.169.254/latest/meta-data",
             "https://[fd00::1]/manifest.json",
+            "http://[64:ff9b::a9fe:a9fe]/latest/meta-data",
         ] {
             assert!(url_is_blocked(&Url::parse(url).unwrap()), "{url}");
         }
@@ -406,6 +395,32 @@ mod tests {
             None
         );
         assert_eq!(dns_name(&Url::parse("http://[::1]/x").unwrap()), None);
+    }
+
+    fn addrs(ips: &[&str]) -> Vec<SocketAddr> {
+        ips.iter()
+            .map(|ip| SocketAddr::new(ip.parse().unwrap(), 0))
+            .collect()
+    }
+
+    #[test]
+    fn ahead_of_a_proxied_request_one_blocked_address_refuses_the_name() {
+        for mixed in [
+            ["93.184.216.34", "10.0.0.5"],
+            ["10.0.0.5", "93.184.216.34"],
+            ["2606:4700::1", "::1"],
+            ["93.184.216.34", "169.254.169.254"],
+            ["93.184.216.34", "::ffff:127.0.0.1"],
+        ] {
+            assert!(any_blocked(addrs(&mixed)), "{mixed:?}");
+        }
+        assert!(any_blocked(addrs(&["127.0.0.1", "::1"])));
+        assert!(any_blocked(addrs(&["192.168.1.1"])));
+
+        assert!(!any_blocked(addrs(&["93.184.216.34", "2606:4700::1"])));
+        assert!(!any_blocked(addrs(&["8.8.8.8"])));
+        // A name that resolved to nothing is left to the proxy.
+        assert!(!any_blocked(addrs(&[])));
     }
 
     /// The proxy is reached although its name resolves to loopback, and it is

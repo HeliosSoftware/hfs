@@ -110,6 +110,7 @@ fn body_too_large(max_body_size: usize) -> RestError {
 /// judged is the document stored.
 struct RestPatchValidator<'a> {
     validation: &'a crate::validation::ValidationService,
+    default_fhir_version: FhirVersion,
     authority: &'a (dyn Fn(&str, &Value) -> RestResult<()> + Send + Sync),
     /// The authority refusal of the entry that failed the transaction, kept
     /// so the bundle answers with it rather than with the `422` a rejected
@@ -128,6 +129,22 @@ impl RestPatchValidator<'_> {
 
 #[async_trait::async_trait]
 impl PatchCandidateValidator for RestPatchValidator<'_> {
+    fn prepare_patch_candidate(
+        &self,
+        version: FhirVersion,
+        resource_type: &str,
+        current: &Value,
+        candidate: &mut Value,
+    ) {
+        super::subscription_activation::apply_with_default(
+            self.default_fhir_version,
+            version,
+            resource_type,
+            candidate,
+            Some(current),
+        );
+    }
+
     async fn validate_patch_candidate(
         &self,
         tenant: &helios_persistence::tenant::TenantContext,
@@ -730,14 +747,14 @@ where
                     }
                     // A PATCH entry is applied inside the storage transaction,
                     // so what it may disclose is judged here: a patch that
-                    // tests stored content needs `read`, and so does the
-                    // patched resource in the response.
+                    // tests or relocates stored content needs `read`, and so
+                    // does the patched resource in the response.
                     if bundle_entry.method == BundleMethod::Patch {
                         let read = StoredContentGrant::of(Some(principal), &resource_type);
                         if let Some(document) = &bundle_entry.resource
                             && let Ok(patch) = decode_bundle_patch_resource(document, fhir_version)
                         {
-                            read.admit_unseen_tests(
+                            read.admit_unseen_use(
                                 &resource_type,
                                 &patch,
                                 Some(&format!("transaction entry {index}")),
@@ -832,18 +849,25 @@ where
         ) {
             continue;
         }
-        let (resource_type, _) =
+        let (resource_type, entry_id) =
             parse_request_url(&entry.url).map_err(|error| RestError::BadRequest {
                 message: format!("Entry {index}: {error}"),
             })?;
         admit_bundle_mutation(
             &entry.method,
             &resource_type,
+            (!entry_id.is_empty()).then_some(entry_id.as_str()),
             entry.resource.as_ref(),
             fhir_version,
         )
         .map_err(|error| match error {
             RestError::BadRequest { message } => RestError::BadRequest {
+                message: format!("Entry {index}: {message}"),
+            },
+            RestError::MissingElement { message } => RestError::MissingElement {
+                message: format!("Entry {index}: {message}"),
+            },
+            RestError::InvalidElementValue { message } => RestError::InvalidElementValue {
                 message: format!("Entry {index}: {message}"),
             },
             other => other,
@@ -984,7 +1008,7 @@ where
         let Some(resource) = entry.resource.as_mut() else {
             continue;
         };
-        let (resource_type, _) =
+        let (resource_type, id) =
             parse_request_url(&entry.url).map_err(|e| RestError::InvalidElementValue {
                 message: format!("Entry {}: {}", index, e),
             })?;
@@ -992,6 +1016,25 @@ where
             .validation()
             .prepare_write(tenant.tenant_id(), fhir_version, &resource_type, resource)
             .await?;
+        if entry.method == BundleMethod::Put && entry.criteria.is_none() && !id.is_empty() {
+            super::subscription_activation::apply_to_update(
+                state,
+                tenant.context(),
+                fhir_version,
+                &resource_type,
+                &id,
+                resource,
+            )
+            .await;
+        } else {
+            super::subscription_activation::apply(
+                state,
+                fhir_version,
+                &resource_type,
+                resource,
+                None,
+            );
+        }
     }
 
     // Sort by processing order: DELETE -> POST -> PUT/PATCH -> GET
@@ -1020,6 +1063,7 @@ where
     };
     let patch_validator = RestPatchValidator {
         validation: state.validation(),
+        default_fhir_version: state.config().default_fhir_version,
         authority: &patch_authority,
         authority_refusal: std::sync::Mutex::new(None),
     };
@@ -1698,7 +1742,7 @@ where
             }
 
             if let Err(error) =
-                admit_bundle_mutation(&method, &resource_type, Some(&resource), fhir_version)
+                admit_bundle_mutation(&method, &resource_type, None, Some(&resource), fhir_version)
             {
                 return entry_failure(error);
             }
@@ -1732,6 +1776,13 @@ where
             {
                 return entry_failure(e);
             }
+            super::subscription_activation::apply(
+                state,
+                fhir_version,
+                &resource_type,
+                &mut resource,
+                None,
+            );
 
             // Conditional create. The criteria are passed verbatim, as the
             // resource endpoint passes its `If-None-Exist` header and as the
@@ -1824,9 +1875,13 @@ where
                 }
             };
 
-            if let Err(error) =
-                admit_bundle_mutation(&method, &resource_type, Some(&resource), fhir_version)
-            {
+            if let Err(error) = admit_bundle_mutation(
+                &method,
+                &resource_type,
+                (!id.is_empty()).then_some(id.as_str()),
+                Some(&resource),
+                fhir_version,
+            ) {
                 return entry_failure(error);
             }
             if let Err(error) = super::subscription_authority::admit_write(
@@ -1868,6 +1923,13 @@ where
                     // validator's own multi-issue outcome, verbatim (#504).
                     return entry_failure(e);
                 }
+                super::subscription_activation::apply(
+                    state,
+                    fhir_version,
+                    &resource_type,
+                    &mut resource,
+                    None,
+                );
 
                 return match state
                     .storage()
@@ -1972,6 +2034,15 @@ where
             {
                 return entry_failure(e);
             }
+            super::subscription_activation::apply_to_update(
+                state,
+                tenant.context(),
+                fhir_version,
+                &resource_type,
+                &id,
+                &mut resource,
+            )
+            .await;
 
             // With a held `ifMatch` the write is a compare-and-swap against the
             // row the precondition was evaluated on, as `handlers::update`
@@ -2031,7 +2102,9 @@ where
             }
         }
         BundleMethod::Delete => {
-            if let Err(error) = admit_bundle_mutation(&method, &resource_type, None, fhir_version) {
+            if let Err(error) =
+                admit_bundle_mutation(&method, &resource_type, None, None, fhir_version)
+            {
                 return entry_failure(error);
             }
 
@@ -2197,6 +2270,7 @@ where
     if let Err(error) = admit_bundle_mutation(
         &BundleMethod::Patch,
         resource_type,
+        None,
         entry.get("resource"),
         fhir_version,
     ) {
@@ -2213,7 +2287,7 @@ where
     };
     let read = StoredContentGrant::of(principal, resource_type);
     if let Err(error) =
-        read.admit_unseen_tests(resource_type, &patch, Some(&format!("batch entry {index}")))
+        read.admit_unseen_use(resource_type, &patch, Some(&format!("batch entry {index}")))
     {
         return entry_failure(error);
     }
@@ -2294,9 +2368,17 @@ where
     let judged_above = |_: &str, _: &Value| -> RestResult<()> { Ok(()) };
     let validator = RestPatchValidator {
         validation: state.validation(),
+        default_fhir_version: state.config().default_fhir_version,
         authority: &judged_above,
         authority_refusal: std::sync::Mutex::new(None),
     };
+    let mut candidate = candidate;
+    validator.prepare_patch_candidate(
+        current.fhir_version(),
+        resource_type,
+        current.content(),
+        &mut candidate,
+    );
     if let Err(outcome) = validator
         .validate_patch_candidate(
             tenant.context(),
@@ -2514,6 +2596,7 @@ where
 fn admit_bundle_mutation(
     method: &BundleMethod,
     resource_type: &str,
+    url_id: Option<&str>,
     resource: Option<&Value>,
     fhir_version: FhirVersion,
 ) -> RestResult<()> {
@@ -2523,6 +2606,37 @@ fn admit_bundle_mutation(
         })?;
 
         admit_resource_type(resource_type, resource, fhir_version)?;
+
+        if matches!(method, BundleMethod::Put)
+            && let Some(url_id) = url_id
+        {
+            match resource.get("id") {
+                None => {
+                    return Err(RestError::MissingElement {
+                        message: format!(
+                            "PUT {resource_type}/{url_id} requires the resource to carry an id matching the URL; it has none"
+                        ),
+                    });
+                }
+                Some(body_id) => match body_id.as_str() {
+                    None => {
+                        return Err(RestError::InvalidElementValue {
+                            message: format!(
+                                "PUT {resource_type}/{url_id} requires the resource id to be a string matching the URL"
+                            ),
+                        });
+                    }
+                    Some(body_id) if body_id != url_id => {
+                        return Err(RestError::BadRequest {
+                            message: format!(
+                                "Resource ID in body ({body_id}) does not match URL ({resource_type}/{url_id})"
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
     }
 
     // A DELETE entry has no payload to admit the type through, and a URL
@@ -4259,25 +4373,35 @@ where
     )
 }
 
-/// The interaction a bundle entry is authorized for: a GET entry whose URL is
-/// a search is a `Search`, as the direct `GET [type]?query` is; every other
-/// GET (read, vread, history) is a `Read`; the writes follow the method.
+/// The interaction a bundle entry is authorized for, as the authorization
+/// middleware judges the direct request: a search, a type history and a
+/// system history are a `Search` (SMART App Launch 2.2, #2980); a read, a
+/// vread and an instance history are a `Read`; the writes follow the method.
 fn entry_operation(method: &BundleMethod, get_target: Option<&GetEntryTarget>) -> FhirOperation {
     match get_target {
-        Some(GetEntryTarget::Search { .. } | GetEntryTarget::CompartmentSearch { .. }) => {
-            FhirOperation::Search
-        }
+        Some(
+            GetEntryTarget::Search { .. }
+            | GetEntryTarget::CompartmentSearch { .. }
+            | GetEntryTarget::History {
+                level: HistoryLevel::Type { .. } | HistoryLevel::System,
+                ..
+            },
+        ) => FhirOperation::Search,
         _ => bundle_method_to_fhir_operation(method),
     }
 }
 
-/// The resource type a bundle entry is authorized on: a compartment search's
-/// target type (`*` for every member type), as the authorization middleware
-/// judges the direct `GET [compartment]/[id]/[type]`; otherwise the first
-/// segment of the URL.
+/// The resource type a bundle entry is authorized on, as the authorization
+/// middleware judges the direct request: a compartment search's target type
+/// (`*` for every member type), the all-resource type `*` for a system
+/// history; otherwise the first segment of the URL.
 fn entry_scope_type<'a>(resource_type: &'a str, get_target: Option<&'a GetEntryTarget>) -> &'a str {
     match get_target {
         Some(GetEntryTarget::CompartmentSearch { target_type, .. }) => target_type,
+        Some(GetEntryTarget::History {
+            level: HistoryLevel::System,
+            ..
+        }) => "*",
         _ => resource_type,
     }
 }
@@ -4866,6 +4990,36 @@ mod tests {
             classify_get_entry_url(""),
             Err("Entry request.url is empty".to_string())
         );
+    }
+
+    /// #2980: a GET entry is authorized for the permission and type the
+    /// authorization middleware judges its direct request on. Type and system
+    /// history are a search, system history on the all-resource type `*`.
+    #[test]
+    fn get_entries_are_authorized_like_their_direct_requests() {
+        let cases = [
+            ("Patient?name=x", FhirOperation::Search, "Patient"),
+            ("Patient/p1", FhirOperation::Read, "Patient"),
+            ("Patient/p1/_history/2", FhirOperation::Read, "Patient"),
+            ("Patient/p1/_history", FhirOperation::Read, "Patient"),
+            ("Patient/_history", FhirOperation::Search, "Patient"),
+            ("_history", FhirOperation::Search, "*"),
+            ("/_history?_count=1", FhirOperation::Search, "*"),
+        ];
+        for (url, operation, scope_type) in cases {
+            let target = classify_get_entry_url(url).unwrap();
+            let (resource_type, _) = parse_request_url(url).unwrap();
+            assert_eq!(
+                entry_operation(&BundleMethod::Get, Some(&target)),
+                operation,
+                "{url}"
+            );
+            assert_eq!(
+                entry_scope_type(&resource_type, Some(&target)),
+                scope_type,
+                "{url}"
+            );
+        }
     }
 
     /// #478: the searchset entry result embeds the bundle at 200 with no
@@ -6830,13 +6984,74 @@ mod tests {
     #[test]
     fn a_delete_entry_needs_a_resource_type_of_the_version() {
         let version = FhirVersion::default_enabled();
-        let refused = admit_bundle_mutation(&BundleMethod::Delete, "p1", None, version)
+        let refused = admit_bundle_mutation(&BundleMethod::Delete, "p1", None, None, version)
             .expect_err("p1 is not a resource type");
         assert!(
             matches!(refused, RestError::UnknownResourceType { .. }),
             "{refused:?}"
         );
-        assert!(admit_bundle_mutation(&BundleMethod::Delete, "Patient", None, version).is_ok());
+        assert!(
+            admit_bundle_mutation(&BundleMethod::Delete, "Patient", None, None, version).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_put_entry_body_id_is_judged_against_the_url_id() {
+        let version = FhirVersion::default_enabled();
+        let admit = |url_id: Option<&str>, resource: &Value| {
+            admit_bundle_mutation(
+                &BundleMethod::Put,
+                "Patient",
+                url_id,
+                Some(resource),
+                version,
+            )
+        };
+
+        let matching = serde_json::json!({"resourceType": "Patient", "id": "p1"});
+        assert!(admit(Some("p1"), &matching).is_ok());
+
+        let absent = serde_json::json!({"resourceType": "Patient"});
+        let refused = admit(Some("p1"), &absent).expect_err("body has no id");
+        assert!(
+            matches!(refused, RestError::MissingElement { .. }),
+            "{refused:?}"
+        );
+
+        let non_string = serde_json::json!({"resourceType": "Patient", "id": 7});
+        let refused = admit(Some("p1"), &non_string).expect_err("body id is not a string");
+        assert!(
+            matches!(refused, RestError::InvalidElementValue { .. }),
+            "{refused:?}"
+        );
+
+        let mismatched = serde_json::json!({"resourceType": "Patient", "id": "other"});
+        let refused = admit(Some("p1"), &mismatched).expect_err("body id names another instance");
+        match refused {
+            RestError::BadRequest { message } => {
+                assert!(
+                    message.contains("other") && message.contains("Patient/p1"),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+
+        assert!(
+            admit(None, &absent).is_ok(),
+            "a conditional PUT may omit the body id"
+        );
+        assert!(
+            admit_bundle_mutation(
+                &BundleMethod::Post,
+                "Patient",
+                Some("p1"),
+                Some(&absent),
+                version
+            )
+            .is_ok(),
+            "only PUT compares the body id"
+        );
     }
 
     /// The transaction arm's parser is the choke point for every method: a
@@ -8479,6 +8694,7 @@ mod tests {
         };
         let validator = RestPatchValidator {
             validation: &validation,
+            default_fhir_version: FhirVersion::default(),
             authority: &refuse,
             authority_refusal: std::sync::Mutex::new(None),
         };
@@ -8521,6 +8737,7 @@ mod tests {
         let admit = |_: &str, _: &Value| -> RestResult<()> { Ok(()) };
         let validator = RestPatchValidator {
             validation: &validation,
+            default_fhir_version: FhirVersion::default(),
             authority: &admit,
             authority_refusal: std::sync::Mutex::new(None),
         };
@@ -8542,6 +8759,7 @@ mod tests {
         };
         let validator = RestPatchValidator {
             validation: &validation,
+            default_fhir_version: FhirVersion::default(),
             authority: &refuse,
             authority_refusal: std::sync::Mutex::new(None),
         };
