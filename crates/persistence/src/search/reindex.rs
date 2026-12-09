@@ -10237,18 +10237,69 @@ mod tests {
         events: Arc<std::sync::Mutex<Vec<ContractEvent>>>,
     }
 
-    impl tracing::Subscriber for CaptureContract {
-        // Tests on other threads hit the same callsites with no subscriber; a
-        // callsite first registered there caches "never" and would drop the
-        // event here unless this subscriber says it always wants it.
+    /// Keeps `tracing-core`'s callsite interest cache in dynamic (`sometimes`)
+    /// mode for this module's callsites for the lifetime of the test binary.
+    ///
+    /// `tracing-core`'s `Dispatchers::has_just_one` fast path stays `true`
+    /// while at most one scoped `Dispatch` exists. When only one contract test
+    /// has called `set_default`, any parallel test thread without a subscriber
+    /// that hits an unregistered callsite first runs `Rebuilder::JustOne`
+    /// against its own `NoSubscriber` and caches `Interest::never()` globally,
+    /// dropping events on the capturing thread until a second dispatcher is
+    /// registered. Holding two live `Dispatch`es (without touching the global
+    /// default, which `#[tracing_test::traced_test]` tests claim for
+    /// themselves) permanently clears `has_just_one` so every callsite queries
+    /// registered dispatchers and caches `Interest::sometimes()` for
+    /// `helios_persistence::search::reindex`.
+    struct KeepReindexCallsitesEnabled;
+
+    impl tracing::Subscriber for KeepReindexCallsitesEnabled {
         fn register_callsite(
             &self,
-            _: &'static tracing::Metadata<'static>,
+            meta: &'static tracing::Metadata<'static>,
         ) -> tracing::subscriber::Interest {
-            tracing::subscriber::Interest::always()
+            if meta.target() == "helios_persistence::search::reindex" {
+                tracing::subscriber::Interest::sometimes()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
         }
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
+            false
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn pin_reindex_callsite_interest() {
+        static PINNED: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+        PINNED.get_or_init(|| {
+            [
+                tracing::Dispatch::new(KeepReindexCallsitesEnabled),
+                tracing::Dispatch::new(KeepReindexCallsitesEnabled),
+            ]
+        });
+    }
+
+    impl tracing::Subscriber for CaptureContract {
+        fn register_callsite(
+            &self,
+            meta: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            if meta.target() == "helios_persistence::search::reindex" {
+                tracing::subscriber::Interest::sometimes()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.target() == "helios_persistence::search::reindex"
         }
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
             tracing::span::Id::from_u64(1)
@@ -10306,14 +10357,14 @@ mod tests {
         tracing::subscriber::DefaultGuard,
         Arc<std::sync::Mutex<Vec<ContractEvent>>>,
     ) {
+        pin_reindex_callsite_interest();
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let guard = tracing::subscriber::set_default(CaptureContract {
             events: events.clone(),
         });
-        // A callsite first hit by another test's thread with no subscriber
-        // stays cached as disabled; recompute against this scoped one. No
-        // process-wide default: `tracing_test` tests in this binary install
-        // their own and panic when one is already set.
+        // Rebuild after pinning and installing the thread-local subscriber so
+        // any callsite registered before the first `capture_contract` call is
+        // switched off `Interest::never()`.
         tracing::callsite::rebuild_interest_cache();
         (guard, events)
     }
