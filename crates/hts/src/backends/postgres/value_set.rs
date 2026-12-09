@@ -52,6 +52,9 @@ fn closure_count_get(system_id: &str, root_code: &str) -> Option<u32> {
 }
 
 fn closure_count_put(system_id: &str, root_code: &str, count: u32) {
+    if !crate::backends::cache_key_fits(&(system_id, root_code)) {
+        return;
+    }
     if let Ok(mut g) = closure_count_cache().write() {
         if g.len() >= CLOSURE_COUNT_CACHE_MAX {
             return;
@@ -279,6 +282,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             }
         }
 
+        let _slot = self.expansion_slots.acquire().await?;
         let mut client = self
             .pool
             .get()
@@ -1025,7 +1029,8 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                 /*implicit=*/ false,
             )?;
             let total = filtered.len() as u32;
-            let tree = build_hierarchical_expansion(&client, filtered).await?;
+            let tree =
+                build_hierarchical_expansion(&client, filtered, req.max_expansion_size).await?;
             return Ok(ExpandResponse {
                 total: Some(total),
                 offset: None,
@@ -1182,6 +1187,20 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         // OperationOutcome with UNKNOWN_CODESYSTEM_VERSION_EXP
                         // the IG version/vs-expand-v-wb fixtures expect).
                         // Mirrors sqlite/value_set.rs:1318-1357.
+                        let _slot = match self.expansion_slots.try_acquire() {
+                            Some(slot) => slot,
+                            None => {
+                                drop(client);
+                                let slot = self.expansion_slots.acquire().await?;
+                                client = self.pool.get().await.map_err(|e| {
+                                    HtsError::StorageError(format!(
+                                        "Pool error: {}",
+                                        error_chain(&e)
+                                    ))
+                                })?;
+                                slot
+                            }
+                        };
                         let empty: HashMap<String, String> = HashMap::new();
                         let codes = match compute_expansion(
                             &client,
@@ -2955,7 +2974,8 @@ async fn pg_expand_vs_reference(
 ///   with boolean-style "absence means false" for the `= false` case.
 /// - `is-a`: a recursive CTE walking `concept_hierarchy` downward from the
 ///   root (including the root itself).
-/// - `regex`: POSIX ERE match against `code` or `display` via PG's `~`.
+/// - `regex`: whole-value match against `code`, `display` or a named property,
+///   evaluated in Rust with the `regex` crate.
 ///
 /// Also supported: `descendent-of`, `child-of`, `!=`, `is-not-a`,
 /// `generalizes`, and comma-separated `in` / `not-in`. Unknown ops (e.g.
@@ -3419,15 +3439,9 @@ async fn pg_filter_child_of(
         .collect())
 }
 
-/// Regex match against the named property using PG's POSIX `~` operator.
-/// `property` may be `code` / `concept` (the concept code), `display`, or any
-/// concept property name. For non-code/display properties the SQL
-/// pre-narrows by `concept_properties` rows for that property name (resolving
-/// FHIR-canonical aliases via `cs_property_local_codes`), then anchored regex
-/// is applied to the value.
-/// Longest `regex` filter value accepted. PostgreSQL warns that a regular
-/// expression from an untrusted source can take arbitrary time and memory;
-/// the statement timeout bounds the time, and this bounds the pattern.
+/// Longest `regex` filter value accepted. The pattern is compiled by the
+/// `regex` crate, whose matching time is linear in the pattern and the
+/// input; this bounds the pattern.
 pub(crate) const MAX_REGEX_FILTER_LEN: usize = 1024;
 
 /// Refuses a `regex` filter value longer than [`MAX_REGEX_FILTER_LEN`].
@@ -3438,6 +3452,67 @@ fn check_regex_filter_len(value: &str) -> Result<(), HtsError> {
         )));
     }
     Ok(())
+}
+
+/// Compiles a `regex` compose filter value into a matcher that must match
+/// the whole candidate string.
+///
+/// The value is compiled by the `regex` crate, as the SQLite backend does:
+/// it has no backreferences or lookaround and matches in time linear in the
+/// input. A value that is too long is refused with
+/// [`HtsError::InvalidRequest`]; an empty value, or one the `regex` crate
+/// does not accept, is refused with [`HtsError::VsInvalid`].
+fn compile_regex_filter(value: &str) -> Result<regex::Regex, HtsError> {
+    check_regex_filter_len(value)?;
+    if value.is_empty() {
+        return Err(HtsError::VsInvalid(
+            "ValueSet compose filter with op='regex' has an empty value".to_string(),
+        ));
+    }
+    regex::Regex::new(&format!("\\A(?:{value})\\z")).map_err(|e| {
+        HtsError::VsInvalid(format!(
+            "ValueSet compose filter has an invalid regular expression '{value}': {e}"
+        ))
+    })
+}
+
+/// What a `regex` compose filter is matched against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegexFilterTarget {
+    /// The concept code (`code`, `concept`, or no property).
+    Code,
+    /// The concept display. A concept without a display never matches.
+    Display,
+    /// The values of a named concept property.
+    Property,
+}
+
+impl RegexFilterTarget {
+    fn for_property(property: &str) -> Self {
+        match property {
+            "code" | "concept" | "" => Self::Code,
+            "display" => Self::Display,
+            _ => Self::Property,
+        }
+    }
+
+    /// Whether a concept row passes the filter. `property_value` is the
+    /// value of the named property and is only read for
+    /// [`RegexFilterTarget::Property`].
+    fn matches(
+        self,
+        regex: &regex::Regex,
+        code: &str,
+        display: Option<&str>,
+        property_value: Option<&str>,
+    ) -> bool {
+        let candidate = match self {
+            Self::Code => Some(code),
+            Self::Display => display,
+            Self::Property => property_value,
+        };
+        candidate.is_some_and(|c| regex.is_match(c))
+    }
 }
 
 #[cfg(test)]
@@ -3451,94 +3526,171 @@ mod regex_filter_tests {
             check_regex_filter_len(&"a".repeat(MAX_REGEX_FILTER_LEN + 1)),
             Err(HtsError::InvalidRequest(_))
         ));
+        assert!(compile_regex_filter(&"a".repeat(MAX_REGEX_FILTER_LEN)).is_ok());
+        assert!(matches!(
+            compile_regex_filter(&"a".repeat(MAX_REGEX_FILTER_LEN + 1)),
+            Err(HtsError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn a_backreference_pattern_is_refused_as_vs_invalid() {
+        assert!(matches!(
+            compile_regex_filter(r"a(a*)(a*)(a*)(a*)(a*)\1\2\3\4\5x[0-9]+"),
+            Err(HtsError::VsInvalid(_))
+        ));
+        assert!(matches!(
+            compile_regex_filter(r"(a)\1"),
+            Err(HtsError::VsInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn lookaround_and_malformed_patterns_are_refused_as_vs_invalid() {
+        for pattern in ["a(?=b)", "a(?!b)", "(?<=a)b", "(unclosed", "[a-", ""] {
+            assert!(
+                matches!(compile_regex_filter(pattern), Err(HtsError::VsInvalid(_))),
+                "pattern {pattern:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pattern_must_match_the_whole_value() {
+        let regex = compile_regex_filter("ab+").unwrap();
+        assert!(regex.is_match("abbb"));
+        assert!(!regex.is_match("xabbb"));
+        assert!(!regex.is_match("abbbx"));
+        assert!(!regex.is_match("abbb\n"));
+
+        let alternation = compile_regex_filter("a|bc").unwrap();
+        assert!(alternation.is_match("a"));
+        assert!(alternation.is_match("bc"));
+        assert!(!alternation.is_match("ac"));
+        assert!(!alternation.is_match("abc"));
+    }
+
+    #[test]
+    fn nested_quantifiers_match_in_linear_time() {
+        let regex = compile_regex_filter("(a+)+(a*)*(a|aa)+x[0-9]+").unwrap();
+        let value = format!("{}y1", "a".repeat(20_000));
+        let started = std::time::Instant::now();
+        assert!(!regex.is_match(&value));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_property_name_selects_what_is_matched() {
+        assert_eq!(
+            RegexFilterTarget::for_property("code"),
+            RegexFilterTarget::Code
+        );
+        assert_eq!(
+            RegexFilterTarget::for_property("concept"),
+            RegexFilterTarget::Code
+        );
+        assert_eq!(RegexFilterTarget::for_property(""), RegexFilterTarget::Code);
+        assert_eq!(
+            RegexFilterTarget::for_property("display"),
+            RegexFilterTarget::Display
+        );
+        assert_eq!(
+            RegexFilterTarget::for_property("status"),
+            RegexFilterTarget::Property
+        );
+    }
+
+    #[test]
+    fn each_target_matches_its_own_column() {
+        let regex = compile_regex_filter("A[0-9]+").unwrap();
+
+        let code = RegexFilterTarget::Code;
+        assert!(code.matches(&regex, "A12", Some("other"), None));
+        assert!(!code.matches(&regex, "B12", Some("A12"), Some("A12")));
+
+        let display = RegexFilterTarget::Display;
+        assert!(display.matches(&regex, "B12", Some("A12"), None));
+        assert!(!display.matches(&regex, "A12", Some("other"), Some("A12")));
+        assert!(!display.matches(&regex, "A12", None, Some("A12")));
+
+        let property = RegexFilterTarget::Property;
+        assert!(property.matches(&regex, "B12", None, Some("A12")));
+        assert!(!property.matches(&regex, "A12", Some("A12"), Some("other")));
+        assert!(!property.matches(&regex, "A12", Some("A12"), None));
     }
 }
 
+/// Evaluates a `regex` compose filter over the concepts of `system_id`.
+///
+/// `property` may be `code` / `concept` (the concept code), `display`, or
+/// any concept property name. The rows are streamed from PostgreSQL and
+/// matched in Rust with the `regex` crate, so the cost is linear in the
+/// pattern and the data and both backends accept the same syntax. For a
+/// named property the query is narrowed to the `concept_properties` rows
+/// of that property; a concept is kept when any of its values matches.
 async fn pg_filter_regex(
     client: &tokio_postgres::Client,
     system_id: &str,
     property: &str,
     value: &str,
 ) -> Result<Vec<(String, Option<String>)>, HtsError> {
-    check_regex_filter_len(value)?;
-    // The FHIR `regex` filter requires a full match. PG's `~` is POSIX
-    // regex and matches substrings unless anchored, and Rust's `regex`
-    // crate likewise matches anywhere unless anchored. Wrap once here
-    // (mirrors SQLite's `\A...\z` wrap at sqlite/value_set.rs:4727).
-    let anchored_sql = format!("^(?:{value})$");
+    use futures::TryStreamExt;
 
-    match property {
-        "code" | "concept" | "" => {
-            let rows = client
-                .query(
-                    "SELECT c.code, c.display FROM concepts c
-                      WHERE c.system_id = $1 AND c.code ~ $2",
-                    &[&system_id, &anchored_sql],
+    let regex = compile_regex_filter(value)?;
+    let target = RegexFilterTarget::for_property(property);
+
+    let rows = match target {
+        RegexFilterTarget::Code => {
+            client
+                .query_raw(
+                    "SELECT c.code, c.display, NULL::text FROM concepts c
+                      WHERE c.system_id = $1",
+                    [system_id],
                 )
                 .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-            Ok(rows
-                .into_iter()
-                .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-                .collect())
         }
-        "display" => {
-            let rows = client
-                .query(
-                    "SELECT c.code, c.display FROM concepts c
-                      WHERE c.system_id = $1 AND c.display ~ $2",
-                    &[&system_id, &anchored_sql],
+        RegexFilterTarget::Display => {
+            client
+                .query_raw(
+                    "SELECT c.code, c.display, NULL::text FROM concepts c
+                      WHERE c.system_id = $1 AND c.display IS NOT NULL",
+                    [system_id],
                 )
                 .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-            Ok(rows
-                .into_iter()
-                .map(|r| (r.get::<_, String>(0), r.get::<_, Option<String>>(1)))
-                .collect())
         }
-        _ => {
-            // Match against a named property value. Pre-narrow at SQL to
-            // rows that carry the property, then anchored regex on the
-            // value in Rust (PG's POSIX regex differs subtly from Rust's;
-            // matching in Rust keeps results consistent with the
-            // code/display branches above and with SQLite).
-            //
-            // Mirrors sqlite/value_set.rs:4783-4827.
-            let regex = match regex::Regex::new(&anchored_sql) {
-                Ok(r) => r,
-                Err(e) => {
-                    return Err(HtsError::VsInvalid(format!(
-                        "Invalid regex '{value}' on property '{property}': {e}"
-                    )));
-                }
-            };
-            let rows = client
-                .query(
+        RegexFilterTarget::Property => {
+            client
+                .query_raw(
                     "SELECT c.code, c.display, cp.value
                        FROM concept_properties cp
                        JOIN concepts c ON c.id = cp.concept_id AND c.system_id = $1
                       WHERE cp.property = $2",
-                    &[&system_id, &property],
+                    [system_id, property],
                 )
                 .await
-                .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
-
-            // A concept may have multiple values for the same property; keep
-            // it if any value matches. Dedupe by code in case more than one
-            // value matches.
-            let mut seen: HashSet<String> = HashSet::new();
-            let mut out: Vec<(String, Option<String>)> = Vec::new();
-            for r in rows {
-                let code: String = r.get(0);
-                let display: Option<String> = r.get(1);
-                let value: String = r.get(2);
-                if regex.is_match(&value) && seen.insert(code.clone()) {
-                    out.push((code, display));
-                }
-            }
-            Ok(out)
         }
     }
+    .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+    let mut rows = std::pin::pin!(rows);
+
+    let dedupe = target == RegexFilterTarget::Property;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    while let Some(row) = rows
+        .try_next()
+        .await
+        .map_err(|e| HtsError::StorageError(error_chain(&e)))?
+    {
+        let code: &str = row.get(0);
+        let display: Option<&str> = row.get(1);
+        let property_value: Option<&str> = row.get(2);
+        if target.matches(&regex, code, display, property_value)
+            && (!dedupe || seen.insert(code.to_string()))
+        {
+            out.push((code.to_string(), display.map(str::to_string)));
+        }
+    }
+    Ok(out)
 }
 
 /// Resolve the storage id of the `code_systems` row matching the (url,
@@ -3647,6 +3799,7 @@ async fn find_cs_for_implicit_vs(
 async fn build_hierarchical_expansion(
     client: &tokio_postgres::Client,
     flat: Vec<ExpansionContains>,
+    max_nodes: Option<u32>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     if flat.is_empty() {
         return Ok(flat);
@@ -3705,7 +3858,7 @@ async fn build_hierarchical_expansion(
         }
     }
 
-    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children)
+    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children, max_nodes)
 }
 
 /// Write computed expansion entries into the `value_set_expansions` cache.

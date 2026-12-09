@@ -163,6 +163,9 @@ pub struct RehydrationReport {
     pub topics_registered: usize,
     /// Topic resources that could not be parsed.
     pub topics_failed: usize,
+    /// Topic resources skipped because another resource in the tenant already
+    /// owns their canonical URL.
+    pub topics_conflicting: usize,
     /// Subscriptions registered with the manager.
     pub subscriptions_registered: usize,
     /// Subscriptions that failed to register (unknown topic, bad channel, …).
@@ -197,6 +200,7 @@ impl RehydrationReport {
         self.tenants += other.tenants;
         self.topics_registered += other.topics_registered;
         self.topics_failed += other.topics_failed;
+        self.topics_conflicting += other.topics_conflicting;
         self.subscriptions_registered += other.subscriptions_registered;
         self.subscriptions_failed += other.subscriptions_failed;
         self.subscriptions_dormant += other.subscriptions_dormant;
@@ -381,6 +385,7 @@ impl SubscriptionEngine {
             info!(
                 tenants = report.tenants,
                 topics = report.topics_registered,
+                topic_conflicts = report.topics_conflicting,
                 subscriptions = report.subscriptions_registered,
                 dormant = report.subscriptions_dormant,
                 failed = report.subscriptions_failed,
@@ -518,13 +523,16 @@ impl SubscriptionEngine {
                             topic_url = %topic.canonical_url,
                             "Rehydrated SubscriptionTopic"
                         );
-                        self.register_topic(
+                        if self.register_topic(
                             tenant.tenant_id().as_str(),
                             resource_type,
                             resource.get("id").and_then(Value::as_str),
                             topic,
-                        );
-                        report.topics_registered += 1;
+                        ) {
+                            report.topics_registered += 1;
+                        } else {
+                            report.topics_conflicting += 1;
+                        }
                     }
                     Err(e) => {
                         warn!(

@@ -86,7 +86,8 @@ rather than trusting this table. As of writing:
 | `Linting (pysof)` | `ci.yml` `lint-pysof` | see `/work-with-pysof` |
 | `Security Audit` | `ci.yml` `security` | `cargo audit` |
 | `Test Rust` | `ci.yml` `test-rust` | the failing test binary only, scoped to its crate (see `/test-hfs`) |
-| `Test FHIRPath`, `Test Python`, `Code Coverage`, `HTS conformance` | `ci.yml` | appear later in the run |
+| `Test FHIRPath`, `Test Python` | `ci.yml` | start with the run, independent of `Test Rust` |
+| `Code Coverage`, `HTS conformance` | `ci.yml` | appear later in the run (pushes and tags only) |
 | `UI Tests` | `ui-tests.yml` | see `/work-with-ui` |
 | `Validator Conformance` | `validator-conformance.yml` | path-filtered |
 | `Docker lint`, `Release build`, `FHIR benchmark scripts` | own workflows | path-filtered |

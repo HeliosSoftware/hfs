@@ -171,7 +171,9 @@ fn resolve_system_id_with_version_cached(
         .optional()
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
-    if let (Some(db_file), Some(rec)) = (db_file, row.as_ref()) {
+    if let (Some(db_file), Some(rec)) = (db_file, row.as_ref())
+        && !super::request_scope::cancelled()
+    {
         if let Ok(mut w) = cs_id_cache().write() {
             w.entry(db_file.to_owned())
                 .or_default()
@@ -515,7 +517,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         let backend = self.clone();
 
         let probe_url_inner = probe_url_short_owned.clone();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let probe_t_in_blocking = std::time::Instant::now();
             let probe_pre_spawn_ms =
                 probe_t_pre_spawn.elapsed().as_micros() as f64 / 1000.0;
@@ -1260,7 +1262,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             }
 
             if want_tree {
-                let tree = build_hierarchical_expansion(&conn, filtered)?;
+                let tree =
+                    build_hierarchical_expansion(&conn, filtered, req.max_expansion_size)?;
                 return Ok(ExpandResponse {
                     total: Some(total),
                     offset: None,
@@ -1311,7 +1314,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
     ) -> Result<Option<String>, HtsError> {
         let backend = self.clone();
         let url = url.to_owned();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = backend
                 .pool()
                 .get()
@@ -1386,7 +1389,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         let cache_key_owned = cache_key.clone();
         let validate_cache = self.validate_code_response_cache().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             // Inner closure so we can capture the assembled response on every
             // success path (there are five `return ...` sites below) and write
             // it into `validate_cache` once after the work completes. Errors
@@ -2179,7 +2182,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         }
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let mut conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -2637,6 +2640,7 @@ fn expand_inline_filtered(
     prop_cache: Option<(&str, &super::PropertyResultCache)>,
     plain_fts_cache: Option<(&str, &super::PlainFtsCache)>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
+    ecl::check_compose_focus_budget(compose)?;
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
     let filter_lower = text_filter.to_lowercase();
@@ -3305,6 +3309,7 @@ fn compute_expansion_depth_inner(
 
     let mut compose: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| HtsError::Internal(format!("Failed to parse compose_json: {e}")))?;
+    ecl::check_compose_focus_budget(&compose)?;
 
     // Apply force-system-version / system-version overrides from the request
     // by rewriting the include[].version entries before they reach the
@@ -5615,6 +5620,7 @@ fn try_multiinclude_hierarchy_page(
     if compose_needs_general_path(compose) {
         return Ok(None);
     }
+    ecl::check_compose_focus_budget(compose)?;
     let includes = match compose["include"].as_array() {
         Some(a) if a.len() >= 2 => a,
         _ => return Ok(None),
@@ -6359,6 +6365,7 @@ fn find_cs_for_implicit_vs(
 fn build_hierarchical_expansion(
     conn: &Connection,
     flat: Vec<ExpansionContains>,
+    max_nodes: Option<u32>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     if flat.is_empty() {
         return Ok(flat);
@@ -6427,7 +6434,7 @@ fn build_hierarchical_expansion(
         }
     }
 
-    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children)
+    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children, max_nodes)
 }
 
 /// Write computed expansion entries into the `value_set_expansions` cache.
@@ -6445,6 +6452,11 @@ fn populate_cache(
 ) -> Result<(), HtsError> {
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent callers
     // cannot both see an empty cache and then duplicate-write the expansion.
+    //
+    // `codes` computed for a request that has been dropped are not stored:
+    // the fill is shielded once it runs, so it must not start.
+    super::request_scope::check()?;
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -6630,7 +6642,12 @@ fn lookup_value_set_version(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -6721,7 +6738,12 @@ fn cs_version_for_msg(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(system_url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            system_url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -6753,7 +6775,12 @@ fn cs_content_for_url(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(system_url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            system_url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -7945,10 +7972,16 @@ fn storage_err(e: rusqlite::Error) -> HtsError {
 /// Run `body` inside `BEGIN IMMEDIATE`, committing on `Ok` and rolling back
 /// on `Err`. The write lock is taken upfront so concurrent callers cannot
 /// both see an empty cache and then write the same expansion twice.
+///
+/// The transaction is shielded from the cancellation of its request, so it is
+/// not started for a request that has already been dropped: what that request
+/// computed so far may rest on an interrupted statement.
 fn with_immediate_txn<T>(
     conn: &Connection,
     body: impl FnOnce(&Connection) -> Result<T, HtsError>,
 ) -> Result<T, HtsError> {
+    super::request_scope::check()?;
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE").map_err(storage_err)?;
     match body(conn) {
         Ok(value) => {
@@ -8739,6 +8772,7 @@ fn ensure_implicit_fts(conn: &Connection, url: &str) -> Result<(), HtsError> {
 
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent VUs don't
     // each rebuild the same 350K-row index independently (mirrors ensure_concepts_fts).
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -8826,6 +8860,7 @@ fn ensure_concepts_fts(conn: &Connection, system_id: &str) -> Result<(), HtsErro
 
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent background
     // tasks don't each build the same index independently.
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -9665,6 +9700,51 @@ fn load_plain_corpus_and_cache(
 
 #[cfg(test)]
 mod tests {
+    /// The URL-keyed caches behind `$validate-code` remember URLs that name
+    /// nothing, so they must refuse an oversized URL and hold a bounded number
+    /// of entries (#2936).
+    #[test]
+    fn url_keyed_message_caches_are_bounded() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let conn = backend.pool().get().unwrap();
+        let lens = |b: &SqliteTerminologyBackend| {
+            [
+                b.vs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_content_cache().read().unwrap().len(),
+                b.cs_abstract_prop_cache.read().unwrap().len(),
+                b.cs_inactive_prop_cache.read().unwrap().len(),
+            ]
+        };
+        let ask = |url: &str| {
+            lookup_value_set_version(&backend, &conn, url);
+            cs_version_for_msg(&backend, &conn, url);
+            cs_content_for_url(&backend, &conn, url);
+            super::super::code_system::cached_abstract_property_codes(&backend, &conn, url);
+            super::super::code_system::cached_inactive_property_codes(&backend, &conn, url);
+        };
+
+        let oversized = format!(
+            "http://example.org/{}",
+            "x".repeat(crate::backends::BACKEND_CACHE_MAX_KEY_BYTES)
+        );
+        ask(&oversized);
+        assert_eq!(lens(&backend), [0; 5], "an oversized URL is not stored");
+
+        ask("http://example.org/unknown");
+        assert_eq!(lens(&backend), [1; 5], "an ordinary URL is stored");
+
+        let max = super::super::code_system::CS_URL_CACHE_MAX;
+        for i in 0..max + 16 {
+            ask(&format!("http://example.org/unknown-{i}"));
+        }
+        assert_eq!(
+            lens(&backend),
+            [max; 5],
+            "the entry count stays at the bound"
+        );
+    }
+
     use super::*;
     use crate::backends::sqlite::SqliteTerminologyBackend;
     use crate::import::BundleImportBackend;
@@ -9673,6 +9753,57 @@ mod tests {
 
     fn backend() -> SqliteTerminologyBackend {
         SqliteTerminologyBackend::in_memory().expect("in-memory backend should initialise")
+    }
+
+    /// The helpers behind `$validate-code` read a failed statement as "no
+    /// row", and the statements of a dropped request are interrupted. Whatever
+    /// such a request works out must not reach a cache later requests read.
+    #[test]
+    fn an_abandoned_request_fills_no_shared_cache() {
+        let backend = backend();
+        let conn = backend.pool().get().unwrap();
+        let lens = |b: &SqliteTerminologyBackend| {
+            [
+                b.vs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_content_cache().read().unwrap().len(),
+                b.cs_abstract_prop_cache.read().unwrap().len(),
+                b.cs_inactive_prop_cache.read().unwrap().len(),
+                b.cs_concept_abstract_cache.read().unwrap().len(),
+                b.cs_concept_inactive_cache.read().unwrap().len(),
+            ]
+        };
+        let ask = |url: &str| {
+            lookup_value_set_version(&backend, &conn, url);
+            cs_version_for_msg(&backend, &conn, url);
+            cs_content_for_url(&backend, &conn, url);
+            is_concept_abstract(&backend, &conn, url, "a");
+            is_concept_inactive(&backend, &conn, url, "a");
+        };
+
+        {
+            let _abandoned = super::super::request_scope::abandoned_for_test();
+            ask("http://example.org/cs");
+            assert_eq!(
+                lens(&backend),
+                [0; 7],
+                "an abandoned request stores nothing"
+            );
+
+            assert!(matches!(
+                populate_cache(&conn, "vs", &[]),
+                Err(HtsError::TooCostly(_))
+            ));
+            assert!(matches!(
+                with_immediate_txn(&conn, |_| Ok(())),
+                Err(HtsError::TooCostly(_))
+            ));
+            assert!(conn.is_autocommit(), "no fill was started");
+        }
+
+        ask("http://example.org/cs");
+        assert_eq!(lens(&backend), [1; 7], "a request that is awaited does");
+        with_immediate_txn(&conn, |_| Ok(())).expect("a fill runs again");
     }
 
     #[test]

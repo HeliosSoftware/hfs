@@ -84,8 +84,9 @@ use parking_lot::Mutex;
 use regex::RegexBuilder;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// How the evaluator reports a leading identifier that is neither a known FHIR
 /// type (in any enabled version) nor an element of the context resource.
@@ -110,7 +111,6 @@ pub enum UnresolvedIdentifierPolicy {
 const MAX_WARNED_IDENTIFIERS: usize = 1024;
 
 fn warn_unresolved_identifier_once(name: &str, ctx_type: &str) {
-    use std::sync::OnceLock;
     static WARNED: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
     let mut warned = WARNED.get_or_init(Default::default).lock();
     if warned.len() < MAX_WARNED_IDENTIFIERS
@@ -234,11 +234,52 @@ pub struct EvaluationContext {
     /// When set (gated by FHIRPATH_DEBUG_TRACE env var), records every evaluate() step.
     pub debug_tracer: Option<Arc<Mutex<crate::debug_trace::DebugTracer>>>,
 
-    /// The `(resourceType, id)` of the record being evaluated when
-    /// [`Self::set_resolution_scope`] widened `resources` to a pool of several
-    /// records. `resolve()` matches a `#id` reference only against what this
-    /// record contains, never against another record's contained resources.
-    pub(crate) resolution_root: Option<(Option<String>, Option<String>)>,
+    /// The record being evaluated, kept when [`Self::set_resolution_scope`]
+    /// widened `resources` to a pool. `%resource`, `%context` and
+    /// `%rootResource` answer with it, so they never return the pool, and
+    /// `resolve()` matches a `#id` reference only against what this record
+    /// contains, never against another record's contained resources.
+    pub(crate) root_record: Option<Arc<RootRecord>>,
+}
+
+/// The record a context was built on, set aside when
+/// [`EvaluationContext::set_resolution_scope`] replaced `resources` with a pool.
+///
+/// The record is converted to an [`EvaluationResult`] the first time something
+/// reads it, and at most once: an expression that never asks for the root, or
+/// calls `resolve()`, costs no conversion. Contexts cloned or inherited from
+/// one another share it.
+pub(crate) struct RootRecord {
+    /// The resources the context held before the pool replaced them. The first
+    /// is the record. `FhirResource` is not `Clone`, so the list is kept whole.
+    source: Arc<Vec<FhirResource>>,
+    value: OnceLock<EvaluationResult>,
+    identity: OnceLock<RecordIdentity>,
+}
+
+/// The `(resourceType, id)` of a top-level record.
+pub(crate) type RecordIdentity = (Option<String>, Option<String>);
+
+impl RootRecord {
+    /// The record as an evaluation result.
+    fn value(&self) -> &EvaluationResult {
+        self.value
+            .get_or_init(|| convert_resource_to_result(&self.source[0]))
+    }
+
+    /// The record's `(resourceType, id)`.
+    fn identity(&self) -> &RecordIdentity {
+        self.identity.get_or_init(|| {
+            let EvaluationResult::Object { map, .. } = self.value() else {
+                return (None, None);
+            };
+            let field = |name: &str| match map.get(name) {
+                Some(EvaluationResult::String(value, _, _)) => Some(value.clone()),
+                _ => None,
+            };
+            (field("resourceType"), field("id"))
+        })
+    }
 }
 
 impl Clone for EvaluationContext {
@@ -260,7 +301,7 @@ impl Clone for EvaluationContext {
             terminology_server_url: self.terminology_server_url.clone(),
             terminology_session: Arc::clone(&self.terminology_session), // Share cache and budget across clones
             debug_tracer: self.debug_tracer.clone(), // Share the same tracer across clones
-            resolution_root: self.resolution_root.clone(),
+            root_record: self.root_record.clone(),
         }
     }
 }
@@ -329,7 +370,7 @@ impl EvaluationContext {
             terminology_server_url: None,  // No terminology server by default
             terminology_session: Arc::default(),
             debug_tracer: None,
-            resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -367,7 +408,7 @@ impl EvaluationContext {
             terminology_server_url: None,  // No terminology server by default
             terminology_session: Arc::default(),
             debug_tracer: None,
-            resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -400,7 +441,7 @@ impl EvaluationContext {
             terminology_server_url: None,  // No terminology server by default
             terminology_session: Arc::default(),
             debug_tracer: None,
-            resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -523,10 +564,10 @@ impl EvaluationContext {
     ///
     /// This swaps the (`Arc`-shared) set of resources that `resolve()` searches —
     /// see [`crate::resolve_function`] — **without** changing `this`, the FHIR
-    /// version, or `%context` / `%resource` / `%rootResource` semantics. Those all
-    /// derive from `this` (with `resources[0]` used only as a fallback when `this`
-    /// is `None`), so callers that have already set `this` to the resource under
-    /// evaluation can widen the resolution pool freely.
+    /// version, or `%context` / `%resource` / `%rootResource`. The record the
+    /// context was built on is kept aside the first time the pool is widened,
+    /// and those three variables answer with it, so only `resolve()` reads the
+    /// pool.
     ///
     /// SQL-on-FHIR uses this to expose the *entire input bundle* so that
     /// `Reference.resolve()` can reach sibling resources elsewhere in the bundle,
@@ -535,19 +576,20 @@ impl EvaluationContext {
     /// (and per-iteration) contexts SOF creates, and it survives `Clone` into
     /// lambda/child contexts.
     pub fn set_resolution_scope(&mut self, resources: Arc<Vec<FhirResource>>) {
-        if self.resolution_root.is_none() {
-            self.resolution_root = self.resources.first().map(|record| {
-                let EvaluationResult::Object { map, .. } = record.to_evaluation_result() else {
-                    return (None, None);
-                };
-                let field = |name: &str| match map.get(name) {
-                    Some(EvaluationResult::String(value, _, _)) => Some(value.clone()),
-                    _ => None,
-                };
-                (field("resourceType"), field("id"))
-            });
+        let previous = std::mem::replace(&mut self.resources, resources);
+        if self.root_record.is_none() && !previous.is_empty() {
+            self.root_record = Some(Arc::new(RootRecord {
+                source: previous,
+                value: OnceLock::new(),
+                identity: OnceLock::new(),
+            }));
         }
-        self.resources = resources;
+    }
+
+    /// The `(resourceType, id)` of the record under evaluation, when
+    /// [`Self::set_resolution_scope`] widened `resources` to a pool.
+    pub(crate) fn resolution_root(&self) -> Option<&RecordIdentity> {
+        self.root_record.as_deref().map(RootRecord::identity)
     }
 
     /// Takes `parent`'s record under evaluation (see [`Self::set_resolution_scope`])
@@ -555,7 +597,37 @@ impl EvaluationContext {
     /// `forEach` item, so `resolve()` there keeps to that record's contained
     /// resources.
     pub fn inherit_resolution_root(&mut self, parent: &EvaluationContext) {
-        self.resolution_root = parent.resolution_root.clone();
+        self.root_record = parent.root_record.clone();
+    }
+
+    /// The record a leading type name (`Patient.name`) is matched against
+    /// when no `this` is set: the record under evaluation, or the first of
+    /// `resources` when no resolution pool replaced them. Call only when one
+    /// of the two exists.
+    fn leading_resource_value(&self) -> Cow<'_, EvaluationResult> {
+        match &self.root_record {
+            Some(record) => Cow::Borrowed(record.value()),
+            None => Cow::Owned(convert_resource_to_result(&self.resources[0])),
+        }
+    }
+
+    /// The value of `%resource`, `%context` and `%rootResource`: the record
+    /// under evaluation. Without a widened resolution pool that is what
+    /// `resources` holds. Borrowed from the kept record where there is one,
+    /// so a caller that only reads it copies nothing.
+    fn root_resource_value(&self) -> Cow<'_, EvaluationResult> {
+        if let Some(record) = &self.root_record {
+            return Cow::Borrowed(record.value());
+        }
+        Cow::Owned(match self.resources.as_slice() {
+            [] => EvaluationResult::Empty,
+            [only] => convert_resource_to_result(only),
+            several => EvaluationResult::Collection {
+                items: several.iter().map(convert_resource_to_result).collect(),
+                has_undefined_order: false,
+                type_info: None,
+            },
+        })
     }
 
     /// Sets a variable in the context to a string value
@@ -678,7 +750,7 @@ impl EvaluationContext {
             terminology_server_url: self.terminology_server_url.clone(), // Inherit terminology server from parent
             terminology_session: Arc::clone(&self.terminology_session), // Share cache and budget with child
             debug_tracer: self.debug_tracer.clone(),                    // Share tracer with child
-            resolution_root: self.resolution_root.clone(),
+            root_record: self.root_record.clone(),
         }
     }
 
@@ -703,7 +775,7 @@ impl EvaluationContext {
             terminology_server_url: None,
             terminology_session: Arc::clone(&self.terminology_session),
             debug_tracer: None,
-            resolution_root: None,
+            root_record: None,
         }
     }
 
@@ -823,6 +895,31 @@ impl EvaluationContext {
     }
 }
 
+/// True when `value` is within the range of a FHIRPath `Integer`, which is a
+/// 32-bit signed value (-2,147,483,648 to 2,147,483,647).
+pub(crate) fn fits_integer(value: i64) -> bool {
+    i32::try_from(value).is_ok()
+}
+
+/// The result of an `Integer` operation on `operands`, holding it to the
+/// 32-bit range of the type: empty when Integer operands give a value outside
+/// that range, as for division by zero.
+///
+/// `EvaluationResult::Integer` holds an `i64` and also carries `Long` values
+/// (`toLong()`, a literal past the Integer range), so an operand that is
+/// already outside the Integer range is a Long, and the operation keeps the
+/// 64-bit range: `ArithmeticOverflow` when `result` is `None`.
+fn integer_result(
+    result: Option<i64>,
+    operands: &[i64],
+) -> Result<EvaluationResult, EvaluationError> {
+    let result = result.ok_or(EvaluationError::ArithmeticOverflow)?;
+    if !fits_integer(result) && operands.iter().all(|operand| fits_integer(*operand)) {
+        return Ok(EvaluationResult::Empty);
+    }
+    Ok(EvaluationResult::integer(result))
+}
+
 /// `l + r`, or `ArithmeticOverflow` when the sum is outside the decimal range.
 fn dec_add(l: Decimal, r: Decimal) -> Result<Decimal, EvaluationError> {
     l.checked_add(r).ok_or(EvaluationError::ArithmeticOverflow)
@@ -902,13 +999,14 @@ fn apply_decimal_multiplicative(
     match op {
         "div" => {
             // Decimal div Decimal -> Integer (truncate)
-            left.checked_div(right)
+            // A quotient outside the Integer range is empty.
+            Ok(left
+                .checked_div(right)
                 .ok_or(EvaluationError::ArithmeticOverflow)?
                 .trunc() // Truncate the result
-                .to_i64() // Convert to i64
-                .map(EvaluationResult::integer)
-                // Return error if conversion fails (e.g., overflow)
-                .ok_or(EvaluationError::ArithmeticOverflow)
+                .to_i32()
+                .map(|quotient| EvaluationResult::integer(i64::from(quotient)))
+                .unwrap_or(EvaluationResult::Empty))
         }
         "mod" => {
             // Decimal mod Decimal -> Decimal
@@ -970,6 +1068,18 @@ pub fn evaluate(
     context: &EvaluationContext,
     current_item: Option<&EvaluationResult>,
 ) -> Result<EvaluationResult, EvaluationError> {
+    let _step = crate::work_budget::enter()?;
+    let result = evaluate_unbudgeted(expr, context, current_item)?;
+    crate::work_budget::charge_result(&result)?;
+    Ok(result)
+}
+
+/// [`evaluate`] without the work budget's accounting.
+fn evaluate_unbudgeted(
+    expr: &Expression,
+    context: &EvaluationContext,
+    current_item: Option<&EvaluationResult>,
+) -> Result<EvaluationResult, EvaluationError> {
     // FHIRPath Spec Section 3: Path Selection
     // "When resolving an identifier that is also the root of a FHIRPath expression,
     // it is resolved as a type name first, and if it resolves to a type, it must
@@ -996,13 +1106,13 @@ pub fn evaluate(
                     return Ok(this_item.clone());
                 }
             } else if !context.resources.is_empty() {
-                let global_context_item = convert_resource_to_result(&context.resources[0]);
-                if let EvaluationResult::Object { map: obj_map, .. } = &global_context_item
+                let global_context_item = context.leading_resource_value();
+                if let EvaluationResult::Object { map: obj_map, .. } = global_context_item.as_ref()
                     && let Some(EvaluationResult::String(ctx_type, _, _)) =
                         obj_map.get("resourceType")
                     && leading_type_matches(initial_name, ctx_type)
                 {
-                    return Ok(global_context_item);
+                    return Ok(global_context_item.into_owned());
                 }
             }
             // If no match, or context is not an Object with resourceType,
@@ -1023,21 +1133,9 @@ pub fn evaluate(
                 // Use evaluate_with_context to properly thread context through the expression
                 // If no current_item and we have resources, pass the resource as current_item
                 if current_item.is_none() && !context.resources.is_empty() {
-                    let resource = if context.resources.len() == 1 {
-                        convert_resource_to_result(&context.resources[0])
-                    } else {
-                        EvaluationResult::Collection {
-                            items: context
-                                .resources
-                                .iter()
-                                .map(convert_resource_to_result)
-                                .collect(),
-                            has_undefined_order: false,
-                            type_info: None,
-                        }
-                    };
+                    let resource = context.root_resource_value();
                     let (result, _updated_context) =
-                        evaluate_with_context(expr, context.clone(), Some(&resource))?;
+                        evaluate_with_context(expr, context.clone(), Some(resource.as_ref()))?;
                     return Ok(result);
                 } else {
                     let (result, _updated_context) =
@@ -1632,6 +1730,18 @@ fn evaluate_with_context(
     context: EvaluationContext,
     current_item: Option<&EvaluationResult>,
 ) -> Result<(EvaluationResult, EvaluationContext), EvaluationError> {
+    crate::work_budget::charge(1)?;
+    let (result, context) = evaluate_with_context_unbudgeted(expr, context, current_item)?;
+    crate::work_budget::charge_result(&result)?;
+    Ok((result, context))
+}
+
+/// [`evaluate_with_context`] without the work budget's accounting.
+fn evaluate_with_context_unbudgeted(
+    expr: &Expression,
+    context: EvaluationContext,
+    current_item: Option<&EvaluationResult>,
+) -> Result<(EvaluationResult, EvaluationContext), EvaluationError> {
     // Handle the same special case as evaluate() for type resolution
     // Check if the expression is a simple type name that matches a resource in context
     if let Expression::Term(Term::Invocation(Invocation::Member(initial_name))) = expr {
@@ -1639,7 +1749,7 @@ fn evaluate_with_context(
         let global_context_item = if let Some(this_item) = context.this.as_deref() {
             this_item.clone()
         } else if !context.resources.is_empty() {
-            convert_resource_to_result(&context.resources[0])
+            context.leading_resource_value().into_owned()
         } else if let Some(current) = current_item {
             // Also check current_item if no resources in context
             current.clone()
@@ -1803,21 +1913,7 @@ fn evaluate_term(
                     this_context.clone()
                 } else {
                     // Return the default context if None
-                    if context.resources.is_empty() {
-                        EvaluationResult::Empty
-                    } else if context.resources.len() == 1 {
-                        convert_resource_to_result(&context.resources[0])
-                    } else {
-                        EvaluationResult::Collection {
-                            items: context
-                                .resources
-                                .iter()
-                                .map(convert_resource_to_result)
-                                .collect(),
-                            has_undefined_order: false, // Resources in context are typically ordered
-                            type_info: None,
-                        }
-                    }
+                    context.root_resource_value().into_owned()
                 }); // Close Ok() here
             }
 
@@ -1826,25 +1922,9 @@ fn evaluate_term(
                 if let Some(var_name) = name.strip_prefix('%') {
                     if var_name == "context" || var_name == "resource" || var_name == "rootResource"
                     {
-                        // Return %context / %resource / %rootResource value. In this
-                        // engine all three resolve to the resource(s) in scope: the
-                        // root resource being evaluated.
-                        // Correctly wrap the entire conditional result in Ok()
-                        return Ok(if context.resources.is_empty() {
-                            EvaluationResult::Empty
-                        } else if context.resources.len() == 1 {
-                            convert_resource_to_result(&context.resources[0])
-                        } else {
-                            EvaluationResult::Collection {
-                                items: context
-                                    .resources
-                                    .iter()
-                                    .map(convert_resource_to_result)
-                                    .collect(),
-                                has_undefined_order: false, // Resources in context are typically ordered
-                                type_info: None,
-                            }
-                        });
+                        // In this engine all three resolve to the root
+                        // resource being evaluated.
+                        return Ok(context.root_resource_value().into_owned());
                     } else if var_name == "ucum" {
                         // Return %ucum system variable - the UCUM system URI
                         return Ok(EvaluationResult::string(
@@ -1887,28 +1967,12 @@ fn evaluate_term(
             // `current_item` and `context.this` are both the common case on the
             // indexing path, and both used to be deep-copied here only for
             // `evaluate_invocation` to take a reference to the copy.
-            let base_context: std::borrow::Cow<'_, EvaluationResult> = match current_item {
-                Some(item) => std::borrow::Cow::Borrowed(item),
+            let base_context: Cow<'_, EvaluationResult> = match current_item {
+                Some(item) => Cow::Borrowed(item),
                 None => match context.this.as_deref() {
-                    Some(this_item) => std::borrow::Cow::Borrowed(this_item),
-                    None => std::borrow::Cow::Owned({
-                        // Fallback to resources if context.this is also None
-                        if context.resources.is_empty() {
-                            EvaluationResult::Empty
-                        } else if context.resources.len() == 1 {
-                            convert_resource_to_result(&context.resources[0])
-                        } else {
-                            EvaluationResult::Collection {
-                                items: context
-                                    .resources
-                                    .iter()
-                                    .map(convert_resource_to_result)
-                                    .collect(),
-                                has_undefined_order: false, // Resources in context are typically ordered
-                                type_info: None,
-                            }
-                        }
-                    }),
+                    Some(this_item) => Cow::Borrowed(this_item),
+                    // Fallback to resources if context.this is also None
+                    None => context.root_resource_value(),
                 },
             };
 
@@ -1976,23 +2040,9 @@ fn evaluate_term(
         Term::ExternalConstant(name) => {
             // Look up external constant in the context
             // Special handling for %context / %resource / %rootResource — all
-            // resolve to the resource(s) currently in scope.
+            // resolve to the root resource being evaluated.
             if name == "context" || name == "resource" || name == "rootResource" {
-                Ok(if context.resources.is_empty() {
-                    EvaluationResult::Empty
-                } else if context.resources.len() == 1 {
-                    convert_resource_to_result(&context.resources[0])
-                } else {
-                    EvaluationResult::Collection {
-                        items: context
-                            .resources
-                            .iter()
-                            .map(convert_resource_to_result)
-                            .collect(),
-                        has_undefined_order: false, // Resources in context are typically ordered
-                        type_info: None,
-                    }
-                }) // Correctly placed Ok() wrapping
+                Ok(context.root_resource_value().into_owned())
             } else if name == "ucum" {
                 // Return %ucum system variable - the UCUM system URI
                 Ok(EvaluationResult::string(
@@ -2072,19 +2122,7 @@ fn evaluate_term_with_context(
                 item.clone()
             } else if !context.resources.is_empty() {
                 // Use resources from current context
-                if context.resources.len() == 1 {
-                    convert_resource_to_result(&context.resources[0])
-                } else {
-                    EvaluationResult::Collection {
-                        items: context
-                            .resources
-                            .iter()
-                            .map(convert_resource_to_result)
-                            .collect(),
-                        has_undefined_order: false,
-                        type_info: None,
-                    }
-                }
+                context.root_resource_value().into_owned()
             } else {
                 // No resources available
                 EvaluationResult::Empty
@@ -2287,9 +2325,17 @@ fn evaluate_literal(literal: &Literal) -> EvaluationResult {
         Literal::DateTime(dt) => EvaluationResult::datetime(dt.original_string().to_string()),
         Literal::Time(t) => EvaluationResult::time(t.original_string().to_string()),
         Literal::Quantity(value, unit) => {
-            // Normalize the unit to canonical form for consistency
-            let normalized_unit = normalize_unit_for_equality(unit);
-            EvaluationResult::quantity(*value, normalized_unit)
+            // `'{day}'` is read as the calendar duration `day` (R4
+            // testStringQuantityDayLiteralToQuantity). Any other unit stays as
+            // written: the braces of a UCUM annotation (`'{tablets}'`) are part
+            // of it, and without them it is not a valid unit.
+            let unbraced = normalize_unit_for_equality(unit);
+            let unit = if crate::ucum::calendar_to_ucum_unit(&unbraced) != unbraced {
+                unbraced
+            } else {
+                unit.clone()
+            };
+            EvaluationResult::quantity(*value, unit)
         }
     }
 }
@@ -2473,10 +2519,21 @@ fn evaluate_invocation(
                 | EvaluationResult::OutOfRangeDecimal(_, _, _)
                 | EvaluationResult::Date(_, _, _)
                 | EvaluationResult::DateTime(_, _, _)
-                | EvaluationResult::Time(_, _, _)
-                | EvaluationResult::Quantity(_, _, _, _) => {
-                    primitive_member_access(invocation_base, name)
-                }
+                | EvaluationResult::Time(_, _, _) => primitive_member_access(invocation_base, name),
+                // A System.Quantity has a `value` (a Decimal) and a `unit` (a String:
+                // the UCUM code, or the calendar duration keyword), whether it comes
+                // from a literal, an operator or toQuantity().
+                EvaluationResult::Quantity(value, unit, _, _) => match name.as_str() {
+                    "value" => Ok(EvaluationResult::decimal(*value)),
+                    "unit" => Ok(EvaluationResult::string(unit.clone())),
+                    "id" | "extension" => primitive_member_access(invocation_base, name),
+                    // It has nothing else: no `code`, no `system`. The type of the
+                    // value is known, so asking for one is an error and not empty.
+                    _ => Err(EvaluationError::SemanticError(format!(
+                        "Member '{}' not found on System.Quantity, which has a value and a unit.",
+                        name
+                    ))),
+                },
                 // Accessing member on Empty returns Empty
                 EvaluationResult::Empty => Ok(EvaluationResult::Empty), // Wrap in Ok
             }
@@ -3677,8 +3734,70 @@ fn valueless_element_as_empty(value: &EvaluationResult) -> &EvaluationResult {
     }
 }
 
-/// Calls a standard FHIRPath function (that doesn't take a lambda).
+/// Largest string an expression may build, in bytes.
+///
+/// An expression that concatenates a string with itself doubles it at each
+/// step, so without a bound a short expression asks for gigabytes and the
+/// failed allocation aborts the process. A string taken from the data is not
+/// subject to this: only a result longer than every string it was computed
+/// from counts as built.
+pub(crate) const MAX_STRING_BYTES: usize = 8 * 1024 * 1024;
+
+fn string_too_large(operation: &str) -> EvaluationError {
+    EvaluationError::InvalidOperation(format!(
+        "'{operation}' would build a string longer than {MAX_STRING_BYTES} bytes"
+    ))
+}
+
+/// The longest string held in `value`, in bytes.
+fn longest_string(value: &EvaluationResult) -> usize {
+    match value {
+        EvaluationResult::String(s, _, _) => s.len(),
+        EvaluationResult::Collection { items, .. } => {
+            items.iter().map(longest_string).max().unwrap_or(0)
+        }
+        EvaluationResult::Object { map, .. } => map.values().map(longest_string).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Refuses `result` when it is a string above [`MAX_STRING_BYTES`] that is
+/// longer than every string among `inputs`.
+fn refuse_oversized_string(
+    operation: &str,
+    result: &EvaluationResult,
+    inputs: &[&EvaluationResult],
+) -> Result<(), EvaluationError> {
+    if let EvaluationResult::String(built, _, _) = result
+        && built.len() > MAX_STRING_BYTES
+        && inputs
+            .iter()
+            .all(|input| longest_string(input) < built.len())
+    {
+        return Err(string_too_large(operation));
+    }
+    Ok(())
+}
+
+/// Calls a standard FHIRPath function (that doesn't take a lambda), and
+/// refuses a string result above [`MAX_STRING_BYTES`] that the call built.
 fn call_function(
+    name: &str,
+    invocation_base: &EvaluationResult,
+    args: &[EvaluationResult],
+    context: &EvaluationContext,
+) -> Result<EvaluationResult, EvaluationError> {
+    let result = call_function_unchecked(name, invocation_base, args, context)?;
+    if matches!(result, EvaluationResult::String(..)) {
+        let mut inputs: Vec<&EvaluationResult> = Vec::with_capacity(args.len() + 1);
+        inputs.push(invocation_base);
+        inputs.extend(args.iter());
+        refuse_oversized_string(name, &result, &inputs)?;
+    }
+    Ok(result)
+}
+
+fn call_function_unchecked(
     name: &str,
     invocation_base: &EvaluationResult, // Renamed from context to avoid confusion
     args: &[EvaluationResult],
@@ -4008,14 +4127,15 @@ fn call_function(
                 // Collections handled by initial check
                 EvaluationResult::Collection { .. } => unreachable!(),
                 // Check convertibility for single items
-                EvaluationResult::Integer(_, _, _) => EvaluationResult::boolean(true),
+                // An Integer is a 32-bit value; a larger one is a Long.
+                EvaluationResult::Integer(i, _, _) => EvaluationResult::boolean(fits_integer(*i)),
                 EvaluationResult::String(s, _, _) => {
-                    // Check if the string parses to an i64
-                    EvaluationResult::boolean(s.parse::<i64>().is_ok())
+                    // Check if the string parses to a 32-bit Integer
+                    EvaluationResult::boolean(s.parse::<i32>().is_ok())
                 }
                 EvaluationResult::Boolean(_, _, _) => EvaluationResult::boolean(true),
                 EvaluationResult::Decimal(d, _, _) => {
-                    EvaluationResult::boolean(d.fract() == Decimal::ZERO)
+                    EvaluationResult::boolean(d.fract() == Decimal::ZERO && d.to_i32().is_some())
                 }
                 // Other types are not convertible to Integer
                 _ => EvaluationResult::boolean(false),
@@ -4484,9 +4604,15 @@ fn call_function(
                             // Check if the unit part is valid (remove quotes if present)
                             let unit_str = unit_part.trim_matches('\'');
                             if is_valid_fhirpath_quantity_unit(unit_str) {
-                                // Convert calendar-based units to UCUM format for consistency
-                                let ucum_unit = convert_to_ucum_unit(unit_str);
-                                EvaluationResult::quantity(decimal_value, ucum_unit)
+                                // A calendar year or month in a string is the UCUM
+                                // year or month ('a', 'mo'). For a week and less the
+                                // keyword is the UCUM unit, so it is kept as written.
+                                let unit = if crate::ucum::is_calendar_year_or_month(unit_str) {
+                                    convert_to_ucum_unit(unit_str)
+                                } else {
+                                    unit_str.to_string()
+                                };
+                                EvaluationResult::quantity(decimal_value, unit)
                             } else {
                                 EvaluationResult::Empty // Invalid unit
                             }
@@ -4951,7 +5077,21 @@ fn call_function(
                     EvaluationResult::String(s, _, _),
                     EvaluationResult::String(pattern, _, _),
                     EvaluationResult::String(substitution, _, _),
-                ) => EvaluationResult::string(s.replace(pattern, substitution)),
+                ) => {
+                    let occurrences = if pattern.is_empty() {
+                        s.chars().count() + 1
+                    } else {
+                        s.matches(pattern.as_str()).count()
+                    };
+                    let replaced = s
+                        .len()
+                        .saturating_sub(occurrences.saturating_mul(pattern.len()))
+                        .saturating_add(occurrences.saturating_mul(substitution.len()));
+                    if replaced > MAX_STRING_BYTES.max(s.len()) {
+                        return Err(string_too_large("replace"));
+                    }
+                    EvaluationResult::string(s.replace(pattern, substitution))
+                }
                 // Handle empty cases
                 (EvaluationResult::Empty, _, _) => EvaluationResult::Empty, // {}.replace(P, S) -> {}
                 (_, EvaluationResult::Empty, _) => EvaluationResult::Empty, // S.replace({}, S) -> {}
@@ -5109,9 +5249,24 @@ fn call_function(
                             apply_regex_flags(&mut builder, flags);
                         }
                         match builder.build() {
-                            Ok(re) => EvaluationResult::string(
-                                re.replace_all(s, substitution.as_str()).to_string(),
-                            ),
+                            Ok(re) => {
+                                let limit = MAX_STRING_BYTES.max(s.len());
+                                let mut replaced = String::new();
+                                let mut copied = 0;
+                                for captures in re.captures_iter(s) {
+                                    let Some(matched) = captures.get(0) else {
+                                        continue;
+                                    };
+                                    replaced.push_str(&s[copied..matched.start()]);
+                                    captures.expand(substitution, &mut replaced);
+                                    copied = matched.end();
+                                    if replaced.len() > limit {
+                                        return Err(string_too_large("replaceMatches"));
+                                    }
+                                }
+                                replaced.push_str(&s[copied..]);
+                                EvaluationResult::string(replaced)
+                            }
                             Err(e) => return Err(EvaluationError::InvalidRegex(e.to_string())),
                         }
                     }
@@ -5173,6 +5328,19 @@ fn call_function(
                                 ));
                             }
                         }
+                    }
+                    let longest = string_items.iter().map(String::len).max().unwrap_or(0);
+                    let joined = string_items
+                        .iter()
+                        .map(String::len)
+                        .fold(0usize, usize::saturating_add)
+                        .saturating_add(
+                            separator
+                                .len()
+                                .saturating_mul(string_items.len().saturating_sub(1)),
+                        );
+                    if joined > MAX_STRING_BYTES.max(longest) {
+                        return Err(string_too_large("join"));
                     }
                     Ok(EvaluationResult::string(string_items.join(separator)))
                 }
@@ -7541,7 +7709,7 @@ fn apply_polarity(op: char, value: &EvaluationResult) -> Result<EvaluationResult
             Ok(match value {
                 // Wrap result in Ok
                 EvaluationResult::Decimal(d, _, _) => EvaluationResult::decimal(-*d),
-                EvaluationResult::Integer(i, _, _) => EvaluationResult::integer(-*i),
+                EvaluationResult::Integer(i, _, _) => integer_result(i.checked_neg(), &[*i])?,
                 EvaluationResult::Quantity(val, unit, _, _) => {
                     EvaluationResult::quantity(-*val, unit.clone())
                 } // Negate Quantity value
@@ -7616,10 +7784,7 @@ fn apply_multiplicative(
                 ) => EvaluationResult::quantity(dec_mul(*d, *val)?, unit.clone()),
                 // Regular numeric multiplication
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Integer(r, _, _)) => {
-                    // Check for potential overflow before multiplying
-                    l.checked_mul(*r)
-                        .map(EvaluationResult::integer)
-                        .ok_or(EvaluationError::ArithmeticOverflow)? // Return Err on overflow
+                    integer_result(l.checked_mul(*r), &[*l, *r])?
                 }
                 (EvaluationResult::Decimal(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
                     EvaluationResult::decimal(dec_mul(*l, *r)?)
@@ -7850,14 +8015,8 @@ fn apply_integer_multiplicative(
         return Ok(EvaluationResult::Empty);
     }
     match op {
-        "div" => left
-            .checked_div(right)
-            .map(EvaluationResult::integer)
-            .ok_or(EvaluationError::ArithmeticOverflow),
-        "mod" => left
-            .checked_rem(right)
-            .map(EvaluationResult::integer)
-            .ok_or(EvaluationError::ArithmeticOverflow),
+        "div" => integer_result(left.checked_div(right), &[left, right]),
+        "mod" => integer_result(left.checked_rem(right), &[left, right]),
         _ => Err(EvaluationError::InvalidOperation(format!(
             "Unknown integer multiplicative operator: {}",
             op
@@ -7865,8 +8024,46 @@ fn apply_integer_multiplicative(
     }
 }
 
-/// Applies an additive operator to two values
+/// Applies an additive operator to two values, and refuses a concatenation
+/// above [`MAX_STRING_BYTES`].
 fn apply_additive(
+    left: &EvaluationResult,
+    op: &str,
+    right: &EvaluationResult,
+) -> Result<EvaluationResult, EvaluationError> {
+    let result = apply_additive_unchecked(left, op, right)?;
+    refuse_oversized_string(op, &result, &[left, right])?;
+    Ok(result)
+}
+
+/// `left + right`, or `left - right` when `subtract`, for two Quantities. A
+/// plain number is passed with the unit `'1'`, which is what it converts to.
+///
+/// The operands are brought to one unit first (see
+/// [`crate::ucum::additive_operands`]): the more granular of the two when the
+/// dimensions are the same (`3 'm' - 3 'cm'` is `297 'cm'`), and the other
+/// side's unit when one side is a plain number (`1 'mg' + 1` is `2 'mg'`).
+/// Empty when the units cannot be combined. The result is a System.Quantity.
+fn quantity_additive(
+    val_l: Decimal,
+    unit_l: &str,
+    val_r: Decimal,
+    unit_r: &str,
+    subtract: bool,
+) -> Result<EvaluationResult, EvaluationError> {
+    let Some((val_l, val_r, unit)) = crate::ucum::additive_operands(val_l, unit_l, val_r, unit_r)
+    else {
+        return Ok(EvaluationResult::Empty);
+    };
+    let value = if subtract {
+        dec_sub(val_l, val_r)?
+    } else {
+        dec_add(val_l, val_r)?
+    };
+    Ok(EvaluationResult::quantity(value, unit))
+}
+
+fn apply_additive_unchecked(
     left: &EvaluationResult,
     op: &str,
     right: &EvaluationResult,
@@ -7880,8 +8077,8 @@ fn apply_additive(
     let right = valueless_element_as_empty(right);
 
     // Arithmetic on a decimal beyond rust_decimal's range (`1e999999999`) would
-    // mean expanding it, so the result is empty (#2716). String concatenation
-    // (`&`) uses the exponent form instead.
+    // mean expanding it, so the result is empty (#2716). `&` is not arithmetic:
+    // it refuses an operand that is not a String, this one included.
     if op != "&"
         && (crate::out_of_range::is_out_of_range(left)
             || crate::out_of_range::is_out_of_range(right))
@@ -7889,16 +8086,32 @@ fn apply_additive(
         return Ok(EvaluationResult::Empty);
     }
 
+    // A quantity with only unit text does not add to one with a unit code, as
+    // it does not compare with it: the text is not a code.
+    if op != "&" && unit_text_meets_unit_code(left, right) {
+        return Ok(EvaluationResult::Empty);
+    }
+
+    // A FHIR Quantity (or Age, Duration, ...) element adds and subtracts as a
+    // System.Quantity, as it compares: `Observation.value + 1 'kg'`.
+    let as_quantity = |v: &EvaluationResult| match v {
+        EvaluationResult::Object { map, type_info, .. } if op != "&" => {
+            fhir_quantity_from_object(map, type_info.as_ref())
+        }
+        _ => None,
+    };
+    let left_quantity = as_quantity(left);
+    let right_quantity = as_quantity(right);
+    let left = left_quantity.as_ref().unwrap_or(left);
+    let right = right_quantity.as_ref().unwrap_or(right);
+
     match op {
         "+" => {
             // Handle numeric addition: Int + Int = Int, otherwise Decimal
             Ok(match (left, right) {
                 // Wrap result in Ok
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Integer(r, _, _)) => {
-                    // Check for potential overflow before adding
-                    l.checked_add(*r)
-                        .map(EvaluationResult::integer)
-                        .ok_or(EvaluationError::ArithmeticOverflow)? // Return Err on overflow
+                    integer_result(l.checked_add(*r), &[*l, *r])?
                 }
                 // If either operand is Decimal, promote and result is Decimal
                 (EvaluationResult::Decimal(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
@@ -7910,71 +8123,28 @@ fn apply_additive(
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
                     EvaluationResult::decimal(dec_add(Decimal::from(*l), *r)?)
                 }
-                // Quantity addition (requires comparable units)
+                // Quantity + Quantity, or a Quantity and a plain number (which is a
+                // Quantity with the unit '1'): see `quantity_additive`.
                 (
                     EvaluationResult::Quantity(val_l, unit_l, _, _),
                     EvaluationResult::Quantity(val_r, unit_r, _, _),
-                ) => {
-                    if unit_l == unit_r {
-                        EvaluationResult::quantity(dec_add(*val_l, *val_r)?, unit_l.clone())
-                    } else if crate::ucum::units_are_comparable(unit_l, unit_r) {
-                        // Convert right to left's unit and add
-                        match crate::ucum::convert_units(*val_r, unit_r, unit_l) {
-                            Ok(converted_val_r) => EvaluationResult::quantity(
-                                dec_add(*val_l, converted_val_r)?,
-                                unit_l.clone(),
-                            ),
-                            Err(_) => EvaluationResult::Empty,
-                        }
-                    } else {
-                        // Incompatible units
-                        EvaluationResult::Empty
-                    }
-                }
-                // Quantity + Integer (implicit conversion: Integer becomes Quantity with unit '1')
+                ) => quantity_additive(*val_l, unit_l, *val_r, unit_r, false)?,
                 (
                     EvaluationResult::Quantity(val, unit, _, _),
                     EvaluationResult::Integer(n, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable(unit, "1") {
-                        EvaluationResult::quantity(dec_add(*val, Decimal::from(*n))?, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Integer + Quantity (implicit conversion: Integer becomes Quantity with unit '1')
+                ) => quantity_additive(*val, unit, Decimal::from(*n), "1", false)?,
                 (
                     EvaluationResult::Integer(n, _, _),
                     EvaluationResult::Quantity(val, unit, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable("1", unit) {
-                        EvaluationResult::quantity(Decimal::from(*n) + *val, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Quantity + Decimal (implicit conversion: Decimal becomes Quantity with unit '1')
+                ) => quantity_additive(Decimal::from(*n), "1", *val, unit, false)?,
                 (
                     EvaluationResult::Quantity(val, unit, _, _),
                     EvaluationResult::Decimal(d, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable(unit, "1") {
-                        EvaluationResult::quantity(*val + *d, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Decimal + Quantity (implicit conversion: Decimal becomes Quantity with unit '1')
+                ) => quantity_additive(*val, unit, *d, "1", false)?,
                 (
                     EvaluationResult::Decimal(d, _, _),
                     EvaluationResult::Quantity(val, unit, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable("1", unit) {
-                        EvaluationResult::quantity(*d + *val, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
+                ) => quantity_additive(*d, "1", *val, unit, false)?,
                 // Date/DateTime + Quantity (time duration)
                 (
                     EvaluationResult::Date(date_str, _, _),
@@ -8174,10 +8344,7 @@ fn apply_additive(
             Ok(match (left, right) {
                 // Wrap result in Ok
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Integer(r, _, _)) => {
-                    // Check for potential overflow before subtracting
-                    l.checked_sub(*r)
-                        .map(EvaluationResult::integer)
-                        .ok_or(EvaluationError::ArithmeticOverflow)? // Return Err on overflow
+                    integer_result(l.checked_sub(*r), &[*l, *r])?
                 }
                 // If either operand is Decimal, promote and result is Decimal
                 (EvaluationResult::Decimal(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
@@ -8189,63 +8356,28 @@ fn apply_additive(
                 (EvaluationResult::Integer(l, _, _), EvaluationResult::Decimal(r, _, _)) => {
                     EvaluationResult::decimal(dec_sub(Decimal::from(*l), *r)?)
                 }
-                // Quantity subtraction (requires same units) - Added
+                // Quantity - Quantity, or a Quantity and a plain number (which is a
+                // Quantity with the unit '1'): see `quantity_additive`.
                 (
                     EvaluationResult::Quantity(val_l, unit_l, _, _),
                     EvaluationResult::Quantity(val_r, unit_r, _, _),
-                ) => {
-                    if unit_l == unit_r {
-                        EvaluationResult::quantity(dec_sub(*val_l, *val_r)?, unit_l.clone())
-                    } else {
-                        // Incompatible units for now, return empty
-                        // TODO: Implement UCUM conversion if needed
-                        EvaluationResult::Empty
-                    }
-                }
-                // Quantity - Integer (implicit conversion: Integer becomes Quantity with unit '1')
+                ) => quantity_additive(*val_l, unit_l, *val_r, unit_r, true)?,
                 (
                     EvaluationResult::Quantity(val, unit, _, _),
                     EvaluationResult::Integer(n, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable(unit, "1") {
-                        EvaluationResult::quantity(dec_sub(*val, Decimal::from(*n))?, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Integer - Quantity (implicit conversion: Integer becomes Quantity with unit '1')
+                ) => quantity_additive(*val, unit, Decimal::from(*n), "1", true)?,
                 (
                     EvaluationResult::Integer(n, _, _),
                     EvaluationResult::Quantity(val, unit, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable("1", unit) {
-                        EvaluationResult::quantity(Decimal::from(*n) - *val, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Quantity - Decimal (implicit conversion: Decimal becomes Quantity with unit '1')
+                ) => quantity_additive(Decimal::from(*n), "1", *val, unit, true)?,
                 (
                     EvaluationResult::Quantity(val, unit, _, _),
                     EvaluationResult::Decimal(d, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable(unit, "1") {
-                        EvaluationResult::quantity(*val - *d, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
-                // Decimal - Quantity (implicit conversion: Decimal becomes Quantity with unit '1')
+                ) => quantity_additive(*val, unit, *d, "1", true)?,
                 (
                     EvaluationResult::Decimal(d, _, _),
                     EvaluationResult::Quantity(val, unit, _, _),
-                ) => {
-                    if crate::ucum::units_are_comparable("1", unit) {
-                        EvaluationResult::quantity(*d - *val, unit.clone())
-                    } else {
-                        EvaluationResult::Empty
-                    }
-                }
+                ) => quantity_additive(*d, "1", *val, unit, true)?,
                 // Handle String - Number (attempt conversion, prioritize Integer result if possible)
                 (EvaluationResult::String(s, _, _), EvaluationResult::Integer(i, _, _)) => {
                     // Try parsing string as Integer first
@@ -8386,11 +8518,27 @@ fn apply_additive(
                 )));
             }
 
+            // `&` is for strings: nothing converts to a String implicitly, so
+            // an Integer, a Quantity or any other operand is refused, as `+`
+            // refuses `1 + 'a'`. An empty operand is the empty string.
+            for operand in [left, right] {
+                let operand = match operand {
+                    EvaluationResult::Collection { items, .. } if items.len() == 1 => &items[0],
+                    other => other,
+                };
+                if !matches!(
+                    operand,
+                    EvaluationResult::String(..) | EvaluationResult::Empty
+                ) && operand.count() > 0
+                {
+                    return Err(EvaluationError::TypeError(format!(
+                        "Operator '&' requires String operands, found {}",
+                        operand.type_name()
+                    )));
+                }
+            }
+
             // If one of the operands is Empty, to_string_value() will convert it to "".
-            // The multi-item collection check above ensures that if an operand is a collection,
-            // it's not a multi-item collection. Empty collections have count() = 0.
-            // The spec says: "Otherwise, the operator concatenates the string representation of its operands."
-            // This implies that Empty operands should also have their string representation used for concatenation.
             let left_str = left.to_string_value();
             let right_str = right.to_string_value();
 
@@ -8435,6 +8583,27 @@ fn apply_type_operation(
         _ => value,
     };
 
+    // The name is looked up before either path below, which both compare names
+    // without regard to case or model. `as` and `ofType` refuse a name that no
+    // model has. So does `is`, except for a type's name in another case
+    // (`Patient is patient`), which is false: the value is not of that type.
+    let resolved = crate::resource_type::resolve_type_name(type_spec, context);
+    if let crate::resource_type::ResolvedTypeName::Unknown {
+        name,
+        differs_in_case_only,
+    } = &resolved
+    {
+        return match op {
+            "is" if *differs_in_case_only => Ok(if actual_value == &EvaluationResult::Empty {
+                EvaluationResult::Empty
+            } else {
+                EvaluationResult::boolean(false)
+            }),
+            _ => Err(crate::resource_type::unknown_type_error(name)),
+        };
+    }
+    let other_model = crate::resource_type::is_of_other_model(actual_value, &resolved);
+
     // Determine if the type_spec refers to a non-System FHIR type
     let (is_fhir_type_for_poly, type_name_for_poly, namespace_for_poly_opt) = match type_spec {
         TypeSpecifier::QualifiedIdentifier(namespace, Some(type_name)) => {
@@ -8473,7 +8642,7 @@ fn apply_type_operation(
         }
     };
 
-    if (op == "is" || op == "as") && is_fhir_type_for_poly {
+    if (op == "is" || op == "as") && is_fhir_type_for_poly && !other_model {
         // First validate that the type is known - extract namespace and type will validate
         let validation_result =
             crate::resource_type::extract_namespace_and_type_with_context(type_spec, context);
@@ -8701,8 +8870,14 @@ fn compare_inequality(
         }
     }
 
-    // A FHIR Quantity (or Age, Duration, ...) element orders as a System.Quantity,
-    // so a unit-text-only quantity compares with a coded one of the same unit.
+    // A quantity with only unit text does not order against one with a unit
+    // code, as it is not equal to it: the text is not a code.
+    if unit_text_meets_unit_code(left, right) {
+        return Ok(EvaluationResult::Empty);
+    }
+
+    // A FHIR Quantity (or Age, Duration, ...) element orders as a System.Quantity:
+    // by its UCUM code, or by its unit text against another with only unit text.
     let as_quantity = |v: &EvaluationResult| match v {
         EvaluationResult::Object { map, type_info, .. } => {
             fhir_quantity_from_object(map, type_info.as_ref())
@@ -8927,6 +9102,16 @@ pub(crate) fn compare_equality(
         return Ok(result);
     }
 
+    // Unit text is not a unit code: `10 mg` held as text only is not known to be
+    // `10 'mg'`, so the two are not comparable for `=` and not equivalent.
+    if unit_text_meets_unit_code(&l_cmp, &r_cmp) {
+        match op {
+            "=" => return Ok(EvaluationResult::Empty),
+            "~" => return Ok(EvaluationResult::boolean(false)),
+            _ => {}
+        }
+    }
+
     // Helper function for string equivalence normalization
     fn normalize_string(s: &str) -> String {
         let trimmed = s.trim();
@@ -9044,8 +9229,10 @@ pub(crate) fn compare_equality(
                     if crate::ucum::units_are_comparable(unit, "1") {
                         EvaluationResult::boolean(*val == Decimal::from(*n))
                     } else {
-                        // Not commensurable: equality is empty (spec: Quantity Equality)
-                        EvaluationResult::Empty
+                        // A number is not a Quantity with a dimension: `1 'mg' = 1`
+                        // is false. (Two Quantities that are not commensurable
+                        // give empty, above.)
+                        EvaluationResult::boolean(false)
                     }
                 }
                 // Integer vs Quantity (implicit conversion: Integer becomes Quantity with unit '1')
@@ -9056,8 +9243,10 @@ pub(crate) fn compare_equality(
                     if crate::ucum::units_are_comparable("1", unit) {
                         EvaluationResult::boolean(Decimal::from(*n) == *val)
                     } else {
-                        // Not commensurable: equality is empty (spec: Quantity Equality)
-                        EvaluationResult::Empty
+                        // A number is not a Quantity with a dimension: `1 'mg' = 1`
+                        // is false. (Two Quantities that are not commensurable
+                        // give empty, above.)
+                        EvaluationResult::boolean(false)
                     }
                 }
                 // Quantity vs Decimal (implicit conversion: Decimal becomes Quantity with unit '1')
@@ -9068,8 +9257,10 @@ pub(crate) fn compare_equality(
                     if crate::ucum::units_are_comparable(unit, "1") {
                         EvaluationResult::boolean(*val == *d)
                     } else {
-                        // Not commensurable: equality is empty (spec: Quantity Equality)
-                        EvaluationResult::Empty
+                        // A number is not a Quantity with a dimension: `1 'mg' = 1`
+                        // is false. (Two Quantities that are not commensurable
+                        // give empty, above.)
+                        EvaluationResult::boolean(false)
                     }
                 }
                 // Decimal vs Quantity (implicit conversion: Decimal becomes Quantity with unit '1')
@@ -9080,8 +9271,10 @@ pub(crate) fn compare_equality(
                     if crate::ucum::units_are_comparable("1", unit) {
                         EvaluationResult::boolean(*d == *val)
                     } else {
-                        // Not commensurable: equality is empty (spec: Quantity Equality)
-                        EvaluationResult::Empty
+                        // A number is not a Quantity with a dimension: `1 'mg' = 1`
+                        // is false. (Two Quantities that are not commensurable
+                        // give empty, above.)
+                        EvaluationResult::boolean(false)
                     }
                 }
                 // Date vs Time comparison - these are different types that can never be equal
@@ -9869,6 +10062,47 @@ fn fhir_quantity_from_object(
     Some(EvaluationResult::Quantity(value, unit, None, None))
 }
 
+/// How a quantity operand names its unit.
+#[derive(PartialEq)]
+enum QuantityUnitKind {
+    /// A unit code: a System.Quantity, or a FHIR Quantity with a `code`.
+    Code,
+    /// Display text only: a FHIR Quantity with a `unit` and no `code`.
+    Text,
+}
+
+fn quantity_unit_kind(value: &EvaluationResult) -> Option<QuantityUnitKind> {
+    match value {
+        EvaluationResult::Quantity(..) => Some(QuantityUnitKind::Code),
+        EvaluationResult::Object { map, type_info }
+            if crate::out_of_range::is_fhir_quantity_type(type_info.as_ref()) =>
+        {
+            if matches!(map.get("code"), Some(EvaluationResult::String(..))) {
+                Some(QuantityUnitKind::Code)
+            } else if matches!(map.get("unit"), Some(EvaluationResult::String(..))) {
+                Some(QuantityUnitKind::Text)
+            } else {
+                // Neither a code nor text: the quantity has no unit.
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// True when one operand is a FHIR Quantity with only unit text and the other
+/// is a quantity with a unit code. The text is for display and is not a code
+/// (`mg` as text is not known to be the UCUM `mg`), so the two are not
+/// comparable and do not add. Two quantities with only unit text still compare
+/// by that text.
+fn unit_text_meets_unit_code(left: &EvaluationResult, right: &EvaluationResult) -> bool {
+    matches!(
+        (quantity_unit_kind(left), quantity_unit_kind(right)),
+        (Some(QuantityUnitKind::Text), Some(QuantityUnitKind::Code))
+            | (Some(QuantityUnitKind::Code), Some(QuantityUnitKind::Text))
+    )
+}
+
 #[cfg(test)]
 mod complex_equality_tests {
     use super::*;
@@ -10107,5 +10341,72 @@ mod complex_equality_tests {
             &EvaluationResult::date("2020-01-01".to_string()),
             &context()
         ));
+    }
+}
+
+#[cfg(test)]
+mod root_record_tests {
+    use super::*;
+
+    fn patient(id: &str) -> FhirResource {
+        let patient: helios_fhir::r4::Patient = serde_json::from_value(serde_json::json!({
+            "resourceType": "Patient", "id": id
+        }))
+        .unwrap();
+        FhirResource::R4(Box::new(helios_fhir::r4::Resource::Patient(Box::new(
+            patient,
+        ))))
+    }
+
+    fn converted(context: &EvaluationContext) -> bool {
+        let record = context.root_record.as_ref().expect("a kept record");
+        record.value.get().is_some()
+    }
+
+    fn eval(expression: &str, context: &EvaluationContext) -> EvaluationResult {
+        crate::evaluate_expression(expression, context).expect("evaluates")
+    }
+
+    /// Widening the pool converts nothing, and an expression answered from
+    /// `this` (a SQL-on-FHIR `forEach` item) never converts the record.
+    #[test]
+    fn the_record_is_not_converted_until_it_is_read() {
+        let mut parent = EvaluationContext::new(vec![patient("b")]);
+        let pool = Arc::new(vec![patient("a"), patient("b")]);
+        parent.set_resolution_scope(Arc::clone(&pool));
+        assert!(!converted(&parent));
+
+        let mut child = EvaluationContext::new(vec![]);
+        child.set_this(EvaluationResult::string("item".to_string()));
+        child.set_resolution_scope(pool);
+        child.inherit_resolution_root(&parent);
+        assert!(matches!(
+            eval("length()", &child),
+            EvaluationResult::Integer(4, ..)
+        ));
+        assert!(!converted(&parent));
+
+        // The first read converts it, for the child and the parent alike.
+        assert!(matches!(
+            eval("%resource.id", &child),
+            EvaluationResult::String(id, ..) if id == "b"
+        ));
+        assert!(converted(&parent));
+    }
+
+    /// `resolve()` reads the record's identity from the same conversion.
+    #[test]
+    fn the_identity_comes_from_the_kept_record() {
+        let mut context = EvaluationContext::new(vec![patient("b")]);
+        context.set_resolution_scope(Arc::new(vec![patient("a"), patient("b")]));
+        assert_eq!(
+            context.resolution_root(),
+            Some(&(Some("Patient".to_string()), Some("b".to_string())))
+        );
+        assert!(converted(&context));
+        assert_eq!(
+            EvaluationContext::new(vec![patient("a")]).resolution_root(),
+            None
+        );
     }
 }

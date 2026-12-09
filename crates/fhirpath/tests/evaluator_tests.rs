@@ -1899,7 +1899,13 @@ fn test_function_conversion_to_quantity() {
     );
     assert_eq!(
         eval("'100 days'.toQuantity()", &context).unwrap(),
-        EvaluationResult::quantity(rust_decimal::Decimal::from(100), "d".to_string()) // Expect Quantity with UCUM unit 'd' for days
+        // For a week and less the calendar keyword is the UCUM unit, and it is kept
+        // as written (upstream testSystemQuantity22); it still equals `100 'd'`.
+        EvaluationResult::quantity(rust_decimal::Decimal::from(100), "days".to_string())
+    );
+    assert_eq!(
+        eval("'100 days'.toQuantity() = 100 'd'", &context).unwrap(),
+        EvaluationResult::boolean(true)
     );
     assert_eq!(
         eval("'invalid'.toQuantity()", &context).unwrap(), // Add unwrap
@@ -5484,14 +5490,14 @@ fn test_quantity_implicit_conversion_operations() {
         eval("3.5 + 5 '1'", &context).unwrap(),
         EvaluationResult::quantity(dec!(8.5), "1".to_string())
     );
-    // Incompatible units should return Empty
+    // A plain number counts in the other side's unit when it has a dimension
     assert_eq!(
         eval("5 'mg' + 3", &context).unwrap(),
-        EvaluationResult::Empty
+        EvaluationResult::quantity(dec!(8), "mg".to_string())
     );
     assert_eq!(
         eval("3 + 5 'mg'", &context).unwrap(),
-        EvaluationResult::Empty
+        EvaluationResult::quantity(dec!(8), "mg".to_string())
     );
 
     // --- Subtraction ---
@@ -5515,10 +5521,10 @@ fn test_quantity_implicit_conversion_operations() {
         eval("2.5 - 5 '1'", &context).unwrap(),
         EvaluationResult::quantity(dec!(-2.5), "1".to_string())
     );
-    // Incompatible units should return Empty
+    // A plain number counts in the other side's unit when it has a dimension
     assert_eq!(
         eval("5 'mg' - 3", &context).unwrap(),
-        EvaluationResult::Empty
+        EvaluationResult::quantity(dec!(2), "mg".to_string())
     );
 
     // --- Comparisons ---
@@ -5609,16 +5615,22 @@ fn test_quantity_implicit_conversion_operations() {
         eval("5 '1' = 5.5", &context).unwrap(),
         EvaluationResult::boolean(false)
     );
-    // Units that are not commensurable make equality empty (spec: Quantity Equality)
+    // A number is not a Quantity with a dimension: equality is false
+    // (upstream testQuantityArithmetic54 and 55). Two Quantities whose units
+    // are not commensurable still make equality empty.
     assert_eq!(
         eval("5 'mg' = 5", &context).unwrap(),
-        EvaluationResult::Empty
+        EvaluationResult::boolean(false)
     );
     assert_eq!(
         eval("5 = 5 'mg'", &context).unwrap(),
+        EvaluationResult::boolean(false)
+    );
+    assert_eq!(
+        eval("5 'mg' = 5 'cm'", &context).unwrap(),
         EvaluationResult::Empty
     );
-    // ...but never equivalence, which is false
+    // ...and so is equivalence
     assert_eq!(
         eval("5 'mg' ~ 5", &context).unwrap(),
         EvaluationResult::boolean(false)
