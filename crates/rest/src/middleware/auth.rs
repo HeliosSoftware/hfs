@@ -162,7 +162,9 @@ impl FailedAuthThrottle {
     /// Counts one failed authentication from `peer` at `now`.
     fn note(&mut self, peer: Option<IpAddr>, now: Instant) -> FailureReport {
         let mut source = match peer {
-            Some(ip) => crate::extractors::rate_limit_peer(ip, FAILED_AUTH_IPV6_PREFIX).to_string(),
+            Some(ip) => {
+                crate::extractors::rate_limit_network(ip, FAILED_AUTH_IPV6_PREFIX).to_string()
+            }
             None => FAILED_AUTH_UNKNOWN_SOURCE.to_string(),
         };
         if self.peers.len() >= FAILED_AUTH_MAX_PEERS && !self.peers.contains_key(&source) {
