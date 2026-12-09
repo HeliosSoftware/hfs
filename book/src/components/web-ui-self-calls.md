@@ -30,7 +30,9 @@ does, so don't.
 Leave the token's **tenant claim unset** for service tokens: the tenant claim
 is authoritative when present, and the self-call scopes each request with
 `X-Tenant-ID` so every tenant's conformance view stays reachable. A token
-pinned to one tenant pins every conformance page to that tenant.
+pinned to one tenant pins every conformance page to that tenant. With
+`HFS_AUTH_REQUIRE_TENANT_CLAIM=true` the service token is still accepted
+without the claim as long as every scope it holds is a `system/` scope.
 
 ## Degraded state
 

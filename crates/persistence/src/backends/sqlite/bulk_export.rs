@@ -511,17 +511,18 @@ impl BulkExportStorage for SqliteBackend {
         let conn = self.get_connection()?;
         let tenant_id = tenant.tenant_id().as_str();
 
-        let (status_str, level_str, group_id, owner_subject, transaction_time, completed_at, request_url): (
+        let (status_str, level_str, group_id, owner_subject, transaction_time, completed_at, request_url, request_json): (
             String,
             String,
             Option<String>,
             Option<String>,
             String,
             Option<String>,
+            String,
             String,
         ) = conn
             .query_row(
-                "SELECT status, level, group_id, owner_subject, transaction_time, completed_at, request_url
+                "SELECT status, level, group_id, owner_subject, transaction_time, completed_at, request_url, request_json
                  FROM bulk_export_jobs WHERE id = ?1 AND tenant_id = ?2",
                 params![job_id.as_str(), tenant_id],
                 |row| {
@@ -533,6 +534,7 @@ impl BulkExportStorage for SqliteBackend {
                         row.get(4)?,
                         row.get(5)?,
                         row.get(6)?,
+                        row.get(7)?,
                     ))
                 },
             )
@@ -563,6 +565,7 @@ impl BulkExportStorage for SqliteBackend {
             status,
             level,
             owner_subject,
+            confined_to_patient: ExportRequest::confined_patient_in(&request_json),
             transaction_time: parse_dt(&transaction_time)?,
             completed_at: parse_dt_opt(completed_at),
             request_url,
@@ -584,20 +587,29 @@ impl BulkExportStorage for SqliteBackend {
         let conn = self.get_connection()?;
         let tenant_id = tenant.tenant_id().as_str();
 
-        let (file_type, resource_count, fencing_token, owner_subject): (
+        let (file_type, resource_count, fencing_token, owner_subject, request_json): (
             String,
             i64,
             i64,
             Option<String>,
+            String,
         ) = conn
             .query_row(
-                "SELECT f.file_type, f.resource_count, f.fencing_token, j.owner_subject
+                "SELECT f.file_type, f.resource_count, f.fencing_token, j.owner_subject, j.request_json
                  FROM bulk_export_files f
                  JOIN bulk_export_jobs j ON j.id = f.job_id
                  WHERE f.job_id = ?1 AND j.tenant_id = ?2
                    AND f.resource_type = ?3 AND f.part_index = ?4",
                 params![job_id.as_str(), tenant_id, resource_type, part_index as i64],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .map_err(|e| {
                 if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
@@ -627,6 +639,7 @@ impl BulkExportStorage for SqliteBackend {
             file_type,
             line_count: resource_count as u64,
             job_owner_subject: owner_subject,
+            job_confined_to_patient: ExportRequest::confined_patient_in(&request_json),
         })
     }
 
@@ -638,6 +651,19 @@ impl BulkExportStorage for SqliteBackend {
                 "SELECT COUNT(*) FROM bulk_export_jobs
                  WHERE tenant_id = ?1 AND status IN ('accepted', 'in-progress')",
                 params![tenant_id],
+                |row| row.get(0),
+            )
+            .or_query_error("Failed to count active exports")?;
+        Ok(count as u64)
+    }
+
+    async fn count_active_exports_all_tenants(&self) -> StorageResult<u64> {
+        let conn = self.get_connection()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bulk_export_jobs
+                 WHERE status IN ('accepted', 'in-progress')",
+                [],
                 |row| row.get(0),
             )
             .or_query_error("Failed to count active exports")?;
@@ -701,9 +727,11 @@ impl BulkExportStorage for SqliteBackend {
     }
 
     async fn purge_tenant_exports(&self, tenant_id: &str) -> StorageResult<u64> {
-        let mut conn = self.get_connection()?;
+        let conn = self.get_connection()?;
+        let _secure_delete = super::wal::SecureDeleteGuard::enable(&conn)
+            .or_query_error("Failed to enable secure delete for export purge")?;
         let tx = conn
-            .transaction()
+            .unchecked_transaction()
             .or_query_error("Failed to start export purge")?;
         for sql in [
             "DELETE FROM bulk_export_files
@@ -722,6 +750,9 @@ impl BulkExportStorage for SqliteBackend {
             .or_query_error("Failed to purge export jobs")?;
         tx.commit()
             .or_query_error("Failed to commit export purge")?;
+        if self.wal_path().is_some() {
+            super::wal::checkpoint_after_purge(&conn, tenant_id);
+        }
         Ok(jobs as u64)
     }
 }
@@ -1979,6 +2010,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn count_active_exports_all_tenants_spans_tenants_and_skips_finished_jobs() {
+        let backend = create_test_backend();
+        let tenant_a = create_test_tenant();
+        let tenant_b = TenantContext::new(
+            TenantId::new("other-tenant"),
+            TenantPermissions::full_access(),
+        );
+        assert_eq!(backend.count_active_exports_all_tenants().await.unwrap(), 0);
+
+        backend
+            .start_export(&tenant_a, test_input(ExportRequest::system()))
+            .await
+            .unwrap();
+        backend
+            .start_export(&tenant_a, test_input(ExportRequest::system()))
+            .await
+            .unwrap();
+        let cancelled = backend
+            .start_export(&tenant_b, test_input(ExportRequest::system()))
+            .await
+            .unwrap();
+        backend
+            .start_export(&tenant_b, test_input(ExportRequest::system()))
+            .await
+            .unwrap();
+        assert_eq!(backend.count_active_exports_all_tenants().await.unwrap(), 4);
+
+        backend.cancel_export(&tenant_b, &cancelled).await.unwrap();
+        assert_eq!(backend.count_active_exports_all_tenants().await.unwrap(), 3);
+        assert_eq!(backend.count_active_exports(&tenant_a).await.unwrap(), 2);
+        assert_eq!(backend.count_active_exports(&tenant_b).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
     async fn count_exports_by_status_splits_accepted_and_in_progress_per_tenant() {
         let backend = create_test_backend();
         let tenant_a = create_test_tenant();
@@ -2058,6 +2123,19 @@ mod tests {
         assert_eq!(meta.status, ExportStatus::Accepted);
         assert_eq!(meta.owner_subject.as_deref(), Some("test-subject"));
         assert!(matches!(meta.level, ExportLevel::Patient));
+        assert_eq!(meta.confined_to_patient, None);
+
+        let mut confined = ExportRequest::patient();
+        confined.confined_to_patient = Some("p1".to_string());
+        let confined_id = backend
+            .start_export(&tenant, test_input(confined))
+            .await
+            .unwrap();
+        let meta = backend
+            .get_export_job_metadata(&tenant, &confined_id)
+            .await
+            .unwrap();
+        assert_eq!(meta.confined_to_patient.as_deref(), Some("p1"));
 
         let missing = backend
             .get_export_job_metadata(&tenant, &ExportJobId::from_string("nope"))

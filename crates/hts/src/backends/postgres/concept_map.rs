@@ -1,4 +1,7 @@
 //! PostgreSQL implementation of [`ConceptMapOperations`].
+//!
+//! `$translate` without a `url` answers only from the maps of the strongest
+//! authority rank among the matches, as the SQLite backend does.
 
 #![cfg(feature = "postgres")]
 
@@ -108,7 +111,9 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
             matches,
         };
         if let Ok(mut w) = self.translate_response_cache.write() {
-            if w.len() < PG_TRANSLATE_RESPONSE_CACHE_MAX || w.contains_key(&cache_key) {
+            if crate::backends::cache_key_fits(&cache_key)
+                && (w.len() < PG_TRANSLATE_RESPONSE_CACHE_MAX || w.contains_key(&cache_key))
+            {
                 w.insert(cache_key, Arc::new(response.clone()));
             }
         }
@@ -148,6 +153,7 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
         }
 
         let mut groups: Vec<serde_json::Value> = Vec::new();
+        let mut budget = crate::backends::closure::TargetBudget::default();
 
         for (system_url, codes) in &by_system {
             let sql = format!(
@@ -169,7 +175,9 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
             let wanted: HashSet<&str> = codes.iter().copied().collect();
             let mut ancestors = Vec::with_capacity(codes.len());
             for code in &codes {
-                ancestors.push(input_ancestors(&client, &system_id, code, &wanted).await?);
+                let above = input_ancestors(&client, &system_id, code, &wanted).await?;
+                budget.charge(code, &above)?;
+                ancestors.push(above);
             }
             let elements = crate::backends::closure::closure_elements(&codes, &ancestors);
 
@@ -307,6 +315,7 @@ struct TranslateRow {
     display: Option<String>,
     input_system: Option<String>,
     input_code: Option<String>,
+    authority_rank: Option<i32>,
 }
 
 /// Query `concept_map_elements` for matching translations.
@@ -316,6 +325,9 @@ struct TranslateRow {
 ///
 /// `other_side_sys` restricts the result-side system (target side in forward
 /// mode, source side in reverse mode).
+///
+/// Without `map_url`, only the rows of the strongest-ranked matching maps are
+/// returned (see [`crate::backends::retain_strongest_rank`]).
 async fn query_translate_elements(
     client: &tokio_postgres::Client,
     code: &str,
@@ -344,7 +356,7 @@ async fn query_translate_elements(
     };
     let sql = format!(
         "SELECT cme.target_system, cme.target_code, cme.equivalence, cm.url, cm.version,
-                NULL::text AS display, cme.source_system, cme.source_code
+                NULL::text AS display, cme.source_system, cme.source_code, cm.authority_rank
          FROM concept_map_elements cme
          JOIN concept_maps cm ON cm.id = cme.map_id
          WHERE {lookup_code_col} = $1
@@ -359,7 +371,7 @@ async fn query_translate_elements(
         .await
         .map_err(|e| HtsError::StorageError(format!("Query error: {}", error_chain(&e))))?;
 
-    Ok(rows
+    let mut rows: Vec<TranslateRow> = rows
         .into_iter()
         .map(|row| TranslateRow {
             concept_system: row.get(0),
@@ -370,8 +382,13 @@ async fn query_translate_elements(
             display: row.get(5),
             input_system: row.get(6),
             input_code: row.get(7),
+            authority_rank: row.get(8),
         })
-        .collect())
+        .collect();
+    if map_url.is_none() {
+        crate::backends::retain_strongest_rank(&mut rows, |row| row.authority_rank);
+    }
+    Ok(rows)
 }
 
 /// The (possibly transitive) ancestors of `code` in the given code system

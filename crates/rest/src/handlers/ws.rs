@@ -25,6 +25,11 @@
 //! [`CLOSE_TIMEOUT`], so a peer that is not reading gets a dropped connection
 //! instead.
 //!
+//! A bound stream ends when the bearer token that authorized the upgrade
+//! expires: the connection is closed with code 1008 and the reason
+//! `credential-expired`, and the client binds again with a current token.
+//! Without authentication there is no token and no such deadline.
+//!
 //! A notification larger than [`MAX_FRAME_PAYLOAD_BYTES`] is sent as one
 //! fragmented message. The WebSocket library copies each outgoing frame into a
 //! write buffer it keeps for the life of the connection, so the frame size is
@@ -37,11 +42,6 @@
 //! is refused with `503` and `Retry-After`. The allocator keeps the memory
 //! of closed connections in its arenas, so it is asked to return it to the OS
 //! every [`TRIM_AFTER_CLOSED_CONNECTIONS`] closes.
-//!
-//! A bound stream ends when the bearer token that authorized the upgrade
-//! expires: the connection is closed with code 1008 and the reason
-//! `credential-expired`, and the client binds again with a current token.
-//! Without authentication there is no token and no such deadline.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -738,20 +738,6 @@ mod tests {
     }
 
     #[test]
-    fn a_trim_is_due_once_per_batch_of_closed_connections() {
-        let closed = ClosedConnections::new();
-        for round in 0..3 {
-            for _ in 1..TRIM_AFTER_CLOSED_CONNECTIONS {
-                assert!(!closed.record(), "round {round}: no trim before the batch");
-            }
-            assert!(
-                closed.record(),
-                "round {round}: the batch's last close trims"
-            );
-        }
-    }
-
-    #[test]
     fn time_until_a_past_expiry_is_zero() {
         assert_eq!(
             time_until(Utc::now() - chrono::Duration::seconds(5)),
@@ -781,6 +767,20 @@ mod tests {
                 .is_err(),
             "a bind without a credential has no deadline"
         );
+    }
+
+    #[test]
+    fn a_trim_is_due_once_per_batch_of_closed_connections() {
+        let closed = ClosedConnections::new();
+        for round in 0..3 {
+            for _ in 1..TRIM_AFTER_CLOSED_CONNECTIONS {
+                assert!(!closed.record(), "round {round}: no trim before the batch");
+            }
+            assert!(
+                closed.record(),
+                "round {round}: the batch's last close trims"
+            );
+        }
     }
 
     #[test]
