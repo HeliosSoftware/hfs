@@ -469,3 +469,25 @@ This page uses inline JavaScript to:
 1. **Fetch** the `/metadata` endpoint with `Accept: application/fhir+json`
 2. **Summarize** the response in plain English — what FHIR version, how many resource types, and what operations are available
 3. **Render** the full JSON response with syntax highlighting
+
+---
+
+## About the Demo Server
+
+`hfs.heliossoftware.com` is a public demo. It runs with authentication off by
+design, so its FHIR API accepts reads and writes without a token. It holds no
+real data: every release wipes its database and reloads a test corpus, so
+anything written to it is gone after the next release.
+
+The release workflow that deploys it (`.github/workflows/deploy-server.yml`)
+is therefore not a template for a deployment that holds real data. HFS starts
+with authentication off unless `HFS_AUTH_ENABLED` is `true`; see
+[Microsoft Entra ID](identity-providers/entra-id.md) or
+[Okta](identity-providers/okta.md) for a protected setup.
+
+To turn authentication on for the demo host, an operator adds
+`HFS_AUTH_ENABLED=true` and the other `HFS_AUTH_*` settings to
+`/etc/hfs/hfs.env`. The `hfs` unit reads that file as its `EnvironmentFile`,
+and a deploy keeps every line in it except `HFS_NL_SEARCH_API_KEY`. The
+deploy's seed step posts `$bulk-submit` without a credential, so it fails with
+401 until it is given a bearer token.

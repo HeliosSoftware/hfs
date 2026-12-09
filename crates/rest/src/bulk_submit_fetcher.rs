@@ -75,7 +75,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use helios_persistence::core::bulk_submit_input::{error_chain, redact_url};
+use helios_persistence::core::bulk_submit_input::{
+    error_chain, is_refused_outbound_header, redact_url,
+};
 use helios_persistence::core::{
     FileTokenError, FileTokenProvider, RemoteManifest, SubmitInputFetcher,
 };
@@ -98,29 +100,17 @@ const FILE_ENCRYPTION_TYPE_JWE: &str = "jwe";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether a `fileRequestHeader` name is refused on a kick-off and skipped
-/// on a stored submission: `Host` decides which backend answers on an origin
-/// that routes by it, so the trusted-provider check on the URL would not;
-/// the range and encoding headers are the fetcher's own resume and framing
-/// logic; the rest are hop-by-hop. Credentials (`Authorization`) stay
-/// allowed: carrying them is what the parameter is for.
+/// on a stored submission: every name [`is_refused_outbound_header`] refuses
+/// (`Host`, the framing, hop-by-hop, forwarding and rewrite headers), plus
+/// `Range`, `If-Range` and `Accept-Encoding`, which are the fetcher's own
+/// resume and framing logic. Credentials (`Authorization`) stay allowed:
+/// carrying them is what the parameter is for.
 pub fn is_refused_file_request_header(name: &str) -> bool {
     let name = name.trim();
-    name.eq_ignore_ascii_case("host")
+    is_refused_outbound_header(name)
         || name.eq_ignore_ascii_case("range")
         || name.eq_ignore_ascii_case("if-range")
         || name.eq_ignore_ascii_case("accept-encoding")
-        || name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("te")
-        || name.eq_ignore_ascii_case("trailer")
-        || name.eq_ignore_ascii_case("upgrade")
-        || name.eq_ignore_ascii_case("keep-alive")
-        // By bytes: a `str` slice panics when byte 6 is inside a character.
-        || name
-            .as_bytes()
-            .get(..6)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"proxy-"))
 }
 
 /// Default idle time allowed between two reads of a response before the read
@@ -698,6 +688,34 @@ impl HttpSubmitInputFetcher {
         &self,
         encryption_key: Option<&Value>,
     ) -> StorageResult<Option<DecryptionKeys>> {
+        Self::resolve_keys_with(self.decryption_keys.clone(), encryption_key)
+    }
+
+    /// [Self::resolve_keys] for async callers. A `fileEncryptionKey.value`
+    /// that is itself a JWE is unwrapped on the blocking pool; every other
+    /// form is cheap and is resolved in place.
+    async fn resolve_keys_off_runtime(
+        &self,
+        encryption_key: Option<&Value>,
+    ) -> StorageResult<Option<DecryptionKeys>> {
+        let wrapped = encryption_key
+            .and_then(|key| Self::key_part(key, "value"))
+            .and_then(|value| value.as_str())
+            .is_some_and(|value| jwe::looks_like_jwe(value.as_bytes()));
+        if !wrapped {
+            return self.resolve_keys(encryption_key);
+        }
+        let private = self.decryption_keys.clone();
+        let key = encryption_key.cloned();
+        off_runtime(move || Self::resolve_keys_with(private, key.as_ref()))
+            .await
+            .map_err(Self::err)?
+    }
+
+    fn resolve_keys_with(
+        private: Vec<PrivateKey>,
+        encryption_key: Option<&Value>,
+    ) -> StorageResult<Option<DecryptionKeys>> {
         let Some(key) = encryption_key else {
             return Ok(None);
         };
@@ -722,7 +740,6 @@ impl HttpSubmitInputFetcher {
             .and_then(|v| v.as_str())
             .ok_or_else(|| Self::err("fileEncryptionKey.value is required"))?;
 
-        let private = self.decryption_keys.clone();
         // The spec calls `value` "the JSON Web Encryption structure to deliver a
         // Content Encryption Key". When it *is* a JWE, unwrap it with a locally
         // configured private key; otherwise it carries the CEK directly.
@@ -754,7 +771,9 @@ impl HttpSubmitInputFetcher {
     ///
     /// The error is the bare reason: it describes the body a URL answered
     /// with, so the caller words it for the submitter with [`Self::failure`].
-    fn decrypt_file(
+    ///
+    /// The decode, the AEAD pass and the inflate run on the blocking pool.
+    async fn decrypt_file(
         &self,
         bytes: Vec<u8>,
         keys: Option<&DecryptionKeys>,
@@ -762,10 +781,16 @@ impl HttpSubmitInputFetcher {
         let Some(keys) = keys else {
             return Ok(bytes);
         };
-        if !jwe::looks_like_jwe(&bytes) {
-            return Err("fileEncryptionKey was supplied but the file is not a JWE".to_string());
-        }
-        jwe::decrypt_with_limit(&bytes, keys, self.max_encrypted_file_bytes)
+        let keys = keys.clone();
+        let max_bytes = self.max_encrypted_file_bytes;
+        off_runtime(move || {
+            if !jwe::looks_like_jwe(&bytes) {
+                return Err("fileEncryptionKey was supplied but the file is not a JWE".to_string());
+            }
+            jwe::decrypt_with_limit(&bytes, &keys, max_bytes)
+        })
+        .await
+        .unwrap_or_else(Err)
     }
 
     /// Downloads a whole file, re-fetching it from the start when the
@@ -894,9 +919,10 @@ impl HttpSubmitInputFetcher {
                     match short {
                         Some(units) => units,
                         None => {
-                            let bytes = self.decrypt_file(bytes, Some(keys)).map_err(|e| {
-                                self.failure(shown, format!("decrypting file {shown}: {e}"))
-                            })?;
+                            let bytes =
+                                self.decrypt_file(bytes, Some(keys)).await.map_err(|e| {
+                                    self.failure(shown, format!("decrypting file {shown}: {e}"))
+                                })?;
                             if let Some(held) = reservation.as_mut() {
                                 held.shrink_to(MemoryBudget::units(bytes.capacity() as u64));
                             }
@@ -986,6 +1012,19 @@ async fn read_capped(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// Runs CPU-bound JWE work on the blocking pool, so that no runtime thread is
+/// held for its duration and a caller that is dropped does not wait for it.
+/// The work itself runs to completion once started.
+async fn off_runtime<T, F>(work: F) -> Result<T, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("JWE decryption task did not finish: {e}"))
 }
 
 /// Interprets raw key material as an AES key.
@@ -1109,7 +1148,10 @@ impl FileRequest {
     }
 
     /// Sends the GET. A transport failure is [`Retry::Transient`]; a request
-    /// that cannot even be built (no token) is [`Retry::Fatal`].
+    /// that cannot even be built (no token) is [`Retry::Fatal`], and so is a
+    /// host that resolved only to refused addresses. That last failure reads,
+    /// to the submitter, like any other transport failure: which name
+    /// resolved inward stays in the server log.
     async fn send(
         &self,
         accept_encoding: &str,
@@ -1122,7 +1164,11 @@ impl FileRequest {
         rb.send().await.map_err(|e| {
             let message = format!("file GET {} failed: {}", self.shown_url, error_chain(&e));
             if crate::bulk_submit_egress::is_blocked_resolution(&e) {
-                Retry::Fatal(message)
+                Retry::Fatal(submitter_text(
+                    self.detail_to_submitter,
+                    &self.shown_url,
+                    message,
+                ))
             } else {
                 Retry::Transient(message)
             }
@@ -1620,12 +1666,16 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         // Manifests carry URLs rather than PHI and several providers leave them
         // in the clear, so a plaintext manifest is accepted with a warning while
         // a plaintext *file* is rejected outright.
-        let keys = self.resolve_keys(encryption_key)?;
-        let bytes = match &keys {
+        let keys = self.resolve_keys_off_runtime(encryption_key).await?;
+        let bytes = match keys {
             Some(keys) if jwe::looks_like_jwe(&bytes) => {
-                jwe::decrypt_with_limit(&bytes, keys, self.max_manifest_bytes).map_err(|e| {
-                    self.failure(&shown, format!("decrypting manifest {shown}: {e}"))
-                })?
+                let max_bytes = self.max_manifest_bytes;
+                off_runtime(move || jwe::decrypt_with_limit(&bytes, &keys, max_bytes))
+                    .await
+                    .unwrap_or_else(Err)
+                    .map_err(|e| {
+                        self.failure(&shown, format!("decrypting manifest {shown}: {e}"))
+                    })?
             }
             Some(_) => {
                 tracing::warn!(
@@ -1660,7 +1710,7 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         self.check_source(url).await?;
         // Resolve the key before the fetch so a misconfigured submission fails
         // without pulling the file body.
-        let keys = self.resolve_keys(encryption_key)?;
+        let keys = self.resolve_keys_off_runtime(encryption_key).await?;
         if let Some(keys) = &keys {
             // A JWE is a single AEAD ciphertext whose authentication tag is the
             // final segment: no plaintext may be released before the whole body
@@ -1821,6 +1871,27 @@ mod tests {
             "Keep-Alive",
             "Proxy-Authorization",
             "proxy-connection",
+            "range",
+            " If-Range ",
+            "ACCEPT-ENCODING",
+            "Forwarded",
+            "forwarded",
+            "X-Forwarded-Host",
+            "x-forwarded-host",
+            "X-FORWARDED-FOR",
+            "X-Forwarded-Proto",
+            "X-Forwarded-Port",
+            "X-Forwarded-Prefix",
+            "X-Forwarded-Server",
+            " X-Forwarded-Host ",
+            "X-Real-IP",
+            "x-real-ip",
+            "X-Original-URL",
+            "x-original-url",
+            "X-Rewrite-URL",
+            "X-HTTP-Method-Override",
+            "X-HTTP-Method",
+            "X-Method-Override",
         ] {
             assert!(is_refused_file_request_header(name), "{name}");
         }
@@ -1830,6 +1901,13 @@ mod tests {
             "Accept",
             "X-Proxy-Hint",
             "Proxy",
+            "X-Api-Key",
+            "X-Forwarded",
+            "X-Forward",
+            "X-Real-IP-Hint",
+            "X-Original-URL-Hint",
+            "Forwarded-For",
+            "x-forwardeé-",
             // Byte 6 falls inside a character: not refused, and no panic.
             "abcde\u{e9}",
             "prox\u{e9}-",
@@ -1871,9 +1949,12 @@ mod tests {
         )
     }
 
-    #[test]
-    fn test_decrypt_file_passthrough_when_unencrypted() {
-        let out = fetcher().decrypt_file(b"hello".to_vec(), None).unwrap();
+    #[tokio::test]
+    async fn test_decrypt_file_passthrough_when_unencrypted() {
+        let out = fetcher()
+            .decrypt_file(b"hello".to_vec(), None)
+            .await
+            .unwrap();
         assert_eq!(out, b"hello");
     }
 
@@ -2426,6 +2507,68 @@ mod tests {
         assert!(!requests[1].contains("range:"), "a JWE is re-fetched whole");
     }
 
+    /// Runs `work` beside a 2 ms ticker on the same runtime and returns the
+    /// longest the ticker went between two ticks.
+    async fn longest_stall<T>(work: impl std::future::Future<Output = T>) -> (T, Duration) {
+        let longest = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let seen = Arc::clone(&longest);
+        let ticker = tokio::spawn(async move {
+            let mut last = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let now = std::time::Instant::now();
+                let mut longest = seen.lock().unwrap();
+                *longest = (*longest).max(now - last);
+                last = now;
+            }
+        });
+        // The ticker starts its first interval before the work begins.
+        tokio::task::yield_now().await;
+        let out = work.await;
+        // A stall that lasted until the work returned is recorded by the
+        // tick that follows it.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        ticker.abort();
+        let stall = *longest.lock().unwrap();
+        (out, stall)
+    }
+
+    #[tokio::test]
+    async fn test_decrypting_a_large_file_does_not_stall_the_runtime() {
+        let key = [7u8; 32];
+        let plaintext = vec![b'a'; 8 * 1024 * 1024];
+        let compact = seal(&key, &plaintext).into_bytes();
+        let enc_key = json!({"coding": {"code": "jwe"}, "value": B64URL.encode(key)});
+        let f = fetcher();
+        let keys = f.resolve_keys(Some(&enc_key)).unwrap().expect("a key set");
+
+        let started = std::time::Instant::now();
+        jwe::decrypt_with_limit(&compact, &keys, u64::MAX).expect("decrypts on this thread");
+        let on_this_thread = started.elapsed();
+
+        let (out, stall) = longest_stall(f.decrypt_file(compact, Some(&keys))).await;
+        assert_eq!(out.expect("decrypted").len(), plaintext.len());
+        let allowed = (on_this_thread / 2).max(Duration::from_millis(100));
+        assert!(
+            stall < allowed,
+            "the runtime thread stalled for {stall:?} while a file that takes \
+             {on_this_thread:?} to decrypt was decrypted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_decrypt_off_the_runtime_keeps_its_reason() {
+        let compact = seal(&[7u8; 32], b"{}\n").into_bytes();
+        let f = fetcher();
+        let wrong = json!({"value": B64URL.encode([9u8; 32])});
+        let keys = f.resolve_keys(Some(&wrong)).unwrap();
+        let on_this_thread =
+            jwe::decrypt_with_limit(&compact, keys.as_ref().unwrap(), u64::MAX).unwrap_err();
+
+        let err = f.decrypt_file(compact, keys.as_ref()).await.unwrap_err();
+        assert_eq!(err, on_this_thread);
+    }
+
     #[tokio::test]
     async fn test_a_server_error_on_an_encrypted_refetch_is_retried() {
         let key = [7u8; 32];
@@ -2701,17 +2844,15 @@ mod tests {
         );
 
         // A name that resolves to loopback is refused when the client
-        // connects, and is not retried.
+        // connects, and is not retried. The submitter is not told why.
         let named = format!("http://localhost:{port}/file.ndjson");
         let err = stream_err(
             fetcher
                 .open_file_stream(&tenant(), &named, &[], false, &[], None)
                 .await,
         );
-        assert!(
-            err.contains("localhost is not a permitted destination"),
-            "{err}"
-        );
+        assert!(!err.contains("is not a permitted destination"), "{err}");
+        assert!(err.contains("the reason is in the server log"), "{err}");
         assert!(requests.lock().unwrap().is_empty(), "no request was sent");
 
         fetcher
@@ -2719,6 +2860,45 @@ mod tests {
             .fetch_manifest(&tenant(), &format!("{base}/manifest.json"), &[], &[], None)
             .await
             .expect("private networks allowed");
+    }
+
+    /// The receipt of a failed file fetch with the host name taken out, so
+    /// two hosts can be compared.
+    fn receipt_without_host(error: &str, host: &str) -> String {
+        assert!(error.contains(host), "{error}");
+        error.replace(host, "HOST")
+    }
+
+    #[tokio::test]
+    async fn test_a_name_that_resolves_inward_reads_like_a_name_that_does_not_resolve() {
+        const INWARD: &str = "localhost";
+        const UNRESOLVABLE: &str = "no-such-host.invalid";
+        let (base, requests) = scripted_server(vec![Scripted::ok(b"{}")]).await;
+        let port = base.rsplit(':').next().unwrap();
+        let fetcher = HttpSubmitInputFetcher::new(None, "system/*.rs".to_string())
+            .with_retry_policy(1, Duration::from_millis(10));
+        let key = json!({"coding": {"code": "jwe"}, "value": B64URL.encode([7u8; 32])});
+
+        for encryption_key in [None, Some(&key)] {
+            let mut receipts = Vec::new();
+            for host in [INWARD, UNRESOLVABLE] {
+                let url = format!("http://{host}:{port}/file.ndjson?sig=secret123");
+                let err = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    fetcher.open_file_stream(&tenant(), &url, &[], false, &[], encryption_key),
+                )
+                .await
+                .expect("the fetch fails instead of hanging");
+                let err = stream_err(err);
+                assert!(!err.contains("permitted destination"), "{err}");
+                assert!(!err.contains("dns error"), "{err}");
+                assert!(!err.contains("secret123"), "{err}");
+                assert!(err.contains("the reason is in the server log"), "{err}");
+                receipts.push(receipt_without_host(&err, host));
+            }
+            assert_eq!(receipts[0], receipts[1]);
+        }
+        assert!(requests.lock().unwrap().is_empty(), "no request was sent");
     }
 
     #[tokio::test]
@@ -3320,8 +3500,8 @@ mod tests {
         assert_eq!(parse_unsatisfied_range(&headers), Some(200));
     }
 
-    #[test]
-    fn test_decrypts_file_with_flattened_key_value() {
+    #[tokio::test]
+    async fn test_decrypts_file_with_flattened_key_value() {
         let key = [7u8; 32];
         let plaintext = b"{\"resourceType\":\"Patient\",\"id\":\"x\"}\n";
         let compact = seal(&key, plaintext);
@@ -3331,6 +3511,7 @@ mod tests {
         let keys = f.resolve_keys(Some(&enc_key)).unwrap();
         let out = f
             .decrypt_file(compact.clone().into_bytes(), keys.as_ref())
+            .await
             .unwrap();
         assert_eq!(out, plaintext);
 
@@ -3339,12 +3520,13 @@ mod tests {
         let wrong_keys = f.resolve_keys(Some(&wrong)).unwrap();
         assert!(
             f.decrypt_file(compact.into_bytes(), wrong_keys.as_ref())
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn test_decrypts_file_with_spec_shaped_parts() {
+    #[tokio::test]
+    async fn test_decrypts_file_with_spec_shaped_parts() {
         // The spec shape: fileEncryptionKey is a part with `coding`/`value` parts.
         let key = [11u8; 32];
         let plaintext = b"line\n";
@@ -3361,12 +3543,15 @@ mod tests {
         });
         let f = fetcher();
         let keys = f.resolve_keys(Some(&enc_key)).unwrap();
-        let out = f.decrypt_file(compact.into_bytes(), keys.as_ref()).unwrap();
+        let out = f
+            .decrypt_file(compact.into_bytes(), keys.as_ref())
+            .await
+            .unwrap();
         assert_eq!(out, plaintext);
     }
 
-    #[test]
-    fn test_accepts_an_oct_jwk_as_the_key_value() {
+    #[tokio::test]
+    async fn test_accepts_an_oct_jwk_as_the_key_value() {
         let key = [13u8; 32];
         let plaintext = b"jwk\n";
         let compact = seal(&key, plaintext);
@@ -3374,12 +3559,15 @@ mod tests {
         let enc_key = json!({"value": jwk});
         let f = fetcher();
         let keys = f.resolve_keys(Some(&enc_key)).unwrap();
-        let out = f.decrypt_file(compact.into_bytes(), keys.as_ref()).unwrap();
+        let out = f
+            .decrypt_file(compact.into_bytes(), keys.as_ref())
+            .await
+            .unwrap();
         assert_eq!(out, plaintext);
     }
 
-    #[test]
-    fn test_unwraps_a_jwe_wrapped_content_encryption_key() {
+    #[tokio::test]
+    async fn test_unwraps_a_jwe_wrapped_content_encryption_key() {
         use p256::elliptic_curve::Generate;
 
         // The provider delivers the CEK as an ECDH-ES JWE addressed to HFS's
@@ -3426,8 +3614,11 @@ mod tests {
             kid: None,
             key: recipient,
         }]);
-        let keys = f.resolve_keys(Some(&enc_key)).unwrap();
-        let out = f.decrypt_file(file.into_bytes(), keys.as_ref()).unwrap();
+        let keys = f.resolve_keys_off_runtime(Some(&enc_key)).await.unwrap();
+        let out = f
+            .decrypt_file(file.into_bytes(), keys.as_ref())
+            .await
+            .unwrap();
         assert_eq!(out, plaintext);
 
         // Without the private key the failure names the missing configuration.
@@ -3459,13 +3650,14 @@ mod tests {
         assert!(err.to_string().contains("base64url"), "{err}");
     }
 
-    #[test]
-    fn test_rejects_a_plaintext_file_when_a_key_was_supplied() {
+    #[tokio::test]
+    async fn test_rejects_a_plaintext_file_when_a_key_was_supplied() {
         let enc_key = json!({"value": B64URL.encode([5u8; 32])});
         let f = fetcher();
         let keys = f.resolve_keys(Some(&enc_key)).unwrap();
         let err = f
             .decrypt_file(b"{\"resourceType\":\"Patient\"}\n".to_vec(), keys.as_ref())
+            .await
             .unwrap_err();
         assert!(err.to_string().contains("is not a JWE"), "{err}");
     }

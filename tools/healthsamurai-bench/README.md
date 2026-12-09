@@ -19,12 +19,12 @@ Nothing here is pushed to or proposed to HealthSamurai.
 | `upstream-e6a4941.patch` | The two upstream files that must change: `runner.sh` (adds the `hfs` and `hfses` servers) and `infra/postgres/init/create-database.sql` (`CREATE DATABASE hfs;`). Apply on upstream commit `e6a4941`. |
 | `scripts/run-matrix.sh` | HFS (Postgres) and WSO2, 3 rounds, alternating which goes first, fresh database before each run. |
 | `scripts/run-es.sh` | HFS Postgres + Elasticsearch, 3 rounds, fresh Elasticsearch volume and database per round, drain gate between import and search. |
-| `scripts/report.py`, `scripts/analyze.py` | Medians of 3 rounds, spread and ratios. `analyze.py` also writes `bench-runs.json` (one row per server x suite x round). |
-| `results/` | k6 logs per run (`R<round>-<server>-<suite>.log`) and the JSON metrics in `results/data/`. |
+| `scripts/analyze.py` | Medians of 3 rounds, spread and ratios. Also writes one row per server x suite x round to `bench-runs.json` in the current directory (or to the path in `BENCH_RUNS_JSON`). |
+| `results/` | k6 logs per run (`R<round>-<server>-<suite>.log`), trimmed to the k6 header and the final summary (progress output removed; `analyze.py` reads only the summary and the last `running (...)` line). `results/data/bench-runs-v3.json` is the `analyze.py` output for these logs. `results/es-own-budget/R1-hfses-drain.log` is one sample of the drain gate output; all six drain runs reported the same counts. |
 
-`results/es-shared-budget/failed-R2-import-9-errors/` is the first attempt of
-round 2 (9 of 2005 import requests failed, cause unknown). It is kept as
-evidence and is not part of any median.
+The first attempt of round 2 with Elasticsearch on the shared budget failed
+9 of 2005 import requests (cause unknown). That round was run again; the failed
+attempt is not part of any median and its logs are not kept.
 
 ## How to rerun
 
@@ -88,7 +88,9 @@ evidence and is not part of any median.
 | Import, total seconds (lower is better) | 736 | 657 | 496 | 833 |
 | Search, req/s | 2646 | 238 | 1094 | 2273 |
 
-Run `scripts/analyze.py` for the full table with round ranges, p50/p95 and ratios.
+Run `scripts/analyze.py` for the table with round ranges, p50/p95 and ratios.
+It prints HFS Postgres, HFS + ES own budget and WSO2; the shared-budget column
+comes from the `HFS Postgres+ES` rows of `bench-runs-v3.json`.
 
 ## Caveats
 

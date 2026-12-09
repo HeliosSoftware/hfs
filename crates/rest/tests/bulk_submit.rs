@@ -932,6 +932,111 @@ async fn test_new_manifest_on_a_drained_submission_is_held_to_the_cap() {
     );
 }
 
+/// One open submission holds a single place under the concurrency caps however
+/// many manifests it carries, so the manifests it may have queued at once are
+/// capped on their own. A refused kick-off adds nothing, a manifest the
+/// kick-off replaces is not counted, and the place comes back when the queue
+/// drains.
+#[tokio::test]
+async fn test_queued_manifests_on_one_submission_are_capped() {
+    let (server, backend, fetcher, output, _tmp) = create_submit_server_with(
+        mock_fetcher(),
+        BulkSubmitConfig {
+            max_queued_manifests_per_submission: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let kickoff = |body: Value| {
+        let server = &server;
+        async move { server.post("/$bulk-submit").json(&body).await }
+    };
+    let replacing = |manifest_url: &str, replaces: &str| {
+        let mut body = kickoff_body_at(manifest_url);
+        body["parameter"]
+            .as_array_mut()
+            .expect("parameters")
+            .push(json!({"name": "replacesManifestUrl", "valueUrl": replaces}));
+        body
+    };
+
+    assert_eq!(kickoff(kickoff_body()).await.status_code(), StatusCode::OK);
+    assert_eq!(
+        kickoff(kickoff_body_at("https://provider/manifest-2.json"))
+            .await
+            .status_code(),
+        StatusCode::OK
+    );
+
+    let refused = kickoff(kickoff_body_at("https://provider/manifest-3.json")).await;
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.text()
+    );
+    assert!(
+        refused.headers().get("retry-after").is_some(),
+        "the refusal says when to try again"
+    );
+    let tenant = TenantContext::new(
+        TenantId::new("test-tenant"),
+        TenantPermissions::full_access(),
+    );
+    let it_1 = SubmissionId::new("http://ehr|ehr-1", "it-1");
+    assert_eq!(
+        backend
+            .list_manifests(&tenant, &it_1)
+            .await
+            .expect("list manifests")
+            .len(),
+        2,
+        "a refused kick-off must add no manifest"
+    );
+
+    // Replacing a queued manifest leaves the queue no longer than it was.
+    let replaced = kickoff(replacing(
+        "https://provider/manifest-3.json",
+        "https://provider/manifest.json",
+    ))
+    .await;
+    assert_eq!(
+        replaced.status_code(),
+        StatusCode::OK,
+        "{}",
+        replaced.text()
+    );
+    // Naming a manifest that is not queued does not buy a place.
+    let refused = kickoff(replacing(
+        "https://provider/manifest-4.json",
+        "https://provider/never-submitted.json",
+    ))
+    .await;
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.text()
+    );
+
+    // Another submission is not affected by this one's queue.
+    assert_eq!(
+        kickoff(kickoff_body_with_status("other", "in-progress"))
+            .await
+            .status_code(),
+        StatusCode::OK
+    );
+
+    // Once the queue has drained the same request is admitted.
+    drain_submit(&backend, &fetcher, &output).await;
+    assert_eq!(
+        kickoff(kickoff_body_at("https://provider/manifest-4.json"))
+            .await
+            .status_code(),
+        StatusCode::OK
+    );
+}
+
 /// A completed submission's already-registered manifests SHALL still be ingested.
 ///
 /// `completed` means "no further manifests are coming", not "stop processing".
@@ -1216,6 +1321,23 @@ async fn test_kickoff_validation_shalls() {
     let refused = server.post("/$bulk-submit").json(&body).await;
     assert_eq!(refused.status_code(), StatusCode::BAD_REQUEST);
     assert!(refused.text().contains("Host"), "{}", refused.text());
+
+    // A forwarding or rewrite header is refused the same way.
+    for name in ["X-Forwarded-Host", "Forwarded", "X-Original-URL"] {
+        let body = json!({"resourceType": "Parameters", "parameter": [
+            {"name": "submitter", "valueIdentifier": {"value": "e"}},
+            {"name": "submissionId", "valueString": "x"},
+            {"name": "manifestUrl", "valueUrl": "https://p/m"},
+            {"name": "fhirBaseUrl", "valueUrl": "https://p/fhir"},
+            {"name": "fileRequestHeader", "part": [
+                {"name": "headerName", "valueString": name},
+                {"name": "headerValue", "valueString": "other-tenant.internal"}
+            ]}
+        ]});
+        let refused = server.post("/$bulk-submit").json(&body).await;
+        assert_eq!(refused.status_code(), StatusCode::BAD_REQUEST, "{name}");
+        assert!(refused.text().contains(name), "{name}: {}", refused.text());
+    }
 
     // Missing submitter → 400.
     let body = json!({"resourceType": "Parameters", "parameter": [

@@ -32,7 +32,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use helios_persistence::core::bulk_submit_input::redact_url;
+use helios_persistence::core::bulk_submit_input::{is_refused_outbound_header, redact_url};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Client, Url};
 
@@ -152,49 +152,15 @@ fn is_v6_private_or_link(addr: &Ipv6Addr) -> bool {
     unique_local || link_local
 }
 
-/// Whether a Subscription's `channel.header` entry is skipped on delivery.
+/// Whether a Subscription's `channel.header` entry is skipped on delivery:
+/// the names [`is_refused_outbound_header`] refuses, with nothing added.
 /// `Host` decides which backend answers on an origin that routes by it, so
 /// the endpoint check above, and the credential check that picks which
 /// receivers get the server's bearer token, would judge one host while
-/// another answered. The rest would reframe the request (`Content-Length`,
-/// `Transfer-Encoding`) or are hop-by-hop. The forwarding and rewrite
-/// headers (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Original-URL`,
-/// `X-Rewrite-URL` and the method overrides) are refused for the same reason
-/// as `Host`: a proxy or framework in front of the receiver reads the host,
-/// client address, path or method from them. Credentials (`Authorization`,
-/// API keys) stay allowed: carrying them is what the element is for.
+/// another answered. Credentials (`Authorization`, API keys) stay allowed:
+/// carrying them is what the element is for.
 pub(crate) fn is_refused_delivery_header(name: &str) -> bool {
-    let name = name.trim();
-    [
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "keep-alive",
-        "te",
-        "trailer",
-        "upgrade",
-        "forwarded",
-        "x-real-ip",
-        "x-original-url",
-        "x-rewrite-url",
-        "x-http-method-override",
-        "x-method-override",
-        "x-http-method",
-    ]
-    .iter()
-    .any(|refused| name.eq_ignore_ascii_case(refused))
-        || ["proxy-", "x-forwarded-"]
-            .iter()
-            .any(|prefix| starts_with_ignore_ascii_case(name, prefix))
-}
-
-/// Compares bytes: a `str` slice panics when the prefix length falls inside
-/// a character.
-fn starts_with_ignore_ascii_case(name: &str, prefix: &str) -> bool {
-    name.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    is_refused_outbound_header(name)
 }
 
 /// Inspect the receiver URL and return a rejection reason if it does not
@@ -410,6 +376,9 @@ mod tests {
             "Accept",
             "Hostname",
             "Proxy",
+            "Range",
+            "If-Range",
+            "Accept-Encoding",
             "X-Forwarded",
             "X-Forwardedfor",
             "Forwarded-For",

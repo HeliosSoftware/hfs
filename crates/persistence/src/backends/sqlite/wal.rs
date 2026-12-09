@@ -34,6 +34,72 @@ const RUNNING_TRUNCATE_WAIT: Duration = Duration::from_secs(1);
 /// drained, so only stragglers can be in the way.
 const SHUTDOWN_TRUNCATE_WAIT: Duration = Duration::from_secs(10);
 
+/// How long the checkpoint after a tenant purge waits for readers and writers.
+const PURGE_TRUNCATE_WAIT: Duration = Duration::from_secs(5);
+
+/// Turns `secure_delete` on for a connection and restores the previous
+/// setting when dropped, on every path out. While it is on, SQLite overwrites
+/// deleted content with zeros, so a row deleted through this connection cannot
+/// be read back from the free space of its page or from the pages it frees.
+pub(super) struct SecureDeleteGuard<'c> {
+    conn: &'c rusqlite::Connection,
+    restore: i64,
+}
+
+impl<'c> SecureDeleteGuard<'c> {
+    pub(super) fn enable(conn: &'c rusqlite::Connection) -> rusqlite::Result<Self> {
+        let restore: i64 = conn.query_row("PRAGMA secure_delete", [], |row| row.get(0))?;
+        conn.query_row("PRAGMA secure_delete = ON", [], |_| Ok(()))?;
+        Ok(Self { conn, restore })
+    }
+}
+
+impl Drop for SecureDeleteGuard<'_> {
+    fn drop(&mut self) {
+        let setting = match self.restore {
+            0 => "OFF",
+            1 => return,
+            _ => "FAST",
+        };
+        if let Err(error) =
+            self.conn
+                .query_row(&format!("PRAGMA secure_delete = {setting}"), [], |_| Ok(()))
+        {
+            tracing::warn!(
+                %error,
+                setting,
+                "could not restore a sqlite connection's secure_delete setting after a purge"
+            );
+        }
+    }
+}
+
+/// Folds the WAL back into the database and truncates it once a tenant purge
+/// has committed, so the frames that still hold the purged rows do not stay
+/// readable in the `-wal` file.
+///
+/// Never fails the purge, which is already committed: a checkpoint that a
+/// reader or writer held up, or that errored, is logged, and the next
+/// checkpoint of this database finishes the job.
+pub(super) fn checkpoint_after_purge(conn: &rusqlite::Connection, tenant: &str) {
+    match checkpoint_wal_waiting(conn, PURGE_TRUNCATE_WAIT) {
+        Ok(report) if report.truncate_busy => tracing::warn!(
+            tenant = %tenant,
+            wal_frames_left = report.truncate_frames,
+            truncate_wait_ms = PURGE_TRUNCATE_WAIT.as_millis() as u64,
+            "sqlite WAL not truncated after a tenant purge: a reader or writer was in the way; \
+             purged rows stay readable in the -wal file until the next checkpoint"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            tenant = %tenant,
+            %error,
+            "sqlite WAL checkpoint after a tenant purge failed; \
+             purged rows stay readable in the -wal file until the next checkpoint"
+        ),
+    }
+}
+
 /// What one maintenance pass did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalMaintenance {
@@ -81,7 +147,7 @@ impl SqliteBackend {
             RUNNING_TRUNCATE_WAIT
         };
         let report = self
-            .run_blocking(move |conn| {
+            .run_blocking_to_completion(move |conn| {
                 checkpoint_wal_waiting(conn, wait).map_err(|e| {
                     StorageError::Backend(BackendError::Internal {
                         backend_name: "sqlite".to_string(),
@@ -118,10 +184,27 @@ fn file_bytes(path: &std::path::Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::ResourceStorage;
+    use crate::core::{BulkExportStorage, ExportRequest, ResourceStorage, StartExportInput};
     use crate::tenant::{TenantContext, TenantId, TenantPermissions};
     use helios_fhir::FhirVersion;
     use serde_json::json;
+
+    fn file_contains(path: &std::path::Path, needle: &str) -> bool {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    }
+
+    fn export_input(request_url: &str) -> StartExportInput {
+        StartExportInput {
+            request: ExportRequest::system(),
+            transaction_time: chrono::Utc::now(),
+            request_url: request_url.to_string(),
+            owner_subject: None,
+            fhir_version: FhirVersion::default(),
+        }
+    }
 
     async fn backend_with_writes(dir: &std::path::Path) -> SqliteBackend {
         let backend = SqliteBackend::open(dir.join("wal.db")).unwrap();
@@ -232,6 +315,137 @@ mod tests {
             .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
             .unwrap();
         assert_eq!(limit, 268_435_456);
+    }
+
+    #[tokio::test]
+    async fn an_export_purge_leaves_the_request_in_neither_the_wal_nor_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("bulk_export.db");
+        let wal = dir.path().join("bulk_export.db-wal");
+        let backend = SqliteBackend::open(&db).unwrap();
+        backend.init_schema().unwrap();
+        let gone = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        let kept = TenantContext::new(TenantId::new("other"), TenantPermissions::full_access());
+        let kept_job = backend
+            .start_export(
+                &kept,
+                export_input("http://localhost/$export?_typeFilter=Patient%3Ffamily%3DKeptOther77"),
+            )
+            .await
+            .unwrap();
+        backend
+            .start_export(
+                &gone,
+                export_input(
+                    "http://localhost/$export?_typeFilter=Patient%3Ffamily%3DSecretAcme42",
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(
+            file_contains(&wal, "SecretAcme42") || file_contains(&db, "SecretAcme42"),
+            "the request must be on disk before the purge for the test to mean anything"
+        );
+
+        assert_eq!(backend.purge_tenant_exports("acme").await.unwrap(), 1);
+
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert!(!file_contains(&wal, "SecretAcme42"));
+        assert!(!file_contains(&db, "SecretAcme42"));
+        assert!(file_contains(&db, "KeptOther77"));
+        assert!(backend.get_export_status(&kept, &kept_job).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_tenant_purge_leaves_the_resources_in_neither_the_wal_nor_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hfs.db");
+        let wal = dir.path().join("hfs.db-wal");
+        let backend = SqliteBackend::open(&db).unwrap();
+        backend.init_schema().unwrap();
+        let gone = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        let kept = TenantContext::new(TenantId::new("other"), TenantPermissions::full_access());
+        for (tenant, family) in [(&gone, "SecretAcme42"), (&kept, "KeptOther77")] {
+            backend
+                .create(
+                    tenant,
+                    "Patient",
+                    json!({
+                        "resourceType": "Patient",
+                        "id": "p1",
+                        "name": [{ "family": family }]
+                    }),
+                    FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(file_contains(&wal, "SecretAcme42") || file_contains(&db, "SecretAcme42"));
+
+        assert_eq!(backend.purge_tenant_data("acme").await.unwrap(), 1);
+
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert!(!file_contains(&db, "SecretAcme42"));
+        assert!(file_contains(&db, "KeptOther77"));
+    }
+
+    /// A reader holding a WAL snapshot keeps the purge from truncating; the
+    /// purge still succeeds, and the next checkpoint clears the log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_in_the_wal_does_not_fail_the_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("bulk_export.db");
+        let wal = dir.path().join("bulk_export.db-wal");
+        let backend = SqliteBackend::open(&db).unwrap();
+        backend.init_schema().unwrap();
+        let gone = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        backend
+            .start_export(
+                &gone,
+                export_input(
+                    "http://localhost/$export?_typeFilter=Patient%3Ffamily%3DSecretAcme42",
+                ),
+            )
+            .await
+            .unwrap();
+        let reader = rusqlite::Connection::open(&db).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM bulk_export_jobs", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+
+        assert_eq!(backend.purge_tenant_exports("acme").await.unwrap(), 1);
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        backend.checkpoint_wal_at_shutdown().await.unwrap();
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert!(!file_contains(&db, "SecretAcme42"));
+    }
+
+    #[tokio::test]
+    async fn a_purge_restores_the_connections_secure_delete_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SqliteBackend::open(dir.path().join("wal.db")).unwrap();
+        backend.init_schema().unwrap();
+        let conn = backend.get_connection().unwrap();
+        let before: i64 = conn
+            .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+            .unwrap();
+        {
+            let _guard = SecureDeleteGuard::enable(&conn).unwrap();
+            let during: i64 = conn
+                .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(during, 1);
+        }
+        let after: i64 = conn
+            .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after, before);
     }
 
     #[tokio::test]

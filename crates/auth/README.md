@@ -91,7 +91,12 @@ A `system/` or `user/` scope grants the operation on every resource of the type 
 | `PUT /Patient/123` | update | `u` |
 | `PATCH /Patient/123` | update | `u` |
 | `DELETE /Patient/123` | delete | `d` |
-| `GET /Patient/_history` | history | `r` |
+| `GET /Patient/123/_history/2` | vread | `r` |
+| `GET /Patient/123/_history` | history (instance) | `r` |
+| `GET /Patient/_history` | history (type) | `s` |
+| `GET /_history` | history (system) | `s` on every type (`*.s`) |
+
+History follows SMART App Launch 2.2 (#2980): `r` covers read, vread and instance history; `s` covers type and system search and type and system history. A token holding only `r` on a type can therefore read and vread its resources and walk one resource's history, but cannot list the type through `GET [type]/_history`, just as it cannot through `GET [type]`. System history spans every type, so it needs a wildcard-type scope carrying `s` (`system/*.s`, `user/*.rs`, …). A batch or transaction `GET` entry is judged as the direct request is. HFS parses SMART v2 scopes only; a v1 scope such as `patient/Patient.read` grants nothing. Until #2980 type and system history were authorized with `r`: a history-sync client that holds only `.r` (or `*.r`) needs its grant widened to `.rs` (or `*.rs`).
 
 ### Asynchronous job routes
 
@@ -162,7 +167,14 @@ treated as carrying none. The auth middleware
 then treats a request carrying that cookie — and no `Authorization` header of
 its own — as if it had sent `Authorization: Bearer <session access token>`, so
 the pages' browser-originated FHIR calls are validated, scope-checked and
-audited exactly like any bearer. A cross-site request never rides the cookie.
+audited exactly like any bearer. Only a request from this origin rides the
+cookie: one that a page on another origin sent, a sibling subdomain included
+(`Sec-Fetch-Site` other than `same-origin` or `none`, or, without that header,
+an `Origin` that names neither the request's `Host` nor `HFS_BASE_URL`), is
+answered `401` on every method, reads included, and audited as a cross-origin
+refusal (#3182). Under `/ui` such a read is answered `403` unless it is a
+navigation (`Sec-Fetch-Mode: navigate`), so a link from another site to a UI
+page still opens it.
 
 Off unless `HFS_UI_LOGIN_CLIENT_ID` is set (auth must be enabled). With
 authentication enabled and no client id, the UI still renders but every

@@ -32,7 +32,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use chrono::Utc;
-use helios_auth::{AccessOutcome, SessionStore};
+use helios_auth::{AccessOutcome, AuthError, SessionStore};
 use serde::Deserialize;
 
 use crate::WebState;
@@ -80,7 +80,7 @@ pub(crate) fn installed() -> Option<Arc<LoginRuntime>> {
 
 /// Paths under `/ui` that must stay reachable without a session: the login
 /// flow itself and the static assets the login-adjacent pages need.
-fn is_open_path(path: &str) -> bool {
+pub(crate) fn is_open_path(path: &str) -> bool {
     matches!(path, "/ui/login" | "/ui/callback" | "/ui/logout") || path.starts_with("/ui/assets/")
 }
 
@@ -128,7 +128,15 @@ pub(crate) async fn require_session(
                 .authenticate(&format!("Bearer {token}"))
                 .await
             {
-                Ok(verified) => verified,
+                Ok(verified) => {
+                    if helios_persistence::tenant::TenantId::from_claim(verified.tenant_id())
+                        .is_err()
+                    {
+                        request.extensions_mut().insert(Unverified);
+                        request.extensions_mut().insert(RefusedTenantClaim);
+                    }
+                    verified
+                }
                 Err(_) => {
                     // No verified claim says which tenant this session may
                     // read, so it is given none: see
@@ -260,6 +268,13 @@ pub(crate) async fn require_system_scope(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Unverified;
 
+/// Stamped by [`require_session`] next to [`Unverified`] when the provider
+/// accepted the session's token but its tenant claim is malformed or names a
+/// reserved tenant. The FHIR API refuses such a token, so the session is
+/// bound to no tenant; the marker only selects the notice that says why.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RefusedTenantClaim;
+
 /// The pages that render a tenant's figures from process state rather than
 /// through a self-call the FHIR API authorizes: the Home dashboard and the
 /// subscription inventory.
@@ -272,7 +287,9 @@ fn reads_tenant_state_directly(path: &str) -> bool {
 /// shell's notice. Falling back to the server default tenant would show that
 /// tenant's figures to a user whose token may be bound to another one, while
 /// the API answers the same session `401`. Every other page still renders:
-/// its data comes through self-calls the API refuses itself.
+/// its data comes through self-calls the API refuses itself. A session whose
+/// verified token carries a tenant claim the API refuses is held to the same
+/// rule, with a notice naming the claim instead.
 pub(crate) async fn refuse_unverified_tenant_reads(request: Request, next: Next) -> Response {
     if request.extensions().get::<Unverified>().is_none()
         || !reads_tenant_state_directly(request.uri().path())
@@ -284,10 +301,14 @@ pub(crate) async fn refuse_unverified_tenant_reads(request: Request, next: Next)
         .get::<crate::i18n::RequestLocale>()
         .copied()
         .unwrap_or_default();
+    let notice = match request.extensions().get::<RefusedTenantClaim>() {
+        Some(_) => "auth-tenant-claim-refused",
+        None => "auth-unverified-session",
+    };
     (
         StatusCode::FORBIDDEN,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        crate::i18n::I18n::new(locale).t("auth-unverified-session"),
+        crate::i18n::I18n::new(locale).t(notice),
     )
         .into_response()
 }
@@ -393,9 +414,44 @@ pub(crate) async fn callback(
             append_cookie(&mut response, &cookie(pending_cookie, "", Some(0), secure));
             response
         }
-        Err(err) => login_failed(
+        Err(err) => {
+            let locale = request
+                .extensions()
+                .get::<crate::i18n::RequestLocale>()
+                .copied()
+                .unwrap_or_default();
+            callback_failed(&err, locale, pending_cookie, secure)
+        }
+    }
+}
+
+/// The answer to a callback whose login could not be completed. A failure the
+/// browser's own request caused (a stale or replayed pending login, a state
+/// mismatch, a code the identity provider refused) is answered `400` with its
+/// reason. An [`AuthError::InternalError`] is the server's side failing (the
+/// login-session store, or the token endpoint out of reach): its text goes to
+/// the server log only, and the browser gets `502` with a fixed sentence.
+fn callback_failed(
+    err: &AuthError,
+    locale: crate::i18n::RequestLocale,
+    pending_cookie: &str,
+    secure: bool,
+) -> Response {
+    match err {
+        AuthError::InternalError(detail) => {
+            tracing::warn!(error = %detail, "web login could not be completed");
+            let mut response = (
+                StatusCode::BAD_GATEWAY,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                crate::i18n::I18n::new(locale).t("auth-login-unavailable"),
+            )
+                .into_response();
+            append_cookie(&mut response, &cookie(pending_cookie, "", Some(0), secure));
+            response
+        }
+        other => login_failed(
             StatusCode::BAD_REQUEST,
-            &err.to_string(),
+            &other.to_string(),
             pending_cookie,
             secure,
         ),
@@ -509,6 +565,58 @@ mod tests {
         assert_eq!(dev, "hfs_session=abc; Path=/; HttpOnly; SameSite=Lax");
         let cleared = cookie(helios_auth::HOST_SESSION_COOKIE, "", Some(0), true);
         assert!(cleared.ends_with("Max-Age=0"));
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_internal_failure_is_answered_502_without_its_text() {
+        let err = AuthError::InternalError(
+            "read pending login: S3 error (HTTP 500, code=InternalError): bucket hfs-sessions at 10.0.0.7:9000".to_string(),
+        );
+        let response = callback_failed(
+            &err,
+            crate::i18n::RequestLocale::default(),
+            helios_auth::HOST_PENDING_COOKIE,
+            true,
+        );
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let cleared = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|c| c.to_str().unwrap().starts_with("__Host-hfs_login=;"));
+        assert!(cleared, "the pending cookie is cleared");
+        let body = body_text(response).await;
+        assert!(body.starts_with("Login failed"), "{body}");
+        for leaked in [
+            "S3",
+            "10.0.0.7",
+            "hfs-sessions",
+            "pending login",
+            "Internal auth error",
+        ] {
+            assert!(!body.contains(leaked), "{leaked} in {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_the_request_keeps_its_reason_and_400() {
+        let err = AuthError::ValidationError("state mismatch".to_string());
+        let response = callback_failed(
+            &err,
+            crate::i18n::RequestLocale::default(),
+            helios_auth::HOST_PENDING_COOKIE,
+            true,
+        );
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(response).await;
+        assert!(body.contains("state mismatch"), "{body}");
     }
 }
 
