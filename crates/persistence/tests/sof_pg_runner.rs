@@ -4849,7 +4849,11 @@ mod total_order_acceptance {
                 {"name": "category_code", "path": "category.coding.first().code", "type": "code"},
                 {"name": "status", "path": "status", "type": "code"},
                 {"name": "val_int", "path": "valueInteger", "type": "integer"},
-                {"name": "flag", "path": "valueBoolean", "type": "boolean"}
+                {"name": "val_dec", "path": "valueQuantity.value", "type": "decimal"},
+                {"name": "flag", "path": "valueBoolean", "type": "boolean"},
+                {"name": "eff_time", "path": "effectiveDateTime", "type": "dateTime"},
+                {"name": "extra_txt", "path": "note.first().text", "type": "string"},
+                {"name": "CatCode", "path": "category.coding.first().code", "type": "code"}
             ]}]
         });
         let proc_view = json!({
@@ -4861,7 +4865,10 @@ mod total_order_acceptance {
                 {"name": "subject_id", "path": "subject.reference", "type": "string"},
                 {"name": "proc_code", "path": "code.coding.first().code", "type": "code"},
                 {"name": "val_int", "path": "usedCode.first().coding.first().code", "type": "integer"},
-                {"name": "flag", "path": "status", "type": "boolean"}
+                {"name": "val_dec", "path": "focalDevice.first().action.coding.first().code", "type": "decimal"},
+                {"name": "flag", "path": "status", "type": "boolean"},
+                {"name": "perf_time", "path": "performedDateTime", "type": "dateTime"},
+                {"name": "extra_txt", "path": "note.first().text", "type": "string"}
             ]}]
         });
 
@@ -4889,103 +4896,67 @@ mod total_order_acceptance {
         ];
         let statuses = ["final", "amended", "preliminary"];
         let proc_codes = [None, Some("proc-a"), Some("proc-b"), Some("proc-c")];
-
-        let queries: &[(&str, bool)] = &[
-            (
-                "SELECT o.category_code, COUNT(*) AS n \
-                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
-                 GROUP BY o.category_code",
-                false,
-            ),
-            (
-                "SELECT o.category_code, COUNT(*) AS n \
-                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
-                 WHERE o.status = 'final' OR o.status = 'amended' \
-                 GROUP BY o.category_code \
-                 ORDER BY n DESC, o.category_code ASC NULLS LAST \
-                 LIMIT 3 OFFSET 1",
-                true,
-            ),
-            (
-                "SELECT o.category_code, o.status, COUNT(*) \
-                 FROM obs o JOIN proc p ON o.subject_id = p.subject_id AND o.val_int = p.val_int \
-                 WHERE o.category_code IS NULL OR o.status = 'final' \
-                 GROUP BY 1, 2",
-                false,
-            ),
-            (
-                "SELECT p.proc_code, COUNT(*) AS total \
-                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
-                 GROUP BY p.proc_code \
-                 ORDER BY total DESC, p.proc_code ASC NULLS FIRST",
-                true,
-            ),
-            (
-                "SELECT o.subject_id, COUNT(*) AS n \
-                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
-                 GROUP BY o.subject_id",
-                false,
-            ),
-            (
-                "SELECT o.flag, COUNT(*) AS n \
-                 FROM obs o JOIN proc p ON p.flag = o.flag AND p.subject_id = o.subject_id \
-                 GROUP BY o.flag",
-                false,
-            ),
-            (
-                "SELECT o.category_code, COUNT(*) AS n \
-                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
-                 WHERE status = 'preliminary' \
-                 GROUP BY o.category_code \
-                 ORDER BY COUNT(*) DESC, o.category_code ASC NULLS LAST",
-                true,
-            ),
-            (
-                // Parenthesized output alias matching an input column name must
-                // keep PostgreSQL output-alias precedence (`ORDER BY (val_int)`).
-                "SELECT o.val_int AS grp, COUNT(*) AS val_int \
-                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
-                 GROUP BY o.val_int \
-                 ORDER BY (val_int) ASC, grp ASC NULLS LAST LIMIT 2",
-                true,
-            ),
+        let decimals = [
+            None,
+            Some("1.0"),
+            Some("1.00"),
+            Some("2.5"),
+            Some("-0.0"),
+            Some("0.0"),
         ];
+        let timestamps = [
+            None,
+            Some("2024-01-01T00:00:00Z"),
+            Some("2024-01-01T01:00:00+01:00"),
+            Some("2024-06-15T12:30:00Z"),
+        ];
+        let extras = [None, Some("10"), Some("0"), Some("bad"), Some("")];
 
-        for round in 0..12usize {
+        // Seed 6 distinct edge-case & skewed tenants once, then fuzz 2,400+ random queries across them.
+        let mut tenants = Vec::new();
+        for round in 0..6usize {
             let tenant = TenantContext::new(
-                TenantId::new(format!("pg-ea-diff-{round}-{}", uuid::Uuid::new_v4())),
+                TenantId::new(format!("pg-ea-fuzz-{round}-{}", uuid::Uuid::new_v4())),
                 TenantPermissions::full_access(),
             );
-            let n_obs = match round {
-                0 => 15,
-                1 => 20,
-                2 => 18,
-                _ => 25 + (next_u64() % 35) as usize,
-            };
-            let n_proc = match round {
-                0 => 0,
-                1 => 20,
-                2 => 18,
-                _ => 20 + (next_u64() % 30) as usize,
+            let (n_obs, n_proc) = match round {
+                0 => (20, 0),  // empty right table
+                1 => (0, 20),  // empty left table
+                2 => (15, 15), // all NULL join keys
+                3 => (20, 20), // disjoint join keys (0 matches)
+                4 => (35, 35), // dense duplicates, NULLs, numeric twins, tz offsets, bad cast strings
+                _ => (50, 45), // broad random skewed corpus
             };
 
             for i in 0..n_obs {
                 let subj = match round {
-                    1 => None,
-                    2 => Some(format!("Patient/obs-only-{}", i % 3)),
+                    2 => None,
+                    3 => Some(format!("Patient/obs-only-{}", i % 4)),
+                    4 => match i % 5 {
+                        0 => None,
+                        1 | 2 => Some("Patient/p1".to_string()),
+                        3 => Some("Patient/p2".to_string()),
+                        _ => Some("Patient/p3".to_string()),
+                    },
                     _ => subjects[(next_u64() as usize) % subjects.len()].map(str::to_string),
                 };
                 let cat = categories[(next_u64() as usize) % categories.len()];
                 let status = statuses[(next_u64() as usize) % statuses.len()];
-                let val_int: Option<i64> = match next_u64() % 4 {
+                let val_int: Option<i64> = match next_u64() % 5 {
                     0 => None,
-                    n => Some(n as i64),
+                    1 => Some(0),
+                    2 => Some(1),
+                    3 => Some(2),
+                    _ => Some(-1),
                 };
+                let val_dec = decimals[(next_u64() as usize) % decimals.len()];
                 let flag: Option<bool> = match next_u64() % 3 {
                     0 => None,
                     1 => Some(true),
                     _ => Some(false),
                 };
+                let eff = timestamps[(next_u64() as usize) % timestamps.len()];
+                let extra = extras[(next_u64() as usize) % extras.len()];
                 let mut doc = json!({
                     "resourceType": "Observation",
                     "id": format!("o-{round}-{i}"),
@@ -5000,8 +4971,18 @@ mod total_order_acceptance {
                 if let Some(v) = val_int {
                     doc["valueInteger"] = json!(v);
                 }
+                if let Some(d) = val_dec {
+                    doc["valueQuantity"] =
+                        json!({"value": serde_json::from_str::<serde_json::Value>(d).unwrap()});
+                }
                 if let Some(b) = flag {
                     doc["valueBoolean"] = json!(b);
+                }
+                if let Some(t) = eff {
+                    doc["effectiveDateTime"] = json!(t);
+                }
+                if let Some(e) = extra {
+                    doc["note"] = json!([{"text": e}]);
                 }
                 backend
                     .create(&tenant, "Observation", doc, FhirVersion::R4)
@@ -5011,20 +4992,32 @@ mod total_order_acceptance {
 
             for i in 0..n_proc {
                 let subj = match round {
-                    1 => None,
-                    2 => Some(format!("Patient/proc-only-{}", i % 3)),
+                    2 => None,
+                    3 => Some(format!("Patient/proc-only-{}", i % 4)),
+                    4 => match i % 5 {
+                        0 => None,
+                        1 | 2 => Some("Patient/p1".to_string()),
+                        3 => Some("Patient/p2".to_string()),
+                        _ => Some("Patient/p3".to_string()),
+                    },
                     _ => subjects[(next_u64() as usize) % subjects.len()].map(str::to_string),
                 };
                 let code = proc_codes[(next_u64() as usize) % proc_codes.len()];
-                let val_int: Option<i64> = match next_u64() % 4 {
+                let val_int: Option<i64> = match next_u64() % 5 {
                     0 => None,
-                    n => Some(n as i64),
+                    1 => Some(0),
+                    2 => Some(1),
+                    3 => Some(2),
+                    _ => Some(-1),
                 };
+                let val_dec = decimals[(next_u64() as usize) % decimals.len()];
                 let flag: Option<bool> = match next_u64() % 3 {
                     0 => None,
                     1 => Some(true),
                     _ => Some(false),
                 };
+                let perf = timestamps[(next_u64() as usize) % timestamps.len()];
+                let extra = extras[(next_u64() as usize) % extras.len()];
                 let mut doc = json!({
                     "resourceType": "Procedure",
                     "id": format!("p-{round}-{i}"),
@@ -5038,72 +5031,476 @@ mod total_order_acceptance {
                 if let Some(v) = val_int {
                     doc["usedCode"] = json!([{"coding": [{"code": v.to_string()}]}]);
                 }
+                if let Some(d) = val_dec {
+                    doc["focalDevice"] = json!([{"action": {"coding": [{"code": d}]}}]);
+                }
                 if let Some(b) = flag {
                     doc["status"] = json!(if b { "true" } else { "false" });
+                }
+                if let Some(t) = perf {
+                    doc["performedDateTime"] = json!(t);
+                }
+                if let Some(e) = extra {
+                    doc["note"] = json!([{"text": e}]);
                 }
                 backend
                     .create(&tenant, "Procedure", doc, FhirVersion::R4)
                     .await
                     .expect("create proc");
             }
+            tenants.push(tenant);
+        }
 
-            for (qidx, &(sql, ordered)) in queries.iter().enumerate() {
-                let make_query = |export: bool| NativeSqlQuery {
-                    relations: vec![
-                        NativeRelation {
-                            name: "__sof_node_0".to_string(),
-                            display: "obs".to_string(),
-                            labels: vec!["obs".to_string()],
-                            source: NativeRelationSource::View(obs_view.clone()),
-                            slice: None,
+        // Deterministic generator producing 2,400 diverse SQL queries:
+        // ~65% expected-rewritten shapes (covering NULLs, duplicates, empty
+        // sides, multi-key joins, text/int/bool/dateTime keys, total WHERE
+        // predicates, alias/parenthesized-alias/ordinal/COUNT(*) ORDER BY,
+        // LIMIT/OFFSET) + ~35% boundary/negative shapes (outer joins, numeric
+        // keys, cross-type keys, HAVING, DISTINCT, COUNT(col), SUM, fallible
+        // WHERE casts/division/timestamptz, GROUP BY (1), empty GROUP BY).
+        let obs_group_cols = [
+            "o.category_code",
+            "o.status",
+            "o.subject_id",
+            "o.val_int",
+            "o.flag",
+            "o.eff_time",
+            "o.val_dec",
+            "o.\"CatCode\"",
+        ];
+        let proc_group_cols = [
+            "p.proc_code",
+            "p.subject_id",
+            "p.val_int",
+            "p.flag",
+            "p.perf_time",
+            "p.val_dec",
+        ];
+        let join_conds = [
+            "o.subject_id = p.subject_id",
+            "p.subject_id = o.subject_id",
+            "(o.subject_id = p.subject_id)",
+            "o.val_int = p.val_int",
+            "o.flag = p.flag",
+            "o.eff_time = p.perf_time",
+            "o.subject_id = p.subject_id AND o.val_int = p.val_int",
+            "p.flag = o.flag AND o.subject_id = p.subject_id",
+            "o.subject_id = p.subject_id AND p.subject_id = o.subject_id",
+            "o.val_dec = p.val_dec",
+            "o.subject_id = p.subject_id AND o.status = 'final'",
+        ];
+        let obs_wheres = [
+            "",
+            "WHERE o.status = 'final'",
+            "WHERE o.status = 'final' OR o.status = 'amended'",
+            "WHERE o.category_code IS NULL OR o.status = 'final'",
+            "WHERE o.category_code IS NOT NULL AND o.val_int >= 0",
+            "WHERE o.status IN ('final', 'preliminary')",
+            "WHERE o.val_int BETWEEN -1 AND 2",
+            "WHERE o.status LIKE 'f%'",
+            "WHERE o.status ILIKE '%AM%'",
+            "WHERE o.flag IS TRUE",
+            "WHERE o.flag IS NOT FALSE",
+            "WHERE o.category_code IS DISTINCT FROM 'imaging'",
+            "WHERE NOT (o.status = 'amended')",
+            "WHERE status = 'preliminary'",
+            "WHERE o.extra_txt::bigint > 0",
+            "WHERE 10 / o.val_int > 1",
+            "WHERE o.eff_time::timestamptz >= TIMESTAMPTZ '2024-01-01T00:00:00Z'",
+            "WHERE p.proc_code = 'proc-a'",
+            "WHERE o.status = 'final' AND p.flag IS TRUE",
+        ];
+        let proc_wheres = [
+            "",
+            "WHERE p.proc_code = 'proc-a'",
+            "WHERE p.proc_code IS NULL OR p.flag IS TRUE",
+            "WHERE p.val_int IN (0, 1, 2)",
+            "WHERE p.proc_code IS NOT NULL AND p.val_int <> -1",
+            "WHERE p.extra_txt::bigint > 0",
+            "WHERE o.status = 'final'",
+        ];
+
+        // Explicit edge-case regression suite at the front.
+        let mut all_cases: Vec<(usize, String, bool)> = vec![
+            (
+                4,
+                "SELECT o.val_int AS grp, COUNT(*) AS val_int FROM obs o JOIN proc p ON p.subject_id = o.subject_id GROUP BY o.val_int ORDER BY (val_int) ASC, grp ASC NULLS LAST LIMIT 2".into(),
+                true,
+            ),
+            (
+                4,
+                "SELECT o.category_code, COUNT(*) AS n FROM obs o JOIN proc p ON p.subject_id = o.subject_id GROUP BY (1)".into(),
+                false,
+            ),
+            (
+                0,
+                "SELECT o.category_code, COUNT(*) AS n FROM obs o JOIN proc p ON p.subject_id = o.subject_id WHERE o.extra_txt::bigint > 0 GROUP BY o.category_code".into(),
+                false,
+            ),
+            (
+                0,
+                "SELECT o.category_code, COUNT(*) AS n FROM obs o JOIN proc p ON p.subject_id = o.subject_id WHERE 10 / o.val_int > 0 GROUP BY o.category_code".into(),
+                false,
+            ),
+            (
+                4,
+                "SELECT o.val_dec, COUNT(*) AS n FROM obs o JOIN proc p ON o.val_dec = p.val_dec GROUP BY o.val_dec".into(),
+                false,
+            ),
+            (
+                4,
+                "SELECT o.eff_time, COUNT(*) AS n FROM obs o JOIN proc p ON o.eff_time = p.perf_time GROUP BY o.eff_time".into(),
+                false,
+            ),
+        ];
+
+        let total_random = 2_400usize;
+        for _ in 0..total_random {
+            let tidx = (next_u64() as usize) % tenants.len();
+            let join_kw = match next_u64() % 20 {
+                0 => "LEFT JOIN",
+                1 => "RIGHT JOIN",
+                2 => "FULL JOIN",
+                _ => "JOIN",
+            };
+            let on_clause = join_conds[(next_u64() as usize) % join_conds.len()];
+            let right_group = (next_u64() % 3) == 0;
+            let (gcols, wheres) = if right_group {
+                (&proc_group_cols[..], &proc_wheres[..])
+            } else {
+                (&obs_group_cols[..], &obs_wheres[..])
+            };
+            let g1 = gcols[(next_u64() as usize) % gcols.len()];
+            let g2 = gcols[(next_u64() as usize) % gcols.len()];
+            let two_groups = (next_u64() % 4) == 0 && g1 != g2;
+            let where_clause = wheres[(next_u64() as usize) % wheres.len()];
+
+            let shape = next_u64() % 20;
+            let (select_clause, group_clause, having_clause, order_clause, deterministic_order) =
+                match shape {
+                    // Invalid constant GROUP BY (1)
+                    0 => (
+                        format!("SELECT {g1}, COUNT(*) AS n"),
+                        "GROUP BY (1)".to_string(),
+                        String::new(),
+                        String::new(),
+                        false,
+                    ),
+                    // Empty GROUP BY (global aggregate)
+                    1 => (
+                        "SELECT COUNT(*) AS n".to_string(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        false,
+                    ),
+                    // HAVING clause
+                    2 => (
+                        format!("SELECT {g1}, COUNT(*) AS n"),
+                        format!("GROUP BY {g1}"),
+                        if next_u64() % 2 == 0 {
+                            "HAVING COUNT(*) > 1".to_string()
+                        } else {
+                            format!("HAVING {g1} IS NOT NULL")
                         },
-                        NativeRelation {
-                            name: "__sof_node_1".to_string(),
-                            display: "proc".to_string(),
-                            labels: vec!["proc".to_string()],
-                            source: NativeRelationSource::View(proc_view.clone()),
-                            slice: None,
-                        },
-                    ],
-                    sql: sql.to_string(),
-                    bindings: Vec::new(),
-                    filters: ViewFilters::default(),
-                    max_rows: 1000,
-                    timeout: Duration::from_secs(30),
-                    peek: false,
-                    peek_order: PeekOrder::Preserve,
-                    export,
-                };
-
-                let rewritten = runner
-                    .run_sql_query(&tenant, make_query(false))
-                    .await
-                    .expect("rewritten eager-agg query");
-                let reference = runner
-                    .run_sql_query(&tenant, make_query(true))
-                    .await
-                    .expect("unrewritten reference query");
-
-                assert_eq!(
-                    rewritten.columns, reference.columns,
-                    "column names diverged on round={round} q={qidx}: {sql}"
-                );
-                let canon = |rows: &[Vec<Option<serde_json::Value>>]| -> Vec<String> {
-                    let mut out: Vec<String> = rows
-                        .iter()
-                        .map(|r| serde_json::to_string(r).unwrap())
-                        .collect();
-                    if !ordered {
-                        out.sort();
+                        String::new(),
+                        false,
+                    ),
+                    // DISTINCT / non-COUNT(*) aggregates / FILTER
+                    3 => {
+                        let sel = match next_u64() % 4 {
+                            0 => format!("SELECT DISTINCT {g1}, COUNT(*) AS n"),
+                            1 => format!("SELECT {g1}, COUNT(o.status) AS n"),
+                            2 => format!("SELECT {g1}, SUM(o.val_int) AS n"),
+                            _ => {
+                                format!("SELECT {g1}, COUNT(*) FILTER (WHERE o.flag IS TRUE) AS n")
+                            }
+                        };
+                        (
+                            sel,
+                            format!("GROUP BY {g1}"),
+                            String::new(),
+                            String::new(),
+                            false,
+                        )
                     }
-                    out
+                    // Cross-side grouping
+                    4 => (
+                        "SELECT o.category_code, p.proc_code, COUNT(*) AS n".to_string(),
+                        "GROUP BY o.category_code, p.proc_code".to_string(),
+                        String::new(),
+                        String::new(),
+                        false,
+                    ),
+                    // Colliding parenthesized output alias `ORDER BY (val_int)`
+                    5 => {
+                        let lim = match next_u64() % 4 {
+                            0 => "",
+                            1 => " LIMIT 0",
+                            2 => " LIMIT 1",
+                            _ => " LIMIT 3 OFFSET 1",
+                        };
+                        (
+                            format!("SELECT {g1} AS grp, COUNT(*) AS val_int"),
+                            format!("GROUP BY {g1}"),
+                            String::new(),
+                            format!("ORDER BY (val_int) ASC, grp ASC NULLS LAST{lim}"),
+                            true,
+                        )
+                    }
+                    // Normal & edge eager-agg-eligible shapes (70% of fuzz!)
+                    _ => {
+                        let count_first = (next_u64() % 5) == 0;
+                        let dup_count = (next_u64() % 7) == 0;
+                        let no_alias = (next_u64() % 6) == 0;
+                        let sel = if two_groups {
+                            if count_first {
+                                format!("SELECT COUNT(*) AS n, {g1} AS g1, {g2} AS g2")
+                            } else if no_alias {
+                                format!("SELECT {g1} AS g1, {g2} AS g2, COUNT(*)")
+                            } else {
+                                format!("SELECT {g1} AS g1, {g2} AS g2, COUNT(*) AS n")
+                            }
+                        } else if dup_count {
+                            format!("SELECT {g1} AS g1, COUNT(*) AS n, COUNT(*) AS n2")
+                        } else if count_first {
+                            format!("SELECT COUNT(*) AS n, {g1} AS g1")
+                        } else if no_alias {
+                            format!("SELECT {g1} AS g1, COUNT(*)")
+                        } else {
+                            format!("SELECT {g1} AS g1, COUNT(*) AS n")
+                        };
+
+                        let grp = if two_groups {
+                            match next_u64() % 3 {
+                                0 => {
+                                    if count_first {
+                                        "GROUP BY 2, 3".to_string()
+                                    } else {
+                                        "GROUP BY 1, 2".to_string()
+                                    }
+                                }
+                                1 => format!("GROUP BY ({g1}), {g2}"),
+                                _ => format!("GROUP BY {g1}, {g2}"),
+                            }
+                        } else {
+                            match next_u64() % 3 {
+                                0 => {
+                                    if count_first {
+                                        "GROUP BY 2".to_string()
+                                    } else {
+                                        "GROUP BY 1".to_string()
+                                    }
+                                }
+                                1 => format!("GROUP BY ({g1})"),
+                                _ => format!("GROUP BY {g1}"),
+                            }
+                        };
+
+                        let count_ref = if no_alias { "COUNT(*)" } else { "n" };
+                        let tie = if two_groups {
+                            format!("{g1} ASC NULLS FIRST, {g2} ASC NULLS LAST")
+                        } else {
+                            format!("{g1} ASC NULLS LAST")
+                        };
+                        let (ord, is_det) = match next_u64() % 8 {
+                            0 => (String::new(), false),
+                            1 => (format!("ORDER BY {count_ref} DESC, {tie}"), true),
+                            2 => (
+                                if no_alias {
+                                    format!("ORDER BY COUNT(*) ASC, {tie} LIMIT 2")
+                                } else {
+                                    format!("ORDER BY ({count_ref}) ASC, {tie} LIMIT 2")
+                                },
+                                true,
+                            ),
+                            3 => (
+                                format!("ORDER BY {count_ref} DESC, {tie} LIMIT 3 OFFSET 1"),
+                                true,
+                            ),
+                            4 => (format!("ORDER BY 1 ASC NULLS FIRST, {tie} LIMIT 5"), true),
+                            5 => (format!("ORDER BY COUNT(*) DESC, {tie} LIMIT 0"), true),
+                            6 => (format!("ORDER BY ({g1}) DESC NULLS FIRST, {tie}"), true),
+                            _ => (format!("ORDER BY {tie} LIMIT 4 OFFSET 1"), true),
+                        };
+                        (sel, grp, String::new(), ord, is_det)
+                    }
                 };
-                assert_eq!(
-                    canon(&rewritten.rows),
-                    canon(&reference.rows),
-                    "rows diverged on round={round} q={qidx}: {sql}"
-                );
+
+            let sql = format!(
+                "{select_clause} FROM obs o {join_kw} proc p ON {on_clause} {where_clause} {group_clause} {having_clause} {order_clause}"
+            );
+            all_cases.push((tidx, sql, deterministic_order));
+        }
+
+        // Second burst: 600 strictly-eligible shapes exercising mixed-case quoted
+        // identifiers, NOT IN, IS NOT DISTINCT FROM, OFFSET past end, and multi-key
+        // joins across all 6 edge-case tenants.
+        let eligible_obs_cols = [
+            "o.category_code",
+            "o.status",
+            "o.subject_id",
+            "o.val_int",
+            "o.flag",
+            "o.eff_time",
+            "o.\"CatCode\"",
+        ];
+        let eligible_joins = [
+            "o.subject_id = p.subject_id",
+            "p.val_int = o.val_int",
+            "o.flag = p.flag",
+            "o.eff_time = p.perf_time",
+            "o.subject_id = p.subject_id AND o.val_int = p.val_int",
+            "p.flag = o.flag AND p.subject_id = o.subject_id",
+        ];
+        let eligible_wheres = [
+            "",
+            "WHERE o.status NOT IN ('amended')",
+            "WHERE o.category_code IS NOT DISTINCT FROM 'laboratory'",
+            "WHERE o.val_int BETWEEN -1 AND 1 AND o.flag IS NOT TRUE",
+            "WHERE o.\"CatCode\" IS NULL OR o.status = 'final'",
+            "WHERE o.status LIKE 'p%' OR o.val_int <> 0",
+        ];
+        for _ in 0..600usize {
+            let tidx = (next_u64() as usize) % tenants.len();
+            let on_clause = eligible_joins[(next_u64() as usize) % eligible_joins.len()];
+            let g1 = eligible_obs_cols[(next_u64() as usize) % eligible_obs_cols.len()];
+            let where_clause = eligible_wheres[(next_u64() as usize) % eligible_wheres.len()];
+            let tail = match next_u64() % 5 {
+                0 => format!("GROUP BY {g1}"),
+                1 => format!("GROUP BY 1 ORDER BY (n) DESC, {g1} ASC NULLS FIRST LIMIT 3 OFFSET 1"),
+                2 => format!(
+                    "GROUP BY {g1} ORDER BY COUNT(*) ASC, {g1} DESC NULLS LAST LIMIT 2 OFFSET 99"
+                ),
+                3 => format!("GROUP BY ({g1}) ORDER BY 2 DESC, {g1} ASC NULLS LAST LIMIT 5"),
+                _ => format!("GROUP BY {g1} ORDER BY ({g1}) ASC NULLS FIRST LIMIT 1"),
+            };
+            let ordered = tail.contains("ORDER BY");
+            let sql = format!(
+                "SELECT {g1}, COUNT(*) AS n FROM obs o JOIN proc p ON {on_clause} {where_clause} {tail}"
+            );
+            all_cases.push((tidx, sql, ordered));
+        }
+
+        // Count how many fuzz queries actually exercise the eager-agg rewrite.
+        let mut rewritten_count = 0usize;
+        let mut error_parity_count = 0usize;
+        let obs_schema =
+            helios_sof::sqlquery::TableSchema::try_from_view_definition(&obs_view).unwrap();
+        let proc_schema =
+            helios_sof::sqlquery::TableSchema::try_from_view_definition(&proc_view).unwrap();
+        let mut leaf_schemas = std::collections::HashMap::new();
+        leaf_schemas.insert("obs".to_string(), obs_schema);
+        leaf_schemas.insert("proc".to_string(), proc_schema);
+        let relations_set: std::collections::HashSet<String> =
+            ["obs".to_string(), "proc".to_string()]
+                .into_iter()
+                .collect();
+
+        for (idx, (tidx, sql, ordered)) in all_cases.iter().enumerate() {
+            if let Ok(prep) = helios_sof::sqlquery::prepare_native_sql_with_options(
+                sql,
+                helios_sof::sqlquery::NativeDialect::Postgres,
+                &relations_set,
+                &[],
+                1,
+                helios_sof::sqlquery::NativeSqlOptions {
+                    materialize_expensive_join_ctes: false,
+                    eager_agg_schemas: Some(&leaf_schemas),
+                },
+            ) && prep.statement.contains("__sof_ea_g")
+            {
+                rewritten_count += 1;
+            }
+
+            let make_query = |export: bool| NativeSqlQuery {
+                relations: vec![
+                    NativeRelation {
+                        name: "__sof_node_0".to_string(),
+                        display: "obs".to_string(),
+                        labels: vec!["obs".to_string()],
+                        source: NativeRelationSource::View(obs_view.clone()),
+                        slice: None,
+                    },
+                    NativeRelation {
+                        name: "__sof_node_1".to_string(),
+                        display: "proc".to_string(),
+                        labels: vec!["proc".to_string()],
+                        source: NativeRelationSource::View(proc_view.clone()),
+                        slice: None,
+                    },
+                ],
+                sql: sql.clone(),
+                bindings: Vec::new(),
+                filters: ViewFilters::default(),
+                max_rows: 1000,
+                timeout: Duration::from_secs(30),
+                peek: false,
+                peek_order: PeekOrder::Preserve,
+                export,
+            };
+
+            let rewritten = runner
+                .run_sql_query(&tenants[*tidx], make_query(false))
+                .await;
+            let reference = runner
+                .run_sql_query(&tenants[*tidx], make_query(true))
+                .await;
+
+            match (rewritten, reference) {
+                (Ok(rew), Ok(ref_res)) => {
+                    assert_eq!(
+                        rew.columns, ref_res.columns,
+                        "column names diverged on case={idx} tenant={tidx}: {sql}"
+                    );
+                    assert_eq!(
+                        rew.column_types, ref_res.column_types,
+                        "column types diverged on case={idx} tenant={tidx}: {sql}"
+                    );
+                    let canon = |rows: &[Vec<Option<serde_json::Value>>]| -> Vec<String> {
+                        let mut out: Vec<String> = rows
+                            .iter()
+                            .map(|r| serde_json::to_string(r).unwrap())
+                            .collect();
+                        if !*ordered {
+                            out.sort();
+                        }
+                        out
+                    };
+                    assert_eq!(
+                        canon(&rew.rows),
+                        canon(&ref_res.rows),
+                        "rows diverged on case={idx} tenant={tidx}: {sql}"
+                    );
+                }
+                (Err(_), Err(_)) => {
+                    error_parity_count += 1;
+                }
+                (Ok(rew), Err(ref_err)) => {
+                    panic!(
+                        "rewritten succeeded ({} rows) while unrewritten errored ({ref_err}) on case={idx} tenant={tidx}: {sql}",
+                        rew.rows.len()
+                    );
+                }
+                (Err(rew_err), Ok(ref_res)) => {
+                    panic!(
+                        "rewritten errored ({rew_err}) while unrewritten succeeded ({} rows) on case={idx} tenant={tidx}: {sql}",
+                        ref_res.rows.len()
+                    );
+                }
             }
         }
+
+        assert!(
+            rewritten_count >= 1_200,
+            "fuzz must heavily exercise the eager-agg rewrite (only {rewritten_count}/{} rewritten)",
+            all_cases.len()
+        );
+        eprintln!(
+            "double eager agg fuzz passed: total={} rewritten={} error_parity={}",
+            all_cases.len(),
+            rewritten_count,
+            error_parity_count
+        );
     }
 }
