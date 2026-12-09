@@ -3335,7 +3335,10 @@ where
                     AccessTokenMode::parse(&cfg.requires_access_token),
                     std::time::Duration::from_secs(cfg.file_url_ttl_secs),
                 );
-                let scratch = (!cfg.disable_local_worker).then(|| {
+                // A server with export disabled builds this store only for
+                // the tenant purge (#3184). It runs no worker, so it must not
+                // clear a scratch directory another process may be writing.
+                let scratch = (cfg.enabled && !cfg.disable_local_worker).then(|| {
                     s3_scratch_dir(
                         cfg.output_dir.as_deref(),
                         config.data_dir.as_deref(),
