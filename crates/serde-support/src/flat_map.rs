@@ -292,10 +292,7 @@ mod tests {
             flattened(Some(Choice::String("s"))),
             json!({"before": 1, "valueString": "s", "after": 2})
         );
-        assert_eq!(
-            flattened(None::<Choice>),
-            json!({"before": 1, "after": 2})
-        );
+        assert_eq!(flattened(None::<Choice>), json!({"before": 1, "after": 2}));
         assert_eq!(flattened(()), json!({"before": 1, "after": 2}));
         assert_eq!(
             flattened(Wrapper(Inner { a: "x", b: Some(3) })),
@@ -312,7 +309,9 @@ mod tests {
             serde_json::to_value(Outer((1, 2))).unwrap_err(),
         ] {
             assert!(
-                error.to_string().contains("can only flatten structs and maps"),
+                error
+                    .to_string()
+                    .contains("can only flatten structs and maps"),
                 "{error}"
             );
         }
