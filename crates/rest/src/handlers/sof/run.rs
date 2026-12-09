@@ -219,8 +219,10 @@ where
     // the same Search grant a plain search on it would. Inline `resource`
     // data is transformed instead of server data and reads nothing. A
     // Library subject is checked once its dependency graph is resolved, in
-    // `run_library_subject`.
+    // `run_library_subject`. A `patient` or `group` filter reads Patient and
+    // Group as well (#3482).
     if subject.kind == SubjectKind::ViewDefinition && body_params.inline_resources.is_empty() {
+        let (patient, group) = effective_patient_group(&query_params, &body_params);
         super::authz::authorize_reads(
             &state,
             tenant.context(),
@@ -228,7 +230,13 @@ where
             "$sql-run",
             super::authz::AuditedSubject::from(&subject),
             &[],
-            super::authz::view_resource_type(&subject.resource),
+            super::authz::view_resource_type(&subject.resource)
+                .into_iter()
+                .chain(
+                    super::authz::compartment_filter_types(&patient, &group)
+                        .iter()
+                        .copied(),
+                ),
         )
         .await?;
     }

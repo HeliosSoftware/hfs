@@ -176,7 +176,8 @@ Security model (default-deny):
 - Hostnames are resolved and validated before connecting, and the HTTP client is
   pinned to the validated addresses (this defeats DNS rebinding). By default a name
   that resolves to a private, loopback, link-local, or otherwise non-public address
-  is **blocked**.
+  is **blocked**. An IPv6 address that carries an IPv4 address (IPv4-mapped,
+  IPv4-compatible, NAT64, 6to4, Teredo) is judged by that IPv4 address.
 - **Internal servers and load balancers** (e.g. Traefik) addressed by hostname are
   supported via `SOF_RESOLVE_ALLOW_PRIVATE_ADDRESSES=true` /
   `--resolve-allow-private-addresses`, which permits allowlisted hosts to resolve
@@ -439,6 +440,25 @@ the database reads only N source rows.
 
 ---
 
+## View shape limits
+
+Some ViewDefinitions are refused for their shape alone, before any resource
+is read. `$sql-run` answers such a view with `422 Unprocessable Entity` and an
+OperationOutcome whose message names the limit.
+
+| Limit | Value | Runners | What is counted |
+|-------|-------|---------|-----------------|
+| Crossed iterations | 8 | All: SQLite, PostgreSQL, MongoDB, the in-process engine (S3, `sof-cli`, `sof-server`, `pysof`) | The `forEach`, `forEachOrNull` and `repeat` clauses each row takes one element from. Sibling clauses add up, because each multiplies the rows of the others. A clause with iterations nested in it counts as those iterations, and a `unionAll` counts as its widest branch. |
+| `unionAll` alternatives | 64 | SQLite, PostgreSQL, MongoDB | The `unionAll` branches after every nested `unionAll` is distributed to the top of the view; sibling unions multiply. |
+
+For example, a view with one `forEach` each over a Patient's `name`,
+`telecom`, `address` and `identifier` crosses four iterations, as does the
+SQL-on-FHIR specification's `ConditionFlat` example; a `forEach: "contact"`
+with a nested `forEach: "telecom"` crosses one. The count does not see the
+data: a few crossed iterations over large arrays are still expensive.
+
+---
+
 ## SQL Query and SQL View Subjects
 
 The HFS server's `$sql-run` and `$sql-export` operations accept a SQL Query or SQL View Library as the subject, as well as a ViewDefinition. Where the Library's SQL runs depends on the storage backend.
@@ -470,6 +490,8 @@ A Library may declare at most 4 × `HFS_SOF_SQLQUERY_MAX_VDS` `depends-on` entri
 A `unionAll` ViewDefinition can be a dependency of either Library type. Its dependency table has one column per distinct name, retaining the first declaration's position and type; every branch contributes its rows, including duplicates. The SQL emitters still require the branches to declare the same columns in the same order.
 
 For `$sql-run` on HFS and sof-server, a `patient` or `group` body parameter must contain a nonblank `valueReference.reference` or `valueString`. The value is trimmed. Identifier-only or display-only references, unsupported value fields, and empty values return a `400` OperationOutcome naming the parameter. HFS applies this rule to inline resources, stored ViewDefinitions and Library subjects; `$sql-export` uses the same rule.
+
+With authentication enabled, a token needs an unrestricted search grant (for example `user/Observation.rs`, not a `patient/` scope) on every resource type the subject reads. The `patient` and `group` parameters read too: a request that names a `patient` also needs that grant on `Patient`, and one that names a `group` needs it on `Group` and on `Patient`, for the group's members. Without it HFS answers `403` before it looks up the Patient or Group, so the answer does not tell whether the id exists. A `$sql-run` over inline `resource` data reads nothing from the server and needs no grant.
 
 Stored-data runners on SQLite, PostgreSQL and S3 use `HFS_DEFAULT_FHIR_VERSION` for FHIR metadata. A server configured for R5 therefore uses R5 cardinality and compartment rules; correcting an earlier R4 default can change stored-data results on such a server.
 
