@@ -121,10 +121,11 @@ mod sqlite_elasticsearch {
     const ES_IMAGE: (&str, &str) = ("elasticsearch", "8.15.0");
     const ES_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
     const HFS_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+    const SHARED_NODE_REQUEST_TIMEOUT_MS: u64 = 120_000;
     /// How long the test waits for an index creation or a refreshed write of
     /// its own. On a busy runner a node just started can take longer than the
     /// 30 s of [`http`] to create an index.
-    const ES_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+    const ES_WRITE_TIMEOUT: Duration = Duration::from_millis(SHARED_NODE_REQUEST_TIMEOUT_MS);
 
     /// The warning the startup reconcile logs, once per pass, about indices
     /// whose documents predate `search_params.date.end` (#1391).
@@ -229,6 +230,7 @@ mod sqlite_elasticsearch {
         let scratch = new_prefix();
         let backend = ElasticsearchBackend::new(ElasticsearchConfig {
             nodes: vec![es.to_string()],
+            request_timeout_ms: SHARED_NODE_REQUEST_TIMEOUT_MS,
             index_prefix: scratch.clone(),
             ..Default::default()
         })
@@ -401,6 +403,10 @@ mod sqlite_elasticsearch {
                 .current_dir(&work)
                 .env("HFS_STORAGE_BACKEND", "sqlite-elasticsearch")
                 .env("HFS_ELASTICSEARCH_NODES", es)
+                .env(
+                    "HFS_ELASTICSEARCH_REQUEST_TIMEOUT_MS",
+                    SHARED_NODE_REQUEST_TIMEOUT_MS.to_string(),
+                )
                 .env("HFS_ELASTICSEARCH_INDEX_PREFIX", prefix)
                 .env("HFS_COMPOSITE_SYNC_MODE", "synchronous")
                 .env("HFS_DATABASE_URL", work.join("fhir.db"))
@@ -488,6 +494,7 @@ mod sqlite_elasticsearch {
         let prefix = new_prefix();
         let names = ElasticsearchBackend::new(ElasticsearchConfig {
             nodes: vec![es.to_string()],
+            request_timeout_ms: SHARED_NODE_REQUEST_TIMEOUT_MS,
             index_prefix: prefix.clone(),
             ..Default::default()
         })
