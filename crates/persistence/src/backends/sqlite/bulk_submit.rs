@@ -3055,9 +3055,11 @@ impl SubmitWorkerStorage for SqliteBackend {
         if self.is_memory() {
             return;
         }
+        let truncate_owed = self.purge_truncate_owed().clone();
         let outcome = self
-            .run_blocking_to_completion(|conn| {
-                checkpoint_wal(conn).map_err(|e| internal_error(format!("WAL checkpoint: {e}")))
+            .run_blocking_to_completion(move |conn| {
+                super::wal::settling_purges(&truncate_owed, || checkpoint_wal(conn))
+                    .map_err(|e| internal_error(format!("WAL checkpoint: {e}")))
             })
             .await;
         match outcome {

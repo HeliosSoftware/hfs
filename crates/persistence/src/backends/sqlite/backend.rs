@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -182,6 +182,10 @@ pub struct SqliteBackend {
     /// The `-wal` file next to a file database, watched by WAL maintenance
     /// without taking a pooled connection (#2025). `None` in memory.
     wal_path: Option<std::path::PathBuf>,
+    /// Set while a tenant purge has committed and no checkpoint has truncated
+    /// the `-wal` file since, so the purged rows may still be readable there
+    /// (#3667). Shared by every clone of the backend.
+    purge_truncate_owed: Arc<AtomicBool>,
     /// Per-tenant search parameter registries: a shared base (embedded + spec +
     /// custom) plus each tenant's stored (POSTed) overlay, built lazily.
     registries: Arc<TenantSearchRegistries>,
@@ -555,6 +559,7 @@ impl SqliteBackend {
             config,
             is_memory,
             wal_path,
+            purge_truncate_owed: Arc::new(AtomicBool::new(false)),
             registries,
         };
 
@@ -831,6 +836,12 @@ impl SqliteBackend {
     /// The `-wal` file of a file database, `None` in memory.
     pub(super) fn wal_path(&self) -> Option<&std::path::Path> {
         self.wal_path.as_deref()
+    }
+
+    /// Whether a tenant purge still waits for a checkpoint to truncate the
+    /// `-wal` file (#3667).
+    pub(super) fn purge_truncate_owed(&self) -> &Arc<AtomicBool> {
+        &self.purge_truncate_owed
     }
 
     /// Returns whether this is an in-memory database.
