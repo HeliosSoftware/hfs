@@ -29,6 +29,9 @@
 //! only to the endpoint it was minted for. A redirect of the metadata GET is
 //! followed hop by hop, and only to a URL that passes the same checks as the
 //! `oauthMetadataUrl` itself, the tenant mapping included.
+//!
+//! **Response size:** a metadata document or a token response larger than
+//! 1 MiB is not read past that size, and no token is obtained.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,6 +44,33 @@ use helios_persistence::tenant::TenantId;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::Value;
 use tokio::sync::Mutex;
+
+use crate::response_body::{ReadError, read_limited};
+
+/// Largest authorization server metadata document read, in bytes.
+const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+
+/// Largest token response read, in bytes.
+const MAX_TOKEN_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+/// Reads a 2xx response body of at most `limit` bytes as JSON. `what` names
+/// the body in the error.
+async fn read_json_body(
+    resp: reqwest::Response,
+    limit: u64,
+    what: &str,
+) -> Result<Value, FileTokenError> {
+    let body = read_limited(resp, limit).await.map_err(|e| {
+        FileTokenError::Unavailable(match e {
+            ReadError::TooLarge { limit } => {
+                format!("{what} is larger than the {limit}-byte limit")
+            }
+            ReadError::Transfer(e) => format!("{what} could not be read: {}", e.without_url()),
+        })
+    })?;
+    serde_json::from_slice(&body)
+        .map_err(|e| FileTokenError::Unavailable(format!("{what} is not JSON: {e}")))
+}
 
 /// Bounds on the metadata GET and the token POST, so a provider that accepts
 /// the connection and never answers cannot hold a submit worker slot.
@@ -763,10 +793,8 @@ impl JwtClientCredentialsTokenProvider {
                 resp.status()
             )));
         }
-        let meta: Value = resp
-            .json()
-            .await
-            .map_err(|e| unavailable(format!("metadata at {shown} is not JSON: {e}")))?;
+        let meta =
+            read_json_body(resp, MAX_METADATA_BYTES, &format!("metadata at {shown}")).await?;
         meta.get("token_endpoint")
             .and_then(|v| v.as_str())
             .map(String::from)
@@ -828,10 +856,12 @@ impl JwtClientCredentialsTokenProvider {
                 resp.status()
             )));
         }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| unavailable(format!("token response from {shown} is not JSON: {e}")))?;
+        let body = read_json_body(
+            resp,
+            MAX_TOKEN_RESPONSE_BYTES,
+            &format!("token response from {shown}"),
+        )
+        .await?;
         let token = body
             .get("access_token")
             .and_then(|v| v.as_str())
@@ -1256,6 +1286,135 @@ gMMPIjEueYREkCGj6cILnLaP5hAey+Q7JjRgVO6Xqf0u2uCO6yn8UTU=\n\
             .expect("the hop is followed");
         assert!(response.status().is_success());
         assert_eq!(target.received_requests().await.unwrap().len(), 1);
+    }
+
+    fn loopback_provider() -> Arc<JwtClientCredentialsTokenProvider> {
+        JwtClientCredentialsTokenProvider::new_with(
+            "cid",
+            TEST_ES384_PEM,
+            "ES384",
+            TrustedProviders::default().allowing_private_networks(true),
+            ProviderTenants::default(),
+            ClientTimeouts::default(),
+        )
+        .unwrap()
+    }
+
+    fn unavailable<T: std::fmt::Debug>(result: Result<T, FileTokenError>) -> String {
+        match result {
+            Err(FileTokenError::Unavailable(reason)) => reason,
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+    #[tokio::test]
+    async fn metadata_declared_above_the_limit_is_not_read() {
+        use crate::response_body::test_support::padded;
+
+        let limit = MAX_METADATA_BYTES as usize;
+        let metadata = serde_json::json!({"token_endpoint": "https://auth.example.org/token"});
+        let provider = loopback_provider();
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_raw(padded(&metadata, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+            let url = format!("{}/.well-known/smart-configuration", server.uri());
+
+            let result = provider
+                .discover_token_endpoint(&TenantId::new("t"), &url)
+                .await;
+
+            if accepted {
+                assert_eq!(result.as_deref(), Ok("https://auth.example.org/token"));
+            } else {
+                let reason = unavailable(result);
+                assert!(
+                    reason.contains(&format!("larger than the {limit}-byte limit")),
+                    "{reason}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_metadata_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+
+        let reason = unavailable(
+            loopback_provider()
+                .discover_token_endpoint(&TenantId::new("t"), &format!("{uri}/metadata"))
+                .await,
+        );
+
+        assert!(
+            reason.contains(&format!("larger than the {MAX_METADATA_BYTES}-byte limit")),
+            "{reason}"
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn token_response_declared_above_the_limit_is_not_read() {
+        use crate::response_body::test_support::padded;
+
+        let limit = MAX_TOKEN_RESPONSE_BYTES as usize;
+        let tokens = serde_json::json!({"access_token": "tok-abc", "expires_in": 300});
+        let provider = loopback_provider();
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_raw(padded(&tokens, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+            let url = format!("{}/token", server.uri());
+
+            let result = provider.request_token(&url, "system/*.rs").await;
+
+            if accepted {
+                assert_eq!(result.unwrap().0, "tok-abc");
+            } else {
+                let reason = unavailable(result);
+                assert!(
+                    reason.contains(&format!("larger than the {limit}-byte limit")),
+                    "{reason}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_token_response_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+
+        let reason = unavailable(
+            loopback_provider()
+                .request_token(&format!("{uri}/token"), "system/*.rs")
+                .await,
+        );
+
+        assert!(
+            reason.contains(&format!(
+                "larger than the {MAX_TOKEN_RESPONSE_BYTES}-byte limit"
+            )),
+            "{reason}"
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
     }
 
     #[tokio::test]

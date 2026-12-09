@@ -169,6 +169,7 @@ pub mod middleware;
 pub mod patient_compartment;
 pub(crate) mod public_url;
 pub(crate) mod rate_limit;
+mod response_body;
 pub mod responses;
 pub mod routing;
 pub mod state;

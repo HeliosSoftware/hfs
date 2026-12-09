@@ -112,7 +112,7 @@ All configuration is via environment variables. Auth is a runtime toggle — no 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_AUTH_ENABLED` | `false` | Master switch for authentication. Accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; the server refuses to start on any other value |
-| `HFS_AUTH_JWKS_URL` | *(required)* | JWKS endpoint URL. HFS follows no redirect from it: a `3xx` answer fails the key fetch |
+| `HFS_AUTH_JWKS_URL` | *(required)* | JWKS endpoint URL. HFS follows no redirect from it: a `3xx` answer fails the key fetch. A key set over 1 MiB fails the key fetch too; the keys from the last good fetch stay in use |
 | `HFS_AUTH_ISSUER` | *(none)* | Expected JWT `iss` claim |
 | `HFS_AUTH_AUDIENCE` | *(none)* | Expected JWT `aud` claim (**recommended for production** — prevents accepting tokens intended for other services) |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim name for tenant ID |
@@ -141,7 +141,7 @@ These populate the `GET /.well-known/smart-configuration` response:
 | `HFS_SMART_MANAGEMENT_ENDPOINT` | Token management endpoint |
 | `HFS_SMART_REGISTRATION_ENDPOINT` | Dynamic client registration endpoint |
 | `HFS_SMART_REVOCATION_ENDPOINT` | Token revocation endpoint |
-| `HFS_SMART_END_SESSION_ENDPOINT` | OIDC end-session (RP-initiated logout) endpoint; used by the web UI's Sign out. Discovered from the issuer when unset |
+| `HFS_SMART_END_SESSION_ENDPOINT` | OIDC end-session (RP-initiated logout) endpoint; used by the web UI's Sign out. Discovered from the issuer when unset. A discovery document over 1 MiB is not read past that size and counts as unavailable |
 
 **Two different key sets.** The `jwks_uri` in `/.well-known/smart-configuration` (`HFS_SMART_JWKS_URL`, else `HFS_AUTH_JWKS_URL`) is the identity provider's key set: HFS uses it to validate the bearer tokens coming *in*. `/.well-known/bulk-submit-jwks.json` is HFS's own key set, served by `helios-rest` and used by other servers to verify the client assertions HFS signs and sends *out* for bulk submit (see the Bulk Submit section of the `helios-rest` README).
 
@@ -185,7 +185,7 @@ and deleted submissions for an anonymous caller.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HFS_UI_LOGIN_CLIENT_ID` | unset | OAuth client id registered at the IdP for the UI (e.g. `hfs-web`). Setting it enables the login and the session gate on every `/ui` page |
+| `HFS_UI_LOGIN_CLIENT_ID` | unset | OAuth client id registered at the IdP for the UI (e.g. `hfs-web`). Setting it enables the login and the session gate on every `/ui` page. A token response from the IdP over 1 MiB is not read past that size and fails the login |
 | `HFS_UI_LOGIN_CLIENT_SECRET` | unset | Only for a confidential client; a public PKCE client leaves it unset |
 | `HFS_UI_LOGIN_REDIRECT_URI` | `{HFS_BASE_URL}/ui/callback` | The `redirect_uri` registered at the IdP |
 | `HFS_UI_LOGIN_SCOPES` | `openid profile email` | Scopes requested at authorization |

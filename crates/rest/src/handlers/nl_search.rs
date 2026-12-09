@@ -39,6 +39,7 @@ use crate::error::{RestError, RestResult};
 use crate::extractors::{PeerIp, SearchParams, TenantExtractor, UserKey, unknown_search_params};
 use crate::fhir_types::get_resource_type_names_for_version;
 use crate::rate_limit::{LimitKind, RateLimiter};
+use crate::response_body::{ReadError, read_limited, read_prefix};
 use crate::state::AppState;
 
 /// The reviewable system prompt. The live prompt appends the server's real
@@ -294,6 +295,17 @@ fn tool_definition() -> Value {
     })
 }
 
+/// `max_tokens` of the translation request.
+const LLM_MAX_TOKENS: u32 = 1024;
+
+/// Largest 2xx LLM response read, in bytes. An answer of [`LLM_MAX_TOKENS`]
+/// tokens is a few kilobytes of JSON.
+const MAX_LLM_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How much of a non-2xx LLM response is read, in bytes. The rest is not
+/// read.
+const MAX_LLM_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 async fn call_llm(
     base_url: &str,
     api_key: &str,
@@ -303,7 +315,7 @@ async fn call_llm(
 ) -> RestResult<Value> {
     let body = json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": LLM_MAX_TOKENS,
         // Byte-stable system prompt + cache_control: the vocabulary block is
         // large and identical across requests, so provider-side prompt
         // caching applies. The volatile user text stays in messages.
@@ -352,16 +364,6 @@ async fn call_llm(
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let payload: Value = response
-        .json()
-        .await
-        .map_err(|e| RestError::InternalError {
-            message: format!(
-                "LLM response was not JSON: {}",
-                redact_urls_in(&e.to_string())
-            ),
-        })?;
-
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(RestError::TooManyRequests {
             message: "The translation service is rate-limited; try again shortly".to_string(),
@@ -370,6 +372,9 @@ async fn call_llm(
     }
     if !status.is_success() {
         warn!(status = %status, "nl-search LLM error");
+        // A body cut short at the read limit is not JSON and names no error.
+        let body = read_prefix(response, MAX_LLM_ERROR_BODY_BYTES).await;
+        let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         return Err(RestError::InternalError {
             message: format!(
                 "LLM returned {status}: {}",
@@ -377,7 +382,22 @@ async fn call_llm(
             ),
         });
     }
-    Ok(payload)
+    let body = read_limited(response, MAX_LLM_RESPONSE_BYTES)
+        .await
+        .map_err(|e| RestError::InternalError {
+            message: match e {
+                ReadError::TooLarge { limit } => {
+                    format!("LLM response is larger than the {limit}-byte limit")
+                }
+                ReadError::Transfer(e) => format!(
+                    "LLM response could not be read: {}",
+                    redact_urls_in(&e.to_string())
+                ),
+            },
+        })?;
+    serde_json::from_slice(&body).map_err(|e| RestError::InternalError {
+        message: format!("LLM response was not JSON: {e}"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -858,6 +878,119 @@ mod tests {
         assert!(!message.contains("SECRET"), "secret leaked: {message}");
         // reqwest names the URL; it is still there, redacted.
         assert!(message.contains("127.0.0.1:1"), "{message}");
+    }
+
+    async fn llm_error(base_url: &str) -> RestError {
+        call_llm(base_url, "sk-API-KEY-SECRET", "model", "system", "text")
+            .await
+            .expect_err("the call fails")
+    }
+
+    const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+    #[tokio::test]
+    async fn llm_response_declared_above_the_limit_fails_the_call() {
+        use crate::response_body::test_support::padded;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let limit = MAX_LLM_RESPONSE_BYTES as usize;
+        let answer = json!({"content": [], "stop_reason": "end_turn"});
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(padded(&answer, length), "application/json"),
+                )
+                .mount(&server)
+                .await;
+
+            if accepted {
+                let payload = call_llm(&server.uri(), "sk-key", "model", "system", "text")
+                    .await
+                    .expect("a response at the limit is read");
+                assert_eq!(payload, answer);
+            } else {
+                let RestError::InternalError { message } = llm_error(&server.uri()).await else {
+                    panic!("expected InternalError");
+                };
+                assert!(
+                    message.contains(&format!("larger than the {limit}-byte limit")),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_llm_response_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+
+        let RestError::InternalError { message } = llm_error(&uri).await else {
+            panic!("expected InternalError");
+        };
+
+        assert!(
+            message.contains(&format!(
+                "larger than the {MAX_LLM_RESPONSE_BYTES}-byte limit"
+            )),
+            "{message}"
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+
+    #[tokio::test]
+    async fn only_the_start_of_an_llm_error_body_is_read() {
+        use crate::response_body::test_support::chunked_body_server;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (uri, served) =
+            chunked_body_server("500 Internal Server Error", STREAMED_BODY_BYTES).await;
+        let RestError::InternalError { message } = llm_error(&uri).await else {
+            panic!("expected InternalError");
+        };
+        assert_eq!(message, "LLM returned 500 Internal Server Error: unknown");
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+
+        // An error body within the read limit still names the provider's error.
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+                "error": {"type": "overloaded_error", "message": "Overloaded"},
+                "padding": "x".repeat(MAX_LLM_ERROR_BODY_BYTES / 2)
+            })))
+            .mount(&server)
+            .await;
+        let RestError::InternalError { message } = llm_error(&server.uri()).await else {
+            panic!("expected InternalError");
+        };
+        assert!(message.ends_with(": Overloaded"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn llm_rate_limit_is_passed_on_without_reading_the_body() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "7")
+                    .set_body_string("<html>slow down</html>"),
+            )
+            .mount(&server)
+            .await;
+
+        match llm_error(&server.uri()).await {
+            RestError::TooManyRequests {
+                retry_after_secs, ..
+            } => assert_eq!(retry_after_secs, Some(7)),
+            other => panic!("expected TooManyRequests, got {other:?}"),
+        }
     }
 
     #[tokio::test]

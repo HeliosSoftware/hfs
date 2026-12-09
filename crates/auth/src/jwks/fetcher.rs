@@ -7,6 +7,10 @@ use tracing::{debug, warn};
 
 use crate::config::redact_url;
 use crate::error::AuthError;
+use crate::response_body::{ReadError, read_limited};
+
+/// Largest JWKS document read, in bytes. A larger one fails the fetch.
+const MAX_JWKS_BYTES: u64 = 1024 * 1024;
 
 /// Response from a JWKS endpoint.
 pub struct JwksResponse {
@@ -60,6 +64,9 @@ impl JwksFetcher {
     }
 
     /// Fetch and parse a JWKS document from the given URL.
+    ///
+    /// A document larger than 1 MiB fails the fetch and is not read past that
+    /// size.
     pub async fn fetch(&self, url: &str) -> Result<JwksResponse, AuthError> {
         debug!(url = %redact_url(url), "Fetching JWKS");
 
@@ -87,9 +94,18 @@ impl JwksFetcher {
             .and_then(|v| v.to_str().ok())
             .and_then(parse_max_age);
 
-        let doc: JwksDocument = response.json().await.map_err(|e| {
-            AuthError::JwksFetchError(format!("Failed to parse JWKS JSON: {}", e.without_url()))
+        let body = read_limited(response, MAX_JWKS_BYTES).await.map_err(|e| {
+            AuthError::JwksFetchError(match e {
+                ReadError::TooLarge { limit } => {
+                    format!("JWKS document is larger than the {limit}-byte limit")
+                }
+                ReadError::Transfer(e) => {
+                    format!("Failed to read JWKS document: {}", e.without_url())
+                }
+            })
         })?;
+        let doc: JwksDocument = serde_json::from_slice(&body)
+            .map_err(|e| AuthError::JwksFetchError(format!("Failed to parse JWKS JSON: {e}")))?;
 
         let mut keys = HashMap::new();
         for jwk in doc.keys {
@@ -194,6 +210,63 @@ mod tests {
         );
         assert_eq!(parse_max_age("no-cache"), None);
         assert_eq!(parse_max_age(""), None);
+    }
+
+    fn fetch_error(result: Result<JwksResponse, AuthError>) -> String {
+        match result {
+            Err(AuthError::JwksFetchError(message)) => message,
+            Err(unexpected) => panic!("expected JwksFetchError, got {unexpected:?}"),
+            Ok(_) => panic!("the fetch succeeded"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_declared_above_the_limit_fails_the_fetch() {
+        use crate::response_body::test_support::padded;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let limit = MAX_JWKS_BYTES as usize;
+        for (length, accepted) in [(limit, true), (limit + 1, false)] {
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    padded(&serde_json::json!({"keys": []}), length),
+                    "application/json",
+                ))
+                .mount(&server)
+                .await;
+
+            let result = JwksFetcher::new()
+                .fetch(&format!("{}/jwks", server.uri()))
+                .await;
+
+            if accepted {
+                assert!(result.is_ok(), "a document at the limit is read");
+            } else {
+                let message = fetch_error(result);
+                assert!(
+                    message.contains(&format!("larger than the {limit}-byte limit")),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_document_is_dropped_once_it_passes_the_limit() {
+        use crate::response_body::test_support::chunked_body_server;
+
+        const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+        let (uri, served) = chunked_body_server("200 OK", STREAMED_BODY_BYTES).await;
+
+        let message = fetch_error(JwksFetcher::new().fetch(&format!("{uri}/jwks")).await);
+
+        assert!(
+            message.contains(&format!("larger than the {MAX_JWKS_BYTES}-byte limit")),
+            "{message}"
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
     }
 
     #[tokio::test]
