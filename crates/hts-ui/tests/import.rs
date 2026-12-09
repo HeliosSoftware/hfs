@@ -390,6 +390,7 @@ async fn import_post_200_renders_success_summary() {
                 .uri("/ui/hts/import")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .header("HX-Request", "true")
+                .header(header::AUTHORIZATION, "Bearer ui-import-token")
                 .body(Body::from(encode_form(&[("bundle", VALID_BUNDLE)])))
                 .unwrap(),
         )
@@ -441,6 +442,15 @@ async fn import_post_200_renders_success_summary() {
     assert!(
         ct.contains("application/fhir+json"),
         "outgoing Content-Type must be application/fhir+json; got: {ct}",
+    );
+    // The caller's bearer token goes on to HTS, so an `HTS_API_TOKEN`
+    // server admits the import (#2878).
+    assert_eq!(
+        import
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer ui-import-token"),
     );
 }
 
@@ -502,6 +512,15 @@ async fn import_post_207_renders_partial_success_with_issue_list() {
     assert!(
         html.contains("missing required field"),
         "individual issue strings must be rendered inside the list",
+    );
+    let captured = state.snapshot().await;
+    let import = captured
+        .iter()
+        .find(|c| c.path == "/import")
+        .expect("mock must have observed the /import POST");
+    assert!(
+        import.headers.get(header::AUTHORIZATION).is_none(),
+        "no Authorization header is invented when the caller sent none",
     );
 }
 
