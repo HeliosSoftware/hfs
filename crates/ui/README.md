@@ -99,6 +99,12 @@ Pages and htmx fragments are served with `Cache-Control: no-store` unless the
 handler sets its own policy, so the browser never redisplays one from its cache
 (for example on Back after sign-out) without asking the server.
 
+Every response of the UI router, assets included, carries
+`X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin` unless the
+handler sets its own value. The browser sends the full `Referer` to `/ui`
+itself, which the version and tenant switchers read to return to the submitting
+page, and none to another origin.
+
 To update htmx, replace `assets/htmx.min.js` with the new pinned release and
 note the version bump in the commit.
 
