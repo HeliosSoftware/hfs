@@ -37,7 +37,7 @@ use mongodb::{
     options::{FindOptions, ReturnDocument},
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration as StdDuration;
 use tokio::io::AsyncBufRead;
 use uuid::Uuid;
@@ -534,7 +534,10 @@ fn file_charge(
                 doc! { "$elemMatch": { "file_url": file_url, "max_line": prior } },
             );
             doc! {
-                "$set": { format!("{FILE_PROGRESS_FIELD}.$.max_line"): tally.last_line },
+                "$set": {
+                    format!("{FILE_PROGRESS_FIELD}.$.max_line"): tally.last_line,
+                    "attempts": 0_i64,
+                },
                 "$inc": tally.counters(),
             }
         }
@@ -548,6 +551,7 @@ fn file_charge(
                     FILE_PROGRESS_FIELD: { "file_url": file_url, "max_line": tally.last_line },
                 },
                 "$inc": tally.counters(),
+                "$set": { "attempts": 0_i64 },
             }
         }
     };
@@ -2158,6 +2162,105 @@ impl SubmitClaimStrategy for MongoBackend {
     }
 }
 
+impl MongoBackend {
+    /// Counts submissions with work in flight, for one tenant or, with
+    /// `None`, across all tenants.
+    async fn active_submission_count(&self, tenant_id: Option<&str>) -> StorageResult<u64> {
+        type Key = (String, String, String);
+        let key_of = |d: &Document| -> Option<Key> {
+            Some((
+                opt_str(d, "tenant_id")?,
+                opt_str(d, "submitter")?,
+                opt_str(d, "submission_id")?,
+            ))
+        };
+        let key_doc = |(tenant_id, submitter, submission_id): &Key| {
+            doc! {
+                "tenant_id": tenant_id,
+                "submitter": submitter,
+                "submission_id": submission_id,
+            }
+        };
+        let scoped = |mut filter: Document| {
+            if let Some(tenant_id) = tenant_id {
+                filter.insert("tenant_id", tenant_id);
+            }
+            filter
+        };
+
+        // Submissions with a manifest still pending or processing, read
+        // through the `status`-prefixed claim index.
+        let cursor = self
+            .manifests()
+            .await?
+            .find(scoped(doc! { "status": { "$in": [
+                ManifestStatus::Pending.to_string(),
+                ManifestStatus::Processing.to_string(),
+            ] } }))
+            .projection(doc! { "_id": 0, "tenant_id": 1, "submitter": 1, "submission_id": 1 })
+            .await
+            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+        let live: HashSet<Key> = collect(cursor).await?.iter().filter_map(key_of).collect();
+
+        // Open submissions: one counts with a live manifest, or with no
+        // manifests at all (awaiting its first kick-off). With every manifest
+        // terminal it is drained and holds no place.
+        let cursor = self
+            .submissions()
+            .await?
+            .find(scoped(
+                doc! { "status": SubmissionStatus::InProgress.to_string() },
+            ))
+            .await
+            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+        let open: Vec<Key> = collect(cursor).await?.iter().filter_map(key_of).collect();
+        let idle: Vec<&Key> = open.iter().filter(|key| !live.contains(*key)).collect();
+        let mut active = (open.len() - idle.len()) as u64;
+        if !idle.is_empty() {
+            let has_manifests: HashSet<Key> = {
+                let cursor = self
+                    .manifests()
+                    .await?
+                    .find(doc! { "$or": idle.iter().map(|key| key_doc(key)).collect::<Vec<_>>() })
+                    .projection(
+                        doc! { "_id": 0, "tenant_id": 1, "submitter": 1, "submission_id": 1 },
+                    )
+                    .await
+                    .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+                collect(cursor).await?.iter().filter_map(key_of).collect()
+            };
+            active += idle
+                .iter()
+                .filter(|key| !has_manifests.contains(**key))
+                .count() as u64;
+        }
+
+        // A `complete` submission still holds its place while a manifest of
+        // its is live: the kick-off that closed it may have queued that
+        // manifest in the same request, and the worker claims it all the
+        // same. Looked up from the live manifests, so that completed
+        // submissions kept until the TTL sweep cost nothing here.
+        let open: HashSet<&Key> = open.iter().collect();
+        let closed_candidates: Vec<Document> = live
+            .iter()
+            .filter(|key| !open.contains(key))
+            .map(key_doc)
+            .collect();
+        if !closed_candidates.is_empty() {
+            active += self
+                .submissions()
+                .await?
+                .count_documents(doc! {
+                    "status": SubmissionStatus::Complete.to_string(),
+                    "$or": closed_candidates,
+                })
+                .await
+                .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
+        }
+        Ok(active)
+    }
+}
+
 #[async_trait]
 impl SubmitWorkerStorage for MongoBackend {
     /// #1125: the marker that says this manifest still owes a search-index
@@ -2385,7 +2488,12 @@ impl SubmitWorkerStorage for MongoBackend {
             .fenced_update_filtered(
                 lease,
                 flagged,
-                doc! { "$set": { format!("{FILE_PROGRESS_FIELD}.$.completed"): true } },
+                doc! {
+                    "$set": {
+                        format!("{FILE_PROGRESS_FIELD}.$.completed"): true,
+                        "attempts": 0_i64,
+                    },
+                },
             )
             .await
         {
@@ -2402,13 +2510,16 @@ impl SubmitWorkerStorage for MongoBackend {
             .fenced_update_filtered(
                 lease,
                 absent,
-                doc! { "$push": {
-                    FILE_PROGRESS_FIELD: {
-                        "file_url": file_url,
-                        "max_line": 0_i64,
-                        "completed": true,
+                doc! {
+                    "$push": {
+                        FILE_PROGRESS_FIELD: {
+                            "file_url": file_url,
+                            "max_line": 0_i64,
+                            "completed": true,
+                        },
                     },
-                }},
+                    "$set": { "attempts": 0_i64 },
+                },
             )
             .await;
         self.settle_purged_manifest_writes(lease, result).await
@@ -2787,68 +2898,12 @@ impl SubmitWorkerStorage for MongoBackend {
     }
 
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64> {
-        let tenant_id = tenant.tenant_id().as_str();
-        let cursor = self
-            .submissions()
-            .await?
-            .find(doc! {
-                "tenant_id": tenant_id,
-                "status": SubmissionStatus::InProgress.to_string(),
-            })
+        self.active_submission_count(Some(tenant.tenant_id().as_str()))
             .await
-            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
-        let subs = collect(cursor).await?;
-        if subs.is_empty() {
-            return Ok(0);
-        }
+    }
 
-        let keys: Vec<Document> = subs
-            .iter()
-            .filter_map(|d| {
-                Some(doc! {
-                    "submitter": opt_str(d, "submitter")?,
-                    "submission_id": opt_str(d, "submission_id")?,
-                })
-            })
-            .collect();
-        let cursor = self
-            .manifests()
-            .await?
-            .find(doc! { "tenant_id": tenant_id, "$or": keys })
-            .await
-            .map_err(|e| internal_error(format!("count active submissions: {e}")))?;
-        // (submitter, submission_id) → has a non-terminal manifest. Presence in
-        // the map at all means the submission has manifests.
-        let mut manifests: HashMap<(String, String), bool> = HashMap::new();
-        for m in &collect(cursor).await? {
-            let (Some(submitter), Some(submission_id)) =
-                (opt_str(m, "submitter"), opt_str(m, "submission_id"))
-            else {
-                continue;
-            };
-            let live = matches!(
-                m.get_str("status").unwrap_or_default(),
-                "pending" | "processing"
-            );
-            *manifests.entry((submitter, submission_id)).or_insert(false) |= live;
-        }
-
-        Ok(subs
-            .iter()
-            .filter(|d| {
-                let (Some(submitter), Some(submission_id)) =
-                    (opt_str(d, "submitter"), opt_str(d, "submission_id"))
-                else {
-                    return false;
-                };
-                // No manifests yet → awaiting its first kick-off; otherwise it
-                // counts only while a manifest is still pending/processing.
-                manifests
-                    .get(&(submitter, submission_id))
-                    .copied()
-                    .unwrap_or(true)
-            })
-            .count() as u64)
+    async fn count_active_submissions_all_tenants(&self) -> StorageResult<u64> {
+        self.active_submission_count(None).await
     }
 
     async fn list_expired_submissions(
@@ -3199,6 +3254,10 @@ mod tests {
             update.get_document("$push").unwrap(),
             &doc! { "file_progress": { "file_url": url, "max_line": 9_i64 } }
         );
+        assert_eq!(
+            update.get_document("$set").unwrap(),
+            &doc! { "attempts": 0_i64 }
+        );
         assert_eq!(update.get_document("$inc").unwrap(), &tally.counters());
 
         let (filter, update) =
@@ -3210,7 +3269,7 @@ mod tests {
         );
         assert_eq!(
             update.get_document("$set").unwrap(),
-            &doc! { "file_progress.$.max_line": 9_i64 }
+            &doc! { "file_progress.$.max_line": 9_i64, "attempts": 0_i64 }
         );
         assert_eq!(update.get_document("$inc").unwrap(), &tally.counters());
     }

@@ -300,7 +300,9 @@ for (const mode of ["raw", "projected", "projected-reformatted"] as const) {
     const failed = page.waitForResponse(r => r.url().endsWith("/ui/editor/render") && r.status() === 503);
     await field.evaluate(input => (input as HTMLElement).blur());
     await failed;
-    await page.waitForFunction(rootId => !(window as any).HfsEditorAdd.hasPendingMutations(document.getElementById(rootId)), "editor-body");
+    await expect
+      .poll(() => page.evaluate(rootId => !!(window as any).HfsEditorAdd.hasPendingMutations(document.getElementById(rootId)), "editor-body"), { timeout: 30_000 })
+      .toBe(false);
     const replacement = { ...original, name: [{ family: "Raw replacement" }] };
     await ed.fillRaw(replacement);
     if (mode === "projected" || mode === "projected-reformatted") {

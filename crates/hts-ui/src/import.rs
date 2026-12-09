@@ -363,7 +363,14 @@ async fn import_run(
         return respond(&chrome, view, is_htmx, target_url);
     }
 
-    match state.upstream.import_bundle(bundle_trim).await {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    match state
+        .upstream
+        .import_bundle(bundle_trim, authorization)
+        .await
+    {
         Ok(result) => {
             let mut view = StatusView::from_result(result);
             // Highlight raw JSON payload for the "Raw response" disclosure (#897).

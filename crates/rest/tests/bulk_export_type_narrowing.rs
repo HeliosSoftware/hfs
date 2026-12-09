@@ -399,3 +399,117 @@ async fn a_has_type_filter_through_a_type_the_token_may_not_search_is_refused() 
     assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
     assert!(text.contains("through Practitioner"), "{text}");
 }
+
+// ── Multi-hop _typeFilter hops are judged whatever the data (#3154) ──────────
+
+const NESTED_HAS_FILTER: &str = "/$export?_type=Patient&_typeFilter=Patient%3F_has%3AEncounter%3Asubject%3A_has%3AObservation%3Aencounter%3Acode%3DMATCH";
+
+const TWO_HOP_CHAIN_FILTER: &str = "/$export?_type=Observation&_typeFilter=Observation%3Fsubject%3APatient.organization%3AOrganization.name%3DAcme";
+
+/// Seeds an Encounter of `p1` and an Observation with code `MATCH` on it, and
+/// an Organization named Acme that manages a patient with an Observation, so
+/// every hop of both filters above finds a match.
+async fn seed_hop_matches(backend: &Arc<SqliteBackend>) {
+    for resource in [
+        json!({"resourceType": "Encounter", "id": "e1", "status": "finished",
+               "class": {"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "AMB"},
+               "subject": {"reference": "Patient/p1"}}),
+        json!({"resourceType": "Observation", "id": "o-match", "status": "final",
+               "code": {"coding": [{"code": "MATCH"}]},
+               "subject": {"reference": "Patient/p1"},
+               "encounter": {"reference": "Encounter/e1"}}),
+        json!({"resourceType": "Organization", "id": "org-acme", "name": "Acme"}),
+        json!({"resourceType": "Patient", "id": "p-acme",
+               "managingOrganization": {"reference": "Organization/org-acme"}}),
+        json!({"resourceType": "Observation", "id": "o-acme", "status": "final",
+               "code": {"text": "x"}, "subject": {"reference": "Patient/p-acme"}}),
+    ] {
+        let resource_type = resource["resourceType"].as_str().unwrap().to_string();
+        backend
+            .create(&tenant(), &resource_type, resource, FhirVersion::default())
+            .await
+            .expect("seed");
+    }
+}
+
+/// Kicks off `path` under `scopes`, once in a tenant where no hop of the
+/// filter finds a match and once where every hop does, and returns both
+/// answers.
+async fn kickoff_without_and_with_matches(scopes: &str, path: &str) -> [(StatusCode, String); 2] {
+    let (server, backend, _output) = server_for(scopes).await;
+    seed(&backend).await;
+    let without = kickoff_status(&server, path).await;
+
+    let (server, backend, _output) = server_for(scopes).await;
+    seed(&backend).await;
+    seed_hop_matches(&backend).await;
+    let with = kickoff_status(&server, path).await;
+
+    [without, with]
+}
+
+#[tokio::test]
+async fn a_nested_has_type_filter_is_refused_for_its_outer_hop_whatever_the_data() {
+    for (status, text) in
+        kickoff_without_and_with_matches("user/Patient.rs user/Observation.rs", NESTED_HAS_FILTER)
+            .await
+    {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+        assert!(text.contains("through Encounter"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_nested_has_type_filter_is_refused_for_its_inner_hop_whatever_the_data() {
+    for (status, text) in
+        kickoff_without_and_with_matches("user/Patient.rs user/Encounter.rs", NESTED_HAS_FILTER)
+            .await
+    {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+        assert!(text.contains("through Observation"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_two_hop_chain_type_filter_is_refused_for_its_middle_hop_whatever_the_data() {
+    for (status, text) in kickoff_without_and_with_matches(
+        "user/Observation.rs user/Organization.rs",
+        TWO_HOP_CHAIN_FILTER,
+    )
+    .await
+    {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+        assert!(text.contains("through Patient"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_two_hop_chain_type_filter_is_refused_for_its_last_hop_whatever_the_data() {
+    for (status, text) in kickoff_without_and_with_matches(
+        "user/Observation.rs user/Patient.rs",
+        TWO_HOP_CHAIN_FILTER,
+    )
+    .await
+    {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+        assert!(text.contains("through Organization"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_multi_hop_type_filter_starts_when_the_token_searches_every_hop() {
+    for (scopes, path) in [
+        (
+            "user/Patient.rs user/Encounter.rs user/Observation.rs",
+            NESTED_HAS_FILTER,
+        ),
+        (
+            "user/Observation.rs user/Patient.rs user/Organization.rs",
+            TWO_HOP_CHAIN_FILTER,
+        ),
+    ] {
+        for (status, text) in kickoff_without_and_with_matches(scopes, path).await {
+            assert_eq!(status, StatusCode::ACCEPTED, "{scopes} {path}: {text}");
+        }
+    }
+}

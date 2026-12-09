@@ -2,7 +2,9 @@
 //!
 //! **`$translate`** queries `concept_map_elements` (and optionally filters by
 //! `concept_maps.url` and/or source/target system). Supports reverse mode
-//! (`reverse = true`) which swaps source↔target lookup direction.
+//! (`reverse = true`) which swaps source↔target lookup direction. Without a
+//! `url`, only the maps of the strongest authority rank among the matches
+//! answer.
 //!
 //! **`$closure`** takes a set of `CodingConcept` inputs, groups them by code
 //! system, and uses a recursive CTE over `concept_hierarchy` to find all
@@ -35,7 +37,7 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
     ) -> Result<TranslateResponse, HtsError> {
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -52,7 +54,7 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
     ) -> Result<ClosureResponse, HtsError> {
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -87,7 +89,7 @@ impl ConceptMapOperations for SqliteTerminologyBackend {
         }
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let mut conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -306,6 +308,8 @@ struct TranslateRow {
     source_system: Option<String>,
     /// Source-side code (cme.source_code).
     source_code: Option<String>,
+    /// `concept_maps.authority_rank` of the element's map.
+    authority_rank: Option<i32>,
 }
 
 /// Query `concept_map_elements` for matching translations.
@@ -329,6 +333,9 @@ struct TranslateRow {
 /// filters `target_system` (so callers can say "translate from source-CS
 /// into target-CS"); in reverse mode it filters `source_system` (so
 /// callers can say "what code in source-CS maps to this target-CS code?").
+///
+/// Without `map_url`, only the rows of the strongest-ranked matching maps are
+/// returned (see [`crate::backends::retain_strongest_rank`]).
 fn query_translate_elements(
     conn: &Connection,
     code: &str,
@@ -355,7 +362,7 @@ fn query_translate_elements(
     let sql = format!(
         "SELECT cme.target_system, cme.target_code, cme.equivalence,
                 cm.url, cm.version, NULL,
-                cme.source_system, cme.source_code
+                cme.source_system, cme.source_code, cm.authority_rank
          FROM concept_map_elements cme
          JOIN concept_maps cm ON cm.id = cme.map_id
          WHERE {lookup_code_col} = ?1
@@ -369,7 +376,7 @@ fn query_translate_elements(
         .prepare_cached(&sql)
         .map_err(|e| HtsError::StorageError(format!("Prepare error: {e}")))?;
 
-    let rows = stmt
+    let mut rows = stmt
         .query_map(
             rusqlite::params![code, system, other_side_sys, map_url, date],
             |row| {
@@ -382,6 +389,7 @@ fn query_translate_elements(
                     display: row.get(5)?,
                     source_system: row.get(6)?,
                     source_code: row.get(7)?,
+                    authority_rank: row.get(8)?,
                 })
             },
         )
@@ -389,6 +397,9 @@ fn query_translate_elements(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| HtsError::StorageError(format!("Row error: {e}")))?;
 
+    if map_url.is_none() {
+        crate::backends::retain_strongest_rank(&mut rows, |row| row.authority_rank);
+    }
     Ok(rows)
 }
 
@@ -419,6 +430,7 @@ fn closure_sync(conn: &Connection, req: &ClosureRequest) -> Result<ClosureRespon
     }
 
     let mut groups: Vec<serde_json::Value> = Vec::new();
+    let mut budget = crate::backends::closure::TargetBudget::default();
 
     for (system_url, codes) in &by_system {
         // Look up the internal code_system.id, picking the latest version when
@@ -442,7 +454,10 @@ fn closure_sync(conn: &Connection, req: &ClosureRequest) -> Result<ClosureRespon
         let wanted: HashSet<&str> = codes.iter().copied().collect();
         let mut ancestors = Vec::with_capacity(codes.len());
         for code in &codes {
-            ancestors.push(input_ancestors(conn, &system_id, code, &wanted)?);
+            super::request_scope::check()?;
+            let above = input_ancestors(conn, &system_id, code, &wanted)?;
+            budget.charge(code, &above)?;
+            ancestors.push(above);
         }
         let elements = crate::backends::closure::closure_elements(&codes, &ancestors);
 
@@ -779,6 +794,65 @@ mod tests {
         );
         // Map version is included so handlers can build originMap canonicals.
         assert_eq!(resp.matches[0].map_version.as_deref(), Some("1.0"));
+    }
+
+    /// Without `url`, an owner-ranked map hides the targets of unknown-ranked
+    /// maps, and a map with no stored rank counts as unknown (#3225).
+    #[tokio::test]
+    async fn translate_without_url_answers_from_the_strongest_rank() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        seed_db(&backend);
+        let add_map = |id: &str, rank: Option<i32>, target: &str| {
+            let conn = backend.pool().get().unwrap();
+            conn.execute(
+                "INSERT INTO concept_maps (id, url, status, created_at, authority_rank)
+                 VALUES (?1, ?2, 'active', '2024-01-01', ?3)",
+                rusqlite::params![id, format!("http://example.org/{id}"), rank],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO concept_map_elements
+                     (map_id, source_system, source_code, target_system, target_code, equivalence)
+                 VALUES (?1, 'http://example.org/src', 'A', 'http://example.org/tgt', ?2, 'equivalent')",
+                rusqlite::params![id, target],
+            )
+            .unwrap();
+        };
+        let ctx = TenantContext::system();
+        let translate = |url: Option<&str>| {
+            let req = TranslateRequest {
+                url: url.map(String::from),
+                system: Some("http://example.org/src".into()),
+                code: "A".into(),
+                ..Default::default()
+            };
+            let backend = &backend;
+            let ctx = &ctx;
+            async move {
+                let mut codes: Vec<String> = backend
+                    .translate(ctx, req)
+                    .await
+                    .unwrap()
+                    .matches
+                    .into_iter()
+                    .map(|m| m.concept_code)
+                    .collect();
+                codes.sort();
+                codes
+            }
+        };
+
+        // cm1 (seeded without a rank) and an unknown-ranked map: both answer.
+        add_map("cm-unknown", Some(1), "U");
+        assert_eq!(translate(None).await, ["U", "X"]);
+
+        add_map("cm-owner", Some(0), "W");
+        assert_eq!(translate(None).await, ["W"]);
+        assert_eq!(translate(Some("http://example.org/cm")).await, ["X"]);
+        assert_eq!(
+            translate(Some("http://example.org/cm-unknown")).await,
+            ["U"]
+        );
     }
 
     // ── $closure ───────────────────────────────────────────────────────────────

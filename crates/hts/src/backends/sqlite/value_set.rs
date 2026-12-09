@@ -171,7 +171,9 @@ fn resolve_system_id_with_version_cached(
         .optional()
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
-    if let (Some(db_file), Some(rec)) = (db_file, row.as_ref()) {
+    if let (Some(db_file), Some(rec)) = (db_file, row.as_ref())
+        && !super::request_scope::cancelled()
+    {
         if let Ok(mut w) = cs_id_cache().write() {
             w.entry(db_file.to_owned())
                 .or_default()
@@ -515,7 +517,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         let backend = self.clone();
 
         let probe_url_inner = probe_url_short_owned.clone();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let probe_t_in_blocking = std::time::Instant::now();
             let probe_pre_spawn_ms =
                 probe_t_pre_spawn.elapsed().as_micros() as f64 / 1000.0;
@@ -1260,7 +1262,8 @@ impl ValueSetOperations for SqliteTerminologyBackend {
             }
 
             if want_tree {
-                let tree = build_hierarchical_expansion(&conn, filtered)?;
+                let tree =
+                    build_hierarchical_expansion(&conn, filtered, req.max_expansion_size)?;
                 return Ok(ExpandResponse {
                     total: Some(total),
                     offset: None,
@@ -1311,7 +1314,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
     ) -> Result<Option<String>, HtsError> {
         let backend = self.clone();
         let url = url.to_owned();
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let conn = backend
                 .pool()
                 .get()
@@ -1386,7 +1389,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         let cache_key_owned = cache_key.clone();
         let validate_cache = self.validate_code_response_cache().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             // Inner closure so we can capture the assembled response on every
             // success path (there are five `return ...` sites below) and write
             // it into `validate_cache` once after the work completes. Errors
@@ -2179,7 +2182,7 @@ impl ValueSetOperations for SqliteTerminologyBackend {
         }
         let pool = self.pool().clone();
 
-        tokio::task::spawn_blocking(move || {
+        super::request_blocking(move || {
             let mut conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -2637,6 +2640,7 @@ fn expand_inline_filtered(
     prop_cache: Option<(&str, &super::PropertyResultCache)>,
     plain_fts_cache: Option<(&str, &super::PlainFtsCache)>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
+    ecl::check_compose_focus_budget(compose)?;
     let empty_arr = vec![];
     let includes = compose["include"].as_array().unwrap_or(&empty_arr);
     let filter_lower = text_filter.to_lowercase();
@@ -3305,6 +3309,7 @@ fn compute_expansion_depth_inner(
 
     let mut compose: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| HtsError::Internal(format!("Failed to parse compose_json: {e}")))?;
+    ecl::check_compose_focus_budget(&compose)?;
 
     // Apply force-system-version / system-version overrides from the request
     // by rewriting the include[].version entries before they reach the
@@ -4468,7 +4473,7 @@ fn apply_compose_filters(
                 continue;
             }
             if is_concept_prop(property) || property.is_empty() {
-                prev.retain(|c| regex.is_match(&c.code));
+                retain_regex_code_matches(prev, &regex)?;
             } else {
                 let codes: Vec<String> = prev.iter().map(|c| c.code.clone()).collect();
                 let json_codes = serde_json::to_string(&codes)
@@ -4489,12 +4494,7 @@ fn apply_compose_filters(
                     .map_err(|e| HtsError::StorageError(e.to_string()))?
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(|e| HtsError::StorageError(e.to_string()))?;
-                let mut keep: HashSet<String> = HashSet::new();
-                for (code, val) in rows {
-                    if regex.is_match(&val) {
-                        keep.insert(code);
-                    }
-                }
+                let keep = codes_with_regex_value_match(rows, &regex)?;
                 prev.retain(|c| keep.contains(&c.code));
             }
             continue;
@@ -5066,11 +5066,49 @@ fn compile_vs_regex(pattern: &str) -> Result<Regex, HtsError> {
     })
 }
 
+/// Keeps the concepts whose code fully matches `regex`.
+///
+/// Fails once the request this thread is working for has been dropped.
+fn retain_regex_code_matches(
+    concepts: &mut Vec<ExpansionContains>,
+    regex: &Regex,
+) -> Result<(), HtsError> {
+    let mut outcome: Result<(), HtsError> = Ok(());
+    let mut index = 0usize;
+    concepts.retain(|c| {
+        if outcome.is_ok() {
+            outcome = super::request_scope::check_every(index);
+        }
+        index += 1;
+        outcome.is_ok() && regex.is_match(&c.code)
+    });
+    outcome
+}
+
+/// The codes of the `(code, value)` rows whose value fully matches `regex`.
+///
+/// Fails once the request this thread is working for has been dropped.
+fn codes_with_regex_value_match(
+    rows: Vec<(String, String)>,
+    regex: &Regex,
+) -> Result<HashSet<String>, HtsError> {
+    let mut keep: HashSet<String> = HashSet::new();
+    for (index, (code, value)) in rows.into_iter().enumerate() {
+        super::request_scope::check_every(index)?;
+        if regex.is_match(&value) {
+            keep.insert(code);
+        }
+    }
+    Ok(keep)
+}
+
 /// Evaluate a `regex` compose filter — returns concepts in `system_id` whose
 /// code (when `property` is `code` or `concept`) or whose `concept_properties`
 /// value for `property` fully matches `pattern`.
 ///
-/// The match is performed in Rust after the candidate rows have been loaded.
+/// The match is performed in Rust after the candidate rows have been loaded,
+/// and ends with an error once the request this thread is working for has
+/// been dropped.
 /// For property-value regex we narrow at the SQL level to rows that even have
 /// a value for `property`; for `code` regex we scan all concepts in the system.
 fn query_regex_match(
@@ -5098,22 +5136,25 @@ fn query_regex_match(
             .map_err(|e| HtsError::StorageError(e.to_string()))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| HtsError::StorageError(e.to_string()))?;
-        Ok(rows
-            .into_iter()
-            .filter(|(code, _)| regex.is_match(code))
-            .map(|(code, display)| ExpansionContains {
-                system: system_url.to_owned(),
-                version: None,
-                code,
-                display,
-                is_abstract: None,
-                inactive: None,
-                designations: vec![],
-                properties: vec![],
-                extensions: vec![],
-                contains: vec![],
-            })
-            .collect())
+        let mut out: Vec<ExpansionContains> = Vec::new();
+        for (index, (code, display)) in rows.into_iter().enumerate() {
+            super::request_scope::check_every(index)?;
+            if regex.is_match(&code) {
+                out.push(ExpansionContains {
+                    system: system_url.to_owned(),
+                    version: None,
+                    code,
+                    display,
+                    is_abstract: None,
+                    inactive: None,
+                    designations: vec![],
+                    properties: vec![],
+                    extensions: vec![],
+                    contains: vec![],
+                });
+            }
+        }
+        Ok(out)
     } else {
         // Match against a named property value.  Pre-narrow at SQL to rows
         // that carry the property — the `idx_concept_properties_value` index
@@ -5141,7 +5182,8 @@ fn query_regex_match(
         // any value matches.  Dedupe by code in case more than one value matches.
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<ExpansionContains> = Vec::new();
-        for (code, display, value) in rows {
+        for (index, (code, display, value)) in rows.into_iter().enumerate() {
+            super::request_scope::check_every(index)?;
             if regex.is_match(&value) && seen.insert(code.clone()) {
                 out.push(ExpansionContains {
                     system: system_url.to_owned(),
@@ -5470,7 +5512,7 @@ fn apply_compose_filters_to_candidates(
             (_, "regex") => {
                 let regex = compile_vs_regex(value)?;
                 if is_concept_prop(property) || property.is_empty() {
-                    candidates.retain(|c| regex.is_match(&c.code));
+                    retain_regex_code_matches(&mut candidates, &regex)?;
                 } else {
                     let codes: Vec<String> = candidates.iter().map(|c| c.code.clone()).collect();
                     let json_codes = serde_json::to_string(&codes)
@@ -5491,12 +5533,7 @@ fn apply_compose_filters_to_candidates(
                         .map_err(|e| HtsError::StorageError(e.to_string()))?
                         .collect::<rusqlite::Result<Vec<_>>>()
                         .map_err(|e| HtsError::StorageError(e.to_string()))?;
-                    let mut keep: HashSet<String> = HashSet::new();
-                    for (code, val) in rows {
-                        if regex.is_match(&val) {
-                            keep.insert(code);
-                        }
-                    }
+                    let keep = codes_with_regex_value_match(rows, &regex)?;
                     candidates.retain(|c| keep.contains(&c.code));
                 }
             }
@@ -5615,6 +5652,7 @@ fn try_multiinclude_hierarchy_page(
     if compose_needs_general_path(compose) {
         return Ok(None);
     }
+    ecl::check_compose_focus_budget(compose)?;
     let includes = match compose["include"].as_array() {
         Some(a) if a.len() >= 2 => a,
         _ => return Ok(None),
@@ -6359,6 +6397,7 @@ fn find_cs_for_implicit_vs(
 fn build_hierarchical_expansion(
     conn: &Connection,
     flat: Vec<ExpansionContains>,
+    max_nodes: Option<u32>,
 ) -> Result<Vec<ExpansionContains>, HtsError> {
     if flat.is_empty() {
         return Ok(flat);
@@ -6427,10 +6466,7 @@ fn build_hierarchical_expansion(
         }
     }
 
-    Ok(crate::backends::hierarchy::nest_expansion(
-        flat,
-        &parent_to_children,
-    ))
+    crate::backends::hierarchy::nest_expansion(flat, &parent_to_children, max_nodes)
 }
 
 /// Write computed expansion entries into the `value_set_expansions` cache.
@@ -6448,6 +6484,11 @@ fn populate_cache(
 ) -> Result<(), HtsError> {
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent callers
     // cannot both see an empty cache and then duplicate-write the expansion.
+    //
+    // `codes` computed for a request that has been dropped are not stored:
+    // the fill is shielded once it runs, so it must not start.
+    super::request_scope::check()?;
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -6633,7 +6674,12 @@ fn lookup_value_set_version(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -6724,7 +6770,12 @@ fn cs_version_for_msg(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(system_url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            system_url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -6756,7 +6807,12 @@ fn cs_content_for_url(
         .ok()
         .flatten();
     if let Ok(mut w) = cache.write() {
-        w.insert(system_url.to_string(), v.clone());
+        super::bounded_cache_insert(
+            &mut *w,
+            system_url.to_string(),
+            v.clone(),
+            super::code_system::CS_URL_CACHE_MAX,
+        );
     }
     v
 }
@@ -7948,10 +8004,16 @@ fn storage_err(e: rusqlite::Error) -> HtsError {
 /// Run `body` inside `BEGIN IMMEDIATE`, committing on `Ok` and rolling back
 /// on `Err`. The write lock is taken upfront so concurrent callers cannot
 /// both see an empty cache and then write the same expansion twice.
+///
+/// The transaction is shielded from the cancellation of its request, so it is
+/// not started for a request that has already been dropped: what that request
+/// computed so far may rest on an interrupted statement.
 fn with_immediate_txn<T>(
     conn: &Connection,
     body: impl FnOnce(&Connection) -> Result<T, HtsError>,
 ) -> Result<T, HtsError> {
+    super::request_scope::check()?;
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE").map_err(storage_err)?;
     match body(conn) {
         Ok(value) => {
@@ -8742,6 +8804,7 @@ fn ensure_implicit_fts(conn: &Connection, url: &str) -> Result<(), HtsError> {
 
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent VUs don't
     // each rebuild the same 350K-row index independently (mirrors ensure_concepts_fts).
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -8829,6 +8892,7 @@ fn ensure_concepts_fts(conn: &Connection, system_id: &str) -> Result<(), HtsErro
 
     // BEGIN IMMEDIATE acquires the write lock upfront so concurrent background
     // tasks don't each build the same index independently.
+    let _shield = super::request_scope::shield();
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| HtsError::StorageError(e.to_string()))?;
 
@@ -9668,6 +9732,51 @@ fn load_plain_corpus_and_cache(
 
 #[cfg(test)]
 mod tests {
+    /// The URL-keyed caches behind `$validate-code` remember URLs that name
+    /// nothing, so they must refuse an oversized URL and hold a bounded number
+    /// of entries (#2936).
+    #[test]
+    fn url_keyed_message_caches_are_bounded() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        let conn = backend.pool().get().unwrap();
+        let lens = |b: &SqliteTerminologyBackend| {
+            [
+                b.vs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_content_cache().read().unwrap().len(),
+                b.cs_abstract_prop_cache.read().unwrap().len(),
+                b.cs_inactive_prop_cache.read().unwrap().len(),
+            ]
+        };
+        let ask = |url: &str| {
+            lookup_value_set_version(&backend, &conn, url);
+            cs_version_for_msg(&backend, &conn, url);
+            cs_content_for_url(&backend, &conn, url);
+            super::super::code_system::cached_abstract_property_codes(&backend, &conn, url);
+            super::super::code_system::cached_inactive_property_codes(&backend, &conn, url);
+        };
+
+        let oversized = format!(
+            "http://example.org/{}",
+            "x".repeat(crate::backends::BACKEND_CACHE_MAX_KEY_BYTES)
+        );
+        ask(&oversized);
+        assert_eq!(lens(&backend), [0; 5], "an oversized URL is not stored");
+
+        ask("http://example.org/unknown");
+        assert_eq!(lens(&backend), [1; 5], "an ordinary URL is stored");
+
+        let max = super::super::code_system::CS_URL_CACHE_MAX;
+        for i in 0..max + 16 {
+            ask(&format!("http://example.org/unknown-{i}"));
+        }
+        assert_eq!(
+            lens(&backend),
+            [max; 5],
+            "the entry count stays at the bound"
+        );
+    }
+
     use super::*;
     use crate::backends::sqlite::SqliteTerminologyBackend;
     use crate::import::BundleImportBackend;
@@ -9676,6 +9785,57 @@ mod tests {
 
     fn backend() -> SqliteTerminologyBackend {
         SqliteTerminologyBackend::in_memory().expect("in-memory backend should initialise")
+    }
+
+    /// The helpers behind `$validate-code` read a failed statement as "no
+    /// row", and the statements of a dropped request are interrupted. Whatever
+    /// such a request works out must not reach a cache later requests read.
+    #[test]
+    fn an_abandoned_request_fills_no_shared_cache() {
+        let backend = backend();
+        let conn = backend.pool().get().unwrap();
+        let lens = |b: &SqliteTerminologyBackend| {
+            [
+                b.vs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_version_for_msg_cache().read().unwrap().len(),
+                b.cs_content_cache().read().unwrap().len(),
+                b.cs_abstract_prop_cache.read().unwrap().len(),
+                b.cs_inactive_prop_cache.read().unwrap().len(),
+                b.cs_concept_abstract_cache.read().unwrap().len(),
+                b.cs_concept_inactive_cache.read().unwrap().len(),
+            ]
+        };
+        let ask = |url: &str| {
+            lookup_value_set_version(&backend, &conn, url);
+            cs_version_for_msg(&backend, &conn, url);
+            cs_content_for_url(&backend, &conn, url);
+            is_concept_abstract(&backend, &conn, url, "a");
+            is_concept_inactive(&backend, &conn, url, "a");
+        };
+
+        {
+            let _abandoned = super::super::request_scope::abandoned_for_test();
+            ask("http://example.org/cs");
+            assert_eq!(
+                lens(&backend),
+                [0; 7],
+                "an abandoned request stores nothing"
+            );
+
+            assert!(matches!(
+                populate_cache(&conn, "vs", &[]),
+                Err(HtsError::TooCostly(_))
+            ));
+            assert!(matches!(
+                with_immediate_txn(&conn, |_| Ok(())),
+                Err(HtsError::TooCostly(_))
+            ));
+            assert!(conn.is_autocommit(), "no fill was started");
+        }
+
+        ask("http://example.org/cs");
+        assert_eq!(lens(&backend), [1; 7], "a request that is awaited does");
+        with_immediate_txn(&conn, |_| Ok(())).expect("a fill runs again");
     }
 
     #[test]
@@ -10597,6 +10757,64 @@ mod tests {
             }
           ]
         }"#
+    }
+
+    /// A CodeSystem whose concepts form one `parent` chain `len` long, and a
+    /// ValueSet including all of it.
+    fn bundle_with_parent_chain(len: usize) -> String {
+        let concepts: Vec<serde_json::Value> = (0..len)
+            .map(|i| {
+                let mut concept = serde_json::json!({ "code": format!("n{i:05}") });
+                if i > 0 {
+                    concept["property"] = serde_json::json!([
+                        { "code": "parent", "valueCode": format!("n{:05}", i - 1) }
+                    ]);
+                }
+                concept
+            })
+            .collect();
+        serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [
+                { "resource": {
+                    "resourceType": "CodeSystem",
+                    "id": "cs-chain",
+                    "url": "http://example.org/cs-chain",
+                    "status": "active",
+                    "content": "complete",
+                    "property": [{ "code": "parent", "type": "code" }],
+                    "concept": concepts
+                } },
+                { "resource": {
+                    "resourceType": "ValueSet",
+                    "id": "vs-chain",
+                    "url": "http://example.org/vs-chain",
+                    "status": "active",
+                    "compose": { "include": [{ "system": "http://example.org/cs-chain" }] }
+                } }
+            ]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn expand_hierarchical_refuses_a_parent_chain_past_the_depth_bound() {
+        let b = backend();
+        b.import_bundle(&ctx(), bundle_with_parent_chain(400).as_bytes())
+            .await
+            .unwrap();
+        let request = |hierarchical| ExpandRequest {
+            url: Some("http://example.org/vs-chain".into()),
+            hierarchical,
+            ..Default::default()
+        };
+
+        let err = b.expand(&ctx(), request(Some(true))).await.unwrap_err();
+        assert!(matches!(err, HtsError::TooCostly(_)), "{err}");
+
+        let flat = b.expand(&ctx(), request(None)).await.unwrap();
+        assert_eq!(flat.total, Some(400));
     }
 
     #[tokio::test]
@@ -12310,6 +12528,122 @@ mod tests {
             )
             .await;
             assert_eq!(codes, ["lung"], "property={property}");
+        }
+    }
+
+    fn regex_test_concept(code: &str) -> ExpansionContains {
+        ExpansionContains {
+            system: "http://example.org/cs".to_owned(),
+            version: None,
+            code: code.to_owned(),
+            display: None,
+            is_abstract: None,
+            inactive: None,
+            designations: vec![],
+            properties: vec![],
+            extensions: vec![],
+            contains: vec![],
+        }
+    }
+
+    /// The regex matching loops keep what they kept before for a request
+    /// that is still awaited (#3545).
+    #[test]
+    fn regex_matching_is_unchanged_for_a_request_that_is_awaited() {
+        let regex = compile_vs_regex("A[0-9]+").unwrap();
+        let rows = 3 * crate::backends::request_scope::CHECK_ITEMS;
+
+        let mut concepts: Vec<ExpansionContains> = (0..rows)
+            .flat_map(|i| [format!("A{i}"), format!("B{i}")])
+            .map(|code| regex_test_concept(&code))
+            .collect();
+        retain_regex_code_matches(&mut concepts, &regex).unwrap();
+        let kept: Vec<String> = concepts.into_iter().map(|c| c.code).collect();
+        let expected: Vec<String> = (0..rows).map(|i| format!("A{i}")).collect();
+        assert_eq!(kept, expected);
+
+        let values: Vec<(String, String)> = (0..rows)
+            .flat_map(|i| {
+                [
+                    (format!("c{i}"), "other".to_owned()),
+                    (format!("c{i}"), format!("A{i}")),
+                    (format!("d{i}"), format!("A{i}x")),
+                ]
+            })
+            .collect();
+        let keep = codes_with_regex_value_match(values, &regex).unwrap();
+        let expected: HashSet<String> = (0..rows).map(|i| format!("c{i}")).collect();
+        assert_eq!(keep, expected);
+    }
+
+    /// Once its request is dropped, a regex matching loop ends with an error
+    /// instead of matching the remaining rows (#3545).
+    #[test]
+    fn regex_matching_stops_for_an_abandoned_request() {
+        let regex = compile_vs_regex("A[0-9]+").unwrap();
+        let _abandoned = super::super::request_scope::abandoned_for_test();
+
+        let mut concepts = vec![regex_test_concept("A1"), regex_test_concept("A2")];
+        assert!(matches!(
+            retain_regex_code_matches(&mut concepts, &regex),
+            Err(HtsError::TooCostly(_))
+        ));
+
+        let values = vec![("c1".to_owned(), "A1".to_owned())];
+        assert!(matches!(
+            codes_with_regex_value_match(values, &regex),
+            Err(HtsError::TooCostly(_))
+        ));
+    }
+
+    /// A regex filter over the concepts of a system stops when the request
+    /// is dropped while its rows are being matched (#3545).
+    #[tokio::test]
+    async fn regex_filter_over_a_system_stops_for_an_abandoned_request() {
+        let b = backend();
+        let bundle = r#"{
+          "resourceType": "Bundle", "type": "collection",
+          "entry": [{
+            "resource": {
+              "resourceType": "CodeSystem",
+              "id": "cs-regex-stop",
+              "url": "http://example.org/cs-regex-stop",
+              "status": "active", "content": "complete",
+              "property": [{ "code": "kind", "type": "string" }],
+              "concept": [
+                { "code": "A1", "display": "One",
+                  "property": [{ "code": "kind", "valueString": "A9" }] },
+                { "code": "B1", "display": "Two",
+                  "property": [{ "code": "kind", "valueString": "B9" }] }
+              ]
+            }
+          }]
+        }"#;
+        b.import_bundle(&ctx(), bundle.as_bytes()).await.unwrap();
+
+        let conn = b.pool().get().unwrap();
+        let system_url = "http://example.org/cs-regex-stop";
+        let system_id: String = conn
+            .query_row(
+                "SELECT id FROM code_systems WHERE url = ?1",
+                [system_url],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        for property in ["code", "kind"] {
+            let matched =
+                query_regex_match(&conn, system_url, &system_id, property, "A[0-9]").unwrap();
+            let codes: Vec<&str> = matched.iter().map(|c| c.code.as_str()).collect();
+            assert_eq!(codes, ["A1"], "property={property}");
+        }
+
+        let _abandoned = super::super::request_scope::abandoned_for_test();
+        for property in ["code", "kind"] {
+            assert!(
+                query_regex_match(&conn, system_url, &system_id, property, "A[0-9]").is_err(),
+                "property={property}"
+            );
         }
     }
 

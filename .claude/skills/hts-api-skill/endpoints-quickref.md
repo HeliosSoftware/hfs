@@ -59,7 +59,7 @@ CRUD:
 | GET | `/CodeSystem` | – | Search (`url`, `version`, `name`, `title`, `status`, `_count`, `_offset`, `_summary`) |
 | POST | `/CodeSystem` | Raw resource | Create; returns 201 + `Location` + ETag |
 | GET | `/CodeSystem/{id}` | – | Read; 404 on missing/soft-deleted |
-| PUT | `/CodeSystem/{id}` | Raw resource | Update; `If-Match` supported (412 on mismatch) |
+| PUT | `/CodeSystem/{id}` | Raw resource | Update; `If-Match` supported (412 on mismatch); 409 on package content |
 | DELETE | `/CodeSystem/{id}` | – | Soft-delete; returns 204 |
 
 Read/update return XML when `_format=xml` or an XML `Accept` is sent
@@ -92,7 +92,7 @@ CRUD:
 | GET | `/ValueSet` | – | Search (same params as CodeSystem search) |
 | POST | `/ValueSet` | Raw resource | Create |
 | GET | `/ValueSet/{id}` | – | Read |
-| PUT | `/ValueSet/{id}` | Raw resource | Update |
+| PUT | `/ValueSet/{id}` | Raw resource | Update; 409 on package content |
 | DELETE | `/ValueSet/{id}` | – | Soft-delete |
 
 Read/update return XML when `_format=xml` or an XML `Accept` is sent
@@ -123,7 +123,7 @@ CRUD:
 | GET | `/ConceptMap` | – | Search |
 | POST | `/ConceptMap` | Raw resource | Create |
 | GET | `/ConceptMap/{id}` | – | Read |
-| PUT | `/ConceptMap/{id}` | Raw resource | Update |
+| PUT | `/ConceptMap/{id}` | Raw resource | Update; 409 on package content |
 | DELETE | `/ConceptMap/{id}` | – | Soft-delete |
 
 Read/update return XML when `_format=xml` or an XML `Accept` is sent
@@ -158,6 +158,7 @@ Standard `HtsError` → HTTP mapping applies to most 4xx/5xx responses.
 | 204 | Delete success. Also: HFS-side `/ui/editor/expand` degrade path |
 | 207 | `/import` only: 200 = clean, 207 = partial success (non-fatal errors in `errors[]`), 400 = bad JSON / non-Bundle root, 500 = backend failure |
 | 400 | `InvalidRequest`, `VsInvalid` |
+| 401 | `HTS_API_TOKEN` is set and a write (create/update/delete, `/import`, `/ui/hts/import`) lacks `Authorization: Bearer <token>`; `WWW-Authenticate: Bearer`, OperationOutcome code `login` |
 | 404 | `NotFound` — unknown resource/concept/supplement |
 | 408 | Request timeout (30s middleware) |
 | 412 | `PreconditionFailed` — `If-Match` mismatch |
