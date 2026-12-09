@@ -223,19 +223,26 @@ map and who keeps its `id` (`check_authority`, `claims_id`), and which maps answ
   its rank.
 - **Without `url`**: HTS collects the matches from every map that passes the request's
   filters (`system`, `targetSystem`, `date`, …), then keeps only the matches from the
-  maps of the strongest rank among them. When an owner-ranked map matches, maps of
-  unknown provenance (`POST /import`, CRUD, CLI bundles, the SNOMED association
-  ConceptMaps) add nothing to the answer, so an unattributed import cannot put its own
-  targets beside an owner's mapping. When only unknown-ranked maps match, they all
-  answer, as before.
+  maps of the strongest rank among them. When an owner-ranked map matches (a package's
+  own map, or one a native importer wrote, such as the SNOMED CT association-refset
+  ConceptMaps), maps of unknown provenance (`POST /import`, CRUD, CLI bundles) add
+  nothing to the answer, so an unattributed import cannot put its own targets beside
+  an owner's mapping. When only unknown-ranked maps match, they all answer, as before.
+
+The rank is compared across all the maps that match the request, not per target code
+system. An inactive SNOMED CT code that an association refset maps to its replacement
+is therefore answered by that refset alone, and a local map from the same code to
+another code system is left out unless the request narrows the maps with
+`targetSystem` or names the map with `url`.
 
 A ConceptMap row with a `NULL` rank (stored before `concept_maps.authority_rank`
 existed) reads as `1` `AUTHORITY_UNKNOWN` here, unlike the CodeSystem / ValueSet
 precedence above, which coalesces `NULL` to `0`. When the migration adds the column it
 clears the `.tgz` ledger entries, so bootstrap packages re-import and stamp their maps.
-A map still `NULL` afterwards came from outside the bootstrap packages: REST, a
-bundle, a native importer (all ranked unknown when written today), or a package
-imported by hand with `hts import`, which regains its rank when it is imported again.
+The SNOMED CT association-refset maps a native importer stored earlier are ranked
+owner by a one-time backfill. A map still `NULL` afterwards came from outside both:
+REST or a bundle (ranked unknown when written today), or a package imported by hand
+with `hts import`, which regains its rank when it is imported again.
 Reading `NULL` as owner would let a legacy unattributed map answer beside a package's
 own map.
 
