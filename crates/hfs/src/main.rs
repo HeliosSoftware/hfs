@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 mod env_names;
 mod env_values;
+mod stored_type_check;
 mod worker_shutdown;
 
 use helios_audit::{
@@ -1514,6 +1515,7 @@ async fn start_mongodb(
     attach_login_sessions(auth_state.as_ref(), backend.clone());
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
     spawn_mongodb_search_param_refresh(backend.clone(), &config);
     spawn_mongodb_deferred_index_repair(
         backend.clone(),
@@ -3012,6 +3014,7 @@ async fn start_sqlite(
     attach_login_sessions(auth_state.as_ref(), backend.clone());
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
     spawn_sqlite_search_param_refresh(backend.clone(), &config);
     spawn_sqlite_wal_maintenance(backend.clone());
     let wal_backend = backend.clone();
@@ -4354,6 +4357,7 @@ async fn start_sqlite_elasticsearch(
     // (empty /SearchParameter and /CompartmentDefinition, and empty UI viewers).
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the SQLite primary (Elasticsearch is
     // search-only), so it is wired from the underlying `sqlite` backend even
@@ -4511,6 +4515,7 @@ async fn start_postgres(
     attach_login_sessions(auth_state.as_ref(), backend.clone());
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
     spawn_postgres_search_param_refresh(backend.clone(), &config);
     spawn_postgres_materialized_views(backend.clone(), &config);
 
@@ -4728,6 +4733,7 @@ async fn start_postgres_elasticsearch(
     // seeding it directly would leave the conformance resources unsearchable.
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the PostgreSQL primary (Elasticsearch
     // is search-only), so it is wired from the underlying `pg` backend even
@@ -4968,6 +4974,7 @@ async fn start_mongodb_elasticsearch(
     // seeding it directly would leave the conformance resources unsearchable.
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the MongoDB primary (Elasticsearch is
     // search-only), so it is wired from the underlying `mongo` backend even
@@ -5130,6 +5137,7 @@ async fn start_s3(
     // idempotent: a tenant that already holds the set costs one LIST-backed
     // count per type on later starts.
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
 
     // Second handle to the same backend (S3Backend clones share the client)
     // for the web UI's tenant-maintenance read/write path.
@@ -5429,6 +5437,7 @@ async fn start_s3_elasticsearch(
     )
     .await;
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the S3 primary (Elasticsearch is
     // search-only), so it is wired from the underlying `s3` backend even though

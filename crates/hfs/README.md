@@ -251,6 +251,45 @@ cargo build -p helios-hfs --no-default-features --features R4,mongodb
 ./target/release/hfs --database-url "mongodb://localhost:27017/fhir"
 ```
 
+### Startup check for stored non-FHIR resource types
+
+After the storage backend is up, HFS checks each tenant for resources stored
+under a type that is not a FHIR resource type (#3106). Releases before the
+`$bulk-submit` type check could store such resources. The FHIR API refuses the
+type, so they cannot be read, searched or deleted through it.
+
+For each tenant and type found, the server logs one `WARN`:
+
+```text
+WARN Resources are stored under a type that is not a FHIR resource type tenant=acme resource_type="Bogus" count=12
+```
+
+`resource_type` is quoted and escaped, and cut to 64 characters. At most 20
+such lines are logged. A closing `WARN` gives the totals
+(`tenant_and_type_pairs`, `not_listed`, `resources`) and says that the
+resources are not reachable through the FHIR API. A store with no such
+resources logs nothing.
+
+What the check covers:
+
+- The tenants in the tenant registry, plus the default tenant.
+- Current, non-deleted resources. It runs one grouped count per tenant and reads
+  no resource body. History and search-index rows are not counted.
+- A type is judged exactly and case-sensitively against the resource types of
+  every FHIR version in the build. This is the rule `$bulk-submit` refuses an
+  output file by.
+- SQLite, PostgreSQL and MongoDB, alone or with Elasticsearch. With an S3
+  primary and Elasticsearch, the counts come from the search index. Standalone
+  S3 has no per-type counts and is not checked.
+
+The check runs in the background and never delays or fails startup. A count
+that fails, or takes longer than 60 seconds, leaves that tenant unchecked; one
+`WARN` then gives the number of unchecked tenants, and the detail is logged at
+`debug`.
+
+The check only reports. HFS has no command that removes these resources; they
+stay until they are removed in the database.
+
 ## API Endpoints
 
 | Interaction | Method | URL |
