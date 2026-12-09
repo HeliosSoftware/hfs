@@ -424,6 +424,25 @@ the database reads only N source rows.
 
 ---
 
+## View shape limits
+
+Some ViewDefinitions are refused for their shape alone, before any resource
+is read. `$sql-run` answers such a view with `422 Unprocessable Entity` and an
+OperationOutcome whose message names the limit.
+
+| Limit | Value | Runners | What is counted |
+|-------|-------|---------|-----------------|
+| Crossed iterations | 8 | All: SQLite, PostgreSQL, MongoDB, the in-process engine (S3, `sof-cli`, `sof-server`, `pysof`) | The `forEach`, `forEachOrNull` and `repeat` clauses each row takes one element from. Sibling clauses add up, because each multiplies the rows of the others. A clause with iterations nested in it counts as those iterations, and a `unionAll` counts as its widest branch. |
+| `unionAll` alternatives | 64 | SQLite, PostgreSQL, MongoDB | The `unionAll` branches after every nested `unionAll` is distributed to the top of the view; sibling unions multiply. |
+
+For example, a view with one `forEach` each over a Patient's `name`,
+`telecom`, `address` and `identifier` crosses four iterations, as does the
+SQL-on-FHIR specification's `ConditionFlat` example; a `forEach: "contact"`
+with a nested `forEach: "telecom"` crosses one. The count does not see the
+data: a few crossed iterations over large arrays are still expensive.
+
+---
+
 ## SQL Query and SQL View Subjects
 
 The HFS server's `$sql-run` and `$sql-export` operations accept a SQL Query or SQL View Library as the subject, as well as a ViewDefinition. Where the Library's SQL runs depends on the storage backend.

@@ -62,7 +62,10 @@ Create app role**:
 | FHIR user full access | Users/Groups | `user/*.cruds` |
 
 Use any SMART v2 scope as the value, for example `system/Patient.rs`.
-App Role values accept `/` and `*`.
+App Role values accept `/` and `*`. As in SMART App Launch 2.2, `r` grants
+read, vread and instance history, and `s` grants search and type and system
+history: a role that syncs through `GET [type]/_history` or `GET /_history`
+needs `.rs`, not `.r`.
 
 The cross-tenant admin API (`/admin/tenants`, `/console/metrics/tenants`,
 `/console/metrics/traffic`) needs a `system/*` scope carrying the bit the
