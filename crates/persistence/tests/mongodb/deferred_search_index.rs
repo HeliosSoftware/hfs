@@ -5472,7 +5472,7 @@ async fn two_chunk_mongod_url(test: &str) -> Option<String> {
             match started {
                 Ok((container, url)) => {
                     eprintln!(
-                        "{test}: dedicated two-chunk mongod ({TWO_CHUNK_WT_CACHE_GB} GB                          WiredTiger cache) at {url}"
+                        "{test}: dedicated two-chunk mongod ({TWO_CHUNK_WT_CACHE_GB} GB WiredTiger cache) at {url}"
                     );
                     Some(TwoChunkMongod {
                         url,

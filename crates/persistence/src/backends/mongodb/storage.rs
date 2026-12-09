@@ -374,9 +374,10 @@ const CACHE_OVERFLOW_ROLLBACK_REASON: &str = "rolled back because of cache overf
 /// instead of `TooLargeForCache`, as on 7.0 before #1975.
 const CACHE_CAPACITY_OVERFLOW_REASON: &str = "Cache capacity has overflown";
 
-/// MongoDB 9.0 also rewords the oldest-pinned WiredTiger `-31800` eviction
-/// rollback on index writes as `"Transaction has the oldest pinned transaction ID"`
-/// (dropping 7.0's `"rolled back for eviction"` tail).
+/// Newer WiredTiger (WT-13947, observed on MongoDB 9.0.8) reports the
+/// oldest-pinned eviction rollback on index writes as
+/// `"Transaction has the oldest pinned transaction ID"`, without 7.0's
+/// `"rolled back for eviction"` tail.
 const OLDEST_PINNED_TX_REASON: &str = "Transaction has the oldest pinned transaction ID";
 
 /// The part of mongod's `WriteConflict` message for a transaction whose
@@ -993,10 +994,10 @@ fn server_error_message(err: &MongoError, code: i32) -> Option<&str> {
 }
 
 /// True when WiredTiger rolled the transaction back under cache pressure
-/// ("oldest pinned transaction ID rolled back for eviction", #1895, or
-/// "transaction rolled back because of cache overflow", #1975): code 365
-/// whatever its message, or a `WriteConflict` whose message names the reason.
-/// A plain `WriteConflict` (a lost race) is not one.
+/// ([`EVICTION_ROLLBACK_REASON`], [`CACHE_OVERFLOW_ROLLBACK_REASON`],
+/// [`CACHE_CAPACITY_OVERFLOW_REASON`], or [`OLDEST_PINNED_TX_REASON`]): code
+/// 365 whatever its message, or a `WriteConflict` whose message names one of
+/// those reasons. A plain `WriteConflict` (a lost race) is not one.
 ///
 /// Inside a multi-document transaction mongod reports the rollback as a
 /// labelled 112 carrying the reason; at commit it arrives as an unlabelled 365.
@@ -15632,8 +15633,10 @@ mod transient_abort_tests {
                 CACHE_CAPACITY_OVERFLOW_112,
             ),
             write_conflict_write_error(CACHE_CAPACITY_OVERFLOW_112),
+            insert_many_write_error_at(0, WRITE_CONFLICT_CODE, CACHE_CAPACITY_OVERFLOW_112),
             command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", OLDEST_PINNED_112),
             write_conflict_write_error(OLDEST_PINNED_112),
+            insert_many_write_error_at(0, WRITE_CONFLICT_CODE, OLDEST_PINNED_112),
         ] {
             assert!(is_eviction_rollback(&driver), "{driver}");
         }
@@ -15694,6 +15697,15 @@ mod transient_abort_tests {
             command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", EVICTION_112),
             command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", CACHE_OVERFLOW_112),
             write_conflict_write_error(CACHE_OVERFLOW_112),
+            command_error_with_message(
+                WRITE_CONFLICT_CODE,
+                "WriteConflict",
+                CACHE_CAPACITY_OVERFLOW_112,
+            ),
+            write_conflict_write_error(CACHE_CAPACITY_OVERFLOW_112),
+            command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", OLDEST_PINNED_112),
+            write_conflict_write_error(OLDEST_PINNED_112),
+            insert_many_write_error_at(0, WRITE_CONFLICT_CODE, OLDEST_PINNED_112),
         ] {
             let err =
                 internal_driver_error("Failed to insert deferred search index entries", driver);
@@ -15741,6 +15753,12 @@ mod transient_abort_tests {
             command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", EVICTION_112),
             command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", CACHE_OVERFLOW_112),
             write_conflict_write_error(CACHE_OVERFLOW_112),
+            command_error_with_message(
+                WRITE_CONFLICT_CODE,
+                "WriteConflict",
+                CACHE_CAPACITY_OVERFLOW_112,
+            ),
+            command_error_with_message(WRITE_CONFLICT_CODE, "WriteConflict", OLDEST_PINNED_112),
             command_error(WRITE_CONFLICT_CODE, "WriteConflict"),
             command_error(2, "BadValue"),
             insert_many_write_error(11000),

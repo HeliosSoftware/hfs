@@ -458,10 +458,12 @@ mod shared_mongo {
         ]
         .into_iter()
         .chain(extra_flags.iter().copied());
+        let run_id = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
         let container = super::container_cleanup::with_cleanup_label(
             Mongo::default()
                 .with_tag("9.0.8")
                 .with_env_var("MONGO_TCMALLOC_PER_CPU_CACHE_SIZE_BYTES", "10485760")
+                .with_label("github.run_id", &run_id)
                 .with_cmd(command)
                 .with_ulimit("nofile", 64000, Some(64000))
                 .with_startup_timeout(Duration::from_secs(120)),
