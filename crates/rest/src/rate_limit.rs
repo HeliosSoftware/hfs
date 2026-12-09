@@ -272,6 +272,35 @@ impl RateLimiter {
         self.admit(key, limit, window, None)
     }
 
+    /// Takes back the newest request recorded under `key`, and drops the
+    /// bucket when nothing is left in it. For a request that was admitted and
+    /// then turned out not to belong on this surface: it no longer counts
+    /// against the key, and a bucket it alone opened no longer keeps a slot in
+    /// a capped map. Requests recorded before it stay, so giving one back never
+    /// clears the count of the others.
+    pub(crate) fn refund(&self, key: &str) {
+        let Some(buckets) = self.buckets.get() else {
+            return;
+        };
+        let mut buckets = buckets.lock().expect("rate limiter lock");
+        let Some(state) = buckets.map.get_mut(key) else {
+            return;
+        };
+        if state.window.pop_back().is_some() {
+            state.day_count = state.day_count.saturating_sub(1);
+        }
+        if state.window.is_empty() && state.day_count == 0 {
+            buckets.map.remove(key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.buckets
+            .get()
+            .is_some_and(|b| b.lock().expect("rate limiter lock").map.contains_key(key))
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.buckets
@@ -539,6 +568,82 @@ mod tests {
         limiter
             .check_window("a", 2, window)
             .expect("a held key keeps its budget");
+    }
+
+    /// `refund` takes back one request, the newest, and drops a bucket it
+    /// leaves empty; a key that was never seen, or a limiter that was never
+    /// used, is left alone.
+    #[test]
+    fn refund_takes_back_one_request_and_drops_an_empty_bucket() {
+        let unused = RateLimiter::new();
+        unused.refund("k");
+        assert_eq!(unused.len(), 0);
+
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        limiter.check_window("k", 1, window).expect("first");
+        limiter.check_window("other", 1, window).expect("other");
+        assert!(limiter.check_window("k", 1, window).is_err());
+        limiter.refund("k");
+        limiter.refund("never-seen");
+        assert!(!limiter.contains("k"));
+        assert!(limiter.contains("other"));
+        assert_eq!(limiter.len(), 1);
+        limiter
+            .check_window("k", 1, window)
+            .expect("a refunded request leaves room for another");
+    }
+
+    /// A refund never clears the requests recorded before it: the key gets
+    /// back the one slot and no more (#3082).
+    #[test]
+    fn refund_keeps_the_requests_recorded_before_it() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        for _ in 0..3 {
+            limiter
+                .check_window("k", 3, window)
+                .expect("within the limit");
+        }
+        limiter.refund("k");
+        assert!(limiter.contains("k"));
+        limiter
+            .check_window("k", 3, window)
+            .expect("the slot given back");
+        assert!(limiter.check_window("k", 3, window).is_err());
+
+        // Under a daily ceiling the day's count is given back with it.
+        let daily = RateLimiter::new();
+        daily.check("d", 5, window, 1).expect("first of the day");
+        daily.refund("d");
+        assert!(!daily.contains("d"));
+        daily
+            .check("d", 5, window, 1)
+            .expect("the day's request given back");
+        assert!(daily.check("d", 5, window, 1).is_err());
+    }
+
+    /// Keys whose only request is refunded never fill a capped limiter,
+    /// however many of them there are (#3082).
+    #[test]
+    fn refunded_keys_do_not_fill_a_capped_limiter() {
+        let limiter = RateLimiter::with_max_keys(3);
+        let window = Duration::from_secs(60);
+        limiter.check_window("held", 2, window).expect("held key");
+        for i in 0..50 {
+            let key = format!("invented-{i}");
+            limiter
+                .check_window(&key, 2, window)
+                .expect("room for a key that will be refunded");
+            limiter.refund(&key);
+        }
+        assert_eq!(limiter.len(), 1);
+        limiter
+            .check_window("new", 2, window)
+            .expect("a new key still has room");
+        limiter
+            .check_window("held", 2, window)
+            .expect("the held key keeps its bucket");
     }
 
     /// `peek_window` answers as `check_window` would, without recording a

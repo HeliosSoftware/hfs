@@ -9,6 +9,7 @@ use crate::fhir_model::{AuditEvent, AuditEventAgent, AuditEventEntity, AuditEven
 use crate::agent::AuditAgent;
 use crate::balp::{self, AuditAction, code_systems};
 use crate::helpers::*;
+use crate::limits;
 
 /// Builder for constructing BALP-compliant `AuditEvent` resources.
 ///
@@ -79,8 +80,10 @@ impl AuditEventBuilder {
     }
 
     /// Set a human-readable outcome description.
+    ///
+    /// A description over [`limits::MAX_VALUE_BYTES`] is truncated.
     pub fn outcome_desc(mut self, desc: impl Into<String>) -> Self {
-        self.outcome_desc = Some(desc.into());
+        self.outcome_desc = Some(limits::cap_value(desc.into()));
         self
     }
 
@@ -138,8 +141,12 @@ impl AuditEventBuilder {
     ///
     /// Details are serialized as `AuditEventEntityDetail` items. If no
     /// resource entity is set, a standalone entity is created to carry them.
+    /// A name or value over [`limits::MAX_VALUE_BYTES`] is truncated.
     pub fn detail(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.entity_details.push((name.to_string(), value.into()));
+        self.entity_details.push((
+            limits::cap_value(name.to_string()),
+            limits::cap_value(value.into()),
+        ));
         self
     }
 
@@ -558,6 +565,49 @@ mod tests {
         assert!(entities[0].what.is_none());
         let details = entities[0].detail.as_ref().unwrap();
         assert_eq!(details[0].r#type.value.as_deref(), Some("phase"));
+    }
+
+    #[test]
+    fn test_oversized_detail_value_is_truncated() {
+        use crate::fhir_model::AuditEventEntityDetailValue;
+
+        let event = AuditEventBuilder::new("Device/hfs")
+            .detail("url", "x".repeat(16 * 1024 * 1024))
+            .detail("count", "42")
+            .build();
+        let details = event.entity.as_ref().unwrap()[0].detail.as_ref().unwrap();
+        let value = |i: usize| match details[i].value.as_ref() {
+            Some(AuditEventEntityDetailValue::String(s)) => s.value.clone().unwrap(),
+            other => panic!("unexpected detail value: {other:?}"),
+        };
+        assert_eq!(value(0).len(), limits::MAX_VALUE_BYTES);
+        assert!(value(0).ends_with(limits::TRUNCATION_MARKER));
+        assert_eq!(value(1), "42");
+    }
+
+    #[test]
+    fn test_oversized_detail_name_is_truncated() {
+        let event = AuditEventBuilder::new("Device/hfs")
+            .detail(&"n".repeat(limits::MAX_VALUE_BYTES + 1), "v")
+            .build();
+        let details = event.entity.as_ref().unwrap()[0].detail.as_ref().unwrap();
+        let name = details[0].r#type.value.as_deref().unwrap();
+        assert_eq!(name.len(), limits::MAX_VALUE_BYTES);
+        assert!(name.ends_with(limits::TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn test_oversized_outcome_desc_is_truncated() {
+        let event = AuditEventBuilder::new("Device/hfs")
+            .outcome_desc("d".repeat(limits::MAX_VALUE_BYTES * 2))
+            .build();
+        let desc = event
+            .outcome_desc
+            .as_ref()
+            .and_then(|s| s.value.as_deref())
+            .unwrap();
+        assert_eq!(desc.len(), limits::MAX_VALUE_BYTES);
+        assert!(desc.ends_with(limits::TRUNCATION_MARKER));
     }
 
     #[test]

@@ -156,7 +156,8 @@ impl SubmissionManifestState {
 /// The worker claims manifests, resolves poll tokens, and sweeps expired
 /// submissions with no tenant in hand, so each of those lookups needs a record
 /// outside any tenant's prefix pointing back at the tenant-scoped objects. One
-/// shape serves all three namespaces; `manifest_id` is set only in `queue`.
+/// shape serves every namespace; `manifest_id` is set only in `queue` and
+/// `leases`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitIndexEntry {
     /// Tenant owning the submission.
@@ -165,7 +166,8 @@ pub struct SubmitIndexEntry {
     pub submitter: String,
     /// Submission half of the submission id.
     pub submission_id: String,
-    /// The manifest this entry queues, for `queue` entries.
+    /// The manifest this entry queues or marks as leased, for `queue` and
+    /// `leases` entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_id: Option<String>,
     /// When the manifest was added — the queue's claim order.
