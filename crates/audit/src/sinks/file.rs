@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 use crate::error::AuditResult;
+use crate::limits;
 use crate::metrics;
 use crate::sink::AuditSink;
 
@@ -26,21 +27,27 @@ impl FileSink {
     /// Open (or create) the audit file for appending.
     ///
     /// Parent directories are created automatically if they don't exist.
+    ///
+    /// On Unix, a file this creates is `0600` and a directory it creates is
+    /// `0700` (#3525); an existing file or directory keeps its mode.
     pub async fn new(path: impl Into<PathBuf>) -> AuditResult<Self> {
         let path = path.into();
 
-        // Ensure parent directories exist
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await?;
+                let mut builder = tokio::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                builder.mode(0o700);
+                builder.create(parent).await?;
             }
         }
 
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(&path).await?;
 
         Ok(Self {
             writer: Mutex::new(tokio::io::BufWriter::new(file)),
@@ -57,6 +64,7 @@ impl FileSink {
 #[async_trait]
 impl AuditSink for FileSink {
     async fn record(&self, event: AuditEvent) {
+        let event = limits::bound_event(event, self.name());
         let json = match serde_json::to_string(&event) {
             Ok(j) => j,
             Err(e) => {
@@ -137,6 +145,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_oversized_event_is_truncated_beside_a_normal_one() {
+        use crate::fhir_model::AuditEventEntity;
+        use crate::helpers::fhir_string;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.ndjson");
+
+        let sink = FileSink::new(&path).await.unwrap();
+        let oversized = AuditEventBuilder::new("Device/hfs")
+            .action(AuditAction::Execute)
+            .resource("Patient", "big")
+            .entity(AuditEventEntity {
+                description: Some(fhir_string("x".repeat(4 * limits::MAX_EVENT_BYTES))),
+                ..Default::default()
+            })
+            .build();
+        let normal = AuditEventBuilder::new("Device/hfs")
+            .action(AuditAction::Read)
+            .resource("Patient", "123")
+            .build();
+        sink.record(oversized).await;
+        sink.record(normal).await;
+        sink.flush().await;
+
+        let content = tokio::fs::read_to_string(&path).await.unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.len() <= limits::MAX_EVENT_BYTES));
+
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["entity"][0]["what"]["reference"], "Patient/big");
+        assert!(lines[0].contains(limits::TRUNCATED_DETAIL));
+        let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(second["entity"][0]["what"]["reference"], "Patient/123");
+        assert!(!lines[1].contains(limits::TRUNCATED_DETAIL));
+    }
+
+    #[tokio::test]
     async fn test_roundtrip_deserialization() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.ndjson");
@@ -179,6 +225,68 @@ mod tests {
 
         let _sink = FileSink::new(&path).await.unwrap();
         assert!(path.exists());
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_created_file_and_directories_are_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("deep");
+        let inner = outer.join("nested");
+        let path = inner.join("audit.ndjson");
+
+        let _sink = FileSink::new(&path).await.unwrap();
+
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(&inner), 0o700);
+        assert_eq!(mode_of(&outer), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_existing_directory_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("audit");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = parent.join("audit.ndjson");
+
+        let _sink = FileSink::new(&path).await.unwrap();
+
+        assert_eq!(mode_of(&parent), 0o755);
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_existing_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("audit");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = parent.join("audit.ndjson");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let sink = FileSink::new(&path).await.unwrap();
+        sink.record(AuditEventBuilder::new("Device/hfs").build())
+            .await;
+        sink.flush().await;
+
+        assert_eq!(mode_of(&path), 0o644);
+        assert_eq!(mode_of(&parent), 0o755);
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 1);
     }
 
     #[test]

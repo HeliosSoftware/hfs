@@ -133,8 +133,9 @@ fn write_object_children(out: &mut String, obj: &serde_json::Map<String, Value>)
 /// Whether `name` can be spliced into an element tag as is: a letter or
 /// underscore followed by letters, digits, `_`, `-` or `.`. Every FHIR
 /// element and resource name satisfies this; stored JSON keys that do not
-/// are left out of the XML form rather than written into the markup.
-fn is_xml_element_name(name: &str) -> bool {
+/// are left out of the XML form rather than written into the markup, and the
+/// write paths refuse a resource that carries one.
+pub(crate) fn is_xml_element_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
@@ -204,7 +205,13 @@ fn write_value(out: &mut String, name: &str, value: &Value) {
     }
 }
 
-/// Escape characters that are not valid in XML attribute values.
+/// Escape a string for use as an XML 1.0 attribute value.
+///
+/// Markup characters become entity references. Tab, line feed and carriage
+/// return become character references, so a parser's attribute-value
+/// normalization does not turn them into spaces. Characters outside the
+/// XML 1.0 `Char` production (C0 controls other than those three, U+FFFE and
+/// U+FFFF) cannot appear in a document in any form and are written as U+FFFD.
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     push_xml_escaped(&mut out, s);
@@ -221,6 +228,10 @@ pub(crate) fn push_xml_escaped(out: &mut String, s: &str) {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '\'' => out.push_str("&apos;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\u{0}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => out.push('\u{FFFD}'),
             other => out.push(other),
         }
     }
@@ -399,5 +410,53 @@ mod tests {
         assert!(!is_xml_element_name("a b"));
         assert!(!is_xml_element_name("a:b"));
         assert!(!is_xml_element_name("a<b"));
+    }
+
+    #[test]
+    fn xml_tab_and_line_breaks_become_character_references() {
+        let v = json!({"resourceType": "CodeSystem", "title": "line1\nline2\ttab\rend"});
+        let xml = json_to_fhir_xml(&v);
+        assert!(xml.contains("<title value=\"line1&#10;line2&#9;tab&#13;end\"/>"));
+        assert!(!xml.contains('\n'));
+        assert!(!xml.contains('\t'));
+        assert!(!xml.contains('\r'));
+    }
+
+    #[test]
+    fn xml_forbidden_control_characters_are_replaced() {
+        let v = json!({"resourceType": "CodeSystem", "title": "bell\u{1}here"});
+        let xml = json_to_fhir_xml(&v);
+        assert!(xml.contains("<title value=\"bell\u{FFFD}here\"/>"));
+        assert!(!xml.contains('\u{1}'));
+    }
+
+    #[test]
+    fn xml_escape_output_holds_only_xml_chars() {
+        let mut input = String::new();
+        for code in 0u32..=0x20 {
+            input.push(char::from_u32(code).unwrap());
+        }
+        input.push_str("\u{7F}\u{85}\u{D7FF}\u{E000}\u{FFFD}\u{FFFE}\u{FFFF}\u{10000}\u{10FFFF}");
+
+        let escaped = xml_escape(&input);
+        assert!(escaped.chars().all(|c| matches!(
+            c,
+            '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+        )));
+        assert_eq!(escaped.matches('\u{FFFD}').count(), 32);
+        assert!(escaped.contains("&#9;"));
+        assert!(escaped.contains("&#10;"));
+        assert!(escaped.contains("&#13;"));
+        assert!(
+            escaped.ends_with(
+                " \u{7F}\u{85}\u{D7FF}\u{E000}\u{FFFD}\u{FFFD}\u{FFFD}\u{10000}\u{10FFFF}"
+            )
+        );
+    }
+
+    #[test]
+    fn xml_escape_leaves_ordinary_text_alone() {
+        assert_eq!(xml_escape("Señor 日本語 😀 a-b"), "Señor 日本語 😀 a-b");
+        assert_eq!(xml_escape("a&b'c"), "a&amp;b&apos;c");
     }
 }

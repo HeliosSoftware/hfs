@@ -34,6 +34,10 @@ What is selected, for a pull request:
     changed crate. A helios-fhirpath change that breaks MongoDB indexing
     therefore shows on `main`, after the merge. helios-persistence's other
     suites (PostgreSQL, Elasticsearch, ...) still follow the general rule.
+    Within helios-persistence, files `mongodb_tests` cannot reach do not
+    count either (see `mongo_unreachable`): another backend's directory under
+    `src/backends/`, another test target's sources, docs and examples. A
+    PostgreSQL-only change runs the PostgreSQL suites and not this one.
   * If none of the selected targets starts a container, the job takes no
     Docker host slot, and the library modules that start containers in their
     unit tests are skipped (the same classification as docker-free-tests.py).
@@ -235,6 +239,69 @@ class Workspace:
         return out
 
 
+def mongo_unreachable(ws: Workspace, cls, owners: set[str]):
+    """A predicate: is this changed path one `mongodb_tests` cannot reach?
+
+    True only for paths inside a package that has the target (`owners`), and
+    only for these, everything else in the package counts as reachable:
+
+      * a backend directory under `src/backends/` that neither the target's
+        sources nor a backend they use names (`backends::<name>`). Found by
+        reading the sources, so a new use of another backend brings its
+        directory back without an edit here. Shared code (`src/core`,
+        `src/composite`, `src/search`, ...) always counts as reachable; it
+        names other backends only in its own unit tests.
+      * a `.rs` file under `tests/` that the target does not compile. Data
+        files there (fixtures, golden files) count as reachable.
+      * `docs/`, `examples/` and Markdown.
+    """
+    use = re.compile(r"\bbackends::(\w+)")
+    spared_dirs: list[str] = []
+    test_trees: dict[str, set[str]] = {}
+    for pkg in ws.packages:
+        name = pkg["name"]
+        if name not in owners:
+            continue
+        pkg_dir = ROOT / ws.dirs[name]
+        root = next(
+            Path(t["src_path"]) for t in pkg["targets"] if t["name"] == MONGO_LANE and "test" in t["kind"]
+        )
+        tree = cls.module_files(root)
+        test_trees[ws.dirs[name]] = {f.relative_to(ROOT).as_posix() for f in tree}
+        backends = pkg_dir / "src" / "backends"
+        dirs = {d.name for d in backends.iterdir() if d.is_dir()} if backends.is_dir() else set()
+        # Backends the target names, then the ones those name, and so on.
+        used: set[str] = set()
+        todo = {m for f in tree for m in use.findall(cls.strip_comments(f.read_text(encoding="utf-8", errors="replace")))}
+        while todo:
+            b = todo.pop()
+            if b in used or b not in dirs:
+                continue
+            used.add(b)
+            for f in (backends / b).rglob("*.rs"):
+                text = cls.strip_comments(f.read_text(encoding="utf-8", errors="replace"))
+                todo |= set(use.findall(text)) | set(re.findall(r"\bsuper::(?:super::)*(\w+)", text)) & dirs
+        if not used:
+            # The target names no backend at all: this reading of the sources
+            # no longer describes it, so spare nothing.
+            continue
+        spared_dirs += [f"{ws.dirs[name]}src/backends/{b}/" for b in sorted(dirs - used)]
+
+    def unreachable(path: str) -> bool:
+        for d, tree in test_trees.items():
+            if not path.startswith(d):
+                continue
+            rel = path[len(d):]
+            if any(path.startswith(s) for s in spared_dirs):
+                return True
+            if rel.startswith("tests/") and rel.endswith(".rs"):
+                return path not in tree
+            return rel.startswith(("docs/", "examples/")) or rel.endswith(".md")
+        return False
+
+    return unreachable
+
+
 def ignored(path: str) -> bool:
     if path in NOT_IGNORED:
         return False
@@ -291,10 +358,15 @@ def plan(ws: Workspace, files: list[str] | None, reason_full: str | None) -> dic
     # is selected if any package with it is affected, and needs Docker if any
     # package's target of that name does.
     selected = sorted(n for n, owners in targets.items() if any(p in affected for p, _ in owners))
-    # The MongoDB lane only for a direct change to its package (see the
-    # module docstring).
-    if MONGO_LANE in selected and not any(p in direct for p, _ in targets[MONGO_LANE]):
-        selected.remove(MONGO_LANE)
+    # The MongoDB lane only for a direct change to its package, and then only
+    # for a change it can reach (see the module docstring).
+    if MONGO_LANE in selected:
+        owners = {p for p, _ in targets[MONGO_LANE]}
+        unreachable = mongo_unreachable(ws, cls, owners)
+        reaching = [f for f in files or [] if not unreachable(f)]
+        reached = ws.direct({o for o in map(ws.owner, reaching) if o}, reaching)
+        if not owners & reached:
+            selected.remove(MONGO_LANE)
     docker = any(d for n in selected for _, d in targets[n])
     not_run = sorted(
         n for n, owners in targets.items() if n not in selected and any(d for _, d in owners)
@@ -346,7 +418,7 @@ def write(p: dict, out: Path | None) -> None:
             f"| Changed crates | {', '.join(p['changed']) or 'none'} |",
             f"| Affected (changed + dependents) | {', '.join(p['affected']) or 'none'} |",
             f"| Integration test targets run | {n} of {p['total_targets']} |",
-            f"| `mongodb_tests` (only for a change to helios-persistence itself) | {'runs' if p['mongo'] else 'not run'} |",
+            f"| `mongodb_tests` (only for a change in helios-persistence that can reach it) | {'runs' if p['mongo'] else 'not run'} |",
             f"| Docker host slot | {'taken' if p['docker'] else 'not needed'} |",
             "",
             "Unit tests and doc-tests run for every crate"

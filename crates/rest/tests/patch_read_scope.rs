@@ -1,8 +1,9 @@
 //! A patch is authorized as an update, and an update grant is not a grant to
 //! read: the patched resource is returned only to a token that also holds
 //! `read` on the type, and a patch that tests stored content (a JSON Patch
-//! `test` operation, a FHIRPath `where()` predicate) is refused without it,
-//! on `PATCH [type]/[id]`, `PATCH [type]?criteria` and Bundle entries alike.
+//! `test` operation, a FHIRPath `where()` predicate) or relocates it (a JSON
+//! Patch `copy` or `move` operation, #3485) is refused without it, on
+//! `PATCH [type]/[id]`, `PATCH [type]?criteria` and Bundle entries alike.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use axum_test::{TestResponse, TestServer};
 use helios_audit::ExclusionFilter;
 use helios_auth::{AuthConfig, AuthError, AuthProvider, LaunchContext, Principal, ScopeSet};
 use helios_persistence::backends::sqlite::{SqliteBackend, SqliteBackendConfig};
+use helios_rest::config::ValidationConfig;
 use helios_rest::{AuthMiddlewareState, ServerConfig};
 use serde_json::{Value, json};
 
@@ -86,6 +88,22 @@ fn patient(id: &str, mrn: &str, family: &str) -> Value {
 /// A server holding `Patient/p1` (family `Doe`) and `Patient/p2` (family
 /// `Roe`).
 async fn server() -> TestServer {
+    server_with(ServerConfig::for_testing()).await
+}
+
+/// [`server`] with write-path validation enforced.
+async fn enforcing_server() -> TestServer {
+    server_with(ServerConfig {
+        validation: ValidationConfig {
+            mode: "enforce".to_string(),
+            ..Default::default()
+        },
+        ..ServerConfig::for_testing()
+    })
+    .await
+}
+
+async fn server_with(config: ServerConfig) -> TestServer {
     let backend = SqliteBackend::with_config(
         ":memory:",
         SqliteBackendConfig {
@@ -105,13 +123,8 @@ async fn server() -> TestServer {
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
     });
-    let app = helios_rest::create_app_with_auth(
-        backend,
-        ServerConfig::for_testing(),
-        AuthConfig::default(),
-        Some(auth),
-        None,
-    );
+    let app =
+        helios_rest::create_app_with_auth(backend, config, AuthConfig::default(), Some(auth), None);
     let server = TestServer::new(app).expect("test server");
 
     for seed in [patient("p1", "11111", "Doe"), patient("p2", "22222", "Roe")] {
@@ -172,6 +185,12 @@ fn test_family(family: &str) -> Value {
         {"op": "test", "path": "/name/0/family", "value": family},
         {"op": "add", "path": "/active", "value": true}
     ])
+}
+
+/// A JSON Patch whose one operation (`copy` or `move`) puts the stored
+/// family name under `path`.
+fn relocate_family(op: &str, path: &str) -> Value {
+    json!([{"op": op, "from": "/name/0/family", "path": path}])
 }
 
 fn fhirpath(operations: Vec<Value>) -> Value {
@@ -331,6 +350,122 @@ async fn a_json_patch_test_operation_needs_read() {
 }
 
 #[tokio::test]
+async fn a_json_patch_copy_or_move_needs_read() {
+    for op in ["copy", "move"] {
+        let server = server().await;
+        let before = stored(&server, "p1").await;
+
+        let refused = patch(
+            &server,
+            UPDATE,
+            "/Patient/p1",
+            JSON_PATCH,
+            Some("return=minimal"),
+            relocate_family(op, "/name/0/text"),
+        )
+        .await;
+        assert_read_refused(&refused);
+        assert!(refused.text().contains("relocates"), "{}", refused.text());
+        assert_eq!(stored(&server, "p1").await, before, "{op}");
+
+        let processed = patch(
+            &server,
+            UPDATE_READ,
+            "/Patient/p1",
+            JSON_PATCH,
+            None,
+            relocate_family(op, "/name/0/text"),
+        )
+        .await;
+        assert_eq!(
+            processed.status_code(),
+            StatusCode::OK,
+            "{op}: {}",
+            processed.text()
+        );
+        let body: Value = processed.json();
+        assert_eq!(body["name"][0]["text"], "Doe", "{op}: {body}");
+        assert_eq!(
+            body["name"][0].get("family").is_some(),
+            op == "copy",
+            "{op}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_relocated_value_is_not_quoted_by_validation_without_read() {
+    for op in ["copy", "move"] {
+        let server = enforcing_server().await;
+        let before = stored(&server, "p1").await;
+
+        let refused = patch(
+            &server,
+            UPDATE,
+            "/Patient/p1",
+            JSON_PATCH,
+            None,
+            relocate_family(op, "/birthDate"),
+        )
+        .await;
+        assert_read_refused(&refused);
+        assert_eq!(stored(&server, "p1").await, before, "{op}");
+
+        let invalid = patch(
+            &server,
+            UPDATE_READ,
+            "/Patient/p1",
+            JSON_PATCH,
+            None,
+            relocate_family(op, "/birthDate"),
+        )
+        .await;
+        assert_eq!(
+            invalid.status_code(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{op}: {}",
+            invalid.text()
+        );
+        assert_eq!(stored(&server, "p1").await, before, "{op}");
+    }
+}
+
+#[tokio::test]
+async fn a_fhirpath_move_reorders_without_read() {
+    let server = server().await;
+    let second_name = patch(
+        &server,
+        UPDATE,
+        "/Patient/p1",
+        JSON_PATCH,
+        None,
+        json!([{"op": "add", "path": "/name/-", "value": {"family": "Poe"}}]),
+    )
+    .await;
+    assert_no_body(&second_name);
+
+    let moved = patch(
+        &server,
+        UPDATE,
+        "/Patient/p1",
+        FHIRPATH_PATCH,
+        None,
+        fhirpath(vec![json!({"name": "operation", "part": [
+            {"name": "type", "valueCode": "move"},
+            {"name": "path", "valueString": "Patient.name"},
+            {"name": "source", "valueInteger": 1},
+            {"name": "destination", "valueInteger": 0}
+        ]})]),
+    )
+    .await;
+    assert_no_body(&moved);
+    assert_eq!(
+        stored(&server, "p1").await["name"],
+        json!([{"family": "Poe"}, {"family": "Doe"}])
+    );
+}
+
+#[tokio::test]
 async fn a_fhirpath_where_predicate_needs_read() {
     let server = server().await;
 
@@ -388,6 +523,20 @@ async fn a_conditional_patch_is_judged_the_same_way() {
     .await;
     assert_read_refused(&refused);
     assert!(stored(&server, "p1").await.get("active").is_none());
+
+    for op in ["copy", "move"] {
+        let refused = patch(
+            &server,
+            UPDATE_SEARCH,
+            &url,
+            JSON_PATCH,
+            Some("return=minimal"),
+            relocate_family(op, "/name/0/text"),
+        )
+        .await;
+        assert_read_refused(&refused);
+        assert!(stored(&server, "p1").await["name"][0].get("text").is_none());
+    }
 
     let patched = patch(&server, UPDATE_SEARCH, &url, JSON_PATCH, None, set_active()).await;
     assert_no_body(&patched);
@@ -448,6 +597,28 @@ async fn a_patient_read_scope_covers_the_launch_patient_only() {
         tested.text()
     );
 
+    let copied = patch(
+        &server,
+        UPDATE_READ_P2,
+        "/Patient/p1",
+        JSON_PATCH,
+        Some("return=minimal"),
+        relocate_family("copy", "/name/0/text"),
+    )
+    .await;
+    assert_eq!(
+        copied.status_code(),
+        StatusCode::FORBIDDEN,
+        "{}",
+        copied.text()
+    );
+    assert!(
+        copied.text().contains("patient/ scope"),
+        "{}",
+        copied.text()
+    );
+    assert!(stored(&server, "p1").await["name"][0].get("text").is_none());
+
     let own = patch(
         &server,
         UPDATE_READ_P2,
@@ -461,6 +632,23 @@ async fn a_patient_read_scope_covers_the_launch_patient_only() {
     let body: Value = own.json();
     assert_eq!(body["active"], true, "{body}");
     assert_eq!(body["name"][0]["family"], "Roe", "{body}");
+
+    let own_copy = patch(
+        &server,
+        UPDATE_READ_P2,
+        "/Patient/p2",
+        JSON_PATCH,
+        None,
+        relocate_family("copy", "/name/0/text"),
+    )
+    .await;
+    assert_eq!(
+        own_copy.status_code(),
+        StatusCode::OK,
+        "{}",
+        own_copy.text()
+    );
+    assert_eq!(own_copy.json::<Value>()["name"][0]["text"], "Roe");
 }
 
 fn patch_entry(operation: Value) -> Value {
@@ -577,4 +765,107 @@ async fn a_transaction_patch_entry_is_judged_the_same_way() {
         body["entry"][0]["resource"]["name"][0]["family"], "Doe",
         "{body}"
     );
+}
+
+#[cfg(feature = "R5")]
+const R5_JSON: &str = "application/fhir+json; fhirVersion=5.0";
+
+/// Stores `Patient/p5` (family `Doe`) as R5: a Bundle carries a JSON Patch
+/// as a `Binary` from R5 on.
+#[cfg(feature = "R5")]
+async fn seed_r5_patient(server: &TestServer) {
+    let response = server
+        .put("/Patient/p5")
+        .add_header(AUTHORIZATION, bearer(SYSTEM))
+        .add_header(header::CONTENT_TYPE, HeaderValue::from_static(R5_JSON))
+        .bytes(patient("p5", "55555", "Doe").to_string().into())
+        .await;
+    assert!(
+        response.status_code().is_success(),
+        "seed Patient/p5: {}",
+        response.text()
+    );
+}
+
+#[cfg(feature = "R5")]
+async fn post_r5_json_patch_entry(
+    server: &TestServer,
+    token: &str,
+    kind: &str,
+    document: Value,
+) -> TestResponse {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let bundle = json!({"resourceType": "Bundle", "type": kind, "entry": [{
+        "request": {"method": "PATCH", "url": "Patient/p5"},
+        "resource": {
+            "resourceType": "Binary",
+            "contentType": "application/json-patch+json",
+            "data": STANDARD.encode(document.to_string())
+        }
+    }]});
+    server
+        .post("/")
+        .add_header(AUTHORIZATION, bearer(token))
+        .add_header(header::CONTENT_TYPE, HeaderValue::from_static(R5_JSON))
+        .bytes(bundle.to_string().into())
+        .await
+}
+
+#[cfg(feature = "R5")]
+#[tokio::test]
+async fn a_bundle_json_patch_copy_or_move_needs_read() {
+    for kind in ["batch", "transaction"] {
+        for op in ["copy", "move"] {
+            let server = server().await;
+            seed_r5_patient(&server).await;
+            let before = stored(&server, "p5").await;
+
+            let refused = post_r5_json_patch_entry(
+                &server,
+                UPDATE,
+                kind,
+                relocate_family(op, "/name/0/text"),
+            )
+            .await;
+            if kind == "batch" {
+                assert_eq!(refused.status_code(), StatusCode::OK, "{}", refused.text());
+                let body: Value = refused.json();
+                assert!(
+                    entry_status(&body).starts_with("403"),
+                    "{kind} {op}: {body}"
+                );
+                let outcome = body["entry"][0]["response"]["outcome"].to_string();
+                assert!(outcome.contains("read on Patient"), "{outcome}");
+                assert!(outcome.contains("relocates"), "{outcome}");
+                assert!(!body.to_string().contains("Doe"), "{body}");
+            } else {
+                assert_read_refused(&refused);
+                assert!(refused.text().contains("relocates"), "{}", refused.text());
+            }
+            assert_eq!(stored(&server, "p5").await, before, "{kind} {op}");
+
+            let processed = post_r5_json_patch_entry(
+                &server,
+                UPDATE_READ,
+                kind,
+                relocate_family(op, "/name/0/text"),
+            )
+            .await;
+            assert_eq!(
+                processed.status_code(),
+                StatusCode::OK,
+                "{kind} {op}: {}",
+                processed.text()
+            );
+            let body: Value = processed.json();
+            assert!(
+                entry_status(&body).starts_with("200"),
+                "{kind} {op}: {body}"
+            );
+            assert_eq!(
+                body["entry"][0]["resource"]["name"][0]["text"], "Doe",
+                "{kind} {op}: {body}"
+            );
+        }
+    }
 }
