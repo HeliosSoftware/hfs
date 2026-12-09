@@ -87,6 +87,9 @@ pub(super) fn build_plan_with_version_pin(
             "ViewDefinition.select must have at least one clause".to_string(),
         ));
     }
+    // Sibling iterations compile to a cross product of joins, so the limit
+    // the in-process engine applies holds here for every target (#3130).
+    helios_sof::check_crossed_iterations(selects).map_err(lift_sof_error)?;
 
     // Reject an unknown or incompatible `ansi/type` column tag up front, for
     // every compile target (the in-DB emitters render values through the
@@ -1434,5 +1437,91 @@ mod tests {
         ] {
             assert!(plan(select.clone()).is_ok(), "{select}");
         }
+    }
+
+    /// Sibling `forEach` clauses compile to a cross product: one clause past
+    /// `MAX_CROSSED_ITERATIONS` is refused for every target before a plan is
+    /// built, with a message that names the limit (#3130).
+    #[test]
+    fn crossed_iterations_over_the_limit_are_refused_for_every_target() {
+        use super::super::compiler::CompileTarget;
+        use super::super::normalize_union::MAX_CROSSED_ITERATIONS;
+        use serde_json::json;
+        let paths = [
+            ("name", "family"),
+            ("telecom", "value"),
+            ("address", "city"),
+            ("identifier", "value"),
+        ];
+        let view = |iterations: usize| {
+            let select: Vec<Value> = (0..iterations)
+                .map(|index| {
+                    let (each, column) = paths[index % paths.len()];
+                    json!({"forEach": each, "column": [{"path": column, "name": format!("c{index}")}]})
+                })
+                .collect();
+            json!({"resourceType":"ViewDefinition","resource":"Patient","status":"active","select":select})
+        };
+        for target in [
+            CompileTarget::Sqlite,
+            CompileTarget::Postgres,
+            #[cfg(feature = "mongodb")]
+            CompileTarget::Mongo,
+        ] {
+            let dialect: &dyn Dialect = if target == CompileTarget::Postgres {
+                &PgDialect
+            } else {
+                &SqliteDialect
+            };
+            let at_limit = build_plan(
+                &view(MAX_CROSSED_ITERATIONS),
+                dialect,
+                target,
+                FhirVersion::R4,
+            );
+            assert!(at_limit.is_ok(), "{target:?}: {at_limit:?}");
+            match build_plan(
+                &view(MAX_CROSSED_ITERATIONS + 1),
+                dialect,
+                target,
+                FhirVersion::R4,
+            ) {
+                Err(SofError::InvalidViewDefinition(message)) => assert!(
+                    message.contains(&format!("more than the limit of {MAX_CROSSED_ITERATIONS}")),
+                    "{target:?}: {message}"
+                ),
+                other => {
+                    panic!("{target:?}: expected the crossed-iterations refusal, got {other:?}")
+                }
+            }
+        }
+    }
+
+    /// The branches of a `unionAll` add rows rather than multiply them, so
+    /// only the widest branch counts towards the limit (#3130).
+    #[test]
+    fn crossed_iterations_count_the_widest_union_branch() {
+        use super::super::compiler::CompileTarget;
+        use super::super::normalize_union::MAX_CROSSED_ITERATIONS;
+        use serde_json::json;
+        let each = |index: usize| json!({"forEach": "name", "column": [{"path": "family", "name": format!("c{index}")}]});
+        let view = |siblings: usize, widest_branch: usize| {
+            let mut select: Vec<Value> = (0..siblings).map(each).collect();
+            let wide: Vec<Value> = (0..widest_branch).map(|i| each(100 + i)).collect();
+            let narrow: Vec<Value> = (0..widest_branch)
+                .map(|i| json!({"column": [{"path": "id", "name": format!("c{}", 100 + i)}]}))
+                .collect();
+            select.push(json!({"unionAll": [{"select": narrow}, {"select": wide}]}));
+            json!({"resourceType":"ViewDefinition","resource":"Patient","status":"active","select":select})
+        };
+        let plan =
+            |doc: Value| build_plan(&doc, &SqliteDialect, CompileTarget::Sqlite, FhirVersion::R4);
+        let half = MAX_CROSSED_ITERATIONS / 2;
+        let at_limit = plan(view(MAX_CROSSED_ITERATIONS - half, half));
+        assert!(at_limit.is_ok(), "{at_limit:?}");
+        assert!(matches!(
+            plan(view(MAX_CROSSED_ITERATIONS - half, half + 1)),
+            Err(SofError::InvalidViewDefinition(_))
+        ));
     }
 }

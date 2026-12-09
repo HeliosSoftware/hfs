@@ -26,6 +26,17 @@ use super::storage::{
 /// still inside its transaction. An error carries the complete FHIR outcome.
 #[async_trait]
 pub trait PatchCandidateValidator: Send + Sync {
+    /// Adjusts the candidate before it is validated and stored. `current` is
+    /// the stored content the patch was applied to.
+    fn prepare_patch_candidate(
+        &self,
+        _version: helios_fhir::FhirVersion,
+        _resource_type: &str,
+        _current: &Value,
+        _candidate: &mut Value,
+    ) {
+    }
+
     /// Return the full OperationOutcome when the candidate cannot be stored.
     async fn validate_patch_candidate(
         &self,
@@ -108,10 +119,16 @@ pub(crate) async fn prepare_bundle_patch(
     })?;
     let patch = super::decode_bundle_patch_resource(document, bundle_version)
         .map_err(patch_failure_entry)?;
-    let candidate =
+    let mut candidate =
         super::apply_patch_for_version(current.content(), &patch, current.fhir_version())
             .map_err(patch_failure_entry)?;
     if let Some(validator) = validator {
+        validator.prepare_patch_candidate(
+            current.fhir_version(),
+            resource_type,
+            current.content(),
+            &mut candidate,
+        );
         validator
             .validate_patch_candidate(tenant, current.fhir_version(), resource_type, &candidate)
             .await

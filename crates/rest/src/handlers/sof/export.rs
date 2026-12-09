@@ -55,6 +55,11 @@
 //!   Patient/Group.
 //! - Shapes are checked before existence.
 //! - An empty query value is treated as not supplied.
+//! - With authentication enabled, `403 Forbidden` when the token lacks the
+//!   search grant on `Patient` for a `patient` filter, or on `Group` and
+//!   `Patient` for a `group` filter (#3482). It is answered while the subjects
+//!   are resolved, before the shape and existence checks above, so it is the
+//!   same for an existing and a missing Patient or Group.
 //!
 //! ## Poll response
 //!
@@ -261,7 +266,9 @@ where
         get_content_type_fhir_version(&headers).or_else(|| get_accept_fhir_version(&headers));
     inputs.resolve_grant = super::authz::resolve_grant(principal.as_ref());
 
-    let work = extract_subjects_from_body(&state, &tenant, principal.as_ref(), &body).await?;
+    let filter_types = super::authz::compartment_filter_types(&inputs.patient, &inputs.group);
+    let work = extract_subjects_from_body(&state, &tenant, principal.as_ref(), &body, filter_types)
+        .await?;
     if work.is_empty() {
         return Ok(missing_subject_response());
     }
@@ -346,11 +353,15 @@ fn missing_subject_response() -> Response {
 /// A Library subject is fully prepared here — its dependency graph resolved and
 /// its parameter bindings applied — so the background job needs no storage
 /// access once it starts.
+///
+/// `filter_types` are the resource types the job's `patient` and `group`
+/// filters read; each subject needs a grant on them as on its own types.
 async fn extract_subjects_from_body<S>(
     state: &AppState<S>,
     tenant: &TenantExtractor,
     principal: Option<&Principal>,
     body: &Value,
+    filter_types: &[&'static str],
 ) -> Result<ExportWork, RestError>
 where
     S: ResourceStorage + SearchProvider + Send + Sync + 'static,
@@ -378,7 +389,9 @@ where
             "$sql-export",
             super::authz::AuditedSubject::inline(body),
             &[],
-            super::authz::view_resource_type(body),
+            super::authz::view_resource_type(body)
+                .into_iter()
+                .chain(filter_types.iter().copied()),
             None,
         )
         .await?;
@@ -478,7 +491,9 @@ where
                     "$sql-export",
                     super::authz::AuditedSubject::from(&subject),
                     &[],
-                    super::authz::view_resource_type(&subject.resource),
+                    super::authz::view_resource_type(&subject.resource)
+                        .into_iter()
+                        .chain(filter_types.iter().copied()),
                     None,
                 )
                 .await?;
@@ -497,6 +512,7 @@ where
                         &subject,
                         bindings.as_ref(),
                         &table_sources,
+                        filter_types,
                     )
                     .await?,
                 );
@@ -532,6 +548,7 @@ fn subject_output_name(explicit: Option<&str>, resource: &Value, index: usize) -
 /// The plan carried on the returned [`NamedSqlQuery`] is fully resolved —
 /// every artifact fetched, every structural check passed — so the background
 /// export job (Phase 2) needs no storage access to materialize it.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_named_sqlquery<S>(
     state: &AppState<S>,
     tenant: &TenantExtractor,
@@ -540,6 +557,7 @@ async fn prepare_named_sqlquery<S>(
     subject: &super::subject::ResolvedSubject,
     supplied_params: Option<&Value>,
     table_sources: &[Value],
+    filter_types: &[&'static str],
 ) -> Result<NamedSqlQuery, RestError>
 where
     S: ResourceStorage + SearchProvider + Send + Sync + 'static,
@@ -577,7 +595,8 @@ where
     super::graph::check_max_nodes(&plan, max_vds)?;
 
     // Every leaf ViewDefinition in the plan reads the resource type it names,
-    // and every terminology dependency its kind.
+    // and every terminology dependency its kind; the job's `patient` and
+    // `group` filters read `filter_types`.
     super::authz::authorize_reads(
         state,
         tenant.context(),
@@ -585,7 +604,7 @@ where
         "$sql-export",
         super::authz::AuditedSubject::from(subject),
         &plan.dependencies,
-        super::authz::plan_resource_types(&plan),
+        super::authz::plan_resource_types(&plan).chain(filter_types.iter().copied()),
         None,
     )
     .await?;

@@ -390,11 +390,12 @@ where
     });
 
     // Every leaf ViewDefinition in the plan reads the resource type it names,
-    // and every terminology dependency its kind. A server-picked cohort also
-    // lists Patient IDs, so `Patient` and the clamped `peek-patients-requested`
-    // are recorded in this pre-run AuditEvent (before any data is read, per
-    // H3's crash-audit contract — so a later timeout or fallback before FirstK
-    // still carries that detail).
+    // and every terminology dependency its kind. A `patient` or `group`
+    // filter reads Patient and Group as well (#3482). A server-picked cohort
+    // also lists Patient IDs, so `Patient` and the clamped
+    // `peek-patients-requested` are recorded in this pre-run AuditEvent
+    // (before any data is read, per H3's crash-audit contract — so a later
+    // timeout or fallback before FirstK still carries that detail).
     let mut peek_audit = peek_result
         .as_ref()
         .ok()
@@ -412,7 +413,13 @@ where
         "$sql-run",
         super::authz::AuditedSubject::from(&subject),
         &plan.dependencies,
-        super::authz::plan_resource_types(&plan).chain(server_picked_cohort.then_some("Patient")),
+        super::authz::plan_resource_types(&plan)
+            .chain(server_picked_cohort.then_some("Patient"))
+            .chain(
+                super::authz::compartment_filter_types(&filters.patient, &filters.group)
+                    .iter()
+                    .copied(),
+            ),
         peek_audit.as_ref(),
     )
     .await?;

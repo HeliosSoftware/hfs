@@ -572,7 +572,7 @@ impl<Sink: ExportSink + 'static> ExportJobController for InMemoryController<Sink
 
         let job_id = Uuid::new_v4().to_string();
         let submitted_at = Utc::now();
-        let read_types = task.work.read_resource_types();
+        let read_types = task.read_resource_types();
 
         self.job_tenants.insert(
             job_id.clone(),

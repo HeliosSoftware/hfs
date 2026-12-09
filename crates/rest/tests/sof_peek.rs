@@ -2822,7 +2822,7 @@ mod sof_peek_tests {
             .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
             .add_header(
                 AUTHORIZATION,
-                HeaderValue::from_static("Bearer system/Observation.rs"),
+                HeaderValue::from_static("Bearer system/Observation.rs system/Patient.rs"),
             )
             .add_header(
                 PREFER,
