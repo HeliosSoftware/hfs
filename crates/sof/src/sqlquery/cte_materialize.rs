@@ -17,29 +17,38 @@
 //!    `DISTINCT`, `HAVING`, `QUALIFY`, `LIMIT`/`OFFSET`/`FETCH`, or wildcards),
 //!    contains a `JOIN`, contains no volatile functions (`random`,
 //!    `clock_timestamp`), and projects at least one expensive computed column
-//!    (`regexp_*`, regex match operator, `SIMILAR TO`, or
-//!    `to_timestamp`/`to_date`/`to_number`).
-//! 3. At least one of those expensive columns is evaluated 2 or more times
+//!    (`regexp_*`, regex match operator, or `SIMILAR TO`).
+//! 3. Every projected column that is not provably non-fallible (anything other
+//!    than a bare column reference or bare literal) is unconditionally evaluated
+//!    by every direct live consumer of the CTE (preventing `AS MATERIALIZED`
+//!    from raising runtime errors on pruned or `CASE`/`WHERE`-guarded columns).
+//! 4. At least one of those expensive columns is evaluated 2 or more times
 //!    downstream (directly or transitively through unmaterialized pass-through
 //!    CTEs).
-//! 4. No downstream consumer (direct or transitive) has an outer filter that
+//! 5. No downstream consumer (direct or transitive) has an outer filter that
 //!    could have pushed down selectively into the CTE:
-//!    - no `WHERE` predicate referencing any pass-through column of the CTE;
+//!    - no `WHERE` or aggregate-free `HAVING` predicate referencing any
+//!      non-expensive column of the CTE (bare or computed), and no constant /
+//!      column-free `WHERE` filter;
 //!    - no `WHERE` equality / `IN` filter comparing an expensive column to a
 //!      literal or bound parameter;
 //!    - no downstream `INNER` / `RIGHT` / `FULL` / `SEMI` / `ANTI` / `CROSS`
-//!      join consuming the CTE (only `LEFT OUTER JOIN` with the tracked CTE on
-//!      the preserved left side is allowed);
+//!      join against an external table (only `LEFT OUTER JOIN` with the tracked
+//!      CTE on the preserved left side, or an `INNER JOIN` between two tracked
+//!      CTEs with no prior untracked `LEFT JOIN` and only column-equality join
+//!      keys);
 //!    - no reference to the CTE inside a `WHERE` / `ON` / `HAVING` subquery;
-//!    - no ungrouped `LIMIT` / `FETCH` on a downstream consumer that could
-//!      otherwise early-stop without materializing the full join.
+//!    - no `LIMIT` / `FETCH` on a downstream consumer unless it is a positive
+//!      integer literal over a global aggregate or a grouped query whose
+//!      primary `ORDER BY` key is an aggregate.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, Cte, CteAsMaterialized, Expr, GroupByExpr, Ident, JoinOperator, ObjectName,
-    Query, Select, SelectItem, SetExpr, TableFactor, Value, Visit, Visitor, visit_relations,
+    BinaryOperator, Cte, CteAsMaterialized, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem,
+    SetExpr, TableFactor, UnaryOperator, Value, Visit, Visitor, visit_relations,
 };
 
 use super::native::NativeDialect;
@@ -86,8 +95,16 @@ struct CandidateCte {
     name_key: String,
     /// Projected expensive column names (PG-normalized column keys) -> index.
     expensive_cols: HashMap<String, usize>,
-    /// Projected pass-through column names (PG-normalized column keys).
+    /// Projected non-expensive column names (PG-normalized column keys). Any
+    /// downstream `WHERE` or aggregate-free `HAVING` filter on these could
+    /// have pushed down below the CTE join if left inlined.
     pass_through_cols: HashSet<String>,
+    /// Projected column names whose expressions are not provably non-fallible
+    /// (anything other than a bare column reference or bare literal). To avoid
+    /// turning an unused or `CASE`/`WHERE`-guarded expression into a runtime
+    /// error, every column here must be unconditionally evaluated by every
+    /// direct live consumer of this CTE.
+    fallible_cols: HashSet<String>,
 }
 
 fn pg_col_key(ident: &Ident) -> String {
@@ -138,12 +155,14 @@ fn analyze_candidate_cte(cte: &Cte) -> Option<CandidateCte> {
 
     let mut expensive_cols = HashMap::new();
     let mut pass_through_cols = HashSet::new();
+    let mut fallible_cols = HashSet::new();
     for (pos, item) in select.projection.iter().enumerate() {
         let (expr, explicit_alias) = match item {
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => return None,
             SelectItem::UnnamedExpr(expr) => (expr, None),
             SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
         };
+        let total = expr_is_provably_total(expr);
         let out_name = cte
             .alias
             .columns
@@ -153,14 +172,26 @@ fn analyze_candidate_cte(cte: &Cte) -> Option<CandidateCte> {
             .or_else(|| bare_column_name(expr).map(|(_, col)| col));
 
         let Some(col_key) = out_name else {
+            // An unnamed potentially fallible expression cannot be verified
+            // as unconditionally evaluated downstream.
+            if !total {
+                return None;
+            }
             continue;
         };
 
-        if bare_column_name(expr).is_some() {
-            pass_through_cols.insert(col_key);
-        } else if expr_is_expensive(expr) {
+        if !total {
+            fallible_cols.insert(col_key.clone());
+        }
+
+        if expr_is_expensive(expr) {
             let next_id = expensive_cols.len();
             expensive_cols.entry(col_key).or_insert(next_id);
+        } else {
+            // Every non-expensive projected column (bare or computed, e.g.
+            // `lower(a.s) AS state`, `COALESCE(...)`) can be pushed down when
+            // filtered downstream, so track it as pass-through.
+            pass_through_cols.insert(col_key);
         }
     }
 
@@ -172,7 +203,29 @@ fn analyze_candidate_cte(cte: &Cte) -> Option<CandidateCte> {
         name_key: NativeDialect::Postgres.relation_key(&cte.alias.name),
         expensive_cols,
         pass_through_cols,
+        fallible_cols,
     })
+}
+
+/// Expressions that cannot raise a runtime error regardless of row data when
+/// evaluated eagerly on every row of the candidate CTE.
+fn expr_is_provably_total(expr: &Expr) -> bool {
+    if bare_column_name(expr).is_some() {
+        return true;
+    }
+    match expr {
+        Expr::Nested(inner) => expr_is_provably_total(inner),
+        Expr::Value(
+            Value::SingleQuotedString(_)
+            | Value::Number(_, _)
+            | Value::Boolean(_)
+            | Value::Null
+            | Value::Placeholder(_)
+            | Value::EscapedStringLiteral(_)
+            | Value::NationalStringLiteral(_),
+        ) => true,
+        _ => false,
+    }
 }
 
 /// Unwraps parentheses and returns `(optional_qualifier_key, col_key)` for a
@@ -231,9 +284,6 @@ fn expr_is_expensive(expr: &Expr) -> bool {
                                 | "regexp_count"
                                 | "regexp_instr"
                                 | "regexp_substr"
-                                | "to_timestamp"
-                                | "to_date"
-                                | "to_number"
                         ) {
                             return ControlFlow::Break(());
                         }
@@ -270,6 +320,42 @@ impl TrackedCte {
     }
 }
 
+/// Computes the set of CTE names reachable from the final outer query
+/// (walking backwards through non-recursive CTE definitions).
+fn live_cte_names(
+    ctes: &[Cte],
+    outer_body: &SetExpr,
+    outer_order_by: Option<&sqlparser::ast::OrderBy>,
+) -> HashSet<String> {
+    let mut live: HashSet<String> = HashSet::new();
+    let _ = visit_relations(outer_body, |name: &ObjectName| {
+        if let Some(k) = single_part_pg_key(name) {
+            live.insert(k);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    if let Some(ob) = outer_order_by {
+        let _ = visit_relations(ob, |name: &ObjectName| {
+            if let Some(k) = single_part_pg_key(name) {
+                live.insert(k);
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    for cte in ctes.iter().rev() {
+        let key = NativeDialect::Postgres.relation_key(&cte.alias.name);
+        if live.contains(&key) {
+            let _ = visit_relations(&cte.query, |name: &ObjectName| {
+                if let Some(k) = single_part_pg_key(name) {
+                    live.insert(k);
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+    }
+    live
+}
+
 fn should_materialize_candidate(
     cand_idx: usize,
     cand: &CandidateCte,
@@ -279,6 +365,11 @@ fn should_materialize_candidate(
     outer_limit: Option<&Expr>,
     outer_fetch: Option<&sqlparser::ast::Fetch>,
 ) -> bool {
+    let live = live_cte_names(ctes, outer_body, outer_order_by);
+    if !live.contains(&cand.name_key) {
+        return false;
+    }
+
     let mut tracked: HashMap<String, TrackedCte> = HashMap::new();
     tracked.insert(
         cand.name_key.clone(),
@@ -288,11 +379,15 @@ fn should_materialize_candidate(
         },
     );
     let mut eval_counts = vec![0usize; cand.expensive_cols.len()];
+    let mut direct_consumers = 0usize;
 
     for cte in &ctes[cand_idx + 1..] {
         let step_key = NativeDialect::Postgres.relation_key(&cte.alias.name);
         if tracked.contains_key(&step_key) {
             return false;
+        }
+        if !live.contains(&step_key) {
+            continue;
         }
         if !query_mentions_any(&cte.query, &tracked) {
             continue;
@@ -308,8 +403,10 @@ fn should_materialize_candidate(
             Some(&cte.alias.columns),
             false,
             false,
+            cand,
             &tracked,
             &mut eval_counts,
+            &mut direct_consumers,
         ) else {
             return false;
         };
@@ -330,15 +427,17 @@ fn should_materialize_candidate(
             None,
             true,
             false,
+            cand,
             &tracked,
             &mut eval_counts,
+            &mut direct_consumers,
         )
         .is_none()
     {
         return false;
     }
 
-    eval_counts.iter().any(|&count| count >= 2)
+    direct_consumers > 0 && eval_counts.iter().any(|&count| count >= 2)
 }
 
 fn query_mentions_any(query: &Query, tracked: &HashMap<String, TrackedCte>) -> bool {
@@ -383,11 +482,13 @@ fn body_or_order_mentions_any(
 struct ConsumerSource<'a> {
     exposed_key: String,
     tracked: Option<&'a TrackedCte>,
+    is_direct_cand: bool,
 }
 
 /// Analyzes one downstream consumer (`SELECT` body + query clauses) against the
 /// currently tracked CTEs. Returns `None` if materializing the candidate CTE
-/// could block predicate pushdown, join reordering, or early-stop `LIMIT`.
+/// could block predicate pushdown, join reordering, early-stop `LIMIT`, or
+/// trigger runtime errors on unused/guarded fallible projections.
 #[allow(clippy::too_many_arguments)]
 fn analyze_consumer(
     body: &SetExpr,
@@ -397,8 +498,10 @@ fn analyze_consumer(
     cte_col_aliases: Option<&[sqlparser::ast::TableAliasColumnDef]>,
     is_final: bool,
     in_scalar_subquery: bool,
+    cand: &CandidateCte,
     tracked: &HashMap<String, TrackedCte>,
     eval_counts: &mut [usize],
+    direct_consumers: &mut usize,
 ) -> Option<TrackedCte> {
     let SetExpr::Select(select) = body else {
         return None;
@@ -406,12 +509,14 @@ fn analyze_consumer(
 
     // Inspect FROM items: allow a tracked CTE either as the sole relation in
     // FROM or as the preserved left base of a chain of LEFT OUTER JOINs (with
-    // no tracked CTE on the right side). Any INNER/RIGHT/FULL/SEMI/ANTI/CROSS
-    // join or derived subquery over a tracked CTE disqualifies materialization
-    // so PostgreSQL remains free to reorder joins or push join filters down.
+    // no tracked CTE on the right side), or an INNER JOIN between two tracked
+    // CTEs when no prior untracked LEFT JOIN appeared in the FROM chain.
     let mut sources: Vec<ConsumerSource<'_>> = Vec::new();
     let mut any_from_tracked = false;
+    let mut any_direct_cand = false;
+    let mut has_inner_join = false;
     let mut left_join_on_exprs: Vec<&Expr> = Vec::new();
+    let mut inner_join_on_exprs: Vec<&Expr> = Vec::new();
 
     if select.from.len() > 1 {
         // Comma-join: reject if any item mentions a tracked CTE.
@@ -429,31 +534,40 @@ fn analyze_consumer(
             }
         }
     } else if let Some(twj) = select.from.first() {
-        let base_src = parse_consumer_table_factor(&twj.relation, tracked)?;
+        let base_src = parse_consumer_table_factor(&twj.relation, cand, tracked)?;
         let base_is_tracked = base_src.tracked.is_some();
         any_from_tracked |= base_is_tracked;
+        any_direct_cand |= base_src.is_direct_cand;
         sources.push(base_src);
 
+        let mut saw_untracked_left_join = false;
         for join in &twj.joins {
-            let right_src = parse_consumer_table_factor(&join.relation, tracked)?;
+            let right_src = parse_consumer_table_factor(&join.relation, cand, tracked)?;
             let right_is_tracked = right_src.tracked.is_some();
+            any_direct_cand |= right_src.is_direct_cand;
             if base_is_tracked {
                 match &join.join_operator {
                     JoinOperator::LeftOuter(constraint) if !right_is_tracked => {
-                        if let sqlparser::ast::JoinConstraint::On(expr) = constraint {
+                        saw_untracked_left_join = true;
+                        if let JoinConstraint::On(expr) = constraint {
+                            left_join_on_exprs.push(expr);
+                        }
+                    }
+                    JoinOperator::LeftOuter(constraint) if right_is_tracked => {
+                        if let JoinConstraint::On(expr) = constraint {
                             left_join_on_exprs.push(expr);
                         }
                     }
                     // Joining two CTEs both derived from the same candidate
                     // (e.g. `arrived JOIN ranked` where `ranked` aggregates
-                    // `arrived`) introduces no external table that could push
-                    // a selective filter below the candidate join.
-                    JoinOperator::Inner(constraint) | JoinOperator::LeftOuter(constraint)
-                        if right_is_tracked =>
+                    // `arrived`) introduces no external table, provided no
+                    // prior untracked LEFT JOIN sits in the same FROM chain and
+                    // non-join-key predicates in `ON` are checked as `WHERE`.
+                    JoinOperator::Inner(JoinConstraint::On(expr))
+                        if right_is_tracked && !saw_untracked_left_join =>
                     {
-                        if let sqlparser::ast::JoinConstraint::On(expr) = constraint {
-                            left_join_on_exprs.push(expr);
-                        }
+                        has_inner_join = true;
+                        inner_join_on_exprs.push(expr);
                     }
                     _ => return None,
                 }
@@ -466,11 +580,42 @@ fn analyze_consumer(
         }
     }
 
-    // Disallow ungrouped LIMIT/FETCH over a tracked CTE so early-stop streaming
-    // plans stay unblocked.
-    let is_aggregated = !group_by_is_empty(&select.group_by) || select_has_aggregate(select);
-    if any_from_tracked && (limit.is_some() || fetch.is_some()) && !is_aggregated {
+    if any_direct_cand {
+        *direct_consumers += 1;
+        if in_scalar_subquery && !cand.fallible_cols.is_empty() {
+            return None;
+        }
+    }
+
+    // Disallow `QUALIFY` over tracked CTEs.
+    if any_from_tracked && select.qualify.is_some() {
         return None;
+    }
+
+    // Disallow `LIMIT`/`FETCH` over a tracked CTE unless PostgreSQL must
+    // aggregate all rows before emitting row 1:
+    // - `LIMIT`/`FETCH` quantity must be a positive integer literal (>= 1),
+    //   never `0` or a parameter;
+    // - either a global aggregate (empty `GROUP BY` + aggregate in `SELECT`),
+    //   or a grouped query whose primary `ORDER BY` key is an aggregate
+    //   expression (so an indexed `GroupAggregate` cannot early-stop).
+    let is_aggregated = !group_by_is_empty(&select.group_by) || select_has_aggregate(select);
+    if any_from_tracked && (limit.is_some() || fetch.is_some()) {
+        if !limit_and_fetch_are_positive(limit, fetch) {
+            return None;
+        }
+        if group_by_is_empty(&select.group_by) {
+            if !select_has_aggregate(select) {
+                return None;
+            }
+        } else {
+            let sorts_by_aggregate = order_by
+                .and_then(|ob| ob.exprs.first())
+                .is_some_and(|first| order_expr_is_aggregate(&first.expr, select));
+            if !sorts_by_aggregate {
+                return None;
+            }
+        }
     }
 
     // Inside a scalar subquery in SELECT, bail out on any WHERE clause over a
@@ -479,13 +624,42 @@ fn analyze_consumer(
         return None;
     }
 
-    // Check WHERE: any reference to a pass-through column, any selective
-    // literal/param equality on an expensive column, or any nested subquery
-    // reading a tracked CTE disables materialization.
-    if let Some(where_expr) = &select.selection
-        && !check_filter_expr(where_expr, &sources, tracked, eval_counts, true)
-    {
-        return None;
+    // If this consumer directly reads the candidate CTE and the candidate has
+    // potentially fallible projections, every such projection must be
+    // unconditionally evaluated on every row of the candidate (preventing
+    // `AS MATERIALIZED` from turning pruned or `CASE`/`WHERE`-guarded
+    // expressions into runtime errors).
+    if any_direct_cand && !cand.fallible_cols.is_empty() {
+        let mut uncond_cols = HashSet::new();
+        if !has_inner_join {
+            if let Some(where_expr) = &select.selection {
+                collect_strict_uncond_cand_cols(where_expr, &sources, &mut uncond_cols);
+            } else if is_final && limit.is_none() && fetch.is_none() {
+                for item in &select.projection {
+                    if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } =
+                        item
+                    {
+                        collect_strict_uncond_cand_cols(e, &sources, &mut uncond_cols);
+                    }
+                }
+            }
+        }
+        if !cand.fallible_cols.iter().all(|c| uncond_cols.contains(c)) {
+            return None;
+        }
+    }
+
+    // Check WHERE: any constant/column-free filter (like `WHERE false`), any
+    // reference to a pass-through column, any selective literal/param equality
+    // on an expensive column, or any nested subquery reading a tracked CTE
+    // disables materialization.
+    if let Some(where_expr) = &select.selection {
+        if any_from_tracked && !expr_references_any_column(where_expr) {
+            return None;
+        }
+        if !check_filter_expr(where_expr, &sources, tracked, eval_counts, true) {
+            return None;
+        }
     }
 
     // Check LEFT JOIN ON expressions: they don't filter the left-side tracked
@@ -497,31 +671,51 @@ fn analyze_consumer(
         }
     }
 
-    // Check HAVING / QUALIFY / GROUP BY / ORDER BY / named windows / DISTINCT ON.
-    for opt in [&select.having, &select.qualify] {
-        if let Some(expr) = opt
-            && !check_filter_expr(expr, &sources, tracked, eval_counts, false)
-        {
+    // Check INNER JOIN ON expressions between tracked CTEs: plain column-to-
+    // column join equalities count evaluations without blocking, while any
+    // other conjunct (e.g. `AND p.stay_id = 'enc-1'`) filters like `WHERE`.
+    for on_expr in inner_join_on_exprs {
+        if !check_inner_join_on_expr(on_expr, &sources, tracked, eval_counts) {
             return None;
+        }
+    }
+
+    // Check HAVING: PostgreSQL pushes aggregate-free conjuncts of HAVING into
+    // WHERE, so check each top-level AND conjunct with `is_where = !has_agg`.
+    if let Some(having_expr) = &select.having {
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(having_expr, &mut conjuncts);
+        for conjunct in conjuncts {
+            let is_where = !expr_has_aggregate(conjunct);
+            if !check_filter_expr(conjunct, &sources, tracked, eval_counts, is_where) {
+                return None;
+            }
         }
     }
     if let Some(sqlparser::ast::Distinct::On(exprs)) = &select.distinct {
         for expr in exprs {
-            if !check_non_where_expr(expr, &sources, tracked, eval_counts) {
+            if !check_non_where_expr(expr, &sources, cand, tracked, eval_counts, direct_consumers) {
                 return None;
             }
         }
     }
     if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
         for expr in exprs {
-            if !check_non_where_expr(expr, &sources, tracked, eval_counts) {
+            if !check_non_where_expr(expr, &sources, cand, tracked, eval_counts, direct_consumers) {
                 return None;
             }
         }
     }
     if let Some(ob) = order_by {
         for expr in &ob.exprs {
-            if !check_non_where_expr(&expr.expr, &sources, tracked, eval_counts) {
+            if !check_non_where_expr(
+                &expr.expr,
+                &sources,
+                cand,
+                tracked,
+                eval_counts,
+                direct_consumers,
+            ) {
                 return None;
             }
         }
@@ -530,10 +724,14 @@ fn analyze_consumer(
     // Walk SELECT projection: count evaluations, inspect any scalar subqueries
     // in SELECT (e.g. `(SELECT count(*) FROM tracked)`), and compute columns
     // forwarded to the next CTE.
+    let has_cte_col_aliases = cte_col_aliases.is_some_and(|cols| !cols.is_empty());
     let mut next_tracked = TrackedCte::default();
     for (pos, item) in select.projection.iter().enumerate() {
         match item {
             SelectItem::Wildcard(_) => {
+                if !is_final && has_cte_col_aliases && any_from_tracked {
+                    return None;
+                }
                 for src in &sources {
                     if let Some(tr) = src.tracked {
                         if is_final {
@@ -559,6 +757,9 @@ fn analyze_consumer(
                     if src.exposed_key == qual
                         && let Some(tr) = src.tracked
                     {
+                        if !is_final && has_cte_col_aliases {
+                            return None;
+                        }
                         if is_final {
                             for &exp_id in tr.expensive_cols.values() {
                                 eval_counts[exp_id] += 1;
@@ -604,7 +805,14 @@ fn analyze_consumer(
                         }
                     }
                 } else {
-                    if !check_non_where_expr(expr, &sources, tracked, eval_counts) {
+                    if !check_non_where_expr(
+                        expr,
+                        &sources,
+                        cand,
+                        tracked,
+                        eval_counts,
+                        direct_consumers,
+                    ) {
                         return None;
                     }
                     // Propagate pass-through taint for expressions derived from
@@ -629,6 +837,7 @@ fn analyze_consumer(
 
 fn parse_consumer_table_factor<'a>(
     factor: &TableFactor,
+    cand: &CandidateCte,
     tracked: &'a HashMap<String, TrackedCte>,
 ) -> Option<ConsumerSource<'a>> {
     match factor {
@@ -637,6 +846,7 @@ fn parse_consumer_table_factor<'a>(
         } if args.is_none() => {
             let key = single_part_pg_key(name)?;
             let tr = tracked.get(&key);
+            let is_direct_cand = key == cand.name_key;
             let exposed_key = alias
                 .as_ref()
                 .map(|a| NativeDialect::Postgres.relation_key(&a.name))
@@ -648,6 +858,7 @@ fn parse_consumer_table_factor<'a>(
             Some(ConsumerSource {
                 exposed_key,
                 tracked: tr,
+                is_direct_cand,
             })
         }
         other => {
@@ -673,8 +884,241 @@ fn parse_consumer_table_factor<'a>(
             Some(ConsumerSource {
                 exposed_key,
                 tracked: None,
+                is_direct_cand: false,
             })
         }
+    }
+}
+
+fn split_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Nested(inner) => split_and_conjuncts(inner, out),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            split_and_conjuncts(left, out);
+            split_and_conjuncts(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn check_inner_join_on_expr(
+    expr: &Expr,
+    sources: &[ConsumerSource<'_>],
+    tracked: &HashMap<String, TrackedCte>,
+    eval_counts: &mut [usize],
+) -> bool {
+    let mut conjuncts = Vec::new();
+    split_and_conjuncts(expr, &mut conjuncts);
+    for conjunct in conjuncts {
+        let is_col_eq = matches!(
+            conjunct,
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } if bare_column_name(left).is_some() && bare_column_name(right).is_some()
+        );
+        if !check_filter_expr(conjunct, sources, tracked, eval_counts, !is_col_eq) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_positive_integer_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_positive_integer_literal(inner),
+        Expr::Value(Value::Number(s, false)) => s.parse::<u64>().ok().is_some_and(|n| n >= 1),
+        _ => false,
+    }
+}
+
+fn limit_and_fetch_are_positive(
+    limit: Option<&Expr>,
+    fetch: Option<&sqlparser::ast::Fetch>,
+) -> bool {
+    if let Some(l) = limit
+        && !is_positive_integer_literal(l)
+    {
+        return false;
+    }
+    if let Some(f) = fetch {
+        // `FETCH FIRST ROW ONLY` has `quantity: None` (implies 1); explicit
+        // quantity must be a positive integer literal.
+        if let Some(q) = &f.quantity
+            && !is_positive_integer_literal(q)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn unwrap_nested(mut expr: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn order_expr_is_aggregate(expr: &Expr, select: &Select) -> bool {
+    // 1. Bare positive ordinal referencing a SELECT item with an aggregate.
+    if let Expr::Value(Value::Number(s, false)) = expr
+        && let Ok(ord) = s.parse::<usize>()
+        && ord >= 1
+        && let Some(item) = select.projection.get(ord - 1)
+    {
+        return match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                expr_has_aggregate(e)
+            }
+            _ => false,
+        };
+    }
+    // 2. Direct aggregate expression in ORDER BY (e.g. `ORDER BY count(*) DESC`).
+    if expr_has_aggregate(expr) {
+        return true;
+    }
+    // 3. Output alias referring to a SELECT item whose expression is an aggregate.
+    if let Expr::Identifier(ident) = unwrap_nested(expr) {
+        let key = pg_col_key(ident);
+        for item in &select.projection {
+            if let SelectItem::ExprWithAlias {
+                expr: item_expr,
+                alias,
+            } = item
+                && pg_col_key(alias) == key
+                && expr_has_aggregate(item_expr)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expr_references_any_column(expr: &Expr) -> bool {
+    struct ColChecker;
+    impl Visitor for ColChecker {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    expr.visit(&mut ColChecker).is_break()
+}
+
+/// Collects column keys of the direct candidate CTE that are unconditionally
+/// evaluated by `expr` in strict (non-short-circuiting) evaluation positions.
+/// Deliberately does NOT descend into `AND`, `OR`, `CASE`, `COALESCE`,
+/// `NULLIF`, `FILTER`, or subqueries.
+fn collect_strict_uncond_cand_cols(
+    expr: &Expr,
+    sources: &[ConsumerSource<'_>],
+    out: &mut HashSet<String>,
+) {
+    match expr {
+        Expr::Nested(inner) => collect_strict_uncond_cand_cols(inner, sources, out),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            if let Some((qual, col)) = bare_column_name(expr) {
+                for src in sources {
+                    if !src.is_direct_cand {
+                        continue;
+                    }
+                    if let Some(q) = qual.as_deref()
+                        && src.exposed_key != q
+                    {
+                        continue;
+                    }
+                    out.insert(col.clone());
+                }
+            }
+        }
+        Expr::BinaryOp { left, op, right }
+            if matches!(
+                op,
+                BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq
+                    | BinaryOperator::Plus
+                    | BinaryOperator::Minus
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::StringConcat
+                    | BinaryOperator::PGRegexMatch
+                    | BinaryOperator::PGRegexIMatch
+                    | BinaryOperator::PGRegexNotMatch
+                    | BinaryOperator::PGRegexNotIMatch
+            ) =>
+        {
+            collect_strict_uncond_cand_cols(left, sources, out);
+            collect_strict_uncond_cand_cols(right, sources, out);
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::Not | UnaryOperator::Plus | UnaryOperator::Minus,
+            expr: inner,
+        }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::Cast { expr: inner, .. } => {
+            collect_strict_uncond_cand_cols(inner, sources, out);
+        }
+        Expr::IsDistinctFrom(l, r) | Expr::IsNotDistinctFrom(l, r) => {
+            collect_strict_uncond_cand_cols(l, sources, out);
+            collect_strict_uncond_cand_cols(r, sources, out);
+        }
+        Expr::Function(func)
+            if func.filter.is_none()
+                && func.over.is_none()
+                && func.name.0.len() == 1
+                && matches!(
+                    func.name.0[0].value.to_lowercase().as_str(),
+                    "length"
+                        | "char_length"
+                        | "character_length"
+                        | "octet_length"
+                        | "lower"
+                        | "upper"
+                        | "btrim"
+                        | "ltrim"
+                        | "rtrim"
+                        | "trim"
+                        | "substr"
+                        | "substring"
+                        | "abs"
+                        | "floor"
+                        | "ceil"
+                        | "ceiling"
+                        | "round"
+                        | "min"
+                        | "max"
+                        | "sum"
+                        | "avg"
+                        | "count"
+                ) =>
+        {
+            if let FunctionArguments::List(list) = &func.args {
+                for arg in &list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg {
+                        collect_strict_uncond_cand_cols(e, sources, out);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -735,21 +1179,32 @@ fn check_filter_expr(
         tracked: &'a HashMap<String, TrackedCte>,
         eval_counts: &'a mut [usize],
         is_where: bool,
+        query_depth: usize,
     }
 
     impl Visitor for FilterVisitor<'_> {
         type Break = ();
 
         fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            let depth = self.query_depth;
+            self.query_depth += 1;
             // Any subquery inside WHERE/ON/HAVING referencing a tracked CTE
             // might benefit from semi-join or correlation pushdown.
-            if query_mentions_any(query, self.tracked) {
+            if depth == 0 && query_mentions_any(query, self.tracked) {
                 return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         }
 
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.query_depth -= 1;
+            ControlFlow::Continue(())
+        }
+
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if self.query_depth > 0 {
+                return ControlFlow::Continue(());
+            }
             if self.is_where {
                 match expr {
                     // Reject `expensive_col = <literal/param>` in WHERE in case
@@ -823,6 +1278,7 @@ fn check_filter_expr(
         tracked,
         eval_counts,
         is_where,
+        query_depth: 0,
     };
     expr.visit(&mut visitor).is_continue()
 }
@@ -835,13 +1291,17 @@ fn check_filter_expr(
 fn check_non_where_expr(
     expr: &Expr,
     sources: &[ConsumerSource<'_>],
+    cand: &CandidateCte,
     tracked: &HashMap<String, TrackedCte>,
     eval_counts: &mut [usize],
+    direct_consumers: &mut usize,
 ) -> bool {
     struct ExprVisitor<'a> {
         sources: &'a [ConsumerSource<'a>],
+        cand: &'a CandidateCte,
         tracked: &'a HashMap<String, TrackedCte>,
         eval_counts: &'a mut [usize],
+        direct_consumers: &'a mut usize,
         query_depth: usize,
     }
 
@@ -863,8 +1323,10 @@ fn check_non_where_expr(
                     None,
                     true,
                     true,
+                    self.cand,
                     self.tracked,
                     self.eval_counts,
+                    self.direct_consumers,
                 )
                 .is_none()
                 {
@@ -909,8 +1371,10 @@ fn check_non_where_expr(
 
     let mut visitor = ExprVisitor {
         sources,
+        cand,
         tracked,
         eval_counts,
+        direct_consumers,
         query_depth: 0,
     };
     expr.visit(&mut visitor).is_continue()
@@ -969,7 +1433,7 @@ fn expr_touches_pass_through(expr: &Expr, sources: &[ConsumerSource<'_>]) -> boo
     expr.visit(&mut checker).is_break()
 }
 
-fn select_has_aggregate(select: &Select) -> bool {
+fn expr_has_aggregate(expr: &Expr) -> bool {
     struct AggChecker {
         query_depth: usize,
     }
@@ -1014,7 +1478,16 @@ fn select_has_aggregate(select: &Select) -> bool {
         }
     }
     let mut checker = AggChecker { query_depth: 0 };
-    select.projection.visit(&mut checker).is_break()
+    expr.visit(&mut checker).is_break()
+}
+
+fn select_has_aggregate(select: &Select) -> bool {
+    select.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            expr_has_aggregate(e)
+        }
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -1155,13 +1628,22 @@ mod tests {
             ) SELECT p.cleaned FROM parsed p JOIN cohort c ON c.order_id = p.order_id WHERE p.cleaned <> ''";
         assert!(!rewrite(inner_join).contains("AS MATERIALIZED"));
 
-        // 7. Grouped LIMIT IS allowed (must read every row before sorting/limiting)
+        // 7. Grouped LIMIT IS allowed when sorted by an aggregate (must read every row before sorting/limiting)
         let grouped_limit = "\
             WITH parsed AS ( \
                 SELECT o.order_id, regexp_replace(o.raw, 'x', 'y') AS cleaned \
                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
-            ) SELECT cleaned, count(*) FROM parsed WHERE cleaned <> '' GROUP BY cleaned ORDER BY 2 DESC LIMIT 15";
+            ) SELECT cleaned, count(*) AS pending_tests FROM parsed WHERE cleaned <> '' GROUP BY cleaned ORDER BY pending_tests DESC LIMIT 15";
         assert!(rewrite(grouped_limit).contains("parsed AS MATERIALIZED ("));
+
+        // 7b. Grouped HAVING with aggregate IS allowed (cannot push below GROUP BY)
+        let grouped_having_agg = "\
+            WITH parsed AS ( \
+                SELECT o.order_id, o.stay_id, regexp_replace(o.raw, 'x', 'y') AS cleaned \
+                FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+            ) SELECT stay_id, min(cleaned), max(cleaned) FROM parsed WHERE cleaned <> '' \
+              GROUP BY stay_id HAVING count(DISTINCT stay_id) >= 20 ORDER BY 1";
+        assert!(rewrite(grouped_having_agg).contains("parsed AS MATERIALIZED ("));
 
         // 8. Outer filter on an expression derived from a pass-through column is left alone
         let derived_pass_through = "\
@@ -1199,5 +1681,90 @@ mod tests {
             out.contains("parsed_orders AS MATERIALIZED ("),
             "self-derived downstream ranking join should still materialize parsed_orders:\n{out}"
         );
+    }
+
+    #[test]
+    fn rejects_fallible_unused_or_guarded_projections_and_pushdown_blocking_shapes() {
+        let must_not_materialize = [
+            // Unused fallible column in candidate CTE
+            "WITH parsed AS ( \
+                 SELECT o.order_id, regexp_replace(o.raw, 'x', 'y') AS cleaned, \
+                        CAST(o.raw AS INTEGER) AS bad_int \
+                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+             ) SELECT cleaned, length(cleaned) FROM parsed",
+            // Downstream WHERE guards a fallible projection
+            "WITH parsed AS ( \
+                 SELECT o.order_id, regexp_like(o.ordered_at, '^[0-9-]+$') AS ok, \
+                        to_timestamp(o.ordered_at, 'YYYY-MM-DD') AS ts \
+                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+             ) SELECT min(ts), max(ts) FROM parsed WHERE ok",
+            // Downstream CASE guards a fallible cast
+            "WITH parsed AS ( \
+                 SELECT o.order_id, regexp_like(o.raw, '^[0-9]+$') AS is_num, \
+                        CAST(o.raw AS INTEGER) AS num_val \
+                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+             ) SELECT is_num, CASE WHEN is_num THEN num_val ELSE 0 END FROM parsed",
+            // Computed non-expensive column filtered in outer WHERE
+            "WITH parsed AS ( \
+                 SELECT o.order_id, lower(o.status) AS status_l, \
+                        regexp_replace(o.raw, 'x', 'y') AS cleaned \
+                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+             ) SELECT cleaned, length(cleaned) FROM parsed WHERE status_l = 'active'",
+            // Aggregate-free HAVING on a pass-through column (pushed into WHERE by PG)
+            "WITH parsed AS ( \
+                 SELECT o.order_id, o.stay_id, regexp_replace(o.raw, 'x', 'y') AS cleaned \
+                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+             ) SELECT stay_id, min(cleaned), max(cleaned) FROM parsed \
+               GROUP BY stay_id HAVING stay_id = 'enc-1'",
+            // Grouped LIMIT ordered by group key (can early-stop on index)
+            "WITH parsed AS ( \
+                 SELECT o.order_id, o.stay_id, regexp_replace(o.raw, 'x', 'y') AS cleaned \
+                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+             ) SELECT stay_id, min(cleaned), max(cleaned) FROM parsed \
+               GROUP BY stay_id ORDER BY stay_id LIMIT 1",
+            // Grouped LIMIT 0
+            "WITH parsed AS ( \
+                 SELECT o.order_id, regexp_replace(o.raw, 'x', 'y') AS cleaned \
+                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+             ) SELECT cleaned, count(*) AS n FROM parsed WHERE cleaned <> '' \
+               GROUP BY cleaned ORDER BY n DESC LIMIT 0",
+            // Downstream INNER JOIN between tracked CTEs with extra selective filter in ON
+            "WITH parsed AS ( \
+                 SELECT o.order_id, o.stay_id, regexp_replace(o.raw, 'x', 'y') AS cleaned \
+                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+             ), \
+             ranked AS (SELECT stay_id, count(*) AS n FROM parsed GROUP BY stay_id) \
+             SELECT p.cleaned, length(p.cleaned) \
+             FROM parsed p JOIN ranked r ON r.stay_id = p.stay_id AND p.stay_id = 'enc-1'",
+            // Mixed tracked LEFT JOIN external INNER JOIN tracked
+            "WITH parsed AS ( \
+                 SELECT o.order_id, o.stay_id, regexp_replace(o.raw, 'x', 'y') AS cleaned \
+                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+             ), \
+             ranked AS (SELECT stay_id, count(*) AS n FROM parsed GROUP BY stay_id) \
+             SELECT p.cleaned, length(p.cleaned) \
+             FROM parsed p LEFT JOIN external_b e ON e.id = p.order_id \
+             JOIN ranked r ON r.stay_id = p.stay_id",
+            // Uncorrelated WHERE subquery same-named column must not inflate eval_counts
+            "WITH parsed AS ( \
+                 SELECT o.order_id, regexp_replace(o.raw, 'x', 'y') AS cleaned \
+                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+             ) SELECT cleaned FROM parsed \
+               WHERE EXISTS (SELECT 1 FROM other_table WHERE cleaned = 'foo')",
+            // Downstream CTE renaming wildcard columns positionally
+            "WITH parsed AS ( \
+                 SELECT o.order_id, o.stay_id, regexp_replace(o.raw, 'x', 'y') AS cleaned \
+                 FROM lab_orders o JOIN stays s ON s.stay_id = o.stay_id \
+             ), \
+             c2(a, b, c) AS (SELECT * FROM parsed) \
+             SELECT c, length(c) FROM c2 WHERE b = 'enc-1'",
+        ];
+        for sql in must_not_materialize {
+            let out = rewrite(sql);
+            assert!(
+                !out.contains("AS MATERIALIZED"),
+                "query must NOT be materialized:\ninput: {sql}\noutput: {out}"
+            );
+        }
     }
 }
