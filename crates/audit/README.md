@@ -47,7 +47,7 @@ tail -f ./audit/audit.ndjson
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `HFS_AUDIT_FILE_PATH` | Yes | Path to the NDJSON audit file (parent dirs created automatically) |
+| `HFS_AUDIT_FILE_PATH` | Yes | Path to the NDJSON audit file (parent dirs created automatically). On Unix the file is created `0600` and missing parent directories `0700`; existing ones keep their mode, so a log shipper that reads the file as another user needs the file or directory pre-created with the mode it wants. |
 
 ### `DatabaseSink` — FHIR storage backend (`HFS_AUDIT_BACKEND=database`)
 
@@ -404,9 +404,20 @@ An event is lost only when a policy or a failure says so, and each loss is count
 
 | Series | Labels | Meaning |
 |--------|--------|---------|
-| `audit_events_dropped_total` | `sink`, `reason` | Events never persisted. `reason`: `queue_full` (`drop` policy), `queue_closed`, `serialize_failed`, `write_failed` (non-transient error), `retries_exhausted` |
+| `audit_events_dropped_total` | `sink`, `reason` | Events never persisted. `reason`: `queue_full` (`drop` policy), `queue_closed`, `writer_panicked` (the sink panicked while writing a batch; the writer continues), `serialize_failed`, `write_failed` (non-transient error), `retries_exhausted` |
 | `audit_write_retries_total` | `sink` | Transient database write failures that were retried |
 | `audit_queue_depth` | `sink` | Events accepted and not yet written |
+| `audit_events_truncated_total` | `stage` | Truncations applied by the size bounds below. `stage`: `builder` (one value capped) or the sink name (a whole event reduced). A truncated event is still written |
+
+### Event Size Bounds
+
+One event cannot grow with the request that caused it:
+
+- `AuditEventBuilder` caps `outcome_desc` and every `detail` name and value at 4 KiB. A longer value is cut and ends in `...[truncated]`.
+- The file, database and CloudWatch sinks bound the serialized event at 64 KiB before writing. A larger event is not dropped: it is reduced (free-form entity fields are removed and the references that say who did what are capped at 4 KiB each; if that is not enough, everything but the event header and the first agent's identity) and carries an entity detail of type `truncated` stating its original size.
+- The CloudWatch sink sends a batch in one `PutLogEvents` call. If the service refuses the call, the events are sent again one call each, so an event the service will not take costs only itself. A call that never reached the service is not retried.
+
+The bounds are constants in `limits.rs` (`MAX_VALUE_BYTES`, `MAX_EVENT_BYTES`), not configuration.
 
 ### Built-In Exclusions
 

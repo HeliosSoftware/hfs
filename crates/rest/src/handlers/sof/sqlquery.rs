@@ -213,7 +213,8 @@ where
     super::graph::check_max_nodes(&plan, max_vds)?;
 
     // Every leaf ViewDefinition in the plan reads the resource type it names,
-    // and every terminology dependency its kind.
+    // and every terminology dependency its kind. A `patient` or `group`
+    // filter reads Patient and Group as well (#3482).
     super::authz::authorize_reads(
         &state,
         tenant.context(),
@@ -221,7 +222,11 @@ where
         "$sql-run",
         super::authz::AuditedSubject::from(&subject),
         &plan.dependencies,
-        super::authz::plan_resource_types(&plan),
+        super::authz::plan_resource_types(&plan).chain(
+            super::authz::compartment_filter_types(&filters.patient, &filters.group)
+                .iter()
+                .copied(),
+        ),
     )
     .await?;
 

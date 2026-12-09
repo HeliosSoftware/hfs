@@ -35,7 +35,7 @@ fn parse_time(value: &str) -> DateTime<Utc> {
 impl SecondarySyncFailureLedger for SqliteBackend {
     async fn record_sync_failure(&self, report: &SyncFailureReport) -> StorageResult<bool> {
         let report = report.clone();
-        self.run_blocking(move |conn| {
+        self.run_blocking_to_completion(move |conn| {
             // Timestamps are fixed-width RFC 3339 (UTC, microseconds), so
             // they sort as text.
             let failed_at = report
@@ -75,7 +75,7 @@ impl SecondarySyncFailureLedger for SqliteBackend {
 
     async fn clear_sync_failure(&self, key: &SyncFailureKey) -> StorageResult<bool> {
         let key = key.clone();
-        self.run_blocking(move |conn| {
+        self.run_blocking_to_completion(move |conn| {
             let removed = conn
                 .execute(
                     "DELETE FROM secondary_sync_failures
