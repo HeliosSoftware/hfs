@@ -1235,10 +1235,7 @@ impl PostgresBackend {
             .runtime(Runtime::Tokio1)
             .build()
             .map_err(|e| {
-                crate::error::StorageError::Backend(BackendError::ConnectionFailed {
-                    backend_name: "postgres".to_string(),
-                    message: e.to_string(),
-                })
+                crate::error::StorageError::Backend(crate::error::connection_failed("postgres", &e))
             })?;
 
         Ok(pool)
@@ -2098,10 +2095,7 @@ impl Backend for PostgresBackend {
         client
             .query_one("SELECT 1", &[])
             .await
-            .map_err(|e| BackendError::Unavailable {
-                backend_name: "postgres".to_string(),
-                message: format!("Health check failed: {}", e),
-            })?;
+            .map_err(|e| crate::error::health_check_unavailable("postgres", &e))?;
         Ok(())
     }
 

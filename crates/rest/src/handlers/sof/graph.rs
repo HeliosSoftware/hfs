@@ -66,7 +66,7 @@ use helios_sof::sqlquery::{
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
-use super::references::{canonical_matches, resolve_resource_canonical_or_relative};
+use super::references::{StoredArtifact, canonical_matches, resolve_stored_artifact};
 use super::sqlquery::{sqlquery_err_to_rest, validate_select_only};
 use super::subject::{SubjectKind, classify_subject};
 use crate::error::RestError;
@@ -149,12 +149,35 @@ pub(crate) enum PlanNode {
     },
 }
 
+/// Where the definition of a ViewDefinition or Library dependency came from.
+/// An audit event records it (see [`super::authz::authorize_reads`]), so a
+/// reader can tell a run whose definitions were all stored from one the
+/// request partly supplied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DependencyOrigin {
+    /// Read from storage.
+    Stored {
+        /// The version read, as `{type}/{id}/_history/{versionId}`; `None`
+        /// when the backend reported no version.
+        version: Option<String>,
+    },
+    /// Taken from the request's inline `context`, which storage had nothing
+    /// for.
+    Context {
+        /// `sha256:` and the hex SHA-256 of the entry as compact JSON.
+        digest: String,
+    },
+}
+
 /// The output of Phase 1: a topologically-ordered (leaves first) dependency
 /// graph, ready for Phase 2 execution.
 #[derive(Debug, Clone)]
 pub(crate) struct GraphPlan {
     /// Every dependency node, in materialization order.
     pub nodes: Vec<PlanNode>,
+    /// The origin of each ViewDefinition and Library the walk fetched, in
+    /// fetch order. A terminology dependency has none.
+    pub dependencies: Vec<DependencyOrigin>,
     /// The subject's own `depends-on` edges, resolved the same way as any
     /// interior node's.
     pub subject_edges: Vec<Edge>,
@@ -213,11 +236,11 @@ pub(crate) struct SubjectNode<'a> {
 /// in-memory map for this module's own dry unit tests.
 #[async_trait]
 pub(crate) trait ArtifactFetcher: Send + Sync {
-    /// Resolves `url`. `Err(RestError::NotFound { .. })` means nothing at
-    /// that URL matches; any other `Err` is an infrastructure fault that
-    /// aborts resolution immediately rather than being aggregated with
-    /// structural errors.
-    async fn fetch(&self, url: &str) -> Result<Value, RestError>;
+    /// Resolves `url` to the stored artifact and the version read.
+    /// `Err(RestError::NotFound { .. })` means nothing at that URL matches;
+    /// any other `Err` is an infrastructure fault that aborts resolution
+    /// immediately rather than being aggregated with structural errors.
+    async fn fetch(&self, url: &str) -> Result<StoredArtifact, RestError>;
 
     /// Resolves `url` as a terminology dependency (a `ValueSet` or
     /// `ConceptMap`, #1824) once [`Self::fetch`] and the inline `context`
@@ -275,14 +298,11 @@ impl<S> ArtifactFetcher for StorageArtifactFetcher<'_, S>
 where
     S: SearchProvider + Send + Sync + 'static,
 {
-    async fn fetch(&self, url: &str) -> Result<Value, RestError> {
-        match resolve_resource_canonical_or_relative(self.state, self.tenant, "ViewDefinition", url)
-            .await
-        {
+    async fn fetch(&self, url: &str) -> Result<StoredArtifact, RestError> {
+        match resolve_stored_artifact(self.state, self.tenant, "ViewDefinition", url).await {
             Ok(v) => Ok(v),
             Err(RestError::NotFound { .. }) => {
-                resolve_resource_canonical_or_relative(self.state, self.tenant, "Library", url)
-                    .await
+                resolve_stored_artifact(self.state, self.tenant, "Library", url).await
             }
             Err(other) => Err(other),
         }
@@ -304,18 +324,26 @@ where
 /// fill gaps the server cannot resolve, not to override what it already has,
 /// so a `context` entry whose URL the server also resolves is silently
 /// ignored — there is nowhere to surface a warning in a streamed response.
-/// Returns `Err(RestError::NotFound)` when neither source has a match.
+/// Returns `Err(RestError::NotFound)` when neither source has a match, and
+/// otherwise the artifact with which of the two it came from.
 async fn fetch_dependency(
     fetcher: &dyn ArtifactFetcher,
     inline: &[Value],
     url: &str,
-) -> Result<Value, RestError> {
+) -> Result<(Value, DependencyOrigin), RestError> {
     match fetcher.fetch(url).await {
-        Ok(v) => Ok(v),
+        Ok(stored) => {
+            let version =
+                super::authz::stored_version(&stored.content, stored.version_id.as_deref());
+            Ok((stored.content, DependencyOrigin::Stored { version }))
+        }
         Err(RestError::NotFound { .. }) => inline
             .iter()
             .find(|artifact| canonical_matches(artifact, url))
-            .cloned()
+            .map(|artifact| {
+                let digest = super::authz::definition_digest(artifact);
+                (artifact.clone(), DependencyOrigin::Context { digest })
+            })
             .ok_or_else(|| RestError::NotFound {
                 resource_type: "ViewDefinition or Library".to_string(),
                 id: url.to_string(),
@@ -448,6 +476,7 @@ pub(crate) async fn build_plan(
     }];
 
     let mut nodes: Vec<PlanNode> = Vec::new();
+    let mut dependencies: Vec<DependencyOrigin> = Vec::new();
     let mut finished: HashMap<String, String> = HashMap::new();
     let mut failed: HashSet<String> = HashSet::new();
     let mut label_registry: HashMap<String, String> = HashMap::new();
@@ -549,7 +578,10 @@ pub(crate) async fn build_plan(
         }
 
         let artifact = match fetch_dependency(fetcher, inline, &dep.url).await {
-            Ok(v) => v,
+            Ok((artifact, origin)) => {
+                dependencies.push(origin);
+                artifact
+            }
             Err(RestError::NotFound { .. }) => {
                 // Not a ViewDefinition or Library: a ValueSet or ConceptMap
                 // is a terminology leaf (#1824).
@@ -713,6 +745,7 @@ pub(crate) async fn build_plan(
     }
     Ok(GraphPlan {
         nodes,
+        dependencies,
         subject_edges,
     })
 }
@@ -1579,10 +1612,18 @@ mod tests {
 
     #[async_trait]
     impl ArtifactFetcher for MapFetcher {
-        async fn fetch(&self, url: &str) -> Result<Value, RestError> {
-            self.0.get(url).cloned().ok_or_else(|| RestError::NotFound {
-                resource_type: "ViewDefinition or Library".to_string(),
-                id: url.to_string(),
+        async fn fetch(&self, url: &str) -> Result<StoredArtifact, RestError> {
+            let content = self
+                .0
+                .get(url)
+                .cloned()
+                .ok_or_else(|| RestError::NotFound {
+                    resource_type: "ViewDefinition or Library".to_string(),
+                    id: url.to_string(),
+                })?;
+            Ok(StoredArtifact {
+                content,
+                version_id: Some("1".to_string()),
             })
         }
     }
@@ -1609,7 +1650,7 @@ mod tests {
 
     #[async_trait]
     impl ArtifactFetcher for CountingFetcher {
-        async fn fetch(&self, url: &str) -> Result<Value, RestError> {
+        async fn fetch(&self, url: &str) -> Result<StoredArtifact, RestError> {
             self.fetched
                 .lock()
                 .expect("fetch log lock")
@@ -1628,6 +1669,7 @@ mod tests {
                     view: view_definition(&format!("http://example.org/p/{i}")),
                 })
                 .collect(),
+            dependencies: Vec::new(),
             subject_edges: Vec::new(),
         };
         match check_max_nodes(&plan, max).unwrap_err() {
@@ -1954,6 +1996,44 @@ mod tests {
             .await
             .expect("inline artifact should resolve when the fetcher has nothing at that url");
         assert_eq!(plan.node_count(), 1);
+        assert_eq!(
+            plan.dependencies,
+            [DependencyOrigin::Context {
+                digest: super::super::authz::definition_digest(&inline[0])
+            }]
+        );
+    }
+
+    /// The plan says where each definition came from (#3497): the version
+    /// read for a stored one, a digest for one only `context` supplied, and
+    /// one entry for a dependency two consumers share.
+    #[tokio::test]
+    async fn the_plan_records_where_each_dependency_came_from() {
+        let stored_url = "http://example.org/stored-leaf";
+        let context_url = "http://example.org/context-leaf";
+        let mut stored = view_definition(stored_url);
+        stored["id"] = json!("stored-leaf");
+        let fetcher = MapFetcher(HashMap::from([(stored_url.to_string(), stored)]));
+        let inline = vec![view_definition(context_url)];
+        let deps = vec![
+            depends_on("a", stored_url),
+            depends_on("b", context_url),
+            depends_on("c", stored_url),
+        ];
+        let plan = build_plan(&fetcher, &inline, subject_node(&deps))
+            .await
+            .expect("both dependencies resolve");
+        assert_eq!(
+            plan.dependencies,
+            [
+                DependencyOrigin::Stored {
+                    version: Some("ViewDefinition/stored-leaf/_history/1".to_string())
+                },
+                DependencyOrigin::Context {
+                    digest: super::super::authz::definition_digest(&inline[0])
+                },
+            ]
+        );
     }
 
     /// Design #568: `context` fills gaps the server cannot resolve; it never
@@ -2332,6 +2412,7 @@ mod tests {
                 internal_name: "__sof_node_0".to_string(),
                 view: named_view_definition("observation_flat"),
             }],
+            dependencies: Vec::new(),
             subject_edges: label_edges,
         }
     }
@@ -2393,6 +2474,7 @@ mod tests {
                     name: "pairs".to_string(),
                 },
             ],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("pairs_t", "__sof_node_1")],
         };
         let counted = AtomicUsize::new(0);
@@ -2454,7 +2536,7 @@ mod tests {
 
     #[async_trait]
     impl ArtifactFetcher for TerminologyFetcher {
-        async fn fetch(&self, url: &str) -> Result<Value, RestError> {
+        async fn fetch(&self, url: &str) -> Result<StoredArtifact, RestError> {
             self.artifacts.fetch(url).await
         }
 
@@ -2539,6 +2621,7 @@ mod tests {
                 relation: value_set_relation(&["a", "b", "c"]),
                 name: "http://example.org/vs".to_string(),
             }],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("vs", "__sof_node_0")],
         };
         let err = run_plan(0, limits(2, 100), &plan, "SELECT * FROM vs")
@@ -2810,6 +2893,7 @@ mod tests {
                 internal_name: "__sof_node_0".to_string(),
                 view: typed_observation_view(),
             }],
+            dependencies: Vec::new(),
             subject_edges,
         };
         execute_plan(
@@ -3016,6 +3100,7 @@ mod tests {
                     name: "pairs".to_string(),
                 },
             ],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("pairs_t", "__sof_node_1")],
         };
         let err = run_plan(3, limits(5, 1000), &plan, "SELECT * FROM pairs_t")
@@ -3070,6 +3155,7 @@ mod tests {
                     name: "mixed".to_string(),
                 },
             ],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("mixed_t", "__sof_node_1")],
         };
         let (result, _) = run_plan(
@@ -3296,6 +3382,7 @@ mod tests {
                 internal_name: "__sof_node_0".to_string(),
                 view: wide_view("wide", &["id", "gender", "birth", "city"]),
             }],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("p", "__sof_node_0")],
         }
     }
@@ -3346,6 +3433,7 @@ mod tests {
                     name: "mid".to_string(),
                 },
             ],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("mid", "__sof_node_1")],
         };
         let (result, _, seen) = run_recorded(
@@ -3371,6 +3459,7 @@ mod tests {
                 internal_name: "__sof_node_0".to_string(),
                 view,
             }],
+            dependencies: Vec::new(),
             subject_edges: vec![edge("p", "__sof_node_0")],
         };
         let runner: Arc<dyn SofRunner> = Arc::new(RecordingRunner::default());

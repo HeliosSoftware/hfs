@@ -1082,10 +1082,9 @@ function trendPanel(el, key, title, unit, T = trendOf(), byVersion = false){
                      : marker(x, y, s.leg, r-1);
     let m = (t.markers||{})[key]||"";
     if(bad(t) && !m.includes("‡")) m += "‡";
-    const der = (t.source==="comparison.md"||t.rounded) ? "\nderived from comparison.md (rounded)" : "";
     const dfr = modeSeries && t.index_inline === false && isEs(s.leg) ? "\ndeferred indexing (before #2248)" : "";
     const who = one ? "" : sname(s)+" · ", sha = s.br && t.sha ? " · "+String(t.sha).slice(0,9) : "";
-    b += `<g${tipAttr(`${who}${t.run} · ${fdate(t.date)}\n${t.branch||(s.br?s.name:"")}${sha}\n${thr(s.v[i])} ${unit}${markTip(m)}${der}${dfr}`)}>${shape}</g>`;
+    b += `<g${tipAttr(`${who}${t.run} · ${fdate(t.date)}\n${t.branch||(s.br?s.name:"")}${sha}\n${thr(s.v[i])} ${unit}${markTip(m)}${dfr}`)}>${shape}</g>`;
     // value labels: a single series only (several: values in the tooltip); small panels label the current run, the
     // dialog every point up to 20 runs. The † ‡ marks stay painted on their point even without a label.
     if(one && (cur || (big && N<=20))) b += txt(x, y-10, thr(s.v[i])+(m?" "+m:""), {anchor:"middle", size:11, fill:"var(--ink)", weight:cur?600:400});
@@ -1125,12 +1124,9 @@ function renderTrend(){
   const AT = [...new Map([].concat(...S.map(s=>s.T)).map(t=>[String(t.run), t])).values()], nR = AT.length;
   $("trendTitle").textContent = "Trend of "+who+" ("+nR+" run"+(nR===1?"":"s")+")";
   $("trend").dataset.built = ""; $("trendCtx").dataset.built = "";
-  const nEarlier = AT.filter(t => String(t.run)!==String(D.run)).length;
-  const nDer = AT.filter(t => t.source==="comparison.md").length;
-  const derNote = nDer ? nDer+" of the "+nEarlier+" earlier run"+(nEarlier===1?"":"s")+" shown "+(nDer===1?"is":"are")+" derived from comparison.md: values are rounded; ES ingest and indexing values before #2248 measure deferred indexing. No line joins ingest or indexing points of different indexing modes, nor a failed or cancelled rebuild; a dotted line skips runs without a value." : "";
-  $("trendNote").textContent = (nR < 2
+  $("trendNote").textContent = nR < 2
     ? "Only "+nR+" data point"+(nR===1?"":"s")+" for "+(many?"the selected legs":"this leg")+" ("+(D.history_runs||0)+" earlier run"+(D.history_runs===1?"":"s")+" found): a trend needs at least 2 runs, so the charts below show what exists without drawing a line."
-    : "") + (derNote ? (nR < 2 ? " " : "") + derNote : "");
+    : "";
   const lg = $("trendLeg");
   lg.style.display = S.length>1 ? "" : "none";
   lg.innerHTML = S.length>1 ? trendLegendHtml(S) : "";
@@ -1144,7 +1140,6 @@ function renderTrend(){
       if(D.ref && t.branch!==D.ref) notes.push("* different branch than this run");
       if(!t.suites.import) notes.push("no import");
       if(!t.suites.search) notes.push("no search");
-      if(t.source==="comparison.md"||t.rounded) notes.push("derived from comparison.md (rounded values)");
       if(t.bulk && t.index_inline === false && isEs(sel.trend[0]) && !(t.notes||[]).some(x => /before #2248/.test(x))) notes.push("deferred indexing (before #2248)");
       if(HOSTCH.some(c => hostBefore(t.date, c))) notes.push("older Docker host");
       if(t.partial_run) notes.push("run failed: some legs missing");

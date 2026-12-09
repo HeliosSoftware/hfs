@@ -26,7 +26,7 @@ All kick-offs require `Prefer: respond-async`. The default response is `202 Acce
 |---|---|---|
 | `HFS_BULK_EXPORT_ENABLED` | `true` | Master switch; false returns `501` for all export endpoints |
 | `HFS_BULK_EXPORT_OUTPUT_BACKEND` | `local-fs` | Output store: `local-fs` or `s3` |
-| `HFS_BULK_EXPORT_OUTPUT_DIR` | `${HFS_DATA_DIR}/exports` | Local filesystem output root |
+| `HFS_BULK_EXPORT_OUTPUT_DIR` | `${HFS_DATA_DIR}/exports` | Local filesystem output root. With the s3 output backend, holds `export-s3-scratch` (unuploaded parts; emptied at startup, removed on graceful shutdown, one per running instance) |
 | `HFS_BULK_EXPORT_S3_BUCKET` | none | S3 bucket, required when output backend is s3 |
 | `HFS_BULK_EXPORT_S3_ENDPOINT` | AWS | S3-compatible endpoint URL, such as MinIO |
 | `HFS_BULK_EXPORT_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing for S3-compatible providers; forced on when `HFS_BULK_EXPORT_S3_ENDPOINT` is set |
@@ -36,6 +36,7 @@ All kick-offs require `Prefer: respond-async`. The default response is `202 Acce
 | `HFS_BULK_EXPORT_WORKER_CONCURRENCY` | `2` | In-process worker pool size |
 | `HFS_BULK_EXPORT_DISABLE_LOCAL_WORKER` | `false` | Disable in-pod workers for separate exporter deployments |
 | `HFS_BULK_EXPORT_MAX_CONCURRENT_PER_TENANT` | `4` | Per-tenant active job cap; kick-off returns `429` if exceeded |
+| `HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS` | `16` | Server-wide active-job cap, counted across all tenants, for kick-offs without an authenticated principal; kick-off returns `429` if exceeded |
 | `HFS_BULK_EXPORT_MAX_ATTEMPTS` | `3` | Claims allowed per job; a job reclaimed past this is failed as abandoned. A run that meets a transient storage failure spends one too (see Behavior Notes) |
 | `HFS_BULK_EXPORT_BATCH_SIZE` | `1000` | Resources per `fetch_export_batch` |
 | `HFS_BULK_EXPORT_LEASE_DURATION` | `60` | Initial lease length in seconds; must exceed heartbeat interval |
@@ -47,6 +48,8 @@ All kick-offs require `Prefer: respond-async`. The default response is `202 Acce
 Job-state storage reuses the same backend and connection pool that holds FHIR resources. SQLite deployments share `./data/hfs.db`. PostgreSQL deployments share `HFS_DATABASE_URL`. There is no separate job-store configuration.
 
 Bulk export is currently available on `sqlite`, `postgres`, `sqlite-elasticsearch`, `postgres-elasticsearch`, `mongodb`, and `s3-elasticsearch` — the last two through a SQLite sidecar job store. The composite `mongo-elasticsearch` and standalone `s3` return `501` until job-state implementations exist there.
+
+The sidecar is `bulk_export.db` in `HFS_BULK_EXPORT_OUTPUT_DIR`, else in `HFS_DATA_DIR`, else in `./data/exports`, so job state survives a restart. On Unix the file is created `0600`, and an existing one is tightened to `0600` at startup. It is never placed in the temp directory; `hfs-bulk-export-*.db*` files left there by older versions can be deleted.
 
 ## Single-instance Recipe
 
