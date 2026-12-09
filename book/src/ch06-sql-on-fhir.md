@@ -161,7 +161,8 @@ Security model (default-deny):
 - Hostnames are resolved and validated before connecting, and the HTTP client is
   pinned to the validated addresses (this defeats DNS rebinding). By default a name
   that resolves to a private, loopback, link-local, or otherwise non-public address
-  is **blocked**.
+  is **blocked**. An IPv6 address that carries an IPv4 address (IPv4-mapped,
+  IPv4-compatible, NAT64, 6to4, Teredo) is judged by that IPv4 address.
 - **Internal servers and load balancers** (e.g. Traefik) addressed by hostname are
   supported via `SOF_RESOLVE_ALLOW_PRIVATE_ADDRESSES=true` /
   `--resolve-allow-private-addresses`, which permits allowlisted hosts to resolve
