@@ -1066,7 +1066,8 @@ pub(super) async fn load_group_documents(
             }
         }
         None => {
-            let result = query_group_documents(&***guard.client(), &sql, tenant_id, group_refs).await;
+            let result =
+                query_group_documents(&***guard.client(), &sql, tenant_id, group_refs).await;
             match result {
                 Ok(groups) => {
                     guard.disarm();
@@ -1107,7 +1108,11 @@ async fn query_group_documents<C: GenericClient>(
             Ok(None) => continue,
             Err(e) => {
                 return Err((
-                    pg_statement_error(&format!("group lookup failed for {r}"), &e, pg_error_text(&e)),
+                    pg_statement_error(
+                        &format!("group lookup failed for {r}"),
+                        &e,
+                        pg_error_text(&e),
+                    ),
                     is_settled_db_error(&e),
                 ));
             }
@@ -1346,13 +1351,14 @@ async fn stream_pg_rows_prefiltered_inner(
         let rem_ms = u64::try_from(remaining.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
+        let timeout_sql = format!("SET LOCAL statement_timeout = {rem_ms}");
         let refresh = tokio::select! {
             biased;
             _ = batcher.closed() => {
                 drop(pg_tx);
                 return Ok(());
             }
-            r = pg_tx.batch_execute(&format!("SET LOCAL statement_timeout = {rem_ms}")) => r,
+            r = pg_tx.batch_execute(&timeout_sql) => r,
         };
         if let Err(e) = refresh {
             if is_settled_db_error(&e) && rollback_settled(pg_tx).await {
@@ -2209,13 +2215,14 @@ async fn stream_pg_batches_prefiltered_inner(
         let rem_ms = u64::try_from(remaining.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
+        let timeout_sql = format!("SET LOCAL statement_timeout = {rem_ms}");
         let refresh = tokio::select! {
             biased;
             _ = tx.closed() => {
                 drop(pg_tx);
                 return Ok(());
             }
-            r = pg_tx.batch_execute(&format!("SET LOCAL statement_timeout = {rem_ms}")) => r,
+            r = pg_tx.batch_execute(&timeout_sql) => r,
         };
         if let Err(e) = refresh {
             if is_settled_db_error(&e) && rollback_settled(pg_tx).await {
