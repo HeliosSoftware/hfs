@@ -434,8 +434,9 @@ them, and exposes results through a status manifest.
   is throttled with `429` plus a `Retry-After` pointing at the end of the rate window
   (`HFS_BULK_SUBMIT_POLL_RATE_LIMIT` / `_POLL_RATE_WINDOW`). Buckets are per client
   (principal, else peer address, an IPv6 peer by its /64 network per
-  `HFS_RATE_LIMIT_IPV6_PREFIX`; behind a reverse proxy listed in
-  `HFS_TRUSTED_PROXIES`, the client address it reports in `X-Forwarded-For`)
+  `HFS_RATE_LIMIT_IPV6_PREFIX` and, at `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` (16) times
+  the limit, by its /48 per `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX`; behind a reverse proxy
+  listed in `HFS_TRUSTED_PROXIES`, the client address it reports in `X-Forwarded-For`)
   per poll token. A poll that answers `404` (a token
   that resolves to nothing, or to a submission the client may not see) also spends
   one of the client's `HFS_BULK_SUBMIT_POLL_RATE_LIMIT` misses per window, shared by
