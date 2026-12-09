@@ -923,16 +923,33 @@ pub struct RemoteTerminologyProvider {
     client: reqwest::Client,
     /// `(valueSet, coded-token)` → validity, cached for [`CACHE_TTL`].
     cache: DashMap<String, (bool, Instant)>,
+    /// Largest 2xx response body read, in decoded bytes.
+    max_response_bytes: u64,
 }
 
 /// How long `$validate-code` verdicts are cached.
 const CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Largest `$validate-code` response body read, in bytes after decompression.
+/// The answer is a small `Parameters` resource.
+const VALIDATE_CODE_MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+/// The `$validate-code` response limit under a terminology response limit of
+/// `configured` bytes (`HFS_TERMINOLOGY_MAX_RESPONSE_BYTES`): the smaller of
+/// the two.
+fn validate_code_response_limit(configured: u64) -> u64 {
+    configured.min(VALIDATE_CODE_MAX_RESPONSE_BYTES)
+}
 
 impl RemoteTerminologyProvider {
     /// `base_url` is the terminology server root (e.g. `http://hts:8090`).
     ///
     /// A redirect is followed only within the origin of the request (same
     /// scheme, host and port); any other 3xx fails the call with that status.
+    ///
+    /// A 2xx response body larger than 1 MiB, or than
+    /// `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is smaller, fails the
+    /// check instead of being read.
     pub fn new(base_url: String, timeout: Duration) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -942,6 +959,9 @@ impl RemoteTerminologyProvider {
                 .build()
                 .expect("reqwest client builds"),
             cache: DashMap::new(),
+            max_response_bytes: validate_code_response_limit(
+                crate::terminology::max_response_bytes(),
+            ),
         }
     }
 
@@ -1000,12 +1020,25 @@ impl TerminologyProvider for RemoteTerminologyProvider {
                 response.status()
             )));
         }
-        let body: Value = response.json().await.map_err(|e| {
-            TerminologyError(format!(
-                "invalid $validate-code response: {}",
-                redact_urls_in(&e.to_string())
-            ))
-        })?;
+        let body = crate::terminology::read_json(response, self.max_response_bytes)
+            .await
+            .map_err(|e| match e {
+                crate::terminology::TerminologyError::ResponseTooLarge { limit } => {
+                    TerminologyError(format!(
+                        "$validate-code response from {} is larger than the {limit}-byte limit",
+                        redact_url(&url)
+                    ))
+                }
+                crate::terminology::TerminologyError::Network(detail)
+                | crate::terminology::TerminologyError::Parse(detail) => TerminologyError(format!(
+                    "invalid $validate-code response: {}",
+                    redact_urls_in(&detail)
+                )),
+                other => TerminologyError(format!(
+                    "invalid $validate-code response: {}",
+                    redact_urls_in(&other.to_string())
+                )),
+            })?;
         let verdict = body
             .get("parameter")
             .and_then(Value::as_array)
@@ -1269,6 +1302,130 @@ mod remote_terminology_redaction_tests {
         assert_eq!(other.received_requests().await.unwrap().len(), 0);
         // The refusal is not cached as a verdict.
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod remote_terminology_response_limit_tests {
+    use super::*;
+
+    const VALUE_SET: &str = "http://hl7.org/fhir/ValueSet/administrative-gender";
+
+    fn male() -> CodedValue {
+        CodedValue::Code("male".to_string())
+    }
+
+    #[test]
+    fn the_limit_never_exceeds_the_configured_terminology_limit() {
+        assert_eq!(
+            validate_code_response_limit(64 * 1024 * 1024),
+            VALIDATE_CODE_MAX_RESPONSE_BYTES
+        );
+        assert_eq!(
+            validate_code_response_limit(u64::MAX),
+            VALIDATE_CODE_MAX_RESPONSE_BYTES
+        );
+        assert_eq!(validate_code_response_limit(4096), 4096);
+    }
+
+    #[tokio::test]
+    async fn a_body_declared_above_the_limit_fails_the_check() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let answer = json!({
+            "resourceType": "Parameters",
+            "parameter": [{"name": "result", "valueBoolean": true}]
+        });
+        let length = serde_json::to_vec(&answer).unwrap().len() as u64;
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+
+        let mut provider = RemoteTerminologyProvider::new(server.uri(), Duration::from_secs(5));
+        assert!(provider.max_response_bytes <= VALIDATE_CODE_MAX_RESPONSE_BYTES);
+
+        provider.max_response_bytes = length - 1;
+        let err = provider
+            .validate_code(VALUE_SET, &male())
+            .await
+            .expect_err("the body is above the limit");
+        assert!(
+            err.0
+                .contains(&format!("larger than the {}-byte limit", length - 1)),
+            "{}",
+            err.0
+        );
+        assert!(err.0.contains("$validate-code"), "{}", err.0);
+
+        provider.max_response_bytes = length;
+        assert!(provider.validate_code(VALUE_SET, &male()).await.unwrap());
+    }
+
+    /// Serves one connection: answers `200` with a chunked body, without a
+    /// `Content-Length`, of up to `total` bytes of JSON whitespace. The handle
+    /// yields how many body bytes were written before the peer closed the
+    /// connection.
+    async fn chunked_body_server(total: usize) -> (String, tokio::task::JoinHandle<usize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/fhir+json\r\n\
+                        Transfer-Encoding: chunked\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+
+            const CHUNK: usize = 16 * 1024;
+            let mut frame = format!("{CHUNK:x}\r\n").into_bytes();
+            frame.resize(frame.len() + CHUNK, b' ');
+            frame.extend_from_slice(b"\r\n");
+            let mut sent = 0;
+            while sent < total {
+                if socket.write_all(&frame).await.is_err() {
+                    return sent;
+                }
+                sent += CHUNK;
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+            sent
+        });
+        (uri, handle)
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_is_dropped_once_it_passes_the_limit() {
+        const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+        let (uri, served) = chunked_body_server(STREAMED_BODY_BYTES).await;
+        let provider = RemoteTerminologyProvider::new(uri, Duration::from_secs(30));
+        let limit = provider.max_response_bytes;
+        assert!(limit <= VALIDATE_CODE_MAX_RESPONSE_BYTES);
+
+        let err = provider
+            .validate_code(VALUE_SET, &male())
+            .await
+            .expect_err("the body is above the limit");
+
+        assert!(
+            err.0
+                .contains(&format!("larger than the {limit}-byte limit")),
+            "{}",
+            err.0
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
     }
 }
 
