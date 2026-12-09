@@ -5506,14 +5506,94 @@ const SECOND_CHUNK: usize = 40;
 /// The code every Observation of a [`two_chunk_bundle`] carries.
 const TWO_CHUNK_CODE: &str = "two-chunk-code";
 
-/// The tests of a [`two_chunk_bundle`] take turns. Each Bundle is 5,040 entries,
-/// a transaction of some tens of MB on a test mongod whose WiredTiger cache is
-/// 0.25 GB, and each test has a backend of its own, so nothing else keeps them
-/// from running together: four at once roll each other back for cache pressure
-/// ("rolled back for eviction") and a Bundle that holds the whole admission room
-/// is not replayed for it (#1895), so it fails as a lone eviction. Alone, a
-/// Bundle commits (measured: about 14-24 s in a debug build).
+/// The tests of a [`two_chunk_bundle`] take turns on a dedicated 1 GB replica
+/// set ([`two_chunk_mongod_url`]). Each Bundle is 5,040 entries (~25+ MB of
+/// dirty WiredTiger updates across `resources`, `resource_history`, indexes,
+/// two ledger documents and the oplog). On the harness's shared 0.25 GB
+/// WiredTiger cache, concurrent activity from the rest of the suite pushed
+/// these transactions past WiredTiger's eviction triggers (`WriteConflict` 112
+/// `"Cache capacity has overflown"` / `"Transaction has the oldest pinned
+/// transaction ID"`), ending a lone backend's Bundle without replay (#1895).
+/// Isolating them onto one dedicated 1 GB server (matching
+/// `bundle_create_chunks::own_mongod`, #2377) keeps both these tests and the
+/// shared 0.25 GB server free of cross-test cache pressure; `TWO_CHUNK_TURN`
+/// serialises the four tests' transactions and failpoints on that server.
+const TWO_CHUNK_WT_CACHE_GB: &str = "1";
+
+struct TwoChunkMongod {
+    url: String,
+    /// Kept alive for the binary; removed at process exit by `container_cleanup`.
+    _container: testcontainers::ContainerAsync<testcontainers_modules::mongo::Mongo>,
+}
+
+static TWO_CHUNK_MONGOD: tokio::sync::OnceCell<Option<TwoChunkMongod>> =
+    tokio::sync::OnceCell::const_new();
+
 static TWO_CHUNK_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Returns the URL of the shared dedicated 1 GB replica set for the
+/// [`two_chunk_bundle`] tests, starting it once on first use.
+async fn two_chunk_mongod_url(test: &str) -> Option<String> {
+    let server = TWO_CHUNK_MONGOD
+        .get_or_init(|| async {
+            let started = shared_mongo::start_dedicated_replica_set(
+                TWO_CHUNK_WT_CACHE_GB,
+                &[
+                    "--oplogSize",
+                    "128",
+                    "--setParameter",
+                    "enableTestCommands=1",
+                    "--setParameter",
+                    "minSnapshotHistoryWindowInSeconds=5",
+                ],
+            )
+            .await;
+            match started {
+                Ok((container, url)) => {
+                    eprintln!(
+                        "{test}: dedicated two-chunk mongod ({TWO_CHUNK_WT_CACHE_GB} GB WiredTiger cache) at {url}"
+                    );
+                    Some(TwoChunkMongod {
+                        url,
+                        _container: container,
+                    })
+                }
+                Err(shared_mongo::DedicatedMongodError::NotStarted(error)) => {
+                    skip_or_fail_unavailable(&format!(
+                        "{test}: dedicated two-chunk Mongo container did not start ({error})"
+                    ));
+                    None
+                }
+                Err(shared_mongo::DedicatedMongodError::NoAddress(error)) => {
+                    skip_or_fail_unavailable(&format!(
+                        "{test}: dedicated two-chunk Mongo container has no reachable address ({error})"
+                    ));
+                    None
+                }
+            }
+        })
+        .await;
+    server.as_ref().map(|s| s.url.clone())
+}
+
+async fn two_chunk_backend(
+    name: &str,
+    db_prefix: &str,
+    app: &str,
+    configure: impl FnOnce(&mut MongoBackendConfig),
+) -> Option<(String, MongoBackend)> {
+    let url = two_chunk_mongod_url(name).await?;
+    let backend = deferred_backend_at(&url, db_prefix, app, Some(THRESHOLD), configure)
+        .await
+        .unwrap_or_else(|| panic!("{name}: no backend on dedicated two-chunk mongod at {url}"));
+    Some((url, backend))
+}
+
+async fn drop_two_chunk_db(backend: &MongoBackend) {
+    if let Ok(db) = backend.get_database().await {
+        let _ = db.drop().await;
+    }
+}
 
 /// The MRN of Patient `k` of a [`two_chunk_bundle`].
 fn two_chunk_mrn(k: usize) -> String {
@@ -5771,10 +5851,9 @@ const STEP_DONE: &str = "search rows written after commit";
 async fn a_two_chunk_bundle_writes_two_ledger_documents_and_clears_both() {
     const NAME: &str = "a_two_chunk_bundle_writes_two_ledger_documents_and_clears_both";
     let _turn = TWO_CHUNK_TURN.lock().await;
-    let Some(backend) =
-        deferred_backend("def_two_chunks", "def-two-chunks", Some(THRESHOLD), |_| {}).await
+    let Some((_url, backend)) =
+        two_chunk_backend(NAME, "def_two_chunks", "def-two-chunks", |_| {}).await
     else {
-        eprintln!("Skipping {NAME} (requires Docker or HFS_TEST_MONGODB_URL)");
         return;
     };
     let tenant = create_tenant("def-two-chunks");
@@ -5852,6 +5931,7 @@ async fn a_two_chunk_bundle_writes_two_ledger_documents_and_clears_both() {
         "{}",
         done[0]
     );
+    drop_two_chunk_db(&backend).await;
 }
 
 /// The state of a [`two_chunk_bundle`] whose step finished none of its batches:
@@ -5913,6 +5993,7 @@ async fn repair_finishes_the_bundle(
     );
     assert_eq!(ledger_count(backend).await, 0);
     assert_two_chunk_bundle_indexed(backend, tenant).await;
+    drop_two_chunk_db(backend).await;
 }
 
 /// The step's left-work WARN of the test, which must be the only one.
@@ -5932,7 +6013,11 @@ async fn a_two_chunk_bundle_cut_before_its_first_batch_leaves_both_documents_to_
     const NAME: &str =
         "a_two_chunk_bundle_cut_before_its_first_batch_leaves_both_documents_to_the_repair";
     let _turn = TWO_CHUNK_TURN.lock().await;
-    let Some(backend) = cut_by_the_deadline("def_two_cut", "def-two-cut").await else {
+    let Some((_url, backend)) = two_chunk_backend(NAME, "def_two_cut", "def-two-cut", |c| {
+        c.bundle_transaction_deadline = Some(Duration::from_millis(1));
+    })
+    .await
+    else {
         return;
     };
     let tenant = create_tenant("def-two-cut");
@@ -5981,16 +6066,15 @@ async fn a_two_chunk_bundle_whose_second_chunk_fails_keeps_only_the_second_docum
     const NAME: &str = "a_two_chunk_bundle_whose_second_chunk_fails_keeps_only_the_second_document";
     let _turn = TWO_CHUNK_TURN.lock().await;
     let app = "fp-def-two-second";
-    let Some(backend) = deferred_backend("def_two_second", app, Some(THRESHOLD), |_| {}).await
-    else {
-        eprintln!("Skipping {NAME} (requires Docker or HFS_TEST_MONGODB_URL)");
+    let Some((url, backend)) = two_chunk_backend(NAME, "def_two_second", app, |_| {}).await else {
         return;
     };
     let tenant = create_tenant("def-two-second");
     let tenant_id = tenant.tenant_id().as_str();
     // A catalog `update` of a type's first write would count against `skip`.
     record_missing_fingerprints(&backend).await;
-    let Some(fail_point) = FailPoint::enable(
+    let Some(fail_point) = FailPoint::enable_at(
+        &url,
         app,
         doc! { "failCommands": ["update"], "errorCode": 2 },
         doc! { "skip": FIRST_CHUNK_BATCHES as i64 },
@@ -6075,14 +6159,13 @@ async fn a_two_chunk_bundle_whose_first_batch_fails_leaves_both_documents_to_the
         "a_two_chunk_bundle_whose_first_batch_fails_leaves_both_documents_to_the_repair";
     let _turn = TWO_CHUNK_TURN.lock().await;
     let app = "fp-def-two-first";
-    let Some(backend) = deferred_backend("def_two_first", app, Some(THRESHOLD), |_| {}).await
-    else {
-        eprintln!("Skipping {NAME} (requires Docker or HFS_TEST_MONGODB_URL)");
+    let Some((url, backend)) = two_chunk_backend(NAME, "def_two_first", app, |_| {}).await else {
         return;
     };
     let tenant = create_tenant("def-two-first");
     record_missing_fingerprints(&backend).await;
-    let Some(fail_point) = FailPoint::enable(
+    let Some(fail_point) = FailPoint::enable_at(
+        &url,
         app,
         doc! { "failCommands": ["update"], "errorCode": 2 },
         doc! { "times": 100 },

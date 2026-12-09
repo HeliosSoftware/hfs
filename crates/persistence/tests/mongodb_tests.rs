@@ -462,10 +462,12 @@ mod shared_mongo {
         ]
         .into_iter()
         .chain(extra_flags.iter().copied());
+        let run_id = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
         let container = super::container_cleanup::with_cleanup_label(
             Mongo::default()
                 .with_tag("9.0.8")
                 .with_env_var("MONGO_TCMALLOC_PER_CPU_CACHE_SIZE_BYTES", "10485760")
+                .with_label("github.run_id", &run_id)
                 .with_cmd(command)
                 .with_ulimit("nofile", 64000, Some(64000))
                 .with_startup_timeout(Duration::from_secs(120)),
@@ -14609,17 +14611,17 @@ mod bulk_submit {
     pub(super) struct FailPoint {
         admin: mongodb::Database,
         initial_count: i64,
-        _lock: tokio::sync::MutexGuard<'static, ()>,
+        _lock: Option<tokio::sync::MutexGuard<'static, ()>>,
     }
 
     impl FailPoint {
-        /// Configures `failCommand` for connections whose `appName` is `app_name`.
-        /// Returns `None`, after printing why, when no Mongo is available or
-        /// the server was not started with `enableTestCommands=1` (an
-        /// external `HFS_TEST_MONGODB_URL`).
+        /// Configures `failCommand` on the shared server for connections whose
+        /// `appName` is `app_name`. Returns `None`, after printing why, when no
+        /// Mongo is available or the server was not started with
+        /// `enableTestCommands=1` (an external `HFS_TEST_MONGODB_URL`).
         pub(super) async fn enable(
             app_name: &str,
-            mut data: Document,
+            data: Document,
             mode: Document,
         ) -> Option<FailPoint> {
             let lock = FAILPOINT_LOCK.lock().await;
@@ -14627,7 +14629,28 @@ mod bulk_submit {
                 eprintln!("Skipping failpoint test (requires Docker or HFS_TEST_MONGODB_URL)");
                 return None;
             };
-            let admin = Client::with_uri_str(&connection_string)
+            Self::enable_on(&connection_string, app_name, data, mode, Some(lock)).await
+        }
+
+        /// Configures `failCommand` on a dedicated server at `connection_string`.
+        /// Callers are responsible for serialising failpoints on that server.
+        pub(super) async fn enable_at(
+            connection_string: &str,
+            app_name: &str,
+            data: Document,
+            mode: Document,
+        ) -> Option<FailPoint> {
+            Self::enable_on(connection_string, app_name, data, mode, None).await
+        }
+
+        async fn enable_on(
+            connection_string: &str,
+            app_name: &str,
+            mut data: Document,
+            mode: Document,
+            lock: Option<tokio::sync::MutexGuard<'static, ()>>,
+        ) -> Option<FailPoint> {
+            let admin = Client::with_uri_str(connection_string)
                 .await
                 .unwrap()
                 .database("admin");
