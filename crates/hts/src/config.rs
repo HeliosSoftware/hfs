@@ -53,6 +53,18 @@ pub struct HtsConfig {
     #[arg(long, env = "HTS_SERVER_HOST", default_value = "127.0.0.1")]
     pub host: String,
 
+    /// Host names requests may be addressed to (comma-separated, or * for
+    /// any).
+    ///
+    /// A request whose `Host` header names another host is refused with 421,
+    /// which is what stops a web page from reaching a loopback-only server
+    /// through DNS rebinding. Ports are not compared. Left empty, the check
+    /// applies only when `host` is a loopback address, and then allows the
+    /// loopback names; any other bind is not checked. The loopback names
+    /// stay allowed when names are listed.
+    #[arg(long, env = "HTS_ALLOWED_HOSTS", default_value = "")]
+    pub allowed_hosts: String,
+
     /// Log level (error, warn, info, debug, trace)
     #[arg(long, env = "HTS_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
@@ -85,6 +97,14 @@ pub struct HtsConfig {
     /// bypass it. Mirrors `HFS_MAX_BODY_SIZE` / `SOF_MAX_BODY_SIZE`.
     #[arg(long, env = "HTS_MAX_BODY_SIZE", default_value = "10485760")]
     pub max_body_size: usize,
+
+    /// Maximum size in bytes of the entries on one search page
+    /// (`GET /CodeSystem`, `GET /ValueSet`, `GET /ConceptMap`). A page that
+    /// would exceed it ends early and carries a `next` link for the rest. A
+    /// page always holds at least one entry, so a single resource larger than
+    /// the limit is still returned, alone.
+    #[arg(long, env = "HTS_MAX_SEARCH_PAGE_BYTES", default_value = "10485760")]
+    pub max_search_page_bytes: usize,
 
     /// Maximum number of codes allowed in a single ValueSet expansion.
     /// Requests that would exceed this limit receive HTTP 422 with issue
@@ -136,6 +156,15 @@ pub struct HtsConfig {
     /// convenience, not part of the FHIR contract.
     #[arg(long, env = "HTS_UI_ENABLED", default_value = "true")]
     pub ui_enabled: bool,
+
+    /// Shared bearer token for the routes that change content (#2878).
+    ///
+    /// When set, resource create, update and delete, `POST /import` and the
+    /// UI's `POST /ui/hts/import` need `Authorization: Bearer <token>` and
+    /// answer `401` without it. Reads and read operations stay open. Unset
+    /// or empty (the default) leaves every route open.
+    #[arg(long, env = "HTS_API_TOKEN", hide_env_values = true)]
+    pub api_token: Option<String>,
 }
 
 /// Prints `database_url` without credentials or connection options (#2149).
@@ -146,22 +175,26 @@ impl fmt::Debug for HtsConfig {
         let Self {
             port,
             host,
+            allowed_hosts,
             log_level,
             database_url,
             storage_backend,
             enable_cors,
             cors_origins,
             max_body_size,
+            max_search_page_bytes,
             max_expansion_size,
             max_expansion_size_ceiling,
             bootstrap_dir,
             bootstrap_batch_size,
             import_languages,
             ui_enabled,
+            api_token,
         } = self;
         f.debug_struct("HtsConfig")
             .field("port", port)
             .field("host", host)
+            .field("allowed_hosts", allowed_hosts)
             .field("log_level", log_level)
             .field(
                 "database_url",
@@ -171,12 +204,14 @@ impl fmt::Debug for HtsConfig {
             .field("enable_cors", enable_cors)
             .field("cors_origins", cors_origins)
             .field("max_body_size", max_body_size)
+            .field("max_search_page_bytes", max_search_page_bytes)
             .field("max_expansion_size", max_expansion_size)
             .field("max_expansion_size_ceiling", max_expansion_size_ceiling)
             .field("bootstrap_dir", bootstrap_dir)
             .field("bootstrap_batch_size", bootstrap_batch_size)
             .field("import_languages", import_languages)
             .field("ui_enabled", ui_enabled)
+            .field("api_token", &api_token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -186,25 +221,36 @@ impl HtsConfig {
     pub fn socket_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
+
+    /// Whether `HTS_API_TOKEN` is set to a value that is not blank.
+    pub fn api_token_configured(&self) -> bool {
+        crate::api_token::ApiToken::from_config(self.api_token.as_deref()).is_some()
+    }
 }
+
+/// Default for `HTS_MAX_SEARCH_PAGE_BYTES`: 10 MiB.
+pub const DEFAULT_MAX_SEARCH_PAGE_BYTES: usize = 10 * 1024 * 1024;
 
 impl Default for HtsConfig {
     fn default() -> Self {
         Self {
             port: 8090,
             host: "127.0.0.1".into(),
+            allowed_hosts: String::new(),
             log_level: "info".into(),
             database_url: "./data/hts.db".into(),
             storage_backend: "sqlite".into(),
             enable_cors: true,
             cors_origins: "*".into(),
             max_body_size: 10 * 1024 * 1024, // 10MB
+            max_search_page_bytes: DEFAULT_MAX_SEARCH_PAGE_BYTES,
             max_expansion_size: 10_000,
             max_expansion_size_ceiling: 100_000,
             bootstrap_dir: String::new(),
             bootstrap_batch_size: 5000,
             import_languages: String::new(),
             ui_enabled: true,
+            api_token: None,
         }
     }
 }
@@ -904,6 +950,40 @@ mod tests {
         ] {
             assert!(!debug.contains("SECRET"), "secret in Debug output: {debug}");
             assert!(debug.contains("database_url"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn the_api_token_stays_out_of_help_and_debug() {
+        use clap::CommandFactory;
+        let arg = Cli::command()
+            .find_subcommand("run")
+            .expect("no `run` subcommand")
+            .get_arguments()
+            .find(|arg| arg.get_env().is_some_and(|env| env == "HTS_API_TOKEN"))
+            .expect("`run` does not read HTS_API_TOKEN")
+            .clone();
+        assert!(arg.is_hide_env_values_set());
+
+        let config = HtsConfig {
+            api_token: Some("TOKEN-SECRET".to_string()),
+            ..Default::default()
+        };
+        assert!(config.api_token_configured());
+        for debug in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!debug.contains("SECRET"), "token in Debug output: {debug}");
+            assert!(debug.contains("api_token"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn a_blank_api_token_is_not_configured() {
+        for api_token in [None, Some(String::new()), Some("  ".to_string())] {
+            let config = HtsConfig {
+                api_token,
+                ..Default::default()
+            };
+            assert!(!config.api_token_configured());
         }
     }
 

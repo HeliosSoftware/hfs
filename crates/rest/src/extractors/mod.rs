@@ -22,12 +22,13 @@ mod user;
 pub use fhir_resource::FhirResource;
 pub use fhir_version::FhirVersionExtractor;
 pub use pagination::Pagination;
-pub use peer::PeerIp;
 pub(crate) use peer::rate_limit_peer;
+pub use peer::{PeerIp, TrustedProxies};
 pub use search_params::SearchParams;
 pub use search_query_builder::{
-    GLOBAL_SEARCH_PARAMS, build_search_query_for_version, build_search_query_from_pairs,
-    drop_empty_parameters, unknown_search_params,
+    GLOBAL_SEARCH_PARAMS, MAX_SEARCH_PARAMETERS, MAX_SEARCH_VALUES, build_search_query_for_version,
+    build_search_query_from_pairs, check_search_request_size, drop_empty_parameters,
+    unknown_search_params,
 };
 pub use tenant::TenantExtractor;
 pub use user::UserKey;

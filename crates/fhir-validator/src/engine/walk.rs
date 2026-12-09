@@ -217,16 +217,45 @@ fn add_profile(
     }
 }
 
+/// Longest chain of `base`, `type` and `elementReference` hops
+/// [`add_schemas_to_set`] follows from one schema.
+///
+/// The closure recurses once per hop, so the registry's content would
+/// otherwise set the stack it needs, and a tenant profile can declare a chain
+/// of any length. Chains in the core packs and published profiles are a
+/// handful of hops long.
+pub(crate) const MAX_SCHEMA_CHAIN_DEPTH: usize = 64;
+
 /// Pull `schema` into `set` together with everything it references:
 /// its `base` chain first (ancestors-first ordering), then its complex
 /// `type` (skipped for primitive leaves), then any `elementReference`
 /// target, then the schema itself.
+///
+/// A chain longer than [`MAX_SCHEMA_CHAIN_DEPTH`] is reported as an
+/// [`ErrorKind::UnknownSchema`] error and not followed further.
 pub(super) fn add_schemas_to_set(
     ctx: &mut WalkCtx<'_>,
     set: &mut SchemaSet,
     schema: Arc<FhirSchema>,
     key: &str,
 ) {
+    add_schemas_at_depth(ctx, set, schema, key, 0);
+}
+
+fn add_schemas_at_depth(
+    ctx: &mut WalkCtx<'_>,
+    set: &mut SchemaSet,
+    schema: Arc<FhirSchema>,
+    key: &str,
+    depth: usize,
+) {
+    if depth > MAX_SCHEMA_CHAIN_DEPTH {
+        ctx.error(
+            ErrorKind::UnknownSchema,
+            errors::msg_schema_chain_too_deep(key, MAX_SCHEMA_CHAIN_DEPTH),
+        );
+        return;
+    }
     let identity = Arc::as_ptr(&schema) as usize;
     if !set.seen.insert(identity) {
         return;
@@ -236,7 +265,7 @@ pub(super) fn add_schemas_to_set(
         && !set.contains_key(&base)
     {
         match ctx.resolver.resolve(&base) {
-            Some(base_schema) => add_schemas_to_set(ctx, set, base_schema, &base),
+            Some(base_schema) => add_schemas_at_depth(ctx, set, base_schema, &base, depth + 1),
             None => ctx.error(ErrorKind::UnknownSchema, errors::msg_unknown_schema(&base)),
         }
     }
@@ -246,7 +275,7 @@ pub(super) fn add_schemas_to_set(
         && !set.contains_key(&type_ref)
     {
         match ctx.resolver.resolve(&type_ref) {
-            Some(type_schema) => add_schemas_to_set(ctx, set, type_schema, &type_ref),
+            Some(type_schema) => add_schemas_at_depth(ctx, set, type_schema, &type_ref, depth + 1),
             None => ctx.error(
                 ErrorKind::UnknownSchema,
                 errors::msg_unknown_schema(&type_ref),
@@ -265,7 +294,7 @@ pub(super) fn add_schemas_to_set(
             Some(target) => {
                 if set.followed.insert(Arc::as_ptr(&target) as usize) {
                     let stripped = Arc::new(target.without_cardinality());
-                    add_schemas_to_set(ctx, set, stripped, &ref_key);
+                    add_schemas_at_depth(ctx, set, stripped, &ref_key, depth + 1);
                 }
             }
             None => ctx.error(

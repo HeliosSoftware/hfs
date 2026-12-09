@@ -274,14 +274,44 @@ pub struct ConvertOptions {
     pub binding_matchers: bool,
 }
 
+/// Most characters a conversion error detail or a conversion warning may
+/// have. Both can quote text from the StructureDefinition (an element id, a
+/// slice name, a value serde rejected), and callers log them.
+pub const MAX_MESSAGE_CHARS: usize = 512;
+
+/// Cut `message` to [`MAX_MESSAGE_CHARS`] characters, marking the cut.
+fn bounded(mut message: String) -> String {
+    if let Some((cut, _)) = message.char_indices().nth(MAX_MESSAGE_CHARS) {
+        message.truncate(cut);
+        message.push_str("...");
+    }
+    message
+}
+
 /// Convert a StructureDefinition (raw JSON, snapshot or differential) to a
 /// FHIR Schema, with default [`ConvertOptions`].
+///
+/// The detail of a [`ConvertError::Malformed`] and every warning are at most
+/// [`MAX_MESSAGE_CHARS`] characters long (plus a `...` marker when cut),
+/// whatever the StructureDefinition contains.
 pub fn convert(sd: &Value) -> Result<Conversion, ConvertError> {
     convert_with(sd, &ConvertOptions::default())
 }
 
-/// [`convert`] with explicit [`ConvertOptions`].
+/// [`convert`] with explicit [`ConvertOptions`]. Messages are bounded the
+/// same way.
 pub fn convert_with(sd: &Value, options: &ConvertOptions) -> Result<Conversion, ConvertError> {
+    match convert_unbounded(sd, options) {
+        Ok(mut conversion) => {
+            conversion.warnings = conversion.warnings.into_iter().map(bounded).collect();
+            Ok(conversion)
+        }
+        Err(ConvertError::Malformed(detail)) => Err(ConvertError::Malformed(bounded(detail))),
+        Err(other) => Err(other),
+    }
+}
+
+fn convert_unbounded(sd: &Value, options: &ConvertOptions) -> Result<Conversion, ConvertError> {
     if sd.get("resourceType").and_then(Value::as_str) != Some("StructureDefinition") {
         return Err(ConvertError::NotAStructureDefinition);
     }

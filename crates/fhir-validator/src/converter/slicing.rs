@@ -19,6 +19,9 @@
 //! inside the slice's subtree (`$this` meaning the item root). Paths that
 //! traverse `extension('url')` compile to a dedicated `extension` matcher
 //! instead (array containment is not expressible as a plain pattern).
+//! Discriminator paths whose constants overlap (`system` next to
+//! `system.value`) produce a slice with no match and no minimum, with a
+//! warning (#3403).
 //!
 //! `exists` discriminators compile to an `exists` matcher: expected
 //! presence/absence per path, read from the slice differential (`min >= 1`
@@ -717,7 +720,7 @@ fn build_pattern_match(
                 .collect();
             // `node` is the sliced element; resolved keys (not the raw
             // discriminator path) decide which segments repeat.
-            insert_nested(node, &mut pattern, &keys, constant);
+            insert_nested(node, &mut pattern, &keys, constant)?;
         }
     }
 
@@ -769,7 +772,7 @@ fn build_extension_match(node: &super::tree::Node, segs: &[DSeg]) -> Option<Matc
     } else {
         let mut map = Map::new();
         let start = extension_pattern_root(node, segs).unwrap_or(node);
-        insert_nested(start, &mut map, &tail_keys, constant);
+        insert_nested(start, &mut map, &tail_keys, constant)?;
         Value::Object(map)
     };
 
@@ -912,12 +915,17 @@ fn extension_pattern_root<'a>(
 /// an object an instance array can never match (#3402). A segment whose
 /// shape the differential does not mark stays an object; slice matching then
 /// treats one array item as enough.
+///
+/// Returns `None` when the path overlaps a constant another discriminator
+/// already placed: a segment to descend into holds something other than an
+/// object (or, for a repeating segment, an array whose first item is an
+/// object), or the final segment already holds a different value (#3403).
 fn insert_nested(
     node: &super::tree::Node,
     map: &mut Map<String, Value>,
     keys: &[&str],
     value: Value,
-) {
+) -> Option<()> {
     let (last, init) = keys.split_last().expect("non-empty key path");
     let mut current_node = Some(node);
     let mut current = map;
@@ -937,8 +945,7 @@ fn insert_nested(
         } else {
             Some(nested)
         }
-        .and_then(Value::as_object_mut)
-        .expect("nested pattern segment is an object");
+        .and_then(Value::as_object_mut)?;
     }
     let leaf = current_node.and_then(|n| n.children.get(*last));
     let repeats = leaf.is_some_and(|n| n.schema.array == Some(true));
@@ -947,5 +954,9 @@ fn insert_nested(
     } else {
         value
     };
+    if let Some(existing) = current.get(*last) {
+        return (*existing == value).then_some(());
+    }
     current.insert((*last).to_string(), value);
+    Some(())
 }

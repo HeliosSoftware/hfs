@@ -35,7 +35,10 @@
 //! `400 Bad Request` if the header is missing.
 //!
 //! A tenant may have at most `HFS_EXPORT_MAX_JOBS_PER_TENANT` jobs queued or
-//! running; one more is `429 Too Many Requests` with `Retry-After`.
+//! running; one more is `429 Too Many Requests` with `Retry-After`. Requests
+//! without an authenticated principal name their own tenant, so together they
+//! may also have at most `HFS_EXPORT_MAX_JOBS_ANONYMOUS` jobs queued or running
+//! across all tenants, refused the same way.
 //!
 //! A request over any of these fixed limits is a `400 Bad Request` that names
 //! the limit, returned before the work it bounds: 64 `subject` entries, 1000
@@ -52,6 +55,11 @@
 //!   Patient/Group.
 //! - Shapes are checked before existence.
 //! - An empty query value is treated as not supplied.
+//! - With authentication enabled, `403 Forbidden` when the token lacks the
+//!   search grant on `Patient` for a `patient` filter, or on `Group` and
+//!   `Patient` for a `group` filter (#3482). It is answered while the subjects
+//!   are resolved, before the shape and existence checks above, so it is the
+//!   same for an existing and a missing Patient or Group.
 //!
 //! ## Poll response
 //!
@@ -250,8 +258,11 @@ where
     // `Accept`, restricts the export to resources stored under that version.
     inputs.fhir_version =
         get_content_type_fhir_version(&headers).or_else(|| get_accept_fhir_version(&headers));
+    inputs.resolve_grant = super::authz::resolve_grant(principal.as_ref());
 
-    let work = extract_subjects_from_body(&state, &tenant, principal.as_ref(), &body).await?;
+    let filter_types = super::authz::compartment_filter_types(&inputs.patient, &inputs.group);
+    let work = extract_subjects_from_body(&state, &tenant, principal.as_ref(), &body, filter_types)
+        .await?;
     if work.is_empty() {
         return Ok(missing_subject_response());
     }
@@ -275,7 +286,28 @@ where
     let owner = state
         .export_controller()
         .and_then(|c| c.owner_subject(tenant.tenant_id(), job_id));
-    crate::handlers::bulk_export::owns_job(principal, owner.as_deref())
+    crate::handlers::bulk_export::owns_job(principal, owner.as_deref(), None)
+}
+
+/// Refuses a caller whose token does not cover the resource types job
+/// `job_id` read, as the kick-off would refuse it. Checked on the routes that
+/// serve the job's output, after [`may_access_job`].
+fn check_job_output_scopes<S>(
+    state: &AppState<S>,
+    tenant: &TenantExtractor,
+    job_id: &str,
+    principal: Option<&Principal>,
+) -> Result<(), RestError>
+where
+    S: ResourceStorage + Send + Sync + 'static,
+{
+    if principal.is_none() {
+        return Ok(());
+    }
+    let read_types = state
+        .export_controller()
+        .and_then(|c| c.read_types(tenant.tenant_id(), job_id));
+    super::authz::check_job_output_scopes(principal, read_types.as_deref())
 }
 
 /// The `404` a job the caller may not see answers with, the same as an
@@ -315,11 +347,15 @@ fn missing_subject_response() -> Response {
 /// A Library subject is fully prepared here — its dependency graph resolved and
 /// its parameter bindings applied — so the background job needs no storage
 /// access once it starts.
+///
+/// `filter_types` are the resource types the job's `patient` and `group`
+/// filters read; each subject needs a grant on them as on its own types.
 async fn extract_subjects_from_body<S>(
     state: &AppState<S>,
     tenant: &TenantExtractor,
     principal: Option<&Principal>,
     body: &Value,
+    filter_types: &[&'static str],
 ) -> Result<ExportWork, RestError>
 where
     S: ResourceStorage + SearchProvider + Send + Sync + 'static,
@@ -345,8 +381,11 @@ where
             tenant.context(),
             principal,
             "$sql-export",
-            body,
-            super::authz::view_resource_type(body),
+            super::authz::AuditedSubject::inline(body),
+            &[],
+            super::authz::view_resource_type(body)
+                .into_iter()
+                .chain(filter_types.iter().copied()),
         )
         .await?;
         work.views.push(NamedView {
@@ -443,8 +482,11 @@ where
                     tenant.context(),
                     principal,
                     "$sql-export",
-                    &subject.resource,
-                    super::authz::view_resource_type(&subject.resource),
+                    super::authz::AuditedSubject::from(&subject),
+                    &[],
+                    super::authz::view_resource_type(&subject.resource)
+                        .into_iter()
+                        .chain(filter_types.iter().copied()),
                 )
                 .await?;
                 work.views.push(NamedView {
@@ -459,9 +501,10 @@ where
                         tenant,
                         principal,
                         Some(output_name),
-                        &subject.resource,
+                        &subject,
                         bindings.as_ref(),
                         &table_sources,
+                        filter_types,
                     )
                     .await?,
                 );
@@ -497,18 +540,21 @@ fn subject_output_name(explicit: Option<&str>, resource: &Value, index: usize) -
 /// The plan carried on the returned [`NamedSqlQuery`] is fully resolved —
 /// every artifact fetched, every structural check passed — so the background
 /// export job (Phase 2) needs no storage access to materialize it.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_named_sqlquery<S>(
     state: &AppState<S>,
     tenant: &TenantExtractor,
     principal: Option<&Principal>,
     name_hint: Option<String>,
-    library_json: &Value,
+    subject: &super::subject::ResolvedSubject,
     supplied_params: Option<&Value>,
     table_sources: &[Value],
+    filter_types: &[&'static str],
 ) -> Result<NamedSqlQuery, RestError>
 where
     S: ResourceStorage + SearchProvider + Send + Sync + 'static,
 {
+    let library_json = &subject.resource;
     // A backend that speaks SQL runs the Library's SQL itself, so the SQL is
     // read (and parsed) in that database's dialect.
     let native_sql = state.sof_runner().and_then(|r| r.native_sql_dialect());
@@ -541,14 +587,16 @@ where
     super::graph::check_max_nodes(&plan, max_vds)?;
 
     // Every leaf ViewDefinition in the plan reads the resource type it names,
-    // and every terminology dependency its kind.
+    // and every terminology dependency its kind; the job's `patient` and
+    // `group` filters read `filter_types`.
     super::authz::authorize_reads(
         state,
         tenant.context(),
         principal,
         "$sql-export",
-        library_json,
-        super::authz::plan_resource_types(&plan),
+        super::authz::AuditedSubject::from(subject),
+        &plan.dependencies,
+        super::authz::plan_resource_types(&plan).chain(filter_types.iter().copied()),
     )
     .await?;
 
@@ -764,6 +812,7 @@ where
         patient: inputs.patient.clone(),
         group: inputs.group.clone(),
         fhir_version: inputs.fhir_version,
+        resolve_grant: inputs.resolve_grant.clone(),
     };
 
     let task = ExportTask {
@@ -778,7 +827,7 @@ where
 
     let job_id = match controller.submit(task) {
         Ok(job_id) => job_id,
-        Err(e @ SubmitError::TenantJobLimit { .. }) => {
+        Err(e @ (SubmitError::TenantJobLimit { .. } | SubmitError::AnonymousJobLimit { .. })) => {
             return Err(RestError::TooManyRequests {
                 message: e.to_string(),
                 retry_after_secs: Some(JOB_LIMIT_RETRY_AFTER_SECS),
@@ -1058,6 +1107,7 @@ where
     if !may_access_job(&state, &tenant, &job_id, principal.as_ref()) {
         return Ok(job_not_found(&job_id));
     }
+    check_job_output_scopes(&state, &tenant, &job_id, principal.as_ref())?;
 
     match controller.get_status(tenant.tenant_id(), &job_id) {
         // Unknown, cancelled, or still running → no result available. The
@@ -1255,6 +1305,7 @@ where
     if !may_access_job(&state, &tenant, &job_id, principal.as_ref()) {
         return Ok(job_not_found(&job_id));
     }
+    check_job_output_scopes(&state, &tenant, &job_id, principal.as_ref())?;
 
     match controller.read_shard(tenant.tenant_id(), &job_id, &filename) {
         None => Ok((
@@ -1316,6 +1367,9 @@ struct ExportInputs {
     client_tracking_id: Option<String>,
     /// The FHIR version the request named, if any (#2254).
     fhir_version: Option<helios_fhir::FhirVersion>,
+    /// The resource types the job may read through `resolve()`; `None`
+    /// without a principal.
+    resolve_grant: Option<helios_persistence::core::sof_runner::ResolveGrant>,
 }
 
 /// Parses the raw query string into [`ExportQueryParams`], rejecting any
@@ -1475,6 +1529,7 @@ fn merge_export_inputs(
         group,
         client_tracking_id,
         fhir_version: None,
+        resolve_grant: None,
     })
 }
 
