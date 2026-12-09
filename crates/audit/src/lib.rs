@@ -27,7 +27,7 @@
 //! | Variable | Default | Description |
 //! |----------|---------|-------------|
 //! | `HFS_AUDIT_BACKEND` | `none` | `none`, `file`, `database` |
-//! | `HFS_AUDIT_FILE_PATH` | — | File path for the file sink |
+//! | `HFS_AUDIT_FILE_PATH` | — | File path for the file sink; on Unix created `0600` (missing directories `0700`), existing ones keep their mode |
 //! | `HFS_AUDIT_DATABASE_URL` | — | Dedicated DB URL (optional) |
 //! | `HFS_AUDIT_SOURCE_OBSERVER` | `Device/hfs` | AuditEvent.source.observer |
 //! | `HFS_AUDIT_EXCLUDE_PATHS` | — | Comma-separated paths to skip |
@@ -64,6 +64,7 @@ pub mod error;
 pub mod exclusion;
 pub mod helpers;
 pub mod lifecycle;
+pub mod limits;
 pub mod metrics;
 pub mod middleware;
 pub mod patient;

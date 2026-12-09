@@ -11,7 +11,8 @@ use super::super::search_index_catalog::{SEARCH_DATE_END_INDEX, SEARCH_DATE_RANG
 use super::collect_documents;
 use super::search_access::{
     CandidateSource, CompositeMembership, IndexAccess, PredicateAccess, aggregate_membership,
-    date_hint_rejected, liveness_hint, matching_index_ids, membership_pipeline, with_hint_fallback,
+    discovery_hint_rejected, liveness_hint, matching_index_ids, membership_pipeline,
+    with_hint_fallback,
 };
 
 use super::{
@@ -798,12 +799,33 @@ impl MongoBackend {
         filter: Document,
         indexes_ready: bool,
     ) -> IndexPredicate {
-        let mut predicate = IndexPredicate::new_with_date_end(
+        let predicate = IndexPredicate::new_with_date_end(
             filter,
             parameter,
             indexes_ready,
             self.date_end_index_ready(),
         );
+        self.with_probe_key(
+            db,
+            tenant_id,
+            resource_type,
+            parameter,
+            predicate,
+            indexes_ready,
+        )
+    }
+
+    /// `predicate` with the probe-cache key of its filter and hint, as
+    /// [`Self::planning_predicate`] keys it.
+    fn with_probe_key(
+        &self,
+        db: &mongodb::Database,
+        tenant_id: &str,
+        resource_type: &str,
+        parameter: &SearchParameter,
+        mut predicate: IndexPredicate,
+        indexes_ready: bool,
+    ) -> IndexPredicate {
         let registry = self.tenant_registry(tenant_id);
         let definition = registry.read().get_param(resource_type, &parameter.name);
         let definition = definition
@@ -918,10 +940,14 @@ impl MongoBackend {
 
     /// A token+quantity composite with one value, whose token is an equality
     /// on a code, as a plain predicate over the quantity rows' `tuple_code`
-    /// (`idx_search_composite_tuple_qty`): the row proves the code and the
+    /// (`idx_search_composite_tuple_qty_v2`): the row proves the code and the
     /// value of one group together, so the predicate is exact and needs no
-    /// pair validation. `None` keeps the pair-validation path: another shape
-    /// (several values, a `ne` prefix, `|code`), indexes still building, or a
+    /// pair validation. Its reads hint the tuple index the flags say is built
+    /// ([`PredicateAccess::composite_tuple`]); a rejected hint runs the read
+    /// again unhinted and clears that flag. `None` keeps the pair-validation path: another shape
+    /// (several values, a `ne` prefix, `|code`), indexes still building, no
+    /// tuple index usable (neither `idx_search_composite_tuple_qty_v2` nor
+    /// generation 6's `idx_search_composite_tuple_qty` present and built), or a
     /// tenant whose rows may predate `tuple_code`.
     async fn composite_tuple_predicate(
         &self,
@@ -955,10 +981,14 @@ impl MongoBackend {
         let Some(quantity) = quantity else {
             return Ok(None);
         };
+        // The marker read comes first: it starts the background coverage
+        // check, whose own inspection is what notices a tuple index built
+        // while the flags say there is none.
         if quantity.negated
             || !self
                 .composite_tuple_codes_complete(tenant_id, resource_type)
                 .await
+            || !self.composite_tuple_search_index_usable()
         {
             return Ok(None);
         }
@@ -967,10 +997,21 @@ impl MongoBackend {
         // index `(tuple_code, value_quantity_value)` serves the range.
         let mut filter = point_quantity_filter(quantity.filter);
         filter.insert(super::super::composite_search::TUPLE_CODE_FIELD, code);
-        let mut predicate =
-            self.planning_predicate(db, tenant_id, resource_type, parameter, filter, true);
-        predicate.access = PredicateAccess::composite_tuple();
-        Ok(Some(predicate))
+        tuple_index_guard(&mut filter);
+        // The hint is read once, here: every read this predicate drives
+        // carries the same one, and the probe key below records it.
+        let mut predicate = IndexPredicate::from(filter);
+        predicate.access =
+            PredicateAccess::composite_tuple(self.composite_tuple_index_flags().tuple_hint());
+        predicate.ordered_page_ready = true;
+        Ok(Some(self.with_probe_key(
+            db,
+            tenant_id,
+            resource_type,
+            parameter,
+            predicate,
+            true,
+        )))
     }
 
     /// A composite as one predicate. Its filter discovers candidates through one
@@ -1835,7 +1876,7 @@ where
             let result = command.await;
             budget.check_timeout(result.as_ref().is_err_and(optional_probe_timed_out))?;
             match result {
-                Err(error) if date_hint_rejected(&hint, &error) => {
+                Err(error) if discovery_hint_rejected(&hint, &error) => {
                     tracing::warn!(error = %error, ?hint, "Hinted index is missing; running unhinted");
                     hint = None;
                 }
@@ -5844,6 +5885,83 @@ fn point_quantity_filter(mut filter: mongodb::bson::Document) -> mongodb::bson::
         }
     }
     filter
+}
+
+/// Adds `composite_group: {$exists: true}` to a tuple predicate, so the
+/// planner can prove the partial filter of `idx_search_composite_tuple_qty_v2`
+/// (#3438): `{composite_group: {$exists: true}, value_quantity_value:
+/// {$exists: true}}`. Every quantity row carrying `tuple_code` is a composite
+/// row, so the guard changes no result. The value clause needs no guard: every
+/// prefix the tuple path takes compares `value_quantity_value` (after
+/// [`point_quantity_filter`]: `eq`/`ap` a closed or half-open range, `lt`/`le`/
+/// `eb` an upper bound, `gt`/`ge`/`sa` a lower bound; `ne` is excluded), and a
+/// comparison never matches a missing field. A redundant `$exists` there would
+/// cost a fetch of every matching row (the index cannot tell a missing value
+/// from a null one). Measured on MongoDB 9.0.8: with the guard the read is the
+/// same covered scan as on the generation-6 index (1,000 keys, no document);
+/// without it MongoDB cannot use the index at all.
+fn tuple_index_guard(filter: &mut mongodb::bson::Document) {
+    if filter.contains_key("composite_group") {
+        // Never in a quantity filter; keep any condition already there and
+        // add the guard beside it.
+        let existing = filter.remove("composite_group").unwrap_or_default();
+        let mut and = filter
+            .remove("$and")
+            .and_then(|arms| match arms {
+                mongodb::bson::Bson::Array(arms) => Some(arms),
+                _ => None,
+            })
+            .unwrap_or_default();
+        and.push(mongodb::bson::Bson::Document(
+            mongodb::bson::doc! { "composite_group": existing },
+        ));
+        filter.insert("$and", and);
+    }
+    filter.insert("composite_group", mongodb::bson::doc! { "$exists": true });
+}
+
+#[cfg(test)]
+mod tuple_index_guard_tests {
+    use super::{point_quantity_filter, tuple_index_guard};
+    use mongodb::bson::doc;
+
+    /// Every comparison the tuple path builds keeps its value conditions and
+    /// gains only the `composite_group` guard: no `$exists` on the value.
+    #[test]
+    fn the_guard_adds_only_composite_group() {
+        for quantity in [
+            doc! { "value_quantity_value": { "$gt": 160.0 } },
+            doc! { "value_quantity_value": { "$gte": 1.0, "$lt": 2.0 } },
+            doc! { "$or": [{ "value_quantity_value": { "$gte": 40.0, "$lte": 50.0 } }] },
+        ] {
+            let mut filter = point_quantity_filter(quantity.clone());
+            filter.insert("tuple_code", "c:8302-2");
+            tuple_index_guard(&mut filter);
+            let mut expected = quantity;
+            expected.insert("tuple_code", "c:8302-2");
+            expected.insert("composite_group", doc! { "$exists": true });
+            assert_eq!(filter, expected);
+        }
+    }
+
+    #[test]
+    fn a_composite_group_condition_already_there_moves_into_and() {
+        let mut filter = doc! {
+            "composite_group": 3,
+            "$and": [{ "value_quantity_value": { "$gt": 1.0 } }],
+        };
+        tuple_index_guard(&mut filter);
+        assert_eq!(
+            filter,
+            doc! {
+                "$and": [
+                    { "value_quantity_value": { "$gt": 1.0 } },
+                    { "composite_group": 3 },
+                ],
+                "composite_group": { "$exists": true },
+            }
+        );
+    }
 }
 
 #[cfg(test)]

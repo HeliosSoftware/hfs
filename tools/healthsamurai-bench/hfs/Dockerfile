@@ -1,5 +1,5 @@
 # Local-only image for benchmarking HFS next to WSO2.
-# Build context = a clean `git archive` export of HFS main (see ../README-hfs.md).
+# Build context = a clean `git archive` export of HFS main (see README.md, "How to rerun").
 # Same release build and linker flags as HFS's own fhir-benchmark workflow
 # (clang + lld, 8 MB stack), FHIR R4 only, `ui` left out.
 FROM rust:1-trixie AS build
