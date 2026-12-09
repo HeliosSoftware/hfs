@@ -27,7 +27,9 @@ use crate::traits::{TerminologyCaches, TerminologyMetadata};
 use crate::types::{
     ExpansionContains, LookupResponse, ResourceSearchQuery, SubsumesResponse, TranslateResponse,
 };
-use helios_persistence::backends::postgres::tls::{self, PostgresSslMode, PostgresTlsSettings};
+use helios_persistence::backends::postgres::tls::{
+    self, PostgresChannelBinding, PostgresSslMode, PostgresTlsSettings,
+};
 use helios_persistence::core::database_url::redact_database_url;
 use helios_persistence::tenant::TenantContext;
 
@@ -330,7 +332,7 @@ impl PostgresTerminologyBackend {
             let mut client = MaintenanceConnection::unbounded(pool.get().await.map_err(|e| {
                 HtsError::StorageError(format!(
                     "Failed to acquire PG connection: {}",
-                    error_chain(&e)
+                    tls_settings.explain_connection_error(error_chain(&e))
                 ))
             })?)
             .await?;
@@ -380,6 +382,46 @@ impl PostgresTerminologyBackend {
     /// Borrow the underlying `deadpool-postgres` connection pool.
     pub fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    /// Whether every resource in `refused` is still held by a REST resource,
+    /// so that importing its file again would leave the same resources out.
+    pub async fn import_refusals_stand(
+        &self,
+        refused: &[crate::import::RefusedResource],
+    ) -> Result<bool, HtsError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|error| HtsError::StorageError(error_chain(&error)))?;
+        let has_resources: bool = client
+            .query_one("SELECT to_regclass('resources') IS NOT NULL", &[])
+            .await
+            .map_err(|error| HtsError::StorageError(error_chain(&error)))?
+            .get(0);
+        if !has_resources {
+            return Ok(refused.is_empty());
+        }
+        for resource in refused {
+            let Some(kind) = crate::backends::resource_identity::ResourceKind::from_resource_type(
+                &resource.resource_type,
+            ) else {
+                return Ok(false);
+            };
+            if !resource_identity::import_owner_refuses(
+                &client,
+                kind,
+                &resource.id,
+                &resource.url,
+                resource.version.as_deref(),
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Replaces the slots uncached ValueSet expansions run in: `slots` of
@@ -763,10 +805,10 @@ mod expansion_slot_tests {
 }
 
 /// Builds the pool, with the TLS connector the URL's `sslmode`, `sslrootcert`,
-/// `sslcert` and `sslkey` ask for (#2746). Those parameters are read here and
-/// taken off the URL, since the driver knows neither the verify modes nor the
-/// certificate parameters. Returns the pool, the `host:port` it connects to
-/// (for the startup log) and the TLS settings.
+/// `sslcert` and `sslkey` ask for (#2746) and its `channel_binding`. Those
+/// parameters are read here and taken off the URL, since the driver knows
+/// neither the verify modes nor the certificate parameters. Returns the pool,
+/// the `host:port` it connects to (for the startup log) and the TLS settings.
 fn build_pool(database_url: &str) -> Result<(Pool, String, PostgresTlsSettings), HtsError> {
     let config_error = |message: String| {
         HtsError::StorageError(format!("Invalid PostgreSQL configuration: {message}"))
@@ -783,11 +825,19 @@ fn build_pool(database_url: &str) -> Result<(Pool, String, PostgresTlsSettings),
         tokio_postgres::config::SslMode::Require => PostgresSslMode::Require,
         _ => PostgresSslMode::Prefer,
     });
+    let channel_binding = params
+        .channel_binding
+        .unwrap_or(match pg_config.get_channel_binding() {
+            tokio_postgres::config::ChannelBinding::Disable => PostgresChannelBinding::Disable,
+            tokio_postgres::config::ChannelBinding::Require => PostgresChannelBinding::Require,
+            _ => PostgresChannelBinding::Prefer,
+        });
     let tls_settings = PostgresTlsSettings {
         mode,
         root_cert: params.root_cert,
         cert: params.cert,
         key: params.key,
+        channel_binding,
     };
     let host = match pg_config.get_hosts().first() {
         Some(tokio_postgres::config::Host::Tcp(host)) => host.clone(),
@@ -813,12 +863,64 @@ fn build_pool(database_url: &str) -> Result<(Pool, String, PostgresTlsSettings),
     // warm-hit fast paths in value_set.rs); cold expansions share
     // `EXPANSION_SLOTS` of them.
     cfg.pool = Some(deadpool_postgres::PoolConfig::new(POOL_SIZE));
-    let pool = cfg
-        .create_pool(Some(Runtime::Tokio1), connector)
+    let pool = tls_settings
+        .pool_builder(&cfg, connector)
+        .map_err(|e| {
+            HtsError::StorageError(format!("Failed to create PG pool: {}", error_chain(&e)))
+        })?
+        .runtime(Runtime::Tokio1)
+        .build()
         .map_err(|e| {
             HtsError::StorageError(format!("Failed to create PG pool: {}", error_chain(&e)))
         })?;
     Ok((pool, target, tls_settings))
+}
+
+#[cfg(test)]
+mod channel_binding_tests {
+    use super::*;
+
+    fn settings(url: &str) -> Result<PostgresTlsSettings, String> {
+        build_pool(url)
+            .map(|(_, _, settings)| settings)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn channel_binding_is_read_from_the_url_and_defaults_to_prefer() {
+        let default = settings("postgres://u:p@db/hts?sslmode=require").unwrap();
+        assert_eq!(default.channel_binding, PostgresChannelBinding::Prefer);
+
+        let require =
+            settings("postgres://u:p@db/hts?sslmode=require&channel_binding=require").unwrap();
+        assert_eq!(require.mode, PostgresSslMode::Require);
+        assert_eq!(require.channel_binding, PostgresChannelBinding::Require);
+
+        let disable = settings("postgresql://u:p@db/hts?channel_binding=disable").unwrap();
+        assert_eq!(disable.channel_binding, PostgresChannelBinding::Disable);
+
+        let dsn =
+            settings("host=db user=u dbname=hts sslmode=require channel_binding=require").unwrap();
+        assert_eq!(dsn.channel_binding, PostgresChannelBinding::Require);
+    }
+
+    #[test]
+    fn an_unknown_channel_binding_is_refused() {
+        let err = settings("postgres://u:p@db/hts?channel_binding=required").unwrap_err();
+        assert!(
+            err.contains("HTS_DATABASE_URL: channel_binding \"required\""),
+            "{err}"
+        );
+        assert!(err.contains("disable, prefer, require"), "{err}");
+    }
+
+    #[test]
+    fn channel_binding_require_is_refused_with_sslmode_disable() {
+        let err =
+            settings("postgres://u:p@db/hts?sslmode=disable&channel_binding=require").unwrap_err();
+        assert!(err.contains("channel_binding=require needs TLS"), "{err}");
+        assert!(err.contains("sslmode=disable"), "{err}");
+    }
 }
 
 // ── TerminologyMetadata ────────────────────────────────────────────────────────
@@ -1034,7 +1136,13 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     stats
                         .errors
                         .push(format!("CodeSystem '{}' import failed: {error}", cs.url));
-                    stats.count_owner_refusal(&error);
+                    stats.count_owner_refusal(
+                        &error,
+                        "CodeSystem",
+                        &cs.id,
+                        &cs.url,
+                        cs.version.as_deref(),
+                    );
                     systems_needing_closure
                         .retain(|(url, version)| url != &cs.url || version != &cs.version);
                     continue;
@@ -1066,7 +1174,13 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     stats
                         .errors
                         .push(format!("ValueSet '{}' import failed: {error}", vs.url));
-                    stats.count_owner_refusal(&error);
+                    stats.count_owner_refusal(
+                        &error,
+                        "ValueSet",
+                        &vs.id,
+                        &vs.url,
+                        vs.version.as_deref(),
+                    );
                     continue;
                 }
             }
@@ -1087,7 +1201,13 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     stats
                         .errors
                         .push(format!("ConceptMap '{}' import failed: {error}", cm.url));
-                    stats.count_owner_refusal(&error);
+                    stats.count_owner_refusal(
+                        &error,
+                        "ConceptMap",
+                        &cm.id,
+                        &cm.url,
+                        cm.version.as_deref(),
+                    );
                     continue;
                 }
             }
