@@ -6,6 +6,11 @@
 //! to render the frame. Every response of the UI router therefore carries
 //! `Content-Security-Policy: frame-ancestors …` and, where the policy has an
 //! equivalent, `X-Frame-Options`.
+//!
+//! The same responses carry the script policy of
+//! [`helios_ui_chrome::scripting`] as a second `Content-Security-Policy`
+//! header, so a page runs script only from the UI's own origin. A browser
+//! enforces every policy it is sent.
 
 use std::sync::{Arc, RwLock};
 
@@ -15,7 +20,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use helios_ui_chrome::framing::FrameAncestors;
+use helios_ui_chrome::{framing::FrameAncestors, scripting::SCRIPT_POLICY};
 
 static FRAME_ANCESTORS: RwLock<Option<FrameAncestors>> = RwLock::new(None);
 
@@ -59,18 +64,27 @@ impl FramingHeaders {
         Arc::new(headers)
     }
 
-    /// Adds the policy to a response. A `frame-ancestors` directive or an
+    /// Adds the framing policy and the script policy to a response. A
+    /// `frame-ancestors` directive, a `script-src` directive or an
     /// `X-Frame-Options` value the handler set itself is left as it is.
     fn apply(&self, headers: &mut HeaderMap) {
-        let already_restricted = headers
+        let existing: Vec<String> = headers
             .get_all(header::CONTENT_SECURITY_POLICY)
             .iter()
             .filter_map(|value| value.to_str().ok())
-            .any(|value| value.to_ascii_lowercase().contains("frame-ancestors"));
-        if !already_restricted {
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let sets = |directive: &str| existing.iter().any(|value| value.contains(directive));
+        if !sets("frame-ancestors") {
             headers.append(
                 header::CONTENT_SECURITY_POLICY,
                 self.content_security_policy.clone(),
+            );
+        }
+        if !sets("script-src") {
+            headers.append(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(SCRIPT_POLICY),
             );
         }
         if let Some(value) = &self.x_frame_options {
@@ -81,7 +95,8 @@ impl FramingHeaders {
     }
 }
 
-/// Middleware: stamps the framing policy on every response of the UI router.
+/// Middleware: stamps the framing policy and the script policy on every
+/// response of the UI router.
 pub(crate) async fn restrict_framing(
     headers: Arc<FramingHeaders>,
     request: Request,
@@ -114,7 +129,7 @@ mod tests {
         let headers = applied(&FrameAncestors::none(), HeaderMap::new());
         assert_eq!(
             values(&headers, header::CONTENT_SECURITY_POLICY),
-            ["frame-ancestors 'none'"]
+            ["frame-ancestors 'none'", SCRIPT_POLICY]
         );
         assert_eq!(values(&headers, header::X_FRAME_OPTIONS), ["DENY"]);
     }
@@ -125,7 +140,7 @@ mod tests {
         let headers = applied(&policy, HeaderMap::new());
         assert_eq!(
             values(&headers, header::CONTENT_SECURITY_POLICY),
-            ["frame-ancestors https://portal.example.org"]
+            ["frame-ancestors https://portal.example.org", SCRIPT_POLICY]
         );
         assert!(headers.get(header::X_FRAME_OPTIONS).is_none());
     }
@@ -140,7 +155,25 @@ mod tests {
         let headers = applied(&FrameAncestors::none(), existing);
         assert_eq!(
             values(&headers, header::CONTENT_SECURITY_POLICY),
-            ["default-src 'self'", "frame-ancestors 'none'"]
+            [
+                "default-src 'self'",
+                "frame-ancestors 'none'",
+                SCRIPT_POLICY
+            ]
+        );
+    }
+
+    #[test]
+    fn a_script_policy_of_the_handler_is_not_doubled() {
+        let mut existing = HeaderMap::new();
+        existing.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("Script-Src 'none'"),
+        );
+        let headers = applied(&FrameAncestors::none(), existing);
+        assert_eq!(
+            values(&headers, header::CONTENT_SECURITY_POLICY),
+            ["Script-Src 'none'", "frame-ancestors 'none'"]
         );
     }
 
@@ -158,7 +191,7 @@ mod tests {
         let headers = applied(&FrameAncestors::none(), existing);
         assert_eq!(
             values(&headers, header::CONTENT_SECURITY_POLICY),
-            ["default-src 'self'; Frame-Ancestors 'self'"]
+            ["default-src 'self'; Frame-Ancestors 'self'", SCRIPT_POLICY]
         );
         assert_eq!(values(&headers, header::X_FRAME_OPTIONS), ["SAMEORIGIN"]);
     }
