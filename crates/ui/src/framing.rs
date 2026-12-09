@@ -1,0 +1,198 @@
+//! Tells browsers which pages may show `/ui` inside a frame.
+//!
+//! A page that frames the UI can overlay it and steer a signed-in visitor's
+//! clicks onto its one-click actions. Those clicks are same-origin requests,
+//! so the cross-site write check does not see them; the browser has to refuse
+//! to render the frame. Every response of the UI router therefore carries
+//! `Content-Security-Policy: frame-ancestors …` and, where the policy has an
+//! equivalent, `X-Frame-Options`.
+//!
+//! The same responses carry the script policy of
+//! [`helios_ui_chrome::scripting`] as a second `Content-Security-Policy`
+//! header, so a page runs script only from the UI's own origin. A browser
+//! enforces every policy it is sent.
+
+use std::sync::{Arc, RwLock};
+
+use axum::{
+    extract::Request,
+    http::{HeaderMap, HeaderValue, header},
+    middleware::Next,
+    response::Response,
+};
+use helios_ui_chrome::{framing::FrameAncestors, scripting::SCRIPT_POLICY};
+
+static FRAME_ANCESTORS: RwLock<Option<FrameAncestors>> = RwLock::new(None);
+
+/// Install the pages allowed to frame the UI. Called once from the server's
+/// startup, before the UI is mounted; the most recent call wins, and a router
+/// mounted without one lets nobody frame it.
+pub fn set_frame_ancestors(policy: FrameAncestors) {
+    *FRAME_ANCESTORS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(policy);
+}
+
+/// The policy a router mounted now answers with.
+pub(crate) fn installed() -> FrameAncestors {
+    FRAME_ANCESTORS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+/// The response header values of one [`FrameAncestors`] policy.
+#[derive(Debug, Clone)]
+pub(crate) struct FramingHeaders {
+    content_security_policy: HeaderValue,
+    x_frame_options: Option<HeaderValue>,
+}
+
+impl FramingHeaders {
+    pub(crate) fn new(policy: &FrameAncestors) -> Arc<Self> {
+        let none = FrameAncestors::none();
+        let headers = HeaderValue::from_str(&policy.content_security_policy())
+            .map(|content_security_policy| Self {
+                content_security_policy,
+                x_frame_options: policy.x_frame_options().map(HeaderValue::from_static),
+            })
+            .unwrap_or_else(|_| Self {
+                content_security_policy: HeaderValue::from_static("frame-ancestors 'none'"),
+                x_frame_options: none.x_frame_options().map(HeaderValue::from_static),
+            });
+        Arc::new(headers)
+    }
+
+    /// Adds the framing policy and the script policy to a response. A
+    /// `frame-ancestors` directive, a `script-src` directive or an
+    /// `X-Frame-Options` value the handler set itself is left as it is.
+    fn apply(&self, headers: &mut HeaderMap) {
+        let existing: Vec<String> = headers
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let sets = |directive: &str| existing.iter().any(|value| value.contains(directive));
+        if !sets("frame-ancestors") {
+            headers.append(
+                header::CONTENT_SECURITY_POLICY,
+                self.content_security_policy.clone(),
+            );
+        }
+        if !sets("script-src") {
+            headers.append(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(SCRIPT_POLICY),
+            );
+        }
+        if let Some(value) = &self.x_frame_options {
+            headers
+                .entry(header::X_FRAME_OPTIONS)
+                .or_insert_with(|| value.clone());
+        }
+    }
+}
+
+/// Middleware: stamps the framing policy and the script policy on every
+/// response of the UI router.
+pub(crate) async fn restrict_framing(
+    headers: Arc<FramingHeaders>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    headers.apply(response.headers_mut());
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn applied(policy: &FrameAncestors, mut headers: HeaderMap) -> HeaderMap {
+        FramingHeaders::new(policy).apply(&mut headers);
+        headers
+    }
+
+    fn values(headers: &HeaderMap, name: header::HeaderName) -> Vec<String> {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_default_policy_forbids_every_frame() {
+        let headers = applied(&FrameAncestors::none(), HeaderMap::new());
+        assert_eq!(
+            values(&headers, header::CONTENT_SECURITY_POLICY),
+            ["frame-ancestors 'none'", SCRIPT_POLICY]
+        );
+        assert_eq!(values(&headers, header::X_FRAME_OPTIONS), ["DENY"]);
+    }
+
+    #[test]
+    fn a_listed_origin_is_named_and_x_frame_options_is_left_out() {
+        let policy = FrameAncestors::parse("https://portal.example.org").unwrap();
+        let headers = applied(&policy, HeaderMap::new());
+        assert_eq!(
+            values(&headers, header::CONTENT_SECURITY_POLICY),
+            ["frame-ancestors https://portal.example.org", SCRIPT_POLICY]
+        );
+        assert!(headers.get(header::X_FRAME_OPTIONS).is_none());
+    }
+
+    #[test]
+    fn an_unrelated_policy_of_the_handler_is_kept_and_ours_is_added() {
+        let mut existing = HeaderMap::new();
+        existing.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'self'"),
+        );
+        let headers = applied(&FrameAncestors::none(), existing);
+        assert_eq!(
+            values(&headers, header::CONTENT_SECURITY_POLICY),
+            [
+                "default-src 'self'",
+                "frame-ancestors 'none'",
+                SCRIPT_POLICY
+            ]
+        );
+    }
+
+    #[test]
+    fn a_script_policy_of_the_handler_is_not_doubled() {
+        let mut existing = HeaderMap::new();
+        existing.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("Script-Src 'none'"),
+        );
+        let headers = applied(&FrameAncestors::none(), existing);
+        assert_eq!(
+            values(&headers, header::CONTENT_SECURITY_POLICY),
+            ["Script-Src 'none'", "frame-ancestors 'none'"]
+        );
+    }
+
+    #[test]
+    fn a_framing_decision_of_the_handler_is_not_overridden() {
+        let mut existing = HeaderMap::new();
+        existing.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'self'; Frame-Ancestors 'self'"),
+        );
+        existing.insert(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("SAMEORIGIN"),
+        );
+        let headers = applied(&FrameAncestors::none(), existing);
+        assert_eq!(
+            values(&headers, header::CONTENT_SECURITY_POLICY),
+            ["default-src 'self'; Frame-Ancestors 'self'", SCRIPT_POLICY]
+        );
+        assert_eq!(values(&headers, header::X_FRAME_OPTIONS), ["SAMEORIGIN"]);
+    }
+}

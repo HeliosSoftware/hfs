@@ -91,7 +91,12 @@ A `system/` or `user/` scope grants the operation on every resource of the type 
 | `PUT /Patient/123` | update | `u` |
 | `PATCH /Patient/123` | update | `u` |
 | `DELETE /Patient/123` | delete | `d` |
-| `GET /Patient/_history` | history | `r` |
+| `GET /Patient/123/_history/2` | vread | `r` |
+| `GET /Patient/123/_history` | history (instance) | `r` |
+| `GET /Patient/_history` | history (type) | `s` |
+| `GET /_history` | history (system) | `s` on every type (`*.s`) |
+
+History follows SMART App Launch 2.2 (#2980): `r` covers read, vread and instance history; `s` covers type and system search and type and system history. A token holding only `r` on a type can therefore read and vread its resources and walk one resource's history, but cannot list the type through `GET [type]/_history`, just as it cannot through `GET [type]`. System history spans every type, so it needs a wildcard-type scope carrying `s` (`system/*.s`, `user/*.rs`, …). A batch or transaction `GET` entry is judged as the direct request is. HFS parses SMART v2 scopes only; a v1 scope such as `patient/Patient.read` grants nothing. Until #2980 type and system history were authorized with `r`: a history-sync client that holds only `.r` (or `*.r`) needs its grant widened to `.rs` (or `*.rs`).
 
 ### Asynchronous job routes
 
@@ -151,11 +156,25 @@ The web UI (`crates/ui`) signs users in with **Authorization Code + PKCE**
 against the same IdP (issue #1449). HFS is not the authorization server: the
 browser is sent to the IdP's login screen, comes back to `/ui/callback` with a
 code, and HFS exchanges it for tokens that stay **server-side**, referenced by
-an `HttpOnly; SameSite=Lax` session cookie (`hfs_session`). The auth middleware
+an `HttpOnly; SameSite=Lax` session cookie. The cookie is named
+`__Host-hfs_session` (and the short-lived pending-login cookie
+`__Host-hfs_login`): a browser accepts a `__Host-` cookie only from the host
+itself, over HTTPS, so another host under the same parent domain cannot set
+one. With `HFS_UI_LOGIN_COOKIE_SECURE=false` the names are the unprefixed
+`hfs_session` and `hfs_login`, because a browser rejects a `__Host-` cookie
+that is not `Secure`. A request that carries two cookies of the same name is
+treated as carrying none. The auth middleware
 then treats a request carrying that cookie — and no `Authorization` header of
 its own — as if it had sent `Authorization: Bearer <session access token>`, so
 the pages' browser-originated FHIR calls are validated, scope-checked and
-audited exactly like any bearer. A cross-site request never rides the cookie.
+audited exactly like any bearer. Only a request from this origin rides the
+cookie: one that a page on another origin sent, a sibling subdomain included
+(`Sec-Fetch-Site` other than `same-origin` or `none`, or, without that header,
+an `Origin` that names neither the request's `Host` nor `HFS_BASE_URL`), is
+answered `401` on every method, reads included, and audited as a cross-origin
+refusal (#3182). Under `/ui` such a read is answered `403` unless it is a
+navigation (`Sec-Fetch-Mode: navigate`), so a link from another site to a UI
+page still opens it.
 
 Off unless `HFS_UI_LOGIN_CLIENT_ID` is set (auth must be enabled). With
 authentication enabled and no client id, the UI still renders but every
@@ -175,7 +194,7 @@ and deleted submissions for an anonymous caller.
 | `HFS_UI_LOGIN_CLIENT_SECRET` | unset | Only for a confidential client; a public PKCE client leaves it unset |
 | `HFS_UI_LOGIN_REDIRECT_URI` | `{HFS_BASE_URL}/ui/callback` | The `redirect_uri` registered at the IdP |
 | `HFS_UI_LOGIN_SCOPES` | `openid profile email` | Scopes requested at authorization |
-| `HFS_UI_LOGIN_COOKIE_SECURE` | `true` | `Secure` attribute on the session cookie. Set `false` only for plain-HTTP local development |
+| `HFS_UI_LOGIN_COOKIE_SECURE` | `true` | `Secure` attribute on the session cookie, and with it the `__Host-` name prefix. Set `false` only for plain-HTTP local development: the cookies are then named `hfs_session` / `hfs_login`, which another host under the same parent domain can overwrite |
 
 A page that starts a job on the user's behalf — the Export page's `$export`
 kick-off, poll and download, the SQL Export page's `$sql-export`, the

@@ -49,13 +49,15 @@ use super::runtime::{RuntimeParam, SqlRunPlan, prepare_sql_run_plan};
 /// [`COLUMNAR_BATCH_ROWS`] rows, so a couple of them is plenty of read-ahead.
 const BATCH_CHANNEL_BUFFER: usize = 2;
 
-/// SQLite VM instructions between two checks of whether a view's rows are
-/// still wanted.
+/// SQLite VM instructions between two checks of whether a statement's result
+/// is still wanted.
 const ABANDON_CHECK_OPS: std::ffi::c_int = 10_000;
 
 /// A pooled connection that interrupts its running statement once nobody
 /// reads the rows any more: the request timed out, the client went away, or
-/// the export job was cancelled.
+/// the export job was cancelled. The SQL-on-FHIR runner and
+/// [`SqliteBackend`](crate::backends::sqlite::SqliteBackend)'s blocking reads
+/// use it.
 ///
 /// A statement that yields nothing for a long time, such as the sort before
 /// the first row of a cross product of sibling `forEach` clauses, would
@@ -66,14 +68,14 @@ const ABANDON_CHECK_OPS: std::ffi::c_int = 10_000;
 /// With a budget ([`SofRunner::with_statement_timeout`]) it also interrupts
 /// the statement once the budget has passed, and [`Self::statement_error`]
 /// reports that as [`SofError::Timeout`].
-struct WatchedConnection {
+pub(crate) struct WatchedConnection {
     conn: r2d2::PooledConnection<SqliteConnectionManager>,
     deadline: Option<Instant>,
     in_read_tx: bool,
 }
 
 impl WatchedConnection {
-    fn new(
+    pub(crate) fn new(
         conn: r2d2::PooledConnection<SqliteConnectionManager>,
         abandoned: impl Fn() -> bool + Send + 'static,
         budget: Option<Duration>,
@@ -88,7 +90,7 @@ impl WatchedConnection {
     ) -> Self {
         let stop = move || abandoned() || deadline.is_some_and(|at| Instant::now() >= at);
         if let Err(e) = conn.progress_handler(ABANDON_CHECK_OPS, Some(stop)) {
-            tracing::warn!(error = %e, "could not watch a SQL-on-FHIR statement for abandonment");
+            tracing::warn!(error = %e, "could not watch a SQLite statement for abandonment");
         }
         Self {
             conn,

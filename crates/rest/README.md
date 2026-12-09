@@ -91,6 +91,10 @@ cargo run --bin rest-server -- --port 3000 --log-level debug
 
 History reads (instance, type and system `_history`) accept `_count` (capped at `HFS_MAX_PAGE_SIZE`), `_since` (an RFC 3339 instant with a time zone, such as `2024-01-01T00:00:00Z`; only versions created at or after it are returned) and `_format`, each at most once. FHIR's general parameters `_pretty`, `_summary` and `_elements` are accepted but not applied to history. The other history parameters FHIR defines, `_at`, `_list` and `_sort`, are not implemented. They are refused with `400 Bad Request` and an OperationOutcome with issue code `not-supported`, whatever their value and whatever `Prefer: handling` the request sends, because answering with the unfiltered, default-ordered history would look like a filtered or sorted answer. Use `_since` to narrow a history read by time. Any other parameter is refused with `400` (issue code `invalid`) under `Prefer: handling=strict` and ignored otherwise: unlike a searchset, a history Bundle has nowhere to report an ignored parameter. A `_count` that is not a non-negative integer, a `_since` that is not an instant, or a repeated `_count`, `_since` or `_format` is a `400` with issue code `invalid`. History Bundles carry a `self` link and, when there is another page, a `next` link that carries the effective `_count` (the default when the request sent none, capped at `HFS_MAX_PAGE_SIZE`) plus the request's `_since` and `_format`: follow `next` to read the following page. A `_count=0` page has no `next`. Its `_cursor` is opaque, so use the link as given; a `_cursor` that does not decode, or a repeated one, is a `400` with issue code `invalid`.
 
+With auth enabled, instance history and vread need the SMART `r` permission on the type, type history needs `s` on the type, and system history `s` on every type (a wildcard such as `system/*.s`), directly and as a Bundle `GET` entry (#2980, SMART App Launch 2.2). See the [operation-to-permission mapping](../auth/README.md#operation-to-permission-mapping).
+
+A token search with `:in`, or with `:below` / `:above` on a `system|code` value, is expanded by the terminology server set in `HFS_TERMINOLOGY_SERVER` (`POST ValueSet/$expand`) before the search runs, also when the parameter ends a chain (`subject.gender:in=…`) or a `_has`. This applies to type-level searches (`GET [type]?…` and `POST [type]/_search`) and to search entries in a batch or transaction Bundle; compartment and system-level searches do not expand these modifiers. When the expansion fails, `Prefer: handling` decides what happens (#3466); a Bundle search entry follows the Bundle request's `Prefer: handling` (before #3466 it was always lenient). Under `Prefer: handling=strict` the search fails with an OperationOutcome instead of running without the filter: `400 Bad Request` (issue code `invalid`) when the terminology server answers `404` (it does not know the ValueSet) or another `4xx` such as `400` or `410`; `422 Unprocessable Entity` (issue code `processing`) when it answers `422` or reports `too-costly` (HTS does so above `HTS_MAX_EXPANSION_SIZE`, default 3500, and also answers `422` for, for example, a circular ValueSet reference); `501 Not Implemented` when it answers `501`; and `503 Service Unavailable` (issue code `transient`, with `Retry-After`) when it cannot be reached, answers `401`, `403`, `429` or another `5xx`, or answers something that is not an expansion. The error names the parameter as the client wrote it (for example `subject.gender:in`); it does not echo the terminology server's answer or connection details. Under lenient handling (the default) the parameter is dropped and the searchset carries one `search.mode = outcome` entry (severity `warning`, code `incomplete`) naming each dropped parameter as written and why, so a client can tell the result is wider than it asked for. That entry is on the first page only: the `self` and `next` links leave the dropped parameter out, so later pages are the wider search without the warning. It is not added to a `_summary=count` answer, which has no entries, so a client that counts and must not over-count should send `handling=strict`. Once the terminology server is found unreachable in a request, the request's remaining terminology parameters are dropped without calling it again. An expansion with no codes (an empty `contains`, or an `expansion` without `contains`) is not a failure: the parameter then matches nothing. `:not-in` is not implemented and is answered `501 Not Implemented`, as is every terminology modifier when `HFS_TERMINOLOGY_SERVER` is unset.
+
 A `DELETE [type]/[id]` of a resource that never existed, or that is already deleted, is a successful no-op (#2523): `204 No Content`, or `200 OK` with an informational OperationOutcome (`severity` `information`, `code` `informational`, saying nothing was deleted) when the request sends `Prefer: return=OperationOutcome` — the answer a conditional `DELETE [type]?criteria` that matches nothing already gives. FHIR R4, R4B and R5 ([http.html#delete](https://hl7.org/fhir/R4/http.html#delete)) say a server should answer `200` or `204` "if the resource does not exist at all", and that deleting a resource that is already deleted "has no effect". Nothing is written for it — no history version, no tombstone, no `lastUpdated` change — and no subscription notice is sent; the AuditEvent records a successful delete of the addressed `Type/id`. A batch or transaction `DELETE` entry answers the same `204`, and the rest of the transaction commits. This holds on every storage backend, S3 included (S3 refuses transaction Bundles outright, so there it covers the plain delete and batch entries). With `If-Match` (or a Bundle entry's `ifMatch`) an absent or deleted resource is still `412 Precondition Failed`, and a read of a deleted resource is still `410 Gone`. Until #2523 the answer was `404 Not Found` (`410 Gone` on S3 for an already-deleted id), and a transaction entry failed the whole Bundle with `400`: a client that read the `404` as "it was not there" now gets `204`, or `200` with the OperationOutcome above.
 
 The same URLs in a batch or transaction `GET` entry are answered like the direct requests (#2380): a vread entry carries the requested version (or is a `404` / `410` entry), and a history entry carries the `history` Bundle, with the parameters, refusals and links above and the Bundle request's `Prefer: handling`; `_format` in an entry URL is ignored. In a transaction they run after the writes, as search entries do: a refused or malformed parameter fails the whole transaction before anything is written, while a missing or deleted version is that entry's own error.
@@ -373,7 +377,7 @@ Bulk export is available on the `sqlite`, `postgres`, `sqlite-elasticsearch`, an
 |----------|---------|-------------|
 | `HFS_BULK_EXPORT_ENABLED` | `true` | Master switch — when `false`, all `$export` endpoints return `501` and `/metadata` lists none of them. |
 | `HFS_BULK_EXPORT_OUTPUT_BACKEND` | `local-fs` | Output store: `local-fs` or `s3`. |
-| `HFS_BULK_EXPORT_OUTPUT_DIR` | `${HFS_DATA_DIR}/exports` | Local-FS output root. Job directories and output files created under it are owner-only (`0700` / `0600`) on Unix. |
+| `HFS_BULK_EXPORT_OUTPUT_DIR` | `${HFS_DATA_DIR}/exports` | Local-FS output root. Job directories and output files created under it are owner-only (`0700` / `0600`) on Unix. With `OUTPUT_BACKEND=s3`, parts not yet uploaded are buffered in `export-s3-scratch` under it; that directory is emptied at startup and removed on a graceful shutdown, so each running instance needs its own (#3196). If it cannot be created, a private temporary directory is used, which a crash leaves behind. |
 | `HFS_BULK_EXPORT_S3_BUCKET` | *(none)* | S3 bucket — required when `OUTPUT_BACKEND=s3`. |
 | `HFS_BULK_EXPORT_S3_ENDPOINT` | *(AWS)* | S3-compatible endpoint URL (e.g. MinIO). |
 | `HFS_BULK_EXPORT_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing for S3-compatible providers. Forced on when `HFS_BULK_EXPORT_S3_ENDPOINT` is set. |
@@ -417,6 +421,9 @@ them, and exposes results through a status manifest.
 - **Scope**: every surface requires the `system/bulk-submit` SMART scope when auth is
   enabled; status, cancel and file surfaces, and a kick-off or status kick-off that
   names an existing submission, also enforce submission ownership.
+- **Submitter binding**: with `HFS_BULK_SUBMIT_SUBMITTERS` set, a kick-off or status
+  kick-off may name only a submitter Identifier mapped to its client; see
+  [Binding submitters to clients](#binding-submitters-to-clients).
 - **Poll pacing**: an in-progress poll advertises `Retry-After`
   (`HFS_BULK_SUBMIT_RETRY_AFTER`). While the submission is still pre-ingest — queued,
   reading the remote manifest, sizing or downloading files — the shorter
@@ -426,11 +433,18 @@ them, and exposes results through a status manifest.
   is throttled with `429` plus a `Retry-After` pointing at the end of the rate window
   (`HFS_BULK_SUBMIT_POLL_RATE_LIMIT` / `_POLL_RATE_WINDOW`). Buckets are per client
   (principal, else peer address, an IPv6 peer by its /64 network per
-  `HFS_RATE_LIMIT_IPV6_PREFIX`) per poll token. A poll that answers `404` (a token
+  `HFS_RATE_LIMIT_IPV6_PREFIX`; behind a reverse proxy listed in
+  `HFS_TRUSTED_PROXIES`, the client address it reports in `X-Forwarded-For`)
+  per poll token. A poll that answers `404` (a token
   that resolves to nothing, or to a submission the client may not see) also spends
   one of the client's `HFS_BULK_SUBMIT_POLL_RATE_LIMIT` misses per window, shared by
   all its tokens and checked before the lookup, so inventing tokens earns a `429`
-  instead of a fresh bucket and a database read each time. A caller with neither a
+  instead of a fresh bucket and a database read each time. Cancel
+  (`DELETE /bulk-submit-status/{poll_token}`) and artifact download
+  (`GET /bulk-submit-file/{poll_token}/{part}`) take the same token and spend the same
+  misses: a `404` for the token on either route counts, and once the budget is spent
+  they answer `429` before the lookup too. An unknown `{part}` of a submission the
+  client may read is not a miss. A caller with neither a
   principal nor a peer address is not billed for misses. Each limiter holds at most
   100,000 buckets; a new key past that is refused with `429` for a window.
 - **Backends**: available on `sqlite`, `postgres`, and their `-elasticsearch`
@@ -457,9 +471,12 @@ them, and exposes results through a status manifest.
   the headers HFS sets, so a provider credential (`Authorization`) wins. A header
   that routes the request or frames the transfer is refused with `400` on the
   kick-off: `Host`, `Range`, `If-Range`, `Accept-Encoding`, `Content-Length`,
-  `Transfer-Encoding`, `Connection`, `TE`, `Trailer`, `Upgrade`, `Keep-Alive` and
-  `Proxy-*`. The trusted-provider check judges the URL, and `Host` would otherwise
-  pick the backend that answers on an origin that routes by it.
+  `Transfer-Encoding`, `Connection`, `TE`, `Trailer`, `Upgrade`, `Keep-Alive`,
+  `Proxy-*`, `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Original-URL`,
+  `X-Rewrite-URL`, `X-HTTP-Method-Override`, `X-HTTP-Method` and
+  `X-Method-Override`. The trusted-provider check judges the URL, and `Host` or a
+  forwarding or rewrite header would otherwise pick the backend, path or method
+  that answers on an origin that trusts it.
 - **Resume after a lease reclaim**: every backend records each output file the
   worker walked to its end, and the run that reclaims the manifest skips those
   files; the file that was in flight resumes past the lines its committed batches
@@ -484,7 +501,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 |----------|---------|-------------|
 | `HFS_BULK_SUBMIT_ENABLED` | `true` | Master switch — when `false`, all `$bulk-submit` endpoints return `501`. |
 | `HFS_BULK_SUBMIT_OUTPUT_BACKEND` | `local-fs` | Status-artifact store: `local-fs` or `s3`. |
-| `HFS_BULK_SUBMIT_OUTPUT_DIR` | `${HFS_DATA_DIR}/submit` | Local-FS artifact root. Job directories and artifact files created under it are owner-only (`0700` / `0600`) on Unix. |
+| `HFS_BULK_SUBMIT_OUTPUT_DIR` | `${HFS_DATA_DIR}/submit` | Local-FS artifact root. Job directories and artifact files created under it are owner-only (`0700` / `0600`) on Unix. With `OUTPUT_BACKEND=s3`, artifacts not yet uploaded are buffered in `submit-s3-scratch` under it; that directory is emptied at startup and removed on a graceful shutdown, so each running instance needs its own (#3196). If it cannot be created, a private temporary directory is used, which a crash leaves behind. |
 | `HFS_BULK_SUBMIT_S3_BUCKET` | *(none)* | S3 bucket — required when `OUTPUT_BACKEND=s3`. |
 | `HFS_BULK_SUBMIT_S3_ENDPOINT` | *(AWS)* | S3-compatible endpoint URL (e.g. MinIO). Blank is treated as unset. |
 | `HFS_BULK_SUBMIT_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing for S3-compatible providers; forced on when `HFS_BULK_SUBMIT_S3_ENDPOINT` is set. |
@@ -495,7 +512,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_RETRY_AFTER` | `120` | `Retry-After` (seconds) advertised on an in-progress status poll once ingestion has started. |
 | `HFS_BULK_SUBMIT_PRE_INGEST_RETRY_AFTER` | `10` | `Retry-After` (seconds) advertised while the submission is pre-ingest (queued / reading manifest / sizing / downloading). Never above `RETRY_AFTER`, never below `POLL_RATE_WINDOW / POLL_RATE_LIMIT`. |
 | `HFS_BULK_SUBMIT_MANIFEST_PAGE_SIZE` | `1000` | Max `output` + `outcome` + `deleted` entries per status-manifest page; further pages are chained by `link[]` `next`. `0` disables pagination. |
-| `HFS_BULK_SUBMIT_POLL_RATE_LIMIT` | `10` | Status polls allowed per client, per submission, per rate window, and polls answering `404` allowed per client across all tokens per window. `0` disables poll rate limiting. |
+| `HFS_BULK_SUBMIT_POLL_RATE_LIMIT` | `10` | Status polls allowed per client, per submission, per rate window, and poll, cancel and file requests answering `404` for their token allowed per client across all tokens per window. `0` disables poll rate limiting. |
 | `HFS_BULK_SUBMIT_POLL_RATE_WINDOW` | `60` | Sliding window for the poll rate limit, seconds. |
 | `HFS_BULK_SUBMIT_WORKER_CONCURRENCY` | `2` | In-process submit-worker pool size. The same value bounds automatic deferred-reindex generations to `W` active jobs and `2W` resident tenants per `ReindexOperation`; there is no separate reindex-concurrency setting. |
 | `HFS_BULK_SUBMIT_FILE_CONCURRENCY` | `1` | How many of a single manifest's files one worker ingests at once (fan-out). **SQLite always runs at `1` regardless of the configured value** because it serialises writers; a higher fan-out queues batch writes behind one lock until they outlast `busy_timeout` and abort the import (#942). On standalone PostgreSQL, an effective value above `1` runs admitted output files in independent Tokio tasks. Existing standalone PostgreSQL deployments configured above `1` change scheduling on upgrade. Setting `1` restores inline scheduling and also reduces concurrency to one; there is no switch that keeps inline scheduling above `1`. Every other mode, including PostgreSQL plus Elasticsearch, keeps inline scheduling at its current effective concurrency. |
@@ -503,17 +520,20 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_DISABLE_LOCAL_WORKER` | `false` | Disable in-pod workers. |
 | `HFS_BULK_SUBMIT_MAX_CONCURRENT_PER_TENANT` | `4` | Per-tenant active-submission cap (kick-off returns `429` if exceeded). |
 | `HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS` | `16` | Server-wide active-submission cap, counted across all tenants, applied to a kick-off without an authenticated principal (must be ≥ 1; kick-off returns `429` if exceeded). With authentication off the tenant is whatever the caller names, so the per-tenant cap alone does not bound one caller. |
+| `HFS_BULK_SUBMIT_MAX_QUEUED_MANIFESTS_PER_SUBMISSION` | `16` | Manifests one submission may have queued (`pending` or `processing`) at a time (must be ≥ 1). A kick-off that would add one more returns `429` with `Retry-After` and changes nothing; the same kick-off is accepted once a queued manifest finishes. A manifest the kick-off replaces with `replacesManifestUrl` is not counted. A submission holds one place under the two caps above however many manifests it carries, so this is what bounds the work one open submission can queue. |
 | `HFS_BULK_SUBMIT_BATCH_SIZE` | `1000` | Resources per ingestion batch, one database transaction each. Was `100` before #945. Honoured by the worker since #1127 (before, every run used `100` whatever this said). An older measurement (index-during-ingest on, before the Elasticsearch recipe below) found `1000` slower than `100`. The recipe below, measured later on the same 133,527-resource slice, uses `1000` as part of a combined setting and was the better combination; batch size alone was not isolated again. |
 | `HFS_BULK_SUBMIT_MAX_LINE_BYTES` | `134217728` | Longest line of an NDJSON input file the ingest buffers before parsing it (bytes). A longer line is rejected like a malformed one, its bytes are discarded up to the next newline, and the file continues or aborts under the `max_errors` rules, so one provider-served line can never take more than this much memory in the server process. The default is the REST API body ceiling, so a submitted resource may be as large as one the API accepts. |
 | `HFS_BULK_SUBMIT_FETCH_READ_TIMEOUT` | `60` | Seconds the input-file fetcher waits for the next bytes before treating the body as broken and resuming it with `Range`. Connecting is capped at 10 s. |
 | `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT` | `600` | Wall-clock budget, in seconds, for downloading one JWE-encrypted input file, which is buffered whole before it can be decrypted. Past it the file fails and is not fetched again. Unencrypted files stream and are bounded by the read timeout and the resume limit instead. Must be `> 0`. |
+| `HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET` | `1800` | Wall-clock budget, in seconds, one run of a manifest may spend on input files that could not be opened, added up across its `output` and `deleted` files. A JWE-encrypted file is downloaded whole as part of opening it, so each one that runs out of `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT` is charged its full time. Once the sum reaches the budget the files not yet started are not fetched: each is recorded as a failed file whose error names this setting, and the manifest ends `failed`. Files that open are never charged, however large. Must be `> 0`. |
 | `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC` | `1024` | Floor, in bytes per second as received on the wire, on the average rate of a streamed (unencrypted) input file. The read timeout only bounds idle time and the resume limit only counts failures, so neither ends a body that keeps arriving a little at a time; a file whose origin averages below this floor over a window (next row) fails with an error naming this setting and is not fetched again, and the worker moves on. Only time spent waiting on the origin counts, so a slow database does not fail a fast origin. `0` sets no floor. |
 | `HFS_BULK_SUBMIT_MIN_STREAM_WINDOW` | `120` | Seconds spent waiting on the origin over which `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC` is averaged. Each window is judged on its own, so a fast start buys no credit for a later crawl. Must be `> 0`. |
 | `HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT` | `600` | Wall-clock budget, in seconds, for fetching one remote Bulk Export manifest. The read timeout above only bounds idle time, so a body that keeps producing bytes never trips it; past this budget the manifest fails with a fetch error and the worker moves on to the next claim. The claim itself prefers tenants holding no live lease, so one tenant cannot take every worker while another tenant waits. |
 | `HFS_BULK_SUBMIT_SIZING_TIMEOUT` | `60` | Wall-clock budget, in seconds, for sizing a manifest's output files (one `HEAD` each) before the ingest. Sizing only feeds the progress percentage, and a slow answer to a `HEAD` is not an error, so nothing else bounds the phase. Past this budget the worker stops sizing, logs a warning naming this setting, and ingests; the manifest does not fail, and its byte total is learned file by file, so the percentage may be missing or move backwards until every file has been opened. Must be `> 0`. |
-| `HFS_BULK_SUBMIT_MAX_ATTEMPTS` | `3` | Claims one manifest may use. A run that crashes the worker, hangs, or loses its lease leaves the manifest to be claimed again; the claim past this cap fails it, with an error artifact saying it was abandoned after N attempts, instead of running it again. A graceful-shutdown release gives its claim back, so rolling restarts do not count. Must be at least 1. |
+| `HFS_BULK_SUBMIT_MAX_ATTEMPTS` | `3` | Claims one manifest may use in a row without making progress. A run that crashes the worker, hangs, or loses its lease leaves the manifest to be claimed again; the claim past this cap fails it, with an error artifact saying it was abandoned after N attempts when the output store accepts that write, instead of running it again. A graceful-shutdown release gives its claim back, so rolling restarts do not count. A run that walks an input file to its end, or commits entries beyond the lines an earlier run of that file reached, clears the count, so only consecutive runs that advance nothing reach the cap (on the S3 backend only a finished file counts as progress). Must be at least 1. |
 | `HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES` | `67108864` (64 MiB) | Ceiling, in decoded bytes, on a Bulk Export manifest the worker fetches; the manifest is read whole, and a body that passes the ceiling fails the manifest as soon as it does. |
-| `HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES` | `1073741824` (1 GiB) | Ceiling, in decoded bytes, on a JWE-encrypted input file, which is buffered whole (the authentication tag trails the ciphertext). Unencrypted NDJSON streams and has no ceiling. |
+| `HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES` | `1073741824` (1 GiB) | Ceiling, in decoded bytes, on a JWE-encrypted input file, which is buffered whole (the authentication tag trails the ciphertext). Unencrypted NDJSON streams and has no ceiling. Memory per file is about 3.6 times its size; the budget below bounds the total. |
+| `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES` | `0` (four times the ceiling above: 4 GiB) | Memory, in bytes, that the JWE-encrypted input files in flight may hold together across every worker of the process; size the pod from this. A file is held in memory about 3.6 times over while it is downloaded and decrypted (the compact body, the decoded ciphertext and the plaintext at once), so it is charged four times its declared length before its body is read, or four times the ceiling above when the size is not known beforehand (a `gzip` transfer, a `zip` JWE, the JSON serialization). Once decrypted it keeps the size of its plaintext until it has been read. A file whose charge is not free waits for the others, whatever `HFS_BULK_SUBMIT_WORKER_CONCURRENCY` and `HFS_BULK_SUBMIT_FILE_CONCURRENCY` say. Must be `0` or at least four times the ceiling above, so that one file at the ceiling fits; lower the ceiling to lower the budget. |
 | `HFS_BULK_SUBMIT_SKIP_UNCHANGED` | `false` | SQLite and PostgreSQL: leave a stored resource untouched when the submitted one is identical apart from `meta.versionId`/`meta.lastUpdated`, so replaying a manifest writes no new versions. |
 | `HFS_BULK_SUBMIT_INDEX_QUEUE` | `16` | Committed batches each index-during-ingest writer may hold queued. |
 | `HFS_BULK_SUBMIT_INDEX_CONCURRENCY` | `4` | Index-during-ingest writer tasks; a resource always goes to the same writer, so its versions are indexed in order. |
@@ -530,9 +550,10 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_PRIVATE_KEY` | *(none)* | PEM key for the `private_key_jwt` client assertion. With `ES384` its public half is published, unauthenticated, at `GET /.well-known/bulk-submit-jwks.json` (see below). |
 | `HFS_BULK_SUBMIT_SIGNING_ALG` | `ES384` | Client-assertion signing algorithm: `ES384` or `RS384`. With `RS384` no key is published and assertions carry no `kid`. |
 | `HFS_BULK_SUBMIT_OUTBOUND_SCOPE` | `system/*.rs` | Read scope requested for file-retrieval tokens (never `system/bulk-submit`). |
-| `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` | *(none)* | Comma-separated origins (`scheme://host[:port]`) trusted as Data Providers. Unset, `$bulk-submit` fetches from any public origin the submitter names (see `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`), a file-retrieval token is sent only to the origin of the token endpoint that issued it, and the HTTP status, transport error or body detail (a manifest parse error, a failed decryption, a body above its ceiling) of a failed fetch stays in the server log rather than in the submitter's error artifact. A body that is not a JSON object with an `output` array is not a manifest and fails the manifest instead of completing it empty. Set, the `manifestUrl`, the `oauthMetadataUrl`, the token endpoint it names, every manifest output URL and every redirect must be at listed origins (the token endpoint's own origin always qualifies as a token destination); a kick-off naming another origin is refused with `400`, and fetch failures then carry their detail. An entry with a path, query or fragment fails startup. The web UI's Import page presents the server's bulk-submit client assertion only to token endpoints at listed origins; unset, its backend-services authentication is refused. |
+| `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` | *(none)* | Comma-separated entries naming the origins (`scheme://host[:port]`) trusted as Data Providers: a bare origin, or `provider=>destination1\|destination2`, the origin of a provider's token endpoint followed by the origins that may receive the tokens it issues. Unset, `$bulk-submit` fetches from any public origin the submitter names (see `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`), a file-retrieval token is sent only to the origin of the token endpoint that issued it, and the HTTP status, transport error or body detail (a manifest parse error, a failed decryption, a body above its ceiling) of a failed fetch stays in the server log rather than in the submitter's error artifact. A body that is not a JSON object with an `output` array is not a manifest and fails the manifest instead of completing it empty. Set, the `manifestUrl`, the `oauthMetadataUrl`, the token endpoint it names, every manifest output URL and every redirect must be at listed origins (a bare origin, or either side of a `=>` entry); a file-retrieval token is sent only to the origin of the token endpoint that issued it and to the destinations named for that origin, never to another listed origin (**breaking change**: a bare list no longer lets one listed origin receive a token issued at another); a kick-off naming another origin is refused with `400`, and fetch failures then carry their detail. An entry with a path, query or fragment, or with `=>` and no destination, fails startup. The web UI's Import page presents the server's bulk-submit client assertion only to token endpoints at listed origins; unset, its backend-services authentication is refused. |
 | `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS` | `false` | With no `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` listed, lets `$bulk-submit` reach loopback, private, link-local and shared addresses. Off, a kick-off naming such an address literally is `400`, and a fetch whose host resolves only to such addresses fails. For local development and CI fixtures; list an internal provider's origin in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` instead. No effect when that list is set. |
 | `HFS_BULK_SUBMIT_PROVIDER_TENANTS` | *(none)* | Comma-separated `location=tenant1|tenant2` entries: the Data Provider locations each tenant may have HFS fetch from with its outbound client identity. A location is an origin (`scheme://host[:port]`), or an origin and a path prefix (`https://ehr.example/org-a`, matched by whole path segments) when several providers share one origin. The `oauthMetadataUrl`, the token endpoint it names, the `manifestUrl` and every manifest output URL must each be at a location mapped to the submission's tenant, so a provider whose authorization server and data are at different locations is listed under each, and a mapping to an authorization server that several providers share grants nothing at their data locations. With `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set, a kick-off naming an `oauthMetadataUrl` is refused with `403` when that URL or the `manifestUrl` is not at a location mapped to its tenant, and the worker refuses the token request the same way for each URL it fetches; unset maps no provider, so every such kick-off is refused (**breaking change**, see below). Tokens are cached per tenant. An entry that is not `location=tenant`, or whose location has a query, a fragment or a percent-encoded slash, fails startup. No effect without outbound OAuth. |
+| `HFS_BULK_SUBMIT_SUBMITTERS` | *(none)* | Comma-separated `client=system\|value` entries: the submitter Identifiers each authenticated client may use. The client is the access token's `sub`; list a client once per Identifier. Set, a `$bulk-submit` or `$bulk-submit-status` kick-off whose `submitter` the client is not mapped to is refused with `403` before any submission is looked up or created (#2701). Unset, any `system/bulk-submit` client may name any submitter, as before, and the server warns at startup when authentication is on. A malformed entry fails startup. No effect with authentication disabled. See [Binding submitters to clients](#binding-submitters-to-clients). |
 | `HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH` | `false` | Lets the outbound client identity be used while authentication is disabled (`HFS_AUTH_ENABLED`). Off, a server with `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set and authentication disabled refuses to start (**breaking change**, see below): the tenant of a request is then whatever the caller sends, so `HFS_BULK_SUBMIT_PROVIDER_TENANTS` confines nothing. On, the server starts and logs a warning. For local development and CI only. No effect with authentication enabled or without outbound OAuth. |
 | `HFS_BULK_SUBMIT_DECRYPTION_KEY` | *(none)* | P-256/P-384 private key(s) for `ECDH-ES*` JWE key management — PEM (PKCS#8/SEC1) or a JWK / JWK Set. |
 
@@ -656,11 +677,35 @@ HFS_BULK_SUBMIT_PROVIDER_TENANTS="https://ehr.example.org=default"
 The `oauthMetadataUrl`, the `manifestUrl` and the file URLs all come from the
 submitter, so the token never leaves for a host the submitter chose: it is
 attached only to a request whose origin is the token endpoint's own, or one
-listed in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS`, and which is at a location
-mapped to the tenant (above). Any other request fails with a
-manifest-level error that names the origin to list. A provider whose files live
-on a different host from its authorization server (presigned object storage, a
-separate FHIR server) therefore needs its origins listed.
+that `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` names as a destination of that token
+endpoint's origin, and which is at a location mapped to the tenant (above).
+Any other request fails with a manifest-level error that names the entry to
+add. A provider whose files live on a different host from
+its authorization server (a separate FHIR server, a file host of its own) is
+therefore listed with its destinations:
+
+```bash
+HFS_BULK_SUBMIT_TRUSTED_PROVIDERS="https://auth.a.example=>https://fhir.a.example|https://files.a.example,https://ehr.b.example"
+```
+
+A token issued at `auth.a.example` goes to `auth.a.example`,
+`fhir.a.example` and `files.a.example`; a token issued at `ehr.b.example`
+goes to `ehr.b.example` only. Neither provider's token is sent to the other's
+origins, although all four are listed and may be fetched from. A bare origin
+receives only the tokens of a token endpoint on that same origin.
+
+**Breaking change.** A list of bare origins used to let a token issued at any
+listed origin travel to every other one. A deployment whose provider serves
+its files from another origin than its token endpoint must now name that
+origin as a destination (`token-endpoint-origin=>file-origin`); until it does,
+those fetches fail with a manifest-level error naming the entry to add.
+
+Name as a destination only an origin the provider alone controls. Whoever can
+serve content from a destination receives that provider's tokens, so never
+name a shared, multi-customer origin such as path-style
+`https://s3.amazonaws.com` or `https://storage.googleapis.com`, where anyone
+can host a manifest. Presigned URLs carry their own credential and need no
+bearer token: their host is no reason for a `=>` entry.
 
 The same list confines the fetches themselves. With it set, HFS sends no
 request, redirects included, to an origin that is not listed: a kick-off whose
@@ -679,7 +724,9 @@ link-local (cloud instance metadata included), shared (`100.64.0.0/10`) or
 unspecified address. A URL whose host is such an address is refused before any
 request, a kick-off naming one is `400`, and a host name is resolved through a
 resolver that drops those addresses, so a name that points inward, or rebinds
-to an inward address, has nothing to connect to. Set
+to an inward address, has nothing to connect to. The submitter reads the same
+error for such a name as for one that does not resolve; which name resolved
+inward is in the server log. Set
 `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS=true` for local development and for
 test fixtures or a Data Provider served from `127.0.0.1`; for a provider
 inside your own network, list its origin instead.
@@ -706,6 +753,52 @@ can pick the matching key from the set. Two limits:
   band.
 - One key is published, so there is no overlap window in which an old and a
   new key are both served.
+
+#### Binding submitters to clients
+
+A submission is keyed on the `submitter` Identifier and the `submissionId` in
+the kick-off body, and the first client to kick off a key owns it. Both values
+are chosen by the client, so without a binding a second `system/bulk-submit`
+client of the same tenant can name a Data Provider's submitter and claim its
+`submissionId` first; the real provider then gets `404` for its own key (#2701).
+`HFS_BULK_SUBMIT_SUBMITTERS` maps each client to the submitter Identifiers it
+may use:
+
+```bash
+HFS_BULK_SUBMIT_SUBMITTERS="ehr-client=http://ehr.example.org|ehr-1,ehr-client=http://ehr.example.org|ehr-2,lab-client=|lab"
+```
+
+- **Entries** are comma-separated `client=system|value`. A client that uses
+  several submitters is listed once per Identifier. Whitespace around an entry,
+  the client, the system or the value is ignored.
+- **The client** is the access token's `sub` claim, compared byte for byte. It
+  is the identity HFS records as the owner of the submissions it creates, so
+  the client that may name a submitter is the one that owns its submissions.
+  For a SMART Backend Services (`client_credentials`) token the `sub` is the
+  client: on many authorization servers (Okta among them) it is the
+  `client_id`, on Keycloak the
+  client's service-account user id, on Microsoft Entra ID the service
+  principal's object id. Read it from a token the client obtained. A token
+  issued to a signed-in user (the web UI's Import page submitting to this
+  server) carries the user's `sub`, so map that user.
+- **The Identifier** is split at the first `|`: the system before it, the value
+  after it, so a value may contain `|` but not `,`. A kick-off's `submitter`
+  matches when its `system` and `value` are equal to the entry's, byte for byte
+  (no URL normalisation, no case folding). `client=|value` matches a `submitter`
+  with no `system`, or an empty one. There are no wildcards.
+- **Enforcement**: a `$bulk-submit` or `$bulk-submit-status` kick-off whose
+  client is not mapped to the `submitter` it names is refused with `403` and an
+  OperationOutcome naming the client and the entry to add. The check runs
+  before any submission is looked up or created, so a refused client cannot
+  claim a key and learns nothing about whether it exists. It applies to every
+  client, a system wildcard scope included. The poll, cancel and file URLs name
+  no submitter; they stay limited to the submission's owner.
+- **Unset** (the default), any `system/bulk-submit` client may name any
+  submitter, as before, and with authentication enabled the server logs a
+  warning at startup that submitters are not bound to clients. With
+  authentication disabled there is no client to bind, so the setting has no
+  effect, and the server warns if it is set.
+- A malformed entry (no `=`, no client, no `|`, or no value) fails startup.
 
 #### Encrypted submissions (`fileEncryptionKey`)
 
@@ -846,9 +939,10 @@ Cancelling a job (`DELETE` on the status URL) deletes its already-written
 partial shards immediately and stops the job. A job still waiting for an
 `HFS_EXPORT_MAX_CONCURRENCY` slot never starts. A running job stops at its next
 checkpoint (before each subject, before each shard, and every 4096 rows it
-reads) and frees its slot. A SQL statement that is already executing is not
-interrupted; `HFS_SOF_SQLQUERY_TIMEOUT_SECS` bounds it. A mid-run failure also
-deletes the partial shards.
+reads) and frees its slot. On SQLite a SQL statement that is already executing
+in the primary database is interrupted; elsewhere it is not, and
+`HFS_SOF_SQLQUERY_TIMEOUT_SECS` bounds it. A mid-run failure also deletes the
+partial shards.
 
 A job nobody cancels does not run for ever: its ViewDefinition subjects have
 `HFS_EXPORT_VIEW_TIMEOUT_SECS` between them, after which the job fails with a
@@ -860,6 +954,14 @@ ages past `HFS_EXPORT_OUTPUT_TTL`. If deleting a job's output fails, the job
 stays unreachable to clients (`404`), but the reaper retries the delete on every
 sweep (`HFS_EXPORT_CLEANUP_INTERVAL`), logging a warning each time, until it
 succeeds.
+
+A tenant purge (`DELETE /admin/tenants/{id}?purge=true`, or the purge on the
+`/ui/tenants` page) does not wait for the reaper: it cancels the tenant's
+queued and running export jobs and deletes the output and bookkeeping of all of
+its jobs before the tenant's data is purged. If an output delete fails the purge
+fails before any data is removed, the affected jobs stay unreachable to clients
+(`404`), and repeating the purge retries the delete. Job state is per process,
+so this reaches the jobs known to the instance that handles the purge.
 
 A completed job survives a server restart on both sinks. On completion the server stores the job's record, `job.json`, next to its output (`$HFS_EXPORT_DIR/{job_id}/job.json`, or `exports/{job_id}/job.json` in the `s3` bucket) and reloads those records at startup (on `s3`, by paging through the whole `exports/` listing), so the status, result and download URLs keep working; `s3` download URLs are signed afresh on every poll. Retention still counts from the original completion, and the reaper then deletes the output and the record. A job that was still running when the server stopped has no record, so it is never served or reaped, and, after a restart, an output prefix without a `job.json` is ignored and never deleted by the server (within a running process, cancel and failure still delete partial output, as above); on `s3`, a bucket lifecycle rule scoped to the `exports/` prefix that expires objects some time after `HFS_EXPORT_OUTPUT_TTL` removes that leftover output. The server does not create that rule; it is up to the operator to configure it. On `s3` the server's credentials need `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` and `s3:ListBucket`. Because the startup reload lists every key under `exports/`, give the export sink a dedicated bucket.
 

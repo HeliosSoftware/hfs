@@ -8,7 +8,8 @@
 //! - an authorizer that allows only reads (the layer below the SQL check of
 //!   `helios_sof::sqlquery::native`): no write, DDL, `PRAGMA`, `ATTACH`, no
 //!   read of the `sqlite_*` schema tables, no `load_extension`;
-//! - a progress handler that interrupts the statement at its time limit;
+//! - a progress handler that interrupts the statement at its time limit, or as
+//!   soon as nobody waits for its result;
 //! - `SQLITE_LIMIT_LENGTH` lowered to
 //!   [`MAX_SQL_VALUE_BYTES`], so a value past it fails the statement instead
 //!   of being allocated.
@@ -36,11 +37,13 @@ use super::sqlite::{
     query_group_documents_on_conn,
 };
 
-/// SQLite virtual-machine steps between two checks of the time limit.
+/// SQLite virtual-machine steps between two checks of the time limit and of
+/// whether the result is still wanted.
 const PROGRESS_STEPS: i32 = 10_000;
 
 /// Signals the SQLite progress handler to abort the running statement if the
-/// async caller is dropped (for example when an outer peek timeout fires).
+/// async caller is dropped (a request timeout, a disconnect, a cancelled export
+/// job, or an outer peek timeout).
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -97,7 +100,9 @@ impl Drop for SqliteReadTx<'_> {
     }
 }
 
-/// Runs `query` for `tenant` as one read-only statement.
+/// Runs `query` for `tenant` as one read-only statement. Dropping the returned
+/// future (a request timeout, a disconnect, a cancelled export job, or a peek
+/// deadline) interrupts it.
 pub(super) async fn run_sql_query(
     pool: &Pool<SqliteConnectionManager>,
     fhir_version: FhirVersion,
@@ -674,5 +679,66 @@ mod tests {
             "bounded peek checkout took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    fn count_to(rows: u64) -> ComposedQuery {
+        ComposedQuery {
+            sql: format!(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT {rows}) \
+                 SELECT COUNT(*) AS n FROM c"
+            ),
+            params: Vec::new(),
+        }
+    }
+
+    /// #3131: a query whose caller is gone stops long before its time limit,
+    /// and its connection goes back without the handler that stopped it.
+    #[test]
+    fn a_query_nobody_waits_for_is_interrupted() {
+        let pool = pool();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let caller = CancelOnDrop(Arc::clone(&cancelled));
+        drop(caller);
+        let abandoned = execute(
+            &pool,
+            count_to(100_000_000),
+            10,
+            Duration::from_secs(3_600),
+            None,
+            3_600,
+            cancelled,
+        );
+        let Err(SqlQueryError::Sqlite(e)) = abandoned else {
+            panic!("expected an interrupted statement");
+        };
+        assert_eq!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+
+        let counted: i64 = pool
+            .get()
+            .unwrap()
+            .query_row(&count_to(1_000_000).sql, [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(counted, 1_000_000);
+    }
+
+    /// #3131: a query somebody waits for runs to its end.
+    #[test]
+    fn a_query_with_a_waiting_caller_completes() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _caller = CancelOnDrop(Arc::clone(&cancelled));
+        let result = execute(
+            &pool(),
+            count_to(1_000_000),
+            10,
+            Duration::from_secs(3_600),
+            None,
+            3_600,
+            cancelled,
+        )
+        .unwrap();
+        assert_eq!(result.rows.len(), 1);
     }
 }

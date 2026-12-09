@@ -1,6 +1,7 @@
 // The shared FHIR query builder (partials/search-builder.html), used on the
 // Search and Resources pages: an editable GET URL and Run,
 // condition/include/control rows, the Recent disclosure, and the results card.
+import { expect } from "@playwright/test";
 import type { Page, Locator } from "@playwright/test";
 import { chooseFixed, fixedTrigger } from "./fixed-select";
 
@@ -91,10 +92,7 @@ export class SearchBuilder {
 
   async run(query: string): Promise<void> {
     await this.setUrl(query);
-    await this.page.waitForFunction(() => {
-      const button = document.querySelector<HTMLButtonElement>("[data-intent='run']");
-      return !!button && !button.disabled;
-    });
+    await expect(this.page.locator("[data-intent='run']").first()).toBeEnabled({ timeout: 30_000 });
     await this.runButton.click();
   }
 

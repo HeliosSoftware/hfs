@@ -180,8 +180,8 @@ in-process fallback.
 Cancelling a job (`DELETE` on the status URL) deletes its partial shards
 immediately and stops it: a queued job never starts, a running one stops at its
 next checkpoint (before each subject and shard, every 4096 rows) and frees its
-slot. A SQL statement already executing is not interrupted;
-`HFS_SOF_SQLQUERY_TIMEOUT_SECS` bounds it. A mid-run failure also deletes the
+slot. On SQLite a SQL statement already executing in the primary database is
+interrupted; elsewhere it is not, and `HFS_SOF_SQLQUERY_TIMEOUT_SECS` bounds it. A mid-run failure also deletes the
 partial shards. The reaper reclaims every finished job (completed, failed or
 cancelled) once it ages past `HFS_EXPORT_OUTPUT_TTL`; a failed delete leaves the
 job unreachable (404) and is retried, with a warning, on every sweep. Request
