@@ -629,29 +629,21 @@ impl<'a> ScopeVisitor<'a> {
     }
 
     fn record_qualified(&mut self, qual: &Ident, col_lower: &str) {
-        let qual_norm = normalized_ident(qual);
         let qual_lower = qual.value.to_lowercase();
-        // Walk lexical scope frames from innermost to outermost. Match
-        // `exposed_lower` conservatively (covering SQLite case-insensitivity),
-        // and only stop walking outward once an exact PostgreSQL-normalized
-        // alias (`exposed_name == qual_norm`) shadows outer scopes on both
-        // dialects.
+        // Walk every enclosing lexical scope frame. SQLite resolves a
+        // correlated qualified reference (`t.x`) by falling through to outer
+        // scopes if the inner source aliased `t` does not define column `x`
+        // (even when the inner alias matches identically), so never stop early
+        // at an inner frame.
         let mut matched_any = false;
         for frame in self.scopes.iter().rev() {
-            let mut matched_exact = false;
             for src in frame {
                 if src.exposed_lower.as_deref() == Some(qual_lower.as_str()) {
                     matched_any = true;
                     if let Some(target) = &src.external_target {
                         self.cols.record_for_table(target, col_lower.to_string());
                     }
-                    if src.exposed_name.as_deref() == Some(qual_norm.as_str()) {
-                        matched_exact = true;
-                    }
                 }
-            }
-            if matched_exact {
-                return;
             }
         }
         if !matched_any {
@@ -1363,6 +1355,14 @@ mod tests {
         .unwrap();
         assert!(shadow.columns_for("observations").contains("id"));
         assert!(shadow.columns_for("observations").contains("code"));
+
+        // SQLite correlated outer-alias fallthrough: when inner `b AS t` lacks
+        // column `x`, SQLite resolves `t.x` against outer `a AS t`. Both `a`
+        // and `b` must retain `x`.
+        let sqlite_fallthrough =
+            referenced_columns_by_table("SELECT (SELECT t.x FROM b AS t) FROM a AS t").unwrap();
+        assert!(sqlite_fallthrough.columns_for("a").contains("x"));
+        assert!(sqlite_fallthrough.columns_for("b").contains("x"));
     }
 
     #[test]

@@ -157,6 +157,40 @@ pub struct NativeSqlOptions<'a> {
     pub eager_agg_schemas: Option<&'a HashMap<String, TableSchema>>,
 }
 
+/// Returns `true` only when `sql` is a single plain `SELECT` over one unjoined
+/// table (no `WITH` CTEs, no `JOIN`s, no set operations, and no subqueries
+/// referencing any other or repeated table).
+///
+/// Used by the PostgreSQL native composer to decide whether a single
+/// zero-`r.data` view can safely omit its `generate_series(1, 1)` barrier
+/// without risking self-join / CTE-join cardinality distortion.
+pub fn is_single_unjoined_table_query(sql: &str) -> bool {
+    let Ok(stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
+        return false;
+    };
+    let [Statement::Query(query)] = stmts.as_slice() else {
+        return false;
+    };
+    if query.with.is_some() {
+        return false;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    if select.from.len() != 1
+        || !select.from[0].joins.is_empty()
+        || !matches!(select.from[0].relation, TableFactor::Table { .. })
+    {
+        return false;
+    }
+    let mut relation_refs = 0usize;
+    let _ = visit_relations(query, |_| {
+        relation_refs += 1;
+        ControlFlow::<()>::Continue(())
+    });
+    relation_refs == 1
+}
+
 /// Checks `sql` (see the module documentation) and re-serializes it for
 /// `dialect`.
 ///

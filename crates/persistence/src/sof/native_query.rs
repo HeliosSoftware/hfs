@@ -34,7 +34,8 @@ use std::future::Future;
 use helios_fhir::FhirVersion;
 use helios_sof::sqlquery::{
     ColumnFhirType, NativeDialect, NativeSqlOptions, RESERVED_RELATION_PREFIX, SqlQueryError,
-    SqlValue, TableSchema, prepare_native_sql, prepare_native_sql_with_options,
+    SqlValue, TableSchema, is_single_unjoined_table_query, prepare_native_sql,
+    prepare_native_sql_with_options,
 };
 use serde_json::Value;
 
@@ -639,7 +640,7 @@ where
         ctes: Vec::new(),
         params: Vec::new(),
         labels,
-        single_relation: query.relations.len() == 1,
+        single_relation: query.relations.len() == 1 && is_single_unjoined_table_query(&query.sql),
         leaf_schemas: HashMap::new(),
     };
     for (index, relation) in query.relations.iter().enumerate() {
@@ -1233,6 +1234,70 @@ mod tests {
                 !composed.sql.contains("__sof_ea_g"),
                 "{label} must never apply double eager agg:\n{}",
                 composed.sql
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn self_join_on_single_zero_data_view_keeps_generate_series_barrier() {
+        let id_only_view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "name": "p",
+            "resource": "Patient",
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let make = |sql: &str| NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: "p".to_string(),
+                labels: vec!["p".to_string()],
+                source: NativeRelationSource::View(id_only_view.clone()),
+                slice: None,
+            }],
+            sql: sql.to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        };
+
+        // Single unjoined scan omits the barrier for direct Index-Only Scan.
+        let single = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &make("SELECT COUNT(*) FROM p"),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !single.sql.contains("generate_series(1, 1)"),
+            "unjoined single-view COUNT(*) should omit barrier:\n{}",
+            single.sql
+        );
+
+        // Self-join and CTE self-join over the single relation must keep the barrier.
+        for joined_sql in [
+            "SELECT COUNT(*) FROM p a JOIN p b ON a.id = b.id",
+            "WITH q AS NOT MATERIALIZED (SELECT id FROM p) SELECT COUNT(*) FROM q a JOIN q b ON a.id = lower(b.id)",
+        ] {
+            let joined = compose(
+                SqlDialect::Postgres,
+                FhirVersion::default_enabled(),
+                "t",
+                &make(joined_sql),
+                |_| async { Ok(Vec::new()) },
+            )
+            .await
+            .unwrap();
+            assert!(
+                joined.sql.contains("generate_series(1, 1)"),
+                "joined query over single zero-data view must keep barrier:\n{joined_sql}\n{}",
+                joined.sql
             );
         }
     }

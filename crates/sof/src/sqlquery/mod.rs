@@ -38,8 +38,8 @@ pub use library::{
     parse_sqlquery_library_for,
 };
 pub use native::{
-    NativeDialect, NativeSql, NativeSqlOptions, RESERVED_RELATION_PREFIX, prepare_native_sql,
-    prepare_native_sql_with_options,
+    NativeDialect, NativeSql, NativeSqlOptions, RESERVED_RELATION_PREFIX,
+    is_single_unjoined_table_query, prepare_native_sql, prepare_native_sql_with_options,
 };
 pub use output::format_fhir_parameters;
 pub use params::{SqlQueryRunParams, extract_sqlquery_params_from_json};

@@ -1079,12 +1079,15 @@ pub(crate) async fn execute_plan_counting(
                     .as_ref()
                     .and_then(|by_node| by_node.get(internal_name))
                     .and_then(|cols| project_view_definition(view, cols));
-                let (view, schema) = match &projected {
+                let (view, exec_schema, reported_schema) = match &projected {
                     Some(projected) => match TableSchema::try_from_view_definition(projected) {
-                        Ok(schema) => (projected, schema),
-                        Err(_) => (view, declared),
+                        Ok(schema) => {
+                            let reported = reported_leaf_schema(declared, &schema);
+                            (projected, schema, reported)
+                        }
+                        Err(_) => (view, declared.clone(), declared),
                     },
-                    None => (view, declared),
+                    None => (view, declared.clone(), declared),
                 };
                 // #2574: yield only the rows the subject's WHERE can keep, when
                 // the subject is one plain SELECT over this one dependency and
@@ -1098,7 +1101,7 @@ pub(crate) async fn execute_plan_counting(
                     })
                     .and_then(|predicates| push_down_view_definition(view, &predicates));
                 let view = pushed.as_ref().unwrap_or(view);
-                engine.create_table(internal_name, &schema)?;
+                engine.create_table(internal_name, &exec_schema)?;
                 let view_label = artifact_display_name(view, internal_name);
                 let start = std::time::Instant::now();
                 // The engine sees row errors as bare strings; this keeps the
@@ -1128,7 +1131,7 @@ pub(crate) async fn execute_plan_counting(
                     engine
                         .insert_rows(
                             internal_name,
-                            &schema,
+                            &exec_schema,
                             Box::pin(row_stream),
                             limits.max_source_rows_per_vd,
                         )
@@ -1256,13 +1259,13 @@ pub(crate) async fn execute_plan_counting(
                     table = %internal_name,
                     view = %view_label,
                     rows = inserted,
-                    columns = schema.columns.len(),
+                    columns = exec_schema.columns.len(),
                     projected = projected.is_some(),
                     pushed = pushed.is_some(),
                     elapsed_ms,
                     "materialized SQL query dependency"
                 );
-                leaf_schemas.push(schema);
+                leaf_schemas.push(reported_schema);
                 engine =
                     materialize_labels(engine, internal_name, &labels_by_target, &limits).await?;
             }
@@ -1445,9 +1448,12 @@ async fn execute_plan_native(
                     .as_ref()
                     .and_then(|by_node| by_node.get(internal_name))
                     .and_then(|cols| project_view_definition(view, cols));
-                let (view, schema) = match projected {
+                let (view, reported_schema) = match projected {
                     Some(projected) => match TableSchema::try_from_view_definition(&projected) {
-                        Ok(schema) => (projected, schema),
+                        Ok(schema) => {
+                            let reported = reported_leaf_schema(declared, &schema);
+                            (projected, reported)
+                        }
                         Err(_) => (view.clone(), declared),
                     },
                     None => (view.clone(), declared),
@@ -1470,7 +1476,7 @@ async fn execute_plan_native(
                     })
                     .and_then(|predicates| push_down_selective_code_predicates(&view, &predicates));
                 let view = pushed.unwrap_or(view);
-                leaf_schemas.push(schema);
+                leaf_schemas.push(reported_schema);
                 relations.push(NativeRelation {
                     name: internal_name.clone(),
                     display,
@@ -1553,6 +1559,23 @@ async fn execute_plan_native(
     Ok((result, leaf_schemas))
 }
 
+/// Builds the response-metadata schema for a projected leaf ViewDefinition:
+/// keeps only the column names materialized in `projected`, while preserving
+/// each column's original declared FHIR type and `ansi/type` tag from
+/// `declared`. This ensures a zero-column constant `'1'` fallback (which
+/// rewrites its execution path to a string literal) never mutates the public
+/// `$sql-run` / Parquet output type of a same-named result column.
+fn reported_leaf_schema(declared: TableSchema, projected: &TableSchema) -> TableSchema {
+    let kept: HashSet<&str> = projected.columns.iter().map(|c| c.name.as_str()).collect();
+    TableSchema {
+        columns: declared
+            .columns
+            .into_iter()
+            .filter(|c| kept.contains(c.name.as_str()))
+            .collect(),
+    }
+}
+
 /// For each leaf dependency node (keyed by `internal_name`), the set of
 /// lower-cased column names any consumer SQL in the plan can resolve on it;
 /// `None` when any SQL in the plan may read columns it does not name (see
@@ -1560,8 +1583,10 @@ async fn execute_plan_native(
 ///
 /// Qualified references (`o.category_code`) stay scoped to the dependency
 /// bound to `o`, while unqualified references and `USING` columns are
-/// attributed to every in-scope dependency of that statement. A leaf read
-/// under multiple labels receives the union across all edges targeting it.
+/// attributed to every in-scope dependency of that statement. Both the
+/// embedded SQLite engine and the native composer expose all plan labels in a
+/// flat namespace, so every SQL statement's references are credited against
+/// all leaf edges in the plan (not only that node's direct `edges`).
 fn referenced_columns(
     plan: &GraphPlan,
     subject_sql: &str,
@@ -1573,21 +1598,37 @@ fn referenced_columns(
         }
     }
 
-    let mut absorb = |sql: &str, edges: &[Edge]| -> Option<()> {
+    let mut leaf_edges: Vec<(&str, &str)> = Vec::new();
+    for edge in &plan.subject_edges {
+        if by_node.contains_key(&edge.target_internal_name) {
+            leaf_edges.push((&edge.label, &edge.target_internal_name));
+        }
+    }
+    for node in &plan.nodes {
+        if let PlanNode::SqlView { edges, .. } = node {
+            for edge in edges {
+                if by_node.contains_key(&edge.target_internal_name) {
+                    leaf_edges.push((&edge.label, &edge.target_internal_name));
+                }
+            }
+        }
+    }
+
+    let mut absorb = |sql: &str| -> Option<()> {
         let refs = referenced_columns_by_table(sql)?;
-        for edge in edges {
+        for &(label, target) in &leaf_edges {
             by_node
-                .entry(edge.target_internal_name.clone())
+                .entry(target.to_string())
                 .or_default()
-                .extend(refs.columns_for(&edge.label));
+                .extend(refs.columns_for(label));
         }
         Some(())
     };
 
-    absorb(subject_sql, &plan.subject_edges)?;
+    absorb(subject_sql)?;
     for node in &plan.nodes {
-        if let PlanNode::SqlView { sql, edges, .. } = node {
-            absorb(sql, edges)?;
+        if let PlanNode::SqlView { sql, .. } = node {
+            absorb(sql)?;
         }
     }
     Some(by_node)
@@ -3970,6 +4011,63 @@ mod tests {
 
         let (_, _, seen) = run_recorded(&plan("SELECT * FROM p"), "SELECT id FROM mid").await;
         assert_eq!(seen, [["id", "gender", "birth", "city"]]);
+    }
+
+    /// An interior SQL View can read a sibling leaf label visible in the flat
+    /// plan namespace even without a direct edge; projection must still keep
+    /// the columns that SQL View names on that leaf.
+    #[tokio::test]
+    async fn sibling_label_read_by_interior_sql_view_keeps_columns() {
+        let plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: wide_view("wide", &["id", "gender", "birth", "city"]),
+                },
+                PlanNode::SqlView {
+                    internal_name: "__sof_node_1".to_string(),
+                    sql: "SELECT p.gender FROM p".to_string(),
+                    edges: Vec::new(),
+                    name: "mid".to_string(),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("p", "__sof_node_0"), edge("mid", "__sof_node_1")],
+        };
+        let (result, _, seen) = run_recorded(&plan, "SELECT gender FROM mid ORDER BY gender").await;
+        assert_eq!(seen, [["gender"]]);
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[0][0], Some(json!("gender0")));
+    }
+
+    /// Zero-column constant `'1'` fallback must not overwrite the declared
+    /// FHIR type of a leaf column in the reported `TableSchema` metadata.
+    #[tokio::test]
+    async fn zero_column_fallback_preserves_declared_type_in_reported_schema() {
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "name": "counts",
+            "resource": "Observation",
+            "select": [{"column": [
+                {"name": "n", "path": "valueInteger", "type": "integer64"}
+            ]}]
+        });
+        let plan = GraphPlan {
+            nodes: vec![PlanNode::Leaf {
+                internal_name: "__sof_node_0".to_string(),
+                view,
+            }],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("v", "__sof_node_0")],
+        };
+        let (result, schemas, seen) = run_recorded(&plan, "SELECT COUNT(*) AS n FROM v").await;
+        assert_eq!(seen, [["n"]]);
+        assert_eq!(result.rows[0][0], Some(json!(2)));
+        assert_eq!(
+            schemas[0].columns[0].fhir_type,
+            helios_sof::sqlquery::ColumnFhirType::Integer64,
+            "fallback rewrite to `'1'` must not mutate reported leaf schema type to string"
+        );
     }
 
     /// A dropped column is still validated: an invalid `ansi/type` tag on a
