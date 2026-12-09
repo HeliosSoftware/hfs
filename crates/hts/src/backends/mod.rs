@@ -14,10 +14,13 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-mod closure;
+pub(crate) mod closure;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod hierarchy;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod request_scope;
 
 pub(crate) mod resource_identity;
 
@@ -32,6 +35,136 @@ pub mod postgres;
 
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresTerminologyBackend;
+
+/// Stored CodeSystem, ValueSet and ConceptMap rows that no import has ranked.
+///
+/// A row keeps `authority_rank = NULL` when it was written before the column
+/// existed and nothing has imported it since. The import check reads NULL as
+/// [`AUTHORITY_UNKNOWN`](crate::import::bundle_parser::AUTHORITY_UNKNOWN), so
+/// an unattributed import of the same canonical URL can replace such a row
+/// even when the package that supplied it owns that URL. Importing the owning
+/// package again ranks the row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnrankedContent {
+    /// Unranked `code_systems` rows.
+    pub code_systems: i64,
+    /// Unranked `value_sets` rows.
+    pub value_sets: i64,
+    /// Unranked `concept_maps` rows.
+    pub concept_maps: i64,
+    /// Up to [`UnrankedContent::SAMPLE_LIMIT`] distinct canonical URLs of
+    /// unranked rows, in ascending order.
+    pub sample_urls: Vec<String>,
+}
+
+impl UnrankedContent {
+    /// Most canonical URLs reported in [`UnrankedContent::sample_urls`].
+    pub const SAMPLE_LIMIT: usize = 20;
+
+    /// Number of unranked rows across the three resource tables.
+    pub fn total(&self) -> i64 {
+        self.code_systems + self.value_sets + self.concept_maps
+    }
+
+    /// Whether every stored row has a rank.
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+
+    /// Log a warning that names the unranked content and how to rank it.
+    /// Returns whether a warning was logged; nothing is logged when every row
+    /// is ranked.
+    pub fn warn_if_any(&self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        tracing::warn!(
+            code_systems = self.code_systems,
+            value_sets = self.value_sets,
+            concept_maps = self.concept_maps,
+            sample_urls = ?self.sample_urls,
+            "Terminology content stored before import ownership was recorded has no \
+             authority rank, so an unattributed import of the same canonical URL can \
+             replace it. Import the package or bundle that supplied it again \
+             (`hts import <file>`) to rank it"
+        );
+        true
+    }
+}
+
+/// Counts the unranked rows of each resource table, in the column order
+/// `code_systems`, `value_sets`, `concept_maps`. Valid on both backends.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const UNRANKED_COUNTS_SQL: &str = "SELECT \
+     (SELECT COUNT(*) FROM code_systems WHERE authority_rank IS NULL), \
+     (SELECT COUNT(*) FROM value_sets WHERE authority_rank IS NULL), \
+     (SELECT COUNT(*) FROM concept_maps WHERE authority_rank IS NULL)";
+
+/// Selects the distinct canonical URLs of unranked rows in ascending order,
+/// at most [`UnrankedContent::SAMPLE_LIMIT`]. Valid on both backends.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const UNRANKED_SAMPLE_SQL: &str = "SELECT url FROM ( \
+     SELECT url FROM code_systems WHERE authority_rank IS NULL \
+     UNION SELECT url FROM value_sets WHERE authority_rank IS NULL \
+     UNION SELECT url FROM concept_maps WHERE authority_rank IS NULL \
+     ) AS unranked ORDER BY url LIMIT 20";
+
+/// Largest key, in bytes, a backend response cache stores.
+///
+/// The keys are built from request parameters whose length the caller
+/// chooses, and the caches bound their entries by count only. With this cap a
+/// cache of `n` entries holds at most `n` times this many key bytes. Real
+/// keys (canonical URLs, codes, versions, a property list) are far shorter.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const BACKEND_CACHE_MAX_KEY_BYTES: usize = 4 * 1024;
+
+/// The heap bytes a cache key holds, for [`cache_key_fits`].
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) trait CacheKeyBytes {
+    fn key_bytes(&self) -> usize;
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+impl CacheKeyBytes for String {
+    fn key_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+impl CacheKeyBytes for &str {
+    fn key_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+impl<T: CacheKeyBytes> CacheKeyBytes for Option<T> {
+    fn key_bytes(&self) -> usize {
+        self.as_ref().map_or(0, CacheKeyBytes::key_bytes)
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+impl<A: CacheKeyBytes, B: CacheKeyBytes> CacheKeyBytes for (A, B) {
+    fn key_bytes(&self) -> usize {
+        self.0.key_bytes() + self.1.key_bytes()
+    }
+}
+
+#[cfg(test)]
+impl CacheKeyBytes for i32 {
+    fn key_bytes(&self) -> usize {
+        std::mem::size_of::<i32>()
+    }
+}
+
+/// Whether a backend response cache may store `key`: it is no larger than
+/// [`BACKEND_CACHE_MAX_KEY_BYTES`].
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn cache_key_fits<K: CacheKeyBytes>(key: &K) -> bool {
+    key.key_bytes() <= BACKEND_CACHE_MAX_KEY_BYTES
+}
 
 /// Precedence among `code_systems` rows sharing one canonical URL.
 ///

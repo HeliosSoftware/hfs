@@ -59,6 +59,7 @@ use crate::schema::FhirSchema;
 use regex::bytes::{Regex, RegexBuilder};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// Validate a data value against a primitive-type schema. `Null` is skipped:
@@ -233,33 +234,161 @@ fn expected_json_class(type_name: &str) -> Option<JsonClass> {
     })
 }
 
-/// Process-wide compiled-regex cache (patterns repeat across every node of
-/// every resource). Invalid patterns are cached as misses so they are only
-/// reported... never: they are simply skipped — the converter emits spec
-/// patterns, and a bad pattern must not fail validation.
-///
+/// Longest pattern, in bytes, the bounded cache will compile. The longest
+/// pattern in the core packs is about 200 bytes.
+const MAX_PATTERN_LEN: usize = 1024;
+
+/// How many patterns the bounded cache holds before it evicts the least
+/// recently used one.
+const MAX_CACHED_PATTERNS: usize = 128;
+
+/// Ceiling on one compiled program in the bounded cache. A pattern that
+/// compiles to more is skipped, like an invalid one.
+const COMPILED_SIZE_LIMIT: usize = 256 * 1024;
+
+/// Ceiling on the lazy-DFA cache each bounded-cache regex may grow while
+/// matching.
+const DFA_SIZE_LIMIT: usize = 256 * 1024;
+
+type Compiled = Option<Arc<Regex>>;
+
 /// Patterns are compiled on the byte engine with `unicode(false)`, so `\s`/`\S`
 /// are ASCII; see the module docs for why, and for the invariant over the
-/// shipped patterns that makes byte matching equivalent. The cache key is the
-/// raw pattern string: every entry is compiled under the same fixed flag set,
-/// so the pattern alone is a total key.
-fn compiled(pattern: &str) -> Option<Arc<Regex>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, Option<Arc<Regex>>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+/// shipped patterns that makes byte matching equivalent. Every pattern is
+/// compiled under the same flag set, so the pattern text alone is a total
+/// cache key.
+fn anchored(pattern: &str) -> RegexBuilder {
+    let mut builder = RegexBuilder::new(&format!("^(?:{pattern})$"));
+    builder.unicode(false);
+    builder
+}
 
-    if let Some(hit) = cache.read().expect("regex cache lock").get(pattern) {
-        return hit.clone();
+/// Compile a pattern the core packs ship, under the `regex` crate's default
+/// limits.
+fn compile_core(pattern: &str) -> Compiled {
+    anchored(pattern).build().ok().map(Arc::new)
+}
+
+/// Compile a pattern of unknown origin: refused when it is longer than
+/// [`MAX_PATTERN_LEN`] or compiles to more than [`COMPILED_SIZE_LIMIT`].
+fn compile_bounded(pattern: &str) -> Compiled {
+    if pattern.len() > MAX_PATTERN_LEN {
+        return None;
     }
-    let compiled = RegexBuilder::new(&format!("^(?:{pattern})$"))
-        .unicode(false)
+    anchored(pattern)
+        .size_limit(COMPILED_SIZE_LIMIT)
+        .dfa_size_limit(DFA_SIZE_LIMIT)
         .build()
         .ok()
-        .map(Arc::new);
-    cache
+        .map(Arc::new)
+}
+
+/// The core packs' patterns, compiled once and kept for the life of the
+/// process. Only [`pin_core_pattern`] writes here, so the set is as large as
+/// the embedded packs make it and no larger.
+fn pinned() -> &'static RwLock<HashMap<String, Compiled>> {
+    static PINNED: OnceLock<RwLock<HashMap<String, Compiled>>> = OnceLock::new();
+    PINNED.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Compile a core-pack pattern and keep it outside the bounded cache. Called
+/// while an embedded pack is loaded.
+pub(crate) fn pin_core_pattern(pattern: &str) {
+    pinned()
         .write()
-        .expect("regex cache lock")
-        .insert(pattern.to_string(), compiled.clone());
-    compiled
+        .expect("pinned regex lock")
+        .entry(pattern.to_string())
+        .or_insert_with(|| compile_core(pattern));
+}
+
+struct CacheEntry {
+    regex: Compiled,
+    last_used: AtomicU64,
+}
+
+/// A least-recently-used cache of compiled patterns with a fixed capacity.
+///
+/// Holds every pattern that is not a pinned core one, which includes the
+/// patterns of StructureDefinitions a tenant stored. A pattern that does not
+/// compile is held as a miss, so it is not recompiled on every value.
+struct PatternCache {
+    capacity: usize,
+    clock: AtomicU64,
+    entries: RwLock<HashMap<String, CacheEntry>>,
+}
+
+impl PatternCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            clock: AtomicU64::new(0),
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn get_or_compile(&self, pattern: &str) -> Compiled {
+        if pattern.len() > MAX_PATTERN_LEN {
+            return None;
+        }
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        if let Some(entry) = self.entries.read().expect("regex cache lock").get(pattern) {
+            entry.last_used.store(now, Ordering::Relaxed);
+            return entry.regex.clone();
+        }
+
+        let regex = compile_bounded(pattern);
+        let mut entries = self.entries.write().expect("regex cache lock");
+        if entries.len() >= self.capacity && !entries.contains_key(pattern) {
+            let oldest = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone());
+            if let Some(key) = oldest {
+                entries.remove(&key);
+            }
+        }
+        entries.insert(
+            pattern.to_string(),
+            CacheEntry {
+                regex: regex.clone(),
+                last_used: AtomicU64::new(now),
+            },
+        );
+        regex
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.read().expect("regex cache lock").len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, pattern: &str) -> bool {
+        self.entries
+            .read()
+            .expect("regex cache lock")
+            .contains_key(pattern)
+    }
+}
+
+/// The compiled form of a primitive's value pattern, or `None` when the
+/// pattern is skipped: it does not compile, is longer than
+/// [`MAX_PATTERN_LEN`], or compiles to more than [`COMPILED_SIZE_LIMIT`]. A
+/// skipped pattern must not fail validation.
+///
+/// Core-pack patterns are served from the pinned set. Everything else goes
+/// through one process-wide [`PatternCache`] of [`MAX_CACHED_PATTERNS`]
+/// entries, so the memory it holds is capped at roughly that many compiled
+/// programs of [`COMPILED_SIZE_LIMIT`] each, however many distinct patterns
+/// are seen.
+fn compiled(pattern: &str) -> Compiled {
+    if let Some(hit) = pinned().read().expect("pinned regex lock").get(pattern) {
+        return hit.clone();
+    }
+    static CACHE: OnceLock<PatternCache> = OnceLock::new();
+    CACHE
+        .get_or_init(|| PatternCache::new(MAX_CACHED_PATTERNS))
+        .get_or_compile(pattern)
 }
 
 #[cfg(test)]
@@ -364,5 +493,109 @@ mod tests {
         assert!(matches(p, "AAAA"));
         assert!(matches(p, "aGVsbG8="));
         assert!(!matches(p, "AA")); // not a multiple of 4
+    }
+
+    #[test]
+    fn bounded_cache_never_exceeds_its_capacity() {
+        let cache = PatternCache::new(4);
+        for i in 0..50 {
+            let pattern = format!("tenant-{i}-[0-9]+");
+            assert!(cache.get_or_compile(&pattern).is_some());
+            assert!(cache.len() <= 4);
+        }
+        assert_eq!(cache.len(), 4);
+        assert!(cache.contains("tenant-49-[0-9]+"));
+        assert!(!cache.contains("tenant-0-[0-9]+"));
+    }
+
+    #[test]
+    fn bounded_cache_evicts_the_least_recently_used_pattern() {
+        let cache = PatternCache::new(2);
+        cache.get_or_compile("a+");
+        cache.get_or_compile("b+");
+        cache.get_or_compile("a+");
+        cache.get_or_compile("c+");
+        assert!(cache.contains("a+"));
+        assert!(!cache.contains("b+"));
+        assert!(cache.contains("c+"));
+
+        let again = cache.get_or_compile("b+").unwrap();
+        assert!(again.is_match(b"bbb"));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn bounded_cache_holds_invalid_patterns_within_the_same_capacity() {
+        let cache = PatternCache::new(3);
+        for i in 0..20 {
+            assert!(cache.get_or_compile(&format!("([unclosed-{i}")).is_none());
+        }
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn overlong_pattern_is_skipped_and_not_cached() {
+        let cache = PatternCache::new(4);
+        let at_limit = "a".repeat(MAX_PATTERN_LEN);
+        let over_limit = "a".repeat(MAX_PATTERN_LEN + 1);
+        assert!(cache.get_or_compile(&at_limit).is_some());
+        assert!(cache.get_or_compile(&over_limit).is_none());
+        assert!(cache.contains(&at_limit));
+        assert!(!cache.contains(&over_limit));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn pattern_compiling_past_the_size_limit_is_skipped() {
+        let cache = PatternCache::new(4);
+        let huge = "[a-z]{100000}";
+        assert!(cache.get_or_compile(huge).is_none());
+        assert!(compiled(huge).is_none());
+    }
+
+    #[test]
+    fn pinned_pattern_is_served_without_entering_the_bounded_cache() {
+        let pattern = "pinned-only-[0-9]{3}";
+        pin_core_pattern(pattern);
+        let first = compiled(pattern).unwrap();
+        let second = compiled(pattern).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(first.is_match(b"pinned-only-123"));
+        assert!(
+            pinned()
+                .read()
+                .expect("pinned regex lock")
+                .contains_key(pattern)
+        );
+    }
+
+    /// Loading a core pack pins its patterns, and each of them also fits the
+    /// limits of the bounded cache, which is where the same pattern lands
+    /// when a registry is built from StructureDefinitions rather than from an
+    /// embedded pack.
+    #[cfg(feature = "R4")]
+    #[test]
+    fn core_pack_patterns_are_pinned_and_fit_the_bounded_limits() {
+        let _registry = crate::packs::core_registry(helios_fhir::FhirVersion::R4);
+        let patterns: Vec<(String, bool)> = pinned()
+            .read()
+            .expect("pinned regex lock")
+            .iter()
+            .map(|(pattern, regex)| (pattern.clone(), regex.is_some()))
+            .collect();
+
+        assert!(
+            patterns
+                .iter()
+                .any(|(pattern, _)| pattern == r"[A-Za-z0-9\-\.]{1,64}"),
+            "the R4 `id` pattern is pinned"
+        );
+        for (pattern, compiles) in &patterns {
+            assert!(*compiles, "core pattern compiles: {pattern}");
+            assert!(
+                compile_bounded(pattern).is_some(),
+                "core pattern fits the bounded limits: {pattern}"
+            );
+        }
     }
 }

@@ -3526,7 +3526,9 @@ for (const workspace of ["Resources", "Search"] as const) {
     await heldSettings!.continue();
     // The old Recent button detaches when the delayed settings callback
     // renders, so the following checks run after that refresh, not before it.
-    await page.waitForFunction(button => !button!.isConnected, previousRecent);
+    await expect
+      .poll(() => previousRecent!.evaluate(button => button.isConnected), { timeout: 30_000 })
+      .toBe(false);
     await expect.soft(active.results.previous).toBeVisible();
     await expect(active.results.error).toBeVisible();
     await expect(active.results.error).toHaveText(diagnostic);

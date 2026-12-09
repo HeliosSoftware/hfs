@@ -108,6 +108,10 @@ Behavior and limits:
 - A `Type/id` reference that matches no resource yields a typed stub, so
   `resolve() is Patient` still evaluates correctly while data columns are null
   (the reference simply produces null values rather than an error).
+- A reference that is not `#id`, a bare id or `Type/id` (for example a non-FHIR
+  URL, or a canonical URL such as `http://loinc.org/vs/abc`) does not resolve:
+  `resolve()` returns empty. Its last path segment is not matched against
+  resource ids.
 - In **streaming NDJSON mode** (`sof-cli` on large `.ndjson` inputs), the scope
   is limited to the current chunk; a reference that points at a resource in a
   different chunk will not resolve. Use a single Bundle for full cross-resource
@@ -420,6 +424,25 @@ the database reads only N source rows.
 
 ---
 
+## View shape limits
+
+Some ViewDefinitions are refused for their shape alone, before any resource
+is read. `$sql-run` answers such a view with `422 Unprocessable Entity` and an
+OperationOutcome whose message names the limit.
+
+| Limit | Value | Runners | What is counted |
+|-------|-------|---------|-----------------|
+| Crossed iterations | 8 | All: SQLite, PostgreSQL, MongoDB, the in-process engine (S3, `sof-cli`, `sof-server`, `pysof`) | The `forEach`, `forEachOrNull` and `repeat` clauses each row takes one element from. Sibling clauses add up, because each multiplies the rows of the others. A clause with iterations nested in it counts as those iterations, and a `unionAll` counts as its widest branch. |
+| `unionAll` alternatives | 64 | SQLite, PostgreSQL, MongoDB | The `unionAll` branches after every nested `unionAll` is distributed to the top of the view; sibling unions multiply. |
+
+For example, a view with one `forEach` each over a Patient's `name`,
+`telecom`, `address` and `identifier` crosses four iterations, as does the
+SQL-on-FHIR specification's `ConditionFlat` example; a `forEach: "contact"`
+with a nested `forEach: "telecom"` crosses one. The count does not see the
+data: a few crossed iterations over large arrays are still expensive.
+
+---
+
 ## SQL Query and SQL View Subjects
 
 The HFS server's `$sql-run` and `$sql-export` operations accept a SQL Query or SQL View Library as the subject, as well as a ViewDefinition. Where the Library's SQL runs depends on the storage backend.
@@ -446,11 +469,13 @@ Each stored view costs storage (its rows) and a little work on every write of it
 
 **MongoDB and S3: in an embedded engine.** These backends have no SQL engine, so the ViewDefinitions are read from storage (an aggregation pipeline on MongoDB, an in-process scan on S3) and the Library's SQL, in the SQLite dialect, runs in an embedded SQLite database created for the request. Each `depends-on` ViewDefinition or nested SQL View is materialized into it in full, and the query's `WHERE` is applied afterwards. Only the columns that the SQL names anywhere are read from storage; a query that selects `*` (or `t.*`) or uses `NATURAL JOIN` reads every column of every dependency. The simplest filters are pushed into the dependency: when the query is one plain `SELECT` over a single `depends-on` ViewDefinition (no join, subquery, CTE or set operation, no SQL View in the graph), each top-level `AND` conjunct of the form `column = literal`, `column <> literal`, `column IS NULL` or `column IS NOT NULL` becomes a `where` of the view, provided the column is declared at the top level of the view with a plain navigation `path`, no `collection`, and a declared `type` matching the literal (date, time and binary columns are never filtered this way). Each dependency is subject to `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` (default 1,000,000); one that produces more rows fails the request with a `422` that names it. To stay under the cap, add a `where` to the ViewDefinition, or raise the cap at the cost of memory.
 
-A Library may declare at most 4 × `HFS_SOF_SQLQUERY_MAX_VDS` `depends-on` entries (64 by default) and a request at most 256 `context` entries; exceeding either is a `400` before that Library's own dependencies are fetched. `$sql-export` also accepts at most 64 `subject` entries, both operations accept at most 1000 `patient` plus `group` values, and a tenant may have at most `HFS_EXPORT_MAX_JOBS_PER_TENANT` (default 8) export jobs queued or running, with a `429` and `Retry-After` beyond that.
+A Library may declare at most 4 × `HFS_SOF_SQLQUERY_MAX_VDS` `depends-on` entries (64 by default) and a request at most 256 `context` entries; exceeding either is a `400` before that Library's own dependencies are fetched. `$sql-export` also accepts at most 64 `subject` entries, both operations accept at most 1000 `patient` plus `group` values, and a tenant may have at most `HFS_EXPORT_MAX_JOBS_PER_TENANT` (default 8) export jobs queued or running, with a `429` and `Retry-After` beyond that. Of those, a tenant runs at most `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT` at once (by default one less than `HFS_EXPORT_MAX_CONCURRENCY`), and the ViewDefinition subjects of one job have `HFS_EXPORT_VIEW_TIMEOUT_SECS` (default 3600, `0` for no limit) between them before the job fails with a `504` `timeout`. With authentication off the tenant is whatever the caller names, so requests without an authenticated principal also share `HFS_EXPORT_MAX_JOBS_ANONYMOUS` (default 32) export jobs queued or running across all tenants, refused the same way.
 
 A `unionAll` ViewDefinition can be a dependency of either Library type. Its dependency table has one column per distinct name, retaining the first declaration's position and type; every branch contributes its rows, including duplicates. The SQL emitters still require the branches to declare the same columns in the same order.
 
 For `$sql-run` on HFS and sof-server, a `patient` or `group` body parameter must contain a nonblank `valueReference.reference` or `valueString`. The value is trimmed. Identifier-only or display-only references, unsupported value fields, and empty values return a `400` OperationOutcome naming the parameter. HFS applies this rule to inline resources, stored ViewDefinitions and Library subjects; `$sql-export` uses the same rule.
+
+With authentication enabled, a token needs an unrestricted search grant (for example `user/Observation.rs`, not a `patient/` scope) on every resource type the subject reads. The `patient` and `group` parameters read too: a request that names a `patient` also needs that grant on `Patient`, and one that names a `group` needs it on `Group` and on `Patient`, for the group's members. Without it HFS answers `403` before it looks up the Patient or Group, so the answer does not tell whether the id exists. A `$sql-run` over inline `resource` data reads nothing from the server and needs no grant.
 
 Stored-data runners on SQLite, PostgreSQL and S3 use `HFS_DEFAULT_FHIR_VERSION` for FHIR metadata. A server configured for R5 therefore uses R5 cardinality and compartment rules; correcting an earlier R4 default can change stored-data results on such a server.
 

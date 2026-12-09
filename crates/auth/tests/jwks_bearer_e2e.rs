@@ -367,3 +367,129 @@ async fn entra_delegated_scp_string_grants_scopes() {
             .is_permitted("Patient", SmartPermissions::CREATE)
     );
 }
+
+/// The config with `HFS_AUTH_REQUIRE_TENANT_CLAIM` on.
+fn require_tenant_config() -> AuthConfig {
+    AuthConfig {
+        require_tenant_claim: true,
+        ..audience_config()
+    }
+}
+
+fn assert_missing_tenant_claim(err: helios_auth::AuthError, claim: &str) {
+    match err {
+        helios_auth::AuthError::ValidationError(message) => {
+            assert!(
+                message.contains("Missing required tenant claim") && message.contains(claim),
+                "{message}"
+            );
+        }
+        other => panic!("expected a validation error, got {other:?}"),
+    }
+}
+
+/// With the claim required, a user token that carries none (absent or
+/// `null`) is refused instead of being left for the default tenant.
+#[tokio::test]
+async fn required_tenant_claim_refuses_a_claimless_user_token() {
+    for scope in [None, Some("openid profile"), Some("user/*.cruds")] {
+        let mut claims = valid_claims();
+        if let Some(scope) = scope {
+            claims["scope"] = json!(scope);
+        }
+        let err = authenticate_with(require_tenant_config(), &claims)
+            .await
+            .expect_err(&format!("scope {scope:?} without a claim must be rejected"));
+        assert_missing_tenant_claim(err, "tenant_id");
+
+        claims["tenant_id"] = json!(null);
+        let err = authenticate_with(require_tenant_config(), &claims)
+            .await
+            .expect_err(&format!(
+                "scope {scope:?} with a null claim must be rejected"
+            ));
+        assert_missing_tenant_claim(err, "tenant_id");
+    }
+}
+
+/// The refusal names the configured claim, not the default one.
+#[tokio::test]
+async fn required_tenant_claim_refusal_names_the_configured_claim() {
+    let config = AuthConfig {
+        tenant_claim: "org".to_string(),
+        ..require_tenant_config()
+    };
+    let mut claims = valid_claims();
+    claims["tenant_id"] = json!("acme");
+    let err = authenticate_with(config, &claims)
+        .await
+        .expect_err("a token without the configured claim must be rejected");
+    assert_missing_tenant_claim(err, "org");
+}
+
+/// An empty claim is refused whether or not the claim is required.
+#[tokio::test]
+async fn required_tenant_claim_refuses_an_empty_claim() {
+    let mut claims = valid_claims();
+    claims["tenant_id"] = json!("");
+    claims["scope"] = json!("system/*.cruds");
+    authenticate_with(require_tenant_config(), &claims)
+        .await
+        .expect_err("an empty claim must be rejected");
+}
+
+#[tokio::test]
+async fn required_tenant_claim_accepts_a_token_that_carries_one() {
+    let mut claims = valid_claims();
+    claims["tenant_id"] = json!("acme");
+    claims["scope"] = json!("user/*.cruds");
+    let principal = authenticate_with(require_tenant_config(), &claims)
+        .await
+        .expect("accepted");
+    assert_eq!(principal.tenant_id(), Some("acme"));
+}
+
+/// A backend-service token (every scope a `system/` scope) stays claimless.
+#[tokio::test]
+async fn required_tenant_claim_exempts_a_system_only_token() {
+    for scope in [
+        "system/SearchParameter.rs system/CompartmentDefinition.rs",
+        "system/*.cruds",
+        "system/bulk-submit",
+    ] {
+        let mut claims = valid_claims();
+        claims["scope"] = json!(scope);
+        let principal = authenticate_with(require_tenant_config(), &claims)
+            .await
+            .unwrap_or_else(|err| panic!("{scope} must be accepted: {err}"));
+        assert_eq!(principal.tenant_id(), None);
+    }
+
+    let mut claims = valid_claims();
+    claims["roles"] = json!(["system/*.cruds"]);
+    authenticate_with(require_tenant_config(), &claims)
+        .await
+        .expect("a system App Role is a system scope");
+}
+
+/// A `system/` scope next to a `user/` or `patient/` scope does not exempt.
+#[tokio::test]
+async fn required_tenant_claim_does_not_exempt_a_mixed_scope_token() {
+    for scope in ["system/*.cruds user/Patient.r", "system/*.rs patient/*.rs"] {
+        let mut claims = valid_claims();
+        claims["scope"] = json!(scope);
+        let err = authenticate_with(require_tenant_config(), &claims)
+            .await
+            .expect_err(&format!("{scope} must be rejected"));
+        assert_missing_tenant_claim(err, "tenant_id");
+    }
+}
+
+/// With the setting off, a claimless user token is still accepted.
+#[tokio::test]
+async fn tenant_claim_is_not_required_by_default() {
+    let mut claims = valid_claims();
+    claims["scope"] = json!("user/*.cruds");
+    let principal = authenticate(&claims).await.expect("accepted");
+    assert_eq!(principal.tenant_id(), None);
+}

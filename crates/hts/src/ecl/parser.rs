@@ -126,6 +126,19 @@ pub enum EclExpr {
     Minus(Box<EclExpr>, Box<EclExpr>),
 }
 
+impl EclExpr {
+    /// The number of focus concepts in the expression. Evaluation runs one
+    /// query per focus concept.
+    pub fn focus_concept_count(&self) -> usize {
+        match self {
+            EclExpr::Focus { .. } => 1,
+            EclExpr::And(left, right) | EclExpr::Or(left, right) | EclExpr::Minus(left, right) => {
+                left.focus_concept_count() + right.focus_concept_count()
+            }
+        }
+    }
+}
+
 // ── Tokenizer ─────────────────────────────────────────────────────────────────
 
 /// Tokenize an ECL string into a flat [`Token`] sequence.
@@ -423,6 +436,18 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_concept_count_counts_every_leaf() {
+        assert_eq!(parse("<< 1").unwrap().focus_concept_count(), 1);
+        assert_eq!(parse("*").unwrap().focus_concept_count(), 1);
+        assert_eq!(
+            parse("(<< 1 OR 2) AND (< 3 MINUS 4)")
+                .unwrap()
+                .focus_concept_count(),
+            4
+        );
+    }
 
     // ── Tokenizer ─────────────────────────────────────────────────────────────
 

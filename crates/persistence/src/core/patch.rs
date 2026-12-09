@@ -161,6 +161,63 @@ fn apply_patch_inner(
     Ok(patched)
 }
 
+/// How applying a patch draws on values the resource holds, so that the
+/// answer to the patch can tell the client what is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredContentUse {
+    /// The patch compares stored values with values the patch document names:
+    /// its success or failure confirms a value.
+    Tests,
+    /// The patch puts a stored value under another element, where a
+    /// validation failure of the patched resource can quote it (#3485).
+    Relocates,
+}
+
+/// The use `patch` makes of the values the resource holds, or `None` when
+/// every value it compares or places is one the patch document carries.
+///
+/// * JSON Patch: a `test` operation (RFC 6902 §4.6) tests; a `copy` or
+///   `move` operation (§4.4, §4.5) relocates.
+/// * FHIRPath Patch: a `where()` predicate in an operation's path tests. Its
+///   `move` reorders one collection and leaves every value under the element
+///   it was stored in, so it does not relocate.
+/// * JSON Merge Patch never does either.
+///
+/// A patch that does both is reported as [`StoredContentUse::Tests`]. A
+/// document that is malformed as a whole is refused before anything is
+/// evaluated against the resource and uses nothing.
+pub fn patch_stored_content_use(patch: &PatchFormat) -> Option<StoredContentUse> {
+    match patch {
+        PatchFormat::JsonPatch(operations) => {
+            let operations = operations.as_array()?;
+            let has = |names: &[&str]| {
+                operations.iter().any(|operation| {
+                    operation
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .is_some_and(|op| names.contains(&op))
+                })
+            };
+            if has(&["test"]) {
+                Some(StoredContentUse::Tests)
+            } else if has(&["copy", "move"]) {
+                Some(StoredContentUse::Relocates)
+            } else {
+                None
+            }
+        }
+        PatchFormat::FhirPathPatch(parameters) => parse_operations(parameters)
+            .is_ok_and(|operations| {
+                operations.iter().any(|operation| {
+                    helios_fhirpath::parse_expression(&operation.path)
+                        .is_ok_and(|expression| contains_function(&expression, "where"))
+                })
+            })
+            .then_some(StoredContentUse::Tests),
+        PatchFormat::MergePatch(_) => None,
+    }
+}
+
 /// Decode a FHIR Bundle PATCH entry's `resource` into the format understood by
 /// the shared applier. FHIRPath Parameters works in all supported versions;
 /// Binary containing JSON Patch is specified for R5 and R6 only. A Bundle has
@@ -621,7 +678,7 @@ fn locate(
     version: FhirVersion,
     terminology: &Arc<TerminologySession>,
 ) -> Result<Selection, PatchError> {
-    if contains_resolve(expression) {
+    if contains_function(expression, "resolve") {
         return Err(failed("PATCH path cannot traverse resolve()"));
     }
     let root = Selection {
@@ -637,18 +694,19 @@ fn locate(
     locate_from(resource, expression, version, root, terminology)
 }
 
-fn contains_resolve(expression: &Expression) -> bool {
+fn contains_function(expression: &Expression, function: &str) -> bool {
+    let contains = |inner: &Expression| contains_function(inner, function);
     match expression {
         Expression::Term(Term::Invocation(Invocation::Function(name, args))) => {
-            name == "resolve" || args.iter().any(contains_resolve)
+            name == function || args.iter().any(contains)
         }
-        Expression::Term(Term::Parenthesized(inner)) => contains_resolve(inner),
+        Expression::Term(Term::Parenthesized(inner)) => contains(inner),
         Expression::Invocation(base, Invocation::Function(name, args)) => {
-            name == "resolve" || contains_resolve(base) || args.iter().any(contains_resolve)
+            name == function || contains(base) || args.iter().any(contains)
         }
         Expression::Invocation(base, _)
         | Expression::Polarity(_, base)
-        | Expression::Type(base, _, _) => contains_resolve(base),
+        | Expression::Type(base, _, _) => contains(base),
         Expression::Indexer(left, right)
         | Expression::Multiplicative(left, _, right)
         | Expression::Additive(left, _, right)
@@ -658,11 +716,9 @@ fn contains_resolve(expression: &Expression) -> bool {
         | Expression::Membership(left, _, right)
         | Expression::And(left, right)
         | Expression::Or(left, _, right)
-        | Expression::Implies(left, right) => contains_resolve(left) || contains_resolve(right),
-        Expression::Lambda(_, body) => contains_resolve(body),
-        Expression::InstanceSelector(_, fields) => {
-            fields.iter().any(|(_, value)| contains_resolve(value))
-        }
+        | Expression::Implies(left, right) => contains(left) || contains(right),
+        Expression::Lambda(_, body) => contains(body),
+        Expression::InstanceSelector(_, fields) => fields.iter().any(|(_, value)| contains(value)),
         _ => false,
     }
 }
@@ -958,6 +1014,152 @@ mod tests {
             "active": false,
             "name": [{"family": "Before"}]
         })
+    }
+
+    fn fhirpath_operation(kind: &str, path: &str) -> Value {
+        json!({"name": "operation", "part": [
+            {"name": "type", "valueCode": kind},
+            {"name": "path", "valueString": path}
+        ]})
+    }
+
+    fn fhirpath_document(operations: Vec<Value>) -> PatchFormat {
+        PatchFormat::FhirPathPatch(json!({"resourceType": "Parameters", "parameter": operations}))
+    }
+
+    #[test]
+    fn a_json_patch_test_operation_tests_stored_content() {
+        assert_eq!(
+            patch_stored_content_use(&PatchFormat::JsonPatch(json!([
+                {"op": "add", "path": "/active", "value": true},
+                {"op": "test", "path": "/name/0/family", "value": "Before"}
+            ]))),
+            Some(StoredContentUse::Tests)
+        );
+        assert_eq!(
+            patch_stored_content_use(&PatchFormat::JsonPatch(json!([
+                {"op": "add", "path": "/active", "value": true},
+                {"op": "replace", "path": "/name/0/family", "value": "test"},
+                {"op": "remove", "path": "/name/0/family"}
+            ]))),
+            None
+        );
+        assert_eq!(
+            patch_stored_content_use(&PatchFormat::JsonPatch(json!({"op": "test"}))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_json_patch_copy_or_move_relocates_stored_content() {
+        for op in ["copy", "move"] {
+            assert_eq!(
+                patch_stored_content_use(&PatchFormat::JsonPatch(json!([
+                    {"op": "add", "path": "/active", "value": true},
+                    {"op": op, "from": "/name/0/family", "path": "/birthDate"}
+                ]))),
+                Some(StoredContentUse::Relocates),
+                "{op}"
+            );
+            assert_eq!(
+                patch_stored_content_use(&PatchFormat::JsonPatch(json!([
+                    {"op": op, "from": "/name/0/family", "path": "/birthDate"},
+                    {"op": "test", "path": "/active", "value": false}
+                ]))),
+                Some(StoredContentUse::Tests),
+                "{op}"
+            );
+            assert_eq!(
+                patch_stored_content_use(&PatchFormat::JsonPatch(json!([
+                    {"op": "add", "path": "/name/0/family", "value": op},
+                    {"op": "replace", "path": "/gender", "value": op}
+                ]))),
+                None,
+                "{op}"
+            );
+            assert_eq!(
+                patch_stored_content_use(&PatchFormat::JsonPatch(
+                    json!({"op": op, "from": "/name/0/family", "path": "/birthDate"})
+                )),
+                None,
+                "{op}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fhirpath_where_predicate_tests_stored_content() {
+        assert_eq!(
+            patch_stored_content_use(&fhirpath_document(vec![
+                fhirpath_operation("delete", "Patient.active"),
+                fhirpath_operation("delete", "Patient.name.where(family = 'Before')"),
+            ])),
+            Some(StoredContentUse::Tests)
+        );
+        assert_eq!(
+            patch_stored_content_use(&fhirpath_document(vec![
+                fhirpath_operation(
+                    "delete",
+                    "Patient.name.where(family = 'Before').given.first()"
+                ),
+                fhirpath_operation("delete", "Patient.name.("),
+            ])),
+            Some(StoredContentUse::Tests)
+        );
+        assert_eq!(
+            patch_stored_content_use(&fhirpath_document(vec![
+                fhirpath_operation("delete", "Patient.name[0].given.first()"),
+                fhirpath_operation("delete", "Patient.name.last().family"),
+            ])),
+            None
+        );
+        assert_eq!(patch_stored_content_use(&fhirpath_document(vec![])), None);
+    }
+
+    #[test]
+    fn a_fhirpath_move_stays_in_its_collection_and_relocates_nothing() {
+        let reorder = json!({"name": "operation", "part": [
+            {"name": "type", "valueCode": "move"},
+            {"name": "path", "valueString": "Patient.name"},
+            {"name": "source", "valueInteger": 1},
+            {"name": "destination", "valueInteger": 0}
+        ]});
+        assert_eq!(
+            patch_stored_content_use(&fhirpath_document(vec![reorder.clone()])),
+            None
+        );
+
+        let current = json!({
+            "resourceType": "Patient",
+            "id": "p1",
+            "name": [{"family": "First"}, {"family": "Second"}]
+        });
+        let patched = apply_patch_for_version(
+            &current,
+            &fhirpath_document(vec![reorder]),
+            FhirVersion::default_enabled(),
+        )
+        .unwrap();
+        assert_eq!(
+            patched,
+            json!({
+                "resourceType": "Patient",
+                "id": "p1",
+                "name": [{"family": "Second"}, {"family": "First"}]
+            })
+        );
+    }
+
+    #[test]
+    fn a_merge_patch_uses_no_stored_content() {
+        assert_eq!(
+            patch_stored_content_use(&PatchFormat::MergePatch(json!({
+                "op": "test",
+                "name": [{"family": "where(x)"}],
+                "contact": [{"op": "copy"}, {"op": "move"}]
+            }))),
+            None
+        );
     }
 
     #[test]

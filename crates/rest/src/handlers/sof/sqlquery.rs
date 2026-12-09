@@ -93,7 +93,7 @@ pub struct SqlQueryRunQuery {
 /// Executes a `$sql-run` whose subject is a SQLQuery or SQLView Library.
 ///
 /// The subject has already been named, fetched and classified by
-/// [`super::subject::resolve_subject`], so `library_json` arrives resolved. The
+/// [`super::subject::resolve_subject`], so `subject` arrives resolved. The
 /// dependency graph it declares in `relatedArtifact` is materialized here,
 /// then its SQL runs against the resulting tables.
 ///
@@ -107,13 +107,14 @@ pub(super) async fn run_library_subject<S>(
     body: Value,
     query: SqlQueryRunQuery,
     headers: &HeaderMap,
-    library_json: Value,
+    subject: super::subject::ResolvedSubject,
     filters: ViewFilters,
     principal: Option<&Principal>,
 ) -> Result<Response, RestError>
 where
     S: SearchProvider + Send + Sync + 'static,
 {
+    let library_json = &subject.resource;
     let params = extract_sqlquery_params_from_json(&body);
     let inline_views = extract_table_source_views(&body)?;
 
@@ -160,7 +161,7 @@ where
     let native_sql = runner.native_sql_dialect();
 
     let library =
-        parse_sqlquery_library_for(&library_json, native_sql).map_err(sqlquery_err_to_rest)?;
+        parse_sqlquery_library_for(library_json, native_sql).map_err(sqlquery_err_to_rest)?;
 
     // SELECT-only validation of the subject's own SQL.
     validate_select_only(&library.sql, native_sql)?;
@@ -189,7 +190,7 @@ where
     // tells us whether the subject itself is bound by the SQLView profile's
     // `parameter 0..0` constraint.
     let is_sql_view = matches!(
-        super::subject::classify_subject(&library_json)?,
+        super::subject::classify_subject(library_json)?,
         super::subject::SubjectKind::SqlView
     );
     let subject_url = library_json.get("url").and_then(|v| v.as_str());
@@ -212,14 +213,20 @@ where
     super::graph::check_max_nodes(&plan, max_vds)?;
 
     // Every leaf ViewDefinition in the plan reads the resource type it names,
-    // and every terminology dependency its kind.
+    // and every terminology dependency its kind. A `patient` or `group`
+    // filter reads Patient and Group as well (#3482).
     super::authz::authorize_reads(
         &state,
         tenant.context(),
         principal,
         "$sql-run",
-        &library_json,
-        super::authz::plan_resource_types(&plan),
+        super::authz::AuditedSubject::from(&subject),
+        &plan.dependencies,
+        super::authz::plan_resource_types(&plan).chain(
+            super::authz::compartment_filter_types(&filters.patient, &filters.group)
+                .iter()
+                .copied(),
+        ),
     )
     .await?;
 
