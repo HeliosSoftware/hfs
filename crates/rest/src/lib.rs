@@ -154,6 +154,7 @@ pub mod bulk_export_auth;
 mod bulk_submit_egress;
 pub mod bulk_submit_fetcher;
 pub mod bulk_submit_oauth;
+pub mod bulk_submit_submitters;
 pub mod chain_access;
 pub mod config;
 mod dashboard;
@@ -671,7 +672,10 @@ where
         dashboard::StorageDashboardProvider::new(Arc::clone(&storage_arc), &config)
             .with_counters(Arc::clone(&observability.counters))
             .with_job_stores(
-                bulk_export.as_ref().map(|b| Arc::clone(&b.jobs)),
+                bulk_export
+                    .as_ref()
+                    .filter(|_| config.bulk_export.enabled)
+                    .map(|b| Arc::clone(&b.jobs)),
                 bulk_submit.as_ref().map(|b| Arc::clone(&b.jobs)),
             )
             .with_reindex(ops_reindex.clone()),

@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 use super::bulk_common::{first_value, parse_query_pairs};
 use crate::bulk_submit_oauth::{ProviderTenants, TrustedProviders};
+use crate::bulk_submit_submitters::SubmitterClients;
 use crate::config::BulkSubmitConfig;
 use crate::error::{RestError, RestResult};
 use crate::extractors::{PeerIp, RateLimitPeer, TenantExtractor};
@@ -522,6 +523,40 @@ fn check_provider_tenants(
     Ok(())
 }
 
+/// Refuses a kick-off or status kick-off that names a submitter Identifier
+/// its authenticated client is not mapped to (`HFS_BULK_SUBMIT_SUBMITTERS`,
+/// #2701), before any submission is looked up or created, so a key cannot be
+/// claimed in advance and the answer says nothing about whether it exists.
+/// Not checked when no mapping is configured or authentication is disabled.
+fn check_submitter_client(
+    cfg: &BulkSubmitConfig,
+    principal: Option<&Principal>,
+    system: Option<&str>,
+    value: &str,
+) -> RestResult<()> {
+    let Some(principal) = principal else {
+        return Ok(());
+    };
+    if cfg.submitters.is_empty() {
+        return Ok(());
+    }
+    let clients =
+        SubmitterClients::parse(&cfg.submitters).map_err(|e| RestError::InternalError {
+            message: format!("HFS_BULK_SUBMIT_SUBMITTERS is invalid: {e}"),
+        })?;
+    if clients.permits(&principal.subject, system, value) {
+        return Ok(());
+    }
+    let identifier = format!("{}|{value}", system.unwrap_or(""));
+    Err(RestError::Forbidden {
+        message: format!(
+            "client '{}' may not use submitter '{identifier}': the server operator maps \
+             clients to submitter Identifiers in HFS_BULK_SUBMIT_SUBMITTERS ({}={identifier})",
+            principal.subject, principal.subject
+        ),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Parameters parsing
 // ---------------------------------------------------------------------------
@@ -808,6 +843,12 @@ where
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|e| bad_request(format!("invalid Parameters JSON: {e}")))?;
     let req = parse_submit_request(&body)?;
+    check_submitter_client(
+        cfg,
+        principal.as_ref(),
+        req.submitter_system.as_deref(),
+        &req.submitter_value,
+    )?;
     check_sources(&req, cfg)?;
     check_provider_tenants(&req, cfg, tenant.tenant_id())?;
 
@@ -1109,8 +1150,12 @@ where
         .map_err(|e| bad_request(format!("failed to read request body: {e}")))?;
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|e| bad_request(format!("invalid Parameters JSON: {e}")))?;
-    let req = parse_status_request(&body)?;
-    let sub_id = SubmissionId::new(req.0, req.1);
+    let (system, value, submission_id) = parse_status_request(&body)?;
+    check_submitter_client(cfg, principal.as_ref(), system.as_deref(), &value)?;
+    let sub_id = SubmissionId::new(
+        format!("{}|{value}", system.as_deref().unwrap_or("")),
+        submission_id,
+    );
     let ctx = tenant.context();
 
     jobs.get_submission_status(ctx, &sub_id)
@@ -1136,8 +1181,9 @@ where
         })
 }
 
-/// Parses a `$bulk-submit-status` body into `(submitter_key, submissionId)`.
-fn parse_status_request(body: &Value) -> RestResult<(String, String)> {
+/// Parses a `$bulk-submit-status` body into
+/// `(submitter.system, submitter.value, submissionId)`.
+fn parse_status_request(body: &Value) -> RestResult<(Option<String>, String, String)> {
     let params = body
         .get("parameter")
         .and_then(|p| p.as_array())
@@ -1172,10 +1218,7 @@ fn parse_status_request(body: &Value) -> RestResult<(String, String)> {
     }
     let value = value.ok_or_else(|| bad_request("submitter.value is required"))?;
     let submission_id = submission_id.ok_or_else(|| bad_request("submissionId is required"))?;
-    Ok((
-        format!("{}|{}", system.as_deref().unwrap_or(""), value),
-        submission_id,
-    ))
+    Ok((system, value, submission_id))
 }
 
 /// Parses the 1-based `?page=N` status-manifest page selector; absent → page 1.
@@ -2403,6 +2446,62 @@ mod tests {
             custom_claims: serde_json::Map::new(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_check_submitter_client_binds_submitters_to_clients() {
+        let mapped = BulkSubmitConfig {
+            submitters: vec![
+                "client-a=http://ehr|ehr-1".to_string(),
+                "client-b=|lab".to_string(),
+            ],
+            ..BulkSubmitConfig::default()
+        };
+        let a = principal_with("system/bulk-submit", "client-a");
+        let b = principal_with("system/bulk-submit", "client-b");
+        let c = principal_with("system/bulk-submit", "client-c");
+        let wildcard = principal_with("system/*.cruds", "operator");
+        let refusal =
+            |cfg: &BulkSubmitConfig, p: Option<&Principal>, system: Option<&str>, value: &str| {
+                match check_submitter_client(cfg, p, system, value) {
+                    Ok(()) => None,
+                    Err(RestError::Forbidden { message }) => Some(message),
+                    Err(other) => panic!("expected a 403, got {other:?}"),
+                }
+            };
+
+        assert_eq!(
+            refusal(&mapped, Some(&a), Some("http://ehr"), "ehr-1"),
+            None
+        );
+        assert_eq!(refusal(&mapped, Some(&b), None, "lab"), None);
+        assert_eq!(refusal(&mapped, Some(&b), Some(""), "lab"), None);
+
+        let err = refusal(&mapped, Some(&b), Some("http://ehr"), "ehr-1")
+            .expect("a client mapped to another submitter is refused");
+        assert!(err.contains("'client-b'"), "{err}");
+        assert!(err.contains("http://ehr|ehr-1"), "{err}");
+        assert!(err.contains("HFS_BULK_SUBMIT_SUBMITTERS"), "{err}");
+        assert!(
+            refusal(&mapped, Some(&c), Some("http://ehr"), "ehr-1").is_some(),
+            "an unmapped client is refused"
+        );
+        assert!(
+            refusal(&mapped, Some(&wildcard), Some("http://ehr"), "ehr-1").is_some(),
+            "a system wildcard is not a mapping"
+        );
+
+        let unmapped = BulkSubmitConfig::default();
+        assert_eq!(
+            refusal(&unmapped, Some(&c), Some("http://ehr"), "ehr-1"),
+            None,
+            "no mapping binds no submitter"
+        );
+        assert_eq!(
+            refusal(&mapped, None, Some("http://ehr"), "ehr-1"),
+            None,
+            "authentication disabled"
+        );
     }
 
     #[test]
