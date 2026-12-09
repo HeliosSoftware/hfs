@@ -19,11 +19,15 @@
 //! enforced (pinned by `tests/fixtures/extended/slicing_rules.json`), and a
 //! `max: 0` prohibited slice is enforced (the reference skips falsy bounds).
 //!
-//! Match types: `pattern` (partial deep equality), `type` (JSON/FHIR type
-//! codes), `profile` (meta.profile claim or resolvable schema type),
-//! `binding` (coded value equals the match payload when it is an inline
-//! code; a ValueSet canonical is expanded against `slice_terminology`, or
-//! the embedded core pack when only `slice_binding_version` is set),
+//! Match types: `pattern` (partial deep equality), `type` (the type a choice
+//! key names, `valueQuantity`, else a type inferred from the JSON shape),
+//! `profile` (meta.profile claim, or a value of the profile's type that
+//! validates against the profile with no error), `binding` (coded value
+//! equals the match payload when it is an inline code; a ValueSet canonical
+//! is expanded against `slice_terminology`, or the embedded core pack when
+//! only `slice_binding_version` is set; a value set that source cannot
+//! judge leaves the slice undecided: its `min` and the `closed` /
+//! `openAtEnd` rules are not enforced for the items concerned),
 //! `exists` (presence/absence of each `{path, exists}` entry, with
 //! `{extension: url}` path steps and choice-key prefixes), `extension`
 //! (a `{url, pattern | extension}` chain matched against extension arrays
@@ -34,7 +38,9 @@
 //! carries `pattern`/`fixed`.
 
 use super::errors::{self, ErrorKind};
-use super::walk::{SchemaSet, WalkCtx, add_schemas_to_set, is_slice_match, validate_node};
+use super::walk::{
+    SchemaSet, WalkCtx, add_schemas_to_set, conforms_to, is_slice_match, validate_node,
+};
 use crate::schema::{Match, Slice, Slicing};
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -50,6 +56,13 @@ struct LayerMark {
     counters: IndexMap<String, u64>,
     /// For each array item, the slice names it matched (declaration order).
     item_matches: Vec<Vec<String>>,
+    /// Slices some item could be neither put in nor kept out of: a `binding`
+    /// matcher whose value set the terminology source cannot judge. Their
+    /// `min` is not enforced.
+    undecided_slices: HashSet<String>,
+    /// Items left out of a slice only because it was undecided. The
+    /// `closed` and `openAtEnd` rules do not report them.
+    undecided_items: Vec<bool>,
 }
 
 /// Run the slicing pass over an array element. Returns the indices of items
@@ -70,14 +83,20 @@ pub(super) fn validate_slices(
         let mut counters: IndexMap<String, u64> =
             slicing.slices.keys().map(|k| (k.clone(), 0)).collect();
         let mut item_matches: Vec<Vec<String>> = vec![Vec::new(); items.len()];
+        let mut undecided_slices: HashSet<String> = HashSet::new();
+        let mut undecided_items: Vec<bool> = vec![false; items.len()];
         for (index, item) in items.iter().enumerate() {
             for (name, slice) in &slicing.slices {
                 if name == DEFAULT_SLICE {
                     continue;
                 }
+                ctx.slice_undecided.set(false);
                 if slice_matches_with_reslice(ctx, &slicing, slice, item) {
                     *counters.get_mut(name).expect("counter exists") += 1;
                     item_matches[index].push(name.clone());
+                } else if ctx.slice_undecided.get() {
+                    undecided_slices.insert(name.clone());
+                    undecided_items[index] = true;
                 }
             }
         }
@@ -85,13 +104,19 @@ pub(super) fn validate_slices(
         // matched; count them so its own min/max can apply.
         if slicing.slices.contains_key(DEFAULT_SLICE) && slicing.rules.as_deref() == Some("closed")
         {
-            let absorbed = item_matches.iter().filter(|m| m.is_empty()).count() as u64;
+            let absorbed = item_matches
+                .iter()
+                .zip(&undecided_items)
+                .filter(|(m, undecided)| m.is_empty() && !**undecided)
+                .count() as u64;
             *counters.get_mut(DEFAULT_SLICE).expect("counter exists") = absorbed;
         }
         marks.push(LayerMark {
             slicing,
             counters,
             item_matches,
+            undecided_slices,
+            undecided_items,
         });
     }
 
@@ -126,7 +151,7 @@ pub(super) fn validate_slices(
         if rules == "closed" {
             let default_slice = mark.slicing.slices.get(DEFAULT_SLICE);
             for (index, item) in items.iter().enumerate() {
-                if !mark.item_matches[index].is_empty() {
+                if !mark.item_matches[index].is_empty() || mark.undecided_items[index] {
                     continue;
                 }
                 match default_slice {
@@ -159,7 +184,7 @@ pub(super) fn validate_slices(
             && let Some(last_matched) = mark.item_matches.iter().rposition(|m| !m.is_empty())
         {
             for (index, matches) in mark.item_matches.iter().enumerate().take(last_matched) {
-                if matches.is_empty() {
+                if matches.is_empty() && !mark.undecided_items[index] {
                     ctx.path.push_index(index);
                     ctx.error(ErrorKind::SliceUnmatched, errors::msg_slice_open_at_end());
                     ctx.path.pop();
@@ -192,6 +217,7 @@ pub(super) fn validate_slices(
             if let Some(min) = slice.min
                 && min > 0
                 && found < min
+                && !mark.undecided_slices.contains(name)
             {
                 ctx.error(
                     ErrorKind::SliceCardinality,
@@ -272,9 +298,9 @@ fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, item: &Value) -> 
             // is_slice_match, not is_partial_match: a path through a repeating
             // element matches when one array item does (#3402).
             "pattern" => is_slice_match(item, value),
-            "type" => typed_match(ctx, item, value, resolve_ref, type_leaf),
-            "profile" => typed_match(ctx, item, value, resolve_ref, profile_leaf),
-            "binding" => typed_match(ctx, item, value, resolve_ref, binding_leaf),
+            "type" => typed_match(ctx, item, value, resolve_ref, type_leaf, Reached::Direct),
+            "profile" => typed_match(ctx, item, value, resolve_ref, profile_leaf, Reached::Direct),
+            "binding" => typed_match(ctx, item, value, resolve_ref, binding_leaf, Reached::Direct),
             "exists" => exists_matches(item, value),
             "extension" => extension_matches(item, value),
             "all" => all_matches(ctx, value, item),
@@ -292,15 +318,69 @@ fn slice_matches_opt(ctx: Option<&WalkCtx<'_>>, slice: &Slice, item: &Value) -> 
     false
 }
 
-fn type_leaf(_ctx: Option<&WalkCtx<'_>>, item: &Value, expected: &str) -> bool {
+/// How a typed matcher reached the value it is testing.
+#[derive(Clone, Copy)]
+enum Reached<'a> {
+    /// The sliced item itself, or a resolved reference target.
+    Direct,
+    /// Under the key the matcher names.
+    Key(&'a str),
+    /// Under a choice key the matcher names by its stem (`value` reaching
+    /// `valueQuantity`): the suffix (`Quantity`).
+    ChoiceSuffix(&'a str),
+}
+
+type Leaf = fn(Option<&WalkCtx<'_>>, &Value, &str, Reached<'_>) -> bool;
+
+/// A choice key names its type, so that decides where it is available:
+/// `valueQuantity` is a Quantity whatever properties it carries. Elsewhere
+/// the type is inferred from the JSON shape.
+fn type_leaf(
+    _ctx: Option<&WalkCtx<'_>>,
+    item: &Value,
+    expected: &str,
+    reached: Reached<'_>,
+) -> bool {
+    match reached {
+        Reached::ChoiceSuffix(suffix) => return is_capitalized(suffix, expected),
+        Reached::Key(key) => {
+            if let Some(stem_len) = key.len().checked_sub(expected.len())
+                && stem_len > 0
+                && key.is_char_boundary(stem_len)
+                && is_capitalized(&key[stem_len..], expected)
+                && key[..stem_len]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_lowercase() || c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+        Reached::Direct => {}
+    }
     json_fhir_types(item).iter().any(|t| t == expected)
 }
 
-fn profile_leaf(ctx: Option<&WalkCtx<'_>>, item: &Value, expected: &str) -> bool {
+/// Is `suffix` the type code `type_code` as a choice key spells it
+/// (`String` for `string`, `Quantity` for `Quantity`)?
+fn is_capitalized(suffix: &str, type_code: &str) -> bool {
+    let mut suffix_chars = suffix.chars();
+    let mut code_chars = type_code.chars();
+    match (suffix_chars.next(), code_chars.next()) {
+        (Some(s), Some(c)) => {
+            s.is_uppercase()
+                && s.to_lowercase().eq(c.to_lowercase())
+                && suffix_chars.as_str() == code_chars.as_str()
+        }
+        _ => false,
+    }
+}
+
+fn profile_leaf(ctx: Option<&WalkCtx<'_>>, item: &Value, expected: &str, _: Reached<'_>) -> bool {
     profile_matches(ctx, item, expected)
 }
 
-fn binding_leaf(ctx: Option<&WalkCtx<'_>>, item: &Value, expected: &str) -> bool {
+fn binding_leaf(ctx: Option<&WalkCtx<'_>>, item: &Value, expected: &str, _: Reached<'_>) -> bool {
     binding_matches(ctx, item, expected)
 }
 
@@ -339,25 +419,26 @@ fn typed_match(
     item: &Value,
     expected: &Value,
     resolve_ref: bool,
-    leaf: fn(Option<&WalkCtx<'_>>, &Value, &str) -> bool,
+    leaf: Leaf,
+    reached: Reached<'_>,
 ) -> bool {
     match expected {
         // Several candidates (`Reference(Patient | Group)`): any one will do.
         Value::Array(options) => options
             .iter()
-            .any(|option| typed_match(ctx, item, option, resolve_ref, leaf)),
+            .any(|option| typed_match(ctx, item, option, resolve_ref, leaf, reached)),
         Value::String(want) => {
             if resolve_ref {
                 let Some(ctx) = ctx else {
                     return false;
                 };
                 return local_resolve(ctx.root, ctx.resolution_resources, item)
-                    .is_some_and(|resolved| leaf(Some(ctx), resolved, want));
+                    .is_some_and(|resolved| leaf(Some(ctx), resolved, want, Reached::Direct));
             }
-            leaf(ctx, item, want)
+            leaf(ctx, item, want, reached)
         }
         Value::Object(map) => map.iter().all(|(key, nested)| {
-            let Some(child) = focus_child(item, key) else {
+            let Some((child, reached)) = focus_child(item, key) else {
                 return false;
             };
             // A type/profile/binding path through a repeating element: one
@@ -366,25 +447,27 @@ fn typed_match(
             if let Value::Array(items) = child {
                 items
                     .iter()
-                    .any(|el| typed_match(ctx, el, nested, resolve_ref, leaf))
+                    .any(|el| typed_match(ctx, el, nested, resolve_ref, leaf, reached))
             } else {
-                typed_match(ctx, child, nested, resolve_ref, leaf)
+                typed_match(ctx, child, nested, resolve_ref, leaf, reached)
             }
         }),
         _ => false,
     }
 }
 
-fn focus_child<'a>(item: &'a Value, key: &str) -> Option<&'a Value> {
+fn focus_child<'a>(item: &'a Value, key: &'a str) -> Option<(&'a Value, Reached<'a>)> {
     if let Some(v) = item.get(key) {
-        return Some(v);
+        return Some((v, Reached::Key(key)));
     }
     item.as_object().and_then(|map| {
         map.iter().find_map(|(k, v)| {
-            k.strip_prefix(key)
-                .and_then(|s| s.chars().next())
+            let suffix = k.strip_prefix(key)?;
+            suffix
+                .chars()
+                .next()
                 .is_some_and(char::is_uppercase)
-                .then_some(v)
+                .then_some((v, Reached::ChoiceSuffix(suffix)))
         })
     })
 }
@@ -530,6 +613,10 @@ fn extension_matches(item: &Value, matcher: &Value) -> bool {
 }
 
 /// Infer FHIR type codes from a JSON value (resourceType, primitives, Coding).
+///
+/// For an object this is a guess from the properties present, used only
+/// where no choice key names the type. `id` and `extension` say nothing: any
+/// element may carry them.
 fn json_fhir_types(item: &Value) -> Vec<String> {
     match item {
         Value::String(_) => vec![
@@ -565,18 +652,29 @@ fn json_fhir_types(item: &Value) -> Vec<String> {
             if let Some(rt) = map.get("resourceType").and_then(Value::as_str) {
                 return vec![rt.to_string()];
             }
-            if map.contains_key("system") && map.contains_key("code") {
-                return vec!["Coding".into()];
+            let only = |allowed: &[&str]| {
+                map.keys()
+                    .all(|k| k == "id" || k == "extension" || allowed.contains(&k.as_str()))
+            };
+            // A Quantity's `value` is a number; a UCUM-coded one also carries
+            // `system` and `code`, so this comes before Coding. (An
+            // Identifier's `value` is a string.)
+            if map.get("value").is_some_and(Value::is_number)
+                || map.contains_key("unit")
+                || map.contains_key("comparator")
+            {
+                return vec!["Quantity".into()];
             }
-            if map.contains_key("coding") || (map.contains_key("text") && map.len() <= 2) {
+            if map.contains_key("coding") || (map.contains_key("text") && only(&["text"])) {
                 return vec!["CodeableConcept".into()];
             }
             if map.contains_key("reference") || map.contains_key("identifier") {
                 return vec!["Reference".into()];
             }
-            if map.contains_key("value") && (map.contains_key("unit") || map.contains_key("system"))
+            if (map.contains_key("system") || map.contains_key("code"))
+                && only(&["system", "version", "code", "display", "userSelected"])
             {
-                return vec!["Quantity".into()];
+                return vec!["Coding".into()];
             }
             if map.contains_key("url") {
                 return vec!["Extension".into()];
@@ -603,26 +701,30 @@ fn profile_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, profile: &str) -> bo
     {
         return true;
     }
-    // Resolvable profile whose `type` matches the item's resourceType / JSON type.
+    // Resolvable profile: the item has to be of the profile's type, and, when
+    // the profile constrains that type, validate against it with no error.
+    // Two profiles of one resource type are told apart that way; the type
+    // alone would put every Observation in every Observation slice.
     let Some(ctx) = ctx else {
         return false;
     };
-    if let Some(schema) = ctx.resolver.resolve(profile) {
-        if let Some(ty) = schema.type_.as_deref() {
-            if json_fhir_types(item).iter().any(|t| t == ty) {
-                return true;
-            }
-            if item.get("resourceType").and_then(Value::as_str) == Some(ty) {
-                return true;
-            }
-        }
-        if let Some(name) = schema.name.as_deref()
-            && item.get("resourceType").and_then(Value::as_str) == Some(name)
-        {
-            return true;
-        }
+    let Some(schema) = ctx.resolver.resolve(profile) else {
+        return false;
+    };
+    let resource_type = item.get("resourceType").and_then(Value::as_str);
+    let of_type = schema.type_.as_deref().is_some_and(|ty| {
+        resource_type == Some(ty) || json_fhir_types(item).iter().any(|t| t == ty)
+    }) || schema
+        .name
+        .as_deref()
+        .is_some_and(|name| resource_type == Some(name));
+    if !of_type {
+        return false;
     }
-    false
+    if schema.derivation.as_deref() != Some("constraint") {
+        return true;
+    }
+    conforms_to(ctx, schema, profile, item)
 }
 
 /// A ValueSet canonical (`http://…`, `https://…`, `urn:oid:…`) as opposed to an
@@ -637,21 +739,35 @@ fn is_canonical(needle: &str) -> bool {
 /// (extended-fixture contract).
 fn binding_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, needle: &str) -> bool {
     if is_canonical(needle) {
-        if let Some(tx) = ctx.and_then(|c| c.terminology.as_deref())
+        // `None`: the source has no opinion on this value set (one an IG
+        // defines, or one that needs a terminology server). The item is then
+        // neither in the slice nor known to be outside it.
+        let mut unjudged = false;
+        if let Some(ctx) = ctx
+            && let Some(tx) = ctx.terminology.as_deref()
             && let Some(coded) = crate::effects::coded_value(item, None)
-            && tx.member(needle, &coded) == Some(true)
+            && carries_a_code(&coded)
         {
-            return true;
+            match tx.member(needle, &coded) {
+                Some(true) => return true,
+                Some(false) => {}
+                None => unjudged = true,
+            }
         }
         if item.as_str() == Some(needle)
             || item.get("system").and_then(Value::as_str) == Some(needle)
         {
             return true;
         }
-        if let Some(coding) = item.get("coding").and_then(Value::as_array) {
-            return coding
+        if let Some(coding) = item.get("coding").and_then(Value::as_array)
+            && coding
                 .iter()
-                .any(|c| c.get("system").and_then(Value::as_str) == Some(needle));
+                .any(|c| c.get("system").and_then(Value::as_str) == Some(needle))
+        {
+            return true;
+        }
+        if unjudged && let Some(ctx) = ctx {
+            ctx.slice_undecided.set(true);
         }
         return false;
     }
@@ -669,6 +785,21 @@ fn binding_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, needle: &str) -> boo
             false
         }
         _ => false,
+    }
+}
+
+/// Does the coded value name a code at all? One that does not (a
+/// CodeableConcept with only `text`) is in no value set, whichever it is.
+fn carries_a_code(coded: &crate::effects::CodedValue) -> bool {
+    use crate::effects::CodedValue;
+    let has_code = |coding: &Value| coding.get("code").and_then(Value::as_str).is_some();
+    match coded {
+        CodedValue::Code(_) => true,
+        CodedValue::Coding(coding) => has_code(coding),
+        CodedValue::CodeableConcept(concept) => concept
+            .get("coding")
+            .and_then(Value::as_array)
+            .is_some_and(|codings| codings.iter().any(has_code)),
     }
 }
 

@@ -223,9 +223,9 @@ impl CoreTerminology {
 /// ValueSet membership for binding slice discriminators.
 ///
 /// `Some(true)` is in the set, `Some(false)` is definitely out, and `None`
-/// means this source cannot judge the value set. The engine treats `None`
-/// as "not a member", so an unexpanded canonical does not pull items into
-/// the slice.
+/// means this source cannot judge the value set. On `None` the engine does
+/// not pull the item into the slice, and does not hold the slice to its
+/// minimum either: a slice nothing can be sorted into is not a missing one.
 pub trait SliceTerminology: Send + Sync {
     fn member(&self, value_set: &str, coded: &CodedValue) -> Option<bool>;
 }
