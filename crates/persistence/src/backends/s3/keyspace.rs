@@ -486,8 +486,9 @@ impl S3Keyspace {
     /// Key for one entry in the cross-tenant `$bulk-submit` worker index.
     ///
     /// `namespace` is `queue` (manifests awaiting or under a worker lease),
-    /// `tokens` (poll token → submission), or `submissions` (TTL sweep records).
-    /// `object_id` **must** be an opaque, injective digest — see
+    /// `leases` (markers of the leases in flight), `tokens` (poll token →
+    /// submission), or `submissions` (TTL sweep records).
+    /// `object_id` **must** be made of opaque, injective digests — see
     /// [`submit_index_object_id`] — never a raw submitter, submission id, or
     /// poll token: all three are client-supplied, and `sanitize` is lossy, so two
     /// submissions could otherwise collide on one index entry and a poll token

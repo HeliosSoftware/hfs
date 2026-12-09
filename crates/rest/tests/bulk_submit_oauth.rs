@@ -4,8 +4,9 @@
 //! verifies that [`JwtClientCredentialsTokenProvider`] discovers the token
 //! endpoint, exchanges a `private_key_jwt` client assertion for an access token,
 //! and caches it (a second request is served from cache); and that the token
-//! only ever travels to the token endpoint's origin or to an origin listed in
-//! `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS`.
+//! only ever travels to the token endpoint's origin or to an origin that
+//! `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` names as a destination of that token
+//! endpoint.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -277,11 +278,12 @@ async fn token_is_withheld_from_a_destination_on_another_origin() {
 }
 
 #[tokio::test]
-async fn a_trusted_provider_origin_may_receive_the_token() {
+async fn a_destination_named_for_the_provider_may_receive_the_token() {
     let (idp, _, token_hits) = spawn_idp(None).await;
     let files = other_origin().await;
     let discovery = vec![format!("{idp}/.well-known/smart-configuration")];
-    let provider = provider(&[&idp, &files], &[&idp, &files]);
+    let entry = format!("{idp}=>{files}");
+    let provider = provider(&[&entry], &[&idp, &files]);
 
     let token = provider
         .token(
@@ -320,6 +322,99 @@ async fn a_trusted_provider_origin_may_receive_the_token() {
         matches!(err, FileTokenError::UntrustedDestination { .. }),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn one_providers_token_is_withheld_from_another_providers_destinations() {
+    let (idp_a, _, token_hits_a) = spawn_idp(None).await;
+    let (idp_b, _, token_hits_b) = spawn_idp(None).await;
+    let files_b = other_origin().await;
+    let entry_b = format!("{idp_b}=>{files_b}");
+    let provider = provider(&[&idp_a, &entry_b], &[&idp_a, &idp_b, &files_b]);
+    let discovery_a = vec![format!("{idp_a}/.well-known/smart-configuration")];
+    let discovery_b = vec![format!("{idp_b}/.well-known/smart-configuration")];
+
+    // Both of B's origins are listed, and A is mapped to the tenant: A's
+    // token still does not go to either.
+    for destination in [&files_b, &idp_b] {
+        let err = provider
+            .token(
+                &tenant(),
+                &discovery_a,
+                "system/*.rs",
+                &format!("{destination}/bulk/Patient.ndjson"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FileTokenError::UntrustedDestination {
+                destination: destination.clone(),
+                token_origin: idp_a.clone(),
+            }
+        );
+        assert!(
+            err.to_string().contains(&format!("{idp_a}=>{destination}")),
+            "{err}"
+        );
+    }
+    assert_eq!(
+        token_hits_a.load(Ordering::SeqCst),
+        0,
+        "no client assertion is spent on a token nobody may receive"
+    );
+
+    // B's own token reaches B's destination, and not A.
+    let token = provider
+        .token(
+            &tenant(),
+            &discovery_b,
+            "system/*.rs",
+            &format!("{files_b}/bulk/Patient.ndjson"),
+        )
+        .await;
+    assert_eq!(token.as_deref(), Ok("tok"));
+    assert_eq!(token_hits_b.load(Ordering::SeqCst), 1);
+    let err = provider
+        .token(
+            &tenant(),
+            &discovery_b,
+            "system/*.rs",
+            &format!("{idp_a}/bulk/manifest.json"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        FileTokenError::UntrustedDestination {
+            destination: idp_a.clone(),
+            token_origin: idp_b.clone(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_bare_listed_origin_receives_no_other_origins_token() {
+    let (idp, _, token_hits) = spawn_idp(None).await;
+    let files = other_origin().await;
+    let discovery = vec![format!("{idp}/.well-known/smart-configuration")];
+    let err = provider(&[&idp, &files], &[&idp])
+        .token(
+            &tenant(),
+            &discovery,
+            "system/*.rs",
+            &format!("{files}/bulk/Patient.ndjson"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        FileTokenError::UntrustedDestination {
+            destination: files.clone(),
+            token_origin: idp.clone(),
+        }
+    );
+    assert_eq!(token_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

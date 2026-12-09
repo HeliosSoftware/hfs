@@ -36,7 +36,7 @@ use crate::types::SearchQuery;
 use crate::types::{CursorValue, Page, PageCursor, PageInfo, StoredResource, merge_update_meta};
 
 use super::SqliteBackend;
-use super::bulk_submit::retry_bookkeeping_on_busy_async;
+use super::bulk_submit::{retry_bookkeeping_on_busy_async, retry_bookkeeping_read_on_busy_async};
 use super::search::writer::{SqlValue, SqliteSearchIndexWriter};
 use super::search_impl::invalid_cursor;
 
@@ -815,75 +815,84 @@ impl ResourceStorage for SqliteBackend {
         resource_type: &str,
         id: &str,
     ) -> StorageResult<Option<StoredResource>> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str();
+        let tenant = tenant.clone();
+        let resource_type = resource_type.to_string();
+        let id = id.to_string();
+        self.run_read(move |conn| {
+            let (tenant, resource_type, id) = (&tenant, resource_type.as_str(), id.as_str());
+            let tenant_id = tenant.tenant_id().as_str();
 
-        let result = conn.query_row(
-            "SELECT version_id, data, last_updated, is_deleted, deleted_at, fhir_version
+            let result = conn.query_row(
+                "SELECT version_id, data, last_updated, is_deleted, deleted_at, fhir_version
              FROM resources
              WHERE tenant_id = ?1 AND resource_type = ?2 AND id = ?3",
-            params![tenant_id, resource_type, id],
-            |row| {
-                let version_id: String = row.get(0)?;
-                let data: Vec<u8> = row.get(1)?;
-                let last_updated: String = row.get(2)?;
-                let is_deleted: i32 = row.get(3)?;
-                let deleted_at: Option<String> = row.get(4)?;
-                let fhir_version: String = row.get(5)?;
-                Ok((
-                    version_id,
-                    data,
-                    last_updated,
-                    is_deleted,
-                    deleted_at,
-                    fhir_version,
-                ))
-            },
-        );
-
-        match result {
-            Ok((version_id, data, last_updated, is_deleted, deleted_at, fhir_version_str)) => {
-                // If deleted, return Gone error
-                if is_deleted != 0 {
-                    let deleted_at = deleted_at.and_then(|s| {
-                        chrono::DateTime::parse_from_rfc3339(&s)
-                            .ok()
-                            .map(|dt| dt.with_timezone(&Utc))
-                    });
-                    return Err(StorageError::Resource(ResourceError::Gone {
-                        resource_type: resource_type.to_string(),
-                        id: id.to_string(),
+                params![tenant_id, resource_type, id],
+                |row| {
+                    let version_id: String = row.get(0)?;
+                    let data: Vec<u8> = row.get(1)?;
+                    let last_updated: String = row.get(2)?;
+                    let is_deleted: i32 = row.get(3)?;
+                    let deleted_at: Option<String> = row.get(4)?;
+                    let fhir_version: String = row.get(5)?;
+                    Ok((
+                        version_id,
+                        data,
+                        last_updated,
+                        is_deleted,
                         deleted_at,
-                    }));
+                        fhir_version,
+                    ))
+                },
+            );
+
+            match result {
+                Ok((version_id, data, last_updated, is_deleted, deleted_at, fhir_version_str)) => {
+                    // If deleted, return Gone error
+                    if is_deleted != 0 {
+                        let deleted_at = deleted_at.and_then(|s| {
+                            chrono::DateTime::parse_from_rfc3339(&s)
+                                .ok()
+                                .map(|dt| dt.with_timezone(&Utc))
+                        });
+                        return Err(StorageError::Resource(ResourceError::Gone {
+                            resource_type: resource_type.to_string(),
+                            id: id.to_string(),
+                            deleted_at,
+                        }));
+                    }
+
+                    let json_data: serde_json::Value =
+                        serde_json::from_slice(&data).map_err(|e| {
+                            serialization_error(format!("Failed to deserialize resource: {}", e))
+                        })?;
+
+                    let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated)
+                        .map_err(|e| {
+                            internal_error(format!("Failed to parse last_updated: {}", e))
+                        })?
+                        .with_timezone(&Utc);
+
+                    // Parse the FHIR version from storage
+                    let fhir_version = FhirVersion::from_storage(&fhir_version_str)
+                        .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
+
+                    Ok(Some(StoredResource::from_storage(
+                        resource_type,
+                        id,
+                        version_id,
+                        tenant.tenant_id().clone(),
+                        json_data,
+                        last_updated,
+                        last_updated,
+                        None,
+                        fhir_version,
+                    )))
                 }
-
-                let json_data: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
-                    serialization_error(format!("Failed to deserialize resource: {}", e))
-                })?;
-
-                let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated)
-                    .map_err(|e| internal_error(format!("Failed to parse last_updated: {}", e)))?
-                    .with_timezone(&Utc);
-
-                // Parse the FHIR version from storage
-                let fhir_version = FhirVersion::from_storage(&fhir_version_str)
-                    .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
-
-                Ok(Some(StoredResource::from_storage(
-                    resource_type,
-                    id,
-                    version_id,
-                    tenant.tenant_id().clone(),
-                    json_data,
-                    last_updated,
-                    last_updated,
-                    None,
-                    fhir_version,
-                )))
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(internal_error(format!("Failed to read resource: {}", e))),
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(internal_error(format!("Failed to read resource: {}", e))),
-        }
+        })
+        .await
     }
 
     async fn update(
@@ -1292,10 +1301,10 @@ impl ResourceStorage for SqliteBackend {
         // Cross-tenant admin aggregate (see trait docs): no tenant filter. It
         // scans every tenant's rows, so both the pool acquire and the query run
         // on a blocking thread, as `count_all_types` does (#959, #1827). A
-        // caller that stops waiting does not stop the scan: see
-        // `run_blocking`'s "not cancellable" caveat. A shared-cache lock
-        // conflict is retried, see `TENANT_ADMIN_LOCK_RETRY_BUDGET`.
-        retry_bookkeeping_on_busy_async(
+        // caller that stops waiting stops the scan, see `run_blocking`. A
+        // shared-cache lock conflict is retried, see
+        // `TENANT_ADMIN_LOCK_RETRY_BUDGET`.
+        retry_bookkeeping_read_on_busy_async(
             self,
             "count_by_tenant",
             TENANT_ADMIN_LOCK_RETRY_BUDGET,
@@ -1378,7 +1387,7 @@ impl ResourceStorage for SqliteBackend {
         // runtime free for everything else meanwhile (#1827). Errors are
         // classified so a shared-cache lock conflict reaches the retry, see
         // `TENANT_ADMIN_LOCK_RETRY_BUDGET`.
-        retry_bookkeeping_on_busy_async(
+        retry_bookkeeping_read_on_busy_async(
             self,
             "list_tenants",
             TENANT_ADMIN_LOCK_RETRY_BUDGET,
@@ -1411,27 +1420,31 @@ impl ResourceStorage for SqliteBackend {
     }
 
     async fn get_tenant(&self, id: &str) -> StorageResult<Option<crate::core::TenantRecord>> {
-        let conn = self.get_connection()?;
-        let mut stmt = conn
-            .prepare("SELECT id, display_name, created_at FROM tenants WHERE id = ?1")
-            .map_err(|e| internal_error(format!("prepare get_tenant: {e}")))?;
-        let mut rows = stmt
-            .query_map(params![id], |row| {
-                Ok(crate::core::TenantRecord {
-                    id: row.get(0)?,
-                    display_name: row.get(1)?,
-                    created_at: row.get(2)?,
+        let id = id.to_string();
+        self.run_read(move |conn| {
+            let id = id.as_str();
+            let mut stmt = conn
+                .prepare("SELECT id, display_name, created_at FROM tenants WHERE id = ?1")
+                .map_err(|e| internal_error(format!("prepare get_tenant: {e}")))?;
+            let mut rows = stmt
+                .query_map(params![id], |row| {
+                    Ok(crate::core::TenantRecord {
+                        id: row.get(0)?,
+                        display_name: row.get(1)?,
+                        created_at: row.get(2)?,
+                    })
                 })
-            })
-            .map_err(|e| internal_error(format!("query get_tenant: {e}")))?;
-        match rows.next() {
-            Some(row) => {
-                Ok(Some(row.map_err(|e| {
-                    internal_error(format!("get_tenant row: {e}"))
-                })?))
+                .map_err(|e| internal_error(format!("query get_tenant: {e}")))?;
+            match rows.next() {
+                Some(row) => {
+                    Ok(Some(row.map_err(|e| {
+                        internal_error(format!("get_tenant row: {e}"))
+                    })?))
+                }
+                None => Ok(None),
             }
-            None => Ok(None),
-        }
+        })
+        .await
     }
 
     async fn register_tenant(
@@ -1511,6 +1524,7 @@ impl ResourceStorage for SqliteBackend {
         // retry on a shared-cache lock conflict (see
         // `TENANT_ADMIN_LOCK_RETRY_BUDGET`) replays the whole purge.
         let id = id.to_owned();
+        let has_wal = self.wal_path().is_some();
         retry_bookkeeping_on_busy_async(
             self,
             "purge_tenant_data",
@@ -1519,6 +1533,8 @@ impl ResourceStorage for SqliteBackend {
                 let id = id.clone();
                 move |conn: &rusqlite::Connection| {
                     let id = id.as_str();
+                    let _secure_delete = super::wal::SecureDeleteGuard::enable(conn)
+                        .or_query_error("purge secure delete")?;
                     // IMMEDIATE, not the DEFERRED default: this transaction reads (the count
                     // below) before it writes. Under WAL a deferred transaction takes a read
                     // snapshot on that first read and then fails the read-to-write upgrade
@@ -1598,6 +1614,9 @@ impl ResourceStorage for SqliteBackend {
                     purge_tenant_bulk_state(&tx, id)?;
                     let settings = SqliteBackend::purge_tenant_settings_in_txn(&tx, id)?;
                     tx.commit().or_query_error("purge commit")?;
+                    if has_wal {
+                        super::wal::checkpoint_after_purge(conn, id);
+                    }
                     if settings > 0 {
                         tracing::info!(
                             tenant = %id,
@@ -2725,58 +2744,73 @@ impl VersionedStorage for SqliteBackend {
         id: &str,
         version_id: &str,
     ) -> StorageResult<Option<StoredResource>> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str();
+        let tenant = tenant.clone();
+        let resource_type = resource_type.to_string();
+        let id = id.to_string();
+        let version_id = version_id.to_string();
+        self.run_read(move |conn| {
+            let (tenant, resource_type, id, version_id) = (
+                &tenant,
+                resource_type.as_str(),
+                id.as_str(),
+                version_id.as_str(),
+            );
+            let tenant_id = tenant.tenant_id().as_str();
 
-        let result = conn.query_row(
-            "SELECT data, last_updated, is_deleted, fhir_version
+            let result = conn.query_row(
+                "SELECT data, last_updated, is_deleted, fhir_version
              FROM resource_history
              WHERE tenant_id = ?1 AND resource_type = ?2 AND id = ?3 AND version_id = ?4",
-            params![tenant_id, resource_type, id, version_id],
-            |row| {
-                let data: Vec<u8> = row.get(0)?;
-                let last_updated: String = row.get(1)?;
-                let is_deleted: i32 = row.get(2)?;
-                let fhir_version: String = row.get(3)?;
-                Ok((data, last_updated, is_deleted, fhir_version))
-            },
-        );
+                params![tenant_id, resource_type, id, version_id],
+                |row| {
+                    let data: Vec<u8> = row.get(0)?;
+                    let last_updated: String = row.get(1)?;
+                    let is_deleted: i32 = row.get(2)?;
+                    let fhir_version: String = row.get(3)?;
+                    Ok((data, last_updated, is_deleted, fhir_version))
+                },
+            );
 
-        match result {
-            Ok((data, last_updated, is_deleted, fhir_version_str)) => {
-                let json_data: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
-                    serialization_error(format!("Failed to deserialize resource: {}", e))
-                })?;
+            match result {
+                Ok((data, last_updated, is_deleted, fhir_version_str)) => {
+                    let json_data: serde_json::Value =
+                        serde_json::from_slice(&data).map_err(|e| {
+                            serialization_error(format!("Failed to deserialize resource: {}", e))
+                        })?;
 
-                let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated)
-                    .map_err(|e| internal_error(format!("Failed to parse last_updated: {}", e)))?
-                    .with_timezone(&Utc);
+                    let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated)
+                        .map_err(|e| {
+                            internal_error(format!("Failed to parse last_updated: {}", e))
+                        })?
+                        .with_timezone(&Utc);
 
-                // For deleted versions, use last_updated as deleted_at
-                let deleted_at = if is_deleted != 0 {
-                    Some(last_updated)
-                } else {
-                    None
-                };
+                    // For deleted versions, use last_updated as deleted_at
+                    let deleted_at = if is_deleted != 0 {
+                        Some(last_updated)
+                    } else {
+                        None
+                    };
 
-                let fhir_version = FhirVersion::from_storage(&fhir_version_str)
-                    .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
+                    let fhir_version = FhirVersion::from_storage(&fhir_version_str)
+                        .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
 
-                Ok(Some(StoredResource::from_storage(
-                    resource_type,
-                    id,
-                    version_id,
-                    tenant.tenant_id().clone(),
-                    json_data,
-                    last_updated,
-                    last_updated,
-                    deleted_at,
-                    fhir_version,
-                )))
+                    Ok(Some(StoredResource::from_storage(
+                        resource_type,
+                        id,
+                        version_id,
+                        tenant.tenant_id().clone(),
+                        json_data,
+                        last_updated,
+                        last_updated,
+                        deleted_at,
+                        fhir_version,
+                    )))
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(internal_error(format!("Failed to read version: {}", e))),
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(internal_error(format!("Failed to read version: {}", e))),
-        }
+        })
+        .await
     }
 
     async fn update_with_match(
@@ -2878,24 +2912,30 @@ impl VersionedStorage for SqliteBackend {
         resource_type: &str,
         id: &str,
     ) -> StorageResult<Vec<String>> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str();
+        let tenant = tenant.clone();
+        let resource_type = resource_type.to_string();
+        let id = id.to_string();
+        self.run_read(move |conn| {
+            let (tenant, resource_type, id) = (&tenant, resource_type.as_str(), id.as_str());
+            let tenant_id = tenant.tenant_id().as_str();
 
-        let mut stmt = conn
-            .prepare(
-                "SELECT version_id FROM resource_history
+            let mut stmt = conn
+                .prepare(
+                    "SELECT version_id FROM resource_history
                  WHERE tenant_id = ?1 AND resource_type = ?2 AND id = ?3
                  ORDER BY CAST(version_id AS INTEGER) ASC",
-            )
-            .map_err(|e| internal_error(format!("Failed to prepare query: {}", e)))?;
+                )
+                .map_err(|e| internal_error(format!("Failed to prepare query: {}", e)))?;
 
-        let versions = stmt
-            .query_map(params![tenant_id, resource_type, id], |row| row.get(0))
-            .map_err(|e| internal_error(format!("Failed to list versions: {}", e)))?
-            .filter_map(|r| r.ok())
-            .collect();
+            let versions = stmt
+                .query_map(params![tenant_id, resource_type, id], |row| row.get(0))
+                .map_err(|e| internal_error(format!("Failed to list versions: {}", e)))?
+                .filter_map(|r| r.ok())
+                .collect();
 
-        Ok(versions)
+            Ok(versions)
+        })
+        .await
     }
 }
 
@@ -2908,142 +2948,150 @@ impl InstanceHistoryProvider for SqliteBackend {
         id: &str,
         params: &HistoryParams,
     ) -> StorageResult<HistoryPage> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str();
+        let tenant = tenant.clone();
+        let resource_type = resource_type.to_string();
+        let id = id.to_string();
+        let params = params.clone();
+        self.run_read(move |conn| {
+            let (tenant, resource_type, id, params) =
+                (&tenant, resource_type.as_str(), id.as_str(), &params);
+            let tenant_id = tenant.tenant_id().as_str();
 
-        // Build the query with filters
-        let mut sql = String::from(
-            "SELECT version_id, data, last_updated, is_deleted, fhir_version
+            // Build the query with filters
+            let mut sql = String::from(
+                "SELECT version_id, data, last_updated, is_deleted, fhir_version
              FROM resource_history
              WHERE tenant_id = ?1 AND resource_type = ?2 AND id = ?3",
-        );
-
-        // Apply deleted filter
-        if !params.include_deleted {
-            sql.push_str(" AND is_deleted = 0");
-        }
-
-        // Apply since filter
-        if let Some(since) = &params.since {
-            sql.push_str(&format!(" AND last_updated >= '{}'", since.to_rfc3339()));
-        }
-
-        // Apply before filter
-        if let Some(before) = &params.before {
-            sql.push_str(&format!(" AND last_updated < '{}'", before.to_rfc3339()));
-        }
-
-        // Apply cursor filter if present. The cursor is exactly `[version]`,
-        // written for this instance (its `resource_id` is the id); any other
-        // cursor is a bad request, never "no cursor" (#2402).
-        if let Some(cursor) = params.pagination.cursor_value() {
-            let [CursorValue::String(version_str)] = cursor.sort_values() else {
-                return Err(invalid_cursor(cursor));
-            };
-            if cursor.resource_id() != id {
-                return Err(invalid_cursor(cursor));
-            }
-            let version = version_str
-                .parse::<i64>()
-                .map_err(|_| invalid_cursor(cursor))?;
-            // For reverse chronological order, get versions less than cursor
-            sql.push_str(&format!(" AND CAST(version_id AS INTEGER) < {version}"));
-        }
-
-        // Order by version descending (newest first) and limit
-        sql.push_str(" ORDER BY CAST(version_id AS INTEGER) DESC");
-        sql.push_str(&format!(" LIMIT {}", params.pagination.count + 1)); // +1 to detect if there are more
-
-        let mut stmt = conn
-            .prepare(&sql)
-            .or_query_error("Failed to prepare history query")?;
-
-        let rows = stmt
-            .query_map(params![tenant_id, resource_type, id], |row| {
-                let version_id: String = row.get(0)?;
-                let data: Vec<u8> = row.get(1)?;
-                let last_updated: String = row.get(2)?;
-                let is_deleted: i32 = row.get(3)?;
-                let fhir_version: String = row.get(4)?;
-                Ok((version_id, data, last_updated, is_deleted, fhir_version))
-            })
-            .or_query_error("Failed to query history")?;
-
-        let mut entries = Vec::new();
-        let mut last_version: Option<String> = None;
-
-        for row in rows {
-            let (version_id, data, last_updated_str, is_deleted, fhir_version_str) =
-                row.or_query_error("Failed to read history row")?;
-
-            // Stop if we've collected enough items (we fetched count+1 to detect more)
-            if entries.len() >= params.pagination.count as usize {
-                break;
-            }
-
-            let json_data: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
-                serialization_error(format!("Failed to deserialize resource: {}", e))
-            })?;
-
-            let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated_str)
-                .map_err(|e| internal_error(format!("Failed to parse last_updated: {}", e)))?
-                .with_timezone(&Utc);
-
-            let deleted_at = if is_deleted != 0 {
-                Some(last_updated)
-            } else {
-                None
-            };
-
-            let fhir_version = FhirVersion::from_storage(&fhir_version_str)
-                .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
-
-            let resource = StoredResource::from_storage(
-                resource_type,
-                id,
-                &version_id,
-                tenant.tenant_id().clone(),
-                json_data,
-                last_updated,
-                last_updated,
-                deleted_at,
-                fhir_version,
             );
 
-            // Determine the method based on version and deletion status
-            let method = if is_deleted != 0 {
-                HistoryMethod::Delete
-            } else if version_id == "1" {
-                HistoryMethod::Post
+            // Apply deleted filter
+            if !params.include_deleted {
+                sql.push_str(" AND is_deleted = 0");
+            }
+
+            // Apply since filter
+            if let Some(since) = &params.since {
+                sql.push_str(&format!(" AND last_updated >= '{}'", since.to_rfc3339()));
+            }
+
+            // Apply before filter
+            if let Some(before) = &params.before {
+                sql.push_str(&format!(" AND last_updated < '{}'", before.to_rfc3339()));
+            }
+
+            // Apply cursor filter if present. The cursor is exactly `[version]`,
+            // written for this instance (its `resource_id` is the id); any other
+            // cursor is a bad request, never "no cursor" (#2402).
+            if let Some(cursor) = params.pagination.cursor_value() {
+                let [CursorValue::String(version_str)] = cursor.sort_values() else {
+                    return Err(invalid_cursor(cursor));
+                };
+                if cursor.resource_id() != id {
+                    return Err(invalid_cursor(cursor));
+                }
+                let version = version_str
+                    .parse::<i64>()
+                    .map_err(|_| invalid_cursor(cursor))?;
+                // For reverse chronological order, get versions less than cursor
+                sql.push_str(&format!(" AND CAST(version_id AS INTEGER) < {version}"));
+            }
+
+            // Order by version descending (newest first) and limit
+            sql.push_str(" ORDER BY CAST(version_id AS INTEGER) DESC");
+            sql.push_str(&format!(" LIMIT {}", params.pagination.count + 1)); // +1 to detect if there are more
+
+            let mut stmt = conn
+                .prepare(&sql)
+                .or_query_error("Failed to prepare history query")?;
+
+            let rows = stmt
+                .query_map(params![tenant_id, resource_type, id], |row| {
+                    let version_id: String = row.get(0)?;
+                    let data: Vec<u8> = row.get(1)?;
+                    let last_updated: String = row.get(2)?;
+                    let is_deleted: i32 = row.get(3)?;
+                    let fhir_version: String = row.get(4)?;
+                    Ok((version_id, data, last_updated, is_deleted, fhir_version))
+                })
+                .or_query_error("Failed to query history")?;
+
+            let mut entries = Vec::new();
+            let mut last_version: Option<String> = None;
+
+            for row in rows {
+                let (version_id, data, last_updated_str, is_deleted, fhir_version_str) =
+                    row.or_query_error("Failed to read history row")?;
+
+                // Stop if we've collected enough items (we fetched count+1 to detect more)
+                if entries.len() >= params.pagination.count as usize {
+                    break;
+                }
+
+                let json_data: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
+                    serialization_error(format!("Failed to deserialize resource: {}", e))
+                })?;
+
+                let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated_str)
+                    .map_err(|e| internal_error(format!("Failed to parse last_updated: {}", e)))?
+                    .with_timezone(&Utc);
+
+                let deleted_at = if is_deleted != 0 {
+                    Some(last_updated)
+                } else {
+                    None
+                };
+
+                let fhir_version = FhirVersion::from_storage(&fhir_version_str)
+                    .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
+
+                let resource = StoredResource::from_storage(
+                    resource_type,
+                    id,
+                    &version_id,
+                    tenant.tenant_id().clone(),
+                    json_data,
+                    last_updated,
+                    last_updated,
+                    deleted_at,
+                    fhir_version,
+                );
+
+                // Determine the method based on version and deletion status
+                let method = if is_deleted != 0 {
+                    HistoryMethod::Delete
+                } else if version_id == "1" {
+                    HistoryMethod::Post
+                } else {
+                    HistoryMethod::Put
+                };
+
+                last_version = Some(version_id);
+
+                entries.push(HistoryEntry {
+                    resource,
+                    method,
+                    timestamp: last_updated,
+                });
+            }
+
+            // Determine if there are more results
+            let has_more = stmt
+                .query_map(params![tenant_id, resource_type, id], |_| Ok(()))
+                .map_err(|e| internal_error(format!("Failed to check for more results: {}", e)))?
+                .count()
+                > params.pagination.count as usize;
+
+            // Build page info
+            let page_info = if let (true, Some(version)) = (has_more, last_version) {
+                let cursor = PageCursor::new(vec![CursorValue::String(version)], id.to_string());
+                PageInfo::with_next(cursor)
             } else {
-                HistoryMethod::Put
+                PageInfo::end()
             };
 
-            last_version = Some(version_id);
-
-            entries.push(HistoryEntry {
-                resource,
-                method,
-                timestamp: last_updated,
-            });
-        }
-
-        // Determine if there are more results
-        let has_more = stmt
-            .query_map(params![tenant_id, resource_type, id], |_| Ok(()))
-            .map_err(|e| internal_error(format!("Failed to check for more results: {}", e)))?
-            .count()
-            > params.pagination.count as usize;
-
-        // Build page info
-        let page_info = if let (true, Some(version)) = (has_more, last_version) {
-            let cursor = PageCursor::new(vec![CursorValue::String(version)], id.to_string());
-            PageInfo::with_next(cursor)
-        } else {
-            PageInfo::end()
-        };
-
-        Ok(Page::new(entries, page_info))
+            Ok(Page::new(entries, page_info))
+        })
+        .await
     }
 
     async fn history_instance_count(
@@ -3052,19 +3100,25 @@ impl InstanceHistoryProvider for SqliteBackend {
         resource_type: &str,
         id: &str,
     ) -> StorageResult<u64> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str();
+        let tenant = tenant.clone();
+        let resource_type = resource_type.to_string();
+        let id = id.to_string();
+        self.run_read(move |conn| {
+            let (tenant, resource_type, id) = (&tenant, resource_type.as_str(), id.as_str());
+            let tenant_id = tenant.tenant_id().as_str();
 
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM resource_history
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM resource_history
                  WHERE tenant_id = ?1 AND resource_type = ?2 AND id = ?3",
-                params![tenant_id, resource_type, id],
-                |row| row.get(0),
-            )
-            .or_query_error("Failed to count history")?;
+                    params![tenant_id, resource_type, id],
+                    |row| row.get(0),
+                )
+                .or_query_error("Failed to count history")?;
 
-        Ok(count as u64)
+            Ok(count as u64)
+        })
+        .await
     }
 
     /// Deletes all history for a specific resource instance.
@@ -3232,180 +3286,186 @@ impl TypeHistoryProvider for SqliteBackend {
         resource_type: &str,
         params: &HistoryParams,
     ) -> StorageResult<HistoryPage> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str();
+        let tenant = tenant.clone();
+        let resource_type = resource_type.to_string();
+        let params = params.clone();
+        self.run_read(move |conn| {
+            let (tenant, resource_type, params) = (&tenant, resource_type.as_str(), &params);
+            let tenant_id = tenant.tenant_id().as_str();
 
-        // Build the query with filters
-        let mut sql = String::from(
-            "SELECT id, version_id, data, last_updated, is_deleted, fhir_version,
-                    CAST(version_id AS INTEGER)
-             FROM resource_history
-             WHERE tenant_id = ?1 AND resource_type = ?2",
-        );
-
-        // Apply deleted filter
-        if !params.include_deleted {
-            sql.push_str(" AND is_deleted = 0");
-        }
-
-        // Apply since filter
-        if let Some(since) = &params.since {
-            sql.push_str(&format!(" AND last_updated >= '{}'", since.to_rfc3339()));
-        }
-
-        // Apply before filter
-        if let Some(before) = &params.before {
-            sql.push_str(&format!(" AND last_updated < '{}'", before.to_rfc3339()));
-        }
-
-        // Apply cursor filter if present. The cursor is the full ORDER BY key,
-        // (last_updated, id, version), all descending; any other shape is a bad
-        // request, never "no cursor" (#2402).
-        if let Some(cursor) = params.pagination.cursor_value() {
-            let [
-                CursorValue::String(timestamp),
-                CursorValue::String(cursor_id),
-                CursorValue::Number(cursor_version),
-            ] = cursor.sort_values()
-            else {
-                return Err(invalid_cursor(cursor));
-            };
-            // Another type's history cursor has this shape too, and would skip
-            // versions of this one.
-            if cursor.resource_id() != resource_type {
-                return Err(invalid_cursor(cursor));
-            }
-            // For reverse chronological order, get entries older than cursor
-            sql.push_str(&format!(
-                " AND (last_updated < {ts} OR (last_updated = {ts} AND (id < {id} OR (id = {id} AND CAST(version_id AS INTEGER) < {v}))))",
-                ts = sql_string_literal(&cursor_timestamp(cursor, timestamp)?),
-                id = sql_string_literal(cursor_id),
-                v = cursor_version,
-            ));
-        }
-
-        // Order by last_updated descending (newest first), then by id and version
-        sql.push_str(" ORDER BY last_updated DESC, id DESC, CAST(version_id AS INTEGER) DESC");
-        sql.push_str(&format!(" LIMIT {}", params.pagination.count + 1)); // +1 to detect if there are more
-
-        let mut stmt = conn
-            .prepare(&sql)
-            .or_query_error("Failed to prepare type history query")?;
-
-        let rows = stmt
-            .query_map(params![tenant_id, resource_type], |row| {
-                let id: String = row.get(0)?;
-                let version_id: String = row.get(1)?;
-                let data: Vec<u8> = row.get(2)?;
-                let last_updated: String = row.get(3)?;
-                let is_deleted: i32 = row.get(4)?;
-                let fhir_version: String = row.get(5)?;
-                let version_key: i64 = row.get(6)?;
-                Ok((
-                    id,
-                    version_id,
-                    data,
-                    last_updated,
-                    is_deleted,
-                    fhir_version,
-                    version_key,
-                ))
-            })
-            .or_query_error("Failed to query type history")?;
-
-        let mut entries = Vec::new();
-        let mut last_entry: Option<(String, String, i64)> = None; // (last_updated, id, version)
-
-        for row in rows {
-            let (id, version_id, data, last_updated_str, is_deleted, fhir_version_str, version_key) =
-                row.or_query_error("Failed to read type history row")?;
-
-            // Stop if we've collected enough items (we fetched count+1 to detect more)
-            if entries.len() >= params.pagination.count as usize {
-                break;
-            }
-
-            let json_data: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
-                serialization_error(format!("Failed to deserialize resource: {}", e))
-            })?;
-
-            let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated_str)
-                .map_err(|e| internal_error(format!("Failed to parse last_updated: {}", e)))?
-                .with_timezone(&Utc);
-
-            let deleted_at = if is_deleted != 0 {
-                Some(last_updated)
-            } else {
-                None
-            };
-
-            let fhir_version = FhirVersion::from_storage(&fhir_version_str)
-                .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
-
-            let resource = StoredResource::from_storage(
-                resource_type,
-                &id,
-                &version_id,
-                tenant.tenant_id().clone(),
-                json_data,
-                last_updated,
-                last_updated,
-                deleted_at,
-                fhir_version,
+            // Build the query with filters
+            let mut sql = String::from(
+                "SELECT id, version_id, data, last_updated, is_deleted, fhir_version,
+                        CAST(version_id AS INTEGER)
+                 FROM resource_history
+                 WHERE tenant_id = ?1 AND resource_type = ?2",
             );
 
-            // Determine the method based on version and deletion status
-            let method = if is_deleted != 0 {
-                HistoryMethod::Delete
-            } else if version_id == "1" {
-                HistoryMethod::Post
-            } else {
-                HistoryMethod::Put
-            };
+            // Apply deleted filter
+            if !params.include_deleted {
+                sql.push_str(" AND is_deleted = 0");
+            }
 
-            last_entry = Some((last_updated_str.clone(), id, version_key));
+            // Apply since filter
+            if let Some(since) = &params.since {
+                sql.push_str(&format!(" AND last_updated >= '{}'", since.to_rfc3339()));
+            }
 
-            entries.push(HistoryEntry {
-                resource,
-                method,
-                timestamp: last_updated,
-            });
-        }
+            // Apply before filter
+            if let Some(before) = &params.before {
+                sql.push_str(&format!(" AND last_updated < '{}'", before.to_rfc3339()));
+            }
 
-        // Check if there are more results by seeing if we got more than count
-        let _total_fetched = entries.len();
-        let has_more = {
-            // Re-run query to check if there are more
-            let check_sql = sql.replace(
-                &format!(" LIMIT {}", params.pagination.count + 1),
-                &format!(" LIMIT {}", params.pagination.count + 2),
-            );
-            let mut check_stmt = conn
-                .prepare(&check_sql)
-                .map_err(|e| internal_error(format!("Failed to prepare check query: {}", e)))?;
-            let check_count = check_stmt
-                .query_map(params![tenant_id, resource_type], |_| Ok(()))
-                .map_err(|e| internal_error(format!("Failed to check for more results: {}", e)))?
-                .count();
-            check_count > params.pagination.count as usize
-        };
-
-        // Build page info
-        let page_info = if let (true, Some((timestamp, id, version))) = (has_more, last_entry) {
-            let cursor = PageCursor::new(
-                vec![
+            // Apply cursor filter if present. The cursor is the full ORDER BY key,
+            // (last_updated, id, version), all descending; any other shape is a bad
+            // request, never "no cursor" (#2402).
+            if let Some(cursor) = params.pagination.cursor_value() {
+                let [
                     CursorValue::String(timestamp),
-                    CursorValue::String(id),
-                    CursorValue::Number(version),
-                ],
-                resource_type.to_string(),
-            );
-            PageInfo::with_next(cursor)
-        } else {
-            PageInfo::end()
-        };
+                    CursorValue::String(cursor_id),
+                    CursorValue::Number(cursor_version),
+                ] = cursor.sort_values()
+                else {
+                    return Err(invalid_cursor(cursor));
+                };
+                // Another type's history cursor has this shape too, and would skip
+                // versions of this one.
+                if cursor.resource_id() != resource_type {
+                    return Err(invalid_cursor(cursor));
+                }
+                // For reverse chronological order, get entries older than cursor
+                sql.push_str(&format!(
+                    " AND (last_updated < {ts} OR (last_updated = {ts} AND (id < {id} OR (id = {id} AND CAST(version_id AS INTEGER) < {v}))))",
+                    ts = sql_string_literal(&cursor_timestamp(cursor, timestamp)?),
+                    id = sql_string_literal(cursor_id),
+                    v = cursor_version,
+                ));
+            }
 
-        Ok(Page::new(entries, page_info))
+            // Order by last_updated descending (newest first), then by id and version
+            sql.push_str(" ORDER BY last_updated DESC, id DESC, CAST(version_id AS INTEGER) DESC");
+            sql.push_str(&format!(" LIMIT {}", params.pagination.count + 1)); // +1 to detect if there are more
+
+            let mut stmt = conn
+                .prepare(&sql)
+                .or_query_error("Failed to prepare type history query")?;
+
+            let rows = stmt
+                .query_map(params![tenant_id, resource_type], |row| {
+                    let id: String = row.get(0)?;
+                    let version_id: String = row.get(1)?;
+                    let data: Vec<u8> = row.get(2)?;
+                    let last_updated: String = row.get(3)?;
+                    let is_deleted: i32 = row.get(4)?;
+                    let fhir_version: String = row.get(5)?;
+                    let version_key: i64 = row.get(6)?;
+                    Ok((
+                        id,
+                        version_id,
+                        data,
+                        last_updated,
+                        is_deleted,
+                        fhir_version,
+                        version_key,
+                    ))
+                })
+                .or_query_error("Failed to query type history")?;
+
+            let mut entries = Vec::new();
+            let mut last_entry: Option<(String, String, i64)> = None; // (last_updated, id, version)
+
+            for row in rows {
+                let (id, version_id, data, last_updated_str, is_deleted, fhir_version_str, version_key) =
+                    row.or_query_error("Failed to read type history row")?;
+
+                // Stop if we've collected enough items (we fetched count+1 to detect more)
+                if entries.len() >= params.pagination.count as usize {
+                    break;
+                }
+
+                let json_data: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
+                    serialization_error(format!("Failed to deserialize resource: {}", e))
+                })?;
+
+                let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated_str)
+                    .map_err(|e| internal_error(format!("Failed to parse last_updated: {}", e)))?
+                    .with_timezone(&Utc);
+
+                let deleted_at = if is_deleted != 0 {
+                    Some(last_updated)
+                } else {
+                    None
+                };
+
+                let fhir_version = FhirVersion::from_storage(&fhir_version_str)
+                    .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
+
+                let resource = StoredResource::from_storage(
+                    resource_type,
+                    &id,
+                    &version_id,
+                    tenant.tenant_id().clone(),
+                    json_data,
+                    last_updated,
+                    last_updated,
+                    deleted_at,
+                    fhir_version,
+                );
+
+                // Determine the method based on version and deletion status
+                let method = if is_deleted != 0 {
+                    HistoryMethod::Delete
+                } else if version_id == "1" {
+                    HistoryMethod::Post
+                } else {
+                    HistoryMethod::Put
+                };
+
+                last_entry = Some((last_updated_str.clone(), id, version_key));
+
+                entries.push(HistoryEntry {
+                    resource,
+                    method,
+                    timestamp: last_updated,
+                });
+            }
+
+            // Check if there are more results by seeing if we got more than count
+            let _total_fetched = entries.len();
+            let has_more = {
+                // Re-run query to check if there are more
+                let check_sql = sql.replace(
+                    &format!(" LIMIT {}", params.pagination.count + 1),
+                    &format!(" LIMIT {}", params.pagination.count + 2),
+                );
+                let mut check_stmt = conn
+                    .prepare(&check_sql)
+                    .map_err(|e| internal_error(format!("Failed to prepare check query: {}", e)))?;
+                let check_count = check_stmt
+                    .query_map(params![tenant_id, resource_type], |_| Ok(()))
+                    .map_err(|e| internal_error(format!("Failed to check for more results: {}", e)))?
+                    .count();
+                check_count > params.pagination.count as usize
+            };
+
+            // Build page info
+            let page_info = if let (true, Some((timestamp, id, version))) = (has_more, last_entry) {
+                let cursor = PageCursor::new(
+                    vec![
+                        CursorValue::String(timestamp),
+                        CursorValue::String(id),
+                        CursorValue::Number(version),
+                    ],
+                    resource_type.to_string(),
+                );
+                PageInfo::with_next(cursor)
+            } else {
+                PageInfo::end()
+            };
+
+            Ok(Page::new(entries, page_info))
+        })
+        .await
     }
 
     async fn history_type_count(
@@ -3413,19 +3473,24 @@ impl TypeHistoryProvider for SqliteBackend {
         tenant: &TenantContext,
         resource_type: &str,
     ) -> StorageResult<u64> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str();
+        let tenant = tenant.clone();
+        let resource_type = resource_type.to_string();
+        self.run_read(move |conn| {
+            let (tenant, resource_type) = (&tenant, resource_type.as_str());
+            let tenant_id = tenant.tenant_id().as_str();
 
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM resource_history
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM resource_history
                  WHERE tenant_id = ?1 AND resource_type = ?2",
-                params![tenant_id, resource_type],
-                |row| row.get(0),
-            )
-            .map_err(|e| internal_error(format!("Failed to count type history: {}", e)))?;
+                    params![tenant_id, resource_type],
+                    |row| row.get(0),
+                )
+                .map_err(|e| internal_error(format!("Failed to count type history: {}", e)))?;
 
-        Ok(count as u64)
+            Ok(count as u64)
+        })
+        .await
     }
 }
 
@@ -3436,206 +3501,215 @@ impl SystemHistoryProvider for SqliteBackend {
         tenant: &TenantContext,
         params: &HistoryParams,
     ) -> StorageResult<HistoryPage> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str();
+        let tenant = tenant.clone();
+        let params = params.clone();
+        self.run_read(move |conn| {
+            let (tenant, params) = (&tenant, &params);
+            let tenant_id = tenant.tenant_id().as_str();
 
-        // Build the query with filters
-        let mut sql = String::from(
-            "SELECT resource_type, id, version_id, data, last_updated, is_deleted, fhir_version,
-                    CAST(version_id AS INTEGER)
-             FROM resource_history
-             WHERE tenant_id = ?1",
-        );
+            // Build the query with filters
+            let mut sql = String::from(
+                "SELECT resource_type, id, version_id, data, last_updated, is_deleted, fhir_version,
+                        CAST(version_id AS INTEGER)
+                 FROM resource_history
+                 WHERE tenant_id = ?1",
+            );
 
-        // Apply deleted filter
-        if !params.include_deleted {
-            sql.push_str(" AND is_deleted = 0");
-        }
-
-        // Apply since filter
-        if let Some(since) = &params.since {
-            sql.push_str(&format!(" AND last_updated >= '{}'", since.to_rfc3339()));
-        }
-
-        // Apply before filter
-        if let Some(before) = &params.before {
-            sql.push_str(&format!(" AND last_updated < '{}'", before.to_rfc3339()));
-        }
-
-        // Apply cursor filter if present. The cursor is the full ORDER BY key,
-        // (last_updated, resource_type, id, version), all descending; any other
-        // shape is a bad request, never "no cursor" (#2402).
-        if let Some(cursor) = params.pagination.cursor_value() {
-            let [
-                CursorValue::String(timestamp),
-                CursorValue::String(cursor_type),
-                CursorValue::String(cursor_id),
-                CursorValue::Number(cursor_version),
-            ] = cursor.sort_values()
-            else {
-                return Err(invalid_cursor(cursor));
-            };
-            if cursor.resource_id() != "system" {
-                return Err(invalid_cursor(cursor));
+            // Apply deleted filter
+            if !params.include_deleted {
+                sql.push_str(" AND is_deleted = 0");
             }
-            // For reverse chronological order, get entries older than cursor
-            sql.push_str(&format!(
-                " AND (last_updated < {ts} OR (last_updated = {ts} AND (resource_type < {rt} OR (resource_type = {rt} AND (id < {id} OR (id = {id} AND CAST(version_id AS INTEGER) < {v}))))))",
-                ts = sql_string_literal(&cursor_timestamp(cursor, timestamp)?),
-                rt = sql_string_literal(cursor_type),
-                id = sql_string_literal(cursor_id),
-                v = cursor_version,
-            ));
-        }
 
-        // Order by last_updated descending (newest first), then by resource_type, id and version
-        sql.push_str(" ORDER BY last_updated DESC, resource_type DESC, id DESC, CAST(version_id AS INTEGER) DESC");
-        sql.push_str(&format!(" LIMIT {}", params.pagination.count + 1)); // +1 to detect if there are more
+            // Apply since filter
+            if let Some(since) = &params.since {
+                sql.push_str(&format!(" AND last_updated >= '{}'", since.to_rfc3339()));
+            }
 
-        let mut stmt = conn
-            .prepare(&sql)
-            .or_query_error("Failed to prepare system history query")?;
+            // Apply before filter
+            if let Some(before) = &params.before {
+                sql.push_str(&format!(" AND last_updated < '{}'", before.to_rfc3339()));
+            }
 
-        let rows = stmt
-            .query_map(params![tenant_id], |row| {
-                let resource_type: String = row.get(0)?;
-                let id: String = row.get(1)?;
-                let version_id: String = row.get(2)?;
-                let data: Vec<u8> = row.get(3)?;
-                let last_updated: String = row.get(4)?;
-                let is_deleted: i32 = row.get(5)?;
-                let fhir_version: String = row.get(6)?;
-                let version_key: i64 = row.get(7)?;
-                Ok((
+            // Apply cursor filter if present. The cursor is the full ORDER BY key,
+            // (last_updated, resource_type, id, version), all descending; any other
+            // shape is a bad request, never "no cursor" (#2402).
+            if let Some(cursor) = params.pagination.cursor_value() {
+                let [
+                    CursorValue::String(timestamp),
+                    CursorValue::String(cursor_type),
+                    CursorValue::String(cursor_id),
+                    CursorValue::Number(cursor_version),
+                ] = cursor.sort_values()
+                else {
+                    return Err(invalid_cursor(cursor));
+                };
+                if cursor.resource_id() != "system" {
+                    return Err(invalid_cursor(cursor));
+                }
+                // For reverse chronological order, get entries older than cursor
+                sql.push_str(&format!(
+                    " AND (last_updated < {ts} OR (last_updated = {ts} AND (resource_type < {rt} OR (resource_type = {rt} AND (id < {id} OR (id = {id} AND CAST(version_id AS INTEGER) < {v}))))))",
+                    ts = sql_string_literal(&cursor_timestamp(cursor, timestamp)?),
+                    rt = sql_string_literal(cursor_type),
+                    id = sql_string_literal(cursor_id),
+                    v = cursor_version,
+                ));
+            }
+
+            // Order by last_updated descending (newest first), then by resource_type, id and version
+            sql.push_str(" ORDER BY last_updated DESC, resource_type DESC, id DESC, CAST(version_id AS INTEGER) DESC");
+            sql.push_str(&format!(" LIMIT {}", params.pagination.count + 1)); // +1 to detect if there are more
+
+            let mut stmt = conn
+                .prepare(&sql)
+                .or_query_error("Failed to prepare system history query")?;
+
+            let rows = stmt
+                .query_map(params![tenant_id], |row| {
+                    let resource_type: String = row.get(0)?;
+                    let id: String = row.get(1)?;
+                    let version_id: String = row.get(2)?;
+                    let data: Vec<u8> = row.get(3)?;
+                    let last_updated: String = row.get(4)?;
+                    let is_deleted: i32 = row.get(5)?;
+                    let fhir_version: String = row.get(6)?;
+                    let version_key: i64 = row.get(7)?;
+                    Ok((
+                        resource_type,
+                        id,
+                        version_id,
+                        data,
+                        last_updated,
+                        is_deleted,
+                        fhir_version,
+                        version_key,
+                    ))
+                })
+                .or_query_error("Failed to query system history")?;
+
+            let mut entries = Vec::new();
+            // (last_updated, resource_type, id, version)
+            let mut last_entry: Option<(String, String, String, i64)> = None;
+
+            for row in rows {
+                let (
                     resource_type,
                     id,
                     version_id,
                     data,
-                    last_updated,
+                    last_updated_str,
                     is_deleted,
-                    fhir_version,
+                    fhir_version_str,
                     version_key,
-                ))
-            })
-            .or_query_error("Failed to query system history")?;
+                ) = row.or_query_error("Failed to read system history row")?;
 
-        let mut entries = Vec::new();
-        // (last_updated, resource_type, id, version)
-        let mut last_entry: Option<(String, String, String, i64)> = None;
+                // Stop if we've collected enough items (we fetched count+1 to detect more)
+                if entries.len() >= params.pagination.count as usize {
+                    break;
+                }
 
-        for row in rows {
-            let (
-                resource_type,
-                id,
-                version_id,
-                data,
-                last_updated_str,
-                is_deleted,
-                fhir_version_str,
-                version_key,
-            ) = row.or_query_error("Failed to read system history row")?;
+                let json_data: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
+                    serialization_error(format!("Failed to deserialize resource: {}", e))
+                })?;
 
-            // Stop if we've collected enough items (we fetched count+1 to detect more)
-            if entries.len() >= params.pagination.count as usize {
-                break;
+                let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated_str)
+                    .map_err(|e| internal_error(format!("Failed to parse last_updated: {}", e)))?
+                    .with_timezone(&Utc);
+
+                let deleted_at = if is_deleted != 0 {
+                    Some(last_updated)
+                } else {
+                    None
+                };
+
+                let fhir_version = FhirVersion::from_storage(&fhir_version_str)
+                    .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
+
+                let resource = StoredResource::from_storage(
+                    &resource_type,
+                    &id,
+                    &version_id,
+                    tenant.tenant_id().clone(),
+                    json_data,
+                    last_updated,
+                    last_updated,
+                    deleted_at,
+                    fhir_version,
+                );
+
+                // Determine the method based on version and deletion status
+                let method = if is_deleted != 0 {
+                    HistoryMethod::Delete
+                } else if version_id == "1" {
+                    HistoryMethod::Post
+                } else {
+                    HistoryMethod::Put
+                };
+
+                last_entry = Some((last_updated_str.clone(), resource_type, id, version_key));
+
+                entries.push(HistoryEntry {
+                    resource,
+                    method,
+                    timestamp: last_updated,
+                });
             }
 
-            let json_data: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
-                serialization_error(format!("Failed to deserialize resource: {}", e))
-            })?;
-
-            let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated_str)
-                .map_err(|e| internal_error(format!("Failed to parse last_updated: {}", e)))?
-                .with_timezone(&Utc);
-
-            let deleted_at = if is_deleted != 0 {
-                Some(last_updated)
-            } else {
-                None
-            };
-
-            let fhir_version = FhirVersion::from_storage(&fhir_version_str)
-                .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
-
-            let resource = StoredResource::from_storage(
-                &resource_type,
-                &id,
-                &version_id,
-                tenant.tenant_id().clone(),
-                json_data,
-                last_updated,
-                last_updated,
-                deleted_at,
-                fhir_version,
-            );
-
-            // Determine the method based on version and deletion status
-            let method = if is_deleted != 0 {
-                HistoryMethod::Delete
-            } else if version_id == "1" {
-                HistoryMethod::Post
-            } else {
-                HistoryMethod::Put
-            };
-
-            last_entry = Some((last_updated_str.clone(), resource_type, id, version_key));
-
-            entries.push(HistoryEntry {
-                resource,
-                method,
-                timestamp: last_updated,
-            });
-        }
-
-        // Check if there are more results
-        let has_more = {
-            let check_sql = sql.replace(
-                &format!(" LIMIT {}", params.pagination.count + 1),
-                &format!(" LIMIT {}", params.pagination.count + 2),
-            );
-            let mut check_stmt = conn
-                .prepare(&check_sql)
-                .map_err(|e| internal_error(format!("Failed to prepare check query: {}", e)))?;
-            let check_count = check_stmt
-                .query_map(params![tenant_id], |_| Ok(()))
-                .map_err(|e| internal_error(format!("Failed to check for more results: {}", e)))?
-                .count();
-            check_count > params.pagination.count as usize
-        };
-
-        // Build page info
-        let page_info =
-            if let (true, Some((timestamp, resource_type, id, version))) = (has_more, last_entry) {
-                let cursor = PageCursor::new(
-                    vec![
-                        CursorValue::String(timestamp),
-                        CursorValue::String(resource_type),
-                        CursorValue::String(id),
-                        CursorValue::Number(version),
-                    ],
-                    "system".to_string(),
+            // Check if there are more results
+            let has_more = {
+                let check_sql = sql.replace(
+                    &format!(" LIMIT {}", params.pagination.count + 1),
+                    &format!(" LIMIT {}", params.pagination.count + 2),
                 );
-                PageInfo::with_next(cursor)
-            } else {
-                PageInfo::end()
+                let mut check_stmt = conn
+                    .prepare(&check_sql)
+                    .map_err(|e| internal_error(format!("Failed to prepare check query: {}", e)))?;
+                let check_count = check_stmt
+                    .query_map(params![tenant_id], |_| Ok(()))
+                    .map_err(|e| internal_error(format!("Failed to check for more results: {}", e)))?
+                    .count();
+                check_count > params.pagination.count as usize
             };
 
-        Ok(Page::new(entries, page_info))
+            // Build page info
+            let page_info =
+                if let (true, Some((timestamp, resource_type, id, version))) = (has_more, last_entry) {
+                    let cursor = PageCursor::new(
+                        vec![
+                            CursorValue::String(timestamp),
+                            CursorValue::String(resource_type),
+                            CursorValue::String(id),
+                            CursorValue::Number(version),
+                        ],
+                        "system".to_string(),
+                    );
+                    PageInfo::with_next(cursor)
+                } else {
+                    PageInfo::end()
+                };
+
+            Ok(Page::new(entries, page_info))
+        })
+        .await
     }
 
     async fn history_system_count(&self, tenant: &TenantContext) -> StorageResult<u64> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str();
+        let tenant = tenant.clone();
+        self.run_read(move |conn| {
+            let tenant = &tenant;
+            let tenant_id = tenant.tenant_id().as_str();
 
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM resource_history WHERE tenant_id = ?1",
-                params![tenant_id],
-                |row| row.get(0),
-            )
-            .or_query_error("Failed to count system history")?;
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM resource_history WHERE tenant_id = ?1",
+                    params![tenant_id],
+                    |row| row.get(0),
+                )
+                .or_query_error("Failed to count system history")?;
 
-        Ok(count as u64)
+            Ok(count as u64)
+        })
+        .await
     }
 }
 
@@ -3828,146 +3902,153 @@ impl DifferentialHistoryProvider for SqliteBackend {
         since: chrono::DateTime<Utc>,
         pagination: &Pagination,
     ) -> StorageResult<Page<StoredResource>> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str();
-        let since_str = since.to_rfc3339();
+        let tenant = tenant.clone();
+        let resource_type = resource_type.map(str::to_string);
+        let pagination = pagination.clone();
+        self.run_read(move |conn| {
+            let (tenant, resource_type, pagination) =
+                (&tenant, resource_type.as_deref(), &pagination);
+            let tenant_id = tenant.tenant_id().as_str();
+            let since_str = since.to_rfc3339();
 
-        // Build query for current versions of resources modified since timestamp
-        let mut sql = String::from(
-            "SELECT resource_type, id, version_id, data, last_updated, fhir_version
-             FROM resources
-             WHERE tenant_id = ?1 AND last_updated > ?2 AND is_deleted = 0",
-        );
+            // Build query for current versions of resources modified since timestamp
+            let mut sql = String::from(
+                "SELECT resource_type, id, version_id, data, last_updated, fhir_version
+                 FROM resources
+                 WHERE tenant_id = ?1 AND last_updated > ?2 AND is_deleted = 0",
+            );
 
-        // Filter by resource type if specified
-        if let Some(rt) = resource_type {
-            sql.push_str(&format!(" AND resource_type = {}", sql_string_literal(rt)));
-        }
-
-        // Apply cursor filter if present. The cursor is the full ORDER BY key,
-        // (last_updated, resource_type, id), all ascending, with or without a
-        // type filter; any other shape is a bad request, never "no cursor"
-        // (#2402).
-        if let Some(cursor) = pagination.cursor_value() {
-            let [
-                CursorValue::String(timestamp),
-                CursorValue::String(cursor_type),
-                CursorValue::String(cursor_id),
-            ] = cursor.sort_values()
-            else {
-                return Err(invalid_cursor(cursor));
-            };
-            if cursor.resource_id() != "modified_since" {
-                return Err(invalid_cursor(cursor));
-            }
-            sql.push_str(&format!(
-                " AND (last_updated > {ts} OR (last_updated = {ts} AND (resource_type > {rt} OR (resource_type = {rt} AND id > {id}))))",
-                ts = sql_string_literal(&cursor_timestamp(cursor, timestamp)?),
-                rt = sql_string_literal(cursor_type),
-                id = sql_string_literal(cursor_id),
-            ));
-        }
-
-        // Order by last_updated ascending (oldest first for sync), then by
-        // resource_type and id: ids are only unique within a type
-        sql.push_str(" ORDER BY last_updated ASC, resource_type ASC, id ASC");
-        sql.push_str(&format!(" LIMIT {}", pagination.count + 1));
-
-        let mut stmt = conn.prepare(&sql).map_err(|e| {
-            internal_error(format!("Failed to prepare modified_since query: {}", e))
-        })?;
-
-        let rows = stmt
-            .query_map(params![tenant_id, since_str], |row| {
-                let resource_type: String = row.get(0)?;
-                let id: String = row.get(1)?;
-                let version_id: String = row.get(2)?;
-                let data: Vec<u8> = row.get(3)?;
-                let last_updated: String = row.get(4)?;
-                let fhir_version: String = row.get(5)?;
-                Ok((
-                    resource_type,
-                    id,
-                    version_id,
-                    data,
-                    last_updated,
-                    fhir_version,
-                ))
-            })
-            .map_err(|e| internal_error(format!("Failed to query modified resources: {}", e)))?;
-
-        let mut resources = Vec::new();
-        let mut last_entry: Option<(String, String, String)> = None; // (last_updated, type, id)
-
-        for row in rows {
-            let (resource_type, id, version_id, data, last_updated_str, fhir_version_str) =
-                row.map_err(|e| internal_error(format!("Failed to read row: {}", e)))?;
-
-            // Stop if we've collected enough items
-            if resources.len() >= pagination.count as usize {
-                break;
+            // Filter by resource type if specified
+            if let Some(rt) = resource_type {
+                sql.push_str(&format!(" AND resource_type = {}", sql_string_literal(rt)));
             }
 
-            let json_data: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
-                serialization_error(format!("Failed to deserialize resource: {}", e))
+            // Apply cursor filter if present. The cursor is the full ORDER BY key,
+            // (last_updated, resource_type, id), all ascending, with or without a
+            // type filter; any other shape is a bad request, never "no cursor"
+            // (#2402).
+            if let Some(cursor) = pagination.cursor_value() {
+                let [
+                    CursorValue::String(timestamp),
+                    CursorValue::String(cursor_type),
+                    CursorValue::String(cursor_id),
+                ] = cursor.sort_values()
+                else {
+                    return Err(invalid_cursor(cursor));
+                };
+                if cursor.resource_id() != "modified_since" {
+                    return Err(invalid_cursor(cursor));
+                }
+                sql.push_str(&format!(
+                    " AND (last_updated > {ts} OR (last_updated = {ts} AND (resource_type > {rt} OR (resource_type = {rt} AND id > {id}))))",
+                    ts = sql_string_literal(&cursor_timestamp(cursor, timestamp)?),
+                    rt = sql_string_literal(cursor_type),
+                    id = sql_string_literal(cursor_id),
+                ));
+            }
+
+            // Order by last_updated ascending (oldest first for sync), then by
+            // resource_type and id: ids are only unique within a type
+            sql.push_str(" ORDER BY last_updated ASC, resource_type ASC, id ASC");
+            sql.push_str(&format!(" LIMIT {}", pagination.count + 1));
+
+            let mut stmt = conn.prepare(&sql).map_err(|e| {
+                internal_error(format!("Failed to prepare modified_since query: {}", e))
             })?;
 
-            let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated_str)
-                .map_err(|e| internal_error(format!("Failed to parse last_updated: {}", e)))?
-                .with_timezone(&Utc);
+            let rows = stmt
+                .query_map(params![tenant_id, since_str], |row| {
+                    let resource_type: String = row.get(0)?;
+                    let id: String = row.get(1)?;
+                    let version_id: String = row.get(2)?;
+                    let data: Vec<u8> = row.get(3)?;
+                    let last_updated: String = row.get(4)?;
+                    let fhir_version: String = row.get(5)?;
+                    Ok((
+                        resource_type,
+                        id,
+                        version_id,
+                        data,
+                        last_updated,
+                        fhir_version,
+                    ))
+                })
+                .map_err(|e| internal_error(format!("Failed to query modified resources: {}", e)))?;
 
-            let fhir_version = FhirVersion::from_storage(&fhir_version_str)
-                .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
+            let mut resources = Vec::new();
+            let mut last_entry: Option<(String, String, String)> = None; // (last_updated, type, id)
 
-            let resource = StoredResource::from_storage(
-                &resource_type,
-                &id,
-                &version_id,
-                tenant.tenant_id().clone(),
-                json_data,
-                last_updated,
-                last_updated,
-                None,
-                fhir_version,
-            );
+            for row in rows {
+                let (resource_type, id, version_id, data, last_updated_str, fhir_version_str) =
+                    row.map_err(|e| internal_error(format!("Failed to read row: {}", e)))?;
 
-            last_entry = Some((last_updated_str, resource_type, id));
-            resources.push(resource);
-        }
+                // Stop if we've collected enough items
+                if resources.len() >= pagination.count as usize {
+                    break;
+                }
 
-        // Check if there are more results
-        let has_more = {
-            let check_sql = sql.replace(
-                &format!(" LIMIT {}", pagination.count + 1),
-                &format!(" LIMIT {}", pagination.count + 2),
-            );
-            let mut check_stmt = conn
-                .prepare(&check_sql)
-                .map_err(|e| internal_error(format!("Failed to prepare check query: {}", e)))?;
-            let check_count = check_stmt
-                .query_map(params![tenant_id, since_str], |_| Ok(()))
-                .map_err(|e| internal_error(format!("Failed to check for more results: {}", e)))?
-                .count();
-            check_count > pagination.count as usize
-        };
+                let json_data: serde_json::Value = serde_json::from_slice(&data).map_err(|e| {
+                    serialization_error(format!("Failed to deserialize resource: {}", e))
+                })?;
 
-        // Build page info
-        let page_info = if let (true, Some((timestamp, resource_type, id))) = (has_more, last_entry)
-        {
-            let cursor = PageCursor::new(
-                vec![
-                    CursorValue::String(timestamp),
-                    CursorValue::String(resource_type),
-                    CursorValue::String(id),
-                ],
-                "modified_since".to_string(),
-            );
-            PageInfo::with_next(cursor)
-        } else {
-            PageInfo::end()
-        };
+                let last_updated = chrono::DateTime::parse_from_rfc3339(&last_updated_str)
+                    .map_err(|e| internal_error(format!("Failed to parse last_updated: {}", e)))?
+                    .with_timezone(&Utc);
 
-        Ok(Page::new(resources, page_info))
+                let fhir_version = FhirVersion::from_storage(&fhir_version_str)
+                    .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
+
+                let resource = StoredResource::from_storage(
+                    &resource_type,
+                    &id,
+                    &version_id,
+                    tenant.tenant_id().clone(),
+                    json_data,
+                    last_updated,
+                    last_updated,
+                    None,
+                    fhir_version,
+                );
+
+                last_entry = Some((last_updated_str, resource_type, id));
+                resources.push(resource);
+            }
+
+            // Check if there are more results
+            let has_more = {
+                let check_sql = sql.replace(
+                    &format!(" LIMIT {}", pagination.count + 1),
+                    &format!(" LIMIT {}", pagination.count + 2),
+                );
+                let mut check_stmt = conn
+                    .prepare(&check_sql)
+                    .map_err(|e| internal_error(format!("Failed to prepare check query: {}", e)))?;
+                let check_count = check_stmt
+                    .query_map(params![tenant_id, since_str], |_| Ok(()))
+                    .map_err(|e| internal_error(format!("Failed to check for more results: {}", e)))?
+                    .count();
+                check_count > pagination.count as usize
+            };
+
+            // Build page info
+            let page_info = if let (true, Some((timestamp, resource_type, id))) = (has_more, last_entry)
+            {
+                let cursor = PageCursor::new(
+                    vec![
+                        CursorValue::String(timestamp),
+                        CursorValue::String(resource_type),
+                        CursorValue::String(id),
+                    ],
+                    "modified_since".to_string(),
+                );
+                PageInfo::with_next(cursor)
+            } else {
+                PageInfo::end()
+            };
+
+            Ok(Page::new(resources, page_info))
+        })
+        .await
     }
 }
 
@@ -4706,22 +4787,26 @@ impl ReindexSource for SqliteBackend {
     }
 
     async fn list_resource_types(&self, tenant: &TenantContext) -> StorageResult<Vec<String>> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let tenant = tenant.clone();
+        self.run_read(move |conn| {
+            let tenant = &tenant;
+            let tenant_id = tenant.tenant_id().as_str().to_string();
 
-        let mut stmt = conn
-            .prepare(
-                "SELECT DISTINCT resource_type FROM resources WHERE tenant_id = ?1 AND is_deleted = 0",
-            )
-            .map_err(|e| internal_error(format!("Failed to prepare statement: {}", e)))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT resource_type FROM resources WHERE tenant_id = ?1 AND is_deleted = 0",
+                )
+                .map_err(|e| internal_error(format!("Failed to prepare statement: {}", e)))?;
 
-        let types: Vec<String> = stmt
-            .query_map([&tenant_id], |row| row.get(0))
-            .map_err(|e| internal_error(format!("Failed to query resource types: {}", e)))?
-            .filter_map(|r| r.ok())
-            .collect();
+            let types: Vec<String> = stmt
+                .query_map([&tenant_id], |row| row.get(0))
+                .map_err(|e| internal_error(format!("Failed to query resource types: {}", e)))?
+                .filter_map(|r| r.ok())
+                .collect();
 
-        Ok(types)
+            Ok(types)
+        })
+        .await
     }
 
     async fn count_resources(
@@ -9068,14 +9153,393 @@ mod tests {
         assert_eq!(tenants[1].display_name, None);
     }
 
-    /// #1827: what a caller that stops waiting does NOT get. Once
-    /// `run_blocking`'s closure has started, dropping the future (a timeout,
-    /// an aborted request) leaves the closure running and its pooled
-    /// connection checked out until the closure itself returns. Exercised on
-    /// the helper directly because `count_by_tenant` and `list_tenants` both go
-    /// through it.
+    /// Polls `call` while the only pooled connection is held elsewhere and
+    /// returns its answer. The heartbeat is what releases the connection, so
+    /// `call` can only succeed if the (single) runtime thread stayed free to
+    /// poll the heartbeat while `call` was waiting for the pool. A call that
+    /// acquires on the runtime thread parks it instead: the heartbeat never
+    /// runs and the call fails with `ConnectionFailed` at the acquire timeout.
+    async fn answer_while_the_pool_is_exhausted<T>(
+        backend: &SqliteBackend,
+        call: impl Future<Output = StorageResult<T>>,
+    ) -> T {
+        let (release, holder) = hold_only_connection(backend);
+        let events = std::cell::RefCell::new(Vec::new());
+        let (answer, ()) = tokio::join!(
+            async {
+                let r = call.await;
+                events.borrow_mut().push("call");
+                r
+            },
+            async {
+                events.borrow_mut().push("heartbeat");
+                release.send(()).unwrap();
+            },
+        );
+        holder.join().unwrap();
+        assert_eq!(events.into_inner(), vec!["heartbeat", "call"]);
+        answer.expect("the call succeeds once a connection frees up")
+    }
+
+    /// #3129: `read` waits for a pooled connection on a blocking thread.
     #[tokio::test(flavor = "current_thread")]
-    async fn abandoned_run_blocking_keeps_its_connection_until_the_closure_ends() {
+    async fn read_waits_for_a_pooled_connection_off_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let created = backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({"name": [{"family": "Smith"}]}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        let found = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.read(&tenant, "Patient", created.id()),
+        )
+        .await
+        .expect("the resource exists");
+        assert_eq!(found.id(), created.id());
+        assert_eq!(found.version_id(), "1");
+        assert_eq!(found.content()["name"][0]["family"], "Smith");
+
+        let missing = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.read(&tenant, "Patient", "no-such-id"),
+        )
+        .await;
+        assert!(missing.is_none());
+    }
+
+    /// A point read on the in-memory database finishes on the first poll: yielding
+    /// between a request's read and its write would let another read overlap the
+    /// write, which the shared cache fails with `SQLITE_LOCKED`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_in_memory_read_does_not_leave_the_calling_thread() {
+        use futures::FutureExt;
+
+        let backend = create_test_backend();
+        let tenant = create_test_tenant();
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({"id": "p1", "name": [{"family": "Smith"}]}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        let read = backend
+            .read(&tenant, "Patient", "p1")
+            .now_or_never()
+            .expect("the read finishes on the first poll")
+            .unwrap();
+        assert!(read.is_some());
+        let history = backend
+            .history_system(&tenant, &HistoryParams::new())
+            .now_or_never()
+            .expect("the history read finishes on the first poll")
+            .unwrap();
+        assert_eq!(history.items.len(), 1);
+    }
+
+    /// #3129: a deleted resource is still answered with `Gone` when the read
+    /// runs on a blocking thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_of_a_deleted_resource_is_still_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let created = backend
+            .create(&tenant, "Patient", json!({}), FhirVersion::default())
+            .await
+            .unwrap();
+        backend
+            .delete(&tenant, "Patient", created.id())
+            .await
+            .unwrap();
+
+        let err = backend
+            .read(&tenant, "Patient", created.id())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::Resource(ResourceError::Gone { .. })),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// #3129: the same gate for the versioned reads.
+    #[tokio::test(flavor = "current_thread")]
+    async fn versioned_reads_wait_for_a_pooled_connection_off_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let v1 = backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({"name": [{"family": "Smith"}]}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        backend
+            .update(&tenant, &v1, json!({"name": [{"family": "Jones"}]}))
+            .await
+            .unwrap();
+        let id = v1.id();
+
+        let first = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.vread(&tenant, "Patient", id, "1"),
+        )
+        .await
+        .expect("version 1 exists");
+        assert_eq!(first.version_id(), "1");
+        assert_eq!(first.content()["name"][0]["family"], "Smith");
+
+        let versions = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.list_versions(&tenant, "Patient", id),
+        )
+        .await;
+        assert_eq!(versions, vec!["1".to_string(), "2".to_string()]);
+    }
+
+    /// #3129: the same gate for the history reads and their counts.
+    #[tokio::test(flavor = "current_thread")]
+    async fn history_reads_wait_for_a_pooled_connection_off_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let v1 = backend
+            .create(&tenant, "Patient", json!({}), FhirVersion::default())
+            .await
+            .unwrap();
+        backend
+            .update(&tenant, &v1, json!({"active": true}))
+            .await
+            .unwrap();
+        backend
+            .create(&tenant, "Observation", json!({}), FhirVersion::default())
+            .await
+            .unwrap();
+        let id = v1.id();
+        let params = HistoryParams::new();
+
+        let instance = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.history_instance(&tenant, "Patient", id, &params),
+        )
+        .await;
+        assert_eq!(instance.items.len(), 2);
+        assert_eq!(instance.items[0].resource.version_id(), "2");
+
+        let of_type = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.history_type(&tenant, "Patient", &params),
+        )
+        .await;
+        assert_eq!(of_type.items.len(), 2);
+
+        let system =
+            answer_while_the_pool_is_exhausted(&backend, backend.history_system(&tenant, &params))
+                .await;
+        assert_eq!(system.items.len(), 3);
+
+        let instance_count = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.history_instance_count(&tenant, "Patient", id),
+        )
+        .await;
+        assert_eq!(instance_count, 2);
+
+        let type_count = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.history_type_count(&tenant, "Patient"),
+        )
+        .await;
+        assert_eq!(type_count, 2);
+
+        let system_count =
+            answer_while_the_pool_is_exhausted(&backend, backend.history_system_count(&tenant))
+                .await;
+        assert_eq!(system_count, 3);
+    }
+
+    /// #3129: the same gate for `modified_since`, `get_tenant` and the
+    /// resource type listing of the reindex source.
+    #[tokio::test(flavor = "current_thread")]
+    async fn remaining_point_reads_wait_for_a_pooled_connection_off_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let before = Utc::now() - chrono::Duration::seconds(60);
+        backend
+            .create(&tenant, "Patient", json!({}), FhirVersion::default())
+            .await
+            .unwrap();
+        backend
+            .register_tenant("acme", Some("Acme Health"))
+            .await
+            .unwrap();
+        let pagination = Pagination::default();
+
+        let modified = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.modified_since(&tenant, Some("Patient"), before, &pagination),
+        )
+        .await;
+        assert_eq!(modified.items.len(), 1);
+
+        let record = answer_while_the_pool_is_exhausted(&backend, backend.get_tenant("acme"))
+            .await
+            .expect("the tenant is registered");
+        assert_eq!(record.display_name.as_deref(), Some("Acme Health"));
+
+        let types = answer_while_the_pool_is_exhausted(
+            &backend,
+            ReindexSource::list_resource_types(&backend, &tenant),
+        )
+        .await;
+        assert_eq!(types, vec!["Patient".to_string()]);
+    }
+
+    /// Counts to `rows` in one statement: a stand-in for a scan long enough to
+    /// be interrupted.
+    fn count_to(conn: &rusqlite::Connection, rows: u64) -> rusqlite::Result<i64> {
+        conn.query_row(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT ?1) \
+             SELECT COUNT(*) FROM c",
+            params![rows as i64],
+            |row| row.get(0),
+        )
+    }
+
+    /// #3131: dropping the future interrupts the statement in progress, and
+    /// the connection goes back to the pool without the handler that stopped
+    /// it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn abandoned_run_blocking_interrupts_its_statement() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let pool = backend.pool();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::channel();
+        let work = backend.run_blocking(move |conn| {
+            started_tx.send(()).unwrap();
+            let counted = count_to(conn, 100_000_000);
+            outcome_tx
+                .send(counted.as_ref().copied().map_err(|e| e.sqlite_error_code()))
+                .unwrap();
+            counted.or_query_error("count")
+        });
+        tokio::select! {
+            biased;
+            _ = started_rx => {}
+            _ = work => panic!("the statement cannot finish this early"),
+        }
+
+        let (outcome, counted_after) = tokio::task::spawn_blocking(move || {
+            let outcome = outcome_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the abandoned closure ended");
+            let conn = pool
+                .get_timeout(std::time::Duration::from_secs(10))
+                .expect("the connection came back");
+            (outcome, count_to(&conn, 1_000_000).unwrap())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            Err(Some(rusqlite::ErrorCode::OperationInterrupted))
+        );
+        assert_eq!(counted_after, 1_000_000);
+    }
+
+    /// #3131: a caller that gives up while `run_blocking` is still waiting for
+    /// a connection withdraws its closure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_blocking_abandoned_while_acquiring_never_runs_its_closure() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let (release, holder) = hold_only_connection(&backend);
+
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+        let mut work = Box::pin(backend.run_blocking(move |_conn| {
+            ran_tx.send(()).unwrap();
+            Ok(())
+        }));
+        assert!(futures::poll!(work.as_mut()).is_pending());
+        drop(work);
+
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        let ran = tokio::task::spawn_blocking(move || {
+            ran_rx.recv_timeout(std::time::Duration::from_secs(10))
+        })
+        .await
+        .unwrap();
+        assert_eq!(ran, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    /// #3131: a write whose caller gave up is not interrupted. The statement
+    /// is long enough for the interrupt check to run many times.
+    #[tokio::test(flavor = "current_thread")]
+    async fn abandoned_run_blocking_to_completion_finishes_its_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let pool = backend.pool();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let work = backend.run_blocking_to_completion(move |conn| {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            conn.execute(
+                "INSERT INTO tenants (id, display_name, created_at) \
+                 WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 20000) \
+                 SELECT 't' || x, NULL, '2026-01-01T00:00:00Z' FROM c",
+                [],
+            )
+            .or_query_error("insert")
+        });
+        tokio::select! {
+            biased;
+            _ = started_rx => {}
+            _ = work => panic!("the closure cannot finish before it is released"),
+        }
+        release_tx.send(()).unwrap();
+
+        let written: i64 = tokio::task::spawn_blocking(move || {
+            pool.get_timeout(std::time::Duration::from_secs(30))
+                .expect("the connection came back")
+                .query_row(
+                    "SELECT COUNT(*) FROM tenants WHERE id GLOB 't[0-9]*'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(written, 20_000);
+    }
+
+    /// #1827: what a caller that stops waiting does NOT get. Once
+    /// `run_blocking_to_completion`'s closure has started, dropping the future
+    /// (a timeout, an aborted request) leaves the closure running and its
+    /// pooled connection checked out until the closure itself returns.
+    #[tokio::test(flavor = "current_thread")]
+    async fn abandoned_run_blocking_to_completion_keeps_its_connection_until_the_closure_ends() {
         let dir = tempfile::tempdir().unwrap();
         let backend = one_connection_backend(&dir);
         let pool = backend.pool();
@@ -9083,7 +9547,7 @@ mod tests {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        let work = backend.run_blocking(move |conn| {
+        let work = backend.run_blocking_to_completion(move |conn| {
             started_tx.send(()).unwrap();
             // Stand-in for a long aggregate: the closure is mid-flight and
             // owns `conn` until the test lets it finish.
@@ -9123,18 +9587,18 @@ mod tests {
         assert_eq!(reacquired, Ok(()));
     }
 
-    /// #1827: a caller that gives up while `run_blocking` is still waiting for
-    /// a connection does not withdraw the work either. The blocking task keeps
+    /// #1827: a caller that gives up while `run_blocking_to_completion` is still
+    /// waiting for a connection does not withdraw the work either. The blocking task keeps
     /// waiting, and once a connection frees up it acquires it and runs the
     /// closure for nobody — the reason an abandoned refresh is not free.
     #[tokio::test(flavor = "current_thread")]
-    async fn run_blocking_abandoned_while_acquiring_still_runs_its_closure() {
+    async fn run_blocking_to_completion_abandoned_while_acquiring_still_runs_its_closure() {
         let dir = tempfile::tempdir().unwrap();
         let backend = one_connection_backend(&dir);
         let (release, holder) = hold_only_connection(&backend);
 
         let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
-        let mut work = Box::pin(backend.run_blocking(move |_conn| {
+        let mut work = Box::pin(backend.run_blocking_to_completion(move |_conn| {
             ran_tx.send(()).unwrap();
             Ok(())
         }));

@@ -29,6 +29,10 @@ use crate::core::sof_runner::SofError;
 /// Upper bound on the number of alternatives one view may expand to.
 pub const MAX_ALTERNATIVES: usize = 64;
 
+/// Upper bound on the iterations one output row may cross (#3130), checked
+/// by `build_plan` for every compile target before the union is distributed.
+pub use helios_sof::MAX_CROSSED_ITERATIONS;
+
 /// Rewrites `selects` into `unionAll`-free alternatives.
 ///
 /// Returns one alternative when the tree has no `unionAll`. Fails with

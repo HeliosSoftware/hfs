@@ -1,5 +1,5 @@
 # Pinned by digest; Dependabot bumps them.
-FROM debian:13.7-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS builder
+FROM debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 
 ARG BINARY_NAME
 
@@ -12,7 +12,7 @@ RUN test -n "$BINARY_NAME" || { echo "BINARY_NAME build arg is required"; exit 1
     chmod 755 /app/server && \
     mkdir /data
 
-FROM gcr.io/distroless/cc-debian13@sha256:dac90a25ffe03ebaace90cda886b081e61ab6cd77ac47eda51f7bcc15c320765
+FROM gcr.io/distroless/cc-debian13@sha256:2ff50a5ca32d33e00b1889977ea63e1baec14ae20cc6e0d4eb7559cf788934a0
 
 ARG EXPOSE_PORT=8080
 # Optional: directory inside the image that `hts run` will auto-import on
