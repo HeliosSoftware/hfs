@@ -392,14 +392,20 @@ fn quantity_predicate_parts(
             let mut canon_params = Vec::new();
             let low_col = format!("{table}value_quantity_canonical_value");
             let high_col = format!("{table}value_quantity_canonical_high");
-            if let Some(range) = interval_sql(
-                &interval,
-                &low_col,
-                &high_col,
-                canon,
-                &mut canon_params,
-                next,
-            ) {
+            if let Some(range) = quantity
+                .number
+                .mapped_interval_predicate(prefix, canon)
+                .and_then(|canon_interval| {
+                    interval_sql(
+                        &canon_interval,
+                        &low_col,
+                        &high_col,
+                        Some,
+                        &mut canon_params,
+                        next,
+                    )
+                })
+            {
                 params.extend(canon_params);
                 *next += 1;
                 params.push(SqlParam::text(&cunit));

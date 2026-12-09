@@ -215,6 +215,10 @@ pub(crate) fn default_fhir_version() -> helios_fhir::FhirVersion {
     helios_fhir::FhirVersion::default_enabled()
 }
 
+// The address rule for requests to caller-chosen destinations, for crates that
+// reach it through this one.
+pub use helios_observability::egress;
+
 // Re-export commonly used types at crate root
 pub use error::{StorageError, StorageResult};
 pub use tenant::{TenantContext, TenantId, TenantPermissions};
