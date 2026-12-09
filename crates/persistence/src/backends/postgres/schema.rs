@@ -761,8 +761,8 @@ fn search_parameter_epoch_ddl() -> Vec<String> {
              FOR EACH STATEMENT EXECUTE FUNCTION {SP_EPOCH_TRUNCATE_FUNCTION}()"
     ));
     // Every tenant by a loose scan of the tenant-first `resources_pkey`
-    // (`tenant_id, resource_type, id`; one probe per tenant, not a pass over every row), keeping those
-    // that store any SearchParameter row.
+    // (`tenant_id, resource_type, id`; one probe per tenant, not a pass over
+    // every row), keeping those that store any SearchParameter row.
     statements.push(format!(
         "WITH RECURSIVE tenant AS (
              SELECT min(tenant_id) AS tenant_id FROM resources

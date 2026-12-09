@@ -42,6 +42,7 @@ use super::bundle_lock_plan::{BundleLockMode, MAX_BUNDLE_LOCK_KEYS, plan_bundle_
 use super::cached::{execute_cached, query_cached, query_opt_cached};
 use super::cleanup::{GuardedClient, ReindexAdmission};
 use super::lock_protocol::{acquire_exclusive_write_gate, acquire_shared_write_locks};
+use super::schema::SEARCH_PARAMETER_EPOCH_TABLE;
 use super::search::writer::{IndexRow, PostgresSearchIndexWriter};
 use super::search_impl::invalid_cursor;
 
@@ -377,8 +378,14 @@ mod reindex_groups_tests {
     /// back to back (`pipelined_gate_and_key`). When the gate statement fails
     /// (here a `lock_timeout` behind a held exclusive gate), the error
     /// reported is the gate's, and the key statement, already on the wire,
-    /// takes nothing: the writer's still-open (aborted) transaction holds no
-    /// advisory lock at all, and another session can take the key.
+    /// takes nothing.
+    ///
+    /// The "takes nothing" half is checked while the writer is still blocked
+    /// on the gate, not after the failure: once the gate statement errors,
+    /// PostgreSQL aborts the transaction and releases its transaction-level
+    /// advisory locks, so a check made afterwards would pass even if the key
+    /// had been taken first. While the gate request waits, the writer must
+    /// hold no granted advisory lock and the key must be free.
     #[tokio::test]
     async fn pipelined_gate_failure_reports_the_gate_and_takes_no_key() {
         use crate::backends::postgres::lock_protocol::{TENANT_GATE_NAMESPACE, gate_key};
@@ -399,20 +406,91 @@ mod reindex_groups_tests {
             .await
             .expect("holder takes the exclusive gate");
 
-        let mut client = backend.guarded_client().await.expect("writer connection");
-        let transaction = client.transaction().await.expect("writer begin");
-        transaction
-            .batch_execute("SET LOCAL lock_timeout = '200ms'")
+        // The writer blocks on the gate with a long lock_timeout, so the
+        // checks below run while it is still waiting.
+        let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+        let writer = backend.clone();
+        let task = tokio::spawn(async move {
+            let mut client = writer.guarded_client().await.expect("writer connection");
+            let transaction = client.transaction().await.expect("writer begin");
+            transaction
+                .batch_execute("SET LOCAL lock_timeout = '5s'")
+                .await
+                .expect("writer lock_timeout");
+            let pid: i32 = transaction
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .expect("writer pid")
+                .get(0);
+            pid_tx.send(pid).expect("test awaits pid");
+            acquire_shared_write_locks(&transaction, tenant, &[("Patient", "gated")]).await
+        });
+        let pid = timeout(Duration::from_secs(10), pid_rx)
             .await
-            .expect("writer lock_timeout");
-        let pid: i32 = transaction
-            .query_one("SELECT pg_backend_pid()", &[])
+            .expect("writer started")
+            .expect("writer pid");
+
+        let mut checker = observer.get_client().await.expect("checker connection");
+        timeout(Duration::from_secs(4), async {
+            loop {
+                let waiting: bool = checker
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks
+                          WHERE pid = $1 AND locktype = 'advisory'
+                            AND mode = 'ShareLock' AND NOT granted)",
+                        &[&pid],
+                    )
+                    .await
+                    .expect("inspect writer wait")
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("writer waits on the shared gate");
+
+        // Still blocked on the gate: the key statement, already on the wire,
+        // has not run, so the writer holds no advisory lock and the key is
+        // free for another session.
+        let held: i64 = checker
+            .query_one(
+                "SELECT count(*) FROM pg_locks
+                  WHERE pid = $1 AND locktype = 'advisory' AND granted",
+                &[&pid],
+            )
             .await
-            .expect("writer pid")
+            .expect("inspect writer locks")
             .get(0);
-        let err = acquire_shared_write_locks(&transaction, tenant, &[("Patient", "gated")])
+        assert_eq!(held, 0, "the gate-blocked writer holds no advisory lock");
+        let check_tx = checker.transaction().await.expect("checker begin");
+        let key_free: bool = check_tx
+            .query_one(
+                "SELECT pg_try_advisory_xact_lock($1, $2)",
+                &[
+                    &RESOURCE_LOCK_NAMESPACE,
+                    &resource_key(tenant, "Patient", "gated").unwrap(),
+                ],
+            )
             .await
+            .expect("try the resource key")
+            .get(0);
+        assert!(key_free, "the key statement must not have taken the key");
+        check_tx.rollback().await.expect("checker releases the key");
+        assert!(
+            !task.is_finished(),
+            "the writer must still be blocked on the gate during the checks"
+        );
+
+        // Keep the gate held until the writer's lock_timeout fires.
+        let err = timeout(Duration::from_secs(15), task)
+            .await
+            .expect("writer lock_timeout fired")
+            .expect("writer task")
             .expect_err("the gate is held, so the gate statement times out");
+        holder_tx.rollback().await.expect("holder rollback");
         match &err {
             StorageError::Backend(BackendError::Internal { message, .. }) => {
                 assert!(
@@ -427,35 +505,6 @@ mod reindex_groups_tests {
             other => panic!("expected the gate's Internal lock error, got {other:?}"),
         }
 
-        // The writer's transaction is still open (aborted, not rolled back):
-        // anything the key statement took would still be held now.
-        let checker = observer.get_client().await.expect("checker connection");
-        let held: i64 = checker
-            .query_one(
-                "SELECT count(*) FROM pg_locks
-                  WHERE pid = $1 AND locktype = 'advisory' AND granted",
-                &[&pid],
-            )
-            .await
-            .expect("inspect writer locks")
-            .get(0);
-        assert_eq!(held, 0, "the failed writer holds no advisory lock");
-        let key_free: bool = checker
-            .query_one(
-                "SELECT pg_try_advisory_xact_lock($1, $2)",
-                &[
-                    &RESOURCE_LOCK_NAMESPACE,
-                    &resource_key(tenant, "Patient", "gated").unwrap(),
-                ],
-            )
-            .await
-            .expect("try the resource key")
-            .get(0);
-        assert!(key_free, "the key statement must not have taken the key");
-
-        drop(transaction);
-        drop(client);
-        holder_tx.rollback().await.expect("holder rollback");
         timeout(Duration::from_secs(10), backend.wait_postgres_cleanup())
             .await
             .expect("failed writer cleaned up");
@@ -2429,6 +2478,8 @@ impl ResourceStorage for PostgresBackend {
         // These deletes are the only thing that removes the dependent rows:
         // `search_index` has no foreign key to `resources` (schema v24) and
         // nothing cascades. Same order as purge/purge_all.
+        let epoch_delete =
+            format!("DELETE FROM {SEARCH_PARAMETER_EPOCH_TABLE} WHERE tenant_id = $1");
         for sql in [
             "DELETE FROM search_index WHERE tenant_id = $1",
             "DELETE FROM resource_fts WHERE tenant_id = $1",
@@ -2437,7 +2488,7 @@ impl ResourceStorage for PostgresBackend {
             // After `resources`, whose SearchParameter deletes bump it. A
             // cached overlay fingerprint includes the row's `xmin`, so a row
             // re-created later at a lower epoch still reads as a change.
-            "DELETE FROM search_parameter_epoch WHERE tenant_id = $1",
+            epoch_delete.as_str(),
         ] {
             tx.execute(sql, &[&id])
                 .await

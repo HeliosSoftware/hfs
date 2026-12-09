@@ -1691,10 +1691,11 @@ impl PostgresBackend {
     /// themselves, so it does not depend on the epoch triggers having fired;
     /// in turn it misses a raw `UPDATE` of a body that leaves `version_id`
     /// and `last_updated` alone, which the epoch probe sees. Reading
-    /// `last_updated` as `extract(epoch ...)` keeps the text independent of the session's
-    /// `DateStyle`/`TimeZone`. One index-range read of the tenant's
-    /// SearchParameter rows (a few hundred microseconds for the ~1,400 `hfs`
-    /// seeds) in place of transferring and decoding ~1.5 MB of JSONB.
+    /// `last_updated` as `extract(epoch ...)` keeps the text independent of
+    /// the session's `DateStyle`/`TimeZone`. One index-range read of the
+    /// tenant's SearchParameter rows (a few hundred microseconds for the
+    /// ~1,400 `hfs` seeds) in place of transferring and decoding ~1.5 MB of
+    /// JSONB.
     const STORED_SEARCH_PARAMETER_FINGERPRINT_SQL: &'static str = "\
         SELECT count(*)::bigint, \
                md5(string_agg(id || '@' || version_id || '@' \

@@ -32379,7 +32379,8 @@ mod postgres_integration {
     /// and only with those: a Patient write, or another tenant's
     /// SearchParameter, leaves it alone. Covers insert, a body-only update
     /// that keeps `last_updated` (which the old count/max probe missed), soft
-    /// delete, hard delete, a type change, and `TRUNCATE`.
+    /// delete, hard delete, a type change into and out of SearchParameter,
+    /// and `TRUNCATE`.
     #[tokio::test]
     async fn postgres_overlay_probe_moves_with_any_search_parameter_write() {
         let (_backend, dbname) = isolated_reindex_backend().await;
@@ -32499,8 +32500,20 @@ mod postgres_integration {
             )
             .await
             .unwrap();
+        let retyped_in = overlay_probe(&client, tenant).await;
+        assert_ne!(retyped_in, hard_deleted, "an update into SearchParameter");
+
+        // And a SearchParameter row that stops being one (the OLD row's type).
+        client
+            .execute(
+                "UPDATE resources SET resource_type = 'Basic'
+                  WHERE tenant_id = $1 AND resource_type = 'SearchParameter' AND id = 'b1'",
+                &[&tenant],
+            )
+            .await
+            .unwrap();
         let retyped = overlay_probe(&client, tenant).await;
-        assert_ne!(retyped, hard_deleted, "an update into SearchParameter");
+        assert_ne!(retyped, retyped_in, "an update out of SearchParameter");
 
         // A rolled-back SearchParameter write leaves the epoch as it was.
         client.batch_execute("BEGIN").await.unwrap();
