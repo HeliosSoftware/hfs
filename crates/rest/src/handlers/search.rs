@@ -1641,6 +1641,7 @@ const TERMINOLOGY_UNREACHABLE: &str = "terminology server unreachable";
 /// |-------------------------------------------------|----------------|
 /// | OperationOutcome with issue code `too-costly`   | `422`          |
 /// | `422` (too costly, circular ValueSet, …)        | `422`          |
+/// | a 2xx body over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` | `422`     |
 /// | `401`, `403`, `429` (refused HFS, not the client)| `503`         |
 /// | `404` (unknown ValueSet / code system), other `4xx` | `400`      |
 /// | `501` (operation not supported)                 | `501`          |
@@ -1716,6 +1717,12 @@ fn expansion_failure_error(key: &str, value: &str, err: &TerminologyError) -> Re
                  '{key}={value}' with an unusable response"
             ),
         },
+        TerminologyError::ResponseTooLarge { limit } => RestError::UnprocessableEntity {
+            message: format!(
+                "the terminology expansion for search parameter '{key}={value}' is larger \
+                 than this server reads ({limit} bytes); the filter cannot be applied"
+            ),
+        },
     }
 }
 
@@ -1735,6 +1742,9 @@ fn expansion_failure_reason(err: &TerminologyError) -> String {
         }
         TerminologyError::Network(_) => TERMINOLOGY_UNREACHABLE.to_string(),
         TerminologyError::Parse(_) => "unusable terminology server response".to_string(),
+        TerminologyError::ResponseTooLarge { limit } => {
+            format!("expansion too large: over this server's {limit}-byte response limit")
+        }
     }
 }
 
@@ -2550,6 +2560,14 @@ mod tests {
             "terminology server returned HTTP 422"
         );
         assert!(expansion_failure_reason(&server(422, too_costly)).contains("too-costly"));
+
+        // An expansion larger than this server reads cannot be applied either.
+        let too_large = || TerminologyError::ResponseTooLarge { limit: 1024 };
+        let RestError::UnprocessableEntity { message } = map(too_large()) else {
+            panic!("expected a 422")
+        };
+        assert!(message.contains("1024 bytes"), "{message}");
+        assert!(expansion_failure_reason(&too_large()).contains("too large"));
 
         // The terminology server refusing this server is not the client's fault.
         for status in [401, 403, 429] {

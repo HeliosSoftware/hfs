@@ -1,7 +1,8 @@
-// Shared bulk-submit claim-eligibility regressions for backends whose synchronous
-// `process_entries` leaves the manifest in `processing` (SQLite, PostgreSQL,
-// MongoDB); S3 settles it inside the call and pins the rule in its own test. The
-// including module aliases the library as `persistence`.
+// Shared bulk-submit claim regressions. `unleased_processing_is_not_claimable` is
+// for backends whose synchronous `process_entries` leaves the manifest in
+// `processing` (SQLite, PostgreSQL, MongoDB); S3 settles it inside the call and
+// pins the rule in its own test. The including module aliases the library as
+// `persistence`.
 use persistence::core::WorkerId;
 use persistence::core::bulk_submit::{
     BulkProcessingOptions, BulkSubmitProvider, ManifestStatus, NdjsonEntry, SubmissionId,

@@ -36,6 +36,7 @@
 //! | `HFS_TENANT_REQUIRE_PROVISIONED` | false | Reject tenants not provisioned via the admin API (registry backends only) |
 //! | `HFS_AUTH_TENANT_CLAIM` | tenant_id | JWT claim carrying the tenant id when authentication is enabled (read by `helios-auth`) |
 //! | `HFS_TERMINOLOGY_SERVER` | (none) | HTS base URL for `:in` and token `:below`/`:above` search and FHIRPath terminology functions |
+//! | `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` | 67108864 | Largest terminology server response body read, in bytes (`0` disables the limit) |
 //! | `HFS_VALIDATION_MODE` | off | Write-path validation: off, log, or enforce (422 on invalid) |
 //! | `HFS_VALIDATION_META_PROFILES` | true | Validate against `meta.profile` claims |
 //! | `HFS_VALIDATION_UNKNOWN_PROFILE` | warn | Unresolvable profiles: warn, error, or ignore |
@@ -1080,8 +1081,9 @@ pub struct BulkSubmitConfig {
     /// Larger result sets are split across pages chained by the manifest's
     /// `link[]` `next` relation. `0` disables pagination (single manifest).
     pub manifest_page_size: u32,
-    /// Status polls allowed per client, per submission, per rate window.
-    /// `0` disables poll rate limiting.
+    /// Status polls allowed per client, per submission, per rate window, and
+    /// poll, cancel and file requests answering `404` for their token allowed
+    /// per client per rate window. `0` disables poll rate limiting.
     pub poll_rate_limit: u32,
     /// Sliding window for [`Self::poll_rate_limit`], in seconds.
     pub poll_rate_window_secs: u64,

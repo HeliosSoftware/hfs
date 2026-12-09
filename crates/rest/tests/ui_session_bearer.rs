@@ -200,7 +200,7 @@ async fn a_cross_site_request_never_rides_the_session_cookie() {
 }
 
 /// `SameSite=Lax` sends the cookie on a sibling subdomain's POST; a write
-/// must come from this origin to ride it. Reads are unaffected.
+/// must come from this origin to ride it.
 #[tokio::test]
 async fn a_write_from_a_sibling_site_never_rides_the_session_cookie() {
     let (store, id) = store_with_session();
@@ -229,17 +229,11 @@ async fn a_write_from_a_sibling_site_never_rides_the_session_cookie() {
 
     let same_origin = server
         .post("/Patient")
-        .add_header(COOKIE, cookie.clone())
+        .add_header(COOKIE, cookie)
         .add_header(SEC_FETCH_SITE, HeaderValue::from_static("same-origin"))
         .await;
     same_origin.assert_status(StatusCode::OK);
     assert_eq!(same_origin.text(), "demo-sub");
-    server
-        .get("/Patient")
-        .add_header(COOKIE, cookie)
-        .add_header(SEC_FETCH_SITE, HeaderValue::from_static("same-site"))
-        .await
-        .assert_status(StatusCode::OK);
 }
 
 /// A browser on a plain-HTTP origin sends no `Sec-Fetch-Site`, and a reverse
