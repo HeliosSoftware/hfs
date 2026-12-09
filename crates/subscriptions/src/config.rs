@@ -32,6 +32,7 @@ pub struct SubscriptionConfig {
 
     /// Maximum channel attempts running simultaneously. Retry sleeps do not
     /// hold an attempt slot. A value of one serializes channel attempts.
+    /// Tenants with waiting attempts take turns.
     pub dispatch_concurrency: usize,
 
     /// Share of [`Self::dispatch_concurrency`] one tenant's channel attempts
@@ -39,8 +40,11 @@ pub struct SubscriptionConfig {
     /// cannot occupy every attempt slot. `None` is half of
     /// [`Self::dispatch_concurrency`]. The effective share is kept between
     /// one and [`Self::dispatch_concurrency`]; with a concurrency of one it
-    /// is that single slot. Set it equal to the concurrency to let one
-    /// tenant use every slot (single-tenant deployments).
+    /// is that single slot. While the share is below the concurrency, a
+    /// tenant that already holds a slot leaves the last free slot to tenants
+    /// that hold none, so tenants at their shares cannot hold every slot
+    /// between them. Set it equal to the concurrency to let one tenant use
+    /// every slot (single-tenant deployments); no slot is kept free then.
     pub dispatch_concurrency_per_tenant: Option<usize>,
 
     /// Maximum activation flows running simultaneously, shared by live writes
