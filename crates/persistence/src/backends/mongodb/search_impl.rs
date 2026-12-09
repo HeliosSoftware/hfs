@@ -2126,6 +2126,11 @@ impl MongoBackend {
 
     /// [`Self::search_inner_unscoped`] with this backend's tuple-index flags
     /// as the ones a rejected tuple hint clears (#3438).
+    ///
+    /// The wrapped future is boxed, here and in the two wrappers below: these
+    /// futures are large and nest once per chain or `_has` hop, and passing
+    /// one by value into the task-local scope copied it on the stack at every
+    /// hop, which overflowed a 2 MiB thread stack in unoptimized builds.
     async fn search_inner(
         &self,
         tenant: &TenantContext,
@@ -2134,7 +2139,7 @@ impl MongoBackend {
     ) -> StorageResult<SearchResult> {
         search_access::with_tuple_index_flags(
             self.composite_tuple_index_flags().clone(),
-            self.search_inner_unscoped(tenant, query, shape),
+            Box::pin(self.search_inner_unscoped(tenant, query, shape)),
         )
         .await
     }
@@ -2148,7 +2153,7 @@ impl MongoBackend {
     ) -> StorageResult<u64> {
         search_access::with_tuple_index_flags(
             self.composite_tuple_index_flags().clone(),
-            self.search_count_inner_unscoped(tenant, query),
+            Box::pin(self.search_count_inner_unscoped(tenant, query)),
         )
         .await
     }
@@ -2163,7 +2168,7 @@ impl MongoBackend {
     ) -> StorageResult<Vec<String>> {
         search_access::with_tuple_index_flags(
             self.composite_tuple_index_flags().clone(),
-            self.reference_values_inner_unscoped(tenant, query, reference_param),
+            Box::pin(self.reference_values_inner_unscoped(tenant, query, reference_param)),
         )
         .await
     }
