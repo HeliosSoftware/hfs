@@ -1001,7 +1001,7 @@ async fn write_page(
                 Some(Err(e)) => {
                     let earlier_may_land = failures[i].as_ref().is_some_and(|f| f.may_land);
                     failures[i] = Some(Failure {
-                        reason: e.to_string(),
+                        reason: e.client_text(),
                         may_land: is_transient(e) || earlier_may_land,
                     });
                     if is_transient(e) && !last_attempt {
@@ -1457,7 +1457,11 @@ mod tests {
         assert_eq!(drain.written, 1);
         assert_eq!(drain.rejected.len(), 1);
         assert_eq!(drain.rejected[0].resource_id, "bad");
-        assert!(drain.rejected[0].reason.contains("spy rejected bad"));
+        assert_eq!(
+            drain.rejected[0].reason,
+            crate::error::INTERNAL_STORAGE_TEXT,
+            "the target's own error text stays in the log"
+        );
         assert_eq!(drain.rejected_types(), vec!["Patient".to_string()]);
     }
 

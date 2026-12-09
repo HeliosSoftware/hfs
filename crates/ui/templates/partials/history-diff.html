@@ -47,6 +47,9 @@
       {% endif %}
     </div>
     {% endfor %}
+    {% if diff.changes_truncated %}
+    <p class="diff__none diff__truncated" role="status">{{ i18n.t_arg("history-changes-truncated", "count", diff.changes.len()) }}</p>
+    {% endif %}
   </div>
 
   <!-- Textual layer: the pretty-printed JSON, side-tracked by line, with
@@ -64,6 +67,9 @@
       </div>
       {% endfor %}
     </div>
+    {% if diff.lines_truncated %}
+    <p class="diff__none diff__truncated" role="status">{{ i18n.t_arg("history-textual-truncated", "count", diff.lines.len()) }}</p>
+    {% endif %}
   </details>
 </div>
 {% endif %}

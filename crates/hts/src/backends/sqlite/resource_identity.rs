@@ -333,6 +333,27 @@ pub(crate) fn read(
         .transpose()
 }
 
+/// The `authority_rank` of the normalized row with this public id; `None` when
+/// there is no such row or no source has ranked it.
+pub(crate) fn authority_rank(
+    conn: &Connection,
+    kind: ResourceKind,
+    id: &str,
+) -> Result<Option<i32>, HtsError> {
+    conn.query_row(
+        &format!(
+            "SELECT authority_rank FROM {} WHERE {} = ?1",
+            kind.table(),
+            kind.sqlite_identity_expression()
+        ),
+        [id],
+        |row| row.get::<_, Option<i32>>(0),
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(storage_error)
+}
+
 /// Instance operations that only need a URL must not hydrate large CodeSystems.
 pub(super) fn url(
     conn: &Connection,

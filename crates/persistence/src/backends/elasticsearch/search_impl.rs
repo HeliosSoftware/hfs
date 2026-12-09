@@ -1278,7 +1278,7 @@ impl ElasticsearchBackend {
             .collect();
         let mut sources: HashMap<String, Value> = HashMap::new();
         for ids in doc_ids.chunks(self.config().max_result_window as usize) {
-            let body = contained_docs_body(ids);
+            let body = contained_docs_body(tenant_id, &query.resource_type, ids);
             if let Some(found) = send_search_with_retry(self, &index, body).await? {
                 for hit in found["hits"]["hits"].as_array().into_iter().flatten() {
                     if let (Some(id), Some(source)) =
@@ -1604,6 +1604,7 @@ impl TextSearchProvider for ElasticsearchBackend {
 
         let body = text_search_body(
             tenant_id,
+            resource_type,
             fts::build_narrative_query(text),
             pagination.count,
         );
@@ -1625,6 +1626,7 @@ impl TextSearchProvider for ElasticsearchBackend {
 
         let body = text_search_body(
             tenant_id,
+            resource_type,
             fts::build_content_query(content),
             pagination.count,
         );
@@ -1634,14 +1636,21 @@ impl TextSearchProvider for ElasticsearchBackend {
 }
 
 /// Builds the body of a `_text` / `_content` search: relevance order, live
-/// documents of the tenant only, and only the hit fields the parser reads.
-fn text_search_body(tenant_id: &str, must: Value, count: impl Into<Value>) -> Value {
+/// documents of the tenant and resource type only, and only the hit fields the
+/// parser reads.
+fn text_search_body(
+    tenant_id: &str,
+    resource_type: &str,
+    must: Value,
+    count: impl Into<Value>,
+) -> Value {
     json!({
         "query": {
             "bool": {
                 "must": [must],
                 "filter": [
                     { "term": { "tenant_id": tenant_id } },
+                    { "term": { "resource_type": resource_type } },
                     { "term": { "is_deleted": false } }
                 ]
             }
@@ -1657,10 +1666,19 @@ fn text_search_body(tenant_id: &str, must: Value, count: impl Into<Value>) -> Va
 }
 
 /// Builds the body that fetches contained-search documents by `_id`, returning
-/// only the hit fields the parser reads.
-fn contained_docs_body(ids: &[&str]) -> Value {
+/// only the hit fields the parser reads. The documents are those of the tenant
+/// and resource type, whatever index the `_id`s are looked up in.
+fn contained_docs_body(tenant_id: &str, resource_type: &str, ids: &[&str]) -> Value {
     json!({
-        "query": { "ids": { "values": ids } },
+        "query": {
+            "bool": {
+                "filter": [
+                    { "ids": { "values": ids } },
+                    { "term": { "tenant_id": tenant_id } },
+                    { "term": { "resource_type": resource_type } }
+                ]
+            }
+        },
         "size": ids.len(),
         "_source": HIT_SOURCE_FIELDS,
     })
@@ -1885,18 +1903,38 @@ mod tests {
 
     #[test]
     fn text_search_body_requests_only_parser_fields() {
-        let body = text_search_body("acme", json!({ "match_all": {} }), 20u32);
+        let body = text_search_body("acme", "Patient", json!({ "match_all": {} }), 20u32);
         assert_eq!(body["_source"], json!(HIT_SOURCE_FIELDS));
         assert_eq!(body["size"], json!(20));
         assert_eq!(body["track_total_hits"], json!(true));
     }
 
     #[test]
+    fn text_search_body_filters_on_tenant_and_resource_type() {
+        let body = text_search_body("acme", "Patient", json!({ "match_all": {} }), 20u32);
+        assert_eq!(
+            body["query"]["bool"]["filter"],
+            json!([
+                { "term": { "tenant_id": "acme" } },
+                { "term": { "resource_type": "Patient" } },
+                { "term": { "is_deleted": false } }
+            ])
+        );
+    }
+
+    #[test]
     fn contained_docs_body_requests_only_parser_fields() {
-        let body = contained_docs_body(&["a", "b"]);
+        let body = contained_docs_body("acme", "Patient", &["a", "b"]);
         assert_eq!(body["_source"], json!(HIT_SOURCE_FIELDS));
         assert_eq!(body["size"], json!(2));
-        assert_eq!(body["query"]["ids"]["values"], json!(["a", "b"]));
+        assert_eq!(
+            body["query"]["bool"]["filter"],
+            json!([
+                { "ids": { "values": ["a", "b"] } },
+                { "term": { "tenant_id": "acme" } },
+                { "term": { "resource_type": "Patient" } }
+            ])
+        );
     }
 
     /// A hit trimmed to `HIT_SOURCE_FIELDS` must parse exactly like the full
