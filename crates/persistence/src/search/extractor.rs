@@ -2116,11 +2116,16 @@ fn json_to_evaluation_result(value: &Value) -> Result<EvaluationResult, Extracti
             if let Some(i) = n.as_i64() {
                 Ok(EvaluationResult::integer(i))
             } else if let Some(f) = n.as_f64() {
-                Ok(EvaluationResult::decimal(Decimal::try_from(f).map_err(
-                    |e| ExtractionError::ConversionError {
+                // From the number's text: `Decimal::try_from(f64)` keeps only about 15 digits.
+                let text = n.to_string();
+                let decimal = text
+                    .parse::<Decimal>()
+                    .or_else(|_| Decimal::from_scientific(&text))
+                    .or_else(|_| Decimal::try_from(f))
+                    .map_err(|e| ExtractionError::ConversionError {
                         message: format!("Invalid decimal: {}", e),
-                    },
-                )?))
+                    })?;
+                Ok(EvaluationResult::decimal(decimal))
             } else {
                 Err(ExtractionError::ConversionError {
                     message: "Invalid number".to_string(),
@@ -2146,6 +2151,12 @@ fn json_to_evaluation_result(value: &Value) -> Result<EvaluationResult, Extracti
     }
 }
 
+/// The `f64` nearest to `d`. Parsing the decimal's text rounds correctly;
+/// `Decimal`'s own conversion can land on a neighbouring `f64`.
+fn decimal_to_f64(d: &Decimal) -> f64 {
+    d.to_string().parse().unwrap_or(0.0)
+}
+
 /// Converts an EvaluationResult back to JSON values for the converter.
 fn evaluation_result_to_json_values(
     result: &EvaluationResult,
@@ -2157,8 +2168,7 @@ fn evaluation_result_to_json_values(
         EvaluationResult::Integer(i, _, _) => Ok(vec![Value::Number((*i).into())]),
         EvaluationResult::Integer64(i, _, _) => Ok(vec![Value::Number((*i).into())]),
         EvaluationResult::Decimal(d, _, _) => {
-            // Convert decimal to JSON number
-            let f: f64 = (*d).try_into().unwrap_or(0.0);
+            let f = decimal_to_f64(d);
             Ok(vec![Value::Number(
                 serde_json::Number::from_f64(f).unwrap_or_else(|| serde_json::Number::from(0)),
             )])
@@ -2170,8 +2180,7 @@ fn evaluation_result_to_json_values(
         EvaluationResult::DateTime(s, _, _) => Ok(vec![Value::String(s.clone())]),
         EvaluationResult::Time(s, _, _) => Ok(vec![Value::String(s.clone())]),
         EvaluationResult::Quantity(value, unit, _, _) => {
-            // Convert Quantity to JSON object
-            let f: f64 = (*value).try_into().unwrap_or(0.0);
+            let f = decimal_to_f64(value);
             Ok(vec![serde_json::json!({
                 "value": f,
                 "unit": unit
@@ -3460,6 +3469,25 @@ mod tests {
             if let IndexValue::Token { code, .. } = &first_id.value {
                 assert_eq!(code, "p1", "_id should be 'p1'");
             }
+        }
+    }
+
+    /// A decimal reaches the index as the same `f64` the resource holds, even
+    /// with 16 or 17 significant digits.
+    #[test]
+    fn decimal_round_trips_to_the_same_f64() {
+        for f in [
+            63.502931800000006,
+            0.30000000000000004,
+            117.54621790330661,
+            105.09263222938701,
+            -5.4,
+            1e-7,
+            70.5,
+        ] {
+            let result = json_to_evaluation_result(&json!(f)).unwrap();
+            let back = evaluation_result_to_json_values(&result).unwrap();
+            assert_eq!(back, vec![json!(f)], "{f:?}");
         }
     }
 
