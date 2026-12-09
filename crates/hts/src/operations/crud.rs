@@ -18,6 +18,7 @@
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod inner {
     use crate::backends::resource_identity::ResourceKind;
+    use crate::import::bundle_parser::AUTHORITY_OWNER;
     use crate::operations::crud_transaction::{self, CrudTransaction, storage_error};
     use axum::{
         Json,
@@ -130,6 +131,24 @@ mod inner {
             .create(resource_type, content)
             .await
             .map_err(storage_error)
+    }
+
+    /// Content an owning package imported changes only through a new package
+    /// version, never through a REST write (#2898). Unranked rows stay writable.
+    async fn refuse_package_content(
+        transaction: &mut dyn CrudTransaction,
+        kind: ResourceKind,
+        id: &str,
+    ) -> Result<(), HtsError> {
+        if transaction.authority_rank(kind, id).await? == Some(AUTHORITY_OWNER) {
+            return Err(HtsError::Conflict(format!(
+                "{}/{id} is package content and cannot be replaced through REST; \
+                 publish the change as a new package version, or under another \
+                 canonical URL or version",
+                kind.resource_type()
+            )));
+        }
+        Ok(())
     }
 
     /// Version metadata belongs to persistence, not to the submitted resource.
@@ -281,6 +300,7 @@ mod inner {
         let mut transaction = crud_transaction::begin(&state, kind, &id).await?;
         let result = async {
             transaction.prepare(kind, &id, Some(&body)).await?;
+            refuse_package_content(&mut *transaction, kind, &id).await?;
             let mut current = transaction
                 .read_including_deleted(resource_type, &id)
                 .await

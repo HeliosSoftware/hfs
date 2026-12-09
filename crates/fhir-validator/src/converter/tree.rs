@@ -49,7 +49,10 @@ pub(super) fn parse_segments(id: &str) -> Result<Vec<Segment>, String> {
                     slice: Some(slice.to_string()),
                 });
             }
-            Some(_) => return Err(format!("malformed slice segment '{part}'")),
+            Some(_) => {
+                let shown: String = part.chars().take(200).collect();
+                return Err(format!("malformed slice segment '{shown}'"));
+            }
             None => segments.push(Segment {
                 name: part.to_string(),
                 slice: None,
