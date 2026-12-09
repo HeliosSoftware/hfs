@@ -240,6 +240,7 @@ AWS_REGION=us-east-1 \
 | `HFS_DEFAULT_FHIR_VERSION` | `R4` (a build without `R4` uses its only enabled version, and refuses to start without this setting if it enables more than one) | FHIR version (R4, R4B, R5, R6) |
 | `HFS_LOG_LEVEL` | `info` | Log level (error, warn, info, debug, trace) |
 | `HFS_UI_ENABLED` | `true` | Serve the web UI at `/ui`. Set `false` for headless deployments; `/ui` then returns `404` + OperationOutcome. Has no effect on a binary built without the `ui` feature. |
+| `HFS_UI_FRAME_ANCESTORS` | *(unset)* | Origins allowed to show the web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. |
 | `HFS_DASHBOARD_RECONCILE_SECS` | `30` | Seconds between Home dashboard reconcile passes against storage (CLI `--dashboard-reconcile-interval-secs`). Whole seconds, must be `> 0`; `0` or a non-numeric value is a startup error. A tenant's full recount is additionally spaced to at most every max(interval, 10 × its last recount duration); also how soon a failed background seed is retried. |
 | `HFS_DASHBOARD_REFRESH_SECS` | `5` | Seconds between refreshes of a Home dashboard whose figures are moving (approximate, or an import running) (CLI `--dashboard-refresh-secs`). Re-reads in-memory counters only, never storage. Whole seconds, must be `> 0` and `<=` `HFS_DASHBOARD_IDLE_REFRESH_SECS`; otherwise a startup error. |
 | `HFS_DASHBOARD_IDLE_REFRESH_SECS` | `10` | Seconds between watch ticks of a Home dashboard whose figures are settled (exact, no import running), so an open tab notices an import starting (CLI `--dashboard-idle-refresh-secs`). Whole seconds, must be `> 0` and `>=` `HFS_DASHBOARD_REFRESH_SECS`; otherwise a startup error. |
@@ -255,7 +256,7 @@ removes trailing slashes at startup. HFS does not derive this value from
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_MAX_BODY_SIZE` | `134217728` | Max request body size (bytes; applies to the decompressed body for compressed requests). The 128 MiB default covers the largest per-patient Synthea Bundle (#1662); a batch or transaction body is parsed whole in memory, so lower it on small hosts. A bundle that size takes minutes to process (the largest, 27,056 entries, took about 2 minutes on a release build with SQLite), and `HFS_REQUEST_TIMEOUT` can answer 408 before it finishes: raise that too when posting large bundles. |
-| `HFS_REQUEST_TIMEOUT` | `30` | Request timeout (seconds) |
+| `HFS_REQUEST_TIMEOUT` | `30` | Request timeout (seconds). A streamed `$sql-run` (ViewDefinition subject) body is also ended when the client takes nothing of it for this long. A client that reads steadily but slowly is ended as well, because the limit is on how long the server waits to hand over the next part of the body: measured on loopback at the default, a reader at 30 kB/s was ended and one at 60 kB/s was not. Raise this value for slow consumers |
 | `HFS_DEFAULT_PAGE_SIZE` | `20` | Default search result page size |
 | `HFS_MAX_PAGE_SIZE` | `1000` | Maximum search result page size |
 | `HFS_EVERYTHING_MAX_UNPAGED` | `10000` | Ceiling on `match` entries for an unpaged `Patient/$everything`; when reached the response is paged and carries a `next` link. |
@@ -273,7 +274,7 @@ compressed when the client sends `Accept-Encoding`.
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_ENABLE_CORS` | `true` | Enable CORS |
-| `HFS_CORS_ORIGINS` | `*` | Allowed origins |
+| `HFS_CORS_ORIGINS` | `*` | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
 | `HFS_CORS_METHODS` | `GET,POST,PUT,PATCH,DELETE,OPTIONS` | Allowed methods |
 | `HFS_CORS_HEADERS` | `Content-Type,Authorization,Accept,…` | Allowed headers |
 
@@ -285,13 +286,14 @@ compressed when the client sends `Accept-Encoding`.
 | `HFS_TENANT_ROUTING_MODE` | `header_only` | Tenant routing: `header_only`, `url_path`, or `both` |
 | `HFS_TENANT_STRICT_VALIDATION` | `false` | Error if URL and header tenant disagree |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim carrying the tenant id when authentication is enabled (see [crates/auth/README.md](crates/auth/README.md#tenant-resolution)) |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt (see [crates/auth/README.md](crates/auth/README.md#requiring-the-tenant-claim)) |
 | `HFS_SEARCH_PARAM_CACHE_MAX_TENANTS` | `1024` | How many per-tenant SearchParameter registries stay cached at once; the oldest insertion is evicted past it and rebuilt on its next access. Every distinct tenant id a request names costs one base-registry clone until the hourly refresh, so set it to at least the number of active tenants, and set `HFS_TENANT_REQUIRE_PROVISIONED=true` so unknown ids never reach the cache |
 
 **Terminology**
 
 | Variable | Default | Description |
 |---|---|---|
-| `HFS_TERMINOLOGY_SERVER` | *(none)* | HTS base URL for `:in`/`:not-in` search and FHIRPath terminology functions (`memberOf`, `subsumes`) |
+| `HFS_TERMINOLOGY_SERVER` | *(none)* | HTS base URL for the `:in` and token `:below`/`:above` search modifiers (`:not-in` is not implemented) and FHIRPath terminology functions (`memberOf`, `subsumes`) |
 
 **Elasticsearch**
 
@@ -328,6 +330,7 @@ compressed when the client sends `Accept-Encoding`.
 | `HFS_PG_SSL_ROOT_CERT` | *(platform trust store)* | Trusted roots for `verify-ca` / `verify-full` (and `require`): a PEM file, or `system` for the platform store (only with `verify-full`). `?sslrootcert=` on the URL wins. For managed databases (Amazon RDS, Azure) point it at the provider's CA bundle. |
 | `HFS_PG_SSL_CERT` | *(none)* | Client certificate (PEM) for `cert` authentication, with `HFS_PG_SSL_KEY`. `?sslcert=` on the URL wins. |
 | `HFS_PG_SSL_KEY` | *(none)* | Private key (PEM) of `HFS_PG_SSL_CERT`. `?sslkey=` on the URL wins. |
+| `HFS_PG_CHANNEL_BINDING` | `prefer` | The minimum SCRAM `channel_binding` for every PostgreSQL connection `hfs` opens: `disable`, `prefer` or `require`, as in libpq. `?channel_binding=` on `HFS_DATABASE_URL` (or `HFS_AUDIT_DATABASE_URL`) is honoured too, and the stronger of the two wins (a weaker value here is logged and ignored). An unknown value refuses to start. `prefer` binds the password exchange to the TLS session when the server offers it; `require` refuses any connection that was not authenticated with SCRAM-SHA-256-PLUS over TLS, so `sslmode=require` resists a man-in-the-middle even without a root certificate. `require` needs a server that authenticates this user with a SCRAM password (`scram-sha-256` in `pg_hba.conf`; `trust`, `cert` and MD5 passwords fail, with an error that says so), a server certificate signed with RSA or ECDSA (not Ed25519), and no connection pooler that authenticates on the server's behalf without channel binding. `require` with `sslmode=disable` refuses to start. Startup logs the mode with the encryption status. |
 | `HFS_PG_MAX_CONNECTIONS` | `cores * 4`, 16 to 64 | Connection pool size. Without this variable (or with a value that does not parse) the pool is also limited at startup to half of the server's `max_connections`, shared with the other pools `hfs` opens against the same host and port, such as the `HFS_AUDIT_BACKEND=database` pool: on a stock server (`max_connections = 100`) the two get at most 25 each. A value you set is used as given, with a warning in the log when the pools add up to more than the server's limit. Raise it when PostgreSQL shares the machine with `hfs` and writes wait on the WAL flush; on a database with its own cores a larger pool did not raise throughput (#2216). |
 | `HFS_PG_CONNECT_TIMEOUT_SECS` | `5` | How long establishing a connection may take before failing (s), covering DNS, TCP, TLS and authentication. Raise it for a server that is slow to answer a fresh connection. |
 | `HFS_PG_STATEMENT_TIMEOUT_MS` | `30000` | Server-side `statement_timeout` applied to every pooled connection. Raise it for migrations or other long-running maintenance work. |
@@ -375,7 +378,7 @@ and server selection timeout, the first source that sets a value wins:
 `appName` and `maxIdleTimeMS` have no variable: the URI value is used, otherwise
 the default (`helios-persistence` and 60 s).
 
-- A numeric variable that does not parse is treated as unset, so the URI value (or the default) applies.
+- A blank variable is treated as unset, so the URI value (or the default) applies. A value that is set but is not a non-negative integer fails startup with the variable's name and value.
 - `waitQueueTimeoutMS` is read from the URI but has no effect: the MongoDB Rust driver has no timeout for waiting on a pooled connection, so that wait is bounded only by server selection and the request timeout. Use the pool metrics below to see it.
 - **Behavior change:** earlier versions overwrote these URI options. A URI with `?maxPoolSize=200` now gets a pool of 200 (it used to get 10), and `?maxPoolSize=5` now gets 5.
 - At startup HFS logs a warning when the pool leaves fewer than 4 connections beyond the 8 concurrent bulk writers, which is the case with the default pool of 10.
@@ -393,7 +396,7 @@ the default (`helios-persistence` and 60 s).
 | `HFS_S3_PREFIX` | *(none)* | Optional key prefix prepended to all S3 object keys |
 | `HFS_S3_ENDPOINT` | *(AWS)* | S3-compatible endpoint URL (e.g. MinIO `http://localhost:9000`) |
 | `HFS_S3_FORCE_PATH_STYLE` | `false` | Path-style addressing (required by MinIO and most S3-compatible providers) |
-| `HFS_S3_ALLOW_HTTP` | `true` | Allow insecure `http://` endpoint URLs (only relevant when `HFS_S3_ENDPOINT` is set) |
+| `HFS_S3_ALLOW_HTTP` | `true` | Allow insecure `http://` endpoint URLs (only relevant when `HFS_S3_ENDPOINT` is set). Like the other on/off `HFS_S3_*` and `HFS_*_S3_FORCE_PATH_STYLE` settings it accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; any other value fails startup |
 | `HFS_S3_VALIDATE_BUCKETS` | `true` | Validate bucket access on startup |
 | `HFS_BULK_SUBMIT_S3_INGEST_CONCURRENCY` | `64` | `$bulk-submit` entries one batch writes at once on S3 (when no per-entry error cap is set and no two entries of the batch share an id). Each entry is a few round trips, so throughput scales with it until the store saturates: 71,704 resources against single-node MinIO took 87–91 s at the former default `8` and 36–40 s at `64`. Raise it further against AWS S3, where every round trip costs 20–50 ms. |
 | `HFS_S3_KEYSPACE_LAYOUT` | `v1` | `v1` (flat) or `v2` (sharded by id hash, no `history/system/`): the layout **new, empty tenants** get; fixed per tenant by a marker object once chosen (see S3 keyspace layout) |
@@ -414,6 +417,9 @@ for the full `HFS_EXPORT_*` table.
 | `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` | `1000000` | MongoDB and S3 only: maximum rows materialized per SQL Query dependency (a `depends-on` ViewDefinition or SQL View). There each dependency is materialized before the query's `WHERE` runs; one that produces more fails the request with a `422` naming it (narrow the view with its own `where`, or raise this limit). Not used on SQLite and PostgreSQL, which run the query inside the primary database and materialize nothing |
 | `HFS_SOF_SQLQUERY_MAX_VDS` | `16` | Maximum nodes in a SQL Query's resolved dependency graph: every ViewDefinition and SQL View reached, not just the direct `depends-on` entries |
 | `HFS_SOF_SQLQUERY_TIMEOUT_SECS` | `30` | Timeout, seconds, for a SQL Query. On SQLite and PostgreSQL the query is one statement in the primary database and this bounds it (on PostgreSQL as `SET LOCAL statement_timeout`, so `HFS_PG_STATEMENT_TIMEOUT_MS` does not cut it short). On MongoDB and S3 it bounds each step: the query's own SQL, each SQL View's, and the materialization of each ViewDefinition it depends on; a `$sql-export` job there bounds each statement but not the read of a dependency as a whole. Exceeding it answers `504` with code `timeout` |
+| `HFS_SOF_MATERIALIZED_VIEWS` | `true` | PostgreSQL only. Keep a stored copy ("materialized view") of every stored ViewDefinition's rows, which a SQL Query (`$sql-run`, `$sql-export`) reads in place of compiling the view over the JSON documents. Triggers on `resources` keep each copy current inside the writing transaction, so a query never sees a copy that is behind; a `$bulk-submit` load skips that and the copies of the loaded types are rebuilt once the load has been quiet for 10 seconds (queries compile those views live until then). `false` removes the triggers and tables at startup. |
+| `HFS_SOF_MATERIALIZED_VIEWS_INTERVAL_SECS` | `5` | PostgreSQL only. Seconds between passes that build the copy of a new or changed ViewDefinition, rebuild after a bulk load, retry a failed copy and drop the copy of a deleted one. Writing a ViewDefinition starts a pass at once, whatever the interval. |
+| `HFS_SOF_MATERIALIZED_VIEWS_WAIT_SECS` | `15` | PostgreSQL only. How many seconds after a ViewDefinition was written a SQL Query that reads it waits for its copy instead of compiling the view at once, so a query sent right after the `POST` or `PUT` reads the finished copy. A query that comes later, or whose copy is not built by then, compiles the view. `0` never waits; at most half of `HFS_REQUEST_TIMEOUT` is used. |
 | `HFS_EXPORT_SINK` | `fs` | Output sink for finished shards: `fs` (local filesystem) or `s3`. Any other value fails startup; `s3` fails startup on a build without the `s3` feature. Not checked when `HFS_SOF_ENABLED=false` |
 | `HFS_EXPORT_DIR` | `./exports` | Root directory for the `fs` export sink |
 | `HFS_EXPORT_S3_BUCKET` | *(none)* | S3 bucket for the `s3` sink; required when `HFS_EXPORT_SINK=s3` |
@@ -431,14 +437,14 @@ JWT/bearer auth (`HFS_AUTH_*`, e.g. `HFS_AUTH_ENABLED`, `HFS_AUTH_JWKS_URL`, `HF
 
 | Variable | Default | Description |
 |---|---|---|
-| `HFS_AUDIT_BACKEND` | `none` | [Audit backend](crates/audit/README.md#audit-sinks): `none`, `file`, `database`, or `cloudwatch` |
+| `HFS_AUDIT_BACKEND` | `none` | [Audit backend](crates/audit/README.md#audit-sinks): `none`, `file`, `database`, or `cloudwatch`. Any other value fails startup rather than leaving audit logging off |
 | `HFS_AUDIT_FILE_PATH` | *(none)* | Required when `HFS_AUDIT_BACKEND=file`; NDJSON file path for persisted `AuditEvent` logs |
 | `HFS_AUDIT_DATABASE_URL` | *(none)* | Optional dedicated audit database URL/path (SQLite/PostgreSQL/MongoDB families) |
 | `HFS_AUDIT_MONGODB_DATABASE` | *(none)* | Optional dedicated MongoDB database name for audit events |
 | `HFS_AUDIT_S3_BUCKET` | *(none)* | Optional dedicated S3 bucket for audit events |
 | `HFS_AUDIT_S3_PREFIX` | *(none)* | Optional dedicated S3 prefix for audit events |
 | `HFS_AUDIT_S3_REGION` | *(none)* | Optional dedicated S3 region for audit events |
-| `HFS_AUDIT_S3_VALIDATE_BUCKETS` | *(none)* | Optional dedicated S3 bucket validation toggle for audit events |
+| `HFS_AUDIT_S3_VALIDATE_BUCKETS` | *(none)* | Optional dedicated S3 bucket validation toggle for audit events (on/off; any other value fails startup) |
 | `HFS_AUDIT_SOURCE_OBSERVER` | `Device/hfs` | Sets `AuditEvent.source.observer` |
 | `HFS_AUDIT_EXCLUDE_PATHS` | *(none)* | Comma-separated paths to exclude from audit middleware |
 | `HFS_AUDIT_QUEUE_CAPACITY` | `10000` | Audit write-queue capacity |
@@ -448,7 +454,7 @@ JWT/bearer auth (`HFS_AUTH_*`, e.g. `HFS_AUTH_ENABLED`, `HFS_AUTH_JWKS_URL`, `HF
 | `HFS_AUDIT_CLOUDWATCH_LOG_GROUP` | *(none)* | Required when `HFS_AUDIT_BACKEND=cloudwatch`; CloudWatch Logs log group name |
 | `HFS_AUDIT_CLOUDWATCH_LOG_STREAM` | `hfs-audit` | CloudWatch Logs log stream name |
 | `HFS_AUDIT_CLOUDWATCH_REGION` | *(AWS chain)* | AWS region override for CloudWatch Logs |
-| `HFS_SUBSCRIPTIONS_ENABLED` | `false` | Enable the subscription engine when HFS is built with the `subscriptions` feature |
+| `HFS_SUBSCRIPTIONS_ENABLED` | `false` | Enable the subscription engine when HFS is built with the `subscriptions` feature. The on/off `HFS_SUBSCRIPTION*` settings accept `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; any other value, like a numeric `HFS_SUBSCRIPTION*`, `HFS_AUDIT_*` or `HFS_COMPOSITE_SYNC_MODE` value that does not parse, fails startup with the variable's name and value |
 | `HFS_SUBSCRIPTION_MESSAGING_ENABLED` | `false` | Enable the FHIR Messaging subscription channel |
 | `HFS_SUBSCRIPTION_MESSAGE_SOURCE_ENDPOINT` | `HFS_BASE_URL` | Source endpoint URL used in outbound FHIR message headers |
 | `HFS_SUBSCRIPTION_ALLOW_PRIVATE_ENDPOINTS` | `false` | Allow rest-hook and FHIR Messaging deliveries to endpoints that are, or resolve to, private or loopback addresses; intended for local development and CI only. Redirects are never followed |
@@ -457,6 +463,8 @@ JWT/bearer auth (`HFS_AUTH_*`, e.g. `HFS_AUTH_ENABLED`, `HFS_AUTH_JWKS_URL`, `HF
 | `HFS_SUBSCRIPTION_REHYDRATE` | `true` | Reload stored `Subscription`/`SubscriptionTopic` resources into the engine at startup, so subscriptions keep delivering across a restart |
 | `HFS_SUBSCRIPTION_REHYDRATE_HANDSHAKE` | `true` | Re-run the activation handshake for stored `requested` subscriptions during rehydration |
 | `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` | `100` | Events remembered per subscription for `GET Subscription/{id}/$events` (in memory, lost on restart); `0` disables the history |
+| `HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS` | `256` | WebSocket connections that may be waiting to send their bind message at once; an upgrade past the limit is refused with `503` and `Retry-After` |
+| `HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT` | `1000` | Subscriptions one tenant may have registered with the engine at once; a create past the limit is refused with `422` |
 | `HFS_BULK_EXPORT_ENABLED` | `true` | Enable the [Bulk Data Export](crates/rest/README.md#bulk-data-export) `$export` operation; when `false`, all `$export` endpoints return `501` |
 | `HFS_BULK_EXPORT_OUTPUT_BACKEND` | `local-fs` | Bulk export output store: `local-fs` or `s3`. See the [rest crate README](crates/rest/README.md#bulk-data-export) for the full `HFS_BULK_EXPORT_*` table |
 | `HFS_BULK_SUBMIT_ENABLED` | `true` | Enable the [Bulk Data Submit](crates/rest/README.md#bulk-data-submit) `$bulk-submit` operation (HFS as Data Consumer — fetches a provider manifest and ingests it); when `false`, all `$bulk-submit` endpoints return `501`. Available on `sqlite`, `postgres` and `mongodb` (+ `-elasticsearch` composites) |
@@ -689,6 +697,7 @@ We welcome contributors and feedback at every level — from opening issues to j
 - **📋 GitHub Discussions:** [github.com/HeliosSoftware/hfs/discussions](https://github.com/HeliosSoftware/hfs/discussions)
 - **🐛 Issues:** [github.com/HeliosSoftware/hfs/issues](https://github.com/HeliosSoftware/hfs/issues)
 - **🗓️ Weekly Developer Meeting:** Open to all. We review roadmap progress, discuss design decisions, and plan upcoming work. Details and updates are posted to [this GitHub Discussion](https://github.com/HeliosSoftware/hfs/discussions/40).
+- **💬 Slack:** Have a question, an idea, or want to follow along with development? Join the **#hfs** channel on the Helios Software Slack to talk with the HFS team and other users. Release notes are posted there too. [![Join us on Slack](https://img.shields.io/badge/Slack-Join%20%23hfs-4A154B?logo=slack&logoColor=white)](https://heliossoftware.com/slack)
 - **💼 LinkedIn Group:** [linkedin.com/groups/8618077](https://www.linkedin.com/groups/8618077/) — Over 2,500 members
 - **🌐 Website:** [heliossoftware.com](https://heliossoftware.com)
 

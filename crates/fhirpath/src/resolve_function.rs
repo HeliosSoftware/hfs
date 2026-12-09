@@ -26,7 +26,7 @@
 //! A reference of any other shape (a non-FHIR URL, most canonical URLs) is
 //! never matched by type and id and produces [`EvaluationResult::Empty`].
 
-use crate::evaluator::EvaluationContext;
+use crate::evaluator::{EvaluationContext, RecordIdentity};
 use helios_fhirpath_support::{
     EvaluationError, EvaluationResult, IntoEvaluationResult, TypeInfoResult,
 };
@@ -44,7 +44,7 @@ pub fn resolve_function(
     // Build the candidate pool once and reuse it for every reference being resolved.
     let candidates = build_candidate_pool(context);
     let scope = Scope {
-        root: context.resolution_root.as_ref(),
+        root: context.resolution_root(),
         local_base: context.local_base_url.as_deref(),
     };
 
@@ -95,9 +95,6 @@ struct Candidate<'a> {
     full_url: Option<&'a str>,
     value: EvaluationResult,
 }
-
-/// The `(resourceType, id)` of a top-level record.
-type RecordIdentity = (Option<String>, Option<String>);
 
 /// Flattens the context resources and their `contained` children into a pool of
 /// candidates that can be matched against a reference.

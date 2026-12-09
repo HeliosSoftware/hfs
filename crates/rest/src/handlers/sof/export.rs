@@ -35,7 +35,10 @@
 //! `400 Bad Request` if the header is missing.
 //!
 //! A tenant may have at most `HFS_EXPORT_MAX_JOBS_PER_TENANT` jobs queued or
-//! running; one more is `429 Too Many Requests` with `Retry-After`.
+//! running; one more is `429 Too Many Requests` with `Retry-After`. Requests
+//! without an authenticated principal name their own tenant, so together they
+//! may also have at most `HFS_EXPORT_MAX_JOBS_ANONYMOUS` jobs queued or running
+//! across all tenants, refused the same way.
 //!
 //! A request over any of these fixed limits is a `400 Bad Request` that names
 //! the limit, returned before the work it bounds: 64 `subject` entries, 1000
@@ -250,6 +253,7 @@ where
     // `Accept`, restricts the export to resources stored under that version.
     inputs.fhir_version =
         get_content_type_fhir_version(&headers).or_else(|| get_accept_fhir_version(&headers));
+    inputs.resolve_grant = super::authz::resolve_grant(principal.as_ref());
 
     let work = extract_subjects_from_body(&state, &tenant, principal.as_ref(), &body).await?;
     if work.is_empty() {
@@ -275,7 +279,28 @@ where
     let owner = state
         .export_controller()
         .and_then(|c| c.owner_subject(tenant.tenant_id(), job_id));
-    crate::handlers::bulk_export::owns_job(principal, owner.as_deref())
+    crate::handlers::bulk_export::owns_job(principal, owner.as_deref(), None)
+}
+
+/// Refuses a caller whose token does not cover the resource types job
+/// `job_id` read, as the kick-off would refuse it. Checked on the routes that
+/// serve the job's output, after [`may_access_job`].
+fn check_job_output_scopes<S>(
+    state: &AppState<S>,
+    tenant: &TenantExtractor,
+    job_id: &str,
+    principal: Option<&Principal>,
+) -> Result<(), RestError>
+where
+    S: ResourceStorage + Send + Sync + 'static,
+{
+    if principal.is_none() {
+        return Ok(());
+    }
+    let read_types = state
+        .export_controller()
+        .and_then(|c| c.read_types(tenant.tenant_id(), job_id));
+    super::authz::check_job_output_scopes(principal, read_types.as_deref())
 }
 
 /// The `404` a job the caller may not see answers with, the same as an
@@ -345,7 +370,8 @@ where
             tenant.context(),
             principal,
             "$sql-export",
-            body,
+            super::authz::AuditedSubject::inline(body),
+            &[],
             super::authz::view_resource_type(body),
         )
         .await?;
@@ -443,7 +469,8 @@ where
                     tenant.context(),
                     principal,
                     "$sql-export",
-                    &subject.resource,
+                    super::authz::AuditedSubject::from(&subject),
+                    &[],
                     super::authz::view_resource_type(&subject.resource),
                 )
                 .await?;
@@ -459,7 +486,7 @@ where
                         tenant,
                         principal,
                         Some(output_name),
-                        &subject.resource,
+                        &subject,
                         bindings.as_ref(),
                         &table_sources,
                     )
@@ -502,13 +529,14 @@ async fn prepare_named_sqlquery<S>(
     tenant: &TenantExtractor,
     principal: Option<&Principal>,
     name_hint: Option<String>,
-    library_json: &Value,
+    subject: &super::subject::ResolvedSubject,
     supplied_params: Option<&Value>,
     table_sources: &[Value],
 ) -> Result<NamedSqlQuery, RestError>
 where
     S: ResourceStorage + SearchProvider + Send + Sync + 'static,
 {
+    let library_json = &subject.resource;
     // A backend that speaks SQL runs the Library's SQL itself, so the SQL is
     // read (and parsed) in that database's dialect.
     let native_sql = state.sof_runner().and_then(|r| r.native_sql_dialect());
@@ -547,7 +575,8 @@ where
         tenant.context(),
         principal,
         "$sql-export",
-        library_json,
+        super::authz::AuditedSubject::from(subject),
+        &plan.dependencies,
         super::authz::plan_resource_types(&plan),
     )
     .await?;
@@ -765,6 +794,7 @@ where
         group: inputs.group.clone(),
         fhir_version: inputs.fhir_version,
         local_base_url: Some(state.public_base_url_for_request(tenant)),
+        resolve_grant: inputs.resolve_grant.clone(),
     };
 
     let task = ExportTask {
@@ -779,7 +809,7 @@ where
 
     let job_id = match controller.submit(task) {
         Ok(job_id) => job_id,
-        Err(e @ SubmitError::TenantJobLimit { .. }) => {
+        Err(e @ (SubmitError::TenantJobLimit { .. } | SubmitError::AnonymousJobLimit { .. })) => {
             return Err(RestError::TooManyRequests {
                 message: e.to_string(),
                 retry_after_secs: Some(JOB_LIMIT_RETRY_AFTER_SECS),
@@ -1059,6 +1089,7 @@ where
     if !may_access_job(&state, &tenant, &job_id, principal.as_ref()) {
         return Ok(job_not_found(&job_id));
     }
+    check_job_output_scopes(&state, &tenant, &job_id, principal.as_ref())?;
 
     match controller.get_status(tenant.tenant_id(), &job_id) {
         // Unknown, cancelled, or still running → no result available. The
@@ -1256,6 +1287,7 @@ where
     if !may_access_job(&state, &tenant, &job_id, principal.as_ref()) {
         return Ok(job_not_found(&job_id));
     }
+    check_job_output_scopes(&state, &tenant, &job_id, principal.as_ref())?;
 
     match controller.read_shard(tenant.tenant_id(), &job_id, &filename) {
         None => Ok((
@@ -1317,6 +1349,9 @@ struct ExportInputs {
     client_tracking_id: Option<String>,
     /// The FHIR version the request named, if any (#2254).
     fhir_version: Option<helios_fhir::FhirVersion>,
+    /// The resource types the job may read through `resolve()`; `None`
+    /// without a principal.
+    resolve_grant: Option<helios_persistence::core::sof_runner::ResolveGrant>,
 }
 
 /// Parses the raw query string into [`ExportQueryParams`], rejecting any
@@ -1476,6 +1511,7 @@ fn merge_export_inputs(
         group,
         client_tracking_id,
         fhir_version: None,
+        resolve_grant: None,
     })
 }
 

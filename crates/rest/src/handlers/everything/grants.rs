@@ -84,6 +84,28 @@ pub(crate) fn member_types(version: FhirVersion) -> impl Iterator<Item = &'stati
         })
 }
 
+/// The supporting resource types of `version` (the ones that are not
+/// Patient-compartment members) that `grants` does not let the walk read, in
+/// table order.
+///
+/// Decided from the scopes alone, never from which references the walked
+/// resources hold, so reporting it does not tell a token whether a resource
+/// of a type it may not read is referenced.
+pub(crate) fn omitted_supporting_types(version: FhirVersion, grants: &TypeGrants) -> Vec<String> {
+    if grants.principal.is_none() {
+        return Vec::new();
+    }
+    crate::fhir_types::get_resource_type_names_for_version(version)
+        .iter()
+        .copied()
+        .filter(|t| {
+            helios_fhir::get_compartment_params(version, "Patient", t).is_empty()
+                && !grants.permits_supporting(t)
+        })
+        .map(String::from)
+        .collect()
+}
+
 /// Narrows the member types the walk visits to the ones `grants` permits.
 ///
 /// An explicit `_type` naming a member type the token may not search is
@@ -195,6 +217,34 @@ mod tests {
                 .walking(Some("p2"))
                 .permits_member("Observation")
         );
+    }
+
+    #[test]
+    fn omitted_supporting_types_follow_the_read_grants_alone() {
+        assert!(omitted_supporting_types(FhirVersion::R4, &TypeGrants::all()).is_empty());
+        for scopes in ["system/*.rs", "user/*.rs"] {
+            let p = principal(scopes);
+            let grants = TypeGrants::for_principal(Some(&p));
+            assert!(
+                omitted_supporting_types(FhirVersion::R4, &grants).is_empty(),
+                "{scopes}"
+            );
+        }
+
+        let p = principal("user/Patient.rs user/Observation.rs user/Practitioner.r");
+        let grants = TypeGrants::for_principal(Some(&p));
+        let omitted = omitted_supporting_types(FhirVersion::R4, &grants);
+        assert!(omitted.contains(&"Organization".to_string()), "{omitted:?}");
+        assert!(omitted.contains(&"Medication".to_string()), "{omitted:?}");
+        assert!(
+            !omitted.contains(&"Practitioner".to_string()),
+            "{omitted:?}"
+        );
+        // Compartment members are the walk's matches, which
+        // narrow_member_types reports.
+        assert!(!omitted.contains(&"Patient".to_string()), "{omitted:?}");
+        assert!(!omitted.contains(&"Condition".to_string()), "{omitted:?}");
+        assert!(!omitted.contains(&"Observation".to_string()), "{omitted:?}");
     }
 
     #[test]

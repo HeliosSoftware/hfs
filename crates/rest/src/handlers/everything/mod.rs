@@ -151,6 +151,7 @@ where
     // Before the fingerprint: a cursor minted under other grants walks other
     // segments and must not resume this walk.
     let omitted_members = grants::narrow_member_types(&mut params, fhir_version, &grants)?;
+    let omitted_supporting = grants::omitted_supporting_types(fhir_version, &grants);
     let fp_input =
         params.fingerprint_input(patient_id.as_deref(), tenant.tenant_id(), fhir_version);
     let resume = match &params.cursor {
@@ -245,7 +246,7 @@ where
     }
     let omitted: std::collections::BTreeSet<&str> = omitted_members
         .iter()
-        .chain(out.omitted_supporting_types.iter())
+        .chain(omitted_supporting.iter())
         .map(String::as_str)
         .collect();
     if !omitted.is_empty() {

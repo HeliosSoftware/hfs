@@ -183,6 +183,7 @@ fn cases() -> Vec<Case> {
             limit: Some(50),
             fhir_version: None,
             local_base_url: None,
+            resolve_grant: None,
         },
         paged: false,
     });

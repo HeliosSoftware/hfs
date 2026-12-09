@@ -404,10 +404,7 @@ impl SqliteBackend {
             ))
             .build(manager)
             .map_err(|e| {
-                crate::error::StorageError::Backend(BackendError::ConnectionFailed {
-                    backend_name: "sqlite".to_string(),
-                    message: e.to_string(),
-                })
+                crate::error::StorageError::Backend(crate::error::connection_failed("sqlite", &e))
             })?;
 
         // Initialize the per-tenant search parameter registries. The loader
@@ -676,6 +673,27 @@ impl SqliteBackend {
         })?
     }
 
+    /// Runs a point read: on a blocking thread through [`Self::run_blocking`],
+    /// except on the in-memory database, where it stays on the calling thread.
+    ///
+    /// The in-memory database is opened with a shared cache, which locks per
+    /// table and answers a conflicting statement at once with
+    /// `SQLITE_LOCKED_SHAREDCACHE`; `busy_timeout` does not apply to that code.
+    /// Awaiting a blocking task between a request's read and its write lets
+    /// another task's read start and overlap that write, which then fails, so
+    /// these reads do not yield there (#3129).
+    pub(crate) async fn run_read<T, F>(&self, f: F) -> StorageResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+    {
+        if self.is_memory {
+            let conn = self.get_connection()?;
+            return f(&conn);
+        }
+        self.run_blocking(f).await
+    }
+
     /// The per-tenant registry container (shared with a co-located ES backend).
     pub fn tenant_registries(&self) -> &Arc<TenantSearchRegistries> {
         &self.registries
@@ -821,10 +839,7 @@ impl Backend for SqliteBackend {
         // than an `Internal` (500) so a down backend reads as "try again", and
         // so the readiness probe classifies it correctly.
         conn.query_row("SELECT 1", [], |_| Ok(()))
-            .map_err(|e| BackendError::Unavailable {
-                backend_name: "sqlite".to_string(),
-                message: format!("Health check failed: {}", e),
-            })?;
+            .map_err(|e| crate::error::health_check_unavailable("sqlite", &e))?;
         Ok(())
     }
 
@@ -1137,6 +1152,37 @@ mod tests {
         // Never a tenant-isolation topology beyond shared-schema (#369).
         assert!(!backend.supports(BackendCapability::SchemaPerTenant));
         assert!(!backend.supports(BackendCapability::DatabasePerTenant));
+    }
+
+    /// A pool that cannot open its first connection fails with the fixed
+    /// client text; the r2d2 error, which names the database file, is logged.
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_pool_build_failure_leaves_the_path_to_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-such-directory").join("secret.db");
+        let config = SqliteBackendConfig {
+            connection_timeout_ms: 500,
+            ..Default::default()
+        };
+
+        let Err(err) = SqliteBackend::with_config(&path, config) else {
+            panic!("a database in a missing directory must not open");
+        };
+        match err {
+            crate::error::StorageError::Backend(BackendError::ConnectionFailed {
+                backend_name,
+                message,
+            }) => {
+                assert_eq!(backend_name, "sqlite");
+                assert_eq!(
+                    message,
+                    "the database could not be reached; retry the request"
+                );
+            }
+            other => panic!("expected ConnectionFailed, got {other:?}"),
+        }
+        assert!(logs_contain("backend connection could not be obtained"));
     }
 
     #[tokio::test]
