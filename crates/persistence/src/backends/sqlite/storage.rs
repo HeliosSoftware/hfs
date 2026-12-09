@@ -36,7 +36,7 @@ use crate::types::SearchQuery;
 use crate::types::{CursorValue, Page, PageCursor, PageInfo, StoredResource, merge_update_meta};
 
 use super::SqliteBackend;
-use super::bulk_submit::retry_bookkeeping_on_busy_async;
+use super::bulk_submit::{retry_bookkeeping_on_busy_async, retry_bookkeeping_read_on_busy_async};
 use super::search::writer::{SqlValue, SqliteSearchIndexWriter};
 use super::search_impl::invalid_cursor;
 
@@ -1301,10 +1301,10 @@ impl ResourceStorage for SqliteBackend {
         // Cross-tenant admin aggregate (see trait docs): no tenant filter. It
         // scans every tenant's rows, so both the pool acquire and the query run
         // on a blocking thread, as `count_all_types` does (#959, #1827). A
-        // caller that stops waiting does not stop the scan: see
-        // `run_blocking`'s "not cancellable" caveat. A shared-cache lock
-        // conflict is retried, see `TENANT_ADMIN_LOCK_RETRY_BUDGET`.
-        retry_bookkeeping_on_busy_async(
+        // caller that stops waiting stops the scan, see `run_blocking`. A
+        // shared-cache lock conflict is retried, see
+        // `TENANT_ADMIN_LOCK_RETRY_BUDGET`.
+        retry_bookkeeping_read_on_busy_async(
             self,
             "count_by_tenant",
             TENANT_ADMIN_LOCK_RETRY_BUDGET,
@@ -1387,7 +1387,7 @@ impl ResourceStorage for SqliteBackend {
         // runtime free for everything else meanwhile (#1827). Errors are
         // classified so a shared-cache lock conflict reaches the retry, see
         // `TENANT_ADMIN_LOCK_RETRY_BUDGET`.
-        retry_bookkeeping_on_busy_async(
+        retry_bookkeeping_read_on_busy_async(
             self,
             "list_tenants",
             TENANT_ADMIN_LOCK_RETRY_BUDGET,
@@ -9411,14 +9411,135 @@ mod tests {
         assert_eq!(types, vec!["Patient".to_string()]);
     }
 
-    /// #1827: what a caller that stops waiting does NOT get. Once
-    /// `run_blocking`'s closure has started, dropping the future (a timeout,
-    /// an aborted request) leaves the closure running and its pooled
-    /// connection checked out until the closure itself returns. Exercised on
-    /// the helper directly because `count_by_tenant` and `list_tenants` both go
-    /// through it.
+    /// Counts to `rows` in one statement: a stand-in for a scan long enough to
+    /// be interrupted.
+    fn count_to(conn: &rusqlite::Connection, rows: u64) -> rusqlite::Result<i64> {
+        conn.query_row(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT ?1) \
+             SELECT COUNT(*) FROM c",
+            params![rows as i64],
+            |row| row.get(0),
+        )
+    }
+
+    /// #3131: dropping the future interrupts the statement in progress, and
+    /// the connection goes back to the pool without the handler that stopped
+    /// it.
     #[tokio::test(flavor = "current_thread")]
-    async fn abandoned_run_blocking_keeps_its_connection_until_the_closure_ends() {
+    async fn abandoned_run_blocking_interrupts_its_statement() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let pool = backend.pool();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::channel();
+        let work = backend.run_blocking(move |conn| {
+            started_tx.send(()).unwrap();
+            let counted = count_to(conn, 100_000_000);
+            outcome_tx
+                .send(counted.as_ref().copied().map_err(|e| e.sqlite_error_code()))
+                .unwrap();
+            counted.or_query_error("count")
+        });
+        tokio::select! {
+            biased;
+            _ = started_rx => {}
+            _ = work => panic!("the statement cannot finish this early"),
+        }
+
+        let (outcome, counted_after) = tokio::task::spawn_blocking(move || {
+            let outcome = outcome_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the abandoned closure ended");
+            let conn = pool
+                .get_timeout(std::time::Duration::from_secs(10))
+                .expect("the connection came back");
+            (outcome, count_to(&conn, 1_000_000).unwrap())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            Err(Some(rusqlite::ErrorCode::OperationInterrupted))
+        );
+        assert_eq!(counted_after, 1_000_000);
+    }
+
+    /// #3131: a caller that gives up while `run_blocking` is still waiting for
+    /// a connection withdraws its closure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_blocking_abandoned_while_acquiring_never_runs_its_closure() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let (release, holder) = hold_only_connection(&backend);
+
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+        let mut work = Box::pin(backend.run_blocking(move |_conn| {
+            ran_tx.send(()).unwrap();
+            Ok(())
+        }));
+        assert!(futures::poll!(work.as_mut()).is_pending());
+        drop(work);
+
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        let ran = tokio::task::spawn_blocking(move || {
+            ran_rx.recv_timeout(std::time::Duration::from_secs(10))
+        })
+        .await
+        .unwrap();
+        assert_eq!(ran, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    /// #3131: a write whose caller gave up is not interrupted. The statement
+    /// is long enough for the interrupt check to run many times.
+    #[tokio::test(flavor = "current_thread")]
+    async fn abandoned_run_blocking_to_completion_finishes_its_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let pool = backend.pool();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let work = backend.run_blocking_to_completion(move |conn| {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            conn.execute(
+                "INSERT INTO tenants (id, display_name, created_at) \
+                 WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 20000) \
+                 SELECT 't' || x, NULL, '2026-01-01T00:00:00Z' FROM c",
+                [],
+            )
+            .or_query_error("insert")
+        });
+        tokio::select! {
+            biased;
+            _ = started_rx => {}
+            _ = work => panic!("the closure cannot finish before it is released"),
+        }
+        release_tx.send(()).unwrap();
+
+        let written: i64 = tokio::task::spawn_blocking(move || {
+            pool.get_timeout(std::time::Duration::from_secs(30))
+                .expect("the connection came back")
+                .query_row(
+                    "SELECT COUNT(*) FROM tenants WHERE id GLOB 't[0-9]*'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(written, 20_000);
+    }
+
+    /// #1827: what a caller that stops waiting does NOT get. Once
+    /// `run_blocking_to_completion`'s closure has started, dropping the future
+    /// (a timeout, an aborted request) leaves the closure running and its
+    /// pooled connection checked out until the closure itself returns.
+    #[tokio::test(flavor = "current_thread")]
+    async fn abandoned_run_blocking_to_completion_keeps_its_connection_until_the_closure_ends() {
         let dir = tempfile::tempdir().unwrap();
         let backend = one_connection_backend(&dir);
         let pool = backend.pool();
@@ -9426,7 +9547,7 @@ mod tests {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        let work = backend.run_blocking(move |conn| {
+        let work = backend.run_blocking_to_completion(move |conn| {
             started_tx.send(()).unwrap();
             // Stand-in for a long aggregate: the closure is mid-flight and
             // owns `conn` until the test lets it finish.
@@ -9466,18 +9587,18 @@ mod tests {
         assert_eq!(reacquired, Ok(()));
     }
 
-    /// #1827: a caller that gives up while `run_blocking` is still waiting for
-    /// a connection does not withdraw the work either. The blocking task keeps
+    /// #1827: a caller that gives up while `run_blocking_to_completion` is still
+    /// waiting for a connection does not withdraw the work either. The blocking task keeps
     /// waiting, and once a connection frees up it acquires it and runs the
     /// closure for nobody — the reason an abandoned refresh is not free.
     #[tokio::test(flavor = "current_thread")]
-    async fn run_blocking_abandoned_while_acquiring_still_runs_its_closure() {
+    async fn run_blocking_to_completion_abandoned_while_acquiring_still_runs_its_closure() {
         let dir = tempfile::tempdir().unwrap();
         let backend = one_connection_backend(&dir);
         let (release, holder) = hold_only_connection(&backend);
 
         let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
-        let mut work = Box::pin(backend.run_blocking(move |_conn| {
+        let mut work = Box::pin(backend.run_blocking_to_completion(move |_conn| {
             ran_tx.send(()).unwrap();
             Ok(())
         }));

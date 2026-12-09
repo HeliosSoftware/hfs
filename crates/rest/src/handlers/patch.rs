@@ -272,11 +272,18 @@ where
     // Apply the patch: the applier `PATCH [type]?criteria` uses inside the
     // storage layer (#1406). It refuses a patch that changes `resourceType` or
     // `id`.
-    let patched_content = helios_persistence::core::apply_patch_for_version(
+    let mut patched_content = helios_persistence::core::apply_patch_for_version(
         existing.content(),
         &patch_format,
         existing.fhir_version(),
     )?;
+    super::subscription_activation::apply(
+        &state,
+        existing.fhir_version(),
+        &resource_type,
+        &mut patched_content,
+        Some(existing.content()),
+    );
 
     // The patch may not move the resource out of the compartment (#1618).
     compartment.assert_member(
@@ -498,7 +505,17 @@ where
 
     use helios_persistence::core::ConditionalPatchPreparation;
     match prepared {
-        ConditionalPatchPreparation::Ready { current, patched } => {
+        ConditionalPatchPreparation::Ready {
+            current,
+            mut patched,
+        } => {
+            super::subscription_activation::apply(
+                &state,
+                current.fhir_version(),
+                &resource_type,
+                &mut patched,
+                Some(current.content()),
+            );
             state
                 .validation()
                 .check_write(

@@ -110,6 +110,7 @@ fn body_too_large(max_body_size: usize) -> RestError {
 /// judged is the document stored.
 struct RestPatchValidator<'a> {
     validation: &'a crate::validation::ValidationService,
+    default_fhir_version: FhirVersion,
     authority: &'a (dyn Fn(&str, &Value) -> RestResult<()> + Send + Sync),
     /// The authority refusal of the entry that failed the transaction, kept
     /// so the bundle answers with it rather than with the `422` a rejected
@@ -128,6 +129,22 @@ impl RestPatchValidator<'_> {
 
 #[async_trait::async_trait]
 impl PatchCandidateValidator for RestPatchValidator<'_> {
+    fn prepare_patch_candidate(
+        &self,
+        version: FhirVersion,
+        resource_type: &str,
+        current: &Value,
+        candidate: &mut Value,
+    ) {
+        super::subscription_activation::apply_with_default(
+            self.default_fhir_version,
+            version,
+            resource_type,
+            candidate,
+            Some(current),
+        );
+    }
+
     async fn validate_patch_candidate(
         &self,
         tenant: &helios_persistence::tenant::TenantContext,
@@ -984,7 +1001,7 @@ where
         let Some(resource) = entry.resource.as_mut() else {
             continue;
         };
-        let (resource_type, _) =
+        let (resource_type, id) =
             parse_request_url(&entry.url).map_err(|e| RestError::InvalidElementValue {
                 message: format!("Entry {}: {}", index, e),
             })?;
@@ -992,6 +1009,25 @@ where
             .validation()
             .prepare_write(tenant.tenant_id(), fhir_version, &resource_type, resource)
             .await?;
+        if entry.method == BundleMethod::Put && entry.criteria.is_none() && !id.is_empty() {
+            super::subscription_activation::apply_to_update(
+                state,
+                tenant.context(),
+                fhir_version,
+                &resource_type,
+                &id,
+                resource,
+            )
+            .await;
+        } else {
+            super::subscription_activation::apply(
+                state,
+                fhir_version,
+                &resource_type,
+                resource,
+                None,
+            );
+        }
     }
 
     // Sort by processing order: DELETE -> POST -> PUT/PATCH -> GET
@@ -1020,6 +1056,7 @@ where
     };
     let patch_validator = RestPatchValidator {
         validation: state.validation(),
+        default_fhir_version: state.config().default_fhir_version,
         authority: &patch_authority,
         authority_refusal: std::sync::Mutex::new(None),
     };
@@ -1747,6 +1784,13 @@ where
             {
                 return entry_failure(e);
             }
+            super::subscription_activation::apply(
+                state,
+                fhir_version,
+                &resource_type,
+                &mut resource,
+                None,
+            );
 
             // Conditional create. The criteria are passed verbatim, as the
             // resource endpoint passes its `If-None-Exist` header and as the
@@ -1899,6 +1943,13 @@ where
                     // validator's own multi-issue outcome, verbatim (#504).
                     return entry_failure(e);
                 }
+                super::subscription_activation::apply(
+                    state,
+                    fhir_version,
+                    &resource_type,
+                    &mut resource,
+                    None,
+                );
 
                 return match state
                     .storage()
@@ -2019,6 +2070,15 @@ where
             {
                 return entry_failure(e);
             }
+            super::subscription_activation::apply_to_update(
+                state,
+                tenant.context(),
+                fhir_version,
+                &resource_type,
+                &id,
+                &mut resource,
+            )
+            .await;
 
             // With a held `ifMatch` the write is a compare-and-swap against the
             // row the precondition was evaluated on, as `handlers::update`
@@ -2349,9 +2409,17 @@ where
     let judged_above = |_: &str, _: &Value| -> RestResult<()> { Ok(()) };
     let validator = RestPatchValidator {
         validation: state.validation(),
+        default_fhir_version: state.config().default_fhir_version,
         authority: &judged_above,
         authority_refusal: std::sync::Mutex::new(None),
     };
+    let mut candidate = candidate;
+    validator.prepare_patch_candidate(
+        current.fhir_version(),
+        resource_type,
+        current.content(),
+        &mut candidate,
+    );
     if let Err(outcome) = validator
         .validate_patch_candidate(
             tenant.context(),
@@ -4322,25 +4390,35 @@ where
     )
 }
 
-/// The interaction a bundle entry is authorized for: a GET entry whose URL is
-/// a search is a `Search`, as the direct `GET [type]?query` is; every other
-/// GET (read, vread, history) is a `Read`; the writes follow the method.
+/// The interaction a bundle entry is authorized for, as the authorization
+/// middleware judges the direct request: a search, a type history and a
+/// system history are a `Search` (SMART App Launch 2.2, #2980); a read, a
+/// vread and an instance history are a `Read`; the writes follow the method.
 fn entry_operation(method: &BundleMethod, get_target: Option<&GetEntryTarget>) -> FhirOperation {
     match get_target {
-        Some(GetEntryTarget::Search { .. } | GetEntryTarget::CompartmentSearch { .. }) => {
-            FhirOperation::Search
-        }
+        Some(
+            GetEntryTarget::Search { .. }
+            | GetEntryTarget::CompartmentSearch { .. }
+            | GetEntryTarget::History {
+                level: HistoryLevel::Type { .. } | HistoryLevel::System,
+                ..
+            },
+        ) => FhirOperation::Search,
         _ => bundle_method_to_fhir_operation(method),
     }
 }
 
-/// The resource type a bundle entry is authorized on: a compartment search's
-/// target type (`*` for every member type), as the authorization middleware
-/// judges the direct `GET [compartment]/[id]/[type]`; otherwise the first
-/// segment of the URL.
+/// The resource type a bundle entry is authorized on, as the authorization
+/// middleware judges the direct request: a compartment search's target type
+/// (`*` for every member type), the all-resource type `*` for a system
+/// history; otherwise the first segment of the URL.
 fn entry_scope_type<'a>(resource_type: &'a str, get_target: Option<&'a GetEntryTarget>) -> &'a str {
     match get_target {
         Some(GetEntryTarget::CompartmentSearch { target_type, .. }) => target_type,
+        Some(GetEntryTarget::History {
+            level: HistoryLevel::System,
+            ..
+        }) => "*",
         _ => resource_type,
     }
 }
@@ -4929,6 +5007,36 @@ mod tests {
             classify_get_entry_url(""),
             Err("Entry request.url is empty".to_string())
         );
+    }
+
+    /// #2980: a GET entry is authorized for the permission and type the
+    /// authorization middleware judges its direct request on. Type and system
+    /// history are a search, system history on the all-resource type `*`.
+    #[test]
+    fn get_entries_are_authorized_like_their_direct_requests() {
+        let cases = [
+            ("Patient?name=x", FhirOperation::Search, "Patient"),
+            ("Patient/p1", FhirOperation::Read, "Patient"),
+            ("Patient/p1/_history/2", FhirOperation::Read, "Patient"),
+            ("Patient/p1/_history", FhirOperation::Read, "Patient"),
+            ("Patient/_history", FhirOperation::Search, "Patient"),
+            ("_history", FhirOperation::Search, "*"),
+            ("/_history?_count=1", FhirOperation::Search, "*"),
+        ];
+        for (url, operation, scope_type) in cases {
+            let target = classify_get_entry_url(url).unwrap();
+            let (resource_type, _) = parse_request_url(url).unwrap();
+            assert_eq!(
+                entry_operation(&BundleMethod::Get, Some(&target)),
+                operation,
+                "{url}"
+            );
+            assert_eq!(
+                entry_scope_type(&resource_type, Some(&target)),
+                scope_type,
+                "{url}"
+            );
+        }
     }
 
     /// #478: the searchset entry result embeds the bundle at 200 with no
@@ -8542,6 +8650,7 @@ mod tests {
         };
         let validator = RestPatchValidator {
             validation: &validation,
+            default_fhir_version: FhirVersion::default(),
             authority: &refuse,
             authority_refusal: std::sync::Mutex::new(None),
         };
@@ -8584,6 +8693,7 @@ mod tests {
         let admit = |_: &str, _: &Value| -> RestResult<()> { Ok(()) };
         let validator = RestPatchValidator {
             validation: &validation,
+            default_fhir_version: FhirVersion::default(),
             authority: &admit,
             authority_refusal: std::sync::Mutex::new(None),
         };
@@ -8605,6 +8715,7 @@ mod tests {
         };
         let validator = RestPatchValidator {
             validation: &validation,
+            default_fhir_version: FhirVersion::default(),
             authority: &refuse,
             authority_refusal: std::sync::Mutex::new(None),
         };

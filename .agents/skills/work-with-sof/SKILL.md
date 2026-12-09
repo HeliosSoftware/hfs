@@ -89,6 +89,16 @@ three. A few checks that depend on evaluation context rather than structure
 `unionAll`) stay as `validate_view_definition`'s own residual checks; the
 lint does not model them.
 
+`validate_view_definition` also refuses a view whose rows cross more than
+`MAX_CROSSED_ITERATIONS` (8) iterations: sibling `forEach`/`forEachOrNull`/
+`repeat` clauses, counted by `helios_sof::crossed_iterations` (nested
+iterations count as their innermost ones, a `unionAll` as its widest branch)
+(#3130). The in-DB compiler's `build_plan` (`helios-persistence`) calls the
+same `check_crossed_iterations`, so SQLite, PostgreSQL, MongoDB and the
+in-process engine refuse the same views with the same `InvalidViewDefinition`
+message (`422`). Raising the limit means changing that one constant; the
+largest view in the repository's fixtures (`ConditionFlat`) crosses four.
+
 The ViewDefinition editor's own `POST /ui/sql/view-definitions/lint` and
 `POST /ui/sql/view-definitions/complete` endpoints (`helios-ui`, see
 `/work-with-ui`) build directly on this module — `/lint` translates `code` +
@@ -168,8 +178,8 @@ in-process fallback.
 Cancelling a job (`DELETE` on the status URL) deletes its partial shards
 immediately and stops it: a queued job never starts, a running one stops at its
 next checkpoint (before each subject and shard, every 4096 rows) and frees its
-slot. A SQL statement already executing is not interrupted;
-`HFS_SOF_SQLQUERY_TIMEOUT_SECS` bounds it. A mid-run failure also deletes the
+slot. On SQLite a SQL statement already executing in the primary database is
+interrupted; elsewhere it is not, and `HFS_SOF_SQLQUERY_TIMEOUT_SECS` bounds it. A mid-run failure also deletes the
 partial shards. The reaper reclaims every finished job (completed, failed or
 cancelled) once it ages past `HFS_EXPORT_OUTPUT_TTL`; a failed delete leaves the
 job unreachable (404) and is retried, with a warning, on every sweep. Request

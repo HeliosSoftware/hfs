@@ -82,6 +82,33 @@ Things to know when working here:
 - The record (`SubscriptionAuthority`: subject, issuer, client id, Search scopes, token `exp`, `recorded_at`) lives in a per-backend side store, `ResourceStorage::subscription_authority_store()` (SQLite `subscription_authority` v51, PostgreSQL v58, MongoDB collection, S3 objects; composites delegate to the primary). The contract suite is `crates/persistence/tests/common/subscription_authority_suite.rs`.
 - The engine reads it in `engine/authority.rs` (`authority_admits`) before each handshake and notification, only when `max_authority_age` is set, and turns a lapsed Subscription `off` through `transition_status`. It removes the record on a delete notice or purge (`forget_authority`, bounded by the event time).
 
+## Client-written `active` (issue #3022)
+
+Only the server moves a Subscription to `active`. A client write that says
+`status: active` (create, update, patch, batch/transaction entries) is stored
+as `requested`, so the response shows `requested` and the engine runs the
+handshake like any `requested` write. The rule is
+`helios_subscriptions::manager::require_activation_handshake`, applied in
+`crates/rest/src/handlers/subscription_activation.rs` after `prepare_write` on
+every write path; transaction PATCH entries go through
+`PatchCandidateValidator::prepare_patch_candidate`. The engine's own write-back
+uses storage directly and is not affected.
+
+- Exception: an update whose stored predecessor is `active` keeps `active`
+  when channel type, endpoint, headers (order-insensitive), payload MIME type
+  and payload content are unchanged, compared under the request version and
+  the shape-inferred versions (`rehydrate::infer_fhir_version`). Other edits
+  (topic, filters, reason, heartbeat) keep it active without a handshake.
+- A conditional update has no predecessor before the write, so `active` is
+  always stored `requested` there.
+- Applies in builds with the `subscriptions` feature even when the engine is
+  disabled, since rehydration trusts a stored `active`. `$bulk-submit` writes
+  are not covered.
+- With `HFS_SUBSCRIPTION_PERSIST_STATUS=false` stored status never reads
+  `active`, so every client `active` write re-runs the handshake.
+- Tests: `crates/rest/tests/subscription_activation.rs` (needs
+  `--features subscriptions`) and `manager::tests::activation_handshake`.
+
 ## Key API
 
 `SubscriptionEngine`, `SubscriptionConfig` / `MessagingSettings`, `ResourceEvent` / `ResourceEventType`, `WebSocketManager`, `WsBindingTokenManager`, `MessagingChannel`, `SubscriptionError`.
