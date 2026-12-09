@@ -27,7 +27,7 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -544,6 +544,49 @@ fn sync_panicked(backend_id: &str) -> StorageError {
     })
 }
 
+/// Updates a backend's in-memory sync status after a successful write.
+///
+/// Called before notifying the failure recorder so any observer or caller woken
+/// by the recorder already sees the updated counts, and never while holding the
+/// status write lock across an `.await` or observer callback.
+fn record_backend_success(
+    status: &RwLock<HashMap<String, BackendSyncStatus>>,
+    backend_id: &str,
+    mark_healthy: bool,
+) {
+    let mut status_map = status.write();
+    let backend_status = status_map.entry(backend_id.to_string()).or_default();
+    backend_status.last_success = Some(std::time::Instant::now());
+    backend_status.total_synced += 1;
+    if mark_healthy {
+        backend_status.healthy = true;
+    }
+}
+
+/// Updates a backend's in-memory sync status after `count` failed writes.
+///
+/// Called before notifying the failure recorder so `backend_status` already
+/// reflects the failure when [`SecondarySyncObserver::sync_failed`] runs.
+fn record_backend_errors(
+    status: &RwLock<HashMap<String, BackendSyncStatus>>,
+    backend_id: &str,
+    count: u64,
+) {
+    if count == 0 {
+        return;
+    }
+    let mut status_map = status.write();
+    let backend_status = status_map.entry(backend_id.to_string()).or_default();
+    backend_status.total_errors += count;
+}
+
+/// Shared retry, failure-recording, and status handles for batch create writes.
+struct BatchSyncContext<'a> {
+    retry_config: &'a RetryConfig,
+    recorder: &'a SyncFailureRecorder,
+    status: &'a RwLock<HashMap<String, BackendSyncStatus>>,
+}
+
 /// What the async worker shares with the manager.
 struct WorkerContext {
     backends: HashMap<String, Arc<dyn ResourceStorage + Send + Sync>>,
@@ -741,6 +784,12 @@ impl SyncManager {
             let Some(backend) = context.backends.get(backend_id) else {
                 continue;
             };
+            let recorded_errors = AtomicUsize::new(0);
+            let batch_ctx = BatchSyncContext {
+                retry_config: &context.config.retry,
+                recorder: &context.recorder,
+                status: &context.status,
+            };
             let written = tokio::select! {
                 biased;
                 // The shutdown drain gave up waiting (#2277).
@@ -754,17 +803,21 @@ impl SyncManager {
                     &tenant,
                     &run.resource_type,
                     &resources,
-                    &context.config.retry,
-                    &context.recorder,
+                    &batch_ctx,
+                    &recorded_errors,
                 ))
                 .catch_unwind() => written.map_err(|_| sync_panicked(backend_id)),
             };
-            let (synced, errors) = match written {
-                Ok((_, synced, errors)) => (synced, errors),
+            let synced = match written {
+                Ok((_, synced, _)) => synced,
                 Err(error) => {
                     // Which writes landed before the panic (or the abandoned
                     // write) is unknown: record them all for the repair task,
                     // which is idempotent.
+                    let remaining = resources
+                        .len()
+                        .saturating_sub(recorded_errors.load(Ordering::Relaxed));
+                    record_backend_errors(&context.status, backend_id, remaining as u64);
                     for resource in &resources {
                         context
                             .recorder
@@ -776,18 +829,15 @@ impl SyncManager {
                             )
                             .await;
                     }
-                    (0, resources.len())
+                    0
                 }
             };
 
             let mut status_map = context.status.write();
             let backend_status = status_map.entry(backend_id.clone()).or_default();
             if synced > 0 {
-                backend_status.last_success = Some(std::time::Instant::now());
-                backend_status.total_synced += synced as u64;
                 backend_status.healthy = true;
             }
-            backend_status.total_errors += errors as u64;
             backend_status.pending_events = backend_status.pending_events.saturating_sub(queued);
         }
         context.dequeued(queued);
@@ -818,11 +868,16 @@ impl SyncManager {
                 .catch_unwind() => result.unwrap_or_else(|_| Err(sync_panicked(backend_id))),
             };
 
-            // Nobody is waiting on this event any more: the recorder is the
-            // only witness of how it ended.
+            // Update backend status before notifying the recorder so any
+            // observer already sees the outcome. Pending events are settled
+            // afterwards so shutdown drain still waits for failure recording.
             match &result {
-                Ok(()) => context.recorder.sync_succeeded(event, backend_id).await,
+                Ok(()) => {
+                    record_backend_success(&context.status, backend_id, true);
+                    context.recorder.sync_succeeded(event, backend_id).await;
+                }
                 Err(e) => {
+                    record_backend_errors(&context.status, backend_id, 1);
                     let attempts = if abandoned {
                         1
                     } else {
@@ -831,20 +886,7 @@ impl SyncManager {
                     context
                         .recorder
                         .sync_failed(event, backend_id, e, attempts)
-                        .await
-                }
-            }
-
-            {
-                let mut status_map = context.status.write();
-                let backend_status = status_map.entry(backend_id.clone()).or_default();
-                match result {
-                    Ok(_) => {
-                        backend_status.last_success = Some(std::time::Instant::now());
-                        backend_status.total_synced += 1;
-                        backend_status.healthy = true;
-                    }
-                    Err(_) => backend_status.total_errors += 1,
+                        .await;
                 }
             }
             context.settle_pending(backend_id, 1);
@@ -1007,26 +1049,28 @@ impl SyncManager {
             let status_map = self.status.clone();
 
             tasks.push(tokio::spawn(async move {
-                let (status, synced, errors) = Self::write_create_batch_guarded(
+                let batch_ctx = BatchSyncContext {
+                    retry_config: &retry_config,
+                    recorder: &recorder,
+                    status: &status_map,
+                };
+                let (status, _, _) = Self::write_create_batch_guarded(
                     &backend_id,
                     backend.as_ref(),
                     &tenant,
                     &resource_type,
                     &resources,
-                    &retry_config,
-                    &recorder,
+                    &batch_ctx,
                 )
                 .await;
                 // Updated here rather than by the caller, which may be gone.
-                let mut status_map = status_map.write();
-                let backend_status = status_map.entry(status.backend_id.clone()).or_default();
-                if synced > 0 {
-                    backend_status.last_success = Some(std::time::Instant::now());
-                    backend_status.total_synced += synced as u64;
-                }
-                backend_status.total_errors += errors as u64;
+                // Counters were already recorded before each recorder notification.
                 if status.success {
-                    backend_status.healthy = true;
+                    status_map
+                        .write()
+                        .entry(status.backend_id.clone())
+                        .or_default()
+                        .healthy = true;
                 }
                 status
             }));
@@ -1054,18 +1098,18 @@ impl SyncManager {
         tenant: &TenantContext,
         resource_type: &str,
         resources: &[StoredResource],
-        retry_config: &RetryConfig,
-        recorder: &SyncFailureRecorder,
+        ctx: &BatchSyncContext<'_>,
     ) -> (SyncStatus, usize, usize) {
         let start = std::time::Instant::now();
+        let recorded_errors = AtomicUsize::new(0);
         let written = AssertUnwindSafe(Self::write_create_batch(
             backend_id,
             backend,
             tenant,
             resource_type,
             resources,
-            retry_config,
-            recorder,
+            ctx,
+            &recorded_errors,
         ))
         .catch_unwind()
         .await;
@@ -1075,8 +1119,12 @@ impl SyncManager {
                 // Which writes landed before the panic is unknown: record
                 // them all for the repair task, which is idempotent.
                 let error = sync_panicked(backend_id);
+                let remaining = resources
+                    .len()
+                    .saturating_sub(recorded_errors.load(Ordering::Relaxed));
+                record_backend_errors(ctx.status, backend_id, remaining as u64);
                 for resource in resources {
-                    recorder
+                    ctx.recorder
                         .sync_failed(&SyncEvent::created(resource.clone()), backend_id, &error, 1)
                         .await;
                 }
@@ -1109,9 +1157,11 @@ impl SyncManager {
         tenant: &TenantContext,
         resource_type: &str,
         resources: &[StoredResource],
-        retry_config: &RetryConfig,
-        recorder: &SyncFailureRecorder,
+        ctx: &BatchSyncContext<'_>,
+        recorded_errors: &AtomicUsize,
     ) -> (SyncStatus, usize, usize) {
+        let retry_config = ctx.retry_config;
+        let recorder = ctx.recorder;
         let start = std::time::Instant::now();
         let key = |resource_id: &str| SyncFailureKey {
             tenant_id: tenant.tenant_id().as_str().to_string(),
@@ -1137,11 +1187,14 @@ impl SyncManager {
             let resource_id = resource.id();
             let Err(batch_error) = result else {
                 synced += 1;
+                record_backend_success(ctx.status, backend_id, false);
                 recorder.resource_sync_succeeded(key(resource_id)).await;
                 continue;
             };
             if backend_unavailable {
                 errors += 1;
+                recorded_errors.fetch_add(1, Ordering::Relaxed);
+                record_backend_errors(ctx.status, backend_id, 1);
                 recorder
                     .resource_sync_failed(
                         key(resource_id),
@@ -1167,6 +1220,7 @@ impl SyncManager {
             match Self::sync_event_to_backend(&event, backend, retry_config).await {
                 Ok(()) => {
                     synced += 1;
+                    record_backend_success(ctx.status, backend_id, false);
                     recorder.resource_sync_succeeded(key(resource_id)).await;
                 }
                 Err(e) => {
@@ -1179,6 +1233,8 @@ impl SyncManager {
                         backend_unavailable = true;
                     }
                     errors += 1;
+                    recorded_errors.fetch_add(1, Ordering::Relaxed);
+                    record_backend_errors(ctx.status, backend_id, 1);
                     recorder
                         .resource_sync_failed(
                             key(resource_id),
@@ -1245,15 +1301,22 @@ impl SyncManager {
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| Err(sync_panicked(&backend_id)));
+                // Updated here (rather than by the caller, which may be gone)
+                // and before notifying the recorder so any observer already
+                // sees the outcome in `backend_status`.
                 match &result {
-                    Ok(()) => recorder.sync_succeeded(&event, &backend_id).await,
+                    Ok(()) => {
+                        record_backend_success(&status_map, &backend_id, true);
+                        recorder.sync_succeeded(&event, &backend_id).await;
+                    }
                     Err(e) => {
+                        record_backend_errors(&status_map, &backend_id, 1);
                         recorder
                             .sync_failed(&event, &backend_id, e, retry_config.max_retries + 1)
-                            .await
+                            .await;
                     }
                 }
-                let status = match result {
+                match result {
                     Ok(_) => SyncStatus {
                         backend_id,
                         success: true,
@@ -1270,19 +1333,7 @@ impl SyncManager {
                         duration: start.elapsed(),
                         failed_resource_ids: Vec::new(),
                     },
-                };
-
-                // Updated here rather than by the caller, which may be gone.
-                let mut status_map = status_map.write();
-                let backend_status = status_map.entry(status.backend_id.clone()).or_default();
-                if status.success {
-                    backend_status.last_success = Some(std::time::Instant::now());
-                    backend_status.total_synced += 1;
-                    backend_status.healthy = true;
-                } else {
-                    backend_status.total_errors += 1;
                 }
-                status
             }));
         }
 
@@ -2641,5 +2692,129 @@ mod tests {
         assert!(backend.completed().is_empty());
         assert_eq!(manager.backend_status("search").unwrap().pending_events, 0);
         assert_eq!(observer.depth.load(Ordering::Relaxed), 0);
+    }
+
+    /// An observer inspecting `backend_status` synchronously inside
+    /// `sync_failed` must already see the updated error count across
+    /// synchronous, batch, panic, and asynchronous paths.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn observer_sees_updated_backend_status_when_sync_fails() {
+        struct StatusCheckingObserver {
+            manager: Arc<SyncManager>,
+            seen_errors: parking_lot::Mutex<Vec<Option<u64>>>,
+        }
+
+        impl super::super::sync_failures::SecondarySyncObserver for StatusCheckingObserver {
+            fn sync_failed(&self, backend_id: &str, _operation: SyncOperation) {
+                let errors = self
+                    .manager
+                    .backend_status(backend_id)
+                    .map(|status| status.total_errors);
+                self.seen_errors.lock().push(errors);
+            }
+
+            fn needs_reindex(&self, _outstanding: u64) {}
+        }
+
+        let make_manager = |mode| {
+            let manager = Arc::new(SyncManager::new(sync_config(mode)));
+            let observer = Arc::new(StatusCheckingObserver {
+                manager: manager.clone(),
+                seen_errors: parking_lot::Mutex::new(Vec::new()),
+            });
+            manager.failure_recorder().set_observer(observer.clone());
+            (manager, observer)
+        };
+
+        // 1. Synchronous single write
+        {
+            let (backend, _starts) = GatedBackend::new();
+            backend.fail_writes();
+            backend.release(10);
+            let backends = backends(&backend);
+            let (manager, observer) = make_manager(SyncMode::Synchronous);
+
+            let _ = manager.sync(&create_event("a"), &backends).await.unwrap();
+            assert_eq!(*observer.seen_errors.lock(), vec![Some(1)]);
+        }
+
+        // 2. Synchronous batch write (3 failing resources)
+        {
+            let (backend, _starts) = GatedBackend::new();
+            backend.fail_writes();
+            backend.release(100);
+            let backends = backends(&backend);
+            let (manager, observer) = make_manager(SyncMode::Synchronous);
+
+            let _ = manager
+                .sync_creates(
+                    &TenantId::new("t"),
+                    "Patient",
+                    vec![
+                        stored_patient("a"),
+                        stored_patient("b"),
+                        stored_patient("c"),
+                    ],
+                    &backends,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                *observer.seen_errors.lock(),
+                vec![Some(1), Some(2), Some(3)]
+            );
+        }
+
+        // 3. Synchronous batch panic (2 resources)
+        {
+            let backend = Arc::new(RecordingBackend::default());
+            let mut backends = Backends::new();
+            backends.insert("search".to_string(), backend);
+            let (manager, observer) = make_manager(SyncMode::Synchronous);
+
+            let _ = manager
+                .sync_creates(
+                    &TenantId::new("t"),
+                    "Patient",
+                    vec![stored_patient("x"), stored_patient("boom")],
+                    &backends,
+                )
+                .await
+                .unwrap();
+            assert_eq!(*observer.seen_errors.lock(), vec![Some(2), Some(2)]);
+        }
+
+        // 4. Asynchronous single event + batch run
+        {
+            let (backend, _starts) = GatedBackend::new();
+            backend.fail_writes();
+            backend.release(100);
+            let backends = backends(&backend);
+            let mut manager = SyncManager::new(async_config());
+            let _worker = manager.start_async_worker(backends.clone());
+            let manager = Arc::new(manager);
+            let observer = Arc::new(StatusCheckingObserver {
+                manager: manager.clone(),
+                seen_errors: parking_lot::Mutex::new(Vec::new()),
+            });
+            manager.failure_recorder().set_observer(observer.clone());
+
+            manager
+                .sync_events(
+                    vec![
+                        update_event("single"),
+                        create_event("b1"),
+                        create_event("b2"),
+                    ],
+                    &backends,
+                )
+                .await
+                .unwrap();
+            manager.barrier().await.unwrap();
+            assert_eq!(
+                *observer.seen_errors.lock(),
+                vec![Some(1), Some(2), Some(3)]
+            );
+        }
     }
 }
