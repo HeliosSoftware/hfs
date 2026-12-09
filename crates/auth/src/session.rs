@@ -848,15 +848,23 @@ impl SessionStore {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            let detail = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|v| {
-                    v.get("error_description")
-                        .or_else(|| v.get("error"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| body.chars().take(200).collect());
+            let oauth_error = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
+                v.get("error_description")
+                    .or_else(|| v.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            let Some(detail) = oauth_error else {
+                let excerpt: String = body.chars().take(200).collect();
+                tracing::warn!(
+                    status = %status,
+                    body = %excerpt,
+                    "token endpoint answered an error that is not an OAuth error response"
+                );
+                return Err(AuthError::ValidationError(format!(
+                    "token endpoint answered {status}"
+                )));
+            };
             return Err(AuthError::ValidationError(format!(
                 "token endpoint answered {status}: {detail}"
             )));
@@ -1304,6 +1312,39 @@ pub fn is_foreign_write(
     public_base_url: &str,
 ) -> bool {
     !method.is_safe() && is_cross_origin(headers, public_base_url)
+}
+
+/// The longest `Origin` or `Sec-Fetch-Site` value [`RequestOrigin`] keeps.
+const REQUEST_ORIGIN_MAX_LEN: usize = 256;
+
+/// What a request said about where it came from: the two headers
+/// [`is_cross_origin`] decides on, kept for the log line and the audit event
+/// that record a refusal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestOrigin {
+    /// The `Origin` header, when the request sent a readable one.
+    pub origin: Option<String>,
+    /// The `Sec-Fetch-Site` header, when the request sent a readable one.
+    pub sec_fetch_site: Option<String>,
+}
+
+impl RequestOrigin {
+    /// Reads both headers. A value is trimmed and cut to 256 characters, so
+    /// a hostile request cannot bloat the audit trail.
+    pub fn from_headers(headers: &http::HeaderMap) -> Self {
+        let text = |name: &str| {
+            headers.get(name).and_then(|v| v.to_str().ok()).map(|v| {
+                v.trim()
+                    .chars()
+                    .take(REQUEST_ORIGIN_MAX_LEN)
+                    .collect::<String>()
+            })
+        };
+        Self {
+            origin: text("origin"),
+            sec_fetch_site: text("sec-fetch-site"),
+        }
+    }
 }
 
 /// A URL-safe random token of `bytes` random bytes.
@@ -1823,6 +1864,30 @@ mod token_endpoint_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Code not valid"), "{err}");
+        assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejection_that_is_not_an_oauth_error_keeps_its_body_out_of_the_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .set_body_string("<html>upstream idp-internal-7.corp:8443 is down</html>"),
+            )
+            .mount(&server)
+            .await;
+        let store = SessionStore::new(config_for(&server));
+        let (pending_id, authorize_url) = store.begin("/ui").await;
+        let state = state_of(&authorize_url);
+        let err = store
+            .complete(&pending_id, &state, "the-code")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+        assert!(err.to_string().contains("503"), "{err}");
+        assert!(!err.to_string().contains("idp-internal-7"), "{err}");
         assert!(store.is_empty());
     }
 
@@ -2570,5 +2635,24 @@ mod persistence_tests {
         assert!(expires_in > Duration::from_secs(298) && expires_in <= Duration::from_secs(300));
         assert!(restored.last_seen.elapsed() >= Duration::from_secs(59));
         assert_eq!(restored.refresh_token.as_deref(), Some("rt"));
+    }
+
+    #[test]
+    fn request_origin_keeps_the_two_headers_trimmed_and_bounded() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(
+            RequestOrigin::from_headers(&headers),
+            RequestOrigin::default()
+        );
+
+        headers.insert("origin", " https://evil.example ".parse().unwrap());
+        headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        let read = RequestOrigin::from_headers(&headers);
+        assert_eq!(read.origin.as_deref(), Some("https://evil.example"));
+        assert_eq!(read.sec_fetch_site.as_deref(), Some("cross-site"));
+
+        headers.insert("origin", "a".repeat(1000).parse().unwrap());
+        let long = RequestOrigin::from_headers(&headers);
+        assert_eq!(long.origin.map(|o| o.len()), Some(256));
     }
 }

@@ -91,14 +91,19 @@ A `system/` or `user/` scope grants the operation on every resource of the type 
 | `PUT /Patient/123` | update | `u` |
 | `PATCH /Patient/123` | update | `u` |
 | `DELETE /Patient/123` | delete | `d` |
-| `GET /Patient/_history` | history | `r` |
+| `GET /Patient/123/_history/2` | vread | `r` |
+| `GET /Patient/123/_history` | history (instance) | `r` |
+| `GET /Patient/_history` | history (type) | `s` |
+| `GET /_history` | history (system) | `s` on every type (`*.s`) |
+
+History follows SMART App Launch 2.2 (#2980): `r` covers read, vread and instance history; `s` covers type and system search and type and system history. A token holding only `r` on a type can therefore read and vread its resources and walk one resource's history, but cannot list the type through `GET [type]/_history`, just as it cannot through `GET [type]`. System history spans every type, so it needs a wildcard-type scope carrying `s` (`system/*.s`, `user/*.rs`, …). A batch or transaction `GET` entry is judged as the direct request is. HFS parses SMART v2 scopes only; a v1 scope such as `patient/Patient.read` grants nothing. Until #2980 type and system history were authorized with `r`: a history-sync client that holds only `.r` (or `*.r`) needs its grant widened to `.rs` (or `*.rs`).
 
 ### Asynchronous job routes
 
 The poll, result, download and cancel routes of an asynchronous job are not resource operations, and the middleware does not judge them as such: `/export-status/{job}`, `/export-file/{job}/{part}` (`$export`), `/export/{job}/status`, `/export/{job}/result`, `/export/{job}/{file}` (`$sql-export`), `/bulk-submit-status/{token}` and `/bulk-submit-file/{token}/{part}` (`$bulk-submit`). Each handler authorizes the caller itself (#2660):
 
 - **`$export` and `$sql-export`.** The job records the subject of the principal that started it. That principal can poll, read, download and cancel it whatever its scopes, as long as its token still authenticates for the tenant, so a `user/Observation.rs` client that may start an export of Observation can also finish it. Any other principal needs a wildcard-type scope outside `patient/` (`user/*.r`, `system/*.rs`, …); without one the job answers `404`, as an unknown job does. A `$sql-export` job started with auth off, or completed by a build that did not record owners, is reachable only through that wildcard.
-- **What the job read is checked again (#3072).** Two tokens of one subject can differ in scopes and launch patient, so owning a job is not enough to read it. A `$export` file needs a read grant on its resource type, and a grant that rests on a `patient/` scope counts only for a job whose kick-off was confined to the token's own launch patient. The result and the files of a `$sql-export` job need the unrestricted search grant on every resource type the job read, as its kick-off did; a job completed by a build that did not record those types needs a wildcard-type search scope outside `patient/`. Either refusal is a `403`.
+- **What the job read is checked again (#3072).** Two tokens of one subject can differ in scopes and launch patient, so owning a job is not enough to read it. A `$export` file needs a read grant on its resource type, and a grant that rests on a `patient/` scope counts only for a job whose kick-off was confined to the token's own launch patient. The result and the files of a `$sql-export` job need the unrestricted search grant on every resource type the job read, as its kick-off did, `Patient` for a job filtered by `patient` and `Group` and `Patient` for one filtered by `group` included (#3482); a job completed by a build that did not record those types needs a wildcard-type search scope outside `patient/`. Either refusal is a `403`.
 - **`$bulk-submit`.** The `system/bulk-submit` scope and submission ownership, as described in the bulk-data-submit documentation.
 
 A token whose resource scopes are all `patient/` scopes may reach the `$export` job routes, and none of the others. Its only export is a `Patient/$export` confined to the launch patient, and the job records that patient: such a token polls, downloads and cancels only a job of its own subject that was confined to its own launch patient. Any other job, including one started before the confinement was recorded, answers it `404` (`403` on the file route).
@@ -162,7 +167,14 @@ treated as carrying none. The auth middleware
 then treats a request carrying that cookie — and no `Authorization` header of
 its own — as if it had sent `Authorization: Bearer <session access token>`, so
 the pages' browser-originated FHIR calls are validated, scope-checked and
-audited exactly like any bearer. A cross-site request never rides the cookie.
+audited exactly like any bearer. Only a request from this origin rides the
+cookie: one that a page on another origin sent, a sibling subdomain included
+(`Sec-Fetch-Site` other than `same-origin` or `none`, or, without that header,
+an `Origin` that names neither the request's `Host` nor `HFS_BASE_URL`), is
+answered `401` on every method, reads included, and audited as a cross-origin
+refusal (#3182). Under `/ui` such a read is answered `403` unless it is a
+navigation (`Sec-Fetch-Mode: navigate`), so a link from another site to a UI
+page still opens it.
 
 Off unless `HFS_UI_LOGIN_CLIENT_ID` is set (auth must be enabled). With
 authentication enabled and no client id, the UI still renders but every

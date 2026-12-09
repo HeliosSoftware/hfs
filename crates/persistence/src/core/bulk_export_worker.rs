@@ -19,7 +19,9 @@ use crate::core::bulk_export::{
     BulkExportStorage, ExportDataProvider, ExportJobId, ExportLevel, ExportProgress, ExportRequest,
     ExportStatus, GroupExportProvider, PatientExportProvider, TypeExportProgress,
 };
-use crate::core::bulk_export_output::{ExportOutputStore, ExportPartKey, FinalizedPart};
+use crate::core::bulk_export_output::{
+    ExportOutputStore, ExportPartKey, FinalizedPart, is_exportable_resource_type,
+};
 use crate::core::search::SearchProvider;
 use crate::error::{BackendError, BulkExportError, StorageError, StorageResult};
 use crate::tenant::TenantContext;
@@ -1102,6 +1104,20 @@ where
             types.retain(|t| in_patient_compartment(view.fhir_version, t));
         }
 
+        // A stored type whose name is not a resource-type name cannot name an
+        // output part. It is reported in the export's error output and the
+        // other types are exported.
+        let (types, unusable_types): (Vec<String>, Vec<String>) = types
+            .into_iter()
+            .partition(|t| is_exportable_resource_type(t));
+        for unusable in &unusable_types {
+            tracing::warn!(
+                job_id = %job_id,
+                resource_type = ?unusable,
+                "skipping a stored resource type that is not a FHIR resource-type name"
+            );
+        }
+
         // Every `_typeFilter` must carry the query compiled against the search
         // parameter registry at kick-off (T4). A filter persisted before that
         // compilation existed has no query to run, so the job fails here
@@ -1177,6 +1193,7 @@ where
 
         let batch_size = request.batch_size.max(1);
         let types_total = types.len() as u32;
+        let mut outcome_output_parts: u32 = 0;
 
         for (type_index, resource_type) in types.iter().enumerate() {
             if let Err(e) = self
@@ -1388,6 +1405,53 @@ where
                     break;
                 }
             }
+
+            if resource_type.as_str() == ERROR_PART_RESOURCE_TYPE {
+                outcome_output_parts = part_index;
+            }
+        }
+
+        if !unusable_types.is_empty() {
+            if keeper.should_stop() {
+                return Ok(JobOutcome::Abandoned);
+            }
+            // The download route addresses a part by type and index alone, so
+            // the error part takes the index after the last OperationOutcome
+            // output part of this run.
+            let key = ExportPartKey::error(
+                tenant.tenant_id().as_str(),
+                job_id.clone(),
+                ERROR_PART_RESOURCE_TYPE,
+                outcome_output_parts,
+                token,
+            );
+            let mut writer = self
+                .output
+                .open_writer(&key)
+                .await
+                .map_err(LeaseError::Storage)?;
+            for unusable in &unusable_types {
+                let line = unusable_type_outcome(unusable).to_string();
+                writer.write_line(&line).await.map_err(|e| {
+                    LeaseError::Storage(StorageError::Backend(BackendError::Internal {
+                        backend_name: "export-worker".to_string(),
+                        message: format!("write_line: {e}"),
+                        source: None,
+                    }))
+                })?;
+            }
+            let finalized = self
+                .output
+                .finalize_part(&key, writer)
+                .await
+                .map_err(LeaseError::Storage)?;
+            if let Err(e) = self
+                .jobs
+                .record_export_file(tenant, job_id, wid, token, &finalized, "error")
+                .await
+            {
+                return fenced_outcome(keeper, e);
+            }
         }
 
         // Publishing the job as complete is the one write that must not happen
@@ -1581,6 +1645,32 @@ pub fn abandoned_export_message(attempts: u32) -> String {
     let unit = if attempts == 1 { "attempt" } else { "attempts" };
     let cause = "each worker that claimed it lost its lease before finishing";
     format!("export abandoned after {attempts} {unit}: {cause}")
+}
+
+/// The resource type of the lines in an export's error output.
+const ERROR_PART_RESOURCE_TYPE: &str = "OperationOutcome";
+
+/// Longest prefix of an unusable type name quoted in the error output.
+const UNUSABLE_TYPE_QUOTE_CHARS: usize = 128;
+
+/// The error-output line reporting a stored resource type that was skipped
+/// because its name is not a FHIR resource-type name.
+fn unusable_type_outcome(resource_type: &str) -> serde_json::Value {
+    let quoted: String = resource_type
+        .chars()
+        .take(UNUSABLE_TYPE_QUOTE_CHARS)
+        .collect();
+    serde_json::json!({
+        "resourceType": ERROR_PART_RESOURCE_TYPE,
+        "issue": [{
+            "severity": "error",
+            "code": "not-supported",
+            "diagnostics": format!(
+                "stored resource type {quoted:?} is not a FHIR resource-type name; \
+                 its resources were not exported"
+            ),
+        }],
+    })
 }
 
 /// Whether `resource_type` belongs to the Patient compartment: `Patient`
@@ -2160,6 +2250,126 @@ mod tests {
             let manifest = backend.get_export_manifest(&tenant, &job_id).await.unwrap();
             let total: u64 = manifest.output.iter().map(|e| e.count).sum();
             assert_eq!(total, 3);
+        }
+
+        /// One stored resource whose type is not a resource-type name must not
+        /// fail the export: the type is reported in the error output and the
+        /// other types are exported.
+        #[tokio::test]
+        async fn test_run_job_skips_an_unusable_stored_type_and_exports_the_rest() {
+            const BAD_TYPE: &str = "bad/../Type";
+
+            let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+            backend.init_schema().unwrap();
+            let tenant = tenant();
+
+            for i in 0..2 {
+                backend
+                    .create(
+                        &tenant,
+                        "Patient",
+                        serde_json::json!({"resourceType": "Patient", "id": format!("p{i}")}),
+                        helios_fhir::FhirVersion::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            backend
+                .create(
+                    &tenant,
+                    BAD_TYPE,
+                    serde_json::json!({"resourceType": BAD_TYPE, "id": "x1"}),
+                    helios_fhir::FhirVersion::default(),
+                )
+                .await
+                .unwrap();
+
+            let tmp = tempfile::tempdir().unwrap();
+            let output = Arc::new(LocalFsOutputStore::new(tmp.path(), "http://localhost:8080"));
+
+            let job_id = backend
+                .start_export(
+                    &tenant,
+                    StartExportInput {
+                        request: ExportRequest::system()
+                            .with_types(vec!["Patient".to_string(), BAD_TYPE.to_string()]),
+                        transaction_time: Utc::now(),
+                        request_url: "http://localhost/$export".to_string(),
+                        owner_subject: Some("sub".to_string()),
+                        fhir_version: helios_fhir::FhirVersion::default(),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let worker_id = WorkerId::new("w1");
+            let worker = DefaultExportWorker::new(
+                Arc::clone(&backend),
+                Arc::clone(&backend),
+                Arc::clone(&output),
+                worker_id.clone(),
+            );
+            let lease = backend
+                .claim_next(&worker_id, Duration::from_secs(60), TEST_MAX_ATTEMPTS)
+                .await
+                .unwrap()
+                .expect("job claimable");
+            worker.run_job(lease).await.unwrap();
+
+            let progress = backend.get_export_status(&tenant, &job_id).await.unwrap();
+            assert_eq!(progress.status, ExportStatus::Complete);
+            assert_eq!(progress.types_total, 1);
+
+            let manifest = backend.get_export_manifest(&tenant, &job_id).await.unwrap();
+            assert!(
+                manifest.output.iter().all(|e| e.resource_type == "Patient"),
+                "{:?}",
+                manifest.output
+            );
+            let exported: u64 = manifest.output.iter().map(|e| e.count).sum();
+            assert_eq!(exported, 2);
+
+            assert_eq!(manifest.errors.len(), 1, "{:?}", manifest.errors);
+            let error = &manifest.errors[0];
+            assert_eq!(error.resource_type, "OperationOutcome");
+            assert_eq!(error.count, 1);
+
+            let mut reader = output.open_reader(&error.key).await.unwrap();
+            let mut body = String::new();
+            tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut body)
+                .await
+                .unwrap();
+            let outcome: serde_json::Value = serde_json::from_str(body.trim_end()).unwrap();
+            assert_eq!(outcome["resourceType"], "OperationOutcome");
+            assert!(
+                outcome["issue"][0]["diagnostics"]
+                    .as_str()
+                    .unwrap()
+                    .contains("bad/../Type"),
+                "{outcome}"
+            );
+
+            let job_dir = tmp.path().join("t1").join(job_id.as_str());
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&job_dir).unwrap() {
+                let entry = entry.unwrap();
+                assert!(entry.file_type().unwrap().is_file());
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+            assert!(
+                names.iter().all(|n| n.starts_with("output-Patient-")
+                    || n.starts_with("error-OperationOutcome-")),
+                "{names:?}"
+            );
+        }
+
+        #[test]
+        fn test_unusable_type_outcome_bounds_the_quoted_name() {
+            let long = "a/".repeat(500);
+            let outcome = unusable_type_outcome(&long);
+            let diagnostics = outcome["issue"][0]["diagnostics"].as_str().unwrap();
+            assert!(diagnostics.len() < 400, "{}", diagnostics.len());
+            assert_eq!(outcome["issue"][0]["severity"], "error");
         }
 
         /// A Patient-level export with no `_type` covers the Patient compartment

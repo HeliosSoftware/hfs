@@ -1322,6 +1322,23 @@ async fn test_kickoff_validation_shalls() {
     assert_eq!(refused.status_code(), StatusCode::BAD_REQUEST);
     assert!(refused.text().contains("Host"), "{}", refused.text());
 
+    // A forwarding or rewrite header is refused the same way.
+    for name in ["X-Forwarded-Host", "Forwarded", "X-Original-URL"] {
+        let body = json!({"resourceType": "Parameters", "parameter": [
+            {"name": "submitter", "valueIdentifier": {"value": "e"}},
+            {"name": "submissionId", "valueString": "x"},
+            {"name": "manifestUrl", "valueUrl": "https://p/m"},
+            {"name": "fhirBaseUrl", "valueUrl": "https://p/fhir"},
+            {"name": "fileRequestHeader", "part": [
+                {"name": "headerName", "valueString": name},
+                {"name": "headerValue", "valueString": "other-tenant.internal"}
+            ]}
+        ]});
+        let refused = server.post("/$bulk-submit").json(&body).await;
+        assert_eq!(refused.status_code(), StatusCode::BAD_REQUEST, "{name}");
+        assert!(refused.text().contains(name), "{name}: {}", refused.text());
+    }
+
     // Missing submitter → 400.
     let body = json!({"resourceType": "Parameters", "parameter": [
         {"name": "submissionId", "valueString": "x"},

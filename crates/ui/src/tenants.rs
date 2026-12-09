@@ -1305,7 +1305,7 @@ pub async fn delete(
         let outputs_deleted = match run_purge_hooks(&id) {
             Ok(()) => delete_tenant_outputs_everywhere(&purge_output_stores(), &id)
                 .await
-                .map_err(|e| e.to_string()),
+                .map_err(|e| e.client_text()),
             Err(e) => Err(e),
         };
         let purged = match outputs_deleted {
@@ -1313,8 +1313,8 @@ pub async fn delete(
                 Ok(removed) => purge_export_jobs(&id)
                     .await
                     .map(|()| removed)
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
+                    .map_err(|e| e.client_text()),
+                Err(e) => Err(e.client_text()),
             },
             Err(e) => Err(e),
         };

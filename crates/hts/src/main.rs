@@ -57,6 +57,21 @@ async fn main() -> anyhow::Result<()> {
 
 // ── Server ────────────────────────────────────────────────────────────────────
 
+/// Warns at startup when the listener can be reached from other hosts and no
+/// `HTS_API_TOKEN` guards the writes.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+fn warn_if_exposed(listener: &tokio::net::TcpListener, config: &HtsConfig) -> std::io::Result<()> {
+    if config.api_token_configured() {
+        return Ok(());
+    }
+    helios_observability::exposure::warn_if_exposed(
+        "hts",
+        listener.local_addr()?.ip(),
+        "read all terminology content, and change it through writes, /import and $closure",
+    );
+    Ok(())
+}
+
 #[cfg(feature = "sqlite")]
 async fn run_server(config: HtsConfig) -> anyhow::Result<()> {
     if config.storage_backend == "postgres" {
@@ -97,7 +112,8 @@ async fn run_server(config: HtsConfig) -> anyhow::Result<()> {
     let state = AppState::new(backend)
         .with_resource_store(resource_store)
         .with_max_expansion_size(config.max_expansion_size)
-        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling);
+        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling)
+        .with_max_search_page_bytes(config.max_search_page_bytes);
 
     let app = helios_hts::server::create_app(&config, state);
 
@@ -105,6 +121,7 @@ async fn run_server(config: HtsConfig) -> anyhow::Result<()> {
     info!(address = %addr, "HTS listening");
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    warn_if_exposed(&listener, &config)?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let signal = helios_observability::shutdown::signal().await;
@@ -175,7 +192,8 @@ async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
     let state = helios_hts::state::AppState::new(backend)
         .with_resource_store_pg(resource_store)
         .with_max_expansion_size(config.max_expansion_size)
-        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling);
+        .with_max_expansion_size_ceiling(config.max_expansion_size_ceiling)
+        .with_max_search_page_bytes(config.max_search_page_bytes);
 
     let app = helios_hts::server::create_app(&config, state);
 
@@ -183,6 +201,7 @@ async fn run_server_postgres(config: HtsConfig) -> anyhow::Result<()> {
     info!(address = %addr, "HTS (PostgreSQL) listening");
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    warn_if_exposed(&listener, &config)?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let signal = helios_observability::shutdown::signal().await;

@@ -94,7 +94,7 @@ actually reads are in `crates/hts/src/operations/`.
 | ValueSet `$expand` | `GET/POST /ValueSet/$expand`, `/{id}/$expand` | Expansion browser with filter, flat/tree, pagination, language, designations, supplements, `tx-resource`; 422 `too-costly` needs an `X-TOO-COSTLY-THRESHOLD` escape hatch. `url=http://fhir.org/VCL?v1=<percent-encoded VCL>` expands a VCL expression (see `work-with-hts`); VCL is not advertised in `/metadata` and the UI has no VCL input yet |
 | ValueSet `$validate-code` | `GET/POST /ValueSet/$validate-code`, `/{id}/$validate-code` | Membership validator with `tx-resource`, version pins, language |
 | ValueSet `$batch-validate-code` | `POST /ValueSet/$batch-validate-code` | Bulk validation grid with inherited defaults + per-row overrides |
-| ConceptMap `$translate` | `GET/POST /ConceptMap/$translate`, `/{id}/$translate` | Forward/reverse translation with match grid, equivalence/relationship column |
+| ConceptMap `$translate` | `GET/POST /ConceptMap/$translate`, `/{id}/$translate` | Forward/reverse translation with match grid, equivalence/relationship column. Without `url`, only the strongest-ranked matching maps answer (an owner-ranked map hides unattributed ones); show `originMap` per match |
 | ConceptMap `$closure` | `POST /ConceptMap/$closure` | Stateless hierarchy edge builder — must be labeled non-persistent |
 | Root batch | `POST /` | Bundle workbench limited to the three supported entry URLs (see §7 for design, §10 for behavior) |
 | Import | `POST /import` | JSON Bundle upload with counts + non-fatal error list (no XML) |
@@ -159,10 +159,16 @@ which returns the whole tree.
 | `NotSupported` | 501 | `not-supported` |
 | `InvalidRequest` | 400 | `invalid` |
 | `VsInvalid` | 400 | `invalid` |
+| `Conflict` | 409 | `conflict` |
 | `PreconditionFailed` | 412 | `conflict` |
 | `TooCostly` | 422 | `too-costly` |
 | `Internal` | 500 | `exception` |
 | `StorageError` | 500 | `exception` |
+
+A `PUT` on package content (a CodeSystem, ValueSet or ConceptMap an owning
+package imported) is a 409 `Conflict` whose diagnostics say to publish a new
+package version; an editor should show it as "read-only package content", not
+as a transient failure. `DELETE` of package content is allowed.
 
 Cyclic ValueSet reference → 422 (grouped with `TooCostly`); invalid display
 language, ValueSet-version checks, and unknown CodeSystem-version issues →
@@ -180,16 +186,23 @@ when transport status is 4xx/5xx.
 
 ## 5. Auth gaps the UI must handle
 
-HTS has **no built-in authentication or authorization middleware** — there is
-no auth layer in `create_app`. Any HTS deployment relies on a reverse proxy,
-service mesh, or private network boundary.
+HTS has no user authentication or authorization. Its only gate is the
+optional shared bearer token `HTS_API_TOKEN` (off by default, #2878). Any
+HTS deployment without it relies on a reverse proxy, service mesh, or
+private network boundary.
 
 UI implications:
 
 - Destructive HTS routes (`POST/PUT/DELETE` on CodeSystem/ValueSet/ConceptMap,
-  `POST /import`, `POST /`) are unauthenticated at the server. Editor and
-  admin pages **must** be gated by deployment-level auth before production;
-  render a top-of-page warning banner in dev-mode builds.
+  `POST /import`) are unauthenticated at the server unless `HTS_API_TOKEN`
+  is set; then they, and `POST /ui/hts/import`, answer `401` with
+  `WWW-Authenticate: Bearer` and an OperationOutcome (code `login`) without
+  `Authorization: Bearer <token>`. Read routes, the read operations sent by
+  `POST` (`$closure` and the read-only `POST /` batch included) stay open.
+  A server-side proxy that writes must send the token; `/ui/hts/import`
+  passes the caller's `Authorization` header on to `POST /import`. Editor
+  and admin pages **must** be gated by deployment-level auth before
+  production; render a top-of-page warning banner in dev-mode builds.
 - CORS default is `HTS_ENABLE_CORS=true` with origin `*`. Direct
   browser-to-HTS calls will succeed cross-origin but they leak the HTS URL.
   Prefer the server-side proxy pattern in §6.
