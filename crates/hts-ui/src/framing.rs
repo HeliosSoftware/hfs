@@ -20,7 +20,10 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use helios_ui_chrome::{framing::FrameAncestors, scripting::SCRIPT_POLICY};
+use helios_ui_chrome::{
+    framing::FrameAncestors,
+    scripting::{SCRIPT_POLICY, sets_directive},
+};
 
 /// The response header values of one [`FrameAncestors`] policy.
 #[derive(Debug, Clone)]
@@ -47,21 +50,25 @@ impl FramingHeaders {
     /// Adds the framing policy and the script policy to a response. A
     /// `frame-ancestors` directive, a `script-src` directive or an
     /// `X-Frame-Options` value the handler set itself is left as it is.
+    /// Directive names are matched whole: a handler's `script-src-elem` is
+    /// not a `script-src`, and the script policy is still added (#3679).
     fn apply(&self, headers: &mut HeaderMap) {
-        let existing: Vec<String> = headers
-            .get_all(header::CONTENT_SECURITY_POLICY)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .map(str::to_ascii_lowercase)
-            .collect();
-        let sets = |directive: &str| existing.iter().any(|value| value.contains(directive));
-        if !sets("frame-ancestors") {
+        let sets = |directive: &str| {
+            headers
+                .get_all(header::CONTENT_SECURITY_POLICY)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .any(|value| sets_directive(value, directive))
+        };
+        let sets_frame_ancestors = sets("frame-ancestors");
+        let sets_script_src = sets("script-src");
+        if !sets_frame_ancestors {
             headers.append(
                 header::CONTENT_SECURITY_POLICY,
                 self.content_security_policy.clone(),
             );
         }
-        if !sets("script-src") {
+        if !sets_script_src {
             headers.append(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(SCRIPT_POLICY),
@@ -155,6 +162,26 @@ mod tests {
             values(&headers, header::CONTENT_SECURITY_POLICY),
             ["Script-Src 'none'", "frame-ancestors 'none'"]
         );
+    }
+
+    #[test]
+    fn a_narrower_script_directive_of_the_handler_does_not_replace_the_script_policy() {
+        for narrower in [
+            "script-src-elem 'self'",
+            "script-src-attr 'none'",
+            "report-to script-src-endpoint",
+        ] {
+            let mut existing = HeaderMap::new();
+            existing.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(narrower),
+            );
+            let headers = applied(&FrameAncestors::none(), existing);
+            assert_eq!(
+                values(&headers, header::CONTENT_SECURITY_POLICY),
+                [narrower, "frame-ancestors 'none'", SCRIPT_POLICY]
+            );
+        }
     }
 
     #[test]

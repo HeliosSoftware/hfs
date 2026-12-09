@@ -9,8 +9,9 @@ use axum::{
 use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
 
-/// The script policy every UI response carries next to the framing policy.
-const SCRIPT_POLICY: &str = "script-src 'self'; object-src 'none'; base-uri 'none'";
+/// The content policy every UI response carries next to the framing policy.
+const SCRIPT_POLICY: &str = "script-src 'self'; object-src 'none'; base-uri 'none'; \
+    style-src 'self' 'unsafe-inline'; font-src 'self'; frame-src 'none'";
 
 fn state() -> Arc<helios_hts_ui::HtsUiState> {
     Arc::new(helios_hts_ui::HtsUiState {

@@ -59,7 +59,8 @@ async fn listed_origins_are_named_on_pages_and_fragments() {
             policies,
             [
                 "frame-ancestors 'self' https://portal.example.org",
-                "script-src 'self'; object-src 'none'; base-uri 'none'"
+                "script-src 'self'; object-src 'none'; base-uri 'none'; \
+                 style-src 'self' 'unsafe-inline'; font-src 'self'; frame-src 'none'"
             ],
             "htmx: {htmx}"
         );
