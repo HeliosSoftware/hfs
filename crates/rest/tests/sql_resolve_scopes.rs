@@ -3,9 +3,15 @@
 //! token could read directly. A reference to any other type stays unresolved,
 //! as one to a missing resource does, so its columns are null.
 //!
+//! The `patient` and `group` parameters read too (#3482): a request that
+//! names a `patient` needs a grant on `Patient`, one that names a `group`
+//! needs it on `Group` and on `Patient`, and without it the answer is the
+//! same `403` whether or not the named resource exists.
+//!
 //! Runs the REST stack over the in-process runner with a storage-backed
 //! reference resolver, the pairing the S3 backend serves these operations
-//! with. The Patient the view dereferences lives in storage only.
+//! with. The Patient the view dereferences lives in storage; the runner's
+//! scan serves it and `Group/g1` by id only, for the compartment filter.
 
 #![cfg(all(feature = "R4", feature = "sqlite"))]
 
@@ -30,7 +36,7 @@ const PREFER: HeaderName = HeaderName::from_static("prefer");
 const BASE_URL: &str = "http://localhost";
 
 /// A scan whose only resource is one Observation that references
-/// `Patient/123`.
+/// `Patient/123`. By id it also reads `Patient/123` and `Group/g1`.
 struct ObservationScan;
 
 #[async_trait]
@@ -51,11 +57,42 @@ impl ResourceScan for ObservationScan {
     async fn read_resources(
         &self,
         _tenant: &TenantContext,
-        _resource_type: &str,
-        _ids: &[String],
+        resource_type: &str,
+        ids: &[String],
     ) -> Result<Vec<Value>, SofError> {
-        Ok(Vec::new())
+        let stored = match resource_type {
+            "Patient" => vec![patient()],
+            "Group" => vec![group()],
+            _ => Vec::new(),
+        };
+        Ok(stored
+            .into_iter()
+            .filter(|resource| {
+                resource["id"]
+                    .as_str()
+                    .is_some_and(|id| ids.iter().any(|wanted| wanted == id))
+            })
+            .collect())
     }
+}
+
+fn patient() -> Value {
+    json!({
+        "resourceType": "Patient",
+        "id": "123",
+        "name": [{"family": "Smith", "given": ["Ann"]}]
+    })
+}
+
+/// A Group whose only member is `Patient/123`.
+fn group() -> Value {
+    json!({
+        "resourceType": "Group",
+        "id": "g1",
+        "type": "person",
+        "actual": true,
+        "member": [{"entity": {"reference": "Patient/123"}}]
+    })
 }
 
 fn observation() -> Value {
@@ -94,9 +131,9 @@ fn principal(scopes: &str) -> Principal {
 }
 
 /// A server whose every request is made by a principal holding `scopes`, or
-/// by none (authentication disabled) for `None`. `Patient/123` is stored in
-/// the default tenant; the Observation that references it comes from
-/// [`ObservationScan`].
+/// by none (authentication disabled) for `None`. `Patient/123` and `Group/g1`
+/// are stored in the default tenant; the Observation that references the
+/// Patient comes from [`ObservationScan`].
 async fn server(scopes: Option<&str>) -> TestServer {
     let backend = SqliteBackend::in_memory().expect("in-memory sqlite");
     backend.init_schema().expect("init schema");
@@ -111,18 +148,13 @@ async fn server(scopes: Option<&str>) -> TestServer {
         TenantPermissions::full_access(),
     );
     backend
-        .create(
-            &tenant,
-            "Patient",
-            json!({
-                "resourceType": "Patient",
-                "id": "123",
-                "name": [{"family": "Smith", "given": ["Ann"]}]
-            }),
-            FhirVersion::R4,
-        )
+        .create(&tenant, "Patient", patient(), FhirVersion::R4)
         .await
         .expect("store the Patient");
+    backend
+        .create(&tenant, "Group", group(), FhirVersion::R4)
+        .await
+        .expect("store the Group");
 
     let resolver = Arc::new(StorageBackedResolver::new(
         backend.clone(),
@@ -336,5 +368,246 @@ async fn sql_export_resolves_a_type_the_token_can_read() {
         let server = server(Some(scopes)).await;
         let rows = sql_export_rows(&server, scopes).await;
         assert_one_row(&rows, Some("Smith"), scopes);
+    }
+}
+
+/// How a request carries its `patient` or `group` filter.
+#[derive(Clone, Copy, Debug)]
+enum Via {
+    /// A `valueReference` entry of the `Parameters` body.
+    Body,
+    /// The query string.
+    Query,
+}
+
+const BOTH: [Via; 2] = [Via::Body, Via::Query];
+
+/// Runs [`resolve_view`] through `$sql-run` with the filter `name` (`patient`
+/// or `group`) set to `reference`, and returns the status and body.
+async fn sql_run_filtered(
+    server: &TestServer,
+    name: &str,
+    reference: &str,
+    via: Via,
+) -> (StatusCode, String) {
+    let mut parameters = vec![
+        json!({"name": "_format", "valueCode": "json"}),
+        json!({"name": "subjectResource", "resource": resolve_view()}),
+    ];
+    let mut request = server.post("/$sql-run");
+    match via {
+        Via::Body => {
+            parameters.push(json!({"name": name, "valueReference": {"reference": reference}}));
+        }
+        Via::Query => request = request.add_query_param(name, reference),
+    }
+    let response = request
+        .json(&json!({"resourceType": "Parameters", "parameter": parameters}))
+        .await;
+    (response.status_code(), response.text())
+}
+
+/// Kicks off a `$sql-export` of [`resolve_view`] with the filter `name` set
+/// to `reference`, and returns the status and body. In the body the view is a
+/// `subject` of a `Parameters` resource; on the query string the body is the
+/// bare ViewDefinition.
+async fn sql_export_kick_off(
+    server: &TestServer,
+    name: &str,
+    reference: &str,
+    via: Via,
+) -> (StatusCode, String) {
+    let request = server
+        .post("/$sql-export")
+        .add_header(PREFER, HeaderValue::from_static("respond-async"));
+    let response = match via {
+        Via::Body => {
+            request
+                .json(&json!({
+                    "resourceType": "Parameters",
+                    "parameter": [
+                        {"name": "subject", "part": [
+                            {"name": "subjectResource", "resource": resolve_view()}
+                        ]},
+                        {"name": name, "valueReference": {"reference": reference}}
+                    ]
+                }))
+                .await
+        }
+        Via::Query => {
+            request
+                .add_query_param(name, reference)
+                .json(&resolve_view())
+                .await
+        }
+    };
+    (response.status_code(), response.text())
+}
+
+/// The filters a test names: one that exists and one that does not, of each
+/// kind.
+const FILTERS: [(&str, &str, &str); 4] = [
+    ("patient", "Patient/123", "Patient/missing"),
+    ("group", "Group/g1", "Group/missing"),
+    ("patient", "123", "missing"),
+    ("group", "g1", "missing"),
+];
+
+/// Tokens that may read Observation but not what a `patient` filter reads.
+const CANNOT_FILTER_BY_PATIENT: [&str; 3] = [
+    "user/Observation.rs",
+    "user/Observation.rs user/Group.rs",
+    "user/Observation.rs patient/Patient.rs",
+];
+
+/// Tokens that may read Observation but not everything a `group` filter
+/// reads.
+const CANNOT_FILTER_BY_GROUP: [&str; 4] = [
+    "user/Observation.rs",
+    "user/Observation.rs user/Group.rs",
+    "user/Observation.rs user/Patient.rs",
+    "user/Observation.rs user/Group.rs patient/Patient.rs",
+];
+
+/// The tokens that may not use the filter `name`.
+fn refused_scopes(name: &str) -> &'static [&'static str] {
+    if name == "group" {
+        &CANNOT_FILTER_BY_GROUP
+    } else {
+        &CANNOT_FILTER_BY_PATIENT
+    }
+}
+
+/// The least a token needs to use the filter `name` on an Observation view.
+fn granted_scopes(name: &str) -> &'static str {
+    if name == "group" {
+        "user/Observation.rs user/Group.rs user/Patient.rs"
+    } else {
+        "user/Observation.rs user/Patient.rs"
+    }
+}
+
+#[tokio::test]
+async fn sql_run_refuses_a_filter_the_token_cannot_read() {
+    for (name, existing, missing) in FILTERS {
+        for &scopes in refused_scopes(name) {
+            let server = server(Some(scopes)).await;
+            for via in BOTH {
+                let label = format!("{scopes}, {name} {via:?}");
+                let (status, body) = sql_run_filtered(&server, name, existing, via).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{label}: {body}");
+                assert!(body.contains("OperationOutcome"), "{label}: {body}");
+                assert!(
+                    !body.contains("o1"),
+                    "{label}: rows reached the token: {body}"
+                );
+                let (missing_status, missing_body) =
+                    sql_run_filtered(&server, name, missing, via).await;
+                assert_eq!(
+                    missing_status,
+                    StatusCode::FORBIDDEN,
+                    "{label}: {missing_body}"
+                );
+                assert_eq!(
+                    body, missing_body,
+                    "{label}: the refusal tells an existing id from a missing one"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sql_run_filters_with_a_grant_on_what_the_filter_reads() {
+    for (name, existing, missing) in FILTERS {
+        for scopes in [granted_scopes(name), "system/*.rs"] {
+            let server = server(Some(scopes)).await;
+            for via in BOTH {
+                let label = format!("{scopes}, {name} {via:?}");
+                let (status, body) = sql_run_filtered(&server, name, existing, via).await;
+                assert_eq!(status, StatusCode::OK, "{label}: {body}");
+                let rows: Vec<Value> =
+                    serde_json::from_str(&body).unwrap_or_else(|e| panic!("{label}: {e}: {body}"));
+                assert_one_row(&rows, Some("Smith"), &label);
+
+                let (status, body) = sql_run_filtered(&server, name, missing, via).await;
+                assert!(
+                    status.is_client_error() && status != StatusCode::FORBIDDEN,
+                    "{label}: {status}: {body}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sql_run_without_authentication_filters_without_a_grant() {
+    let server = server(None).await;
+    for (name, existing, _) in FILTERS {
+        for via in BOTH {
+            let label = format!("no principal, {name} {via:?}");
+            let (status, body) = sql_run_filtered(&server, name, existing, via).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {body}");
+            let rows: Vec<Value> =
+                serde_json::from_str(&body).unwrap_or_else(|e| panic!("{label}: {e}: {body}"));
+            assert_one_row(&rows, Some("Smith"), &label);
+        }
+    }
+}
+
+#[tokio::test]
+async fn sql_export_refuses_a_filter_the_token_cannot_read() {
+    for (name, existing, missing) in FILTERS {
+        for &scopes in refused_scopes(name) {
+            let server = server(Some(scopes)).await;
+            for via in BOTH {
+                let label = format!("{scopes}, {name} {via:?}");
+                let (status, body) = sql_export_kick_off(&server, name, existing, via).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{label}: {body}");
+                assert!(body.contains("OperationOutcome"), "{label}: {body}");
+                let (missing_status, missing_body) =
+                    sql_export_kick_off(&server, name, missing, via).await;
+                assert_eq!(
+                    missing_status,
+                    StatusCode::FORBIDDEN,
+                    "{label}: {missing_body}"
+                );
+                assert_eq!(
+                    body, missing_body,
+                    "{label}: the refusal tells an existing id from a missing one"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sql_export_filters_with_a_grant_on_what_the_filter_reads() {
+    for (name, existing, missing) in FILTERS {
+        for scopes in [granted_scopes(name), "system/*.rs"] {
+            let server = server(Some(scopes)).await;
+            for via in BOTH {
+                let label = format!("{scopes}, {name} {via:?}");
+                let (status, body) = sql_export_kick_off(&server, name, existing, via).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{label}: {body}");
+                let (status, body) = sql_export_kick_off(&server, name, missing, via).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{label}: {body}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sql_export_without_authentication_filters_without_a_grant() {
+    for (name, existing, _) in FILTERS {
+        let server = server(None).await;
+        for via in BOTH {
+            let (status, body) = sql_export_kick_off(&server, name, existing, via).await;
+            assert_eq!(
+                status,
+                StatusCode::ACCEPTED,
+                "no principal, {name} {via:?}: {body}"
+            );
+        }
     }
 }

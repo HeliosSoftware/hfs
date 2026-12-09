@@ -44,6 +44,8 @@ All rows, where clauses, forEach/repeat items and streamed chunks of one view ru
 
 On the HFS server, `patient`/`group`/`_since` also apply to every dependency view of a Library (SQLQuery/SQLView) subject, and `_limit` caps only the final rows.
 
+Scopes on the HFS server (`crates/rest/src/handlers/sof/authz.rs`, `authorize_reads`): with authentication on, the token needs an unrestricted Search grant (not one resting on a `patient/` scope) on every resource type the subject reads. A request that names a `patient` also needs it on `Patient`, and one that names a `group` on `Group` and `Patient` (#3482, `compartment_filter_types`); otherwise `403`, before the named Patient or Group is read, so an existing and a missing id answer alike. A `$sql-export` job records those types and its result and files need the same grants. Inline `resource` runs read no server data and are not checked. Tests: `crates/rest/tests/sql_resolve_scopes.rs`.
+
 Where a Library's SQL runs depends on the backend (#2902). SQLite and PostgreSQL run it inside the primary database, as one read-only statement: each `depends-on` ViewDefinition is a CTE holding the view's compiled SQL, each SQL View a CTE holding its SQL, and nothing is materialized (`SofRunner::native_sql_dialect` / `run_sql_query`; composer in `crates/persistence/src/sof/native_query.rs`, executors in `sqlite_native.rs` and `postgres_native.rs`). The SQL is in the database's dialect: a PostgreSQL server reads the `application/sql;dialect=postgresql` attachment or a bare `application/sql`, and refuses (`422`) a Library that offers only another dialect. All caller-written SQL passes `helios_sof::sqlquery::prepare_native_sql` first (`crates/sof/src/sqlquery/native.rs`): only declared labels and the query's own CTEs can be read, functions are allow-listed per database (`POSTGRES_FUNCTIONS`, `SQLITE_FUNCTIONS`; the SQLite authorizers of the primary and of the embedded path apply the same list through `sqlite_function_allowed`), and the statement that runs is the re-serialized parse tree. That check is what keeps the SQL away from the `resources` table, so extend it (and its tests) rather than work around it. MongoDB and S3 have no SQL engine and keep the embedded per-request SQLite (`InMemorySqlEngine`, SQLite dialect, dependencies materialized in full). Shared suite for the native path: `crates/persistence/tests/common/sof_native_sql.rs`.
 
 A Library `depends-on` may name a `ValueSet` or `ConceptMap` (#1824; every SOF-capable backend since #2185); its label then selects the spec's fixed-column relation. On `POST`/`PUT` of the Library, the terminology server (`HFS_TERMINOLOGY_SERVER`) expands the value set (paged `$expand`) or returns the map (`GET /ConceptMap?url=`), and the rows go into the primary backend's `SofTerminologyStore`, one relation per tenant and canonical (SQLite: a `sof_term_<id>` table; PostgreSQL: chunked JSONB rows; MongoDB/S3: immutable generations behind a compare-and-swapped per-tenant registry), shared by Libraries and dropped with its last reference (Library `DELETE`, or a `PUT` without the dependency). A terminology dependency that cannot be materialized is a `422` on the write. `$sql-run`/`$sql-export` read the stored rows into the request (bound as one JSON parameter of the statement on SQLite and PostgreSQL, copied into the embedded engine on MongoDB and S3), so the terminology server is not on the query path; an inline (never-written) Library is expanded for that request only. Code: `crates/rest/src/handlers/sof/terminology.rs`, `crates/sof/src/sqlquery/terminology.rs`, `crates/persistence/src/backends/{sqlite,postgres,mongodb,s3}/sof_terminology.rs`, `crates/persistence/src/backends/sof_terminology_cas.rs`. Contract suite: `crates/persistence/tests/common/sof_terminology_suite.rs`; e2e: `crates/rest/tests/common/sof_terminology_e2e.rs` (one `sof_sqlquery_terminology*.rs` binary per backend).
@@ -88,6 +90,16 @@ three. A few checks that depend on evaluation context rather than structure
 (`collection: false` outside `forEach`, cross-branch column consistency in
 `unionAll`) stay as `validate_view_definition`'s own residual checks; the
 lint does not model them.
+
+`validate_view_definition` also refuses a view whose rows cross more than
+`MAX_CROSSED_ITERATIONS` (8) iterations: sibling `forEach`/`forEachOrNull`/
+`repeat` clauses, counted by `helios_sof::crossed_iterations` (nested
+iterations count as their innermost ones, a `unionAll` as its widest branch)
+(#3130). The in-DB compiler's `build_plan` (`helios-persistence`) calls the
+same `check_crossed_iterations`, so SQLite, PostgreSQL, MongoDB and the
+in-process engine refuse the same views with the same `InvalidViewDefinition`
+message (`422`). Raising the limit means changing that one constant; the
+largest view in the repository's fixtures (`ConditionFlat`) crosses four.
 
 The ViewDefinition editor's own `POST /ui/sql/view-definitions/lint` and
 `POST /ui/sql/view-definitions/complete` endpoints (`helios-ui`, see
