@@ -144,9 +144,12 @@ db.runCommand({
         "value_quantity_value": 1,
         "resource_id": 1
       },
-      "name": "idx_search_composite_tuple_qty",
+      "name": "idx_search_composite_tuple_qty_v2",
       "partialFilterExpression": {
-        "tuple_code": {
+        "composite_group": {
+          "$exists": true
+        },
+        "value_quantity_value": {
           "$exists": true
         }
       }

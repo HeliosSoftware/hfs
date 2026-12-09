@@ -175,6 +175,9 @@ pub struct MongoBackend {
     pub(super) probe_cache: super::probe_cache::ProbeCache,
     /// Per-tenant cache of the `tuple_code` completeness marker.
     pub(super) composite_marker_cache: Arc<super::composite_layout::MarkerCache>,
+    /// The background `tuple_code` coverage checks running on this instance
+    /// (#3438), shared by every clone so one tenant is checked once at a time.
+    pub(super) composite_coverage_checks: Arc<super::composite_layout::CoverageChecks>,
     /// The Bulk Data Submit writes of each manifest that are running on this
     /// instance (see [`super::bulk_submit::ManifestWritesInFlight`], #2310).
     /// Shared (`Arc`) so the clones the bulk-submit stream driver hands its
@@ -198,6 +201,12 @@ pub struct MongoBackend {
     /// Verified pre-generation-7 value indexes. Published independently of
     /// the new date-end build so existing query plans remain available.
     existing_search_indexes_ready: Arc<std::sync::atomic::AtomicBool>,
+    /// What the last inspection found of the tuple indexes (#3438): whether
+    /// `idx_search_composite_tuple_qty_v2` is present with its exact spec,
+    /// visible and built (the `tuple_code` coverage check hints it), and
+    /// whether it or generation 6's index is (the planner's tuple path).
+    /// Set by the post-boot builder and by the background coverage check.
+    composite_tuple_index_flags: super::search_index_builder::TupleIndexFlags,
     /// The sending half, taken (leaving `None`) by `init_schema` the one time
     /// it runs; `wait_for_search_index_build` reads "already taken" as
     /// "`init_schema` has run". A `Mutex` only to make `take()` safe from
@@ -347,6 +356,21 @@ pub struct MongoBackendConfig {
     /// through the value-index route, which returns the same results.
     #[serde(default = "default_missing_metadata")]
     pub missing_metadata: bool,
+
+    /// Lets a token+quantity composite search on a tenant that has no
+    /// `tuple_code` marker start a background check that records the marker
+    /// without `$reindex` when every quantity row already carries `tuple_code`
+    /// (#3438). `false` leaves `$reindex` as the only way to record it.
+    #[serde(default = "default_composite_tuple_auto_check")]
+    pub composite_tuple_auto_check: bool,
+
+    /// Hours after its `blocked_at` that the post-upgrade block document
+    /// `*|composite_tuple_auto_blocked` stops the background check of
+    /// [`Self::composite_tuple_auto_check`] (#3438); it is then ignored, by
+    /// this instance's clock. `0` keeps it until an operator deletes it. A
+    /// block without a `blocked_at` date never expires.
+    #[serde(default = "default_composite_tuple_auto_block_hours")]
+    pub composite_tuple_auto_block_hours: u64,
 
     /// Server execution budget for optional planning probes, in milliseconds.
     /// Does not bound network latency or resource/count execution.
@@ -872,6 +896,28 @@ impl MongoBackendConfig {
                 _ => return Err("HFS_MONGODB_MISSING_METADATA must be true or false".into()),
             }
         }
+        if let Some(raw) = env("HFS_MONGODB_COMPOSITE_TUPLE_AUTO_CHECK") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "" => {}
+                "true" | "1" | "yes" | "on" => self.composite_tuple_auto_check = true,
+                "false" | "0" | "no" | "off" => self.composite_tuple_auto_check = false,
+                _ => {
+                    return Err(
+                        "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_CHECK must be true or false".into(),
+                    );
+                }
+            }
+        }
+        if let Some(raw) = env("HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS") {
+            let raw = raw.trim();
+            if !raw.is_empty() {
+                self.composite_tuple_auto_block_hours = raw.parse::<u64>().map_err(|_| {
+                    "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS must be a non-negative integer \
+                     (hours; 0 keeps the block until it is deleted)"
+                        .to_string()
+                })?;
+            }
+        }
         if let Some(raw) = env("HFS_MONGODB_PROBE_TIMEOUT_MS") {
             let raw = raw.trim();
             if !raw.is_empty() {
@@ -1078,6 +1124,14 @@ fn default_missing_metadata() -> bool {
     true
 }
 
+fn default_composite_tuple_auto_check() -> bool {
+    true
+}
+
+fn default_composite_tuple_auto_block_hours() -> u64 {
+    24
+}
+
 fn default_reindex_page_budget() -> Duration {
     super::retry::REINDEX_PAGE_BUDGET
 }
@@ -1113,6 +1167,8 @@ impl Debug for MongoBackendConfig {
         let Self {
             adaptive_offset_paging,
             missing_metadata,
+            composite_tuple_auto_check,
+            composite_tuple_auto_block_hours,
             probe_timeout_ms,
             search_timeout_ms,
             connection_string,
@@ -1148,6 +1204,11 @@ impl Debug for MongoBackendConfig {
         f.debug_struct("MongoBackendConfig")
             .field("adaptive_offset_paging", adaptive_offset_paging)
             .field("missing_metadata", missing_metadata)
+            .field("composite_tuple_auto_check", composite_tuple_auto_check)
+            .field(
+                "composite_tuple_auto_block_hours",
+                composite_tuple_auto_block_hours,
+            )
             .field("probe_timeout_ms", probe_timeout_ms)
             .field("search_timeout_ms", search_timeout_ms)
             .field(
@@ -1229,6 +1290,8 @@ impl Default for MongoBackendConfig {
         Self {
             adaptive_offset_paging: default_adaptive_offset_paging(),
             missing_metadata: default_missing_metadata(),
+            composite_tuple_auto_check: default_composite_tuple_auto_check(),
+            composite_tuple_auto_block_hours: default_composite_tuple_auto_block_hours(),
             probe_timeout_ms: default_probe_timeout_ms(),
             search_timeout_ms: None,
             connection_string: default_connection_string(),
@@ -1443,6 +1506,7 @@ impl MongoBackend {
         Ok(Self {
             probe_cache: super::probe_cache::ProbeCache::default(),
             composite_marker_cache: Arc::default(),
+            composite_coverage_checks: Arc::default(),
             manifest_writes: Arc::default(),
             config,
             client: Arc::new(OnceCell::new()),
@@ -1451,6 +1515,7 @@ impl MongoBackend {
             stored_by_tenant,
             search_index_rx,
             existing_search_indexes_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            composite_tuple_index_flags: Default::default(),
             search_index_tx: Arc::new(tokio::sync::Mutex::new(Some(search_index_tx))),
             missing_index_rx,
             missing_index_tx: Arc::new(tokio::sync::Mutex::new(Some(missing_index_tx))),
@@ -1781,7 +1846,8 @@ impl MongoBackend {
             let builder =
                 SearchIndexBuilder::new(db.clone(), self.config.index_build, rows_at_boot)
                     .with_references_flag(self.references_normalized_flag())
-                    .with_existing_readiness_flag(Arc::clone(&self.existing_search_indexes_ready));
+                    .with_existing_readiness_flag(Arc::clone(&self.existing_search_indexes_ready))
+                    .with_tuple_index_flags(self.composite_tuple_index_flags.clone());
             // An already-maintained database can use its verified existing
             // indexes as soon as boot returns, before the new index builds.
             if let Err(error) = builder.prime_existing_readiness().await {
@@ -1846,6 +1912,53 @@ impl MongoBackend {
         self.existing_search_indexes_ready
             .load(std::sync::atomic::Ordering::Acquire)
             || self.date_end_index_ready()
+    }
+
+    /// Whether the generation-9 tuple index `idx_search_composite_tuple_qty_v2`
+    /// is ready to hint (#3438): the background `tuple_code` coverage check
+    /// waits for it, the `$reindex` marker check runs unhinted until then,
+    /// and the tuple search hints it from then on
+    /// ([`super::search_index_builder::TupleIndexFlags::tuple_hint`]).
+    pub(super) fn composite_tuple_index_ready(&self) -> bool {
+        self.composite_tuple_index_flags.hint_ready()
+    }
+
+    /// Whether some tuple index can serve the tuple path (#3438):
+    /// `idx_search_composite_tuple_qty_v2` or generation 6's
+    /// `idx_search_composite_tuple_qty`, present and built. Without one the
+    /// planner keeps pair validation.
+    pub(super) fn composite_tuple_search_index_usable(&self) -> bool {
+        self.composite_tuple_index_flags.usable()
+    }
+
+    /// The tuple-index flags, shared with the builder and the coverage check.
+    pub(super) fn composite_tuple_index_flags(
+        &self,
+    ) -> &super::search_index_builder::TupleIndexFlags {
+        &self.composite_tuple_index_flags
+    }
+
+    /// Overrides what the builder published about the tuple index. For tests:
+    /// the coverage check while the index builds, without a slow build.
+    #[doc(hidden)]
+    pub fn set_composite_tuple_index_ready_for_tests(&self, ready: bool) {
+        self.composite_tuple_index_flags.set_hint_ready(ready);
+    }
+
+    /// Overrides whether some tuple index serves the tuple path. For tests:
+    /// a database with neither tuple index, without dropping one.
+    #[doc(hidden)]
+    pub fn set_composite_tuple_search_index_usable_for_tests(&self, usable: bool) {
+        self.composite_tuple_index_flags.set_usable(usable);
+    }
+
+    /// `(hint_ready, usable)` of the tuple-index flags. For tests.
+    #[doc(hidden)]
+    pub fn composite_tuple_index_flags_for_tests(&self) -> (bool, bool) {
+        (
+            self.composite_tuple_index_flags.hint_ready(),
+            self.composite_tuple_index_flags.usable(),
+        )
     }
 
     /// Every use of `idx_search_date_end` waits for the full current build:
@@ -3002,6 +3115,84 @@ mod tests {
                     .then(|| "sometimes".to_string()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn composite_tuple_auto_check_defaults_on_and_can_be_disabled() {
+        let default = MongoBackendConfig::default();
+        assert!(default.composite_tuple_auto_check);
+        let mut serialized = serde_json::to_value(&default).unwrap();
+        serialized
+            .as_object_mut()
+            .unwrap()
+            .remove("composite_tuple_auto_check");
+        assert!(
+            serde_json::from_value::<MongoBackendConfig>(serialized)
+                .unwrap()
+                .composite_tuple_auto_check
+        );
+        for (raw, enabled) in [
+            ("on", true),
+            (" TRUE ", true),
+            ("off", false),
+            ("0", false),
+            ("", true),
+        ] {
+            let mut config = default.clone();
+            config
+                .apply_search_env(|name| {
+                    (name == "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_CHECK").then(|| raw.to_string())
+                })
+                .unwrap();
+            assert_eq!(config.composite_tuple_auto_check, enabled, "{raw:?}");
+        }
+        assert!(
+            MongoBackendConfig::default()
+                .apply_search_env(|name| (name == "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_CHECK")
+                    .then(|| "sometimes".to_string()))
+                .is_err()
+        );
+        assert!(format!("{default:?}").contains("composite_tuple_auto_check: true"));
+    }
+
+    #[test]
+    fn composite_tuple_auto_block_hours_defaults_to_a_day_and_parses() {
+        let default = MongoBackendConfig::default();
+        assert_eq!(default.composite_tuple_auto_block_hours, 24);
+        let mut serialized = serde_json::to_value(&default).unwrap();
+        serialized
+            .as_object_mut()
+            .unwrap()
+            .remove("composite_tuple_auto_block_hours");
+        assert_eq!(
+            serde_json::from_value::<MongoBackendConfig>(serialized)
+                .unwrap()
+                .composite_tuple_auto_block_hours,
+            24
+        );
+        for (raw, hours) in [("0", 0), (" 48 ", 48), ("1", 1), ("", 24), ("  ", 24)] {
+            let mut config = default.clone();
+            config
+                .apply_search_env(|name| {
+                    (name == "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS")
+                        .then(|| raw.to_string())
+                })
+                .unwrap();
+            assert_eq!(config.composite_tuple_auto_block_hours, hours, "{raw:?}");
+        }
+        for raw in ["-1", "1.5", "a day", "24h"] {
+            let err = MongoBackendConfig::default()
+                .apply_search_env(|name| {
+                    (name == "HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS")
+                        .then(|| raw.to_string())
+                })
+                .unwrap_err();
+            assert!(
+                err.contains("HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS"),
+                "{raw:?}: {err}"
+            );
+        }
+        assert!(format!("{default:?}").contains("composite_tuple_auto_block_hours: 24"));
     }
 
     #[test]

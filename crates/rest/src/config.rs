@@ -29,6 +29,8 @@
 //! | `HFS_NL_SEARCH_GLOBAL_DAILY_LIMIT` | 10000 | LLM calls NL search may make per UTC day, server-wide, across all keys (`0` disables the ceiling) |
 //! | `HFS_NL_SEARCH_MAX_CHARS` | 500 | Maximum accepted input length (characters) |
 //! | `HFS_RATE_LIMIT_IPV6_PREFIX` | 64 | Prefix length an unauthenticated IPv6 client is rate limited by (`$nl-search`, bulk-submit status polls); IPv4 clients are limited per address |
+//! | `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` | 48 | Shorter prefix length an unauthenticated IPv6 client is also rate limited by, together with every other client in it, at `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` times the limit; not applied unless it is shorter than `HFS_RATE_LIMIT_IPV6_PREFIX` |
+//! | `HFS_RATE_LIMIT_IPV6_WIDE_FACTOR` | 16 | Multiple of the per-client limits (per window and per day) that all clients in one `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` network have together (`0` disables the wider limit) |
 //! | `HFS_TRUSTED_PROXIES` | (unset) | Comma-separated CIDR blocks or addresses of the reverse proxies in front of the server. Only a connection from one of them has its `X-Forwarded-For` read, and the per-address rate limits (`$nl-search`, bulk-submit status polls) then count the right-most address in it that is not itself a trusted proxy. Unset, the header is never read, so behind a proxy every anonymous client shares the proxy's bucket |
 //! | `HFS_DEFAULT_FHIR_VERSION` | R4 (a build without R4 uses its only enabled version, and refuses to start without this setting if it enables more than one) | Default FHIR version (R4, R4B, R5, R6) |
 //! | `HFS_TENANT_ROUTING_MODE` | header_only | Tenant routing mode (header_only, url_path, both) |
@@ -1059,6 +1061,13 @@ pub struct BulkSubmitConfig {
     /// attaches a token only for URLs at such locations; empty maps no
     /// provider. See [`crate::bulk_submit_oauth::ProviderTenants`].
     pub provider_tenants: Vec<String>,
+    /// The submitter Identifiers each authenticated client (token `sub`) may
+    /// use, as `client=system|value` entries (`HFS_BULK_SUBMIT_SUBMITTERS`,
+    /// comma-separated). Set, a kick-off or status kick-off naming a
+    /// submitter its client is not mapped to is refused with `403`; empty
+    /// binds no submitter to a client (#2701). See
+    /// [`crate::bulk_submit_submitters::SubmitterClients`].
+    pub submitters: Vec<String>,
     /// Lets the outbound client identity (`client_id` and `private_key`) be
     /// used while authentication is disabled, where the tenant of a request
     /// is whatever the caller sends and `provider_tenants` confines nothing.
@@ -1143,6 +1152,7 @@ impl fmt::Debug for BulkSubmitConfig {
             trusted_providers,
             allow_private_networks,
             provider_tenants,
+            submitters,
             allow_outbound_oauth_without_auth,
             retry_after_secs,
             pre_ingest_retry_after_secs,
@@ -1212,6 +1222,7 @@ impl fmt::Debug for BulkSubmitConfig {
             .field("trusted_providers", trusted_providers)
             .field("allow_private_networks", allow_private_networks)
             .field("provider_tenants", provider_tenants)
+            .field("submitters", submitters)
             .field(
                 "allow_outbound_oauth_without_auth",
                 allow_outbound_oauth_without_auth,
@@ -1279,6 +1290,7 @@ impl Default for BulkSubmitConfig {
             trusted_providers: Vec::new(),
             allow_private_networks: false,
             provider_tenants: Vec::new(),
+            submitters: Vec::new(),
             allow_outbound_oauth_without_auth: false,
             retry_after_secs: 120,
             pre_ingest_retry_after_secs: 10,
@@ -1549,6 +1561,16 @@ impl BulkSubmitConfig {
                         .collect()
                 })
                 .unwrap_or(d.provider_tenants),
+            submitters: env
+                .string("HFS_BULK_SUBMIT_SUBMITTERS")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or(d.submitters),
             allow_outbound_oauth_without_auth: env.flag(
                 "HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH",
                 d.allow_outbound_oauth_without_auth,
@@ -1715,6 +1737,9 @@ impl BulkSubmitConfig {
         }
         if let Err(e) = crate::bulk_submit_oauth::ProviderTenants::parse(&self.provider_tenants) {
             errors.push(format!("HFS_BULK_SUBMIT_PROVIDER_TENANTS is invalid: {e}"));
+        }
+        if let Err(e) = crate::bulk_submit_submitters::SubmitterClients::parse(&self.submitters) {
+            errors.push(format!("HFS_BULK_SUBMIT_SUBMITTERS is invalid: {e}"));
         }
         if errors.is_empty() {
             Ok(())
@@ -2247,6 +2272,26 @@ pub struct ServerConfig {
     )]
     pub rate_limit_ipv6_prefix: u8,
 
+    /// Shorter prefix length, 0 to 128, by which the same limits bill an
+    /// unauthenticated IPv6 client a second time, together with every other
+    /// client in that network, at `rate_limit_ipv6_wide_factor` times the
+    /// limit. A client that holds a /56 or a /48 is then slowed down when it
+    /// moves between the /64s in it, without one busy /64 locking out the
+    /// rest. Not applied unless it is shorter than `rate_limit_ipv6_prefix`.
+    #[arg(
+        long,
+        env = "HFS_RATE_LIMIT_IPV6_WIDE_PREFIX",
+        default_value = "48",
+        value_parser = clap::value_parser!(u8).range(0..=128)
+    )]
+    pub rate_limit_ipv6_wide_prefix: u8,
+
+    /// Multiple of the per-client limits, per window and per day, that all
+    /// clients in one `rate_limit_ipv6_wide_prefix` network have together.
+    /// `0` disables the wider limit.
+    #[arg(long, env = "HFS_RATE_LIMIT_IPV6_WIDE_FACTOR", default_value = "16")]
+    pub rate_limit_ipv6_wide_factor: u32,
+
     /// Reverse proxies in front of the server, as comma-separated CIDR
     /// blocks or single addresses (`10.0.0.0/8,192.0.2.7,fd00::/8`). Only a
     /// connection from one of them has its `X-Forwarded-For` read, and the
@@ -2564,6 +2609,8 @@ impl fmt::Debug for ServerConfig {
             nl_search_global_daily_limit,
             nl_search_max_chars,
             rate_limit_ipv6_prefix,
+            rate_limit_ipv6_wide_prefix,
+            rate_limit_ipv6_wide_factor,
             trusted_proxies,
             seed_conformance,
             export_sink,
@@ -2695,6 +2742,8 @@ impl fmt::Debug for ServerConfig {
             .field("nl_search_global_daily_limit", nl_search_global_daily_limit)
             .field("nl_search_max_chars", nl_search_max_chars)
             .field("rate_limit_ipv6_prefix", rate_limit_ipv6_prefix)
+            .field("rate_limit_ipv6_wide_prefix", rate_limit_ipv6_wide_prefix)
+            .field("rate_limit_ipv6_wide_factor", rate_limit_ipv6_wide_factor)
             .field("trusted_proxies", trusted_proxies)
             .field("seed_conformance", seed_conformance)
             .field("export_sink", export_sink)
@@ -2923,6 +2972,8 @@ impl Default for ServerConfig {
             nl_search_global_daily_limit: 10_000,
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
+            rate_limit_ipv6_wide_prefix: 48,
+            rate_limit_ipv6_wide_factor: 16,
             trusted_proxies: TrustedProxies::default(),
             seed_conformance: true,
             large_bundle_concurrency: None,
@@ -3322,6 +3373,8 @@ impl ServerConfig {
             nl_search_global_daily_limit: 10_000,
             nl_search_max_chars: 500,
             rate_limit_ipv6_prefix: 64,
+            rate_limit_ipv6_wide_prefix: 48,
+            rate_limit_ipv6_wide_factor: 16,
             trusted_proxies: TrustedProxies::default(),
             seed_conformance: true,
             large_bundle_concurrency: None,
@@ -4916,6 +4969,25 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_submitter_mapping_fails_startup() {
+        for (raw, reason) in [
+            ("client-a", "is not client=system|value"),
+            ("=http://ehr|ehr-1", "names no client"),
+            ("client-a=ehr-1", "names no submitter system|value"),
+            ("client-a=http://ehr|", "names no submitter value"),
+        ] {
+            let env = EnvSettings::from_pairs([("HFS_BULK_SUBMIT_SUBMITTERS", raw)]);
+            let error = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                error.contains("HFS_BULK_SUBMIT_SUBMITTERS is invalid") && error.contains(reason),
+                "{raw}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn test_bulk_submit_outbound_oauth_without_auth_needs_the_opt_in() {
         let outbound = BulkSubmitConfig {
             client_id: Some("hfs-client".to_string()),
@@ -4958,6 +5030,25 @@ mod tests {
         ] {
             assert!(cfg.check_outbound_oauth_auth(false).is_ok());
         }
+    }
+
+    #[test]
+    fn the_submitter_mapping_is_read_as_comma_separated_entries() {
+        let env = EnvSettings::from_pairs([(
+            "HFS_BULK_SUBMIT_SUBMITTERS",
+            " client-a=http://ehr|ehr-1, client-a=http://ehr|ehr-2,,client-b=|lab ",
+        )]);
+        let config = ServerConfig::finish_parsed_with(ServerConfig::default(), env)
+            .expect("a valid configuration");
+        assert_eq!(
+            config.bulk_submit.submitters,
+            [
+                "client-a=http://ehr|ehr-1",
+                "client-a=http://ehr|ehr-2",
+                "client-b=|lab"
+            ]
+        );
+        assert!(BulkSubmitConfig::default().submitters.is_empty());
     }
 
     #[test]

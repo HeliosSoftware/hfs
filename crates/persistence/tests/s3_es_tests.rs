@@ -12,6 +12,9 @@
 
 #![cfg(all(feature = "s3", feature = "elasticsearch"))]
 
+#[path = "common/elasticsearch_timeout.rs"]
+mod elasticsearch_timeout;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -353,7 +356,11 @@ async fn make_harness_with_es(scope: &str, es_node: String, initialize: bool) ->
         index_prefix: unique_prefix,
         number_of_replicas: 0,
         refresh_interval: "1ms".to_string(),
-        request_timeout_ms: if initialize { 30_000 } else { 2_000 },
+        request_timeout_ms: if initialize {
+            crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS
+        } else {
+            2_000
+        },
         ..Default::default()
     };
     let search_registry = build_search_registry();
