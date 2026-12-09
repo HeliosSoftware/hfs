@@ -95,8 +95,7 @@ where
 {
     let cors = build_cors(config);
 
-    let allowed_hosts =
-        crate::allowed_hosts::AllowedHosts::new(&config.host, &config.allowed_hosts);
+    let allowed_hosts = crate::allowed_hosts::from_settings(&config.host, &config.allowed_hosts);
     if !allowed_hosts.is_enforced() && config.allowed_hosts.trim().is_empty() {
         tracing::warn!(
             host = %config.host,

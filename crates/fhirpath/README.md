@@ -860,6 +860,7 @@ The server can be configured via command-line arguments or environment variables
 |---------------------|--------------|-------------|---------|
 | `FHIRPATH_SERVER_PORT` | `--port` | Server port | `3000` |
 | `FHIRPATH_SERVER_HOST` | `--host` | Server host. Any other address than loopback is logged as a warning at startup: see [Network placement](#network-placement) | `127.0.0.1` |
+| `FHIRPATH_ALLOWED_HOSTS` | `--allowed-hosts` | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `FHIRPATH_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included) or is not an IP address, in which case `fhirpath-server` binds `127.0.0.1`; then only `localhost` and loopback addresses are allowed. Any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound `fhirpath-server`, list the public name here. The check alone does not stop a page on another origin from reading answers while `FHIRPATH_CORS_ORIGINS` is `*`: see [Network placement](#network-placement) | (empty) |
 | `FHIRPATH_LOG_LEVEL` | `--log-level` | Log level (error/warn/info/debug/trace) | `info` |
 | `FHIRPATH_ENABLE_CORS` | `--enable-cors` | Enable CORS | `true` |
 | `FHIRPATH_CORS_ORIGINS` | `--cors-origins` | Allowed origins (comma-separated) | `*` |
@@ -884,6 +885,15 @@ to be open.
 - The default bind is `127.0.0.1`. The container image binds `0.0.0.0`.
 - On any address that is not loopback, `fhirpath-server` logs a warning at
   startup.
+- On a loopback bind, a request whose `Host` header names anything but
+  `localhost` or a loopback address is refused with `421`. This stops a web
+  page from reaching the server through DNS rebinding. `FHIRPATH_ALLOWED_HOSTS`
+  lists further names, and `*` turns the check off. Any other bind is not
+  checked until names are listed.
+- The `Host` check alone does not stop cross-origin reads. `FHIRPATH_CORS_ORIGINS`
+  defaults to `*`, so a page on any origin can call the server and read the
+  answer without a rebind. Set `FHIRPATH_CORS_ORIGINS` to the origins that need
+  access to close that.
 
 #### HTTP Compression
 

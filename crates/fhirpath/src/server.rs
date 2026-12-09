@@ -50,6 +50,10 @@
 //!
 //! - `FHIRPATH_SERVER_PORT` / `--port`: Server port (default: 3000)
 //! - `FHIRPATH_SERVER_HOST` / `--host`: Server host (default: 127.0.0.1)
+//! - `FHIRPATH_ALLOWED_HOSTS` / `--allowed-hosts`: Host names requests may be
+//!   addressed to, comma-separated, `*` for any; a request whose `Host` names
+//!   another host gets 421. Empty (default): only the loopback names on a
+//!   loopback bind, no check on any other bind
 //! - `FHIRPATH_LOG_LEVEL` / `--log-level`: Log level (default: info)
 //! - `FHIRPATH_ENABLE_CORS` / `--enable-cors`: Enable CORS (default: true)
 //! - `FHIRPATH_CORS_ORIGINS` / `--cors-origins`: Allowed origins (default: *)
@@ -96,6 +100,7 @@ use axum::{
     routing::{get, post},
 };
 use clap::Parser;
+use helios_observability::allowed_hosts::AllowedHosts;
 use helios_observability::redact::redact_url;
 use http::{HeaderValue, Method};
 use std::net::SocketAddr;
@@ -139,6 +144,10 @@ pub struct ServerConfig {
     /// Further terminology servers a request's `terminologyServer` may name;
     /// `terminology_server` is always allowed.
     pub allowed_terminology_servers: Vec<String>,
+    /// Host names requests may be addressed to (comma-separated list, "*" for
+    /// any). Empty: only the loopback names on a loopback bind, no check on
+    /// any other bind.
+    pub allowed_hosts: String,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -154,6 +163,7 @@ impl std::fmt::Debug for ServerConfig {
             max_body_size,
             terminology_server,
             allowed_terminology_servers,
+            allowed_hosts,
         } = self;
         f.debug_struct("ServerConfig")
             .field("port", port)
@@ -175,6 +185,7 @@ impl std::fmt::Debug for ServerConfig {
                     .map(|url| redact_url(url))
                     .collect::<Vec<_>>(),
             )
+            .field("allowed_hosts", allowed_hosts)
             .finish()
     }
 }
@@ -194,6 +205,7 @@ impl Default for ServerConfig {
             max_body_size: DEFAULT_MAX_BODY_SIZE,
             terminology_server: None,
             allowed_terminology_servers: Vec::new(),
+            allowed_hosts: String::new(),
         }
     }
 }
@@ -204,7 +216,7 @@ impl Default for ServerConfig {
     author,
     version,
     about = "FHIRPath HTTP server",
-    long_about = "HTTP server providing FHIRPath expression evaluation for fhirpath-lab integration\n\nEnvironment variables:\n  FHIRPATH_SERVER_PORT - Server port (default: 3000)\n  FHIRPATH_SERVER_HOST - Server host (default: 127.0.0.1)\n  FHIRPATH_LOG_LEVEL - Log level: error, warn, info, debug, trace (default: info)\n  FHIRPATH_ENABLE_CORS - Enable CORS: true/false (default: true)\n  FHIRPATH_CORS_ORIGINS - Allowed origins (comma-separated, * for any) (default: *)\n  FHIRPATH_CORS_METHODS - Allowed methods (comma-separated, * for any) (default: GET,POST,OPTIONS)\n  FHIRPATH_CORS_HEADERS - Allowed headers (comma-separated, * for any) (default: common headers)\n  FHIRPATH_MAX_BODY_SIZE - Max request body size in bytes, measured after decompression (default: 10485760)\n  FHIRPATH_TERMINOLOGY_SERVER - Terminology server base URL (no default; required for %terminologies and memberOf)\n  FHIRPATH_SERVER_ALLOWED_TERMINOLOGY_SERVERS - Further terminology servers a request's terminologyServer parameter may name, comma-separated (default: none)\n  FHIRPATH_TERMINOLOGY_TIMEOUT - Terminology request timeout in seconds, 0 to disable (default: 30)\n  FHIRPATH_TERMINOLOGY_MAX_RESPONSE_BYTES - Largest terminology response body read, in bytes, 0 to disable (default: 67108864)\n  FHIRPATH_TERMINOLOGY_MAX_CALLS - Max remote terminology server calls per evaluation (each distinct lookup, plus each identical lookup re-sent after a transient failure; a rate-limited answer (429, or 503 with Retry-After) is held, after the client's own back-off, until the server's retry time (default 1 s, at most 60 s); cache hits do not count), 0 to disable (default: 1000)"
+    long_about = "HTTP server providing FHIRPath expression evaluation for fhirpath-lab integration\n\nEnvironment variables:\n  FHIRPATH_SERVER_PORT - Server port (default: 3000)\n  FHIRPATH_SERVER_HOST - Server host (default: 127.0.0.1)\n  FHIRPATH_ALLOWED_HOSTS - Host names requests may be addressed to (comma-separated, * for any); empty checks only a loopback bind (default: empty)\n  FHIRPATH_LOG_LEVEL - Log level: error, warn, info, debug, trace (default: info)\n  FHIRPATH_ENABLE_CORS - Enable CORS: true/false (default: true)\n  FHIRPATH_CORS_ORIGINS - Allowed origins (comma-separated, * for any) (default: *)\n  FHIRPATH_CORS_METHODS - Allowed methods (comma-separated, * for any) (default: GET,POST,OPTIONS)\n  FHIRPATH_CORS_HEADERS - Allowed headers (comma-separated, * for any) (default: common headers)\n  FHIRPATH_MAX_BODY_SIZE - Max request body size in bytes, measured after decompression (default: 10485760)\n  FHIRPATH_TERMINOLOGY_SERVER - Terminology server base URL (no default; required for %terminologies and memberOf)\n  FHIRPATH_SERVER_ALLOWED_TERMINOLOGY_SERVERS - Further terminology servers a request's terminologyServer parameter may name, comma-separated (default: none)\n  FHIRPATH_TERMINOLOGY_TIMEOUT - Terminology request timeout in seconds, 0 to disable (default: 30)\n  FHIRPATH_TERMINOLOGY_MAX_RESPONSE_BYTES - Largest terminology response body read, in bytes, 0 to disable (default: 67108864)\n  FHIRPATH_TERMINOLOGY_MAX_CALLS - Max remote terminology server calls per evaluation (each distinct lookup, plus each identical lookup re-sent after a transient failure; a rate-limited answer (429, or 503 with Retry-After) is held, after the client's own back-off, until the server's retry time (default 1 s, at most 60 s); cache hits do not count), 0 to disable (default: 1000)"
 )]
 pub struct ServerArgs {
     /// Port to bind the server to
@@ -219,6 +231,18 @@ pub struct ServerArgs {
         default_value = "127.0.0.1"
     )]
     pub host: String,
+
+    /// Host names requests may be addressed to (comma-separated, or * for
+    /// any).
+    ///
+    /// A request whose `Host` header names another host is refused with 421,
+    /// which is what stops a web page from reaching a loopback-only server
+    /// through DNS rebinding. Ports are not compared. Left empty, the check
+    /// applies only when `host` is a loopback address, and then allows the
+    /// loopback names; any other bind is not checked. The loopback names
+    /// stay allowed when names are listed.
+    #[arg(long, env = "FHIRPATH_ALLOWED_HOSTS", default_value = "")]
+    pub allowed_hosts: String,
 
     /// Log level (error, warn, info, debug, trace)
     #[arg(short, long, env = "FHIRPATH_LOG_LEVEL", default_value = "info")]
@@ -290,6 +314,7 @@ impl From<ServerArgs> for ServerConfig {
             max_body_size: args.max_body_size,
             terminology_server: args.terminology_server,
             allowed_terminology_servers: args.allowed_terminology_servers,
+            allowed_hosts: args.allowed_hosts,
         }
     }
 }
@@ -322,6 +347,13 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         addr.ip(),
         "evaluate expressions and use the terminology server",
     );
+    if !allowed_hosts(&config).is_enforced() && config.allowed_hosts.trim().is_empty() {
+        warn!(
+            host = %config.host,
+            "The Host header of requests is not checked on this bind address; \
+             set FHIRPATH_ALLOWED_HOSTS to the names this server is reached by"
+        );
+    }
 
     // Create the server
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -411,14 +443,50 @@ pub fn create_app(config: &ServerConfig) -> Router {
         TraceLayer::new_for_http().make_span_with(helios_observability::middleware::request_span),
     );
 
-    // Observability: `/metrics` (state-free) + per-request metrics/trace span.
-    app = app
-        .merge(helios_observability::metrics::router())
-        .layer(axum::middleware::from_fn(
-            helios_observability::middleware::track,
-        ));
+    // Observability: `/metrics` (state-free).
+    app = app.merge(helios_observability::metrics::router());
 
-    app
+    // Refuse a request addressed to a host this server does not answer to,
+    // on every route, `/health` and `/metrics` included.
+    app =
+        helios_observability::allowed_hosts::guard(app, allowed_hosts(config), misdirected_request);
+
+    // Per-request metrics and trace span, around the check so that a refused
+    // request is counted too.
+    app.layer(axum::middleware::from_fn(
+        helios_observability::middleware::track,
+    ))
+}
+
+/// The allow-list `FHIRPATH_ALLOWED_HOSTS` and `FHIRPATH_SERVER_HOST` describe.
+///
+/// A host that is not an IP address counts as `127.0.0.1`, which is what
+/// [`run_server`] binds in that case.
+pub fn allowed_hosts(config: &ServerConfig) -> AllowedHosts {
+    let bind_host = match config.host.parse::<std::net::IpAddr>() {
+        Ok(_) => config.host.as_str(),
+        Err(_) => "127.0.0.1",
+    };
+    AllowedHosts::new(bind_host, &config.allowed_hosts, None)
+}
+
+/// The `421` answered to a request addressed to a host outside the allow-list.
+fn misdirected_request() -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let operation_outcome = serde_json::json!({
+        "resourceType": "OperationOutcome",
+        "issue": [{
+            "severity": "error",
+            "code": "forbidden",
+            "diagnostics": "the request names a host this server does not answer to; list the host in FHIRPATH_ALLOWED_HOSTS to allow it"
+        }]
+    });
+    (
+        http::StatusCode::MISDIRECTED_REQUEST,
+        axum::Json(operation_outcome),
+    )
+        .into_response()
 }
 
 /// Build CORS layer from configuration
@@ -588,6 +656,7 @@ mod tests {
             max_body_size: 2048,
             terminology_server: None,
             allowed_terminology_servers: Vec::new(),
+            allowed_hosts: "fhirpath.example".to_string(),
         };
 
         let config: ServerConfig = args.into();
@@ -599,6 +668,7 @@ mod tests {
         assert_eq!(config.cors_methods, "GET,POST");
         assert_eq!(config.cors_headers, "Content-Type");
         assert_eq!(config.max_body_size, 2048);
+        assert_eq!(config.allowed_hosts, "fhirpath.example");
     }
 
     #[tokio::test]

@@ -170,6 +170,7 @@ No command-line flags. All configuration is via environment variables.
 |----------|---------|-------------|
 | `FHIRPATH_SERVER_PORT` | `3000` | Port to listen on |
 | `FHIRPATH_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `FHIRPATH_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `FHIRPATH_CORS_ORIGINS` is `*` |
 | `FHIRPATH_LOG_LEVEL` | `info` | Log level |
 | `FHIRPATH_ENABLE_CORS` | `true` | Enable CORS |
 | `FHIRPATH_CORS_ORIGINS` | `*` | Allowed CORS origins |
@@ -235,6 +236,7 @@ No command-line flags. All configuration is via environment variables.
 |----------|---------|-------------|
 | `SOF_SERVER_PORT` | `8080` | Port to listen on |
 | `SOF_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `SOF_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `SOF_CORS_ORIGINS` is `*` |
 | `SOF_LOG_LEVEL` | `info` | Log level |
 | `SOF_MAX_BODY_SIZE` | `10485760` | Max request body (bytes; applies to the decompressed body for compressed requests) |
 | `SOF_REQUEST_TIMEOUT` | `30` | Request timeout (seconds) |

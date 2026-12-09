@@ -68,6 +68,9 @@
 //!
 //! - `SOF_SERVER_PORT` / `--port`: Server port (default: 8080)
 //! - `SOF_SERVER_HOST` / `--host`: Server host (default: 127.0.0.1)
+//! - `SOF_ALLOWED_HOSTS` / `--allowed-hosts`: Host names requests may be addressed to,
+//!   comma-separated, `*` for any; a request whose `Host` names another host gets 421.
+//!   Empty (default): only the loopback names on a loopback bind, no check on any other bind
 //! - `SOF_LOG_LEVEL` / `--log-level`: Log level (default: info)
 //! - `SOF_MAX_BODY_SIZE` / `--max-body-size`: Max request size in bytes (default: 10MB).
 //!   Applies to the decompressed body for compressed requests.
@@ -170,6 +173,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         addr.ip(),
         "run views, read what SOF_SERVER_SOURCE_PREFIXES allows, and use the terminology server",
     );
+    if !helios_sof::app::allowed_hosts(&config).is_enforced()
+        && config.allowed_hosts.trim().is_empty()
+    {
+        warn!(
+            host = %config.host,
+            "The Host header of requests is not checked on this bind address; \
+             set SOF_ALLOWED_HOSTS to the names this server is reached by"
+        );
+    }
 
     // Create the server
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -204,13 +216,15 @@ fn config_for_log(config: &ServerConfig) -> String {
         cors_headers,
         terminology_server,
         source_prefixes,
+        allowed_hosts,
     } = config;
     format!(
         "ServerConfig {{ port: {port}, host: {host:?}, log_level: {log_level:?}, \
          max_body_size: {max_body_size}, request_timeout: {request_timeout}, \
          enable_cors: {enable_cors}, cors_origins: {cors_origins:?}, \
          cors_methods: {cors_methods:?}, cors_headers: {cors_headers:?}, \
-         terminology_server: {:?}, source_prefixes: {source_prefixes:?} }}",
+         terminology_server: {:?}, source_prefixes: {source_prefixes:?}, \
+         allowed_hosts: {allowed_hosts:?} }}",
         terminology_server.as_deref().map(redact_url)
     )
 }
@@ -224,7 +238,7 @@ fn parse_args() -> ServerConfig {
         author,
         version,
         about = "SQL-on-FHIR HTTP server",
-        long_about = "HTTP server providing SQL-on-FHIR ViewDefinition transformation capabilities\n\nEnvironment variables:\n  SOF_SERVER_PORT - Server port (default: 8080)\n  SOF_SERVER_HOST - Server host (default: 127.0.0.1)\n  SOF_LOG_LEVEL - Log level: error, warn, info, debug, trace (default: info)\n  SOF_MAX_BODY_SIZE - Maximum request body size in bytes (default: 10485760)\n  SOF_REQUEST_TIMEOUT - Request timeout in seconds (default: 30)\n  SOF_ENABLE_CORS - Enable CORS: true/false (default: true)\n  SOF_CORS_ORIGINS - Allowed origins (comma-separated, * for any) (default: *)\n  SOF_CORS_METHODS - Allowed methods (comma-separated, * for any) (default: GET,POST,PUT,DELETE,OPTIONS)\n  SOF_CORS_HEADERS - Allowed headers (comma-separated, * for any) (default: common headers)\n\nNote: When using wildcard (*) origins, credentials are disabled for security."
+        long_about = "HTTP server providing SQL-on-FHIR ViewDefinition transformation capabilities\n\nEnvironment variables:\n  SOF_SERVER_PORT - Server port (default: 8080)\n  SOF_SERVER_HOST - Server host (default: 127.0.0.1)\n  SOF_ALLOWED_HOSTS - Host names requests may be addressed to (comma-separated, * for any); empty checks only a loopback bind (default: empty)\n  SOF_LOG_LEVEL - Log level: error, warn, info, debug, trace (default: info)\n  SOF_MAX_BODY_SIZE - Maximum request body size in bytes (default: 10485760)\n  SOF_REQUEST_TIMEOUT - Request timeout in seconds (default: 30)\n  SOF_ENABLE_CORS - Enable CORS: true/false (default: true)\n  SOF_CORS_ORIGINS - Allowed origins (comma-separated, * for any) (default: *)\n  SOF_CORS_METHODS - Allowed methods (comma-separated, * for any) (default: GET,POST,PUT,DELETE,OPTIONS)\n  SOF_CORS_HEADERS - Allowed headers (comma-separated, * for any) (default: common headers)\n\nNote: When using wildcard (*) origins, credentials are disabled for security."
     )]
     struct Args {
         /// Port to bind the server to
@@ -239,6 +253,18 @@ fn parse_args() -> ServerConfig {
             default_value = "127.0.0.1"
         )]
         host: String,
+
+        /// Host names requests may be addressed to (comma-separated, or * for
+        /// any).
+        ///
+        /// A request whose `Host` header names another host is refused with 421,
+        /// which is what stops a web page from reaching a loopback-only server
+        /// through DNS rebinding. Ports are not compared. Left empty, the check
+        /// applies only when `host` is a loopback address, and then allows the
+        /// loopback names; any other bind is not checked. The loopback names
+        /// stay allowed when names are listed.
+        #[arg(long, env = "SOF_ALLOWED_HOSTS", default_value = "")]
+        allowed_hosts: String,
 
         /// Log level (error, warn, info, debug, trace)
         #[arg(short, long, env = "SOF_LOG_LEVEL", default_value = "info")]
@@ -321,6 +347,7 @@ fn parse_args() -> ServerConfig {
         cors_headers: args.cors_headers,
         terminology_server: args.terminology_server,
         source_prefixes: args.source_prefixes.with_max_bytes(args.source_max_bytes),
+        allowed_hosts: args.allowed_hosts,
     }
 }
 
