@@ -57,6 +57,25 @@ const EXPORT_PAGE_RESOURCES: usize = 10_000;
 /// cancelled export).
 const PG_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Holds a checked-out pooled client until dropped, then detaches it from
+/// deadpool via [`deadpool_postgres::Object::take`] and drops the raw client
+/// so its TCP connection is closed instead of returned to the pool.
+///
+/// Keeping the [`deadpool_postgres::Object`] inside the background cancel task
+/// until `cancel_query` finishes (or times out) preserves `pool.max_size` as
+/// an upper bound on live server sessions while cancellation is in flight, and
+/// ensures the session is still detached (never recycled) even if the cancel
+/// task is aborted at runtime shutdown.
+struct DetachingClient(Option<deadpool_postgres::Object>);
+
+impl Drop for DetachingClient {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            drop(deadpool_postgres::Object::take(client));
+        }
+    }
+}
+
 /// Guards a checked-out PostgreSQL pooled session while a SQL-on-FHIR
 /// statement may be in flight.
 ///
@@ -65,15 +84,22 @@ const PG_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 /// dropped still-busy client straight back to the pool, stalling the next
 /// checkout behind the abandoned statement.
 ///
-/// While armed, dropping this guard:
-/// 1. Synchronously detaches the session from the pool via
-///    [`deadpool_postgres::Object::take`], freeing the pool slot immediately
-///    and guaranteeing no subsequent checkout can reuse this session.
-/// 2. Spawns a bounded (5 s) background task that sends an out-of-band
-///    PostgreSQL `CancelRequest` via [`tokio_postgres::CancelToken::cancel_query`]
-///    and then drops the detached client (closing the TCP connection). Because
-///    the session is never re-pooled, a late cancel can never reach a recycled
-///    session (#1826).
+/// While armed, dropping this guard moves the pooled session into a
+/// [`DetachingClient`] and spawns a bounded (5 s) background task that:
+/// 1. Sends an out-of-band PostgreSQL `CancelRequest` via
+///    [`tokio_postgres::CancelToken::cancel_query`] while holding the session
+///    (so `pool.max_size` is not exceeded and `(pid, secret)` remains bound).
+/// 2. Drops [`DetachingClient`], detaching the session from deadpool via
+///    [`deadpool_postgres::Object::take`] and closing the TCP connection so a
+///    late cancel can never reach a recycled session (#1826).
+///
+/// If no Tokio runtime is available or the runtime shuts down before the
+/// cancel task runs, [`DetachingClient::drop`] still detaches and closes the
+/// socket without sending a `CancelRequest` (a session `statement_timeout` or
+/// `client_connection_check_interval` bounds unbudgeted server work in that
+/// case). This guard intentionally does not register with
+/// `backends::postgres::cleanup::CleanupTracker`: reindex waits on that
+/// tracker and should not block on up-to-5 s SQL-on-FHIR cancels.
 ///
 /// Call [`Self::disarm`] only after the transaction has rolled back cleanly
 /// (or, outside a transaction, after PostgreSQL has finished the statement) so
@@ -124,11 +150,9 @@ impl Drop for PgCancelGuard {
             drop(client);
             return;
         }
-        // Detach from deadpool synchronously so the pool slot is released now
-        // and no later checkout can ever observe this session.
-        let raw = deadpool_postgres::Object::take(client);
-        let cancel_token = raw.cancel_token();
+        let cancel_token = client.cancel_token();
         let tls = self.tls.take();
+        let detaching = DetachingClient(Some(client));
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
@@ -161,11 +185,9 @@ impl Drop for PgCancelGuard {
                             );
                         }
                     }
-                    // Hold `raw` until the cancel request completes (or times
-                    // out) so PostgreSQL keeps this (pid, secret) slot bound
-                    // while the cancel is in flight, then drop `raw` to close
-                    // the TCP connection permanently.
-                    drop(raw);
+                    // Detach from deadpool and close the TCP connection now
+                    // that the cancel request has finished or timed out.
+                    drop(detaching);
                 });
             }
             Err(_) => {
@@ -173,10 +195,19 @@ impl Drop for PgCancelGuard {
                     runner = "postgres-indb",
                     "no Tokio runtime for PostgreSQL statement cancel; closing detached session"
                 );
-                drop(raw);
+                drop(detaching);
             }
         }
     }
+}
+
+/// Returns whether `e` is a non-fatal PostgreSQL `ErrorResponse`, meaning the
+/// server finished the statement and returned `ReadyForQuery` so the session
+/// can be rolled back and returned to the pool. `FATAL`/`PANIC` errors close
+/// the backend connection, so callers keep the guard armed and detach instead.
+pub(super) fn is_settled_db_error(e: &tokio_postgres::Error) -> bool {
+    e.as_db_error()
+        .is_some_and(|db| !matches!(db.severity(), "FATAL" | "PANIC"))
 }
 
 /// Whether a PostgreSQL streaming fetch left the session idle (`Settled`) or
@@ -217,6 +248,11 @@ impl PgInDbRunner {
     /// Creates a new runner backed by the given connection pool. Uses the
     /// default FHIR version (R4) for compile-time cardinality lookups; call
     /// [`Self::with_fhir_version`] to override.
+    ///
+    /// Out-of-band cancel connections default to `tokio_postgres::NoTls`; TLS
+    /// pools (especially `sslmode=require` or `verify-*`) must chain
+    /// [`Self::with_tls_connector`] so cancellations negotiate TLS with the
+    /// pool's verifier and client credentials.
     pub fn new(pool: Pool) -> Self {
         Self {
             pool,
@@ -539,7 +575,7 @@ pub(super) async fn load_group_documents(
     {
         Ok(stmt) => stmt,
         Err(e) => {
-            if e.as_db_error().is_some() {
+            if is_settled_db_error(&e) {
                 guard.disarm();
             }
             return Err(SofError::Storage(format!("prepare failed: {e}")));
@@ -556,7 +592,7 @@ pub(super) async fn load_group_documents(
             }
             Ok(None) => continue,
             Err(e) => {
-                if e.as_db_error().is_some() {
+                if is_settled_db_error(&e) {
                     guard.disarm();
                 }
                 return Err(SofError::Storage(format!(
@@ -653,23 +689,75 @@ async fn acquire(pool: &Pool) -> Result<deadpool_postgres::Object, SofError> {
         .map_err(|e| SofError::Storage(format!("failed to acquire Postgres connection: {e}")))
 }
 
-/// Opens the transaction a budgeted view reads in, with `statement_timeout`
-/// set locally to `budget` (at least 1 ms: `0` would lift the limit). The
-/// pool's session value is untouched, so it applies again once the
-/// transaction ends.
-async fn begin_with_statement_timeout(
+/// Opens a transaction for a view read, applying `SET LOCAL statement_timeout`
+/// (at least 1 ms: `0` would lift the limit) when `budget` is `Some`. The
+/// pool's session value is untouched, so it applies again once the transaction
+/// ends.
+async fn begin_view_transaction(
     client: &mut tokio_postgres::Client,
-    budget: Duration,
+    budget: Option<Duration>,
 ) -> Result<tokio_postgres::Transaction<'_>, SofError> {
     let tx = client
         .transaction()
         .await
         .map_err(|e| pg_statement_error("failed to begin view transaction", &e, e.to_string()))?;
-    let ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX).max(1);
-    tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
-        .await
-        .map_err(|e| pg_statement_error("failed to set statement budget", &e, e.to_string()))?;
+    if let Some(budget) = budget {
+        let ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX).max(1);
+        tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
+            .await
+            .map_err(|e| pg_statement_error("failed to set statement budget", &e, e.to_string()))?;
+    }
     Ok(tx)
+}
+
+/// Rolls back a transaction whose statement has already settled on PostgreSQL,
+/// without racing the consumer's channel-close signal. Returns `true` only once
+/// PostgreSQL confirms the rollback so the caller may disarm [`PgCancelGuard`].
+async fn rollback_settled(tx: tokio_postgres::Transaction<'_>) -> bool {
+    matches!(
+        tokio::time::timeout(PG_CANCEL_TIMEOUT, tx.rollback()).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Returns a PostgreSQL portal `max_rows` cap when a client-side `limit` can
+/// be bounded cleanly via `Bind` + `Execute(max_rows)` inside a transaction,
+/// avoiding an early stream break and out-of-band cancel on limited runs.
+fn portal_max_rows(limit: Option<usize>) -> Option<i32> {
+    limit
+        .filter(|&cap| cap > 0)
+        .and_then(|cap| i32::try_from(cap).ok())
+}
+
+/// Either a bare pooled client or an open transaction for streaming view reads.
+enum PgExec<'a> {
+    Client(&'a tokio_postgres::Client),
+    Tx(&'a tokio_postgres::Transaction<'a>),
+}
+
+impl PgExec<'_> {
+    async fn prepare(&self, sql: &str) -> Result<tokio_postgres::Statement, tokio_postgres::Error> {
+        match self {
+            PgExec::Client(c) => c.prepare(sql).await,
+            PgExec::Tx(tx) => tx.prepare(sql).await,
+        }
+    }
+
+    async fn query_raw<P, I>(
+        &self,
+        stmt: &tokio_postgres::Statement,
+        params: I,
+    ) -> Result<tokio_postgres::RowStream, tokio_postgres::Error>
+    where
+        P: tokio_postgres::types::BorrowToSql,
+        I: IntoIterator<Item = P>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        match self {
+            PgExec::Client(c) => c.query_raw(stmt, params).await,
+            PgExec::Tx(tx) => tx.query_raw(stmt, params).await,
+        }
+    }
 }
 
 /// Classifies a driver error from a view statement under `context`: a
@@ -704,88 +792,92 @@ async fn stream_pg_rows_inner(
     limit: Option<usize>,
     batcher: &mut RowBatcher,
 ) -> Result<(), SofError> {
+    if limit == Some(0) {
+        return Ok(());
+    }
     let client = tokio::select! {
         biased;
         _ = batcher.closed() => return Ok(()),
         r = acquire(&pool) => r?,
     };
     let mut guard = PgCancelGuard::armed(client, tls);
-    match budget {
-        Some(budget) => {
-            let tx = tokio::select! {
-                biased;
-                _ = batcher.closed() => return Ok(()),
-                r = begin_with_statement_timeout(guard.client_mut(), budget) => r?,
-            };
-            let result = fetch_rows(&tx, &sql, params, &columns, &decodes, limit, batcher).await;
-            match result {
-                Ok(StreamOutcome::Settled) => {
-                    let rolled_back = tokio::select! {
-                        biased;
-                        _ = batcher.closed() => false,
-                        r = tx.rollback() => r.is_ok(),
-                    };
-                    if rolled_back {
+    let portal_cap = portal_max_rows(limit);
+    if budget.is_some() || portal_cap.is_some() {
+        let tx = tokio::select! {
+            biased;
+            _ = batcher.closed() => return Ok(()),
+            r = begin_view_transaction(guard.client_mut(), budget) => r?,
+        };
+        let result = fetch_rows(
+            PgExec::Tx(&tx),
+            &sql,
+            params,
+            &columns,
+            &decodes,
+            limit,
+            portal_cap,
+            batcher,
+        )
+        .await;
+        match result {
+            Ok(StreamOutcome::Settled) => {
+                if rollback_settled(tx).await {
+                    guard.disarm();
+                }
+                Ok(())
+            }
+            Ok(StreamOutcome::Abandoned) => {
+                drop(tx);
+                Ok(())
+            }
+            Err(err) => {
+                if err.settled {
+                    if rollback_settled(tx).await {
                         guard.disarm();
                     }
-                    Ok(())
-                }
-                Ok(StreamOutcome::Abandoned) => {
+                } else {
                     drop(tx);
-                    Ok(())
                 }
-                Err(err) => {
-                    if err.settled {
-                        let rolled_back = tokio::select! {
-                            biased;
-                            _ = batcher.closed() => false,
-                            r = tx.rollback() => r.is_ok(),
-                        };
-                        if rolled_back {
-                            guard.disarm();
-                        }
-                    } else {
-                        drop(tx);
-                    }
-                    Err(err.error)
-                }
+                Err(err.error)
             }
         }
-        None => {
-            let result = fetch_rows(
-                &***guard.client(),
-                &sql,
-                params,
-                &columns,
-                &decodes,
-                limit,
-                batcher,
-            )
-            .await;
-            match result {
-                Ok(StreamOutcome::Settled) => {
+    } else {
+        let result = fetch_rows(
+            PgExec::Client(guard.client()),
+            &sql,
+            params,
+            &columns,
+            &decodes,
+            limit,
+            None,
+            batcher,
+        )
+        .await;
+        match result {
+            Ok(StreamOutcome::Settled) => {
+                guard.disarm();
+                Ok(())
+            }
+            Ok(StreamOutcome::Abandoned) => Ok(()),
+            Err(err) => {
+                if err.settled {
                     guard.disarm();
-                    Ok(())
                 }
-                Ok(StreamOutcome::Abandoned) => Ok(()),
-                Err(err) => {
-                    if err.settled {
-                        guard.disarm();
-                    }
-                    Err(err.error)
-                }
+                Err(err.error)
             }
         }
     }
 }
 
-async fn fetch_rows<C: GenericClient>(
-    exec: &C,
+#[allow(clippy::too_many_arguments)]
+async fn fetch_rows(
+    exec: PgExec<'_>,
     sql: &str,
     params: Vec<PgParam>,
     columns: &[String],
     decodes: &[ColumnDecode],
     limit: Option<usize>,
+    portal_cap: Option<i32>,
     batcher: &mut RowBatcher,
 ) -> Result<StreamOutcome, FetchError> {
     if std::env::var("PG_SOF_DEBUG_ALL").is_ok() {
@@ -801,38 +893,70 @@ async fn fetch_rows<C: GenericClient>(
             eprintln!("[PG_SOF_DEBUG] prepare failed: {e}\n--- SQL ---\n{sql}\n---");
         }
         FetchError {
-            settled: e.as_db_error().is_some(),
+            settled: is_settled_db_error(&e),
             error: pg_statement_error("failed to prepare SQL", &e, e.to_string()),
         }
     })?;
 
-    // Build boxed params for query_raw; these are 'static + Send
+    // Build boxed params for bind/query_raw; these are 'static + Send
     let boxed = box_params(params);
 
-    // query_raw needs a slice of &dyn ToSql + Sync. Build references that borrow
-    // from `boxed` — both live in this async block's stack frame, so no lifetime
-    // issue (the future holds them until the stream is exhausted).
+    // query_raw/bind need a slice of &dyn ToSql + Sync. Build references that
+    // borrow from `boxed` — both live in this async block's stack frame.
     let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed
         .iter()
         .map(|b| b.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
         .collect();
 
-    let raw = tokio::select! {
-        biased;
-        _ = batcher.closed() => return Ok(StreamOutcome::Abandoned),
-        r = exec.query_raw(&stmt, param_refs.iter().copied()) => r,
-    }
-    .map_err(|e| {
-        if std::env::var("PG_SOF_DEBUG").is_ok() {
-            eprintln!("[PG_SOF_DEBUG] query failed: {e}\n--- SQL ---\n{sql}\n---");
+    // Keep `_portal` alive until after `raw` is dropped so Portal::drop's Close
+    // message is never pipelined ahead of an active RowStream.
+    let (_portal, raw) = match (exec, portal_cap) {
+        (PgExec::Tx(tx), Some(max_rows)) => {
+            let portal = tokio::select! {
+                biased;
+                _ = batcher.closed() => return Ok(StreamOutcome::Abandoned),
+                r = tx.bind(&stmt, &param_refs) => r,
+            }
+            .map_err(|e| FetchError {
+                settled: is_settled_db_error(&e),
+                error: pg_statement_error("failed to bind portal", &e, e.to_string()),
+            })?;
+            let raw = tokio::select! {
+                biased;
+                _ = batcher.closed() => return Ok(StreamOutcome::Abandoned),
+                r = tx.query_portal_raw(&portal, max_rows) => r,
+            }
+            .map_err(|e| {
+                if std::env::var("PG_SOF_DEBUG").is_ok() {
+                    eprintln!("[PG_SOF_DEBUG] query failed: {e}\n--- SQL ---\n{sql}\n---");
+                }
+                FetchError {
+                    settled: is_settled_db_error(&e),
+                    error: pg_statement_error("query execution failed", &e, e.to_string()),
+                }
+            })?;
+            (Some(portal), raw)
         }
-        FetchError {
-            settled: e.as_db_error().is_some(),
-            error: pg_statement_error("query execution failed", &e, e.to_string()),
+        (exec, _) => {
+            let raw = tokio::select! {
+                biased;
+                _ = batcher.closed() => return Ok(StreamOutcome::Abandoned),
+                r = exec.query_raw(&stmt, param_refs.iter().copied()) => r,
+            }
+            .map_err(|e| {
+                if std::env::var("PG_SOF_DEBUG").is_ok() {
+                    eprintln!("[PG_SOF_DEBUG] query failed: {e}\n--- SQL ---\n{sql}\n---");
+                }
+                FetchError {
+                    settled: is_settled_db_error(&e),
+                    error: pg_statement_error("query execution failed", &e, e.to_string()),
+                }
+            })?;
+            (None, raw)
         }
-    })?;
+    };
 
-    // params no longer needed after query_raw returns (data sent to DB)
+    // params no longer needed after Execute/Bind returns (data sent to DB)
     drop(param_refs);
     drop(boxed);
 
@@ -863,11 +987,11 @@ async fn fetch_rows<C: GenericClient>(
         let Some(row_result) = next else { break };
         match row_result {
             Ok(pg_row) => {
-                if let Some(cap) = limit {
-                    if count >= cap {
-                        outcome = StreamOutcome::Abandoned;
-                        break;
-                    }
+                if let Some(cap) = limit
+                    && count >= cap
+                {
+                    outcome = StreamOutcome::Abandoned;
+                    break;
                 }
                 count += 1;
                 match row_to_json(&pg_row, columns, decodes) {
@@ -883,12 +1007,24 @@ async fn fetch_rows<C: GenericClient>(
                         break;
                     }
                 }
+                if portal_cap.is_some() && limit.is_some_and(|cap| count >= cap) {
+                    // PostgreSQL stops executing after `portal_cap` rows; drain
+                    // the terminal PortalSuspended/CommandComplete message so
+                    // the transaction can roll back and reuse the session.
+                    if !matches!(
+                        tokio::time::timeout(PG_CANCEL_TIMEOUT, raw.next()).await,
+                        Ok(None)
+                    ) {
+                        outcome = StreamOutcome::Abandoned;
+                    }
+                    break;
+                }
             }
             Err(e) => {
                 if std::env::var("PG_SOF_DEBUG").is_ok() {
                     eprintln!("[PG_SOF_DEBUG] row error: {e}\n--- SQL ---\n{sql}\n---");
                 }
-                if e.as_db_error().is_none() {
+                if !is_settled_db_error(&e) {
                     outcome = StreamOutcome::Abandoned;
                 }
                 batcher
@@ -1067,7 +1203,7 @@ async fn stream_pg_pages_inner(
             let tx = tokio::select! {
                 biased;
                 _ = batcher.closed() => return Ok(()),
-                r = begin_with_statement_timeout(guard.client_mut(), budget) => r?,
+                r = begin_view_transaction(guard.client_mut(), Some(budget)) => r?,
             };
             let result = fetch_pages(
                 &tx, sql, params, columns, decodes, limit, page_size, batcher,
@@ -1075,12 +1211,7 @@ async fn stream_pg_pages_inner(
             .await;
             match result {
                 Ok(StreamOutcome::Settled) => {
-                    let rolled_back = tokio::select! {
-                        biased;
-                        _ = batcher.closed() => false,
-                        r = tx.rollback() => r.is_ok(),
-                    };
-                    if rolled_back {
+                    if rollback_settled(tx).await {
                         guard.disarm();
                     }
                     Ok(())
@@ -1091,12 +1222,7 @@ async fn stream_pg_pages_inner(
                 }
                 Err(err) => {
                     if err.settled {
-                        let rolled_back = tokio::select! {
-                            biased;
-                            _ = batcher.closed() => false,
-                            r = tx.rollback() => r.is_ok(),
-                        };
-                        if rolled_back {
+                        if rollback_settled(tx).await {
                             guard.disarm();
                         }
                     } else {
@@ -1173,7 +1299,7 @@ async fn fetch_pages<C: GenericClient>(
         r = exec.prepare(export_bound_sql()) => r,
     }
     .map_err(|e| FetchError {
-        settled: e.as_db_error().is_some(),
+        settled: is_settled_db_error(&e),
         error: pg_statement_error("failed to prepare SQL", &e, pg_error_text(&e)),
     })?;
     let page_stmt = tokio::select! {
@@ -1182,7 +1308,7 @@ async fn fetch_pages<C: GenericClient>(
         r = exec.prepare(&sql) => r,
     }
     .map_err(|e| FetchError {
-        settled: e.as_db_error().is_some(),
+        settled: is_settled_db_error(&e),
         error: pg_statement_error("failed to prepare SQL", &e, pg_error_text(&e)),
     })?;
     let page_limit = i64::try_from(page_size).unwrap_or(i64::MAX);
@@ -1202,7 +1328,7 @@ async fn fetch_pages<C: GenericClient>(
             r = exec.query_opt(&bound_stmt, &bound_params) => r,
         }
         .map_err(|e| FetchError {
-            settled: e.as_db_error().is_some(),
+            settled: is_settled_db_error(&e),
             error: pg_statement_error("page bound error", &e, pg_error_text(&e)),
         })?;
         let Some(bound) = bound else { break };
@@ -1228,7 +1354,7 @@ async fn fetch_pages<C: GenericClient>(
                 eprintln!("[PG_SOF_DEBUG] page error: {e}\n--- SQL ---\n{sql}\n---");
             }
             FetchError {
-                settled: e.as_db_error().is_some(),
+                settled: is_settled_db_error(&e),
                 error: pg_statement_error(
                     "row error",
                     &e,
@@ -1311,92 +1437,95 @@ async fn stream_pg_batches_inner(
     limit: Option<usize>,
     tx: &BatchSender,
 ) -> Result<(), SofError> {
+    if limit == Some(0) {
+        return Ok(());
+    }
     let client = tokio::select! {
         biased;
         _ = tx.closed() => return Ok(()),
         r = acquire(&pool) => r?,
     };
     let mut guard = PgCancelGuard::armed(client, tls);
-    match budget {
-        Some(budget) => {
-            let pg_tx = tokio::select! {
-                biased;
-                _ = tx.closed() => return Ok(()),
-                r = begin_with_statement_timeout(guard.client_mut(), budget) => r?,
-            };
-            let result =
-                fetch_batches(&pg_tx, sql, params, columns, decodes, declared, limit, tx).await;
-            match result {
-                Ok(StreamOutcome::Settled) => {
-                    let rolled_back = tokio::select! {
-                        biased;
-                        _ = tx.closed() => false,
-                        r = pg_tx.rollback() => r.is_ok(),
-                    };
-                    if rolled_back {
+    let portal_cap = portal_max_rows(limit);
+    if budget.is_some() || portal_cap.is_some() {
+        let pg_tx = tokio::select! {
+            biased;
+            _ = tx.closed() => return Ok(()),
+            r = begin_view_transaction(guard.client_mut(), budget) => r?,
+        };
+        let result = fetch_batches(
+            PgExec::Tx(&pg_tx),
+            sql,
+            params,
+            columns,
+            decodes,
+            declared,
+            limit,
+            portal_cap,
+            tx,
+        )
+        .await;
+        match result {
+            Ok(StreamOutcome::Settled) => {
+                if rollback_settled(pg_tx).await {
+                    guard.disarm();
+                }
+                Ok(())
+            }
+            Ok(StreamOutcome::Abandoned) => {
+                drop(pg_tx);
+                Ok(())
+            }
+            Err(err) => {
+                if err.settled {
+                    if rollback_settled(pg_tx).await {
                         guard.disarm();
                     }
-                    Ok(())
-                }
-                Ok(StreamOutcome::Abandoned) => {
+                } else {
                     drop(pg_tx);
-                    Ok(())
                 }
-                Err(err) => {
-                    if err.settled {
-                        let rolled_back = tokio::select! {
-                            biased;
-                            _ = tx.closed() => false,
-                            r = pg_tx.rollback() => r.is_ok(),
-                        };
-                        if rolled_back {
-                            guard.disarm();
-                        }
-                    } else {
-                        drop(pg_tx);
-                    }
-                    Err(err.error)
-                }
+                Err(err.error)
             }
         }
-        None => {
-            let result = fetch_batches(
-                &***guard.client(),
-                sql,
-                params,
-                columns,
-                decodes,
-                declared,
-                limit,
-                tx,
-            )
-            .await;
-            match result {
-                Ok(StreamOutcome::Settled) => {
+    } else {
+        let result = fetch_batches(
+            PgExec::Client(guard.client()),
+            sql,
+            params,
+            columns,
+            decodes,
+            declared,
+            limit,
+            None,
+            tx,
+        )
+        .await;
+        match result {
+            Ok(StreamOutcome::Settled) => {
+                guard.disarm();
+                Ok(())
+            }
+            Ok(StreamOutcome::Abandoned) => Ok(()),
+            Err(err) => {
+                if err.settled {
                     guard.disarm();
-                    Ok(())
                 }
-                Ok(StreamOutcome::Abandoned) => Ok(()),
-                Err(err) => {
-                    if err.settled {
-                        guard.disarm();
-                    }
-                    Err(err.error)
-                }
+                Err(err.error)
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_batches<C: GenericClient>(
-    exec: &C,
+async fn fetch_batches(
+    exec: PgExec<'_>,
     sql: String,
     params: Vec<PgParam>,
     columns: Vec<String>,
     decodes: Vec<ColumnDecode>,
     declared: &[DeclaredColumn],
     limit: Option<usize>,
+    portal_cap: Option<i32>,
     tx: &BatchSender,
 ) -> Result<StreamOutcome, FetchError> {
     let stmt = tokio::select! {
@@ -1405,7 +1534,7 @@ async fn fetch_batches<C: GenericClient>(
         r = exec.prepare(&sql) => r,
     }
     .map_err(|e| FetchError {
-        settled: e.as_db_error().is_some(),
+        settled: is_settled_db_error(&e),
         error: pg_statement_error("failed to prepare SQL", &e, e.to_string()),
     })?;
     let boxed = box_params(params);
@@ -1413,15 +1542,43 @@ async fn fetch_batches<C: GenericClient>(
         .iter()
         .map(|b| b.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
         .collect();
-    let raw = tokio::select! {
-        biased;
-        _ = tx.closed() => return Ok(StreamOutcome::Abandoned),
-        r = exec.query_raw(&stmt, param_refs.iter().copied()) => r,
-    }
-    .map_err(|e| FetchError {
-        settled: e.as_db_error().is_some(),
-        error: pg_statement_error("query execution failed", &e, e.to_string()),
-    })?;
+    // Keep `_portal` alive until after `raw` is dropped so Portal::drop's Close
+    // message is never pipelined ahead of an active RowStream.
+    let (_portal, raw) = match (exec, portal_cap) {
+        (PgExec::Tx(pg_tx), Some(max_rows)) => {
+            let portal = tokio::select! {
+                biased;
+                _ = tx.closed() => return Ok(StreamOutcome::Abandoned),
+                r = pg_tx.bind(&stmt, &param_refs) => r,
+            }
+            .map_err(|e| FetchError {
+                settled: is_settled_db_error(&e),
+                error: pg_statement_error("failed to bind portal", &e, e.to_string()),
+            })?;
+            let raw = tokio::select! {
+                biased;
+                _ = tx.closed() => return Ok(StreamOutcome::Abandoned),
+                r = pg_tx.query_portal_raw(&portal, max_rows) => r,
+            }
+            .map_err(|e| FetchError {
+                settled: is_settled_db_error(&e),
+                error: pg_statement_error("query execution failed", &e, e.to_string()),
+            })?;
+            (Some(portal), raw)
+        }
+        (exec, _) => {
+            let raw = tokio::select! {
+                biased;
+                _ = tx.closed() => return Ok(StreamOutcome::Abandoned),
+                r = exec.query_raw(&stmt, param_refs.iter().copied()) => r,
+            }
+            .map_err(|e| FetchError {
+                settled: is_settled_db_error(&e),
+                error: pg_statement_error("query execution failed", &e, e.to_string()),
+            })?;
+            (None, raw)
+        }
+    };
     drop(param_refs);
     drop(boxed);
     futures::pin_mut!(raw);
@@ -1460,7 +1617,7 @@ async fn fetch_batches<C: GenericClient>(
         let pg_row = match row_result {
             Ok(r) => r,
             Err(e) => {
-                if e.as_db_error().is_none() {
+                if !is_settled_db_error(&e) {
                     outcome = StreamOutcome::Abandoned;
                 }
                 let _ = tx
@@ -1474,11 +1631,11 @@ async fn fetch_batches<C: GenericClient>(
                 break;
             }
         };
-        if let Some(cap) = limit {
-            if count >= cap {
-                outcome = StreamOutcome::Abandoned;
-                break;
-            }
+        if let Some(cap) = limit
+            && count >= cap
+        {
+            outcome = StreamOutcome::Abandoned;
+            break;
         }
         count += 1;
         if let Err(e) = append_pg_row(&mut builder, &pg_row, &columns, &decodes) {
@@ -1506,6 +1663,18 @@ async fn fetch_batches<C: GenericClient>(
                     break;
                 }
             }
+        }
+        if portal_cap.is_some() && limit.is_some_and(|cap| count >= cap) {
+            // PostgreSQL stops executing after `portal_cap` rows; drain the
+            // terminal PortalSuspended/CommandComplete message so the
+            // transaction can roll back cleanly and reuse the session.
+            if !matches!(
+                tokio::time::timeout(PG_CANCEL_TIMEOUT, raw.next()).await,
+                Ok(None)
+            ) {
+                outcome = StreamOutcome::Abandoned;
+            }
+            break;
         }
     }
 

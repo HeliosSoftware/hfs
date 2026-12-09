@@ -37,7 +37,9 @@ use crate::tenant::TenantContext;
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
 use super::native_query::{NativeParam, StoredViewRef, StoredViews, compose};
-use super::postgres::{PgCancelGuard, PgParam, box_params, load_group_documents};
+use super::postgres::{
+    PgCancelGuard, PgParam, box_params, is_settled_db_error, load_group_documents,
+};
 use super::stored_view::{CATALOG_TABLE, STALE_TABLE, StoredViewsState, qualified_table};
 
 /// Stored copies of the query's ViewDefinitions that are complete as of the
@@ -191,7 +193,7 @@ async fn wait_for_builds(
                 break;
             }
             Err(e) => {
-                if e.as_db_error().is_some() {
+                if is_settled_db_error(&e) {
                     guard.disarm();
                 }
                 warn!(runner = "postgres-indb", error = %e, "stored view wait ended early");

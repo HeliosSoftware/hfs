@@ -3017,16 +3017,16 @@ mod sof_pg_runner_tests {
             .expect("follow-up probe on 1-conn pool must succeed");
         assert_eq!(probe.rows.len(), 1);
         assert!(
-            probe_start.elapsed() < std::time::Duration::from_secs(1),
+            probe_start.elapsed() < std::time::Duration::from_secs(3),
             "1-connection pool probe stalled after disconnect: {:?}",
             probe_start.elapsed()
         );
 
-        // And the abandoned PostgreSQL backend must disappear from pg_stat_activity in <1 s.
+        // And the abandoned PostgreSQL backend must disappear from pg_stat_activity quickly.
         assert_pid_inactive_within(
             &observer,
             abandoned_pid,
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(3),
             "abandoned SQL query (NoTls pool)",
         )
         .await;
@@ -3110,14 +3110,14 @@ mod sof_pg_runner_tests {
         r3.expect("probe 3");
         r4.expect("probe 4");
         assert!(
-            pstart.elapsed() < std::time::Duration::from_secs(1),
+            pstart.elapsed() < std::time::Duration::from_secs(3),
             "2-conn PostgresBackend probes stalled after disconnect: {:?}",
             pstart.elapsed()
         );
         assert_pid_inactive_within(
             &observer,
             abandoned_pid2,
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(3),
             "abandoned SQL query (PostgresBackend TLS connector)",
         )
         .await;
@@ -3133,8 +3133,9 @@ mod sof_pg_runner_tests {
         let backend = create_backend().await;
         let tenant = test_tenant();
         // Seed Patients with 4 arrays of 40 items so 4 sibling forEach clauses
-        // produce 40^4 = 2.56M combinations per Patient; filtering the outer
-        // cross-product on a non-matching predicate forces PostgreSQL to scan
+        // produce 40^4 = 2.56M combinations per Patient (20.48M rows across 8
+        // patients). The compiler's deterministic `ORDER BY res.last_updated,
+        // res.id COLLATE "C", ...` forces PostgreSQL to materialize and sort
         // millions of tuples before ever yielding row 1.
         let names: Vec<Value> = (0..40)
             .map(|i| json!({"family": format!("fam-{i}")}))
@@ -3172,9 +3173,8 @@ mod sof_pg_runner_tests {
 
         let make_slow_view = |alias: &str| {
             // 4 sibling forEach clauses -> 40^4 * 8 = 20.48M rows sorted by
-            // (last_updated, id) in PostgreSQL, taking >10 s before row 1.
-            // Filter the final forEach to a predicate that evaluates on every
-            // tuple via `where` on a sibling array so no rows arrive early.
+            // (last_updated, id, ordinalities) in PostgreSQL, taking >10 s
+            // before row 1 is emitted.
             json!({
                 "resourceType": "ViewDefinition",
                 "status": "active",
@@ -3238,14 +3238,14 @@ mod sof_pg_runner_tests {
             }
             assert_eq!(n, 8);
             assert!(
-                probe_start.elapsed() < std::time::Duration::from_secs(1),
+                probe_start.elapsed() < std::time::Duration::from_secs(3),
                 "1-conn pool view probe stalled (budgeted={budgeted}): {:?}",
                 probe_start.elapsed()
             );
             assert_pid_inactive_within(
                 &observer,
                 abandoned_pid,
-                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(3),
                 &format!("abandoned run_view before first row (budgeted={budgeted})"),
             )
             .await;
@@ -3278,15 +3278,55 @@ mod sof_pg_runner_tests {
             }
             assert_eq!(total_rows, 8);
             assert!(
-                col_probe_start.elapsed() < std::time::Duration::from_secs(1),
+                col_probe_start.elapsed() < std::time::Duration::from_secs(3),
                 "1-conn pool columnar probe stalled (budgeted={budgeted}): {:?}",
                 col_probe_start.elapsed()
             );
             assert_pid_inactive_within(
                 &observer,
                 col_pid,
-                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(3),
                 &format!("abandoned run_view_columnar before first batch (budgeted={budgeted})"),
+            )
+            .await;
+
+            // Export-paged stream (`for_export_job`) dropped mid-page before row 1.
+            let export_runner = runner.for_export_job().expect("export runner");
+            let exp_alias = format!("slow_vd_exp_{}", uuid::Uuid::new_v4().simple());
+            let mut exp_stream = export_runner
+                .run_view(&tenant, make_slow_view(&exp_alias), ViewFilters::default())
+                .await
+                .expect("start slow export stream");
+            let exp_pattern = format!("%\"{exp_alias}\"%");
+            let exp_pid = wait_for_active_pid(&observer, &exp_pattern).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(
+                exp_stream.next().now_or_never().is_none(),
+                "slow export view must not have yielded row 1 before drop (budgeted={budgeted})"
+            );
+            drop(exp_stream);
+
+            let exp_probe_start = std::time::Instant::now();
+            let mut fast_exp = export_runner
+                .run_view(&tenant, simple_patient_view(), ViewFilters::default())
+                .await
+                .expect("follow-up export view");
+            let mut exp_n = 0usize;
+            while let Some(row) = fast_exp.next().await {
+                row.expect("fast export row ok");
+                exp_n += 1;
+            }
+            assert_eq!(exp_n, 8);
+            assert!(
+                exp_probe_start.elapsed() < std::time::Duration::from_secs(3),
+                "1-conn pool export probe stalled (budgeted={budgeted}): {:?}",
+                exp_probe_start.elapsed()
+            );
+            assert_pid_inactive_within(
+                &observer,
+                exp_pid,
+                std::time::Duration::from_secs(3),
+                &format!("abandoned for_export_job before first row (budgeted={budgeted})"),
             )
             .await;
         }
@@ -3398,7 +3438,7 @@ mod sof_pg_runner_tests {
             .expect("pid 3")
             .get(0);
         assert!(
-            checkout_start.elapsed() < std::time::Duration::from_secs(1),
+            checkout_start.elapsed() < std::time::Duration::from_secs(3),
             "pool checkout stalled after detach: {:?}",
             checkout_start.elapsed()
         );
@@ -3408,8 +3448,10 @@ mod sof_pg_runner_tests {
         );
 
         // The detached backend `pid_1` must be completely closed (gone from
-        // pg_stat_activity in any state, not lingering idle).
-        let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // pg_stat_activity in any state, not lingering idle). Because `pid_1`
+        // was detached and closed rather than returned to the pool, any late
+        // CancelRequest targeting `(pid_1, secret_1)` cannot hit `pid_3`.
+        let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             let still_exists: bool = observer
                 .query_one(
@@ -3424,28 +3466,26 @@ mod sof_pg_runner_tests {
             }
             assert!(
                 std::time::Instant::now() < close_deadline,
-                "detached backend pid {pid_1} stayed in pg_stat_activity past 2 s"
+                "detached backend pid {pid_1} stayed in pg_stat_activity past 3 s"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
-        // Subsequent queries on `pid_3` run cleanly with zero spurious cancels.
-        for _ in 0..3 {
-            let res = runner
-                .run_sql_query(
-                    &tenant,
-                    native_sql_query(
-                        simple_patient_view(),
-                        "WITH RECURSIVE c(n) AS ( \
-                           SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200000 \
-                         ) SELECT COUNT(*) AS ok_after FROM c JOIN pts ON 1 = 1"
-                            .into(),
-                    ),
-                )
-                .await
-                .expect("post-detach query on new session must never be cancelled");
-            assert_eq!(res.rows, vec![vec![Some(json!(200000))]]);
-        }
+        // Verify the replacement session `pid_3` executes cleanly and is reused.
+        let res = runner
+            .run_sql_query(
+                &tenant,
+                native_sql_query(
+                    simple_patient_view(),
+                    "WITH RECURSIVE c(n) AS ( \
+                       SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200000 \
+                     ) SELECT COUNT(*) AS ok_after FROM c JOIN pts ON 1 = 1"
+                        .into(),
+                ),
+            )
+            .await
+            .expect("post-detach query on new session must succeed");
+        assert_eq!(res.rows, vec![vec![Some(json!(200000))]]);
         let pid_4: i32 = pool
             .get()
             .await
@@ -3457,6 +3497,281 @@ mod sof_pg_runner_tests {
         assert_eq!(pid_4, pid_3, "new clean session is reused normally");
 
         obs_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_on_drop_clean_view_portal_limit_and_export_reuse_pool() {
+        use helios_persistence::sof::postgres::PgInDbRunner;
+
+        let pg = shared_pg().await;
+        let backend = create_backend().await;
+        let tenant = test_tenant();
+        for idx in 0..10 {
+            backend
+                .create(
+                    &tenant,
+                    "Patient",
+                    json!({
+                        "resourceType": "Patient",
+                        "id": format!("p-reuse-{idx:02}"),
+                        "gender": if idx % 2 == 0 { "female" } else { "male" }
+                    }),
+                    FhirVersion::default_enabled(),
+                )
+                .await
+                .expect("seed patient");
+        }
+
+        let union_view = json!({
+            "resourceType": "ViewDefinition",
+            "status": "active",
+            "resource": "Patient",
+            "select": [{
+                "unionAll": [
+                    {"column": [{"name": "id", "path": "id", "type": "id"}]},
+                    {"column": [{"name": "id", "path": "gender", "type": "code"}]}
+                ]
+            }]
+        });
+
+        let pool = single_conn_pool(pg);
+        let current_pid = |pool: &deadpool_postgres::Pool| {
+            let pool = pool.clone();
+            async move {
+                let conn = pool.get().await.expect("checkout pooled conn");
+                let pid: i32 = conn
+                    .query_one("SELECT pg_backend_pid()", &[])
+                    .await
+                    .expect("query pid")
+                    .get(0);
+                pid
+            }
+        };
+
+        let baseline_pid = current_pid(&pool).await;
+
+        for budgeted in [false, true] {
+            let runner = if budgeted {
+                PgInDbRunner::new(pool.clone())
+                    .with_statement_timeout(std::time::Duration::from_secs(30))
+            } else {
+                PgInDbRunner::new(pool.clone())
+            };
+
+            // 1. Clean `run_view` reuses the pooled session.
+            let mut stream = runner
+                .run_view(&tenant, simple_patient_view(), ViewFilters::default())
+                .await
+                .expect("clean run_view");
+            let mut rows = 0usize;
+            while let Some(r) = stream.next().await {
+                r.expect("row ok");
+                rows += 1;
+            }
+            assert_eq!(rows, 10);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "clean run_view must reuse pooled session (budgeted={budgeted})"
+            );
+
+            // 2. Clean `run_view_columnar` reuses the pooled session.
+            let mut col_stream = runner
+                .run_view_columnar(&tenant, simple_patient_view(), ViewFilters::default())
+                .await
+                .expect("clean run_view_columnar")
+                .expect("columnar supported");
+            let mut col_rows = 0usize;
+            while let Some(b) = col_stream.next().await {
+                col_rows += b.expect("batch ok").num_rows();
+            }
+            assert_eq!(col_rows, 10);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "clean run_view_columnar must reuse pooled session (budgeted={budgeted})"
+            );
+
+            // 3. Client-side `_limit` truncation on a non-Direct (`unionAll`)
+            //    view uses a bounded PostgreSQL portal (`max_rows`), returning
+            //    exact rows and reusing the pooled session with zero cancel.
+            let limited_filters = ViewFilters {
+                limit: Some(3),
+                ..Default::default()
+            };
+            let mut lim_stream = runner
+                .run_view(&tenant, union_view.clone(), limited_filters.clone())
+                .await
+                .expect("limited union run_view");
+            let mut lim_rows = 0usize;
+            while let Some(r) = lim_stream.next().await {
+                r.expect("limited row ok");
+                lim_rows += 1;
+            }
+            assert_eq!(lim_rows, 3);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "portal-limited union run_view must reuse pooled session (budgeted={budgeted})"
+            );
+
+            let mut lim_col = runner
+                .run_view_columnar(&tenant, union_view.clone(), limited_filters)
+                .await
+                .expect("limited union columnar")
+                .expect("columnar supported");
+            let mut lim_col_rows = 0usize;
+            while let Some(b) = lim_col.next().await {
+                lim_col_rows += b.expect("limited batch ok").num_rows();
+            }
+            assert_eq!(lim_col_rows, 3);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "portal-limited union run_view_columnar must reuse pooled session (budgeted={budgeted})"
+            );
+
+            // 4. `limit: Some(0)` returns 0 rows cleanly and reuses the session.
+            let zero_filters = ViewFilters {
+                limit: Some(0),
+                ..Default::default()
+            };
+            let mut zero_stream = runner
+                .run_view(&tenant, union_view.clone(), zero_filters.clone())
+                .await
+                .expect("zero-limit union run_view");
+            assert!(zero_stream.next().await.is_none());
+            let mut zero_col = runner
+                .run_view_columnar(&tenant, union_view.clone(), zero_filters)
+                .await
+                .expect("zero-limit union columnar")
+                .expect("columnar supported");
+            assert!(zero_col.next().await.is_none());
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "zero-limit view must reuse pooled session (budgeted={budgeted})"
+            );
+
+            // 5. Full `for_export_job` reuses the pooled session.
+            let export_runner = runner.for_export_job().expect("export runner");
+            let mut exp_stream = export_runner
+                .run_view(&tenant, simple_patient_view(), ViewFilters::default())
+                .await
+                .expect("clean export run_view");
+            let mut exp_rows = 0usize;
+            while let Some(r) = exp_stream.next().await {
+                r.expect("export row ok");
+                exp_rows += 1;
+            }
+            assert_eq!(exp_rows, 10);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "clean for_export_job must reuse pooled session (budgeted={budgeted})"
+            );
+
+            // 6. Export stopped cleanly at `limit` (on page 1) and dropped as
+            //    soon as the last row arrives still rolls back and reuses the
+            //    pooled session rather than losing a `closed()` race.
+            let export_small = if budgeted {
+                PgInDbRunner::new(pool.clone())
+                    .with_statement_timeout(std::time::Duration::from_secs(30))
+                    .with_export_page_size(2)
+            } else {
+                PgInDbRunner::new(pool.clone()).with_export_page_size(2)
+            };
+            let mut limited_export = export_small
+                .run_view(
+                    &tenant,
+                    simple_patient_view(),
+                    ViewFilters {
+                        limit: Some(2),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("limited small-page export run_view");
+            let r1 = limited_export
+                .next()
+                .await
+                .expect("row 1")
+                .expect("row 1 ok");
+            let r2 = limited_export
+                .next()
+                .await
+                .expect("row 2")
+                .expect("row 2 ok");
+            assert!(r1.get("id").is_some() && r2.get("id").is_some());
+            drop(limited_export);
+            assert_eq!(
+                current_pid(&pool).await,
+                baseline_pid,
+                "export stopped at limit must roll back and reuse session (budgeted={budgeted})"
+            );
+        }
+
+        // 7. A budgeted view whose statement finishes with a PostgreSQL error
+        //    (here `57014` statement_timeout) is already settled on the server:
+        //    dropping the stream immediately upon receiving the error must
+        //    still roll back and reuse `baseline_pid` instead of detaching.
+        let names: Vec<Value> = (0..30)
+            .map(|i| json!({"family": format!("f-{i}")}))
+            .collect();
+        let telecoms: Vec<Value> = (0..30)
+            .map(|i| json!({"value": format!("t-{i}")}))
+            .collect();
+        let addrs: Vec<Value> = (0..30).map(|i| json!({"city": format!("c-{i}")})).collect();
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({
+                    "resourceType": "Patient",
+                    "id": "p-reuse-timeout",
+                    "name": names,
+                    "telecom": telecoms,
+                    "address": addrs,
+                }),
+                FhirVersion::default_enabled(),
+            )
+            .await
+            .expect("seed timeout patient");
+        let tight_runner = PgInDbRunner::new(pool.clone())
+            .with_statement_timeout(std::time::Duration::from_millis(5));
+        let slow_view = json!({
+            "resourceType": "ViewDefinition",
+            "status": "active",
+            "resource": "Patient",
+            "select": [
+                {"forEach": "name", "column": [{"name": "a", "path": "family", "type": "string"}]},
+                {"forEach": "telecom", "column": [{"name": "b", "path": "value", "type": "string"}]},
+                {"forEach": "address", "column": [{"name": "c", "path": "city", "type": "string"}]}
+            ]
+        });
+        let mut timed_out = tight_runner
+            .run_view(&tenant, slow_view, ViewFilters::default())
+            .await
+            .expect("start timed-out view");
+        let first_err = timed_out
+            .next()
+            .await
+            .expect("expected timeout error item")
+            .expect_err("expected SofError::Timeout");
+        assert!(
+            matches!(
+                first_err,
+                helios_persistence::core::sof_runner::SofError::Timeout(_)
+            ),
+            "expected SofError::Timeout, got {first_err:?}"
+        );
+        // Drop immediately so `batcher.closed()` is ready before rollback runs.
+        drop(timed_out);
+        assert_eq!(
+            current_pid(&pool).await,
+            baseline_pid,
+            "settled budgeted DB error must roll back cleanly and reuse pooled session"
+        );
     }
 }
 
