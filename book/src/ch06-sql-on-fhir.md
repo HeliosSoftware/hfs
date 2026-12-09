@@ -161,7 +161,8 @@ Security model (default-deny):
 - Hostnames are resolved and validated before connecting, and the HTTP client is
   pinned to the validated addresses (this defeats DNS rebinding). By default a name
   that resolves to a private, loopback, link-local, or otherwise non-public address
-  is **blocked**.
+  is **blocked**. An IPv6 address that carries an IPv4 address (IPv4-mapped,
+  IPv4-compatible, NAT64, 6to4, Teredo) is judged by that IPv4 address.
 - **Internal servers and load balancers** (e.g. Traefik) addressed by hostname are
   supported via `SOF_RESOLVE_ALLOW_PRIVATE_ADDRESSES=true` /
   `--resolve-allow-private-addresses`, which permits allowlisted hosts to resolve
@@ -474,6 +475,8 @@ A Library may declare at most 4 × `HFS_SOF_SQLQUERY_MAX_VDS` `depends-on` entri
 A `unionAll` ViewDefinition can be a dependency of either Library type. Its dependency table has one column per distinct name, retaining the first declaration's position and type; every branch contributes its rows, including duplicates. The SQL emitters still require the branches to declare the same columns in the same order.
 
 For `$sql-run` on HFS and sof-server, a `patient` or `group` body parameter must contain a nonblank `valueReference.reference` or `valueString`. The value is trimmed. Identifier-only or display-only references, unsupported value fields, and empty values return a `400` OperationOutcome naming the parameter. HFS applies this rule to inline resources, stored ViewDefinitions and Library subjects; `$sql-export` uses the same rule.
+
+With authentication enabled, a token needs an unrestricted search grant (for example `user/Observation.rs`, not a `patient/` scope) on every resource type the subject reads. The `patient` and `group` parameters read too: a request that names a `patient` also needs that grant on `Patient`, and one that names a `group` needs it on `Group` and on `Patient`, for the group's members. Without it HFS answers `403` before it looks up the Patient or Group, so the answer does not tell whether the id exists. A `$sql-run` over inline `resource` data reads nothing from the server and needs no grant.
 
 Stored-data runners on SQLite, PostgreSQL and S3 use `HFS_DEFAULT_FHIR_VERSION` for FHIR metadata. A server configured for R5 therefore uses R5 cardinality and compartment rules; correcting an earlier R4 default can change stored-data results on such a server.
 

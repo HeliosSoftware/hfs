@@ -4,8 +4,9 @@
 //! pattern built from the `fixed[x]`/`pattern[x]` constant found at `P`
 //! inside the slice's subtree (`$this` meaning the item root). Discriminator
 //! types we cannot evaluate yet (`type`, `profile`, `exists`, and any path
-//! containing `resolve()` or `extension(...)`) produce a slice with **no
-//! match and no minimum**: it can never produce false cardinality errors,
+//! containing `resolve()` or `extension(...)`), and discriminator paths whose
+//! constants overlap (`system` next to `system.value`), produce a slice with
+//! **no match and no minimum**: it can never produce false cardinality errors,
 //! its constraints simply stay dormant until the matcher lands (Phase 7),
 //! and the generator surfaces a warning.
 //!
@@ -104,7 +105,7 @@ fn build_match(node: &super::tree::Node, discriminators: &[EdDiscriminator]) -> 
             }
             this_constant = Some(constant);
         } else {
-            insert_nested(node, &mut pattern, &disc.path, constant);
+            insert_nested(node, &mut pattern, &disc.path, constant)?;
         }
     }
 
@@ -141,7 +142,17 @@ fn constant_at(node: &super::tree::Node, path: &str) -> Option<Value> {
 
 /// Insert a constant at its path, using objects where no array shape is known.
 /// Repeating segments use arrays, merging sibling paths into the same item.
-fn insert_nested(node: &super::tree::Node, map: &mut Map<String, Value>, path: &str, value: Value) {
+///
+/// Returns `None` when the path overlaps a constant another discriminator
+/// already placed: a segment to descend into holds something other than an
+/// object (or, for a repeating segment, an array whose first item is an
+/// object), or the final segment already holds a different value (#3403).
+fn insert_nested(
+    node: &super::tree::Node,
+    map: &mut Map<String, Value>,
+    path: &str,
+    value: Value,
+) -> Option<()> {
     let mut segments = path.split('.').peekable();
     let mut current_node = Some(node);
     let mut current = map;
@@ -154,8 +165,11 @@ fn insert_nested(node: &super::tree::Node, map: &mut Map<String, Value>, path: &
             } else {
                 value
             };
+            if let Some(existing) = current.get(segment) {
+                return (*existing == value).then_some(());
+            }
             current.insert(segment.to_string(), value);
-            return;
+            return Some(());
         }
         let nested = current.entry(segment.to_string()).or_insert_with(|| {
             let object = Value::Object(Map::new());
@@ -170,7 +184,7 @@ fn insert_nested(node: &super::tree::Node, map: &mut Map<String, Value>, path: &
         } else {
             Some(nested)
         }
-        .and_then(Value::as_object_mut)
-        .expect("nested pattern segment is an object");
+        .and_then(Value::as_object_mut)?;
     }
+    Some(())
 }
