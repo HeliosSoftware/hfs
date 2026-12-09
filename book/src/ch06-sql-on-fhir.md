@@ -161,12 +161,15 @@ Security model (default-deny):
 - Hostnames are resolved and validated before connecting, and the HTTP client is
   pinned to the validated addresses (this defeats DNS rebinding). By default a name
   that resolves to a private, loopback, link-local, or otherwise non-public address
-  is **blocked**. An IPv6 address that carries an IPv4 address (IPv4-mapped,
-  IPv4-compatible, NAT64, 6to4, Teredo) is judged by that IPv4 address.
+  is **blocked**. Non-public includes the IPv6 documentation, benchmarking,
+  discard-only, ORCHID / DRIP identifier and SRv6 SID ranges. An IPv6 address
+  that carries an IPv4 address (IPv4-mapped, IPv4-compatible, IPv4-translated,
+  NAT64, 6to4, Teredo, ISATAP) is judged by that IPv4 address.
 - **Internal servers and load balancers** (e.g. Traefik) addressed by hostname are
   supported via `SOF_RESOLVE_ALLOW_PRIVATE_ADDRESSES=true` /
   `--resolve-allow-private-addresses`, which permits allowlisted hosts to resolve
-  to RFC1918 / IPv6-ULA addresses. Even then, **loopback and link-local (including
+  to RFC1918 / IPv6-ULA addresses (and the deprecated IPv6 site-local
+  `fec0::/10`). Even then, **loopback and link-local (including
   the `169.254.169.254` cloud-metadata endpoint) remain blocked**. Allowlisting a
   literal IP (e.g. `https://10.0.0.5/r4`) is also accepted as an explicit operator
   decision.

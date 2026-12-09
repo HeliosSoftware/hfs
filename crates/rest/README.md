@@ -713,13 +713,19 @@ body above its byte ceiling. The submitter's error artifact says that the
 fetch failed, not what the address answered, so `$bulk-submit` cannot be used
 to map the network around HFS. Nor can it reach that network: without a list,
 no request (the manifest, the metadata document, the token endpoint it names,
-a file, or a redirect hop) goes to a loopback, private (RFC 1918 / RFC 4193),
+a file, or a redirect hop) goes to a loopback, private (RFC 1918 / RFC 4193,
+and the deprecated IPv6 site-local `fec0::/10`),
 link-local (cloud instance metadata included), shared (`100.64.0.0/10`) or
 unspecified address, nor to the reserved and special-purpose ranges
 (`0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, the IPv4 documentation ranges,
-multicast, `240.0.0.0/4`, NAT64 `64:ff9b:1::/48`). An IPv6 address that carries
-an IPv4 address (IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96`, 6to4,
-Teredo) is judged by that IPv4 address. A URL whose host is such an address is refused before any
+multicast, `240.0.0.0/4`, NAT64 `64:ff9b:1::/48`, IPv6 discard-only
+`100::/64`, benchmarking `2001:2::/48`, the non-routable identifier ranges
+`2001:10::/28`, `2001:20::/28` and `2001:30::/28`, the IPv6 documentation
+ranges `2001:db8::/32` and `3fff::/20`, SRv6 SIDs `5f00::/16`). An IPv6
+address that carries an IPv4 address (IPv4-mapped, IPv4-compatible,
+IPv4-translated `::ffff:0:0:0/96`, NAT64 `64:ff9b::/96`, 6to4, Teredo, or an
+ISATAP interface identifier `0:5efe:a.b.c.d` / `200:5efe:a.b.c.d` under any
+prefix) is judged by that IPv4 address. A URL whose host is such an address is refused before any
 request, a kick-off naming one is `400`, and a host name is resolved through a
 resolver that drops those addresses, so a name that points inward, or rebinds
 to an inward address, has nothing to connect to. The submitter reads the same
