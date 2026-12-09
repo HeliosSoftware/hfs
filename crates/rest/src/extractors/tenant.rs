@@ -188,7 +188,16 @@ where
         let mut extractor = Self::resolve(parts, state).await?;
         enforce_provisioned(state, &extractor).await?;
         if state.config().public_url_from_request {
-            extractor.request_base = state.public_url().for_request(&parts.headers);
+            // Forwarding headers count only from a proxy the operator listed.
+            let from_trusted_proxy = parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .is_some_and(|peer| state.config().trusted_proxies.contains(peer.0.ip()));
+            extractor.request_base = state.public_url().for_request(
+                &parts.headers,
+                from_trusted_proxy,
+                state.link_hosts(),
+            );
         }
         // Tell the audit middleware which tenant this request acted on, so its
         // event can be tagged with it (#1515).

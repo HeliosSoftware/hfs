@@ -88,7 +88,7 @@ variable records it in a debug build.
 | `HFS_SERVER_PORT` | 8080 | Server port |
 | `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
 | `HFS_BASE_URL` | http://localhost:8080 | Public HTTP(S) base for response links and `Location` headers |
-| `HFS_PUBLIC_URL_FROM_REQUEST` | false | Build response links and `Location` from the request's address (`X-Forwarded-Proto`/`-Host`/`-Port`, else `Host`), keeping the `HFS_BASE_URL` path |
+| `HFS_PUBLIC_URL_FROM_REQUEST` | false | Build response links and `Location` from the request's address, keeping the `HFS_BASE_URL` path: the `Host` header, or `X-Forwarded-Proto`/`-Host`/`-Port` when the connection comes from a proxy in `HFS_TRUSTED_PROXIES`. The host must be a loopback name, the `HFS_BASE_URL` host or a name in `HFS_ALLOWED_HOSTS`; any other request gets `HFS_BASE_URL` links |
 | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HFS_UI_ENABLED` | true | Serve the web UI at `/ui`; `false` for headless deployments (`/ui` then returns 404 + OperationOutcome) |
 | `HFS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. |

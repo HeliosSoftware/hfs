@@ -1,9 +1,11 @@
 //! `HFS_PUBLIC_URL_FROM_REQUEST`: links in a response follow the address the
 //! request came in on, keeping the path of `HFS_BASE_URL` (#3462).
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum_test::TestServer;
 use helios_fhir::FhirVersion;
@@ -15,8 +17,21 @@ use helios_rest::config::{MultitenancyConfig, TenantRoutingMode};
 use serde_json::{Value, json};
 
 const BASE: &str = "http://hfs.ns.svc.cluster.local:8080/fhir";
+/// The proxy listed in `HFS_TRUSTED_PROXIES`, and a client that is not one.
+const PROXY: &str = "10.0.0.1";
+const CLIENT: &str = "203.0.113.9";
 
 async fn server(public_url_from_request: bool) -> TestServer {
+    server_seen_from(public_url_from_request, CLIENT, "").await
+}
+
+/// A server whose requests arrive from `peer`, answering to `allowed_hosts`
+/// besides the loopback names and the host of [`BASE`].
+async fn server_seen_from(
+    public_url_from_request: bool,
+    peer: &'static str,
+    allowed_hosts: &str,
+) -> TestServer {
     let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -51,10 +66,22 @@ async fn server(public_url_from_request: bool) -> TestServer {
         base_url: BASE.to_string(),
         default_tenant: "t1".to_string(),
         public_url_from_request,
+        trusted_proxies: PROXY.parse().expect("proxy list"),
+        allowed_hosts: allowed_hosts.to_string(),
         ..ServerConfig::for_testing()
     };
     let state = helios_rest::AppState::new(Arc::new(backend), config);
-    TestServer::new(helios_rest::routing::fhir_routes::create_routes(state)).expect("server")
+    let peer: IpAddr = peer.parse().expect("peer address");
+    let routes =
+        helios_rest::routing::fhir_routes::create_routes(state).layer(axum::middleware::from_fn(
+            move |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::new(peer, 4321)));
+                next.run(request).await
+            },
+        ));
+    TestServer::new(routes).expect("server")
 }
 
 fn header(name: &'static str, value: &str) -> (HeaderName, HeaderValue) {
@@ -113,24 +140,57 @@ async fn on_links_use_the_request_host_and_keep_the_path() {
     all_start_with(&urls, "http://localhost:8093/fhir");
 }
 
+const FORWARDED: &[(&str, &str)] = &[
+    ("host", "localhost:8093"),
+    ("x-forwarded-proto", "https"),
+    ("x-forwarded-host", "fhir.example.org"),
+    ("x-forwarded-port", "8443"),
+];
+
 #[tokio::test]
-async fn on_links_use_forwarded_headers() {
+async fn on_links_use_forwarded_headers_from_a_trusted_proxy() {
+    let server = server_seen_from(true, PROXY, "fhir.example.org").await;
+    let urls = search_links(&server, FORWARDED).await;
+    all_start_with(&urls, "https://fhir.example.org:8443/fhir");
+}
+
+#[tokio::test]
+async fn on_forwarded_headers_from_a_direct_client_are_not_read() {
+    let server = server_seen_from(true, CLIENT, "fhir.example.org").await;
+    let urls = search_links(&server, FORWARDED).await;
+    all_start_with(&urls, "http://localhost:8093/fhir");
+}
+
+#[tokio::test]
+async fn on_a_host_the_server_does_not_answer_to_falls_back_to_the_base_url() {
+    // No name is listed, as on a server bound to every address.
     let server = server(true).await;
+    let urls = search_links(&server, &[("host", "evil.test")]).await;
+    all_start_with(&urls, BASE);
+
+    // Not through a trusted proxy either.
+    let server = server_seen_from(true, PROXY, "fhir.example.org").await;
     let urls = search_links(
         &server,
         &[
-            ("host", "hfs:8080"),
-            ("x-forwarded-proto", "https"),
-            ("x-forwarded-host", "fhir.example.org"),
+            ("host", "localhost:8093"),
+            ("x-forwarded-host", "evil.test"),
         ],
     )
     .await;
-    all_start_with(&urls, "https://fhir.example.org/fhir");
+    all_start_with(&urls, BASE);
+}
+
+#[tokio::test]
+async fn on_a_listed_host_is_used() {
+    let server = server_seen_from(true, CLIENT, "fhir.example.org").await;
+    let urls = search_links(&server, &[("host", "fhir.example.org")]).await;
+    all_start_with(&urls, "http://fhir.example.org/fhir");
 }
 
 #[tokio::test]
 async fn on_an_invalid_host_falls_back_to_the_base_url() {
-    let server = server(true).await;
+    let server = server_seen_from(true, PROXY, "*").await;
     let urls = search_links(&server, &[("x-forwarded-host", "user@evil.test")]).await;
     all_start_with(&urls, BASE);
 }

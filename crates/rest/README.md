@@ -1021,10 +1021,13 @@ curl http://localhost:8080/acme/metadata
 # Returns implementation.url: "http://localhost:8080/acme"
 ```
 
-All advertised URLs use `HFS_BASE_URL`. Set it to the public origin and any
+All advertised URLs use `HFS_BASE_URL`, unless `HFS_PUBLIC_URL_FROM_REQUEST`
+is on and the request names a host the server answers to. Set it to the public origin and any
 reverse-proxy prefix, such as `https://fhir.example.com/fhir`. URL-routed
 requests append the selected tenant after that prefix. Header-routed requests
-keep the configured base unchanged. Forwarding headers never override it.
+keep the configured base unchanged. Forwarding headers never override it;
+with `HFS_PUBLIC_URL_FROM_REQUEST` on they are read from proxies in
+`HFS_TRUSTED_PROXIES` only.
 
 ### URL-Based Routing Setup
 
