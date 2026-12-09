@@ -598,6 +598,7 @@ mod sof_peek_postgres_tests {
             timeout: Duration::from_secs(5),
             peek: true,
             peek_order: helios_persistence::core::sof_runner::PeekOrder::Canonical { columns: 2 },
+            export: false,
         };
         let plan_json = backend
             .explain_sql_query(FhirVersion::R4, &explain_ctx, explain_query)
@@ -842,6 +843,7 @@ mod sof_peek_postgres_tests {
             timeout: Duration::from_secs(5),
             peek: true,
             peek_order: helios_persistence::core::sof_runner::PeekOrder::Canonical { columns: 2 },
+            export: false,
         };
         let ids_plan_json = backend
             .explain_sql_query(FhirVersion::R4, &explain_ctx, ids_explain_query)

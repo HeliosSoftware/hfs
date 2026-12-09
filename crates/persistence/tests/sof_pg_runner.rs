@@ -266,6 +266,7 @@ mod sof_pg_runner_tests {
                         timeout: Duration::from_secs(300),
                         peek: false,
                         peek_order: PeekOrder::Preserve,
+                        export: false,
                     },
                 )
                 .await
@@ -4028,6 +4029,7 @@ mod total_order_acceptance {
             timeout: Duration::from_secs(30),
             peek: false,
             peek_order: PeekOrder::Preserve,
+            export: false,
         };
         let collect_ids = |runner: Arc<dyn SofRunner>, tenant: TenantContext, view: Value| async move {
             let mut stream = runner

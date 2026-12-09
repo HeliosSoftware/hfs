@@ -137,6 +137,7 @@ async fn explain_composed(
         timeout: Duration::from_secs(30),
         peek: false,
         peek_order: PeekOrder::Preserve,
+        export: false,
     };
     let composed = compose(
         SqlDialect::Postgres,
@@ -338,6 +339,7 @@ async fn assert_barrier_plan_guarantees(tag: &str) {
         timeout: Duration::from_secs(30),
         peek: false,
         peek_order: PeekOrder::Preserve,
+        export: false,
     };
     let composed = compose(
         SqlDialect::Postgres,

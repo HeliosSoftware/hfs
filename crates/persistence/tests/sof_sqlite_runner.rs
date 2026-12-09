@@ -3359,6 +3359,7 @@ mod columnar_parity {
             timeout: Duration::from_secs(30),
             peek: false,
             peek_order: PeekOrder::Preserve,
+            export: false,
         };
         let collect_ids = |runner: Arc<dyn SofRunner>, tenant: TenantContext, view: Value| async move {
             let mut stream = runner

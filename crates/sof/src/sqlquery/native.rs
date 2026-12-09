@@ -138,6 +138,19 @@ fn rejected(message: impl Into<String>) -> SqlQueryError {
     SqlQueryError::Unsupported(message.into())
 }
 
+/// Optional planner-hint rewrites applied by [`prepare_native_sql_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativeSqlOptions {
+    /// When `true` on PostgreSQL, mark non-recursive top-level CTEs that
+    /// contain a `JOIN` and project an expensive expression (e.g. `regexp_*`)
+    /// evaluated 2+ times downstream as `AS MATERIALIZED`, provided no
+    /// downstream consumer has a filter, join, or ungrouped `LIMIT` that would
+    /// lose pushdown or early-stop behavior.
+    ///
+    /// Callers must leave this `false` for peek, sliced, and `$sql-export` runs.
+    pub materialize_expensive_join_ctes: bool,
+}
+
 /// Checks `sql` (see the module documentation) and re-serializes it for
 /// `dialect`.
 ///
@@ -151,6 +164,25 @@ pub fn prepare_native_sql(
     relations: &HashSet<String>,
     bindings: &[BoundParam],
     first_slot: usize,
+) -> Result<NativeSql, SqlQueryError> {
+    prepare_native_sql_with_options(
+        sql,
+        dialect,
+        relations,
+        bindings,
+        first_slot,
+        NativeSqlOptions::default(),
+    )
+}
+
+/// Like [`prepare_native_sql`], with optional PostgreSQL planner-hint rewrites.
+pub fn prepare_native_sql_with_options(
+    sql: &str,
+    dialect: NativeDialect,
+    relations: &HashSet<String>,
+    bindings: &[BoundParam],
+    first_slot: usize,
+    options: NativeSqlOptions,
 ) -> Result<NativeSql, SqlQueryError> {
     let mut statements = Parser::parse_sql(dialect.parser_dialect().as_ref(), sql)
         .map_err(|e| rejected(format!("SQL parse error: {e}")))?;
@@ -184,6 +216,10 @@ pub fn prepare_native_sql(
     };
     if let ControlFlow::Break(error) = VisitMut::visit(&mut query, &mut binder) {
         return Err(error);
+    }
+
+    if dialect == NativeDialect::Postgres && options.materialize_expensive_join_ctes {
+        super::cte_materialize::materialize_expensive_join_ctes(&mut query);
     }
 
     let statement = query.to_string();

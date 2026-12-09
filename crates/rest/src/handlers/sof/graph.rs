@@ -1531,6 +1531,7 @@ async fn execute_plan_native(
                 timeout,
                 peek: limits.peek,
                 peek_order: limits.peek_order,
+                export: !limits.bound_materialization,
             },
         )
         .await

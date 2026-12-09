@@ -585,6 +585,8 @@ pub struct NativeSqlQuery {
     pub peek: bool,
     /// Outer ordering wrapper for deterministic peek output.
     pub peek_order: PeekOrder,
+    /// True when executing as part of an asynchronous `$sql-export` job.
+    pub export: bool,
 }
 
 /// Abstraction over in-process and in-DB SQL-on-FHIR execution strategies.

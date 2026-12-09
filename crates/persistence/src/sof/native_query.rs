@@ -33,8 +33,8 @@ use std::future::Future;
 
 use helios_fhir::FhirVersion;
 use helios_sof::sqlquery::{
-    ColumnFhirType, NativeDialect, RESERVED_RELATION_PREFIX, SqlQueryError, SqlValue, TableSchema,
-    prepare_native_sql,
+    ColumnFhirType, NativeDialect, NativeSqlOptions, RESERVED_RELATION_PREFIX, SqlQueryError,
+    SqlValue, TableSchema, prepare_native_sql, prepare_native_sql_with_options,
 };
 use serde_json::Value;
 
@@ -651,12 +651,19 @@ where
         composer.add_labels(relation)?;
     }
 
-    let subject = prepare_native_sql(
+    let allow_cte_materialization = dialect == SqlDialect::Postgres
+        && !query.peek
+        && !query.export
+        && query.relations.iter().all(|r| r.slice.is_none());
+    let subject = prepare_native_sql_with_options(
         &query.sql,
         native_dialect(dialect),
         &composer.labels,
         &query.bindings,
         composer.params.len() + 1,
+        NativeSqlOptions {
+            materialize_expensive_join_ctes: allow_cte_materialization,
+        },
     )?;
     for name in &subject.cte_names {
         let lower = name.to_lowercase();
@@ -749,6 +756,7 @@ mod tests {
             timeout: std::time::Duration::from_secs(30),
             peek: false,
             peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
         };
         let pg = compose(
             SqlDialect::Postgres,
@@ -808,6 +816,7 @@ mod tests {
             timeout: std::time::Duration::from_secs(30),
             peek: false,
             peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
         };
         let pg = compose(
             SqlDialect::Postgres,
@@ -882,6 +891,7 @@ mod tests {
             timeout: std::time::Duration::from_secs(30),
             peek: false,
             peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
         };
         let pg = compose(
             SqlDialect::Postgres,
@@ -909,6 +919,149 @@ mod tests {
                 && pg.sql.contains("\"__sof_raw_2\""),
             "view with WHERE reading r.data must keep generate_series barrier:\n{}",
             pg.sql
+        );
+    }
+
+    #[tokio::test]
+    async fn cte_materialization_applies_only_to_non_peek_non_export_non_sliced_postgres() {
+        let orders = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "ServiceRequest",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "order_id", "path": "id", "type": "id"},
+                {"name": "stay_id", "path": "encounter.getReferenceKey()", "type": "string"},
+                {"name": "ordered_at", "path": "authoredOn", "type": "dateTime"}
+            ]}]
+        });
+        let stays = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Encounter",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "stay_id", "path": "id", "type": "id"},
+                {"name": "discharged_at", "path": "period.end", "type": "dateTime"}
+            ]}]
+        });
+        let sql = "\
+            WITH parsed AS ( \
+                SELECT o.order_id, o.stay_id, \
+                       CASE WHEN regexp_like(o.ordered_at, '^20[0-9]{2}') THEN CAST(o.ordered_at AS TIMESTAMPTZ) END AS ordered_ts, \
+                       CASE WHEN regexp_like(s.discharged_at, '^20[0-9]{2}') THEN CAST(s.discharged_at AS TIMESTAMPTZ) END AS discharged_ts \
+                FROM orders o JOIN stays s ON s.stay_id = o.stay_id \
+            ), \
+            filtered AS (SELECT * FROM parsed WHERE ordered_ts < discharged_ts) \
+            SELECT count(*), min(discharged_ts - ordered_ts) FROM filtered";
+        let base_query =
+            |peek: bool, export: bool, slice: Option<crate::core::sof_runner::ViewSlice>| {
+                NativeSqlQuery {
+                    relations: vec![
+                        NativeRelation {
+                            name: "__sof_node_0".to_string(),
+                            display: "orders".to_string(),
+                            labels: vec!["orders".to_string()],
+                            source: NativeRelationSource::View(orders.clone()),
+                            slice,
+                        },
+                        NativeRelation {
+                            name: "__sof_node_1".to_string(),
+                            display: "stays".to_string(),
+                            labels: vec!["stays".to_string()],
+                            source: NativeRelationSource::View(stays.clone()),
+                            slice: None,
+                        },
+                    ],
+                    sql: sql.to_string(),
+                    bindings: Vec::new(),
+                    filters: ViewFilters::default(),
+                    max_rows: 100,
+                    timeout: std::time::Duration::from_secs(30),
+                    peek,
+                    peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+                    export,
+                }
+            };
+
+        let pg_full = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &base_query(false, false, None),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg_full.sql.contains("parsed AS MATERIALIZED ("),
+            "full non-peek PG query should materialize eligible join+regex CTE:\n{}",
+            pg_full.sql
+        );
+
+        let pg_peek = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &base_query(true, false, None),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !pg_peek.sql.contains("AS MATERIALIZED"),
+            "peek query must never materialize CTEs:\n{}",
+            pg_peek.sql
+        );
+
+        let pg_export = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &base_query(false, true, None),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !pg_export.sql.contains("AS MATERIALIZED"),
+            "export query must never materialize CTEs:\n{}",
+            pg_export.sql
+        );
+
+        let pg_sliced = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &base_query(
+                false,
+                false,
+                Some(crate::core::sof_runner::ViewSlice::Range {
+                    after: "a".to_string(),
+                    through: "z".to_string(),
+                }),
+            ),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !pg_sliced.sql.contains("AS MATERIALIZED"),
+            "sliced query must never materialize CTEs:\n{}",
+            pg_sliced.sql
+        );
+
+        let sqlite_full = compose(
+            SqlDialect::Sqlite,
+            FhirVersion::default_enabled(),
+            "t",
+            &base_query(false, false, None),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !sqlite_full.sql.contains("AS MATERIALIZED"),
+            "SQLite query must never materialize CTEs:\n{}",
+            sqlite_full.sql
         );
     }
 }

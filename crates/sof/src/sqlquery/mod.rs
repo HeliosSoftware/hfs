@@ -15,6 +15,7 @@
 //! contains no storage or HTTP concerns.
 
 pub mod bind;
+pub mod cte_materialize;
 pub mod engine;
 pub mod library;
 pub mod native;
@@ -35,7 +36,10 @@ pub use library::{
     DependsOnView, LibraryParameter, SqlQueryLibrary, parse_sqlquery_library,
     parse_sqlquery_library_for,
 };
-pub use native::{NativeDialect, NativeSql, RESERVED_RELATION_PREFIX, prepare_native_sql};
+pub use native::{
+    NativeDialect, NativeSql, NativeSqlOptions, RESERVED_RELATION_PREFIX, prepare_native_sql,
+    prepare_native_sql_with_options,
+};
 pub use output::format_fhir_parameters;
 pub use params::{SqlQueryRunParams, extract_sqlquery_params_from_json};
 pub use projection::{

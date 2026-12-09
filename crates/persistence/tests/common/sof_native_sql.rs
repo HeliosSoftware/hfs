@@ -81,6 +81,7 @@ fn query(relations: Vec<NativeRelation>, sql: &str) -> NativeSqlQuery {
         timeout: Duration::from_secs(30),
         peek: false,
         peek_order: PeekOrder::Preserve,
+        export: false,
     }
 }
 

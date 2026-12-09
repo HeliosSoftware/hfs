@@ -601,6 +601,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             peek: true,
             peek_order: PeekOrder::Canonical { columns: 2 },
+            export: false,
         };
         let composed = compose(
             SqlDialect::Sqlite,
