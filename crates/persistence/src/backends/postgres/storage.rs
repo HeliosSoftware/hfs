@@ -1507,7 +1507,8 @@ impl ResourceStorage for PostgresBackend {
             PgInDbRunner::new(self.pool())
                 .with_fhir_version(fhir_version)
                 .with_search_offloaded(self.is_search_offloaded())
-                .with_search_registries(std::sync::Arc::clone(self.tenant_registries())),
+                .with_search_registries(std::sync::Arc::clone(self.tenant_registries()))
+                .with_tls_connector(self.tls_connector.clone()),
         ))
     }
 

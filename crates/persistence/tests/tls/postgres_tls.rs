@@ -240,3 +240,169 @@ async fn postgres_integration_channel_binding_require_refuses_trust_authenticati
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn postgres_integration_sof_cancel_over_tls_require() {
+    use helios_fhir::FhirVersion;
+    use helios_persistence::core::ResourceStorage;
+    use helios_persistence::core::sof_runner::{
+        NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder, ViewFilters,
+    };
+    use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
+    use serde_json::json;
+
+    let pg = tls_pg().await;
+    let settings = PostgresTlsSettings {
+        mode: PostgresSslMode::Require,
+        channel_binding: PostgresChannelBinding::Require,
+        ..Default::default()
+    };
+    assert!(
+        encrypted(pg, &settings).await.unwrap(),
+        "test server must negotiate TLS under sslmode=require"
+    );
+
+    let backend = PostgresBackend::new(config(pg, &settings))
+        .await
+        .expect("create TLS PostgresBackend");
+    backend.init_schema().await.expect("init TLS test schema");
+    let tenant = TenantContext::new(
+        TenantId::new(format!("tls-cancel-{}", uuid::Uuid::new_v4().simple())),
+        TenantPermissions::full_access(),
+    );
+    backend
+        .create(
+            &tenant,
+            "Patient",
+            json!({"resourceType": "Patient", "id": "p-tls-cancel"}),
+            FhirVersion::default_enabled(),
+        )
+        .await
+        .expect("seed patient");
+
+    // Open an independent TLS observer connection to inspect pg_stat_activity & pg_stat_ssl.
+    let mut obs_cfg = tokio_postgres::Config::new();
+    obs_cfg
+        .host(&pg.host)
+        .port(pg.port)
+        .dbname("postgres")
+        .user("postgres")
+        .password("postgres")
+        .ssl_mode(tokio_postgres::config::SslMode::Require)
+        .channel_binding(tokio_postgres::config::ChannelBinding::Require);
+    let (observer, obs_conn) = obs_cfg
+        .connect(settings.connector().expect("tls connector"))
+        .await
+        .expect("connect TLS observer");
+    let obs_task = tokio::spawn(async move {
+        let _ = obs_conn.await;
+    });
+
+    let runner = backend.sof_runner().expect("postgres sof_runner");
+    let view = json!({
+        "resourceType": "ViewDefinition",
+        "status": "active",
+        "resource": "Patient",
+        "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+    });
+    let make_query = |sql: String| NativeSqlQuery {
+        relations: vec![NativeRelation {
+            name: "__sof_node_0".to_string(),
+            display: "pts".to_string(),
+            labels: vec!["pts".to_string()],
+            source: NativeRelationSource::View(view.clone()),
+            slice: None,
+        }],
+        sql,
+        bindings: Vec::new(),
+        filters: ViewFilters::default(),
+        max_rows: 100,
+        timeout: std::time::Duration::from_secs(60),
+        peek: false,
+        peek_order: PeekOrder::Preserve,
+        export: false,
+    };
+
+    let marker = format!("tls_cancel_{}", uuid::Uuid::new_v4().simple());
+    let slow_query = make_query(format!(
+        "WITH RECURSIVE c(n) AS ( \
+           SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 40000000 \
+         ) SELECT COUNT(*) AS {marker} FROM c JOIN pts ON 1 = 1"
+    ));
+    let pattern = format!("%{marker}%");
+    let mut slow_fut = Box::pin(runner.run_sql_query(&tenant, slow_query));
+    let (abandoned_pid, on_ssl) = tokio::select! {
+        res = &mut slow_fut => panic!("slow TLS query finished before drop: {:?}", res.map(|r| r.rows.len())),
+        observed = async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(row) = observer
+                    .query_opt(
+                        "SELECT a.pid, COALESCE(s.ssl, false) \
+                         FROM pg_stat_activity a \
+                         LEFT JOIN pg_stat_ssl s ON s.pid = a.pid \
+                         WHERE a.pid <> pg_backend_pid() \
+                           AND a.state = 'active' \
+                           AND a.query LIKE $1 \
+                         LIMIT 1",
+                        &[&pattern],
+                    )
+                    .await
+                    .expect("query pg_stat_activity")
+                {
+                    let pid: i32 = row.get(0);
+                    let ssl: bool = row.get(1);
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    return (pid, ssl);
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for active TLS query matching {pattern}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        } => observed,
+    };
+    assert!(
+        on_ssl,
+        "abandoned SOF query backend pid {abandoned_pid} must be connected over TLS"
+    );
+    drop(slow_fut);
+
+    // Both slots of the 2-connection TLS pool must serve follow-up queries promptly.
+    let probe_start = std::time::Instant::now();
+    let (r1, r2) = tokio::join!(
+        runner.run_sql_query(&tenant, make_query("SELECT COUNT(*) AS a FROM pts".into())),
+        runner.run_sql_query(&tenant, make_query("SELECT COUNT(*) AS b FROM pts".into())),
+    );
+    r1.expect("TLS probe 1");
+    r2.expect("TLS probe 2");
+    assert!(
+        probe_start.elapsed() < std::time::Duration::from_secs(3),
+        "2-conn TLS pool stalled after disconnect: {:?}",
+        probe_start.elapsed()
+    );
+
+    // Abandoned backend must leave active state quickly (cancelled over TLS).
+    let cancel_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let active: bool = observer
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND state = 'active')",
+                &[&abandoned_pid],
+            )
+            .await
+            .expect("check pid inactive")
+            .get(0);
+        if !active {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < cancel_deadline,
+            "abandoned TLS backend pid {abandoned_pid} stayed active past 3 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    obs_task.abort();
+}

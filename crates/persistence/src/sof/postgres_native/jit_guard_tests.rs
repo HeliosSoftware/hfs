@@ -510,6 +510,7 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
     }
     let prefilter_res = run_sql_query(
         &pool,
+        None,
         fhir_version,
         &tenant,
         prefilter_branch_join,
@@ -595,7 +596,7 @@ async fn assert_jit_guard_behavior(tag: &str, expect_nestloop_off_for_joins: boo
     let mut failing_join = base_join;
     failing_join.sql =
         "SELECT 1 / 0 AS boom FROM enc e JOIN obs o ON o.enc_ref = 'Encounter/' || e.id".into();
-    let Err(err) = run_sql_query(&pool, fhir_version, &tenant, failing_join, prefilter).await
+    let Err(err) = run_sql_query(&pool, None, fhir_version, &tenant, failing_join, prefilter).await
     else {
         panic!("PG {tag}: division by zero must fail");
     };

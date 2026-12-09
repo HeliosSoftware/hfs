@@ -170,6 +170,10 @@ pub struct PostgresBackend {
     /// retry task holds a `Weak` and exits at its next tick once all backend
     /// handles are dropped.
     legacy_stored_view_cleanup_alive: Arc<()>,
+    /// TLS connector matching the pool's configuration, shared with
+    /// [`crate::sof::postgres::PgInDbRunner`] so out-of-band `CancelRequest`
+    /// connections use the same TLS settings.
+    pub(super) tls_connector: tls::PostgresTlsConnector,
     #[cfg(test)]
     pub(super) reindex_test_hook: Option<Arc<super::storage::ReindexTestHook>>,
     #[cfg(test)]
@@ -895,7 +899,7 @@ impl PostgresBackend {
                     source: None,
                 })
             })?;
-        let pool = Self::create_pool(&config)?;
+        let (pool, tls_connector) = Self::create_pool(&config)?;
 
         // Verify connectivity.
         //
@@ -994,6 +998,7 @@ impl PostgresBackend {
                 super::schema::LEGACY_STORED_VIEW_RETRY_INTERVAL,
             legacy_stored_view_cleanup_retry_running: Arc::new(AtomicBool::new(false)),
             legacy_stored_view_cleanup_alive: Arc::new(()),
+            tls_connector,
             #[cfg(test)]
             reindex_test_hook: None,
             #[cfg(test)]
@@ -1135,7 +1140,7 @@ impl PostgresBackend {
         Ok(config)
     }
 
-    fn create_pool(config: &PostgresConfig) -> StorageResult<Pool> {
+    fn create_pool(config: &PostgresConfig) -> StorageResult<(Pool, tls::PostgresTlsConnector)> {
         let mut cfg = Config::new();
         cfg.host = Some(config.host.clone());
         cfg.port = Some(config.port);
@@ -1181,7 +1186,7 @@ impl PostgresBackend {
 
         let pool = config
             .tls_settings()
-            .pool_builder(&cfg, tls)
+            .pool_builder(&cfg, tls.clone())
             .map_err(|e| {
                 crate::error::StorageError::Backend(BackendError::Internal {
                     backend_name: "postgres".to_string(),
@@ -1213,7 +1218,7 @@ impl PostgresBackend {
                 crate::error::StorageError::Backend(crate::error::connection_failed("postgres", &e))
             })?;
 
-        Ok(pool)
+        Ok((pool, tls))
     }
 
     #[cfg(test)]

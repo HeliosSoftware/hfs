@@ -34,13 +34,16 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tracing::{debug, trace};
 
+use crate::backends::postgres::tls::PostgresTlsConnector;
 use crate::core::sof_runner::{NativeRelationSource, NativeSqlQuery, PeekOrder, SofError};
 use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
 use super::native_query::{NativeParam, compose, compose_with_prefilter, is_full_sql_query};
-use super::postgres::{PgParam, box_params, load_group_documents, load_group_documents_on_client};
+use super::postgres::{
+    PgCancelGuard, PgParam, box_params, load_group_documents, load_group_documents_on_client,
+};
 use super::prefilter::{PrefilterContext, PrefilterOutcome, resolve_pg_prefilter};
 
 /// Remaining whole milliseconds until `deadline`, or [`SqlQueryError::Timeout`]
@@ -101,6 +104,7 @@ fn has_non_sliced_view_where(query: &NativeSqlQuery) -> bool {
 /// Runs `query` for `tenant` as one read-only statement.
 pub(super) async fn run_sql_query(
     pool: &Pool,
+    tls: Option<&PostgresTlsConnector>,
     fhir_version: FhirVersion,
     tenant: &TenantContext,
     query: NativeSqlQuery,
@@ -116,10 +120,12 @@ pub(super) async fn run_sql_query(
     let group_tenant = tenant_id.as_str();
 
     if !peek && has_non_sliced_view_where(&query) {
-        let mut client = pool.get().await.map_err(|e| {
+        let client = pool.get().await.map_err(|e| {
             SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
         })?;
-        let tx = client
+        let mut guard = PgCancelGuard::armed(client, tls.cloned());
+        let tx = guard
+            .client_mut()
             .build_transaction()
             .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
             .read_only(true)
@@ -137,7 +143,9 @@ pub(super) async fn run_sql_query(
         }
         .await
         {
-            let _ = tx.rollback().await;
+            if tx.rollback().await.is_ok() {
+                guard.disarm();
+            }
             return Err(query_error(&e, secs));
         }
         let composed = match compose_with_prefilter(
@@ -175,12 +183,16 @@ pub(super) async fn run_sql_query(
         {
             Ok(composed) => composed,
             Err(e) => {
-                let _ = tx.rollback().await;
+                if tx.rollback().await.is_ok() {
+                    guard.disarm();
+                }
                 return Err(e);
             }
         };
         if let Err(e) = apply_pg18_nestloop_guard(&tx, &query, composed.has_join).await {
-            let _ = tx.rollback().await;
+            if tx.rollback().await.is_ok() {
+                guard.disarm();
+            }
             return Err(query_error(&e, secs));
         }
         debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
@@ -197,7 +209,9 @@ pub(super) async fn run_sql_query(
             query.peek_order,
         )
         .await;
-        let _ = tx.rollback().await;
+        if tx.rollback().await.is_ok() {
+            guard.disarm();
+        }
         return result.map_err(|e| match e {
             Failure::Postgres(e) => query_error(&e, secs),
             Failure::Query(e) => e,
@@ -221,7 +235,7 @@ pub(super) async fn run_sql_query(
                 ),
                 None => Some(timeout),
             };
-            load_group_documents(pool, group_tenant, stored_version, group_budget, &refs).await
+            load_group_documents(pool, tls, group_tenant, stored_version, group_budget, &refs).await
         },
     )
     .await?;
@@ -231,17 +245,21 @@ pub(super) async fn run_sql_query(
     debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
     trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
 
-    let mut client = pool.get().await.map_err(|e| {
+    let client = pool.get().await.map_err(|e| {
         SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
     })?;
-    let tx = client
+    let mut guard = PgCancelGuard::armed(client, tls.cloned());
+    let tx = guard
+        .client_mut()
         .build_transaction()
         .read_only(true)
         .start()
         .await
         .map_err(|e| query_error(&e, secs))?;
     if let Err(e) = apply_planner_guards(&tx, &query, composed.has_join).await {
-        let _ = tx.rollback().await;
+        if tx.rollback().await.is_ok() {
+            guard.disarm();
+        }
         return Err(query_error(&e, secs));
     }
     let result = execute(
@@ -256,7 +274,9 @@ pub(super) async fn run_sql_query(
         query.peek_order,
     )
     .await;
-    let _ = tx.rollback().await;
+    if tx.rollback().await.is_ok() {
+        guard.disarm();
+    }
     result.map_err(|e| match e {
         Failure::Postgres(e) => query_error(&e, secs),
         Failure::Query(e) => e,
@@ -355,6 +375,7 @@ pub(crate) async fn explain_sql_query(
         |refs| async move {
             load_group_documents(
                 pool,
+                None,
                 group_tenant,
                 stored_version,
                 Some(query.timeout),
