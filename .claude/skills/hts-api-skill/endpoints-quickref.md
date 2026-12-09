@@ -158,6 +158,7 @@ Standard `HtsError` → HTTP mapping applies to most 4xx/5xx responses.
 | 204 | Delete success. Also: HFS-side `/ui/editor/expand` degrade path |
 | 207 | `/import` only: 200 = clean, 207 = partial success (non-fatal errors in `errors[]`), 400 = bad JSON / non-Bundle root, 500 = backend failure |
 | 400 | `InvalidRequest`, `VsInvalid` |
+| 401 | `HTS_API_TOKEN` is set and a write (create/update/delete, `/import`, `/ui/hts/import`) lacks `Authorization: Bearer <token>`; `WWW-Authenticate: Bearer`, OperationOutcome code `login` |
 | 404 | `NotFound` — unknown resource/concept/supplement |
 | 408 | Request timeout (30s middleware) |
 | 412 | `PreconditionFailed` — `If-Match` mismatch |

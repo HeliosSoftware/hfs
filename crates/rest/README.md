@@ -91,6 +91,8 @@ cargo run --bin rest-server -- --port 3000 --log-level debug
 
 History reads (instance, type and system `_history`) accept `_count` (capped at `HFS_MAX_PAGE_SIZE`), `_since` (an RFC 3339 instant with a time zone, such as `2024-01-01T00:00:00Z`; only versions created at or after it are returned) and `_format`, each at most once. FHIR's general parameters `_pretty`, `_summary` and `_elements` are accepted but not applied to history. The other history parameters FHIR defines, `_at`, `_list` and `_sort`, are not implemented. They are refused with `400 Bad Request` and an OperationOutcome with issue code `not-supported`, whatever their value and whatever `Prefer: handling` the request sends, because answering with the unfiltered, default-ordered history would look like a filtered or sorted answer. Use `_since` to narrow a history read by time. Any other parameter is refused with `400` (issue code `invalid`) under `Prefer: handling=strict` and ignored otherwise: unlike a searchset, a history Bundle has nowhere to report an ignored parameter. A `_count` that is not a non-negative integer, a `_since` that is not an instant, or a repeated `_count`, `_since` or `_format` is a `400` with issue code `invalid`. History Bundles carry a `self` link and, when there is another page, a `next` link that carries the effective `_count` (the default when the request sent none, capped at `HFS_MAX_PAGE_SIZE`) plus the request's `_since` and `_format`: follow `next` to read the following page. A `_count=0` page has no `next`. Its `_cursor` is opaque, so use the link as given; a `_cursor` that does not decode, or a repeated one, is a `400` with issue code `invalid`.
 
+With auth enabled, instance history and vread need the SMART `r` permission on the type, type history needs `s` on the type, and system history `s` on every type (a wildcard such as `system/*.s`), directly and as a Bundle `GET` entry (#2980, SMART App Launch 2.2). See the [operation-to-permission mapping](../auth/README.md#operation-to-permission-mapping).
+
 A token search with `:in`, or with `:below` / `:above` on a `system|code` value, is expanded by the terminology server set in `HFS_TERMINOLOGY_SERVER` (`POST ValueSet/$expand`) before the search runs, also when the parameter ends a chain (`subject.gender:in=…`) or a `_has`. This applies to type-level searches (`GET [type]?…` and `POST [type]/_search`) and to search entries in a batch or transaction Bundle; compartment and system-level searches do not expand these modifiers. When the expansion fails, `Prefer: handling` decides what happens (#3466); a Bundle search entry follows the Bundle request's `Prefer: handling` (before #3466 it was always lenient). Under `Prefer: handling=strict` the search fails with an OperationOutcome instead of running without the filter: `400 Bad Request` (issue code `invalid`) when the terminology server answers `404` (it does not know the ValueSet) or another `4xx` such as `400` or `410`; `422 Unprocessable Entity` (issue code `processing`) when it answers `422` or reports `too-costly` (HTS does so above `HTS_MAX_EXPANSION_SIZE`, default 3500, and also answers `422` for, for example, a circular ValueSet reference); `501 Not Implemented` when it answers `501`; and `503 Service Unavailable` (issue code `transient`, with `Retry-After`) when it cannot be reached, answers `401`, `403`, `429` or another `5xx`, or answers something that is not an expansion. The error names the parameter as the client wrote it (for example `subject.gender:in`); it does not echo the terminology server's answer or connection details. Under lenient handling (the default) the parameter is dropped and the searchset carries one `search.mode = outcome` entry (severity `warning`, code `incomplete`) naming each dropped parameter as written and why, so a client can tell the result is wider than it asked for. That entry is on the first page only: the `self` and `next` links leave the dropped parameter out, so later pages are the wider search without the warning. It is not added to a `_summary=count` answer, which has no entries, so a client that counts and must not over-count should send `handling=strict`. Once the terminology server is found unreachable in a request, the request's remaining terminology parameters are dropped without calling it again. An expansion with no codes (an empty `contains`, or an `expansion` without `contains`) is not a failure: the parameter then matches nothing. `:not-in` is not implemented and is answered `501 Not Implemented`, as is every terminology modifier when `HFS_TERMINOLOGY_SERVER` is unset.
 
 A `DELETE [type]/[id]` of a resource that never existed, or that is already deleted, is a successful no-op (#2523): `204 No Content`, or `200 OK` with an informational OperationOutcome (`severity` `information`, `code` `informational`, saying nothing was deleted) when the request sends `Prefer: return=OperationOutcome` — the answer a conditional `DELETE [type]?criteria` that matches nothing already gives. FHIR R4, R4B and R5 ([http.html#delete](https://hl7.org/fhir/R4/http.html#delete)) say a server should answer `200` or `204` "if the resource does not exist at all", and that deleting a resource that is already deleted "has no effect". Nothing is written for it — no history version, no tombstone, no `lastUpdated` change — and no subscription notice is sent; the AuditEvent records a successful delete of the addressed `Type/id`. A batch or transaction `DELETE` entry answers the same `204`, and the rest of the transaction commits. This holds on every storage backend, S3 included (S3 refuses transaction Bundles outright, so there it covers the plain delete and batch entries). With `If-Match` (or a Bundle entry's `ifMatch`) an absent or deleted resource is still `412 Precondition Failed`, and a read of a deleted resource is still `410 Gone`. Until #2523 the answer was `404 Not Found` (`410 Gone` on S3 for an already-deleted id), and a transaction entry failed the whole Bundle with `400`: a client that read the `404` as "it was not there" now gets `204`, or `200` with the OperationOutcome above.
@@ -419,6 +421,9 @@ them, and exposes results through a status manifest.
 - **Scope**: every surface requires the `system/bulk-submit` SMART scope when auth is
   enabled; status, cancel and file surfaces, and a kick-off or status kick-off that
   names an existing submission, also enforce submission ownership.
+- **Submitter binding**: with `HFS_BULK_SUBMIT_SUBMITTERS` set, a kick-off or status
+  kick-off may name only a submitter Identifier mapped to its client; see
+  [Binding submitters to clients](#binding-submitters-to-clients).
 - **Poll pacing**: an in-progress poll advertises `Retry-After`
   (`HFS_BULK_SUBMIT_RETRY_AFTER`). While the submission is still pre-ingest — queued,
   reading the remote manifest, sizing or downloading files — the shorter
@@ -548,6 +553,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` | *(none)* | Comma-separated entries naming the origins (`scheme://host[:port]`) trusted as Data Providers: a bare origin, or `provider=>destination1\|destination2`, the origin of a provider's token endpoint followed by the origins that may receive the tokens it issues. Unset, `$bulk-submit` fetches from any public origin the submitter names (see `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS`), a file-retrieval token is sent only to the origin of the token endpoint that issued it, and the HTTP status, transport error or body detail (a manifest parse error, a failed decryption, a body above its ceiling) of a failed fetch stays in the server log rather than in the submitter's error artifact. A body that is not a JSON object with an `output` array is not a manifest and fails the manifest instead of completing it empty. Set, the `manifestUrl`, the `oauthMetadataUrl`, the token endpoint it names, every manifest output URL and every redirect must be at listed origins (a bare origin, or either side of a `=>` entry); a file-retrieval token is sent only to the origin of the token endpoint that issued it and to the destinations named for that origin, never to another listed origin (**breaking change**: a bare list no longer lets one listed origin receive a token issued at another); a kick-off naming another origin is refused with `400`, and fetch failures then carry their detail. An entry with a path, query or fragment, or with `=>` and no destination, fails startup. The web UI's Import page presents the server's bulk-submit client assertion only to token endpoints at listed origins; unset, its backend-services authentication is refused. |
 | `HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS` | `false` | With no `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` listed, lets `$bulk-submit` reach loopback, private, link-local, shared and reserved addresses. Off, a kick-off naming such an address literally is `400`, and a fetch whose host resolves only to such addresses fails. For local development and CI fixtures; list an internal provider's origin in `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` instead. No effect when that list is set. |
 | `HFS_BULK_SUBMIT_PROVIDER_TENANTS` | *(none)* | Comma-separated `location=tenant1|tenant2` entries: the Data Provider locations each tenant may have HFS fetch from with its outbound client identity. A location is an origin (`scheme://host[:port]`), or an origin and a path prefix (`https://ehr.example/org-a`, matched by whole path segments) when several providers share one origin. The `oauthMetadataUrl`, the token endpoint it names, the `manifestUrl` and every manifest output URL must each be at a location mapped to the submission's tenant, so a provider whose authorization server and data are at different locations is listed under each, and a mapping to an authorization server that several providers share grants nothing at their data locations. With `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set, a kick-off naming an `oauthMetadataUrl` is refused with `403` when that URL or the `manifestUrl` is not at a location mapped to its tenant, and the worker refuses the token request the same way for each URL it fetches; unset maps no provider, so every such kick-off is refused (**breaking change**, see below). Tokens are cached per tenant. An entry that is not `location=tenant`, or whose location has a query, a fragment or a percent-encoded slash, fails startup. No effect without outbound OAuth. |
+| `HFS_BULK_SUBMIT_SUBMITTERS` | *(none)* | Comma-separated `client=system\|value` entries: the submitter Identifiers each authenticated client may use. The client is the access token's `sub`; list a client once per Identifier. Set, a `$bulk-submit` or `$bulk-submit-status` kick-off whose `submitter` the client is not mapped to is refused with `403` before any submission is looked up or created (#2701). Unset, any `system/bulk-submit` client may name any submitter, as before, and the server warns at startup when authentication is on. A malformed entry fails startup. No effect with authentication disabled. See [Binding submitters to clients](#binding-submitters-to-clients). |
 | `HFS_BULK_SUBMIT_ALLOW_OUTBOUND_OAUTH_WITHOUT_AUTH` | `false` | Lets the outbound client identity be used while authentication is disabled (`HFS_AUTH_ENABLED`). Off, a server with `HFS_BULK_SUBMIT_CLIENT_ID` and `HFS_BULK_SUBMIT_PRIVATE_KEY` set and authentication disabled refuses to start (**breaking change**, see below): the tenant of a request is then whatever the caller sends, so `HFS_BULK_SUBMIT_PROVIDER_TENANTS` confines nothing. On, the server starts and logs a warning. For local development and CI only. No effect with authentication enabled or without outbound OAuth. |
 | `HFS_BULK_SUBMIT_DECRYPTION_KEY` | *(none)* | P-256/P-384 private key(s) for `ECDH-ES*` JWE key management — PEM (PKCS#8/SEC1) or a JWK / JWK Set. |
 
@@ -738,10 +744,13 @@ inside your own network, list its origin instead.
 When `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set, these requests go
 through that proxy and the proxy resolves the host name. HFS then resolves the
 name itself before each request, and before following a redirect to another
-host, and refuses it when it resolves only to such addresses. It cannot check
-what the proxy resolves: a name only the proxy can resolve, or one that
-answers differently the second time, is the proxy's to refuse, and startup
-logs a `warn` saying so. The proxy's own host may be on a private address.
+host, and refuses it when any address it resolves to is such an address: the
+proxy, not HFS, picks the address it connects to, so a Data Provider whose
+name carries both a public and a private record is refused behind a proxy. It
+cannot check what the proxy resolves: a name only the proxy can resolve, or
+one that answers differently the second time, is the proxy's to refuse, and
+startup logs a `warn` saying so. The proxy's own host may be on a private
+address.
 
 HFS publishes the public half of that key at
 `GET /.well-known/bulk-submit-jwks.json`, which needs no authentication. A
@@ -757,6 +766,52 @@ can pick the matching key from the set. Two limits:
   band.
 - One key is published, so there is no overlap window in which an old and a
   new key are both served.
+
+#### Binding submitters to clients
+
+A submission is keyed on the `submitter` Identifier and the `submissionId` in
+the kick-off body, and the first client to kick off a key owns it. Both values
+are chosen by the client, so without a binding a second `system/bulk-submit`
+client of the same tenant can name a Data Provider's submitter and claim its
+`submissionId` first; the real provider then gets `404` for its own key (#2701).
+`HFS_BULK_SUBMIT_SUBMITTERS` maps each client to the submitter Identifiers it
+may use:
+
+```bash
+HFS_BULK_SUBMIT_SUBMITTERS="ehr-client=http://ehr.example.org|ehr-1,ehr-client=http://ehr.example.org|ehr-2,lab-client=|lab"
+```
+
+- **Entries** are comma-separated `client=system|value`. A client that uses
+  several submitters is listed once per Identifier. Whitespace around an entry,
+  the client, the system or the value is ignored.
+- **The client** is the access token's `sub` claim, compared byte for byte. It
+  is the identity HFS records as the owner of the submissions it creates, so
+  the client that may name a submitter is the one that owns its submissions.
+  For a SMART Backend Services (`client_credentials`) token the `sub` is the
+  client: on many authorization servers (Okta among them) it is the
+  `client_id`, on Keycloak the
+  client's service-account user id, on Microsoft Entra ID the service
+  principal's object id. Read it from a token the client obtained. A token
+  issued to a signed-in user (the web UI's Import page submitting to this
+  server) carries the user's `sub`, so map that user.
+- **The Identifier** is split at the first `|`: the system before it, the value
+  after it, so a value may contain `|` but not `,`. A kick-off's `submitter`
+  matches when its `system` and `value` are equal to the entry's, byte for byte
+  (no URL normalisation, no case folding). `client=|value` matches a `submitter`
+  with no `system`, or an empty one. There are no wildcards.
+- **Enforcement**: a `$bulk-submit` or `$bulk-submit-status` kick-off whose
+  client is not mapped to the `submitter` it names is refused with `403` and an
+  OperationOutcome naming the client and the entry to add. The check runs
+  before any submission is looked up or created, so a refused client cannot
+  claim a key and learns nothing about whether it exists. It applies to every
+  client, a system wildcard scope included. The poll, cancel and file URLs name
+  no submitter; they stay limited to the submission's owner.
+- **Unset** (the default), any `system/bulk-submit` client may name any
+  submitter, as before, and with authentication enabled the server logs a
+  warning at startup that submitters are not bound to clients. With
+  authentication disabled there is no client to bind, so the setting has no
+  effect, and the server warns if it is set.
+- A malformed entry (no `=`, no client, no `|`, or no value) fails startup.
 
 #### Encrypted submissions (`fileEncryptionKey`)
 
@@ -809,6 +864,17 @@ or display-only references, empty values, and unsupported value fields return
 `400` with an OperationOutcome naming the parameter. This applies to inline
 resources, stored ViewDefinitions and Library subjects, and is shared with
 `$sql-export`.
+
+With authentication enabled, `$sql-run` and `$sql-export` need an unrestricted
+search grant (one that does not rest on a `patient/` scope) on every resource
+type the subject reads: a ViewDefinition's `resource`, and for a Library the
+`resource` of each ViewDefinition it depends on. The `patient` and `group`
+parameters read as well (#3482): a request that names a `patient` also needs
+that grant on `Patient`, and one that names a `group` needs it on `Group` and
+on `Patient`, for its members. Without it the request is `403` before the
+named Patient or Group is looked up, so the answer is the same for an id that
+exists and one that does not. A `$sql-run` over inline `resource` data reads
+nothing from the server and is not checked.
 
 SQLite, PostgreSQL and S3 stored-data SOF runners use `HFS_DEFAULT_FHIR_VERSION`
 for cardinality and compartment metadata. Results on a server configured for
@@ -895,9 +961,10 @@ Cancelling a job (`DELETE` on the status URL) deletes its already-written
 partial shards immediately and stops the job. A job still waiting for an
 `HFS_EXPORT_MAX_CONCURRENCY` slot never starts. A running job stops at its next
 checkpoint (before each subject, before each shard, and every 4096 rows it
-reads) and frees its slot. A SQL statement that is already executing is not
-interrupted; `HFS_SOF_SQLQUERY_TIMEOUT_SECS` bounds it. A mid-run failure also
-deletes the partial shards.
+reads) and frees its slot. On SQLite a SQL statement that is already executing
+in the primary database is interrupted; elsewhere it is not, and
+`HFS_SOF_SQLQUERY_TIMEOUT_SECS` bounds it. A mid-run failure also deletes the
+partial shards.
 
 A job nobody cancels does not run for ever: its ViewDefinition subjects have
 `HFS_EXPORT_VIEW_TIMEOUT_SECS` between them, after which the job fails with a
