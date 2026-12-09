@@ -20,6 +20,7 @@ See the full reference in [Environment Variables](configuration/environment-vari
 |----------|---------|-------------|
 | `HFS_SERVER_PORT` | `8080` | Port to listen on |
 | `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 | `HFS_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `HFS_STORAGE_BACKEND` | `sqlite` | `sqlite`, `sqlite-es`, `postgres`, `pg-es`, `s3`, `s3-es` |
 | `HFS_DATABASE_URL` | `fhir.db` | SQLite path or PostgreSQL connection string |

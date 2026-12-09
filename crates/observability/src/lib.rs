@@ -36,6 +36,14 @@
 //!   and is bound to an address other hosts can reach.
 //! - [`api_token`] — optional shared bearer token a standalone server can
 //!   require of every caller (#3144).
+//! - [`background`] — panic containment for periodic background loops: a
+//!   panicking iteration is logged and counted in
+//!   `hfs_background_task_panics_total{task}` and the loop continues (#3065).
+//! - [`auth_metrics`] — a counter of authenticated requests served from the
+//!   default tenant because the token carried no tenant claim (#2704). No
+//!   labels.
+//! - [`panics`] — answers a request whose handler panicked with `500` and an
+//!   OperationOutcome instead of a closed connection, and logs it (#3145).
 //! - [`shutdown`] — the SIGINT/SIGTERM future every server drains on.
 //! - [`redact`] — strips credentials from URLs before they reach logs or
 //!   responses (#2149).
@@ -69,6 +77,9 @@
 //!   scraping `/metrics`; the app itself only pushes OTLP *traces*.
 
 pub mod api_token;
+pub mod auth_metrics;
+pub mod background;
+pub mod bootstrap_metrics;
 pub mod composite_metrics;
 pub mod dashboard;
 pub mod dashboard_counters;
@@ -78,6 +89,7 @@ pub mod exposure;
 pub mod metrics;
 pub mod middleware;
 pub mod mode;
+pub mod panics;
 pub mod pool_metrics;
 pub mod redact;
 pub mod reqlog;
