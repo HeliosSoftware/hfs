@@ -1606,15 +1606,22 @@ async fn mongodb_missing_split_population_check_discards_moved_totals() {
 }
 
 /// The population counts and the fallback keep the search deadline: every
-/// `aggregate` on `resources` is held 1 s and the deadline is 4.5 s. The
-/// first four commands of the pure total (population, stamped, population,
-/// unstamped) end at about 4 s; a stamp removed while the unstamped side
-/// waits makes the total fall back; the last population count is sent before
-/// the deadline and ends after it, so the total answers the timeout and the
-/// single aggregation is never sent: five commands reach the failpoint, not
-/// six.
+/// `aggregate` on `resources` is held 3 s and the deadline is four and a half
+/// holds. The first four commands of the pure total (population, stamped,
+/// population, unstamped) end at about four holds; a stamp removed while the
+/// unstamped side waits makes the total fall back; the last population count
+/// is sent before the deadline and ends after it, so the total answers the
+/// timeout and the single aggregation is never sent: five commands reach the
+/// failpoint, not six.
+///
+/// The hold is the unit of every bound here. Half a hold is all the time the
+/// first four commands may lose to a loaded host before the fifth is too late
+/// to be sent, so a short hold makes this test flaky. The deadline cannot be
+/// raised on its own: past five holds the sixth command would be in time too.
 #[tokio::test]
 async fn mongodb_missing_split_fallback_keeps_the_deadline() {
+    const HOLD: std::time::Duration = std::time::Duration::from_secs(3);
+    let deadline = HOLD * 9 / 2;
     let Some(backend) = create_backend("missing_split_guard_deadline").await else {
         return;
     };
@@ -1627,14 +1634,14 @@ async fn mongodb_missing_split_fallback_keeps_the_deadline() {
     let app_name = format!("hfs-2233-guard-deadline-{}", uuid::Uuid::new_v4().simple());
     let mut config = backend.config().clone();
     config.app_name = Some(app_name.clone());
-    config.search_timeout_ms = Some(4_500);
+    config.search_timeout_ms = Some(deadline.as_millis() as u64);
     let Some(held) = build_backend(config).await else {
         return;
     };
     let Some(failpoint) = bulk_submit::FailPoint::enable(
         &app_name,
         doc! { "failCommands": ["aggregate"], "namespace": format!("{}.resources", db.name()),
-        "blockConnection": true, "blockTimeMS": 1_000_i64 },
+        "blockConnection": true, "blockTimeMS": HOLD.as_millis() as i64 },
         doc! { "times": 1_000_i32 },
     )
     .await
@@ -1645,20 +1652,29 @@ async fn mongodb_missing_split_fallback_keeps_the_deadline() {
     let query = missing_true(&[0]);
     let total = held.search_count(&tenant, &query);
     tokio::pin!(total);
-    let mut seen = std::collections::HashSet::new();
+    // Polled beside the total, not inside a `select!` arm: an arm's body keeps
+    // the total from being polled, so a slow `$currentOp` would use up the
+    // time left before the deadline.
+    let remove_while_unstamped_waits = async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let running = running_counts(&admin, &app_name).await;
+            if running
+                .iter()
+                .any(|(_, command)| count_kind(command) == "unstamped")
+            {
+                remove_stamps(&db, &tenant, victims(1)).await;
+                break;
+            }
+        }
+    };
+    tokio::pin!(remove_while_unstamped_waits);
     let mut removed = false;
     let started = std::time::Instant::now();
     let result = loop {
         tokio::select! {
             done = &mut total => break done,
-            () = tokio::time::sleep(std::time::Duration::from_millis(10)), if !removed => {
-                for (opid, command) in running_counts(&admin, &app_name).await {
-                    if seen.insert(opid) && count_kind(&command) == "unstamped" {
-                        remove_stamps(&db, &tenant, victims(1)).await;
-                        removed = true;
-                    }
-                }
-            }
+            () = &mut remove_while_unstamped_waits, if !removed => removed = true,
         }
     };
     let elapsed = started.elapsed();
@@ -1677,7 +1693,7 @@ async fn mongodb_missing_split_fallback_keeps_the_deadline() {
          MongoDB; the single aggregation was not sent past the deadline"
     );
     assert!(
-        elapsed < std::time::Duration::from_millis(5_900),
+        elapsed < HOLD * 59 / 10,
         "returned after {elapsed:?}: a sixth held command ran"
     );
 }

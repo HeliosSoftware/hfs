@@ -48,8 +48,10 @@ async fn resolve_code_system_cached(
             }
         }
         let resolved = resolve_code_system(client, url, version, date).await?;
-        if let Ok(mut w) = cache.write() {
-            w.insert(key, resolved.clone());
+        if crate::backends::cache_key_fits(&key) {
+            if let Ok(mut w) = cache.write() {
+                w.insert(key, resolved.clone());
+            }
         }
         Ok(resolved)
     } else {
@@ -231,7 +233,9 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
         // Populate the response cache so the warm path can return it directly.
         if let Some(k) = cache_key {
             if let Ok(mut w) = self.lookup_response_cache.write() {
-                if w.len() < PG_LOOKUP_RESPONSE_CACHE_MAX || w.contains_key(&k) {
+                if crate::backends::cache_key_fits(&k)
+                    && (w.len() < PG_LOOKUP_RESPONSE_CACHE_MAX || w.contains_key(&k))
+                {
                     w.insert(k, Arc::new(response.clone()));
                 }
             }
@@ -731,7 +735,9 @@ impl CodeSystemOperations for PostgresTerminologyBackend {
 
         let response = SubsumesResponse { outcome };
         if let Ok(mut w) = self.subsumes_response_cache.write() {
-            if w.len() < PG_SUBSUMES_RESPONSE_CACHE_MAX || w.contains_key(&cache_key) {
+            if crate::backends::cache_key_fits(&cache_key)
+                && (w.len() < PG_SUBSUMES_RESPONSE_CACHE_MAX || w.contains_key(&cache_key))
+            {
                 w.insert(cache_key, Arc::new(response.clone()));
             }
         }

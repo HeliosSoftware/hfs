@@ -360,7 +360,9 @@ pub enum SearchError {
 
     /// A chained or `_has` search reaches a resource type the caller may not
     /// search, so the whole search is refused (#2501). Raised by the
-    /// caller's [`ChainHopGuard`](crate::search::ChainHopGuard).
+    /// caller's [`ChainHopGuard`](crate::search::ChainHopGuard), and by its
+    /// [`MembershipGuard`](crate::search::MembershipGuard) for a `_list` or
+    /// `_in` container type it may not read.
     #[error("{message}")]
     ChainHopRefused {
         /// Why the hop is refused, for the client.
@@ -880,6 +882,16 @@ impl BackendError {
 /// The client text of a server-side storage fault; the detail is logged.
 pub const INTERNAL_STORAGE_TEXT: &str = "internal storage error; the server log has the detail";
 
+/// The client text of a transaction whose commit outcome could not be learned;
+/// the backend detail is logged.
+pub const COMMIT_OUTCOME_UNKNOWN_TEXT: &str = "the outcome of the storage commit is unknown: the change may or may not be stored; \
+     check the stored state before retrying";
+
+/// The client text of a transaction the backend rolled back; the backend
+/// detail is logged.
+pub const TRANSACTION_ROLLED_BACK_TEXT: &str =
+    "the storage transaction was rolled back; the server log has the detail";
+
 impl StorageError {
     /// Whether this error is a transient backend failure; see
     /// [`BackendError::is_unavailable`].
@@ -890,12 +902,36 @@ impl StorageError {
     /// The text a client may see for this error, by the rule the REST error
     /// path applies: a server-side fault (internal, query, serialization,
     /// migration, configuration, timeout) is [`INTERNAL_STORAGE_TEXT`] with the
-    /// detail logged at `warn`; an unavailable backend keeps the message its
-    /// backend worded for clients; any other error is about the request
-    /// and keeps its text. For outputs other than the HTTP error body: receipts,
-    /// job status, UI alerts, audit outcome descriptions.
+    /// detail logged at `warn`; a transaction the backend aborted, rolled back
+    /// or could not confirm is a fixed sentence per variant, without the
+    /// backend's `reason`, which is logged at `warn`; an unavailable backend
+    /// keeps the message its backend worded for clients; any other error is
+    /// about the request and keeps its text. For outputs other than the HTTP
+    /// error body: receipts, job status, UI alerts, audit outcome descriptions.
     pub fn client_text(&self) -> String {
         match self {
+            StorageError::Transaction(
+                transaction @ (TransactionError::Transient { .. }
+                | TransactionError::CommitOutcomeUnknown { .. }
+                | TransactionError::RolledBack { .. }
+                | TransactionError::TooLargeForCache { .. }),
+            ) => {
+                tracing::warn!(error = %self, "storage error withheld from a client-visible output");
+                match transaction {
+                    TransactionError::Transient { attempts, .. } => format!(
+                        "the storage backend aborted the write on a transient error after \
+                         {attempts} attempt(s); retry the request"
+                    ),
+                    TransactionError::CommitOutcomeUnknown { .. } => {
+                        COMMIT_OUTCOME_UNKNOWN_TEXT.to_string()
+                    }
+                    TransactionError::TooLargeForCache { entries, .. } => format!(
+                        "the transaction ({entries} entries) did not fit in the storage engine \
+                         cache and was rolled back"
+                    ),
+                    _ => TRANSACTION_ROLLED_BACK_TEXT.to_string(),
+                }
+            }
             StorageError::Backend(
                 BackendError::Internal { .. }
                 | BackendError::QueryError { .. }
@@ -1161,8 +1197,13 @@ impl From<std::io::Error> for BackendError {
 ///   usually succeeds, so this is [`BackendError::Unavailable`] (503 +
 ///   `Retry-After`) — *not* `Timeout`. Before #353 it was a 500, which told
 ///   clients a transient lock conflict was a server defect.
-/// - everything else — unchanged: [`BackendError::Internal`], byte-for-byte the
-///   message this helper's callers produced before.
+/// - everything else — unchanged: [`BackendError::Internal`], with the message
+///   this helper's callers produced before.
+///
+/// The message keeps at most [`MAX_DRIVER_TEXT_LEN`] bytes of the driver text.
+/// SQLite's text for a statement it cannot prepare includes the statement,
+/// which for a search is as long as the request that produced it, and the
+/// message is logged wherever the error is.
 #[cfg(feature = "sqlite")]
 pub fn classify_sqlite_error(context: &str, err: rusqlite::Error) -> BackendError {
     use rusqlite::ErrorCode;
@@ -1172,11 +1213,11 @@ pub fn classify_sqlite_error(context: &str, err: rusqlite::Error) -> BackendErro
     // `QueryReturnedNoRows`, a type-conversion failure), which correctly fall
     // through to `Internal` below.
     let code = err.sqlite_error_code();
-    let message = if context.is_empty() {
+    let message = bounded_driver_text(if context.is_empty() {
         err.to_string()
     } else {
         format!("{context}: {err}")
-    };
+    });
 
     match code {
         Some(ErrorCode::OperationInterrupted) => BackendError::Timeout {
@@ -1190,6 +1231,28 @@ pub fn classify_sqlite_error(context: &str, err: rusqlite::Error) -> BackendErro
             source: Some(Box::new(err)),
         },
     }
+}
+
+/// Most bytes of driver error text [`classify_sqlite_error`] keeps in a
+/// message.
+#[cfg(feature = "sqlite")]
+pub const MAX_DRIVER_TEXT_LEN: usize = 1024;
+
+/// Cuts `text` to [`MAX_DRIVER_TEXT_LEN`] bytes, at a character boundary, and
+/// says how many bytes were left out.
+#[cfg(feature = "sqlite")]
+fn bounded_driver_text(mut text: String) -> String {
+    if text.len() <= MAX_DRIVER_TEXT_LEN {
+        return text;
+    }
+    let mut end = MAX_DRIVER_TEXT_LEN;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = text.len() - end;
+    text.truncate(end);
+    text.push_str(&format!("... ({omitted} more bytes omitted)"));
+    text
 }
 
 /// Whether `err` is `SQLITE_BUSY` or `SQLITE_LOCKED`: the `busy_timeout`
@@ -1291,6 +1354,26 @@ fn postgres_unavailable(context: &str, detail: &dyn std::fmt::Display) -> Backen
     BackendError::Unavailable {
         backend_name: "postgres".to_string(),
         message: with_context(context, POSTGRES_UNAVAILABLE_TEXT),
+    }
+}
+
+/// A [`BackendError::Unavailable`] for a `health_check` whose probe query
+/// failed. The driver text goes to the log and the message is the operation
+/// and the fixed client text, because every layer serves an `Unavailable`
+/// message to the client.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn health_check_unavailable(
+    backend_name: &str,
+    detail: &dyn std::fmt::Display,
+) -> BackendError {
+    tracing::warn!(
+        backend = backend_name,
+        error = %detail,
+        "backend health check failed"
+    );
+    BackendError::Unavailable {
+        backend_name: backend_name.to_string(),
+        message: with_context("Health check failed", CONNECTION_FAILED_TEXT),
     }
 }
 
@@ -1803,6 +1886,42 @@ mod tests {
     }
 
     #[test]
+    fn client_text_withholds_the_backend_reason_of_a_failed_transaction() {
+        const DRIVER_DETAIL: &str = "WriteConflict on fhir.resources at 10.0.3.7:27017";
+        let transient = StorageError::Transaction(TransactionError::Transient {
+            attempts: 6,
+            reason: DRIVER_DETAIL.to_string(),
+        });
+        let unknown = StorageError::Transaction(TransactionError::CommitOutcomeUnknown {
+            reason: DRIVER_DETAIL.to_string(),
+        });
+        let rolled_back = StorageError::Transaction(TransactionError::RolledBack {
+            reason: DRIVER_DETAIL.to_string(),
+        });
+        let too_large = StorageError::Transaction(TransactionError::TooLargeForCache {
+            cause: TooLargeForCacheCause::WriteSetTooLarge,
+            entries: 250,
+            reason: DRIVER_DETAIL.to_string(),
+        });
+
+        for error in [&transient, &unknown, &rolled_back, &too_large] {
+            assert!(error.to_string().contains(DRIVER_DETAIL), "{error}");
+            let text = error.client_text();
+            assert!(!text.contains("WriteConflict"), "{text}");
+            assert!(!text.contains("10.0.3.7"), "{text}");
+            assert!(!text.contains("fhir.resources"), "{text}");
+        }
+        assert!(transient.client_text().contains("6 attempt(s)"));
+        assert!(transient.client_text().contains("retry the request"));
+        assert_eq!(unknown.client_text(), COMMIT_OUTCOME_UNKNOWN_TEXT);
+        assert_eq!(rolled_back.client_text(), TRANSACTION_ROLLED_BACK_TEXT);
+        assert!(too_large.client_text().contains("250 entries"));
+
+        let timeout = StorageError::Transaction(TransactionError::Timeout { timeout_ms: 30_000 });
+        assert_eq!(timeout.client_text(), timeout.to_string());
+    }
+
+    #[test]
     fn test_storage_error_display() {
         let err = StorageError::Resource(ResourceError::NotFound {
             resource_type: "Patient".to_string(),
@@ -2027,6 +2146,32 @@ mod tests {
         }
     }
 
+    /// A failed health-check probe carries the driver's text, which can name
+    /// the database file or the server address; the message is the operation
+    /// and the fixed client text, and the detail is logged once.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_health_check_unavailable_leaves_the_detail_to_the_log() {
+        let detail = "unable to open database file: /srv/hfs/secret.db";
+        match health_check_unavailable("sqlite", &detail) {
+            BackendError::Unavailable {
+                backend_name,
+                message,
+            } => {
+                assert_eq!(backend_name, "sqlite");
+                assert_eq!(
+                    message,
+                    "Health check failed: the database could not be reached; retry the request"
+                );
+                assert!(!message.contains("secret"));
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        assert!(logs_contain("backend health check failed"));
+        assert!(logs_contain("/srv/hfs/secret.db"));
+    }
+
     #[cfg(feature = "postgres")]
     #[test]
     fn test_postgres_unavailable_is_the_fixed_client_text() {
@@ -2069,6 +2214,54 @@ mod tests {
         // through untouched.
         let err = classify_sqlite_error("ctx", rusqlite::Error::QueryReturnedNoRows);
         assert!(matches!(err, BackendError::Internal { .. }));
+    }
+
+    /// SQLite's text for a statement it cannot prepare carries the statement.
+    /// The classified message keeps a bounded prefix of it.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn test_classify_sqlite_bounds_the_driver_text() {
+        let statement = format!("SELECT {} FROM t", "ñ, ".repeat(100_000));
+        let raw = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1),
+            Some(format!(
+                "variable number must be between ?1 and ?32766 in {statement}"
+            )),
+        );
+        let message = match classify_sqlite_error("Failed to prepare search query", raw) {
+            BackendError::Internal { message, .. } => message,
+            other => panic!("expected Internal, got {other:?}"),
+        };
+        assert!(
+            message.starts_with(
+                "Failed to prepare search query: variable number must be between ?1 and ?32766"
+            ),
+            "{message}"
+        );
+        assert!(message.ends_with("more bytes omitted)"), "{message}");
+        assert!(
+            message.len() < MAX_DRIVER_TEXT_LEN + 64,
+            "{}",
+            message.len()
+        );
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let sql = format!("SELECT {} FROM no_such_table", "x, ".repeat(100_000));
+        let Err(raw) = conn.prepare(&sql) else {
+            panic!("the statement must not prepare");
+        };
+        let message = match classify_sqlite_error("Failed to prepare search query", raw) {
+            BackendError::Internal { message, .. } => message,
+            other => panic!("expected Internal, got {other:?}"),
+        };
+        assert!(
+            message.len() < MAX_DRIVER_TEXT_LEN + 64,
+            "{}",
+            message.len()
+        );
+
+        let short = "x".repeat(MAX_DRIVER_TEXT_LEN);
+        assert_eq!(bounded_driver_text(short.clone()), short);
     }
 
     /// The `From` impl (used by bare `?` call sites) classifies too, with no

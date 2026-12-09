@@ -78,8 +78,9 @@ mod tests {
             {"name": "id", "path": "id", "type": "id"},
             {"name": "dec", "path": "referenceRange.low.value", "type": "decimal"},
             {"name": "inst", "path": "issued", "type": "instant"},
-            // 100 * 100_000_000 does not fit in 32 bits.
-            {"name": "big", "path": "valueInteger * 100000000",
+            // 10000000000 is past the 32-bit Integer range, so it is a Long and
+            // the product is one too. (Integer * Integer past that range is empty.)
+            {"name": "big", "path": "valueInteger * 10000000000",
              "type": "integer64"},
             {"name": "small", "path": "valueInteger", "type": "integer"},
             {"name": "flag", "path": "valueInteger > 50", "type": "boolean"}
@@ -117,7 +118,7 @@ mod tests {
 
         let big = col("big");
         let big = big.as_any().downcast_ref::<Int64Array>().unwrap();
-        assert_eq!(big.value(1), 10_000_000_000);
+        assert_eq!(big.value(1), 1_000_000_000_000);
 
         let small = col("small");
         let small = small.as_any().downcast_ref::<Int32Array>().unwrap();
@@ -154,7 +155,7 @@ mod tests {
     #[test]
     fn integer64_beyond_i32_is_not_truncated_when_untyped() {
         let view = observation_view(json!([
-            {"name": "big", "path": "valueInteger * 100000000"}
+            {"name": "big", "path": "valueInteger * 10000000000"}
         ]));
         let batch = read_parquet(run(view, observations(), ContentType::Parquet).unwrap());
         assert_eq!(batch.schema().field(0).data_type(), &DataType::Int64);
@@ -163,7 +164,7 @@ mod tests {
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();
-        assert_eq!(big.value(1), 10_000_000_000);
+        assert_eq!(big.value(1), 1_000_000_000_000);
     }
 
     #[test]
@@ -322,7 +323,7 @@ mod tests {
     #[test]
     fn integer_outside_i32_range_is_an_error_not_a_wrap() {
         let view = observation_view(json!([{
-            "name": "n", "path": "valueInteger * 100000000",
+            "name": "n", "path": "valueInteger * 10000000000",
             "type": "integer"
         }]));
         let err = run(view, observations(), ContentType::Parquet).unwrap_err();

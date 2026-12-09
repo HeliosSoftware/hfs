@@ -91,18 +91,21 @@ pub enum FileTokenError {
         origin: String,
     },
     /// The request's destination is neither the token endpoint's origin nor a
-    /// trusted provider origin, so the token obtained there was withheld.
+    /// destination the operator named for that token endpoint, so the token
+    /// obtained there was withheld.
     UntrustedDestination {
         /// Origin of the URL the request was for.
         destination: String,
         /// Origin of the token endpoint that issued the token.
         token_origin: String,
     },
-    /// The Data Provider at `origin` is not mapped to the submission's
+    /// A URL at `origin` is not at a location mapped to the submission's
     /// tenant (`HFS_BULK_SUBMIT_PROVIDER_TENANTS`), so HFS does not spend its
-    /// outbound client identity there on that tenant's behalf.
+    /// outbound client identity, or a token obtained with it, there on that
+    /// tenant's behalf.
     UnboundProvider {
-        /// The metadata URL or token endpoint, reduced to its origin.
+        /// The metadata URL, the token endpoint or the request's
+        /// destination, reduced to its origin.
         origin: String,
         /// The tenant the submission belongs to.
         tenant: String,
@@ -124,7 +127,8 @@ impl std::fmt::Display for FileTokenError {
             } => write!(
                 f,
                 "the token is withheld from {destination}: it is not the token endpoint's origin \
-                 ({token_origin}) and HFS_BULK_SUBMIT_TRUSTED_PROVIDERS does not list it"
+                 ({token_origin}) and HFS_BULK_SUBMIT_TRUSTED_PROVIDERS does not name it as a \
+                 destination of that provider ({token_origin}=>{destination})"
             ),
             Self::UnboundProvider { origin, tenant } => write!(
                 f,
@@ -295,6 +299,60 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
     redact_urls_in(&parts.join(": "))
 }
 
+/// Exact names of the headers a caller may not put on a request the server
+/// makes on its behalf, compared ASCII case-insensitively.
+const REFUSED_OUTBOUND_HEADERS: [&str; 15] = [
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "te",
+    "trailer",
+    "upgrade",
+    "forwarded",
+    "x-real-ip",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+];
+
+/// Name prefixes refused the same way: every `Proxy-*` and `X-Forwarded-*`
+/// header.
+const REFUSED_OUTBOUND_HEADER_PREFIXES: [&str; 2] = ["proxy-", "x-forwarded-"];
+
+/// Whether a caller-supplied header name is never sent on a request the
+/// server makes for that caller: a `$bulk-submit` `fileRequestHeader` or a
+/// Subscription `channel.header`.
+///
+/// `Host` decides which backend answers on an origin that routes by it, so a
+/// check made on the URL would judge one host while another answered.
+/// `Content-Length` and `Transfer-Encoding` reframe the request, and
+/// `Connection`, `Keep-Alive`, `TE`, `Trailer`, `Upgrade` and `Proxy-*` are
+/// hop-by-hop. The forwarding headers (`Forwarded`, `X-Forwarded-*`,
+/// `X-Real-IP`) and the URL and method rewrite headers (`X-Original-URL`,
+/// `X-Rewrite-URL`, `X-HTTP-Method-Override`, `X-HTTP-Method`,
+/// `X-Method-Override`) change the host, path or method on a receiver whose
+/// proxy or framework trusts them. Credentials (`Authorization`, API keys)
+/// are not refused.
+///
+/// The name is trimmed and compared ASCII case-insensitively, by bytes: a
+/// `str` slice panics when the cut falls inside a character. A caller adds
+/// the names specific to its own request on top of this list.
+pub fn is_refused_outbound_header(name: &str) -> bool {
+    let name = name.trim();
+    REFUSED_OUTBOUND_HEADERS
+        .iter()
+        .any(|refused| name.eq_ignore_ascii_case(refused))
+        || REFUSED_OUTBOUND_HEADER_PREFIXES.iter().any(|prefix| {
+            name.as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        })
+}
+
 /// Maps a submission to the stable [`ExportJobId`] used as the output-store key
 /// for its status-manifest artifacts (so artifacts are grouped per submission and
 /// cleanable via `ExportOutputStore::delete_job_outputs`).
@@ -314,6 +372,88 @@ pub fn submission_output_job_id(id: &SubmissionId) -> ExportJobId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbound_routing_framing_and_forwarding_headers_are_refused() {
+        for name in [
+            "Host",
+            "host",
+            "HOST",
+            " Host ",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Keep-Alive",
+            "TE",
+            "Trailer",
+            "Upgrade",
+            "Proxy-Authorization",
+            "proxy-connection",
+            "PROXY-",
+            "Forwarded",
+            "forwarded",
+            "X-Forwarded-Host",
+            "x-forwarded-host",
+            "X-FORWARDED-FOR",
+            "X-Forwarded-Proto",
+            "X-Forwarded-Port",
+            "X-Forwarded-Prefix",
+            "X-Forwarded-Server",
+            " X-Forwarded-Host ",
+            "X-Real-IP",
+            "x-real-ip",
+            "X-Original-URL",
+            "x-original-url",
+            "X-Rewrite-URL",
+            "X-HTTP-Method-Override",
+            "X-HTTP-Method",
+            "X-Method-Override",
+        ] {
+            assert!(is_refused_outbound_header(name), "{name}");
+        }
+        for name in [
+            "Authorization",
+            "X-Api-Key",
+            "X-Custom",
+            "Accept",
+            "Hostname",
+            "Range",
+            "If-Range",
+            "Accept-Encoding",
+            "X-Proxy-Hint",
+            "Proxy",
+            "X-Forwarded",
+            "X-Forward",
+            "X-Real-IP-Hint",
+            "X-Original-URL-Hint",
+            "Forwarded-For",
+            "",
+            "abcde\u{e9}",
+            "prox\u{e9}-",
+            "proxy\u{e9}-x",
+            "x-forwarde\u{e9}-",
+            "x-forwarded\u{e9}",
+        ] {
+            assert!(!is_refused_outbound_header(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_listed_outbound_header_is_refused() {
+        for name in REFUSED_OUTBOUND_HEADERS {
+            assert!(is_refused_outbound_header(name), "{name}");
+            assert!(
+                is_refused_outbound_header(&name.to_ascii_uppercase()),
+                "{name}"
+            );
+        }
+        for prefix in REFUSED_OUTBOUND_HEADER_PREFIXES {
+            assert!(
+                is_refused_outbound_header(&format!("{prefix}x")),
+                "{prefix}"
+            );
+        }
+    }
 
     #[test]
     fn a_manifest_needs_an_output_array() {
