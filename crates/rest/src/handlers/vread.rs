@@ -44,7 +44,8 @@ use crate::state::AppState;
 ///   which)
 /// - [`RestError::VersionNotFound`] when there is no such version
 /// - `403` when the version's payload is outside the launch patient's
-///   compartment (`patient/` scope, #1618)
+///   compartment, or the version is a tombstone, which has no payload to
+///   judge (`patient/` scope, #1618)
 pub(crate) async fn execute_vread<S>(
     state: &AppState<S>,
     tenant: &TenantExtractor,
@@ -78,6 +79,7 @@ where
             //
             // The backend is free to stop storing that body once nothing can
             // ask for it, which the PostgreSQL delete path now does.
+            compartment.refuse_deleted(resource_type)?;
             if state.return_gone() {
                 Err(RestError::Gone {
                     resource_type: resource_type.to_string(),

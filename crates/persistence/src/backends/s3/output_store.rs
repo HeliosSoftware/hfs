@@ -11,9 +11,14 @@
 //! `remove_file` in `finalize_part`, so the nesting is what makes the orphan
 //! recoverable: [`ExportOutputStore::delete_job_outputs`] removes the whole
 //! job directory, which the job-retention sweep already calls.
+//!
+//! Scratch left by a process that was killed is out of reach of that sweep
+//! once the scratch directory changes between runs. A caller that gives the
+//! store a directory with a stable path clears it at startup with
+//! [`S3OutputStore::reset_scratch_dir`].
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -26,7 +31,8 @@ use crate::core::bulk_export_output::{
 use crate::error::{BackendError, StorageError, StorageResult};
 use crate::tenant::{TenantContext, tenant_path_segment};
 
-use super::client::S3Api;
+use super::backend::S3Backend;
+use super::client::{S3Api, S3ClientError};
 
 /// Manifest access-token posture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,11 +63,176 @@ pub struct S3OutputStore {
     base_url: String,
     access_token_mode: AccessTokenMode,
     file_url_ttl: Duration,
-    /// Local scratch directory for in-flight (pre-finalize) part files.
-    scratch_dir: PathBuf,
-    /// Owns the default scratch directory, which is removed when the store
-    /// is dropped. `None` once [`Self::with_scratch_dir`] picked another.
-    _private_scratch: Option<Arc<tempfile::TempDir>>,
+    /// Local scratch root for in-flight (pre-finalize) part files.
+    scratch: ScratchRoot,
+}
+
+/// Where in-flight part files are buffered.
+///
+/// Scratch files hold export output, patient data included, until it is
+/// uploaded. On Unix every directory the store creates under the root is
+/// `0700` and every part file `0600`.
+#[derive(Clone)]
+enum ScratchRoot {
+    /// The store's own directory under the system temp directory.
+    Private(Arc<Mutex<PrivateScratch>>),
+    /// A directory chosen with [`S3OutputStore::with_scratch_dir`]. It is
+    /// created owner-only when missing; an existing one is left as it is.
+    Fixed(PathBuf),
+}
+
+impl ScratchRoot {
+    /// The current root, whether or not it exists on disk.
+    fn path(&self) -> PathBuf {
+        match self {
+            Self::Private(state) => lock_scratch(state).path.clone(),
+            Self::Fixed(path) => path.clone(),
+        }
+    }
+
+    /// The root a new part is written under.
+    ///
+    /// A private root that is gone, or that is no longer the directory the
+    /// store made (another owner, a link, or open to group or others), is
+    /// replaced by a fresh private directory under a new random name; the old
+    /// name is never created again.
+    fn for_new_part(&self) -> std::io::Result<PathBuf> {
+        match self {
+            Self::Private(state) => {
+                let mut state = lock_scratch(state);
+                if !state.is_intact() {
+                    let fresh = PrivateScratch::create()?;
+                    tracing::warn!(
+                        previous = %state.path.display(),
+                        current = %fresh.path.display(),
+                        "the export scratch directory was missing or no longer private; using a new one"
+                    );
+                    *state = fresh;
+                }
+                Ok(state.path.clone())
+            }
+            Self::Fixed(path) => Ok(path.clone()),
+        }
+    }
+}
+
+fn lock_scratch(state: &Mutex<PrivateScratch>) -> MutexGuard<'_, PrivateScratch> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A random-named scratch directory under the system temp directory,
+/// owner-only on Unix and removed when dropped.
+struct PrivateScratch {
+    path: PathBuf,
+    /// `None` while no directory could be created; `path` then names nothing.
+    dir: Option<tempfile::TempDir>,
+    /// The owner the directory was created with.
+    #[cfg(unix)]
+    owner: Option<u32>,
+}
+
+impl PrivateScratch {
+    fn create() -> std::io::Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("hfs-export-scratch-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir()?;
+        #[cfg(unix)]
+        let owner = Some(private_dir_owner(dir.path()).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "scratch directory {} is not owner-only",
+                dir.path().display()
+            ))
+        })?);
+        Ok(Self {
+            path: dir.path().to_path_buf(),
+            dir: Some(dir),
+            #[cfg(unix)]
+            owner,
+        })
+    }
+
+    /// A placeholder for a directory that could not be created. The next
+    /// part tries again, under another name.
+    fn unavailable() -> Self {
+        Self {
+            path: std::env::temp_dir().join(format!(
+                "hfs-export-scratch-{}",
+                uuid::Uuid::new_v4().simple()
+            )),
+            dir: None,
+            #[cfg(unix)]
+            owner: None,
+        }
+    }
+
+    /// Whether `path` is still the directory this value created.
+    fn is_intact(&self) -> bool {
+        if self.dir.is_none() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            self.owner.is_some() && private_dir_owner(&self.path) == self.owner
+        }
+        #[cfg(not(unix))]
+        {
+            self.path.is_dir()
+        }
+    }
+}
+
+/// The owner of `dir` when it is a real directory (not a link to one) closed
+/// to group and others.
+#[cfg(unix)]
+fn private_dir_owner(dir: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(dir).ok()?;
+    (metadata.is_dir() && metadata.mode() & 0o077 == 0).then(|| metadata.uid())
+}
+
+/// Creates `dir` and any missing parents owner-only (`0700`) on Unix.
+/// Elsewhere it behaves as `create_dir_all`. An existing directory is left
+/// untouched.
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Opens an empty part file at `path` for writing.
+///
+/// On Unix the file is created owner-only (`0600`) and exclusively, so a link
+/// at `path` is never followed; a file or link already there is removed
+/// first. Elsewhere an existing file is truncated.
+fn create_part_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.create_new(true).mode(0o600);
+        match options.open(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(path)?;
+                options.open(path)
+            }
+            result => result,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        options.create(true).truncate(true).open(path)
+    }
 }
 
 impl S3OutputStore {
@@ -78,34 +249,17 @@ impl S3OutputStore {
         // be created first by another local user, who would then read the
         // files or plant links among them; a private directory (random name,
         // owner-only on Unix) cannot.
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("hfs-export-scratch-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let (scratch_dir, private_scratch) = match builder.tempdir() {
-            Ok(dir) => (dir.path().to_path_buf(), Some(Arc::new(dir))),
-            Err(error) => {
-                tracing::warn!(%error, "could not create a private export scratch directory");
-                (
-                    std::env::temp_dir().join(format!(
-                        "hfs-export-scratch-{}",
-                        uuid::Uuid::new_v4().simple()
-                    )),
-                    None,
-                )
-            }
-        };
+        let private_scratch = PrivateScratch::create().unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not create a private export scratch directory");
+            PrivateScratch::unavailable()
+        });
         Self {
             client,
             bucket: bucket.into(),
             base_url: base_url.into(),
             access_token_mode,
             file_url_ttl,
-            scratch_dir,
-            _private_scratch: private_scratch,
+            scratch: ScratchRoot::Private(Arc::new(Mutex::new(private_scratch))),
         }
     }
 
@@ -114,9 +268,43 @@ impl S3OutputStore {
     /// Defaults to a private directory created under the system temp
     /// directory for this store, and removed with it.
     pub fn with_scratch_dir(mut self, scratch_dir: impl Into<PathBuf>) -> Self {
-        self.scratch_dir = scratch_dir.into();
-        self._private_scratch = None;
+        self.scratch = ScratchRoot::Fixed(scratch_dir.into());
         self
+    }
+
+    /// The local scratch directory holding this store's in-flight parts.
+    ///
+    /// The default private directory is replaced by a new one when it goes
+    /// missing, so this is the directory in use at the time of the call.
+    pub fn scratch_dir(&self) -> PathBuf {
+        self.scratch.path()
+    }
+
+    /// Empties `dir` and leaves it as an empty directory, owner-only on Unix,
+    /// ready for [`Self::with_scratch_dir`].
+    ///
+    /// Everything already in `dir` is deleted: it is the scratch an earlier
+    /// process left behind when it was killed, which no job can reach any
+    /// more. `dir` must therefore belong to one running process at a time.
+    /// A symbolic link at `dir` is removed, not followed.
+    pub fn reset_scratch_dir(dir: &Path) -> std::io::Result<()> {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(dir)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(dir)
+        }
     }
 
     /// The S3 object key for a finalized part.
@@ -149,18 +337,28 @@ impl S3OutputStore {
     /// leftovers in one call, including parts whose writer was cancelled
     /// before `finalize_part` could clean up.
     fn job_scratch_dir(&self, tenant_id: &str, job_id: &ExportJobId) -> PathBuf {
-        self.scratch_dir
-            .join(tenant_path_segment(tenant_id))
-            .join(job_id.as_str())
+        self.scratch
+            .path()
+            .join(Self::job_scratch_subdir(tenant_id, job_id))
+    }
+
+    /// A job's scratch directory, relative to the scratch root.
+    fn job_scratch_subdir(tenant_id: &str, job_id: &ExportJobId) -> PathBuf {
+        Path::new(&tenant_path_segment(tenant_id)).join(job_id.as_str())
+    }
+
+    /// The scratch file name of an in-flight part.
+    fn scratch_file_name(key: &ExportPartKey) -> String {
+        format!(
+            "{}-{}-{}-{}.tmp",
+            key.file_type, key.resource_type, key.part_index, key.fencing_token
+        )
     }
 
     /// The local scratch path for an in-flight part.
     fn scratch_path(&self, key: &ExportPartKey) -> PathBuf {
         self.job_scratch_dir(&key.tenant_id, &key.job_id)
-            .join(format!(
-                "{}-{}-{}-{}.tmp",
-                key.file_type, key.resource_type, key.part_index, key.fencing_token
-            ))
+            .join(Self::scratch_file_name(key))
     }
 }
 
@@ -172,18 +370,39 @@ fn s3_err(message: String) -> StorageError {
     })
 }
 
+/// Classifies an S3 client failure the way the S3 backend does, so a throttled
+/// or unreachable object store is `Unavailable` instead of `Internal`.
+///
+/// The operation and the object key or prefix go to the log; the returned
+/// error carries neither.
+fn client_err(operation: &'static str, key: &str, error: S3ClientError) -> StorageError {
+    tracing::warn!(operation, key, "S3 export output request failed");
+    S3Backend::map_s3_client_error(error)
+}
+
 #[async_trait]
 impl ExportOutputStore for S3OutputStore {
     async fn open_writer(&self, key: &ExportPartKey) -> StorageResult<ExportPartWriter> {
-        let dir = self.job_scratch_dir(&key.tenant_id, &key.job_id);
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| s3_err(format!("create scratch dir {}: {e}", dir.display())))?;
-        let path = self.scratch_path(key);
-        let file = tokio::fs::File::create(&path)
-            .await
-            .map_err(|e| s3_err(format!("create scratch file {}: {e}", path.display())))?;
-        let boxed: std::pin::Pin<Box<dyn AsyncWrite + Send>> = Box::pin(file);
+        key.check_components()?;
+        let scratch = self.scratch.clone();
+        let job_subdir = Self::job_scratch_subdir(&key.tenant_id, &key.job_id);
+        let file_name = Self::scratch_file_name(key);
+        let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+            let root = scratch
+                .for_new_part()
+                .map_err(|e| format!("create scratch root: {e}"))?;
+            let dir = root.join(job_subdir);
+            create_private_dir_all(&dir)
+                .map_err(|e| format!("create scratch dir {}: {e}", dir.display()))?;
+            let path = dir.join(file_name);
+            create_part_file(&path)
+                .map_err(|e| format!("create scratch file {}: {e}", path.display()))
+        })
+        .await
+        .map_err(|e| s3_err(format!("create scratch file: {e}")))?
+        .map_err(s3_err)?;
+        let boxed: std::pin::Pin<Box<dyn AsyncWrite + Send>> =
+            Box::pin(tokio::fs::File::from_std(file));
         Ok(ExportPartWriter::new(boxed))
     }
 
@@ -193,6 +412,7 @@ impl ExportOutputStore for S3OutputStore {
         mut writer: ExportPartWriter,
     ) -> StorageResult<FinalizedPart> {
         use tokio::io::AsyncWriteExt;
+        key.check_components()?;
         writer
             .writer
             .flush()
@@ -222,7 +442,7 @@ impl ExportOutputStore for S3OutputStore {
                 None,
             )
             .await
-            .map_err(|e| s3_err(format!("upload {object_key}: {e:?}")))?;
+            .map_err(|e| client_err("upload", &object_key, e))?;
         // Best-effort cleanup of the scratch file.
         let _ = tokio::fs::remove_file(&path).await;
 
@@ -235,6 +455,7 @@ impl ExportOutputStore for S3OutputStore {
     }
 
     async fn download_url(&self, key: &ExportPartKey, ttl: Duration) -> StorageResult<DownloadUrl> {
+        key.check_components()?;
         match self.access_token_mode {
             AccessTokenMode::AlwaysToken => Ok(DownloadUrl {
                 url: format!(
@@ -257,7 +478,7 @@ impl ExportOutputStore for S3OutputStore {
                     .client
                     .presign_get(&self.bucket, &object_key, effective_ttl)
                     .await
-                    .map_err(|e| s3_err(format!("presign {object_key}: {e:?}")))?;
+                    .map_err(|e| client_err("presign", &object_key, e))?;
                 Ok(DownloadUrl {
                     url,
                     requires_access_token: false,
@@ -270,13 +491,17 @@ impl ExportOutputStore for S3OutputStore {
         &self,
         key: &ExportPartKey,
     ) -> StorageResult<std::pin::Pin<Box<dyn AsyncRead + Send>>> {
+        key.check_components()?;
         let object_key = Self::object_key(key);
         let data = self
             .client
             .get_object(&self.bucket, &object_key)
             .await
-            .map_err(|e| s3_err(format!("get {object_key}: {e:?}")))?
-            .ok_or_else(|| s3_err(format!("export object not found: {object_key}")))?;
+            .map_err(|e| client_err("get", &object_key, e))?
+            .ok_or_else(|| {
+                tracing::warn!(key = %object_key, "export object not found");
+                s3_err("export object not found".to_string())
+            })?;
         Ok(Box::pin(std::io::Cursor::new(data.bytes)))
     }
 
@@ -292,12 +517,12 @@ impl ExportOutputStore for S3OutputStore {
                 .client
                 .list_objects(&self.bucket, &prefix, continuation.as_deref(), Some(1000))
                 .await
-                .map_err(|e| s3_err(format!("list {prefix}: {e:?}")))?;
+                .map_err(|e| client_err("list", &prefix, e))?;
             for item in &page.items {
                 self.client
                     .delete_object(&self.bucket, &item.key)
                     .await
-                    .map_err(|e| s3_err(format!("delete {}: {e:?}", item.key)))?;
+                    .map_err(|e| client_err("delete", &item.key, e))?;
             }
             match page.next_continuation_token {
                 Some(token) => continuation = Some(token),
@@ -322,19 +547,19 @@ impl ExportOutputStore for S3OutputStore {
                 .client
                 .list_objects(&self.bucket, &prefix, continuation.as_deref(), Some(1000))
                 .await
-                .map_err(|e| s3_err(format!("list {prefix}: {e:?}")))?;
+                .map_err(|e| client_err("list", &prefix, e))?;
             for item in &page.items {
                 self.client
                     .delete_object(&self.bucket, &item.key)
                     .await
-                    .map_err(|e| s3_err(format!("delete {}: {e:?}", item.key)))?;
+                    .map_err(|e| client_err("delete", &item.key, e))?;
             }
             match page.next_continuation_token {
                 Some(token) => continuation = Some(token),
                 None => break,
             }
         }
-        delete_dir_idempotent(&self.scratch_dir.join(tenant_path_segment(tenant_id))).await
+        delete_dir_idempotent(&self.scratch.path().join(tenant_path_segment(tenant_id))).await
     }
 }
 
@@ -346,6 +571,10 @@ async fn delete_dir_idempotent(dir: &Path) -> StorageResult<()> {
         Err(e) => Err(s3_err(format!("remove scratch dir {}: {e}", dir.display()))),
     }
 }
+
+#[cfg(test)]
+#[path = "output_store_error_tests.rs"]
+mod error_tests;
 
 #[cfg(test)]
 mod tests {
@@ -506,6 +735,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_resource_type_that_is_not_one_component_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (store, _client) = test_store(&scratch.path().join("scratch"));
+        for bad in ["a/b", "..", "../../escape", "/abs", "Patient.tmp", ""] {
+            let key = ExportPartKey::output("t1", ExportJobId::new(), bad, 0, 1);
+            assert!(store.open_writer(&key).await.is_err(), "{bad:?}");
+            assert!(store.open_reader(&key).await.is_err(), "{bad:?}");
+            assert!(
+                store
+                    .download_url(&key, Duration::from_secs(60))
+                    .await
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(!scratch.path().join("scratch").exists());
+    }
+
+    #[tokio::test]
     async fn scratch_files_are_nested_under_tenant_and_job() {
         let scratch = tempfile::tempdir().unwrap();
         let (store, _client) = test_store(scratch.path());
@@ -562,9 +810,9 @@ mod tests {
         };
         let store = new_store();
         let other = new_store();
-        let dir = store.scratch_dir.clone();
+        let dir = store.scratch.path();
         assert_ne!(dir, std::env::temp_dir().join("hfs-export-scratch"));
-        assert_ne!(dir, other.scratch_dir);
+        assert_ne!(dir, other.scratch.path());
         assert!(dir.is_dir());
         #[cfg(unix)]
         {
@@ -583,6 +831,178 @@ mod tests {
             !dir.exists(),
             "the private scratch directory outlived its store"
         );
+    }
+
+    fn default_store() -> (S3OutputStore, Arc<MockS3>) {
+        let client = Arc::new(MockS3::default());
+        let store = S3OutputStore::new(
+            client.clone() as Arc<dyn S3Api>,
+            BUCKET,
+            "http://localhost:8080",
+            AccessTokenMode::Auto,
+            Duration::from_secs(60),
+        );
+        (store, client)
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        metadata.permissions().mode() & 0o777
+    }
+
+    /// A default scratch root removed while the store is running is replaced
+    /// by a fresh private directory under another name, and the part is still
+    /// written and uploaded.
+    #[tokio::test]
+    async fn a_removed_default_scratch_root_is_replaced_by_a_fresh_private_one() {
+        let (store, client) = default_store();
+        let original = store.scratch.path();
+        std::fs::remove_dir_all(&original).unwrap();
+
+        let job = ExportJobId::new();
+        let key = ExportPartKey::output("t1", job.clone(), "Patient", 0, 1);
+        let mut writer = store.open_writer(&key).await.unwrap();
+
+        let current = store.scratch.path();
+        assert_ne!(current, original);
+        assert!(!original.exists(), "the old scratch name was recreated");
+        let part = store.scratch_path(&key);
+        assert!(part.starts_with(&current));
+        assert!(part.is_file());
+        #[cfg(unix)]
+        {
+            assert_eq!(mode_of(&current), 0o700);
+            assert_eq!(mode_of(&current.join("t1")), 0o700);
+            assert_eq!(mode_of(&store.job_scratch_dir("t1", &job)), 0o700);
+            assert_eq!(mode_of(&part), 0o600);
+        }
+
+        writer.write_line("{}").await.unwrap();
+        store.finalize_part(&key, writer).await.unwrap();
+        assert_eq!(client.keys().len(), 1);
+
+        drop(store);
+        assert!(!current.exists());
+    }
+
+    /// A directory that reappears at the default root's name but is open to
+    /// other users is not the store's own: nothing is written under it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_default_scratch_root_that_is_no_longer_private_is_abandoned() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (store, _client) = default_store();
+        let original = store.scratch.path();
+        std::fs::remove_dir_all(&original).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let key = ExportPartKey::output("t1", ExportJobId::new(), "Patient", 0, 1);
+        let writer = store.open_writer(&key).await.unwrap();
+        drop(writer);
+
+        let current = store.scratch.path();
+        assert_ne!(current, original);
+        assert_eq!(mode_of(&current), 0o700);
+        assert!(store.scratch_path(&key).starts_with(&current));
+        assert!(!original.join("t1").exists());
+    }
+
+    /// A link standing in for the default root is not followed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_at_the_default_scratch_root_is_not_followed() {
+        let (store, _client) = default_store();
+        let original = store.scratch.path();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::remove_dir_all(&original).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &original).unwrap();
+
+        let key = ExportPartKey::output("t1", ExportJobId::new(), "Patient", 0, 1);
+        let writer = store.open_writer(&key).await.unwrap();
+        drop(writer);
+
+        assert_ne!(store.scratch.path(), original);
+        assert!(
+            std::fs::read_dir(elsewhere.path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let _ = std::fs::remove_file(&original);
+    }
+
+    /// Directories and part files created under a scratch directory set with
+    /// `with_scratch_dir` are owner-only, the missing root included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scratch_directories_and_parts_are_owner_only() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("scratch");
+        let (store, _client) = test_store(&root);
+        let job = ExportJobId::new();
+        let key = ExportPartKey::output("t1", job.clone(), "Patient", 0, 1);
+
+        let writer = store.open_writer(&key).await.unwrap();
+        drop(writer);
+
+        assert_eq!(mode_of(&root), 0o700);
+        assert_eq!(mode_of(&root.join("t1")), 0o700);
+        assert_eq!(mode_of(&store.job_scratch_dir("t1", &job)), 0o700);
+        assert_eq!(mode_of(&store.scratch_path(&key)), 0o600);
+    }
+
+    /// A link planted at a part's path is replaced, not written through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_at_the_part_path_is_not_followed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (store, client) = test_store(scratch.path());
+        let job = ExportJobId::new();
+        let key = ExportPartKey::output("t1", job.clone(), "Patient", 0, 1);
+
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        std::fs::create_dir_all(store.job_scratch_dir("t1", &job)).unwrap();
+        let part = store.scratch_path(&key);
+        std::os::unix::fs::symlink(&victim, &part).unwrap();
+
+        let mut writer = store.open_writer(&key).await.unwrap();
+        writer.write_line("{}").await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&part).unwrap().is_file());
+        assert_eq!(mode_of(&part), 0o600);
+        store.finalize_part(&key, writer).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(client.keys().len(), 1);
+    }
+
+    /// Reopening a part whose earlier writer was abandoned starts it empty.
+    #[tokio::test]
+    async fn reopening_a_part_discards_the_stale_scratch_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (store, _client) = test_store(scratch.path());
+        let key = ExportPartKey::output("t1", ExportJobId::new(), "Patient", 0, 1);
+
+        let mut stale = store.open_writer(&key).await.unwrap();
+        stale.write_line(r#"{"id":"stale"}"#).await.unwrap();
+        tokio::io::AsyncWriteExt::shutdown(&mut stale.writer)
+            .await
+            .unwrap();
+        drop(stale);
+
+        let mut writer = store.open_writer(&key).await.unwrap();
+        writer.write_line(r#"{"id":"fresh"}"#).await.unwrap();
+        store.finalize_part(&key, writer).await.unwrap();
+
+        let mut reader = store.open_reader(&key).await.unwrap();
+        let mut content = String::new();
+        reader.read_to_string(&mut content).await.unwrap();
+        assert_eq!(content, "{\"id\":\"fresh\"}\n");
     }
 
     #[tokio::test]
@@ -704,5 +1124,63 @@ mod tests {
         assert!(client.keys().is_empty());
         assert!(!store.scratch_path(&orphan_key).exists());
         assert!(!store.job_scratch_dir("t1", &job).exists());
+    }
+
+    /// A part left in a stable scratch directory by a run that was killed is
+    /// gone once the next run resets that directory, and the store then works
+    /// in it.
+    #[tokio::test]
+    async fn resetting_the_scratch_directory_removes_an_earlier_runs_parts() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = root.path().join("exports").join("export-s3-scratch");
+        let key = ExportPartKey::output("t1", ExportJobId::new(), "Patient", 0, 1);
+
+        S3OutputStore::reset_scratch_dir(&scratch).unwrap();
+        let (killed, _client) = test_store(&scratch);
+        assert_eq!(killed.scratch_dir(), scratch.as_path());
+        drop(killed.open_writer(&key).await.unwrap());
+        let orphan = killed.scratch_path(&key);
+        drop(killed);
+        assert!(orphan.exists(), "a custom scratch directory is not removed");
+
+        S3OutputStore::reset_scratch_dir(&scratch).unwrap();
+        assert!(!orphan.exists());
+        assert!(scratch.is_dir());
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&scratch).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "scratch dir mode {mode:o}");
+        }
+
+        let (store, client) = test_store(&scratch);
+        let mut writer = store.open_writer(&key).await.unwrap();
+        writer.write_line("{}").await.unwrap();
+        store.finalize_part(&key, writer).await.unwrap();
+        assert_eq!(client.keys().len(), 1);
+    }
+
+    /// A reset removes a symbolic link planted at the scratch path instead of
+    /// emptying the directory it points to.
+    #[cfg(unix)]
+    #[test]
+    fn resetting_the_scratch_directory_does_not_follow_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep.txt"), b"keep").unwrap();
+        let scratch = root.path().join("export-s3-scratch");
+        std::os::unix::fs::symlink(&elsewhere, &scratch).unwrap();
+
+        S3OutputStore::reset_scratch_dir(&scratch).unwrap();
+        assert!(elsewhere.join("keep.txt").exists());
+        assert!(
+            !std::fs::symlink_metadata(&scratch)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
     }
 }

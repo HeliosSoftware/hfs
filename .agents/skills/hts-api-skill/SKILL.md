@@ -146,7 +146,8 @@ Per-request timeout is 30 seconds → 408. Expansion beyond
 can inject a request-scoped ceiling via the `X-TOO-COSTLY-THRESHOLD` header;
 the server clamps it to `HTS_MAX_EXPANSION_SIZE_CEILING` (default 100,000,
 never below `HTS_MAX_EXPANSION_SIZE`). `count` skips the check for flat pages
-but not for `hierarchical=true`, which returns the whole tree.
+(a `count` above the limit is lowered to it) but not for `hierarchical=true`,
+which returns the whole tree.
 
 ### 4.5 Error model — always parse OperationOutcome
 
@@ -158,10 +159,16 @@ but not for `hierarchical=true`, which returns the whole tree.
 | `NotSupported` | 501 | `not-supported` |
 | `InvalidRequest` | 400 | `invalid` |
 | `VsInvalid` | 400 | `invalid` |
+| `Conflict` | 409 | `conflict` |
 | `PreconditionFailed` | 412 | `conflict` |
 | `TooCostly` | 422 | `too-costly` |
 | `Internal` | 500 | `exception` |
 | `StorageError` | 500 | `exception` |
+
+A `PUT` on package content (a CodeSystem, ValueSet or ConceptMap an owning
+package imported) is a 409 `Conflict` whose diagnostics say to publish a new
+package version; an editor should show it as "read-only package content", not
+as a transient failure. `DELETE` of package content is allowed.
 
 Cyclic ValueSet reference → 422 (grouped with `TooCostly`); invalid display
 language, ValueSet-version checks, and unknown CodeSystem-version issues →

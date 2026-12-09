@@ -59,7 +59,7 @@ CRUD:
 | GET | `/CodeSystem` | – | Search (`url`, `version`, `name`, `title`, `status`, `_count`, `_offset`, `_summary`) |
 | POST | `/CodeSystem` | Raw resource | Create; returns 201 + `Location` + ETag |
 | GET | `/CodeSystem/{id}` | – | Read; 404 on missing/soft-deleted |
-| PUT | `/CodeSystem/{id}` | Raw resource | Update; `If-Match` supported (412 on mismatch) |
+| PUT | `/CodeSystem/{id}` | Raw resource | Update; `If-Match` supported (412 on mismatch); 409 on package content |
 | DELETE | `/CodeSystem/{id}` | – | Soft-delete; returns 204 |
 
 Read/update return XML when `_format=xml` or an XML `Accept` is sent
@@ -92,7 +92,7 @@ CRUD:
 | GET | `/ValueSet` | – | Search (same params as CodeSystem search) |
 | POST | `/ValueSet` | Raw resource | Create |
 | GET | `/ValueSet/{id}` | – | Read |
-| PUT | `/ValueSet/{id}` | Raw resource | Update |
+| PUT | `/ValueSet/{id}` | Raw resource | Update; 409 on package content |
 | DELETE | `/ValueSet/{id}` | – | Soft-delete |
 
 Read/update return XML when `_format=xml` or an XML `Accept` is sent
@@ -123,7 +123,7 @@ CRUD:
 | GET | `/ConceptMap` | – | Search |
 | POST | `/ConceptMap` | Raw resource | Create |
 | GET | `/ConceptMap/{id}` | – | Read |
-| PUT | `/ConceptMap/{id}` | Raw resource | Update |
+| PUT | `/ConceptMap/{id}` | Raw resource | Update; 409 on package content |
 | DELETE | `/ConceptMap/{id}` | – | Soft-delete |
 
 Read/update return XML when `_format=xml` or an XML `Accept` is sent
