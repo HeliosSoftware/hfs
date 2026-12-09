@@ -287,6 +287,9 @@ struct Composer<'a> {
     /// Lookup keys of every label defined so far, and of all labels of the
     /// query (what its SQL may name).
     labels: HashSet<String>,
+    /// True when the query has only one dependency relation (no cross-view join
+    /// whose join selectivity could be skewed by pulling up `resources.id`).
+    single_relation: bool,
     /// Declared schemas for leaf ViewDefinition relations only, keyed by
     /// `label_keys(dialect, label)`. Used by strictly-gated PostgreSQL planner
     /// rewrites that require exact column types.
@@ -395,18 +398,24 @@ impl Composer<'_> {
         match self.dialect {
             SqlDialect::Postgres => {
                 // Skip the barrier when:
-                // 1. The view never touches `resources.data` (e.g. an `id`-only
-                //    or constant-only fallback after projection pruning): there
-                //    is no `r.data` column to keep out of upstream joins/sorts
-                //    and no lateral `jsonb_extract_path` scan causing 1-row
-                //    cardinality collapse, so omitting `generate_series(1, 1)`
-                //    lets PostgreSQL pull up the scan and use an Index-Only Scan
-                //    for `SELECT COUNT(*)`.
+                // 1. This is a single-relation query and the view never touches
+                //    `resources.data` (e.g. an `id`-only or constant-only
+                //    fallback for `SELECT COUNT(*)`): omitting
+                //    `generate_series(1, 1)` lets PostgreSQL pull up the scan
+                //    and run a direct Index-Only Scan without `ProjectSet`.
+                //    Multi-relation queries keep the barrier even on `id`-only
+                //    views: pulling `resources.id` into a join exposes its
+                //    table-wide `ndistinct = -1` against default `ndistinct =
+                //    200` on JSONB join keys, causing ~100x join-row
+                //    underestimates and spilling `GroupAggregate` sorts to disk
+                //    instead of choosing `Partial HashAggregate`.
                 // 2. The view already occupies all `MaxTupleAttributeNumber`
                 //    (1664) subquery targetlist entries, so an extra barrier
                 //    column would exceed PostgreSQL's column limit.
                 const PG_MAX_TARGET_COLUMNS: usize = 1664;
-                if !compiled.reads_resource_data || output_names.len() >= PG_MAX_TARGET_COLUMNS {
+                if (self.single_relation && !compiled.reads_resource_data)
+                    || output_names.len() >= PG_MAX_TARGET_COLUMNS
+                {
                     self.ctes.push(format!(
                         "{node} AS (SELECT {} FROM {raw})",
                         projection.join(", "),
@@ -630,6 +639,7 @@ where
         ctes: Vec::new(),
         params: Vec::new(),
         labels,
+        single_relation: query.relations.len() == 1,
         leaf_schemas: HashMap::new(),
     };
     for (index, relation) in query.relations.iter().enumerate() {
@@ -845,7 +855,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn postgres_barrier_is_omitted_when_view_reads_no_resource_data() {
+    async fn postgres_barrier_is_omitted_for_single_relation_zero_data_views_only() {
         let id_only = serde_json::json!({
             "resourceType": "ViewDefinition",
             "resource": "Patient",
@@ -871,7 +881,77 @@ mod tests {
                 {"name": "id", "path": "id", "type": "id"}
             ]}]
         });
-        let query = NativeSqlQuery {
+        let single_query = |label: &str, view: Value| NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".to_string(),
+                display: label.to_string(),
+                labels: vec![label.to_string()],
+                source: NativeRelationSource::View(view),
+                slice: None,
+            }],
+            sql: format!("SELECT COUNT(*) FROM {label}"),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 10,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        };
+
+        let pg_id = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &single_query("p", id_only.clone()),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg_id
+                .sql
+                .contains("\"__sof_node_0\" AS (SELECT \"c0\" AS \"id\" FROM \"__sof_raw_0\")"),
+            "single-relation id-only view should omit generate_series barrier:\n{}",
+            pg_id.sql
+        );
+
+        let pg_const = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &single_query("o", const_only.clone()),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg_const
+                .sql
+                .contains("\"__sof_node_0\" AS (SELECT \"c0\" AS \"marker\" FROM \"__sof_raw_0\")"),
+            "single-relation constant-only view should omit generate_series barrier:\n{}",
+            pg_const.sql
+        );
+
+        let pg_filtered = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &single_query("f", filtered_on_data),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg_filtered.sql.contains("pg_catalog.generate_series(1, 1)"),
+            "view with WHERE reading r.data must keep generate_series barrier:\n{}",
+            pg_filtered.sql
+        );
+
+        // Multi-relation query must KEEP the barrier even on an id-only view
+        // to avoid join-selectivity underestimates from `resources.id`'s
+        // table-wide ndistinct=-1.
+        let joined_query = NativeSqlQuery {
             relations: vec![
                 NativeRelation {
                     name: "__sof_node_0".to_string(),
@@ -887,15 +967,9 @@ mod tests {
                     source: NativeRelationSource::View(const_only),
                     slice: None,
                 },
-                NativeRelation {
-                    name: "__sof_node_2".to_string(),
-                    display: "f".to_string(),
-                    labels: vec!["f".to_string()],
-                    source: NativeRelationSource::View(filtered_on_data),
-                    slice: None,
-                },
             ],
-            sql: "SELECT (SELECT COUNT(*) FROM p) + (SELECT COUNT(*) FROM o) + (SELECT COUNT(*) FROM f)".to_string(),
+            sql: "SELECT p.id, COUNT(o.marker) FROM p LEFT JOIN o ON o.marker = p.id GROUP BY 1"
+                .to_string(),
             bindings: Vec::new(),
             filters: ViewFilters::default(),
             max_rows: 10,
@@ -904,32 +978,19 @@ mod tests {
             peek_order: crate::core::sof_runner::PeekOrder::Preserve,
             export: false,
         };
-        let pg = compose(
+        let pg_joined = compose(
             SqlDialect::Postgres,
             FhirVersion::default_enabled(),
             "t",
-            &query,
+            &joined_query,
             |_| async { Ok(Vec::new()) },
         )
         .await
         .unwrap();
         assert!(
-            pg.sql
-                .contains("\"__sof_node_0\" AS (SELECT \"c0\" AS \"id\" FROM \"__sof_raw_0\")"),
-            "id-only view should omit generate_series barrier:\n{}",
-            pg.sql
-        );
-        assert!(
-            pg.sql
-                .contains("\"__sof_node_1\" AS (SELECT \"c0\" AS \"marker\" FROM \"__sof_raw_1\")"),
-            "constant-only view should omit generate_series barrier:\n{}",
-            pg.sql
-        );
-        assert!(
-            pg.sql.contains("pg_catalog.generate_series(1, 1)")
-                && pg.sql.contains("\"__sof_raw_2\""),
-            "view with WHERE reading r.data must keep generate_series barrier:\n{}",
-            pg.sql
+            pg_joined.sql.contains("pg_catalog.generate_series(1, 1)"),
+            "multi-relation query must keep generate_series barrier on id-only views:\n{}",
+            pg_joined.sql
         );
     }
 
