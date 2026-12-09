@@ -3921,7 +3921,7 @@ async fn build_bulk_submit(
     }
     if trusted_providers.names_are_resolved_by_a_proxy() {
         tracing::warn!(
-            "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: $bulk-submit requests go through that proxy, which resolves the host names. A name that resolves here only to loopback, private or link-local addresses is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS or have the proxy refuse internal destinations"
+            "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: $bulk-submit requests go through that proxy, which resolves the host names. A name that resolves here to any loopback, private or link-local address is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS or have the proxy refuse internal destinations"
         );
     }
     // Which tenants may have HFS present its outbound identity at which
@@ -3947,6 +3947,18 @@ async fn build_bulk_submit(
         tracing::info!(
             "HFS_BULK_SUBMIT_PROVIDER_TENANTS has no effect: outbound OAuth is not configured (HFS_BULK_SUBMIT_CLIENT_ID and HFS_BULK_SUBMIT_PRIVATE_KEY)"
         );
+    }
+    // Which submitter Identifiers each client may use (#2701).
+    let submitters = helios_rest::bulk_submit_submitters::SubmitterClients::parse(&cfg.submitters)
+        .map_err(|e| anyhow::anyhow!("HFS_BULK_SUBMIT_SUBMITTERS is invalid: {e}"))?;
+    match (AuthConfig::from_env().enabled, submitters.is_empty()) {
+        (true, true) => tracing::warn!(
+            "$bulk-submit submitter Identifiers are not bound to clients: any client holding system/bulk-submit can name another Data Provider's submitter and claim its submissionId first; map each client (token sub) to its submitters in HFS_BULK_SUBMIT_SUBMITTERS (client=system|value, comma-separated)"
+        ),
+        (false, false) => tracing::warn!(
+            "HFS_BULK_SUBMIT_SUBMITTERS has no effect: authentication is disabled, so there is no client to bind a submitter to"
+        ),
+        _ => {}
     }
     #[cfg(feature = "ui")]
     helios_ui::set_bulk_submit_trusted_providers(trusted_providers.origins());
