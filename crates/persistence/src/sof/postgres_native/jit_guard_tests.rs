@@ -48,7 +48,8 @@ async fn show(client: &tokio_postgres::Client, setting: &str) -> String {
 /// statement sees them, through `execute`.
 async fn settings_seen_by_the_statement(
     client: &mut tokio_postgres::Client,
-    peek: bool,
+    with_deadline: bool,
+    disable_parallel: bool,
 ) -> Vec<Option<Value>> {
     let tx = client
         .build_transaction()
@@ -58,7 +59,7 @@ async fn settings_seen_by_the_statement(
         .expect("begin");
     apply_jit_guard(&tx).await.expect("jit guard");
     let timeout = Duration::from_secs(30);
-    let peek_deadline = peek.then(|| Instant::now() + timeout);
+    let deadline = with_deadline.then(|| Instant::now() + timeout);
     let result = match execute(
         &tx,
         "SELECT current_setting('enable_nestloop') AS nestloop, \
@@ -67,7 +68,8 @@ async fn settings_seen_by_the_statement(
         Vec::new(),
         10,
         timeout,
-        peek_deadline,
+        deadline,
+        disable_parallel,
         30,
         PeekOrder::Preserve,
     )
@@ -91,16 +93,24 @@ async fn assert_jit_guard_behavior(tag: &str) {
     assert_eq!(show(&client, "jit").await, "on");
     let default_parallel = show(&client, "max_parallel_workers_per_gather").await;
 
-    // Non-peek: jit goes off, enable_nestloop and parallel workers stay at defaults.
-    let seen = settings_seen_by_the_statement(&mut client, false).await;
+    // Non-peek without explicit deadline: jit goes off, enable_nestloop and parallel workers stay at defaults.
+    let seen = settings_seen_by_the_statement(&mut client, false, false).await;
     assert_eq!(
         seen,
         vec![text("on"), text("off"), text(&default_parallel)],
         "PG {tag}: non-peek settings"
     );
 
+    // Non-peek with a monotonic deadline (prefilter path): parallel workers stay at defaults.
+    let seen_deadline = settings_seen_by_the_statement(&mut client, true, false).await;
+    assert_eq!(
+        seen_deadline,
+        vec![text("on"), text("off"), text(&default_parallel)],
+        "PG {tag}: non-peek monotonic-deadline settings"
+    );
+
     // Peek: jit goes off, max_parallel_workers_per_gather goes to 0, enable_nestloop stays on.
-    let seen_peek = settings_seen_by_the_statement(&mut client, true).await;
+    let seen_peek = settings_seen_by_the_statement(&mut client, true, true).await;
     assert_eq!(
         seen_peek,
         vec![text("on"), text("off"), text("0")],

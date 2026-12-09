@@ -184,6 +184,7 @@ pub(super) async fn run_sql_query(
             query.max_rows,
             timeout,
             Some(deadline),
+            false,
             secs,
             query.peek_order,
         )
@@ -242,6 +243,7 @@ pub(super) async fn run_sql_query(
         query.max_rows,
         timeout,
         peek_deadline,
+        query.peek,
         secs,
         query.peek_order,
     )
@@ -426,24 +428,27 @@ async fn execute(
     params: Vec<NativeParam>,
     max_rows: usize,
     timeout: Duration,
-    peek_deadline: Option<Instant>,
+    deadline: Option<Instant>,
+    disable_parallel: bool,
     timeout_secs: u64,
     peek_order: PeekOrder,
 ) -> Result<QueryResult, Failure> {
-    if let Some(deadline) = peek_deadline {
-        let prep_ms = remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?;
-        tx.batch_execute(&format!(
-            "SET LOCAL statement_timeout = {prep_ms}; SET LOCAL max_parallel_workers_per_gather = 0"
-        ))
-        .await?;
+    let prep_ms = if let Some(deadline) = deadline {
+        remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?
     } else {
-        // Non-peek: at least 1 ms (`0` would lift the limit).
-        let ms = u64::try_from(timeout.as_millis())
+        // Non-peek without a caller-provided deadline: at least 1 ms (`0` would lift the limit).
+        u64::try_from(timeout.as_millis())
             .unwrap_or(u64::MAX)
-            .max(1);
-        tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
-            .await?;
-    }
+            .max(1)
+    };
+    let stmt = if disable_parallel {
+        format!(
+            "SET LOCAL statement_timeout = {prep_ms}; SET LOCAL max_parallel_workers_per_gather = 0"
+        )
+    } else {
+        format!("SET LOCAL statement_timeout = {prep_ms}")
+    };
+    tx.batch_execute(&stmt).await?;
 
     let sql = wrap_peek_order(sql, peek_order, max_rows);
     let statement = tx.prepare(&sql).await?;
@@ -463,14 +468,14 @@ async fn execute(
     }
 
     // S4: Bind parameters first, then refresh `statement_timeout` and recheck
-    // the peek deadline immediately before `tx.query` so expiry returns
-    // `Timeout` cleanly through the transaction rollback path.
+    // the deadline immediately before `tx.query` so expiry returns `Timeout`
+    // cleanly through the transaction rollback path.
     let boxed = bind(params);
     let refs: Vec<&(dyn ToSql + Sync)> = boxed
         .iter()
         .map(|p| p.as_ref() as &(dyn ToSql + Sync))
         .collect();
-    if let Some(deadline) = peek_deadline {
+    if let Some(deadline) = deadline {
         let exec_ms = remaining_ms(deadline, timeout_secs).map_err(Failure::Query)?;
         tx.batch_execute(&format!("SET LOCAL statement_timeout = {exec_ms}"))
             .await?;
