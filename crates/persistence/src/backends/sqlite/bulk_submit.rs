@@ -36,6 +36,7 @@ use crate::error::{
 use crate::tenant::{TenantContext, TenantId, TenantPermissions};
 
 use super::SqliteBackend;
+use super::backend::OnDrop;
 use super::storage::PreparedIndex;
 
 /// One ingested entry: its receipt, the rollback record its write warrants,
@@ -208,16 +209,17 @@ async fn retry_bookkeeping_on_busy<T>(
 /// heartbeat landed only after its lease had expired and a sibling worker had
 /// reclaimed the manifest, and the whole corpus was walked a second time.
 ///
-/// Here each attempt goes through [`SqliteBackend::run_blocking`], so the
-/// future stays pending while the statement waits, the caller's timeout works,
-/// and the runtime thread keeps serving the other tasks. The retry policy is
+/// Here each attempt goes through
+/// [`SqliteBackend::run_blocking_to_completion`], so the future stays pending
+/// while the statement waits, the caller's timeout works, and the runtime
+/// thread keeps serving the other tasks. The retry policy is
 /// the synchronous helper's: an elapsed-time budget, only busy/locked retried,
 /// the first attempt always issued. `attempt` builds a fresh `'static` closure
 /// for each try.
 ///
 /// Dropping the returned future does not cancel an attempt already running on
-/// its blocking thread (see `run_blocking`); it completes or fails busy on its
-/// own. Every write routed here is fenced by the lease, and each issued
+/// its blocking thread (see `run_blocking_to_completion`); it completes or
+/// fails busy on its own. Every write routed here is fenced by the lease, and each issued
 /// statement applies at most once, so a straggler cannot corrupt a manifest
 /// another worker now owns.
 ///
@@ -226,6 +228,35 @@ async fn retry_bookkeeping_on_busy<T>(
 /// at once with `SQLITE_LOCKED`, which `busy_timeout` never retries.
 pub(super) async fn retry_bookkeeping_on_busy_async<T, F>(
     backend: &SqliteBackend,
+    what: &str,
+    budget: StdDuration,
+    attempt: impl FnMut() -> F,
+) -> StorageResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+{
+    retry_on_busy_async(backend, OnDrop::Finish, what, budget, attempt).await
+}
+
+/// [`retry_bookkeeping_on_busy_async`] for attempts that only read: dropping
+/// the returned future interrupts the attempt in progress.
+pub(super) async fn retry_bookkeeping_read_on_busy_async<T, F>(
+    backend: &SqliteBackend,
+    what: &str,
+    budget: StdDuration,
+    attempt: impl FnMut() -> F,
+) -> StorageResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+{
+    retry_on_busy_async(backend, OnDrop::Interrupt, what, budget, attempt).await
+}
+
+async fn retry_on_busy_async<T, F>(
+    backend: &SqliteBackend,
+    on_drop: OnDrop,
     what: &str,
     budget: StdDuration,
     mut attempt: impl FnMut() -> F,
@@ -238,7 +269,7 @@ where
     let mut backoff = StdDuration::from_millis(50);
     let mut attempt_no = 1u32;
     loop {
-        match backend.run_blocking(attempt()).await {
+        match backend.run_blocking_with(on_drop, attempt()).await {
             Err(StorageError::Backend(BackendError::Unavailable { message, .. }))
                 if started.elapsed() + backoff < budget =>
             {
@@ -1376,7 +1407,7 @@ impl BulkSubmitProvider for SqliteBackend {
                             "issue": [{
                                 "severity": "error",
                                 "code": "exception",
-                                "diagnostics": e.to_string()
+                                "diagnostics": e.client_text()
                             }]
                         }),
                     );
@@ -1456,6 +1487,7 @@ impl BulkSubmitProvider for SqliteBackend {
                     )?,
                     None => EntryTally::beyond(&results, None),
                 };
+                let watermark_moved = options.file_url.is_some() && add.total > 0;
                 conn.prepare_cached(
                     "UPDATE bulk_manifests SET
                         total_entries = total_entries + ?1,
@@ -1464,7 +1496,8 @@ impl BulkSubmitProvider for SqliteBackend {
                         last_processed_line = last_processed_line + ?1,
                         bytes_processed = MAX(bytes_processed, ?8),
                         bytes_total = MAX(bytes_total, ?9),
-                        skipped_entries = skipped_entries + ?10
+                        skipped_entries = skipped_entries + ?10,
+                        attempts = CASE WHEN ?11 THEN 0 ELSE attempts END
                      WHERE tenant_id = ?4 AND submitter = ?5 AND submission_id = ?6 AND manifest_id = ?7",
                 )
                 .map_err(|e| internal_error(format!("prepare manifest counts update: {e}")))?
@@ -1478,7 +1511,8 @@ impl BulkSubmitProvider for SqliteBackend {
                     manifest_id,
                     consumed,
                     bytes_total,
-                    add.skipped
+                    add.skipped,
+                    watermark_moved
                 ])
                 .map_err(|e| internal_error(format!("Failed to update manifest counts: {}", e)))?;
 
@@ -2833,30 +2867,53 @@ impl SubmitWorkerStorage for SqliteBackend {
                 let lease = lease.clone();
                 let file_url = file_url.to_string();
                 move |conn: &rusqlite::Connection| {
-                    conn.execute(
-                        "INSERT INTO bulk_manifest_file_progress
-                            (tenant_id, submitter, submission_id, manifest_id, file_url,
-                             completed, updated_at)
-                         SELECT ?1, ?2, ?3, ?4, ?5, 1, ?6
-                         FROM bulk_manifests
-                         WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
-                           AND manifest_id = ?4 AND worker_id = ?7 AND fencing_token = ?8
-                         ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url)
-                         DO UPDATE SET completed = 1, updated_at = excluded.updated_at",
-                        params![
-                            lease.tenant.tenant_id().as_str(),
-                            lease.submission_id.submitter,
-                            lease.submission_id.submission_id,
-                            lease.manifest_id,
-                            file_url,
-                            Utc::now().to_rfc3339(),
-                            lease.worker_id.as_str(),
-                            lease.fencing_token as i64
-                        ],
-                    )
-                    .map_err(|e| {
-                        StorageError::Backend(classify_sqlite_error("record completed file", e))
-                    })
+                    let recorded = conn
+                        .execute(
+                            "INSERT INTO bulk_manifest_file_progress
+                                (tenant_id, submitter, submission_id, manifest_id, file_url,
+                                 completed, updated_at)
+                             SELECT ?1, ?2, ?3, ?4, ?5, 1, ?6
+                             FROM bulk_manifests
+                             WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
+                               AND manifest_id = ?4 AND worker_id = ?7 AND fencing_token = ?8
+                             ON CONFLICT (tenant_id, submitter, submission_id, manifest_id, file_url)
+                             DO UPDATE SET completed = 1, updated_at = excluded.updated_at",
+                            params![
+                                lease.tenant.tenant_id().as_str(),
+                                lease.submission_id.submitter,
+                                lease.submission_id.submission_id,
+                                lease.manifest_id,
+                                file_url,
+                                Utc::now().to_rfc3339(),
+                                lease.worker_id.as_str(),
+                                lease.fencing_token as i64
+                            ],
+                        )
+                        .map_err(|e| {
+                            StorageError::Backend(classify_sqlite_error("record completed file", e))
+                        })?;
+                    if recorded > 0 {
+                        conn.execute(
+                            "UPDATE bulk_manifests SET attempts = 0
+                             WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
+                               AND manifest_id = ?4 AND worker_id = ?5 AND fencing_token = ?6",
+                            params![
+                                lease.tenant.tenant_id().as_str(),
+                                lease.submission_id.submitter,
+                                lease.submission_id.submission_id,
+                                lease.manifest_id,
+                                lease.worker_id.as_str(),
+                                lease.fencing_token as i64
+                            ],
+                        )
+                        .map_err(|e| {
+                            StorageError::Backend(classify_sqlite_error(
+                                "refund manifest attempts",
+                                e,
+                            ))
+                        })?;
+                    }
+                    Ok::<usize, StorageError>(recorded)
                 }
             },
         )
@@ -2999,7 +3056,7 @@ impl SubmitWorkerStorage for SqliteBackend {
             return;
         }
         let outcome = self
-            .run_blocking(|conn| {
+            .run_blocking_to_completion(|conn| {
                 checkpoint_wal(conn).map_err(|e| internal_error(format!("WAL checkpoint: {e}")))
             })
             .await;
@@ -3418,20 +3475,36 @@ impl SubmitWorkerStorage for SqliteBackend {
     }
 
     async fn count_active_submissions(&self, tenant: &TenantContext) -> StorageResult<u64> {
+        // Two terms. The first is the open submissions that hold a place:
+        // no manifests yet, or one still pending or processing. The second is
+        // the `complete` submissions with a manifest still pending or
+        // processing; it starts from those manifests, not from the
+        // submissions, so that completed submissions kept until the TTL sweep
+        // are not each looked up on every kick-off.
         let conn = self.get_connection()?;
         let count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM bulk_submissions s
-                 WHERE s.tenant_id = ?1 AND s.status = 'in-progress'
-                   AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
-                                    WHERE m.tenant_id = s.tenant_id
-                                      AND m.submitter = s.submitter
-                                      AND m.submission_id = s.submission_id)
-                        OR EXISTS (SELECT 1 FROM bulk_manifests m
-                                   WHERE m.tenant_id = s.tenant_id
-                                     AND m.submitter = s.submitter
-                                     AND m.submission_id = s.submission_id
-                                     AND m.status IN ('pending', 'processing')))",
+                "SELECT
+                  (SELECT COUNT(*) FROM bulk_submissions s
+                   WHERE s.tenant_id = ?1 AND s.status = 'in-progress'
+                     AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                                      WHERE m.tenant_id = s.tenant_id
+                                        AND m.submitter = s.submitter
+                                        AND m.submission_id = s.submission_id)
+                          OR EXISTS (SELECT 1 FROM bulk_manifests m
+                                     WHERE m.tenant_id = s.tenant_id
+                                       AND m.submitter = s.submitter
+                                       AND m.submission_id = s.submission_id
+                                       AND m.status IN ('pending', 'processing'))))
+                  + (SELECT COUNT(*) FROM (
+                       SELECT DISTINCT m.tenant_id, m.submitter, m.submission_id
+                       FROM bulk_manifests m
+                       CROSS JOIN bulk_submissions s
+                       WHERE m.tenant_id = ?1 AND m.status IN ('pending', 'processing')
+                         AND s.tenant_id = m.tenant_id
+                         AND s.submitter = m.submitter
+                         AND s.submission_id = m.submission_id
+                         AND s.status = 'complete') AS queued_on_complete)",
                 params![tenant.tenant_id().as_str()],
                 |r| r.get(0),
             )
@@ -3443,17 +3516,27 @@ impl SubmitWorkerStorage for SqliteBackend {
         let conn = self.get_connection()?;
         let count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM bulk_submissions s
-                 WHERE s.status = 'in-progress'
-                   AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
-                                    WHERE m.tenant_id = s.tenant_id
-                                      AND m.submitter = s.submitter
-                                      AND m.submission_id = s.submission_id)
-                        OR EXISTS (SELECT 1 FROM bulk_manifests m
-                                   WHERE m.tenant_id = s.tenant_id
-                                     AND m.submitter = s.submitter
-                                     AND m.submission_id = s.submission_id
-                                     AND m.status IN ('pending', 'processing')))",
+                "SELECT
+                  (SELECT COUNT(*) FROM bulk_submissions s
+                   WHERE s.status = 'in-progress'
+                     AND (NOT EXISTS (SELECT 1 FROM bulk_manifests m
+                                      WHERE m.tenant_id = s.tenant_id
+                                        AND m.submitter = s.submitter
+                                        AND m.submission_id = s.submission_id)
+                          OR EXISTS (SELECT 1 FROM bulk_manifests m
+                                     WHERE m.tenant_id = s.tenant_id
+                                       AND m.submitter = s.submitter
+                                       AND m.submission_id = s.submission_id
+                                       AND m.status IN ('pending', 'processing'))))
+                  + (SELECT COUNT(*) FROM (
+                       SELECT DISTINCT m.tenant_id, m.submitter, m.submission_id
+                       FROM bulk_manifests m
+                       CROSS JOIN bulk_submissions s
+                       WHERE m.status IN ('pending', 'processing')
+                         AND s.tenant_id = m.tenant_id
+                         AND s.submitter = m.submitter
+                         AND s.submission_id = m.submission_id
+                         AND s.status = 'complete') AS queued_on_complete)",
                 [],
                 |r| r.get(0),
             )

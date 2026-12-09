@@ -20,8 +20,15 @@
 //! reason `credential-expired` or `stream-lifetime-exceeded`, and the client
 //! binds again. Without authentication there is no token, and the longest
 //! lifetime alone is the deadline.
+//!
+//! Connections that have not bound yet are limited in number
+//! (`HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS`): an upgrade past the limit
+//! is refused with `503` and `Retry-After`. The allocator keeps the memory
+//! of closed connections in its arenas, so it is asked to return it to the OS
+//! every [`TRIM_AFTER_CLOSED_CONNECTIONS`] closes.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::{
@@ -57,6 +64,29 @@ const MAX_INCOMING_MESSAGE_BYTES: usize = 4 * 1024;
 /// send must not wait on it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many connections of this route close between two requests to return
+/// freed memory to the OS. Fewer closes than this leave too little behind to
+/// be worth walking every allocator arena.
+const TRIM_AFTER_CLOSED_CONNECTIONS: usize = 64;
+
+/// Counts closed connections and says when a trim is due.
+struct ClosedConnections(AtomicUsize);
+
+impl ClosedConnections {
+    const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    /// Records one closed connection. True on every
+    /// [`TRIM_AFTER_CLOSED_CONNECTIONS`]th call.
+    fn record(&self) -> bool {
+        let closed = self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        closed.is_multiple_of(TRIM_AFTER_CLOSED_CONNECTIONS)
+    }
+}
+
+static CLOSED_CONNECTIONS: ClosedConnections = ClosedConnections::new();
+
 /// WebSocket binding handler.
 ///
 /// The client connects to `/ws/subscriptions/bind` and then sends
@@ -81,6 +111,12 @@ where
         })?;
 
     let engine = Arc::clone(engine);
+    let unbound = engine.try_reserve_unbound_ws_connection().ok_or_else(|| {
+        warn!("Refusing WebSocket upgrade: too many connections are waiting to bind");
+        RestError::ServiceUnavailable {
+            message: "Too many WebSocket connections are waiting to bind".to_string(),
+        }
+    })?;
     let base_url = state.public_base_url_for_request(&tenant);
     let request_tenant_id = tenant.tenant_id().to_string();
     let credential_expires_at = principal.map(|Extension(principal)| principal.expires_at);
@@ -92,14 +128,19 @@ where
         // The library reads into a 128 KiB buffer per connection by default,
         // which no message this route accepts can fill.
         .read_buffer_size(MAX_INCOMING_MESSAGE_BYTES)
-        .on_upgrade(move |socket| {
+        .on_upgrade(move |socket| async move {
             handle_ws_connection(
                 socket,
                 engine,
                 request_tenant_id,
                 base_url,
                 credential_expires_at,
+                unbound,
             )
+            .await;
+            if CLOSED_CONNECTIONS.record() {
+                crate::memory_trim::release_free_memory();
+            }
         }))
 }
 
@@ -130,16 +171,21 @@ fn validate_binding_token_for_request(
 /// the stream's deadline: the sooner of `credential_expires_at`, the expiry
 /// of the token that authorized the upgrade, and the engine's longest stream
 /// lifetime counted from the bind.
+///
+/// `unbound` is the connection's slot among those waiting to bind. It is
+/// given back once the bind message has arrived or the wait for it has ended.
 async fn handle_ws_connection(
     mut socket: WebSocket,
     engine: Arc<helios_subscriptions::SubscriptionEngine>,
     request_tenant_id: String,
     base_url: String,
     credential_expires_at: Option<DateTime<Utc>>,
+    unbound: tokio::sync::OwnedSemaphorePermit,
 ) {
-    let token = match receive_bind_token(&mut socket).await {
-        Some(token) => token,
-        None => return,
+    let token = receive_bind_token(&mut socket).await;
+    drop(unbound);
+    let Some(token) = token else {
+        return;
     };
 
     // Validate and consume the binding token (single-use).
@@ -530,8 +576,9 @@ mod tests {
     use chrono::Utc;
 
     use super::{
-        BindingTokenRejection, StreamDeadline, StreamEnd, parse_bind_with_token_message,
-        stream_deadline, time_until, validate_binding_token_for_request,
+        BindingTokenRejection, ClosedConnections, StreamDeadline, StreamEnd,
+        TRIM_AFTER_CLOSED_CONNECTIONS, parse_bind_with_token_message, stream_deadline, time_until,
+        validate_binding_token_for_request,
     };
 
     #[test]
@@ -634,6 +681,20 @@ mod tests {
             StreamEnd::LifetimeExceeded.close_reason(),
             "stream-lifetime-exceeded"
         );
+    }
+
+    #[test]
+    fn a_trim_is_due_once_per_batch_of_closed_connections() {
+        let closed = ClosedConnections::new();
+        for round in 0..3 {
+            for _ in 1..TRIM_AFTER_CLOSED_CONNECTIONS {
+                assert!(!closed.record(), "round {round}: no trim before the batch");
+            }
+            assert!(
+                closed.record(),
+                "round {round}: the batch's last close trims"
+            );
+        }
     }
 
     #[test]

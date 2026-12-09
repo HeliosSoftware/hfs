@@ -10,6 +10,13 @@
 //! middleware judges `GET /{type}`. A grant that rests on a `patient/` scope
 //! is refused: a view cannot be confined to the launch patient's compartment.
 //!
+//! The `patient` and `group` parameters read too: the runner fetches each
+//! named Patient or Group, and a Group's rows tell which patients it holds.
+//! So a run that names a `patient` also needs the grant on `Patient`, and one
+//! that names a `group` needs it on `Group` and on `Patient`
+//! ([`compartment_filter_types`], #3482). They are checked with the subject's
+//! types, before any of those resources is read.
+//!
 //! Which of the two a terminology dependency is, is only known once it is
 //! resolved, from the persisted table or from the terminology server. So a
 //! token that may search neither is refused before either is consulted
@@ -37,7 +44,7 @@ use super::graph::{DependencyOrigin, GraphPlan, PlanNode};
 use super::subject::{ResolvedSubject, SubjectSource};
 use crate::audit::AttributeToPrincipal;
 use crate::error::RestError;
-use crate::export::controller::ExportWork;
+use crate::export::controller::{ExportTask, ExportWork};
 use crate::state::AppState;
 
 /// The resource type a ViewDefinition reads, when it names one.
@@ -54,6 +61,38 @@ pub(super) fn plan_resource_types(plan: &GraphPlan) -> impl Iterator<Item = &str
         PlanNode::Terminology { relation, .. } => Some(relation.kind.as_str()),
         PlanNode::SqlView { .. } => None,
     })
+}
+
+/// The resource types the `patient` and `group` filters of a run read:
+/// `Patient` when a patient is named, `Group` and `Patient` (its members)
+/// when a group is named, none when neither is.
+pub(super) fn compartment_filter_types(
+    patient: &[String],
+    group: &[String],
+) -> &'static [&'static str] {
+    match (patient.is_empty(), group.is_empty()) {
+        (_, false) => &["Group", "Patient"],
+        (false, true) => &["Patient"],
+        (true, true) => &[],
+    }
+}
+
+impl ExportTask {
+    /// The resource types this job reads, sorted and without repeats: those
+    /// of its subjects ([`ExportWork::read_resource_types`]) and those of its
+    /// `patient` and `group` filters ([`compartment_filter_types`]).
+    pub(crate) fn read_resource_types(&self) -> Vec<String> {
+        let mut types = self.work.read_resource_types();
+        types.extend(
+            compartment_filter_types(&self.filters.patient, &self.filters.group)
+                .iter()
+                .copied()
+                .map(str::to_string),
+        );
+        types.sort_unstable();
+        types.dedup();
+        types
+    }
 }
 
 impl ExportWork {
@@ -80,7 +119,8 @@ impl ExportWork {
 
 /// Requires, of whoever reads the output of a finished `$sql-export` job,
 /// the grant its kick-off required: an unrestricted Search grant on every
-/// resource type in `read_types`, the types the job's subjects read. A job
+/// resource type in `read_types`, the types the job's subjects and its
+/// `patient` and `group` filters read. A job
 /// that recorded no types (`None`) is readable only with a wildcard-type
 /// Search scope outside `patient/`. With authentication disabled there is no
 /// principal and nothing to check.
@@ -471,6 +511,99 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(work.read_resource_types(), ["Observation", "Patient"]);
+    }
+
+    #[test]
+    fn a_patient_filter_reads_patient_and_a_group_filter_reads_both() {
+        let none: Vec<String> = Vec::new();
+        let patient = vec!["Patient/p1".to_string()];
+        let group = vec!["Group/g1".to_string()];
+        assert!(compartment_filter_types(&none, &none).is_empty());
+        assert_eq!(compartment_filter_types(&patient, &none), ["Patient"]);
+        assert_eq!(
+            compartment_filter_types(&none, &group),
+            ["Group", "Patient"]
+        );
+        assert_eq!(
+            compartment_filter_types(&patient, &group),
+            ["Group", "Patient"]
+        );
+    }
+
+    #[test]
+    fn a_run_filtered_by_patient_or_group_needs_a_grant_on_them() {
+        let patient = vec!["Patient/p1".to_string()];
+        let group = vec!["Group/g1".to_string()];
+        let none: Vec<String> = Vec::new();
+        let reads = |patient: &[String], group: &[String]| -> Vec<&'static str> {
+            std::iter::once("Observation")
+                .chain(compartment_filter_types(patient, group).iter().copied())
+                .collect()
+        };
+        let allowed = |scopes: &str, types: Vec<&'static str>| {
+            check_read_scopes(Some(&principal(scopes)), "$sql-run", types).is_ok()
+        };
+
+        assert!(allowed("user/Observation.rs", reads(&none, &none)));
+        assert!(!allowed("user/Observation.rs", reads(&patient, &none)));
+        assert!(!allowed("user/Observation.rs", reads(&none, &group)));
+        assert!(allowed(
+            "user/Observation.rs user/Patient.rs",
+            reads(&patient, &none)
+        ));
+        assert!(!allowed(
+            "user/Observation.rs patient/Patient.rs",
+            reads(&patient, &none)
+        ));
+        assert!(!allowed(
+            "user/Observation.rs user/Group.rs",
+            reads(&none, &group)
+        ));
+        assert!(!allowed(
+            "user/Observation.rs user/Patient.rs",
+            reads(&none, &group)
+        ));
+        assert!(allowed(
+            "user/Observation.rs user/Group.rs user/Patient.rs",
+            reads(&none, &group)
+        ));
+        assert!(allowed("system/*.rs", reads(&patient, &group)));
+        assert!(check_read_scopes(None, "$sql-run", reads(&patient, &group)).is_ok());
+    }
+
+    #[test]
+    fn an_export_job_reads_the_types_of_its_filters() {
+        let task = |patient: &[&str], group: &[&str]| ExportTask {
+            work: ExportWork {
+                views: vec![crate::export::controller::NamedView {
+                    name: "a".to_string(),
+                    view: json!({"resourceType": "ViewDefinition", "resource": "Observation"}),
+                }],
+                ..Default::default()
+            },
+            tenant: helios_persistence::tenant::TenantContext::new(
+                helios_persistence::tenant::TenantId::new("default"),
+                helios_persistence::tenant::TenantPermissions::full_access(),
+            ),
+            filters: helios_persistence::core::sof_runner::ViewFilters {
+                patient: patient.iter().map(|s| s.to_string()).collect(),
+                group: group.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
+            format: "ndjson".to_string(),
+            header: true,
+            client_tracking_id: None,
+            owner_subject: None,
+        };
+        assert_eq!(task(&[], &[]).read_resource_types(), ["Observation"]);
+        assert_eq!(
+            task(&["Patient/p1"], &[]).read_resource_types(),
+            ["Observation", "Patient"]
+        );
+        assert_eq!(
+            task(&[], &["Group/g1"]).read_resource_types(),
+            ["Group", "Observation", "Patient"]
+        );
     }
 
     #[test]

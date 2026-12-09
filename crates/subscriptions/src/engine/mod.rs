@@ -57,6 +57,8 @@ struct EngineCore {
     ws_manager: Arc<WebSocketManager>,
     ws_channel: Arc<WebSocketChannel>,
     ws_token_manager: Arc<WsBindingTokenManager>,
+    /// One permit per WebSocket connection that may be waiting to bind.
+    ws_unbound_slots: Arc<Semaphore>,
     email_channel: Option<Arc<EmailChannel>>,
     messaging_channel: Option<Arc<MessagingChannel>>,
     config: SubscriptionConfig,
@@ -125,6 +127,7 @@ impl SubscriptionEngine {
                 config.supported_channel_types.clone(),
             )
             .with_event_history_size(config.event_history_size)
+            .with_max_subscriptions_per_tenant(config.max_subscriptions_per_tenant)
             .with_email_recipient_domains(
                 config
                     .smtp
@@ -142,7 +145,7 @@ impl SubscriptionEngine {
         let evaluator = EventEvaluator::new(Arc::clone(&topic_registry), Arc::clone(&manager));
         if !config.allow_private_endpoints && crate::channels::egress::proxy_is_set() {
             warn!(
-                "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: rest-hook and FHIR Messaging deliveries go through that proxy, which resolves the endpoint's name. An endpoint whose name resolves here only to loopback or private addresses is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: have the proxy refuse internal destinations"
+                "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: rest-hook and FHIR Messaging deliveries go through that proxy, which resolves the endpoint's name. An endpoint whose name resolves here to any loopback or private address is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: have the proxy refuse internal destinations"
             );
         }
         let rest_hook_channel = Arc::new(
@@ -161,6 +164,7 @@ impl SubscriptionEngine {
         );
         let ws_channel = Arc::new(WebSocketChannel::new(Arc::clone(&ws_manager)));
         let ws_token_manager = Arc::new(WsBindingTokenManager::new(config.ws_token_lifetime_secs));
+        let ws_unbound_slots = Arc::new(Semaphore::new(config.ws_max_unbound_connections));
         let email_channel = match &config.smtp {
             Some(settings) => match EmailChannel::new(settings.clone()) {
                 Ok(ch) => Some(Arc::new(ch)),
@@ -198,6 +202,7 @@ impl SubscriptionEngine {
             ws_manager,
             ws_channel,
             ws_token_manager,
+            ws_unbound_slots,
             email_channel,
             messaging_channel,
             config,
@@ -289,6 +294,17 @@ impl SubscriptionEngine {
         &self.core.ws_token_manager
     }
 
+    /// Reserves a slot for a WebSocket connection that has not bound yet, or
+    /// returns `None` when
+    /// [`SubscriptionConfig::ws_max_unbound_connections`] connections are
+    /// already waiting to bind. The slot is held until the returned permit is
+    /// dropped.
+    pub fn try_reserve_unbound_ws_connection(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.core.ws_unbound_slots)
+            .try_acquire_owned()
+            .ok()
+    }
+
     /// Called after a resource write has been committed.
     ///
     /// This method:
@@ -307,7 +323,8 @@ impl SubscriptionEngine {
         if !self.scheduler.start(&self.core) {
             return;
         }
-        if let Some(receipt) = self.scheduler.enqueue(|| event, true) {
+        let tenant = event.tenant_id.clone();
+        if let Some(receipt) = self.scheduler.enqueue(tenant.as_str(), || event, true) {
             let _ = receipt.await;
         }
     }
@@ -441,6 +458,7 @@ impl SubscriptionEngine {
         }
         if self.scheduler.start(&self.core) {
             self.scheduler.enqueue(
+                write.tenant.as_str(),
                 || ResourceEvent {
                     tenant_id: write.tenant.clone(),
                     fhir_version: write.fhir_version,
@@ -2288,6 +2306,78 @@ mod tests {
             engine.manager().get_subscription("t1", "sub-1").is_none(),
             "the previous registration must not keep serving"
         );
+    }
+
+    /// A committed Subscription past the tenant's limit is not registered,
+    /// and a later write of it registers once a deleted one freed its slot.
+    #[tokio::test]
+    async fn a_subscription_past_the_tenant_limit_is_not_registered() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let config = SubscriptionConfig {
+            max_subscriptions_per_tenant: 1,
+            allow_private_endpoints: true,
+            ..Default::default()
+        };
+        let engine = SubscriptionEngine::new(config, "http://localhost:8080".to_string());
+        engine.topic_registry().add_topic("t1", encounter_topic());
+        engine.topic_registry().add_topic("t2", encounter_topic());
+        let endpoint = format!("{}/webhook", server.uri());
+        let event =
+            |tenant: &str, id: &str, version: &str, event_type: ResourceEventType| ResourceEvent {
+                tenant_id: TenantId::new(tenant),
+                fhir_version: FhirVersion::default(),
+                resource_type: "Subscription".to_string(),
+                resource_id: id.to_string(),
+                version_id: version.to_string(),
+                event_type,
+                resource: Some(crate::manager::tests::build_subscription_json(
+                    "http://example.org/topic/encounter-start",
+                    "rest-hook",
+                    Some(&endpoint),
+                )),
+                previous_resource: None,
+                timestamp: Utc::now(),
+            };
+
+        engine
+            .on_resource_event(event("t1", "sub-1", "1", ResourceEventType::Create))
+            .await;
+        engine
+            .on_resource_event(event("t1", "sub-2", "1", ResourceEventType::Create))
+            .await;
+        engine
+            .on_resource_event(event("t2", "sub-1", "1", ResourceEventType::Create))
+            .await;
+        assert!(engine.manager().get_subscription("t1", "sub-1").is_some());
+        assert!(
+            engine.manager().get_subscription("t1", "sub-2").is_none(),
+            "the tenant is at its limit"
+        );
+        assert!(
+            engine.manager().get_subscription("t2", "sub-1").is_some(),
+            "another tenant has its own limit"
+        );
+
+        engine
+            .on_resource_event(event("t1", "sub-1", "2", ResourceEventType::Update))
+            .await;
+        assert!(
+            engine.manager().get_subscription("t1", "sub-1").is_some(),
+            "an update of a registered subscription always fits"
+        );
+
+        engine
+            .on_resource_event(event("t1", "sub-1", "3", ResourceEventType::Delete))
+            .await;
+        engine
+            .on_resource_event(event("t1", "sub-2", "2", ResourceEventType::Update))
+            .await;
+        assert!(engine.manager().get_subscription("t1", "sub-2").is_some());
     }
 
     #[tokio::test]

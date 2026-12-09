@@ -137,12 +137,17 @@ fn no_code_to_validate_outcome() -> Value {
 
 /// Convert an `HtsError` into an OperationOutcome resource for embedding in a
 /// per-validation slot. Keeps the diagnostic text in the `details.text` field
-/// (where the IG fixtures compare it).
+/// (where the IG fixtures compare it). A server fault carries
+/// [`crate::error::SERVER_FAULT_MESSAGE`] and its own message goes to the log.
 fn err_to_outcome(err: &HtsError) -> Value {
+    err.log_server_fault();
     let (severity, code, text) = match err {
         HtsError::InvalidRequest(m) => ("error", "invalid", m.clone()),
         HtsError::NotFound(m) => ("error", "not-found", m.clone()),
         HtsError::VsInvalid(m) => ("error", "invalid", m.clone()),
+        HtsError::Internal(_) | HtsError::StorageError(_) => {
+            ("error", "exception", err.client_message().to_string())
+        }
         other => ("error", "exception", other.to_string()),
     };
     json!({
@@ -279,6 +284,30 @@ mod tests {
 
     use crate::backends::sqlite::SqliteTerminologyBackend;
     use crate::state::AppState;
+
+    #[test]
+    fn server_faults_do_not_put_their_message_in_a_validation_slot() {
+        use crate::error::SERVER_FAULT_MESSAGE;
+
+        for error in [
+            HtsError::Internal("JSON serialization failed: key must be a string".into()),
+            HtsError::StorageError("Pool error: unable to open database file hts.db".into()),
+        ] {
+            let outcome = err_to_outcome(&error);
+            assert_eq!(outcome["issue"][0]["code"], "exception");
+            assert_eq!(outcome["issue"][0]["details"]["text"], SERVER_FAULT_MESSAGE);
+            let text = outcome.to_string();
+            assert!(!text.contains("Pool error"));
+            assert!(!text.contains("hts.db"));
+            assert!(!text.contains("serialization"));
+        }
+
+        let outcome = err_to_outcome(&HtsError::NotSupported("post-coordination".into()));
+        assert_eq!(
+            outcome["issue"][0]["details"]["text"],
+            "Operation not supported: post-coordination"
+        );
+    }
 
     fn make_app() -> Router {
         let backend = SqliteTerminologyBackend::in_memory().unwrap();
