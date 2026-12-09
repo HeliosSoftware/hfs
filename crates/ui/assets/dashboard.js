@@ -115,7 +115,7 @@
    answers each request by its HX-Target.
 
    The refresh. Every ready dashboard renders #dash-live with
-   `hx-trigger="every Ns [hfsDashCanRefresh()]"`, `hx-sync="this:drop"`,
+   `hx-trigger="every Ns"`, `hx-sync="this:drop"`,
    data-dash-refresh and a data-dash-state digest of its figures — every few
    seconds while they are still moving (approximate, or an import running:
    data-dash-moving), slower once they settle, so a tab opened before an
@@ -144,8 +144,11 @@
    hfsDashCanRefresh() only skips a tick while the tab is hidden or keyboard
    focus sits in the region outside the picker — an outerHTML swap would drop
    a keyboard user's place, while a mouse click's leftover focus is harmless
-   to lose. A picker request in flight needs no flag: hx-sync lets it abort
-   the tick, and drops a tick that fires during it.
+   to lose. It is asked in htmx:configRequest, which cancels the tick, and
+   not in an hx-trigger filter: htmx compiles a filter with Function(), which
+   the pages' script policy (script-src 'self') refuses. A picker request in
+   flight needs no flag: hx-sync lets it abort the tick, and drops a tick
+   that fires during it.
 
    The type picker. Each option (the "view all resources" row included) is a
    link that still navigates without JavaScript; htmx GETs the same href into
@@ -238,6 +241,10 @@
     if (open.length) params.open = open.join(",");
 
     if (!isRefresh(elt)) return;
+    if (!window.hfsDashCanRefresh()) {
+      event.preventDefault();
+      return;
+    }
     var path = here();
     // The location may still name a retry count (the "Retry now" link sets
     // one); the watch decides its own, below, so it is not sent twice. Only

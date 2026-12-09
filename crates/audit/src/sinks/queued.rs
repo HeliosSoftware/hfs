@@ -10,6 +10,10 @@
 //! When the channel is full, [`OverflowPolicy`] decides: `Block` makes the
 //! caller wait for room (backpressure on the request), `Drop` discards the
 //! event and counts it in `audit_events_dropped_total{reason="queue_full"}`.
+//!
+//! A writer outlives a panic in the inner sink (#3065): the batch it was
+//! writing is counted in `audit_events_dropped_total{reason="writer_panicked"}`
+//! and the writer takes the next batch.
 
 use std::fmt;
 use std::str::FromStr;
@@ -173,6 +177,12 @@ impl QueuedSink {
 /// Take a batch off the shared receiver and write it. The receiver lock is
 /// held only while collecting, never across the write, so the writers'
 /// writes overlap.
+///
+/// Each write runs in its own task, so a panic in the inner sink ends that
+/// write and not the writer: the batch is counted as dropped
+/// (`reason="writer_panicked"`) and the loop goes on. Without that, every
+/// panic would cost a writer for the life of the process, and once all were
+/// gone the queue would fill and never drain.
 async fn writer(
     rx: Arc<Mutex<mpsc::Receiver<AuditEvent>>>,
     inner: Arc<dyn AuditSink>,
@@ -187,13 +197,32 @@ async fn writer(
                 return;
             }
         }
-        // Settled on drop, so a panicking inner sink still releases its
-        // events and cannot leave `flush` waiting forever.
+        let events = std::mem::take(&mut batch);
+        let n = events.len();
+        // Settled on drop, so a write that does not complete still releases
+        // its events and cannot leave `flush` waiting forever.
         let _done = Settle {
             backlog: &backlog,
-            n: batch.len(),
+            n,
         };
-        inner.record_batch(std::mem::take(&mut batch)).await;
+        let write = tokio::spawn({
+            let inner = Arc::clone(&inner);
+            async move { inner.record_batch(events).await }
+        });
+        if let Err(e) = write.await {
+            let reason = if e.is_panic() {
+                metrics::REASON_WRITER_PANICKED
+            } else {
+                metrics::REASON_QUEUE_CLOSED
+            };
+            metrics::record_dropped(&backlog.sink_name, reason, n as u64);
+            tracing::error!(
+                sink = %backlog.sink_name,
+                events = n,
+                reason,
+                "Audit batch write did not complete: {e}"
+            );
+        }
     }
 }
 
@@ -409,6 +438,101 @@ mod tests {
         blocked.await.unwrap();
         sink.flush().await;
         assert_eq!(inner.written.load(Ordering::SeqCst), 3);
+    }
+
+    /// Panics on the write of every event whose turn is in `panic_on`, and
+    /// counts the others.
+    struct PanickingSink {
+        seen: AtomicUsize,
+        written: AtomicUsize,
+        panic_on: Vec<usize>,
+    }
+
+    #[async_trait]
+    impl AuditSink for PanickingSink {
+        async fn record(&self, _event: AuditEvent) {
+            let turn = self.seen.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.panic_on.contains(&turn), "inner sink panic");
+            self.written.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn flush(&self) {}
+
+        fn name(&self) -> &str {
+            "panicking"
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_outlives_a_panicking_inner_sink() {
+        let inner = Arc::new(PanickingSink {
+            seen: AtomicUsize::new(0),
+            written: AtomicUsize::new(0),
+            panic_on: vec![0, 2],
+        });
+        let sink = QueuedSink::new(
+            Arc::clone(&inner) as Arc<dyn AuditSink>,
+            QueueConfig {
+                capacity: 4,
+                writers: 1,
+                batch_size: 1,
+                overflow: OverflowPolicy::Block,
+            },
+        );
+
+        // More events than the queue holds: with the only writer gone, the
+        // fifth `record` would wait on a full queue for ever.
+        for _ in 0..12 {
+            tokio::time::timeout(Duration::from_secs(10), sink.record(event()))
+                .await
+                .expect("the queue keeps draining after a panic");
+        }
+        tokio::time::timeout(Duration::from_secs(10), sink.flush())
+            .await
+            .expect("flush returns");
+
+        assert_eq!(inner.seen.load(Ordering::SeqCst), 12);
+        assert_eq!(inner.written.load(Ordering::SeqCst), 10);
+        assert_eq!(sink.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_panicked_batch_is_dropped_whole_and_the_next_one_is_written() {
+        let inner = Arc::new(PanickingSink {
+            seen: AtomicUsize::new(0),
+            written: AtomicUsize::new(0),
+            panic_on: vec![1],
+        });
+        let sink = QueuedSink::new(
+            Arc::clone(&inner) as Arc<dyn AuditSink>,
+            QueueConfig {
+                capacity: 8,
+                writers: 1,
+                batch_size: 8,
+                overflow: OverflowPolicy::Drop,
+            },
+        );
+
+        // Queued without yielding to the writer, so it takes all three as
+        // one batch: the first is written, the second panics, the third is
+        // never reached.
+        for _ in 0..3 {
+            sink.record(event()).await;
+        }
+        tokio::time::timeout(Duration::from_secs(10), sink.flush())
+            .await
+            .expect("flush returns after the panic");
+        assert_eq!(inner.seen.load(Ordering::SeqCst), 2);
+        assert_eq!(inner.written.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.pending(), 0);
+
+        sink.record(event()).await;
+        tokio::time::timeout(Duration::from_secs(10), sink.flush())
+            .await
+            .expect("flush returns");
+        assert_eq!(inner.seen.load(Ordering::SeqCst), 3);
+        assert_eq!(inner.written.load(Ordering::SeqCst), 2);
+        assert_eq!(sink.pending(), 0);
     }
 
     #[test]

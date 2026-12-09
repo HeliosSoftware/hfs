@@ -13,9 +13,15 @@
 //! each backend's bootstrap and the HTTP server is started from a different
 //! place. Threading one handle through every combination would add a
 //! parameter to a dozen functions for no gain.
+//!
+//! The pools also know the local scratch directories of the S3 output stores
+//! the workers write to, and remove them once the workers have stopped. A
+//! store can outlive the server in a process-wide registry, so its own `Drop`
+//! is not a reliable place for that.
 
 use std::future::Future;
-use std::sync::LazyLock;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -38,6 +44,7 @@ pub(crate) fn pools() -> &'static WorkerPools {
 pub(crate) struct WorkerPools {
     shutdown: CancellationToken,
     tracker: TaskTracker,
+    scratch_dirs: Mutex<Vec<PathBuf>>,
 }
 
 impl WorkerPools {
@@ -75,6 +82,38 @@ impl WorkerPools {
     /// How many worker loops are still running.
     pub(crate) fn running(&self) -> usize {
         self.tracker.len()
+    }
+
+    /// Records a scratch directory the workers buffer output in, for
+    /// [`Self::remove_scratch_dirs`] to delete at shutdown.
+    #[cfg(any(feature = "s3", test))]
+    pub(crate) fn own_scratch_dir(&self, dir: PathBuf) {
+        self.scratch_dirs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(dir);
+    }
+
+    /// Deletes every recorded scratch directory and what is in it. Call it
+    /// after [`Self::drain`], when no worker is writing there any more.
+    pub(crate) fn remove_scratch_dirs(&self) {
+        let dirs = std::mem::take(
+            &mut *self
+                .scratch_dirs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for dir in dirs {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(
+                    %error,
+                    dir = %dir.display(),
+                    "could not remove the bulk output scratch directory"
+                ),
+            }
+        }
     }
 }
 
@@ -134,6 +173,36 @@ mod tests {
         assert_eq!(pools.running(), 3);
         assert!(pools.drain(Duration::from_secs(5)).await);
         assert_eq!(pools.running(), 0);
+    }
+
+    #[test]
+    fn remove_scratch_dirs_deletes_each_recorded_directory_and_its_parts() {
+        let root = std::env::temp_dir().join(format!(
+            "hfs-worker-shutdown-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let export = root.join("export-s3-scratch");
+        let submit = root.join("submit-s3-scratch");
+        let part = export.join("t1").join("job-1");
+        std::fs::create_dir_all(&part).unwrap();
+        std::fs::write(part.join("output-Patient-0-1.tmp"), b"{}").unwrap();
+        std::fs::create_dir_all(&submit).unwrap();
+
+        let pools = WorkerPools::default();
+        pools.own_scratch_dir(export.clone());
+        pools.own_scratch_dir(submit.clone());
+        pools.own_scratch_dir(root.join("never-created"));
+        pools.remove_scratch_dirs();
+        assert!(!export.exists());
+        assert!(!submit.exists());
+
+        // The list is spent: a directory created afterwards is left alone.
+        std::fs::create_dir_all(&export).unwrap();
+        pools.remove_scratch_dirs();
+        assert!(export.exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]

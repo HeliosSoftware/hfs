@@ -1068,6 +1068,18 @@ pub fn evaluate(
     context: &EvaluationContext,
     current_item: Option<&EvaluationResult>,
 ) -> Result<EvaluationResult, EvaluationError> {
+    let _step = crate::work_budget::enter()?;
+    let result = evaluate_unbudgeted(expr, context, current_item)?;
+    crate::work_budget::charge_result(&result)?;
+    Ok(result)
+}
+
+/// [`evaluate`] without the work budget's accounting.
+fn evaluate_unbudgeted(
+    expr: &Expression,
+    context: &EvaluationContext,
+    current_item: Option<&EvaluationResult>,
+) -> Result<EvaluationResult, EvaluationError> {
     // FHIRPath Spec Section 3: Path Selection
     // "When resolving an identifier that is also the root of a FHIRPath expression,
     // it is resolved as a type name first, and if it resolves to a type, it must
@@ -1714,6 +1726,18 @@ fn is_fhir_primitive_without_value(result: &EvaluationResult) -> bool {
 }
 
 fn evaluate_with_context(
+    expr: &Expression,
+    context: EvaluationContext,
+    current_item: Option<&EvaluationResult>,
+) -> Result<(EvaluationResult, EvaluationContext), EvaluationError> {
+    crate::work_budget::charge(1)?;
+    let (result, context) = evaluate_with_context_unbudgeted(expr, context, current_item)?;
+    crate::work_budget::charge_result(&result)?;
+    Ok((result, context))
+}
+
+/// [`evaluate_with_context`] without the work budget's accounting.
+fn evaluate_with_context_unbudgeted(
     expr: &Expression,
     context: EvaluationContext,
     current_item: Option<&EvaluationResult>,
