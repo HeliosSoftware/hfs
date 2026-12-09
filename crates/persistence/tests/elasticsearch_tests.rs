@@ -187,11 +187,11 @@ mod query_builder_tests {
 
         assert_eq!(es_query.index, "hfs_acme_patient");
 
-        // Should have tenant_id and is_deleted filters
+        // Should have tenant_id, resource_type and is_deleted filters
         let filters = &es_query.body["query"]["bool"]["filter"];
         assert!(filters.is_array());
         let filters = filters.as_array().unwrap();
-        assert_eq!(filters.len(), 2);
+        assert_eq!(filters.len(), 3);
 
         // Default sort: _lastUpdated desc + resource_id asc
         let sort = &es_query.body["sort"];
