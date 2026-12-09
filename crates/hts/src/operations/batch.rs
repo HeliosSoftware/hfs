@@ -53,22 +53,26 @@ fn error_status(e: &HtsError) -> &'static str {
 }
 
 /// Build a FHIR OperationOutcome JSON value from an `HtsError`.
+///
+/// `diagnostics` is [`HtsError::client_message`], so a server fault carries
+/// the fixed sentence and its own message goes to the log.
 fn error_to_outcome(e: &HtsError) -> Value {
-    let (code, diagnostics) = match e {
-        HtsError::NotFound(msg) => ("not-found", msg.as_str()),
-        HtsError::Gone(msg) => ("deleted", msg.as_str()),
-        HtsError::NotSupported(msg) => ("not-supported", msg.as_str()),
+    e.log_server_fault();
+    let diagnostics = e.client_message();
+    let code = match e {
+        HtsError::NotFound(_) => "not-found",
+        HtsError::Gone(_) => "deleted",
+        HtsError::NotSupported(_) => "not-supported",
         // VsInvalid maps to FHIR issue code `invalid` (same as InvalidRequest)
         // but carries a distinct `tx-issue-type=vs-invalid` coding in the
         // top-level error response (see `HtsError::into_response`). Inside a
         // batch entry the fine-grained tx-issue-type is not surfaced; the
         // entry-level `invalid` code is sufficient for batch reporting.
-        HtsError::InvalidRequest(msg) | HtsError::VsInvalid(msg) => ("invalid", msg.as_str()),
-        HtsError::Internal(msg) => ("exception", msg.as_str()),
-        HtsError::StorageError(msg) => ("exception", msg.as_str()),
-        HtsError::Conflict(msg) | HtsError::PreconditionFailed(msg) => ("conflict", msg.as_str()),
-        HtsError::TooCostly(msg) => ("too-costly", msg.as_str()),
-        HtsError::Busy(msg) => ("throttled", msg.as_str()),
+        HtsError::InvalidRequest(_) | HtsError::VsInvalid(_) => "invalid",
+        HtsError::Internal(_) | HtsError::StorageError(_) => "exception",
+        HtsError::Conflict(_) | HtsError::PreconditionFailed(_) => "conflict",
+        HtsError::TooCostly(_) => "too-costly",
+        HtsError::Busy(_) => "throttled",
     };
     json!({
         "resourceType": "OperationOutcome",
@@ -199,6 +203,29 @@ mod tests {
             assert_eq!(outcome["issue"][0]["code"], code);
             assert!(outcome["issue"][0]["diagnostics"].is_string());
         }
+    }
+
+    #[test]
+    fn server_faults_do_not_put_their_message_in_a_batch_entry() {
+        for error in [
+            HtsError::Internal("JSON serialization failed: key must be a string".into()),
+            HtsError::StorageError("Pool error: unable to open database file hts.db".into()),
+        ] {
+            let outcome = error_to_outcome(&error);
+            assert_eq!(outcome["issue"][0]["code"], "exception");
+            assert_eq!(
+                outcome["issue"][0]["diagnostics"],
+                crate::error::SERVER_FAULT_MESSAGE
+            );
+            let text = outcome.to_string();
+            assert!(!text.contains("Pool error"));
+            assert!(!text.contains("hts.db"));
+            assert!(!text.contains("serialization"));
+        }
+
+        let outcome = error_to_outcome(&HtsError::InvalidRequest("missing 'code'".into()));
+        assert_eq!(outcome["issue"][0]["code"], "invalid");
+        assert_eq!(outcome["issue"][0]["diagnostics"], "missing 'code'");
     }
 
     fn make_app() -> Router {

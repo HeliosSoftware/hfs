@@ -5,6 +5,9 @@
 //! - `GET /Subscription/{id}/$events` — returns the status and the events in a number range
 //! - `GET /Subscription/{id}/$get-ws-binding-token` — returns a token for the websocket stream
 //!
+//! The router registers each of them on a static `Subscription` segment, so
+//! the handlers receive the id alone and no other resource type reaches them.
+//!
 //! `$events` and `$get-ws-binding-token` hand out what the Subscription
 //! delivers, so besides the read grant on `Subscription` they need the Search
 //! grant on every resource type its topic names.
@@ -24,23 +27,6 @@ use crate::extractors::TenantExtractor;
 use crate::handlers::subscription_authority;
 use crate::state::AppState;
 
-/// The three Subscription operations are mounted under a wildcard
-/// `/{resource_type}/{id}/$op` route, and the authorization middleware judges
-/// the scope on that first segment. They exist on `Subscription` only: any
-/// other type segment is answered as an unknown path before the engine is
-/// consulted, so a grant on another type never reaches a Subscription's
-/// runtime state or binding tokens.
-fn require_subscription_route(resource_type: &str, id: &str) -> RestResult<()> {
-    if resource_type == "Subscription" {
-        Ok(())
-    } else {
-        Err(RestError::NotFound {
-            resource_type: resource_type.to_string(),
-            id: id.to_string(),
-        })
-    }
-}
-
 /// Handler for the `$status` operation on Subscription resources.
 ///
 /// Returns a `SubscriptionStatus` (R4B/R5/R6) or `Parameters` (R4 backport)
@@ -51,13 +37,12 @@ fn require_subscription_route(resource_type: &str, id: &str) -> RestResult<()> {
 /// `GET [base]/Subscription/{id}/$status`
 pub async fn subscription_status_handler<S>(
     State(state): State<AppState<S>>,
-    Path((resource_type, id)): Path<(String, String)>,
+    Path(id): Path<String>,
     tenant: TenantExtractor,
 ) -> RestResult<Response>
 where
     S: ResourceStorage + Send + Sync,
 {
-    require_subscription_route(&resource_type, &id)?;
     let engine = state
         .subscription_engine()
         .ok_or(RestError::NotImplemented {
@@ -227,7 +212,7 @@ fn parse_event_number(param: &str, raw: Option<&str>) -> RestResult<Option<u64>>
 /// `GET [base]/Subscription/{id}/$events?eventsSinceNumber=1&eventsUntilNumber=3`
 pub async fn subscription_events_handler<S>(
     State(state): State<AppState<S>>,
-    Path((resource_type, id)): Path<(String, String)>,
+    Path(id): Path<String>,
     Query(params): Query<EventsParams>,
     principal: Option<Extension<Principal>>,
     tenant: TenantExtractor,
@@ -235,7 +220,6 @@ pub async fn subscription_events_handler<S>(
 where
     S: ResourceStorage + Send + Sync,
 {
-    require_subscription_route(&resource_type, &id)?;
     use helios_subscriptions::manager::{EventQuery, RangeError};
 
     let engine = state
@@ -312,14 +296,13 @@ where
 /// `GET [base]/Subscription/{id}/$get-ws-binding-token`
 pub async fn get_ws_binding_token_handler<S>(
     State(state): State<AppState<S>>,
-    Path((resource_type, id)): Path<(String, String)>,
+    Path(id): Path<String>,
     principal: Option<Extension<Principal>>,
     tenant: TenantExtractor,
 ) -> RestResult<Response>
 where
     S: ResourceStorage + Send + Sync,
 {
-    require_subscription_route(&resource_type, &id)?;
     let engine = state
         .subscription_engine()
         .ok_or(RestError::NotImplemented {

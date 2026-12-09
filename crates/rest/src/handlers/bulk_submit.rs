@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 
 use super::bulk_common::{first_value, parse_query_pairs};
 use crate::bulk_submit_oauth::{ProviderTenants, TrustedProviders};
+use crate::bulk_submit_submitters::SubmitterClients;
 use crate::config::BulkSubmitConfig;
 use crate::error::{RestError, RestResult};
 use crate::extractors::{PeerIp, TenantExtractor};
@@ -278,7 +279,9 @@ fn not_owned(sub_id: &SubmissionId) -> RestError {
 const POLL_LIMITER_MAX_KEYS: usize = 100_000;
 
 /// Buckets for the status-poll surface. Private to this module, so a hammering
-/// poller cannot spend another surface's budget.
+/// poller cannot spend another surface's budget. A poll that ends in a billed
+/// miss is taken back out of its bucket (see [`poll_miss`]), so the map holds
+/// the tokens that resolved for a client and its size follows real submissions.
 static POLL_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_KEYS);
 
 /// One bucket per client (principal, else peer address), charged for each poll
@@ -288,6 +291,9 @@ static POLL_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_K
 /// shared by all of a client's tokens and is checked before the lookup, so once
 /// it is spent the made-up tokens cost a `429` and no job-store work. Polls of
 /// a client's own submissions never charge it.
+///
+/// The cancel and file routes take the same token and spend the same budget:
+/// a token costs a client the same whichever route it is sent to.
 static POLL_MISS_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_KEYS);
 
 /// The client a poll miss is billed to: the principal, else the peer address.
@@ -303,7 +309,7 @@ fn poll_client_key(principal: Option<&Principal>, peer: Option<IpAddr>) -> Optio
 fn poll_miss_rejection(cfg: &BulkSubmitConfig, retry_after_secs: u64) -> RestError {
     RestError::TooManyRequests {
         message: format!(
-            "too many status polls of unknown submissions (max {} per {}s); honour the \
+            "too many requests for unknown submissions (max {} per {}s); honour the \
              Retry-After header",
             cfg.poll_rate_limit, cfg.poll_rate_window_secs
         ),
@@ -311,8 +317,8 @@ fn poll_miss_rejection(cfg: &BulkSubmitConfig, retry_after_secs: u64) -> RestErr
     }
 }
 
-/// Refuses a poll from a client that has spent its budget of `404`s, before
-/// any per-token bucket or lookup. Spends nothing.
+/// Refuses a poll, cancel or file request from a client that has spent its
+/// budget of `404`s, before any per-token bucket or lookup. Spends nothing.
 fn check_poll_miss_ceiling(
     cfg: &BulkSubmitConfig,
     principal: Option<&Principal>,
@@ -333,24 +339,63 @@ fn check_poll_miss_ceiling(
         .map_err(|limited| poll_miss_rejection(cfg, limited.retry_after_secs))
 }
 
+/// Charges one miss to the client's budget. `true` when it was recorded;
+/// `false` when the limiter is off, the caller has no client identity, or the
+/// miss limiter refused the charge.
+fn charge_token_miss(
+    cfg: &BulkSubmitConfig,
+    principal: Option<&Principal>,
+    peer: Option<IpAddr>,
+) -> bool {
+    cfg.poll_rate_limit > 0
+        && poll_client_key(principal, peer).is_some_and(|client| {
+            POLL_MISS_LIMITER
+                .check_window(
+                    &client,
+                    cfg.poll_rate_limit,
+                    Duration::from_secs(cfg.poll_rate_window_secs),
+                )
+                .is_ok()
+        })
+}
+
+/// The `404` of a cancel or file request whose token names no submission the
+/// client may act on, charged to the same miss budget as a poll that misses.
+/// These routes open no per-token bucket, so there is none to give back.
+fn token_miss(
+    cfg: &BulkSubmitConfig,
+    principal: Option<&Principal>,
+    peer: Option<IpAddr>,
+    resource_type: &str,
+    id: String,
+) -> RestError {
+    charge_token_miss(cfg, principal, peer);
+    RestError::NotFound {
+        resource_type: resource_type.to_string(),
+        id,
+    }
+}
+
 /// The `404` of a poll that found no submission the client may see, charged to
 /// the client's miss budget.
+///
+/// Once the miss is charged, the poll is taken back out of its per-token
+/// bucket, and a bucket it alone opened is dropped: the client's miss budget
+/// already limits it, and invented tokens must not take up the room that polls
+/// of real submissions need. Only this poll is given back: a token that also
+/// resolved for the client under the same key (in its own tenant, say) keeps
+/// the polls that were answered, so a miss never resets their count. The poll
+/// stays counted when the miss could not be charged (no client identity, or a
+/// miss limiter with no room for this client), so such polls remain bounded
+/// per token.
 fn poll_miss(
     cfg: &BulkSubmitConfig,
     principal: Option<&Principal>,
     peer: Option<IpAddr>,
     token: &str,
 ) -> RestError {
-    if cfg.poll_rate_limit > 0
-        && let Some(client) = poll_client_key(principal, peer)
-    {
-        // Already over the ceiling only when another miss raced this one past
-        // the check; the answer is a 404 either way.
-        let _ = POLL_MISS_LIMITER.check_window(
-            &client,
-            cfg.poll_rate_limit,
-            Duration::from_secs(cfg.poll_rate_window_secs),
-        );
+    if charge_token_miss(cfg, principal, peer) {
+        POLL_LIMITER.refund(&poll_rate_limit_key(token, principal, peer));
     }
     RestError::NotFound {
         resource_type: "bulk-submit-status".to_string(),
@@ -470,6 +515,40 @@ fn check_provider_tenants(
         }
     }
     Ok(())
+}
+
+/// Refuses a kick-off or status kick-off that names a submitter Identifier
+/// its authenticated client is not mapped to (`HFS_BULK_SUBMIT_SUBMITTERS`,
+/// #2701), before any submission is looked up or created, so a key cannot be
+/// claimed in advance and the answer says nothing about whether it exists.
+/// Not checked when no mapping is configured or authentication is disabled.
+fn check_submitter_client(
+    cfg: &BulkSubmitConfig,
+    principal: Option<&Principal>,
+    system: Option<&str>,
+    value: &str,
+) -> RestResult<()> {
+    let Some(principal) = principal else {
+        return Ok(());
+    };
+    if cfg.submitters.is_empty() {
+        return Ok(());
+    }
+    let clients =
+        SubmitterClients::parse(&cfg.submitters).map_err(|e| RestError::InternalError {
+            message: format!("HFS_BULK_SUBMIT_SUBMITTERS is invalid: {e}"),
+        })?;
+    if clients.permits(&principal.subject, system, value) {
+        return Ok(());
+    }
+    let identifier = format!("{}|{value}", system.unwrap_or(""));
+    Err(RestError::Forbidden {
+        message: format!(
+            "client '{}' may not use submitter '{identifier}': the server operator maps \
+             clients to submitter Identifiers in HFS_BULK_SUBMIT_SUBMITTERS ({}={identifier})",
+            principal.subject, principal.subject
+        ),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -758,6 +837,12 @@ where
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|e| bad_request(format!("invalid Parameters JSON: {e}")))?;
     let req = parse_submit_request(&body)?;
+    check_submitter_client(
+        cfg,
+        principal.as_ref(),
+        req.submitter_system.as_deref(),
+        &req.submitter_value,
+    )?;
     check_sources(&req, cfg)?;
     check_provider_tenants(&req, cfg, tenant.tenant_id())?;
 
@@ -766,6 +851,9 @@ where
     let sub_id = SubmissionId::new(req.submitter_key(), req.submission_id.clone());
     let ctx = tenant.context();
 
+    // Whether this request creates the submission (and so already passed the
+    // concurrency caps below).
+    let mut created = false;
     // Reject further submissions for a terminal submitter+submissionId.
     if let Some(existing_status) = jobs
         .get_submission_status(ctx, &sub_id)
@@ -815,40 +903,8 @@ where
             });
         }
     } else {
-        // Per-tenant concurrency cap.
-        let active = jobs
-            .count_active_submissions(ctx)
-            .await
-            .map_err(RestError::from)?;
-        if active >= cfg.max_concurrent_per_tenant as u64 {
-            return Err(RestError::TooManyRequests {
-                message: format!(
-                    "too many concurrent submissions for this tenant (max {})",
-                    cfg.max_concurrent_per_tenant
-                ),
-                // A slot frees when an in-flight submission finishes, which no
-                // one can time; the advertised poll cadence is the best hint
-                // available and keeps retries off a tight loop.
-                retry_after_secs: Some(cfg.retry_after_secs),
-            });
-        }
-        // Server-wide concurrency cap for a caller without a principal, whose
-        // tenant is whatever it named.
-        if principal.is_none() {
-            let active = jobs
-                .count_active_submissions_all_tenants()
-                .await
-                .map_err(RestError::from)?;
-            if active >= cfg.max_concurrent_anonymous as u64 {
-                return Err(RestError::TooManyRequests {
-                    message: format!(
-                        "too many concurrent submissions across all tenants for requests without authentication (max {})",
-                        cfg.max_concurrent_anonymous
-                    ),
-                    retry_after_secs: Some(cfg.retry_after_secs),
-                });
-            }
-        }
+        check_submission_caps(jobs.as_ref(), ctx, principal.as_ref(), cfg).await?;
+        created = true;
         let requires_token = cfg.requires_access_token != "false";
         jobs.create_submission(ctx, &sub_id, None)
             .await
@@ -862,6 +918,47 @@ where
         )
         .await
         .map_err(RestError::from)?;
+    }
+
+    // A drained submission — it has manifests and all are terminal — holds no
+    // place under the caps, and a new manifest makes it count again, so it is
+    // admitted on the same terms as a new submission. One still awaiting its
+    // first manifest, or with a manifest in flight, already holds its place.
+    // Checked before `replacesManifestUrl` is applied, so that a refusal
+    // changes nothing.
+    if !created && req.manifest_url.is_some() {
+        let manifests = jobs
+            .list_manifests(ctx, &sub_id)
+            .await
+            .map_err(RestError::from)?;
+        let queued = |status: ManifestStatus| {
+            matches!(status, ManifestStatus::Pending | ManifestStatus::Processing)
+        };
+        let drained = !manifests.is_empty() && !manifests.iter().any(|m| queued(m.status));
+        if drained {
+            check_submission_caps(jobs.as_ref(), ctx, principal.as_ref(), cfg).await?;
+        }
+        // A submission holds one place under those caps however many
+        // manifests it carries, so the manifests it may have queued at once
+        // are capped separately. One this kick-off replaces leaves the queue
+        // and is not counted.
+        let queued_after_replace = manifests
+            .iter()
+            .filter(|m| {
+                queued(m.status)
+                    && (req.replaces_manifest_url.is_none()
+                        || m.manifest_url != req.replaces_manifest_url)
+            })
+            .count();
+        if queued_after_replace >= cfg.max_queued_manifests_per_submission as usize {
+            return Err(RestError::TooManyRequests {
+                message: format!(
+                    "too many manifests queued on submission {sub_id} (max {})",
+                    cfg.max_queued_manifests_per_submission
+                ),
+                retry_after_secs: Some(cfg.retry_after_secs),
+            });
+        }
     }
 
     // replacesManifestUrl: supersede prior manifests with this URL (+ roll back).
@@ -954,6 +1051,55 @@ where
     kickoff_accepted(&sub_id)
 }
 
+/// Refuses a kick-off that would start work beyond the concurrency caps: the
+/// per-tenant cap, and for a caller without a principal the server-wide one.
+///
+/// Called whenever a kick-off makes a submission start to count — when it
+/// creates one, and when it adds a manifest to a drained one — not for a
+/// submission that already holds its place.
+async fn check_submission_caps(
+    jobs: &dyn helios_persistence::core::BulkSubmitJobStore,
+    ctx: &TenantContext,
+    principal: Option<&Principal>,
+    cfg: &BulkSubmitConfig,
+) -> RestResult<()> {
+    // Per-tenant concurrency cap.
+    let active = jobs
+        .count_active_submissions(ctx)
+        .await
+        .map_err(RestError::from)?;
+    if active >= cfg.max_concurrent_per_tenant as u64 {
+        return Err(RestError::TooManyRequests {
+            message: format!(
+                "too many concurrent submissions for this tenant (max {})",
+                cfg.max_concurrent_per_tenant
+            ),
+            // A slot frees when an in-flight submission finishes, which no
+            // one can time; the advertised poll cadence is the best hint
+            // available and keeps retries off a tight loop.
+            retry_after_secs: Some(cfg.retry_after_secs),
+        });
+    }
+    // Server-wide concurrency cap for a caller without a principal, whose
+    // tenant is whatever it named.
+    if principal.is_none() {
+        let active = jobs
+            .count_active_submissions_all_tenants()
+            .await
+            .map_err(RestError::from)?;
+        if active >= cfg.max_concurrent_anonymous as u64 {
+            return Err(RestError::TooManyRequests {
+                message: format!(
+                    "too many concurrent submissions across all tenants for requests without authentication (max {})",
+                    cfg.max_concurrent_anonymous
+                ),
+                retry_after_secs: Some(cfg.retry_after_secs),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The `200` a `$bulk-submit` kick-off answers once it has been applied.
 fn kickoff_accepted(sub_id: &SubmissionId) -> RestResult<Response> {
     let oo = json!({
@@ -998,8 +1144,12 @@ where
         .map_err(|e| bad_request(format!("failed to read request body: {e}")))?;
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|e| bad_request(format!("invalid Parameters JSON: {e}")))?;
-    let req = parse_status_request(&body)?;
-    let sub_id = SubmissionId::new(req.0, req.1);
+    let (system, value, submission_id) = parse_status_request(&body)?;
+    check_submitter_client(cfg, principal.as_ref(), system.as_deref(), &value)?;
+    let sub_id = SubmissionId::new(
+        format!("{}|{value}", system.as_deref().unwrap_or("")),
+        submission_id,
+    );
     let ctx = tenant.context();
 
     jobs.get_submission_status(ctx, &sub_id)
@@ -1025,8 +1175,9 @@ where
         })
 }
 
-/// Parses a `$bulk-submit-status` body into `(submitter_key, submissionId)`.
-fn parse_status_request(body: &Value) -> RestResult<(String, String)> {
+/// Parses a `$bulk-submit-status` body into
+/// `(submitter.system, submitter.value, submissionId)`.
+fn parse_status_request(body: &Value) -> RestResult<(Option<String>, String, String)> {
     let params = body
         .get("parameter")
         .and_then(|p| p.as_array())
@@ -1061,10 +1212,7 @@ fn parse_status_request(body: &Value) -> RestResult<(String, String)> {
     }
     let value = value.ok_or_else(|| bad_request("submitter.value is required"))?;
     let submission_id = submission_id.ok_or_else(|| bad_request("submissionId is required"))?;
-    Ok((
-        format!("{}|{}", system.as_deref().unwrap_or(""), value),
-        submission_id,
-    ))
+    Ok((system, value, submission_id))
 }
 
 /// Parses the 1-based `?page=N` status-manifest page selector; absent → page 1.
@@ -1496,6 +1644,7 @@ pub async fn bulk_submit_cancel_handler<S>(
     State(state): State<AppState<S>>,
     Path(token): Path<String>,
     tenant: TenantExtractor,
+    PeerIp(peer): PeerIp,
     request: Request,
 ) -> RestResult<Response>
 where
@@ -1516,29 +1665,36 @@ where
     let principal = request.extensions().get::<Principal>().cloned();
     check_submit_scope(principal.as_ref())?;
 
-    let target = jobs
+    let peer = peer
+        .map(|ip| crate::extractors::rate_limit_peer(ip, state.config().rate_limit_ipv6_prefix));
+    check_poll_miss_ceiling(cfg, principal.as_ref(), peer)?;
+
+    let Some(target) = jobs
         .resolve_poll_token(&token)
         .await
         .map_err(RestError::from)?
-        .ok_or_else(|| RestError::NotFound {
-            resource_type: "bulk-submit-status".to_string(),
-            id: token.clone(),
-        })?;
+    else {
+        return Err(token_miss(
+            cfg,
+            principal.as_ref(),
+            peer,
+            "bulk-submit-status",
+            token,
+        ));
+    };
     if !owns_submission(
         principal.as_ref(),
         target.owner_subject.as_deref(),
         SmartPermissions::DELETE,
-    ) {
-        return Err(RestError::NotFound {
-            resource_type: "bulk-submit-status".to_string(),
-            id: token.clone(),
-        });
-    }
-    if target.tenant.tenant_id().as_str() != tenant.tenant_id() {
-        return Err(RestError::NotFound {
-            resource_type: "bulk-submit-status".to_string(),
-            id: token.clone(),
-        });
+    ) || target.tenant.tenant_id().as_str() != tenant.tenant_id()
+    {
+        return Err(token_miss(
+            cfg,
+            principal.as_ref(),
+            peer,
+            "bulk-submit-status",
+            token,
+        ));
     }
     let ctx = &target.tenant;
     let sub_id = &target.submission_id;
@@ -1570,6 +1726,7 @@ pub async fn bulk_submit_file_handler<S>(
     State(state): State<AppState<S>>,
     Path((token, part)): Path<(String, String)>,
     tenant: TenantExtractor,
+    PeerIp(peer): PeerIp,
     request: Request,
 ) -> RestResult<Response>
 where
@@ -1590,29 +1747,36 @@ where
     let principal = request.extensions().get::<Principal>().cloned();
     check_submit_scope(principal.as_ref())?;
 
-    let target = jobs
+    let peer = peer
+        .map(|ip| crate::extractors::rate_limit_peer(ip, state.config().rate_limit_ipv6_prefix));
+    check_poll_miss_ceiling(cfg, principal.as_ref(), peer)?;
+
+    let Some(target) = jobs
         .resolve_poll_token(&token)
         .await
         .map_err(RestError::from)?
-        .ok_or_else(|| RestError::NotFound {
-            resource_type: "bulk-submit-file".to_string(),
-            id: format!("{token}/{part}"),
-        })?;
+    else {
+        return Err(token_miss(
+            cfg,
+            principal.as_ref(),
+            peer,
+            "bulk-submit-file",
+            format!("{token}/{part}"),
+        ));
+    };
     if !owns_submission(
         principal.as_ref(),
         target.owner_subject.as_deref(),
         SmartPermissions::READ,
-    ) {
-        return Err(RestError::NotFound {
-            resource_type: "bulk-submit-file".to_string(),
-            id: format!("{token}/{part}"),
-        });
-    }
-    if target.tenant.tenant_id().as_str() != tenant.tenant_id() {
-        return Err(RestError::NotFound {
-            resource_type: "bulk-submit-file".to_string(),
-            id: format!("{token}/{part}"),
-        });
+    ) || target.tenant.tenant_id().as_str() != tenant.tenant_id()
+    {
+        return Err(token_miss(
+            cfg,
+            principal.as_ref(),
+            peer,
+            "bulk-submit-file",
+            format!("{token}/{part}"),
+        ));
     }
     let ctx = &target.tenant;
     let sub_id = &target.submission_id;
@@ -2064,7 +2228,17 @@ mod tests {
 
     #[test]
     fn test_refuses_a_routing_file_request_header() {
-        for name in ["Host", "range", "Proxy-Authorization"] {
+        for name in [
+            "Host",
+            "range",
+            "Proxy-Authorization",
+            "X-Forwarded-Host",
+            "forwarded",
+            "X-Original-URL",
+            "X-Rewrite-URL",
+            "X-HTTP-Method-Override",
+            "X-Real-IP",
+        ] {
             let body = json!({"resourceType": "Parameters", "parameter": [
                 param("submitter", "valueIdentifier", json!({"value": "e"})),
                 param("submissionId", "valueString", json!("s")),
@@ -2272,6 +2446,62 @@ mod tests {
     }
 
     #[test]
+    fn test_check_submitter_client_binds_submitters_to_clients() {
+        let mapped = BulkSubmitConfig {
+            submitters: vec![
+                "client-a=http://ehr|ehr-1".to_string(),
+                "client-b=|lab".to_string(),
+            ],
+            ..BulkSubmitConfig::default()
+        };
+        let a = principal_with("system/bulk-submit", "client-a");
+        let b = principal_with("system/bulk-submit", "client-b");
+        let c = principal_with("system/bulk-submit", "client-c");
+        let wildcard = principal_with("system/*.cruds", "operator");
+        let refusal =
+            |cfg: &BulkSubmitConfig, p: Option<&Principal>, system: Option<&str>, value: &str| {
+                match check_submitter_client(cfg, p, system, value) {
+                    Ok(()) => None,
+                    Err(RestError::Forbidden { message }) => Some(message),
+                    Err(other) => panic!("expected a 403, got {other:?}"),
+                }
+            };
+
+        assert_eq!(
+            refusal(&mapped, Some(&a), Some("http://ehr"), "ehr-1"),
+            None
+        );
+        assert_eq!(refusal(&mapped, Some(&b), None, "lab"), None);
+        assert_eq!(refusal(&mapped, Some(&b), Some(""), "lab"), None);
+
+        let err = refusal(&mapped, Some(&b), Some("http://ehr"), "ehr-1")
+            .expect("a client mapped to another submitter is refused");
+        assert!(err.contains("'client-b'"), "{err}");
+        assert!(err.contains("http://ehr|ehr-1"), "{err}");
+        assert!(err.contains("HFS_BULK_SUBMIT_SUBMITTERS"), "{err}");
+        assert!(
+            refusal(&mapped, Some(&c), Some("http://ehr"), "ehr-1").is_some(),
+            "an unmapped client is refused"
+        );
+        assert!(
+            refusal(&mapped, Some(&wildcard), Some("http://ehr"), "ehr-1").is_some(),
+            "a system wildcard is not a mapping"
+        );
+
+        let unmapped = BulkSubmitConfig::default();
+        assert_eq!(
+            refusal(&unmapped, Some(&c), Some("http://ehr"), "ehr-1"),
+            None,
+            "no mapping binds no submitter"
+        );
+        assert_eq!(
+            refusal(&mapped, None, Some("http://ehr"), "ehr-1"),
+            None,
+            "authentication disabled"
+        );
+    }
+
+    #[test]
     fn test_submit_scope_gate() {
         // Auth disabled → allowed.
         assert!(check_submit_scope(None).is_ok());
@@ -2352,6 +2582,127 @@ mod tests {
             let _ = poll_miss(&cfg, None, None, &format!("anonymous-{i}"));
         }
         check_poll_miss_ceiling(&cfg, None, None).expect("no client identity, no shared bucket");
+    }
+
+    /// Misses on the cancel and file routes are charged to the budget a poll
+    /// miss spends, and keep the resource type and id of their own route.
+    #[test]
+    fn cancel_and_file_misses_spend_the_poll_miss_budget() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 3,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let peer: Option<IpAddr> = Some("198.51.100.81".parse().unwrap());
+
+        match token_miss(&cfg, None, peer, "bulk-submit-file", "t-1/part".to_string()) {
+            RestError::NotFound { resource_type, id } => {
+                assert_eq!(resource_type, "bulk-submit-file");
+                assert_eq!(id, "t-1/part");
+            }
+            other => panic!("expected a 404, got {other:?}"),
+        }
+        let _ = token_miss(&cfg, None, peer, "bulk-submit-status", "t-2".to_string());
+        check_poll_miss_ceiling(&cfg, None, peer).expect("one miss left");
+        let _ = poll_miss(&cfg, None, peer, "t-3");
+        assert!(matches!(
+            check_poll_miss_ceiling(&cfg, None, peer),
+            Err(RestError::TooManyRequests {
+                retry_after_secs: Some(1..=60),
+                ..
+            })
+        ));
+
+        let off = BulkSubmitConfig {
+            poll_rate_limit: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let unbilled: Option<IpAddr> = Some("198.51.100.83".parse().unwrap());
+        assert!(!charge_token_miss(&off, None, unbilled));
+        assert!(!charge_token_miss(&cfg, None, None));
+        assert!(charge_token_miss(&cfg, None, unbilled));
+    }
+
+    /// A poll that misses gives back the per-token bucket it opened, so
+    /// invented tokens leave nothing in the limiter that serves polls of real
+    /// submissions; a token that resolves keeps its bucket (#3082).
+    #[test]
+    fn a_missed_poll_leaves_no_per_token_bucket() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 2,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let peer: Option<IpAddr> = Some("198.51.100.82".parse().unwrap());
+        let invented = "3082-invented-token";
+        let key = poll_rate_limit_key(invented, None, peer);
+
+        check_poll_rate_limit(&cfg, invented, None, peer).expect("first poll");
+        assert!(POLL_LIMITER.contains(&key));
+        assert!(matches!(
+            poll_miss(&cfg, None, peer, invented),
+            RestError::NotFound { .. }
+        ));
+        assert!(!POLL_LIMITER.contains(&key));
+
+        let resolved = "3082-resolved-token";
+        let resolved_key = poll_rate_limit_key(resolved, None, peer);
+        for _ in 0..2 {
+            check_poll_rate_limit(&cfg, resolved, None, peer).expect("within the limit");
+        }
+        assert!(POLL_LIMITER.contains(&resolved_key));
+        assert!(matches!(
+            check_poll_rate_limit(&cfg, resolved, None, peer),
+            Err(RestError::TooManyRequests { .. })
+        ));
+    }
+
+    /// A billed miss gives back its own poll only: the polls of the same token
+    /// that were answered for this client stay counted, so mixing misses in
+    /// does not raise the per-token limit (#3082).
+    #[test]
+    fn a_missed_poll_keeps_the_answered_polls_of_its_token() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 3,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let peer: Option<IpAddr> = Some("198.51.100.83".parse().unwrap());
+        let token = "3082-mixed-token";
+        let key = poll_rate_limit_key(token, None, peer);
+
+        for _ in 0..2 {
+            check_poll_rate_limit(&cfg, token, None, peer).expect("answered poll");
+        }
+        // The same token, answered 404 this time (another tenant, say).
+        check_poll_rate_limit(&cfg, token, None, peer).expect("admitted before the lookup");
+        let _ = poll_miss(&cfg, None, peer, token);
+        assert!(POLL_LIMITER.contains(&key));
+        check_poll_rate_limit(&cfg, token, None, peer).expect("the one slot the miss gave back");
+        assert!(matches!(
+            check_poll_rate_limit(&cfg, token, None, peer),
+            Err(RestError::TooManyRequests { .. })
+        ));
+    }
+
+    /// A miss that cannot be billed to a client keeps its per-token bucket, so
+    /// a caller with neither a principal nor a peer address stays limited per
+    /// token.
+    #[test]
+    fn an_unbilled_miss_keeps_its_per_token_bucket() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 1,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let invented = "3082-anonymous-token";
+        check_poll_rate_limit(&cfg, invented, None, None).expect("first poll");
+        let _ = poll_miss(&cfg, None, None, invented);
+        assert!(POLL_LIMITER.contains(&poll_rate_limit_key(invented, None, None)));
+        assert!(matches!(
+            check_poll_rate_limit(&cfg, invented, None, None),
+            Err(RestError::TooManyRequests { .. })
+        ));
     }
 
     #[test]

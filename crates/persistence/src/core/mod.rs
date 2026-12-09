@@ -189,8 +189,8 @@ pub use history::{
     InstanceHistoryProvider, SystemHistoryProvider, TypeHistoryProvider,
 };
 pub use patch::{
-    PatchError, apply_patch, apply_patch_for_version, decode_bundle_patch_resource,
-    patch_tests_stored_content,
+    PatchError, StoredContentUse, apply_patch, apply_patch_for_version,
+    decode_bundle_patch_resource, patch_stored_content_use,
 };
 pub use preconditions::{
     EntityTag, EntityTagPrecondition, MalformedPrecondition, bundle_if_match_gate,
