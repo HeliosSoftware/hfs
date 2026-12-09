@@ -22,6 +22,7 @@
 //! | `bulk_entry_results` | one per ingested NDJSON line, keyed by `(manifest, file_url, line)` |
 //! | `bulk_submission_changes` | the rollback change log |
 //! | `bulk_submit_files` | finalized status-manifest artifacts (`output` / `error` / `deleted`) |
+//! | `bulk_submit_locks` | short-lived single-document lease serializing cross-instance manifest claims |
 //!
 //! Values that are arbitrary JSON (resource payloads, `OperationOutcome`s,
 //! `fileEncryptionKey`, `countSeverity`) are stored as JSON **strings**, not as
@@ -34,10 +35,11 @@ use helios_fhir::FhirVersion;
 use mongodb::{
     Collection,
     bson::{Bson, DateTime as BsonDateTime, Document, doc},
-    options::{FindOptions, ReturnDocument},
+    options::{FindOptions, ReadConcern, ReturnDocument},
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::time::Duration as StdDuration;
 use tokio::io::AsyncBufRead;
 use uuid::Uuid;
@@ -88,7 +90,9 @@ pub(crate) const SUBMIT_LOCKS_COLLECTION: &str = "bulk_submit_locks";
 
 const CLAIM_LOCK_ID: &str = "claim_queue";
 const CLAIM_LOCK_TTL_SECS: i64 = 5;
-const CLAIM_LOCK_WAIT_BUDGET: StdDuration = StdDuration::from_secs(2);
+/// Must exceed `CLAIM_LOCK_TTL_SECS` so a waiting worker outlasts both normal
+/// DB latency spikes and a full crashed-holder TTL expiry before deferring.
+const CLAIM_LOCK_WAIT_BUDGET: StdDuration = StdDuration::from_secs(10);
 const DUPLICATE_KEY_CODE: i32 = 11000;
 
 /// How many eligible manifests a single claim attempt will race for before
@@ -1919,7 +1923,9 @@ enum ClaimAttempt {
 }
 
 impl MongoBackend {
-    /// The oldest [`CLAIM_CANDIDATES`] manifests matching `filter`.
+    /// The oldest [`CLAIM_CANDIDATES`] manifests matching `filter`, read from
+    /// the primary at read concern `local` so claims acknowledged under the
+    /// lock are always visible regardless of URI read preference/concern.
     async fn claim_candidates(&self, filter: Document) -> StorageResult<Vec<Document>> {
         let options = FindOptions::builder()
             .sort(doc! { "added_at": 1_i32 })
@@ -1930,6 +1936,8 @@ impl MongoBackend {
             .await?
             .find(filter)
             .with_options(options)
+            .selection_criteria(primary_selection())
+            .read_concern(ReadConcern::local())
             .await
             .or_query_error("scan claimable manifests")?;
         collect(cursor).await
@@ -1962,6 +1970,9 @@ impl MongoBackend {
             .submissions()
             .await?
             .find_one(submission_filter(&tenant, &id))
+            .projection(doc! { "status": 1 })
+            .selection_criteria(primary_selection())
+            .read_concern(ReadConcern::local())
             .await
             .or_query_error("read submission for claim")?
             .and_then(|d| opt_str(&d, "status"));
@@ -2032,62 +2043,140 @@ fn eligible_manifest_filter(now: DateTime<Utc>) -> Document {
 }
 
 impl MongoBackend {
+    /// Ensures the single sentinel lock document exists in `bulk_submit_locks`
+    /// with an already-expired lease so steady-state acquisition uses a plain
+    /// non-upserting `findOneAndUpdate` (zero `E11000` errors under contention).
+    async fn seed_claim_lock(&self, locks: &Collection<Document>) -> StorageResult<bool> {
+        let seed = doc! {
+            "_id": CLAIM_LOCK_ID,
+            "owner": "",
+            "lease_expiry": BsonDateTime::from_millis(0),
+        };
+        match locks.insert_one(seed).await {
+            Ok(_) => {
+                self.submit_claim_lock_seeded.store(true, Ordering::Relaxed);
+                Ok(true)
+            }
+            Err(e) if mongodb_error_code(&e) == Some(DUPLICATE_KEY_CODE) => {
+                self.submit_claim_lock_seeded.store(true, Ordering::Relaxed);
+                Ok(false)
+            }
+            Err(e) => Err(e).or_query_error("seed submit claim lock"),
+        }
+    }
+
     /// Acquires a short-lived single-document lease on `bulk_submit_locks` so
     /// claims across separate server instances serialize their `distinct` +
     /// candidate scan + CAS swap without requiring multi-document transactions.
-    /// Returns `Ok(None)` if the wait budget expires, letting the caller fall
-    /// back to the CAS-based scan loop rather than deadlocking.
+    ///
+    /// Expiry is evaluated and written with MongoDB server time (`$$NOW`), so
+    /// clock skew across server instances cannot steal a live lock. The lease
+    /// is bounded by [`CLAIM_LOCK_TTL_SECS`] without renewal: if a holder
+    /// stalls longer than the TTL, another instance can take over (per-manifest
+    /// CAS still guarantees at-most-once manifest claiming).
+    ///
+    /// Returns `Ok(None)` if [`CLAIM_LOCK_WAIT_BUDGET`] expires so the caller
+    /// defers to its next poll rather than claiming unlocked.
     async fn acquire_claim_lock(&self) -> StorageResult<Option<String>> {
         let locks = self.submit_locks().await?;
         let token = Uuid::new_v4().to_string();
-        let deadline = tokio::time::Instant::now() + CLAIM_LOCK_WAIT_BUDGET;
+        let start = tokio::time::Instant::now();
+        let deadline = start + CLAIM_LOCK_WAIT_BUDGET;
         let mut backoff_ms: u64 = 5;
+        let mut checked_missing = false;
+
+        // Compare and compute lease expiry on the primary's server clock (`$$NOW`)
+        // to eliminate cross-instance wall-clock skew on the short 5 s TTL.
+        let filter = doc! {
+            "_id": CLAIM_LOCK_ID,
+            "$expr": {
+                "$lt": [
+                    { "$ifNull": ["$lease_expiry", BsonDateTime::from_millis(0)] },
+                    "$$NOW",
+                ],
+            },
+        };
+        let update = vec![doc! {
+            "$set": {
+                "owner": &token,
+                "lease_expiry": { "$add": ["$$NOW", CLAIM_LOCK_TTL_SECS * 1000] },
+            },
+        }];
 
         loop {
-            let now = now_at_bson_precision();
-            let lock_expiry = now + chrono::Duration::seconds(CLAIM_LOCK_TTL_SECS);
-            let res = locks
-                .find_one_and_update(
-                    doc! {
-                        "_id": CLAIM_LOCK_ID,
-                        "$or": [
-                            { "lease_expiry": { "$lt": to_bson_time(now) } },
-                            { "lease_expiry": Bson::Null },
-                        ],
-                    },
-                    doc! {
-                        "$set": {
-                            "owner": &token,
-                            "lease_expiry": to_bson_time(lock_expiry),
-                        },
-                    },
-                )
-                .upsert(true)
-                .await;
-            match res {
-                Ok(_) => return Ok(Some(token)),
-                Err(e) if mongodb_error_code(&e) == Some(DUPLICATE_KEY_CODE) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        return Ok(None);
+            let acquired = locks
+                .find_one_and_update(filter.clone(), update.clone())
+                .await
+                .or_query_error("acquire submit claim lock")?;
+            if acquired.is_some() {
+                self.submit_claim_lock_seeded.store(true, Ordering::Relaxed);
+                return Ok(Some(token));
+            }
+
+            if !self.submit_claim_lock_seeded.load(Ordering::Relaxed)
+                && self.seed_claim_lock(&locks).await?
+            {
+                // Newly inserted sentinel is already expired; acquire immediately.
+                continue;
+            }
+
+            if !checked_missing
+                && tokio::time::Instant::now().saturating_duration_since(start)
+                    >= StdDuration::from_millis(50)
+            {
+                checked_missing = true;
+                let exists = locks
+                    .find_one(doc! { "_id": CLAIM_LOCK_ID })
+                    .projection(doc! { "_id": 1 })
+                    .selection_criteria(primary_selection())
+                    .read_concern(ReadConcern::local())
+                    .await
+                    .or_query_error("check submit claim lock document")?
+                    .is_some();
+                if !exists {
+                    self.submit_claim_lock_seeded
+                        .store(false, Ordering::Relaxed);
+                    if self.seed_claim_lock(&locks).await? {
+                        continue;
                     }
-                    tokio::time::sleep(StdDuration::from_millis(backoff_ms)).await;
-                    backoff_ms = (backoff_ms + 5).min(25);
-                }
-                Err(e) => {
-                    return Err(internal_error(format!("acquire submit claim lock: {e}")));
                 }
             }
+
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    wait_ms = CLAIM_LOCK_WAIT_BUDGET.as_millis() as u64,
+                    "timed out waiting for MongoDB bulk-submit claim lock; deferring to next poll"
+                );
+                return Ok(None);
+            }
+            let jitter_ms = u64::from(Uuid::new_v4().as_bytes()[0] % 8);
+            tokio::time::sleep(StdDuration::from_millis(backoff_ms + jitter_ms)).await;
+            backoff_ms = (backoff_ms + 5).min(25);
         }
     }
 
     async fn release_claim_lock(&self, token: &str) {
-        if let Ok(locks) = self.submit_locks().await {
-            let _ = locks
-                .update_one(
-                    doc! { "_id": CLAIM_LOCK_ID, "owner": token },
-                    doc! { "$set": { "lease_expiry": BsonDateTime::from_millis(0) } },
-                )
-                .await;
+        let locks = match self.submit_locks().await {
+            Ok(locks) => locks,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "failed to open bulk_submit_locks for release; lock will expire after TTL"
+                );
+                return;
+            }
+        };
+        if let Err(e) = locks
+            .update_one(
+                doc! { "_id": CLAIM_LOCK_ID, "owner": token },
+                doc! { "$set": { "lease_expiry": BsonDateTime::from_millis(0) } },
+            )
+            .await
+        {
+            tracing::warn!(
+                error = %e,
+                "failed to release MongoDB bulk-submit claim lock; lock will expire after TTL"
+            );
         }
     }
 
@@ -2119,6 +2208,8 @@ impl MongoBackend {
                     "lease_expiry": { "$gte": to_bson_time(now) },
                 },
             )
+            .selection_criteria(primary_selection())
+            .read_concern(ReadConcern::local())
             .await
             .or_query_error("list tenants holding a live lease")?
             .into_iter()
@@ -2130,9 +2221,10 @@ impl MongoBackend {
         // more than `CLAIM_CANDIDATES` manifests queued would otherwise fill
         // the window and hide everyone behind it.
         //
-        // The claim lock above normally serializes `distinct` and the swap;
-        // losing a swap still marks that tenant busy as a fallback when the
-        // distributed lock wait budget expires under heavy contention.
+        // The claim lock above serializes `distinct` and the swap across
+        // workers; losing a swap still marks that tenant busy if a manifest
+        // changes concurrently (for example during a rolling deploy or after
+        // a lock TTL expiry).
         for _ in 0..IDLE_TENANT_SCANS {
             let mut idle = eligible.clone();
             idle.insert(
@@ -2198,11 +2290,14 @@ impl SubmitClaimStrategy for MongoBackend {
         // manifest with no CAS conflict.
         let _local_guard = self.submit_claim_lock.lock().await;
 
-        // Fast path for idle polls: an empty queue costs one read and zero
-        // lock writes.
+        // Fast path for idle polls: an empty queue costs one primary index
+        // probe and zero lock writes.
         let manifests = self.manifests().await?;
         if manifests
             .find_one(eligible_manifest_filter(Utc::now()))
+            .projection(doc! { "_id": 1 })
+            .selection_criteria(primary_selection())
+            .read_concern(ReadConcern::local())
             .await
             .or_query_error("probe claimable manifests")?
             .is_none()
@@ -2210,13 +2305,13 @@ impl SubmitClaimStrategy for MongoBackend {
             return Ok(None);
         }
 
-        let lock_token = self.acquire_claim_lock().await?;
+        let Some(lock_token) = self.acquire_claim_lock().await? else {
+            return Ok(None);
+        };
         let outcome = self
             .claim_next_manifest_locked(worker_id, lease_duration)
             .await;
-        if let Some(token) = lock_token.as_deref() {
-            self.release_claim_lock(token).await;
-        }
+        self.release_claim_lock(&lock_token).await;
         outcome
     }
 

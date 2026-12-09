@@ -184,6 +184,10 @@ pub struct MongoBackend {
     /// concurrent local workers do not race between reading busy tenants and
     /// scanning candidates.
     pub(super) submit_claim_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Whether this backend instance has ensured the `bulk_submit_locks`
+    /// sentinel document exists, avoiding redundant `E11000` inserts on
+    /// contended spins.
+    pub(super) submit_claim_lock_seeded: Arc<std::sync::atomic::AtomicBool>,
     config: MongoBackendConfig,
     /// Lazily initialized MongoDB client. MongoDB clients own their connection
     /// pools, so each backend instance must reuse one client. Wrapped in an
@@ -1449,6 +1453,7 @@ impl MongoBackend {
             composite_marker_cache: Arc::default(),
             manifest_writes: Arc::default(),
             submit_claim_lock: Arc::default(),
+            submit_claim_lock_seeded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             config,
             client: Arc::new(OnceCell::new()),
             pool_stats,
