@@ -3861,7 +3861,7 @@ async fn build_bulk_submit(
     }
     if trusted_providers.names_are_resolved_by_a_proxy() {
         tracing::warn!(
-            "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: $bulk-submit requests go through that proxy, which resolves the host names. A name that resolves here only to loopback, private or link-local addresses is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS or have the proxy refuse internal destinations"
+            "HTTP_PROXY, HTTPS_PROXY or ALL_PROXY is set: $bulk-submit requests go through that proxy, which resolves the host names. A name that resolves here to any loopback, private or link-local address is refused, but a name only the proxy can resolve, or one that changes between the two lookups, is not: list the Data Providers in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS or have the proxy refuse internal destinations"
         );
     }
     // Which tenants may have HFS present its outbound identity at which
