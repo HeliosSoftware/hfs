@@ -73,7 +73,7 @@ Two things to know when touching these:
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_AUDIT_BACKEND` | `none` | Sink selection (see table) |
-| `HFS_AUDIT_FILE_PATH` | none | File sink output path |
+| `HFS_AUDIT_FILE_PATH` | none | File sink output path. On Unix the file is created `0600` and missing parent directories `0700`; existing ones keep their mode, so a log shipper that reads the file as another user needs the file or directory pre-created with the mode it wants. |
 | `HFS_AUDIT_DATABASE_URL` | none | Database sink connection |
 | `HFS_AUDIT_MONGODB_DATABASE` | none | MongoDB database name for the database sink |
 | `HFS_AUDIT_EXCLUDE_PATHS` | none | Comma-separated paths to skip |
