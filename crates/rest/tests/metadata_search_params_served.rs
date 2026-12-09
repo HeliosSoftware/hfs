@@ -26,6 +26,10 @@
 
 #![cfg(any(feature = "sqlite", feature = "mongodb", feature = "postgres"))]
 
+#[cfg(all(feature = "elasticsearch", feature = "sqlite"))]
+#[path = "common/elasticsearch_timeout.rs"]
+mod elasticsearch_timeout;
+
 #[cfg(any(feature = "mongodb", feature = "postgres", feature = "elasticsearch"))]
 #[path = "common/container_cleanup.rs"]
 mod container_cleanup;
@@ -706,6 +710,7 @@ mod elasticsearch {
         let elastic = ElasticsearchBackend::with_shared_registry(
             ElasticsearchConfig {
                 nodes: vec![es.url.clone()],
+                request_timeout_ms: crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS,
                 index_prefix: format!("served_{}", uuid::Uuid::new_v4().simple()),
                 number_of_replicas: 0,
                 refresh_interval: "1ms".to_string(),
