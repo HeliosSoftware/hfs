@@ -1257,6 +1257,68 @@ mod reindex_groups_tests {
             text.contains("Index Only Scan using idx_resources_live_tenant on resources"),
             "count_by_tenant must read idx_resources_live_tenant\n{text}"
         );
+
+        // v58: versioned per-type `_summary=count` also resolves via an
+        // Index Only Scan of `idx_resources_live_tenant` instead of scanning
+        // the `resources` heap.
+        let tx = client.transaction().await.expect("begin versioned count");
+        tx.batch_execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off")
+            .await
+            .expect("disable sequential and bitmap scans");
+        let versioned_plan: Vec<String> = tx
+            .query(
+                "EXPLAIN (COSTS OFF) SELECT COUNT(*) FROM resources \
+                 WHERE tenant_id = $1 AND resource_type = $2 \
+                   AND is_deleted = FALSE AND fhir_version = $3",
+                &[&format!("{prefix}-0"), &"Patient", &"4.0"],
+            )
+            .await
+            .expect("explain versioned count")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        tx.rollback().await.expect("rollback");
+        let versioned_text = versioned_plan.join("\n");
+        assert!(
+            versioned_text.contains("Index Only Scan using idx_resources_live_tenant on resources"),
+            "versioned per-type count must read idx_resources_live_tenant\n{versioned_text}"
+        );
+
+        // Generic-plan point read safety check: `id` is deliberately excluded
+        // from `idx_resources_live_tenant`, so even under `force_generic_plan`
+        // point reads continue to pick `resources_pkey`.
+        let tx = client.transaction().await.expect("begin generic read");
+        tx.batch_execute(
+            "SET LOCAL plan_cache_mode = force_generic_plan;
+             PREPARE hfs_v58_point_read(text, text, text) AS
+                 SELECT version_id, data, last_updated, fhir_version
+                 FROM resources
+                 WHERE tenant_id = $1 AND resource_type = $2
+                   AND id = $3 AND is_deleted = FALSE;",
+        )
+        .await
+        .expect("prepare generic point read");
+        let point_plan: Vec<String> = tx
+            .query(
+                &format!(
+                    "EXPLAIN (COSTS OFF) EXECUTE hfs_v58_point_read('{prefix}-0', 'Patient', '0')"
+                ),
+                &[],
+            )
+            .await
+            .expect("explain generic point read")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        tx.batch_execute("DEALLOCATE hfs_v58_point_read")
+            .await
+            .expect("deallocate");
+        tx.rollback().await.expect("rollback");
+        let point_text = point_plan.join("\n");
+        assert!(
+            point_text.contains("Index Scan using resources_pkey on resources"),
+            "generic-plan point read must still choose resources_pkey\n{point_text}"
+        );
     }
 }
 
