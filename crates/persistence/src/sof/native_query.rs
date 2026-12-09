@@ -594,6 +594,12 @@ where
     .await
 }
 
+/// Returns `true` when `query` is a full, non-peek, non-export, non-sliced SQL
+/// Query (eligible for full-mode PostgreSQL planner rewrites and guards).
+pub(super) fn is_full_sql_query(query: &NativeSqlQuery) -> bool {
+    !query.peek && !query.export && query.relations.iter().all(|r| r.slice.is_none())
+}
+
 /// Like [`compose`], invoking `resolve_prefilter` for each non-peek,
 /// non-sliced dependency ViewDefinition that carries a selective clinical token
 /// equality candidate.
@@ -679,10 +685,7 @@ where
         composer.add_labels(relation)?;
     }
 
-    let allow_pg_rewrites = dialect == SqlDialect::Postgres
-        && !query.peek
-        && !query.export
-        && query.relations.iter().all(|r| r.slice.is_none());
+    let allow_pg_rewrites = dialect == SqlDialect::Postgres && is_full_sql_query(query);
     let subject = prepare_native_sql_with_options(
         &query.sql,
         native_dialect(dialect),

@@ -133,9 +133,9 @@ pub struct NativeSql {
     /// `first_slot + i` is bound to `bindings[parameters[i]]`.
     pub parameters: Vec<usize>,
     /// Whether the query contains any join (`JOIN`, comma-separated `FROM`,
-    /// nested join) or subquery semi-/anti-join (`EXISTS`, `IN (SELECT ...)`,
-    /// `ANY`/`SOME`/`ALL (SELECT ...)`) anywhere in its CTEs, body, or
-    /// subqueries.
+    /// nested join) or subquery existence/membership predicate (`EXISTS`,
+    /// `IN (SELECT ...)`, `ANY`/`SOME`/`ALL (SELECT ...)`) anywhere in its
+    /// CTEs, body, or subqueries.
     pub has_join: bool,
 }
 
@@ -324,8 +324,15 @@ fn unwrap_nested_expr(mut expr: &Expr) -> &Expr {
 }
 
 /// Returns `true` when `query` contains any explicit or comma `JOIN`, nested
-/// join, or subquery semi-/anti-join (`EXISTS`, `IN (SELECT ...)`,
-/// `ANY`/`SOME`/`ALL (SELECT ...)`) anywhere in its CTEs, body, or subqueries.
+/// join, or subquery existence/membership predicate (`EXISTS`, `IN`,
+/// `ANY`/`SOME`/`ALL`, `LIKE ANY` over a subquery) anywhere in its CTEs, body,
+/// or subqueries.
+///
+/// Syntactic detection is intentionally simple and mildly over-inclusive (e.g.
+/// `NOT IN (SELECT ...)` or `EXISTS` inside `CASE` that PostgreSQL plans as a
+/// SubPlan rather than a semi-join): on PostgreSQL 18+, `enable_nestloop = off`
+/// uses `disabled_nodes` without distorting costs, so benign false positives on
+/// SubPlans carry no planner penalty.
 fn query_has_join(query: &Query) -> bool {
     struct JoinVisitor;
 
@@ -353,9 +360,26 @@ fn query_has_join(query: &Query) -> bool {
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
             match expr {
                 Expr::Exists { .. } | Expr::InSubquery { .. } => ControlFlow::Break(()),
+                // `x IN ((SELECT ...))` parses as a single-element `InList`
+                // wrapping a parenthesized `Subquery`, which PostgreSQL treats
+                // identically to `x IN (SELECT ...)`.
+                Expr::InList { list, .. }
+                    if list.len() == 1
+                        && matches!(unwrap_nested_expr(&list[0]), Expr::Subquery(_)) =>
+                {
+                    ControlFlow::Break(())
+                }
                 Expr::AnyOp { right, .. } | Expr::AllOp { right, .. }
                     if matches!(unwrap_nested_expr(right), Expr::Subquery(_)) =>
                 {
+                    ControlFlow::Break(())
+                }
+                Expr::Like {
+                    any: true, pattern, ..
+                }
+                | Expr::ILike {
+                    any: true, pattern, ..
+                } if matches!(unwrap_nested_expr(pattern), Expr::Subquery(_)) => {
                     ControlFlow::Break(())
                 }
                 _ => ControlFlow::Continue(()),
@@ -1189,26 +1213,43 @@ mod tests {
                 .has_join
         };
 
-        // Positive cases: explicit joins, comma joins, nested joins, CTE joins,
-        // UNION-branch joins, and EXISTS / IN / ANY / ALL subquery semi-/anti-joins.
+        // Positive cases: explicit joins, comma joins, nested/doubly-nested joins,
+        // LATERAL joins, CTE / WITH RECURSIVE joins, UNION-branch joins, join inside
+        // a scalar subquery, and EXISTS / IN / IN ((...)) / ANY / SOME / ALL / LIKE ANY
+        // subquery predicates (including inside HAVING / CASE / FILTER).
         for sql in [
             "SELECT * FROM obs o JOIN enc e ON e.id = o.enc_id",
             "SELECT * FROM obs o LEFT JOIN enc e ON e.id = o.enc_id",
             "SELECT * FROM obs o, enc e WHERE e.id = o.enc_id",
             "SELECT * FROM (obs o JOIN enc e ON e.id = o.enc_id)",
+            "SELECT * FROM ((obs o JOIN enc e ON e.id = o.enc_id) JOIN obs o2 ON o2.id = o.id)",
+            "SELECT o.id, l.id FROM obs o JOIN LATERAL (SELECT e.id FROM enc e WHERE e.id = o.enc_id) l ON TRUE",
             "WITH j AS (SELECT o.id FROM obs o INNER JOIN enc e ON e.id = o.enc_id) SELECT * FROM j",
+            "WITH RECURSIVE r(id) AS (SELECT o.id FROM obs o JOIN enc e ON e.id = o.enc_id UNION ALL SELECT r.id FROM r WHERE FALSE) SELECT * FROM r",
             "SELECT id FROM obs UNION ALL SELECT o.id FROM obs o JOIN enc e ON e.id = o.enc_id",
+            "SELECT id, (SELECT COUNT(*) FROM obs o2 JOIN enc e ON e.id = o2.enc_id) AS n FROM obs",
             "SELECT id FROM obs o WHERE EXISTS (SELECT 1 FROM enc e WHERE e.id = o.enc_id)",
             "SELECT id FROM obs o WHERE NOT EXISTS (SELECT 1 FROM enc e WHERE e.id = o.enc_id)",
+            "SELECT code FROM obs GROUP BY code HAVING EXISTS (SELECT 1 FROM enc)",
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM enc) THEN 1 ELSE 0 END FROM obs",
+            "SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM enc)) FROM obs",
             "SELECT id FROM obs WHERE enc_id IN (SELECT id FROM enc)",
+            "SELECT id FROM obs WHERE enc_id NOT IN (SELECT id FROM enc)",
+            "SELECT id FROM obs WHERE enc_id IN ((SELECT id FROM enc))",
+            "SELECT id FROM obs WHERE enc_id NOT IN ((SELECT id FROM enc))",
             "SELECT id FROM obs WHERE enc_id = ANY (SELECT id FROM enc)",
+            "SELECT id FROM obs WHERE enc_id = ANY ((SELECT id FROM enc))",
+            "SELECT id FROM obs WHERE enc_id = SOME (SELECT id FROM enc)",
             "SELECT id FROM obs WHERE enc_id <> ALL (SELECT id FROM enc)",
+            "SELECT id FROM obs WHERE enc_id LIKE ANY (SELECT id FROM enc)",
+            "SELECT id FROM obs WHERE enc_id ILIKE ANY (SELECT id FROM enc)",
         ] {
             assert!(has_join(sql), "expected has_join=true for: {sql}");
         }
 
         // Negative cases: plain single-table queries, aggregates, set operations
-        // without joins, parenthesized single table, and scalar subqueries.
+        // without joins, derived single table, scalar subqueries, literal IN lists,
+        // and multi-element IN lists.
         for sql in [
             "SELECT * FROM obs",
             "SELECT code, COUNT(*) FROM obs WHERE status = 'final' GROUP BY code",
@@ -1217,6 +1258,8 @@ mod tests {
             "SELECT * FROM (SELECT * FROM obs) AS sub",
             "SELECT id, (SELECT MAX(id) FROM enc) AS m FROM obs",
             "SELECT id FROM obs WHERE enc_id = ANY(ARRAY['a', 'b'])",
+            "SELECT id FROM obs WHERE enc_id IN ('a', 'b')",
+            "SELECT id FROM obs WHERE enc_id IN ((SELECT MAX(id) FROM enc), 'x')",
         ] {
             assert!(!has_join(sql), "expected has_join=false for: {sql}");
         }

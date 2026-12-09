@@ -39,7 +39,7 @@ use crate::tenant::TenantContext;
 
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
-use super::native_query::{NativeParam, compose, compose_with_prefilter};
+use super::native_query::{NativeParam, compose, compose_with_prefilter, is_full_sql_query};
 use super::postgres::{PgParam, box_params, load_group_documents, load_group_documents_on_client};
 use super::prefilter::{PrefilterContext, PrefilterOutcome, resolve_pg_prefilter};
 
@@ -130,9 +130,12 @@ pub(super) async fn run_sql_query(
         let ms = u64::try_from(timeout.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        if let Err(e) = tx
-            .batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
-            .await
+        if let Err(e) = async {
+            tx.batch_execute(JIT_GUARD).await?;
+            tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
+                .await
+        }
+        .await
         {
             let _ = tx.rollback().await;
             return Err(query_error(&e, secs));
@@ -176,8 +179,7 @@ pub(super) async fn run_sql_query(
                 return Err(e);
             }
         };
-        let disable_nestloop = should_disable_nestloop(&query, composed.has_join);
-        if let Err(e) = apply_planner_guards(&tx, disable_nestloop).await {
+        if let Err(e) = apply_pg18_nestloop_guard(&tx, &query, composed.has_join).await {
             let _ = tx.rollback().await;
             return Err(query_error(&e, secs));
         }
@@ -238,8 +240,7 @@ pub(super) async fn run_sql_query(
         .start()
         .await
         .map_err(|e| query_error(&e, secs))?;
-    let disable_nestloop = should_disable_nestloop(&query, composed.has_join);
-    if let Err(e) = apply_planner_guards(&tx, disable_nestloop).await {
+    if let Err(e) = apply_planner_guards(&tx, &query, composed.has_join).await {
         let _ = tx.rollback().await;
         return Err(query_error(&e, secs));
     }
@@ -330,9 +331,8 @@ pub(crate) async fn explain_sql_query(
         };
         let wrapped = wrap_peek_order(&composed.sql, query.peek_order, query.max_rows);
         let explain_sql = format!("EXPLAIN (FORMAT JSON)\n{wrapped}");
-        let disable_nestloop = should_disable_nestloop(&query, composed.has_join);
         let result: Result<Value, tokio_postgres::Error> = async {
-            apply_planner_guards(&tx, disable_nestloop).await?;
+            apply_planner_guards(&tx, &query, composed.has_join).await?;
             let statement = tx.prepare(&explain_sql).await?;
             let boxed = bind(composed.params);
             let refs: Vec<&(dyn ToSql + Sync)> = boxed
@@ -375,9 +375,8 @@ pub(crate) async fn explain_sql_query(
         .start()
         .await
         .map_err(|e| query_error(&e, secs))?;
-    let disable_nestloop = should_disable_nestloop(&query, composed.has_join);
     let result: Result<Value, tokio_postgres::Error> = async {
-        apply_planner_guards(&tx, disable_nestloop).await?;
+        apply_planner_guards(&tx, &query, composed.has_join).await?;
         if query.peek {
             tx.batch_execute("SET LOCAL max_parallel_workers_per_gather = 0")
                 .await?;
@@ -412,8 +411,7 @@ const JIT_GUARD: &str = "SET LOCAL jit_above_cost = 50000000; \
                          SET LOCAL jit_inline_above_cost = 50000000; \
                          SET LOCAL jit_optimize_above_cost = 50000000";
 
-/// Transaction-scoped JIT guard plus `enable_nestloop = off` on PostgreSQL 18+
-/// in the same round trip.
+/// Transaction-scoped `enable_nestloop = off` on PostgreSQL 18+ only.
 ///
 /// Gated strictly to `server_version_num >= 180000`:
 /// - PostgreSQL 18 tracks disabled plan nodes via `disabled_nodes` separately
@@ -424,11 +422,20 @@ const JIT_GUARD: &str = "SET LOCAL jit_above_cost = 50000000; \
 ///   every `LATERAL` fence, causing PostgreSQL's 1% fuzzy cost tie-breaker
 ///   (`STD_FUZZ_FACTOR`) to drop parallel plans and pick full-Sort Merge Joins
 ///   even with `jit = off`.
-const JIT_AND_PG18_NESTLOOP_GUARD: &str = "SET LOCAL jit_above_cost = 50000000; \
-     SET LOCAL jit_inline_above_cost = 50000000; \
-     SET LOCAL jit_optimize_above_cost = 50000000; \
-     SELECT set_config('enable_nestloop', 'off', true) \
-     WHERE current_setting('server_version_num')::int >= 180000";
+const PG18_NESTLOOP_GUARD: &str = concat!(
+    "SELECT pg_catalog.set_config('enable_nestloop', 'off', true) ",
+    "WHERE pg_catalog.current_setting('server_version_num')::pg_catalog.int4 >= 180000"
+);
+
+/// Transaction-scoped JIT guard plus `enable_nestloop = off` on PostgreSQL 18+
+/// in the same round trip.
+const JIT_AND_PG18_NESTLOOP_GUARD: &str = concat!(
+    "SET LOCAL jit_above_cost = 50000000; ",
+    "SET LOCAL jit_inline_above_cost = 50000000; ",
+    "SET LOCAL jit_optimize_above_cost = 50000000; ",
+    "SELECT pg_catalog.set_config('enable_nestloop', 'off', true) ",
+    "WHERE pg_catalog.current_setting('server_version_num')::pg_catalog.int4 >= 180000"
+);
 
 /// Returns `true` when the composed statement should run with
 /// `enable_nestloop = off` on PostgreSQL 18+.
@@ -437,26 +444,46 @@ const JIT_AND_PG18_NESTLOOP_GUARD: &str = "SET LOCAL jit_above_cost = 50000000; 
 /// PostgreSQL's row estimate to single digits while yielding tens of thousands
 /// of rows, trapping joins in nested loops that run for minutes where a hash
 /// join finishes in seconds. Disabling nested loops is strictly limited to:
-/// - full SQL Queries (`!peek`, `!export`, no per-relation `slice`);
+/// - full SQL Queries (`is_full_sql_query`: `!peek`, `!export`, no per-relation `slice`);
 /// - queries without `patient` or `group` compartment filters (which compile
 ///   to indexed `EXISTS` lookups over `search_index` that want nested loops);
 /// - queries whose user SQL or dependency SQL View actually contains a join or
-///   subquery semi-/anti-join (`composed_has_join`).
+///   subquery existence/membership predicate (`composed_has_join`).
 fn should_disable_nestloop(query: &NativeSqlQuery, composed_has_join: bool) -> bool {
     composed_has_join
-        && !query.peek
-        && !query.export
-        && query.relations.iter().all(|r| r.slice.is_none())
+        && is_full_sql_query(query)
         && query.filters.patient.is_empty()
         && query.filters.group.is_empty()
 }
 
-/// Applies transaction-scoped JIT thresholds and (when `disable_nestloop` is
-/// set on PostgreSQL 18+) `enable_nestloop = off` in one round trip.
+/// Applies transaction-scoped JIT thresholds and (when eligible on PostgreSQL
+/// 18+) `enable_nestloop = off` in one round trip.
 ///
 /// Every setting is transaction-local (`SET LOCAL` / `set_config(..., true)`),
 /// so pooled connections keep their default settings after rollback.
 async fn apply_planner_guards(
+    tx: &tokio_postgres::Transaction<'_>,
+    query: &NativeSqlQuery,
+    composed_has_join: bool,
+) -> Result<(), tokio_postgres::Error> {
+    apply_planner_guards_raw(tx, should_disable_nestloop(query, composed_has_join)).await
+}
+
+/// Applies only the PostgreSQL 18+ `enable_nestloop = off` guard when `query`
+/// is eligible (used after `compose_with_prefilter` when `JIT_GUARD` was
+/// already applied at transaction start).
+async fn apply_pg18_nestloop_guard(
+    tx: &tokio_postgres::Transaction<'_>,
+    query: &NativeSqlQuery,
+    composed_has_join: bool,
+) -> Result<(), tokio_postgres::Error> {
+    if should_disable_nestloop(query, composed_has_join) {
+        tx.batch_execute(PG18_NESTLOOP_GUARD).await?;
+    }
+    Ok(())
+}
+
+async fn apply_planner_guards_raw(
     tx: &tokio_postgres::Transaction<'_>,
     disable_nestloop: bool,
 ) -> Result<(), tokio_postgres::Error> {
