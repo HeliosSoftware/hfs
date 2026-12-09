@@ -282,6 +282,7 @@ impl ValueSetOperations for PostgresTerminologyBackend {
             }
         }
 
+        let _slot = self.expansion_slots.acquire().await?;
         let mut client = self
             .pool
             .get()
@@ -1186,6 +1187,20 @@ impl ValueSetOperations for PostgresTerminologyBackend {
                         // OperationOutcome with UNKNOWN_CODESYSTEM_VERSION_EXP
                         // the IG version/vs-expand-v-wb fixtures expect).
                         // Mirrors sqlite/value_set.rs:1318-1357.
+                        let _slot = match self.expansion_slots.try_acquire() {
+                            Some(slot) => slot,
+                            None => {
+                                drop(client);
+                                let slot = self.expansion_slots.acquire().await?;
+                                client = self.pool.get().await.map_err(|e| {
+                                    HtsError::StorageError(format!(
+                                        "Pool error: {}",
+                                        error_chain(&e)
+                                    ))
+                                })?;
+                                slot
+                            }
+                        };
                         let empty: HashMap<String, String> = HashMap::new();
                         let codes = match compute_expansion(
                             &client,
@@ -3500,6 +3515,29 @@ impl RegexFilterTarget {
     }
 }
 
+/// Rows of a `regex` filter handed to a blocking thread at a time.
+const REGEX_ROW_BATCH: usize = 4096;
+
+/// The `(code, display)` of the `(code, display, property value)` rows that
+/// pass a `regex` filter, in row order.
+///
+/// Runs on a blocking thread and fails once the request that thread is
+/// working for has been dropped.
+fn match_regex_rows<'a>(
+    rows: impl Iterator<Item = (&'a str, Option<&'a str>, Option<&'a str>)>,
+    regex: &regex::Regex,
+    target: RegexFilterTarget,
+) -> Result<Vec<(String, Option<String>)>, HtsError> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for (index, (code, display, property_value)) in rows.enumerate() {
+        crate::backends::request_scope::check_every(index)?;
+        if target.matches(regex, code, display, property_value) {
+            out.push((code.to_string(), display.map(str::to_string)));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod regex_filter_tests {
     use super::*;
@@ -3603,6 +3641,117 @@ mod regex_filter_tests {
         assert!(!property.matches(&regex, "A12", Some("A12"), Some("other")));
         assert!(!property.matches(&regex, "A12", Some("A12"), None));
     }
+
+    /// One row per index: every third code matches `A[0-9]+`, and so does the
+    /// display or the property value of some of the others.
+    fn rows(count: usize) -> Vec<(String, Option<String>, Option<String>)> {
+        (0..count)
+            .map(|i| {
+                let code = if i % 3 == 0 {
+                    format!("A{i}")
+                } else {
+                    format!("B{i}")
+                };
+                let display = (i % 2 == 0).then(|| format!("A{i}"));
+                let property_value = (i % 5 == 0).then(|| format!("A{i}"));
+                (code, display, property_value)
+            })
+            .collect()
+    }
+
+    fn matched(
+        rows: &[(String, Option<String>, Option<String>)],
+        regex: &regex::Regex,
+        target: RegexFilterTarget,
+    ) -> Result<Vec<(String, Option<String>)>, HtsError> {
+        match_regex_rows(
+            rows.iter().map(|(code, display, value)| {
+                (code.as_str(), display.as_deref(), value.as_deref())
+            }),
+            regex,
+            target,
+        )
+    }
+
+    #[test]
+    fn matching_rows_in_batches_keeps_the_rows_a_single_pass_keeps() {
+        let regex = compile_regex_filter("A[0-9]+").unwrap();
+        let rows = rows(3 * crate::backends::request_scope::CHECK_ITEMS + 7);
+
+        for target in [
+            RegexFilterTarget::Code,
+            RegexFilterTarget::Display,
+            RegexFilterTarget::Property,
+        ] {
+            let expected: Vec<(String, Option<String>)> = rows
+                .iter()
+                .filter(|(code, display, value)| {
+                    target.matches(&regex, code, display.as_deref(), value.as_deref())
+                })
+                .map(|(code, display, _)| (code.clone(), display.clone()))
+                .collect();
+            assert!(!expected.is_empty(), "{target:?}");
+            assert!(expected.len() < rows.len(), "{target:?}");
+
+            assert_eq!(matched(&rows, &regex, target).unwrap(), expected);
+
+            let in_batches: Vec<(String, Option<String>)> = rows
+                .chunks(100)
+                .flat_map(|chunk| matched(chunk, &regex, target).unwrap())
+                .collect();
+            assert_eq!(in_batches, expected, "{target:?}");
+        }
+    }
+
+    /// Once its request is dropped, the matching ends with an error instead
+    /// of going through the remaining rows (#3545).
+    #[test]
+    fn matching_stops_for_an_abandoned_request() {
+        let regex = compile_regex_filter("A[0-9]+").unwrap();
+        let rows = rows(10);
+        assert!(matched(&rows, &regex, RegexFilterTarget::Code).is_ok());
+
+        let _abandoned = crate::backends::request_scope::abandoned_for_test();
+        assert!(matches!(
+            matched(&rows, &regex, RegexFilterTarget::Code),
+            Err(HtsError::TooCostly(_))
+        ));
+    }
+
+    /// A request dropped while a batch is being matched ends the matching on
+    /// its blocking thread (#3545).
+    #[tokio::test]
+    async fn dropping_the_request_stops_the_batch_it_was_matching() {
+        use crate::backends::request_scope::request_blocking;
+        use std::time::Duration;
+
+        let regex = compile_regex_filter("A[0-9]+").unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let mut request = Box::pin(request_blocking(move || {
+            let _ = started_tx.send(());
+            let started = std::time::Instant::now();
+            let endless =
+                std::iter::repeat::<(&str, Option<&str>, Option<&str>)>(("B1", None, None))
+                    .take_while(|_| started.elapsed() < Duration::from_secs(30));
+            let outcome = match_regex_rows(endless, &regex, RegexFilterTarget::Code);
+            let _ = done_tx.send(outcome.map(|kept| kept.len()));
+        }));
+
+        tokio::select! {
+            _ = &mut request => panic!("the batch should still be matching"),
+            started = started_rx => started.expect("the work should have started"),
+        }
+        drop(request);
+
+        let outcome =
+            tokio::task::spawn_blocking(move || done_rx.recv_timeout(Duration::from_secs(60)))
+                .await
+                .expect("join")
+                .expect("the abandoned work should report back");
+        assert!(matches!(outcome, Err(HtsError::TooCostly(_))));
+    }
 }
 
 /// Evaluates a `regex` compose filter over the concepts of `system_id`.
@@ -3613,6 +3762,9 @@ mod regex_filter_tests {
 /// pattern and the data and both backends accept the same syntax. For a
 /// named property the query is narrowed to the `concept_properties` rows
 /// of that property; a concept is kept when any of its values matches.
+///
+/// The rows are matched on a blocking thread, [`REGEX_ROW_BATCH`] at a
+/// time, and the matching ends when this future is dropped.
 async fn pg_filter_regex(
     client: &tokio_postgres::Client,
     system_id: &str,
@@ -3661,18 +3813,40 @@ async fn pg_filter_regex(
     let dedupe = target == RegexFilterTarget::Property;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<(String, Option<String>)> = Vec::new();
-    while let Some(row) = rows
-        .try_next()
-        .await
-        .map_err(|e| HtsError::StorageError(error_chain(&e)))?
-    {
-        let code: &str = row.get(0);
-        let display: Option<&str> = row.get(1);
-        let property_value: Option<&str> = row.get(2);
-        if target.matches(&regex, code, display, property_value)
-            && (!dedupe || seen.insert(code.to_string()))
-        {
-            out.push((code.to_string(), display.map(str::to_string)));
+    let mut batch: Vec<tokio_postgres::Row> = Vec::new();
+    loop {
+        let row = rows
+            .try_next()
+            .await
+            .map_err(|e| HtsError::StorageError(error_chain(&e)))?;
+        let exhausted = row.is_none();
+        batch.extend(row);
+        if batch.len() >= REGEX_ROW_BATCH || (exhausted && !batch.is_empty()) {
+            let batch_rows = std::mem::take(&mut batch);
+            let batch_regex = regex.clone();
+            let matched = crate::backends::request_scope::request_blocking(move || {
+                match_regex_rows(
+                    batch_rows.iter().map(|row| {
+                        (
+                            row.get::<_, &str>(0),
+                            row.get::<_, Option<&str>>(1),
+                            row.get::<_, Option<&str>>(2),
+                        )
+                    }),
+                    &batch_regex,
+                    target,
+                )
+            })
+            .await
+            .map_err(|e| HtsError::Internal(format!("Blocking task error: {e}")))??;
+            for (code, display) in matched {
+                if !dedupe || seen.insert(code.clone()) {
+                    out.push((code, display));
+                }
+            }
+        }
+        if exhausted {
+            break;
         }
     }
     Ok(out)

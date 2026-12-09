@@ -10,16 +10,32 @@
 //! middleware judges `GET /{type}`. A grant that rests on a `patient/` scope
 //! is refused: a view cannot be confined to the launch patient's compartment.
 //!
+//! The `patient` and `group` parameters read too: the runner fetches each
+//! named Patient or Group, and a Group's rows tell which patients it holds.
+//! So a run that names a `patient` also needs the grant on `Patient`, and one
+//! that names a `group` needs it on `Group` and on `Patient`
+//! ([`compartment_filter_types`], #3482). They are checked with the subject's
+//! types, before any of those resources is read.
+//!
 //! Which of the two a terminology dependency is, is only known once it is
 //! resolved, from the persisted table or from the terminology server. So a
 //! token that may search neither is refused before either is consulted
 //! ([`check_terminology_reachable`]), and the resolved kind is checked with
 //! the rest of the plan ([`plan_resource_types`]).
+//!
+//! A view's paths can also read other types: FHIRPath `resolve()` follows a
+//! reference to whatever resource it names, and a runner that dereferences
+//! references from storage reads that resource. The types reached that way
+//! are known only as the rows are scanned, so they are not checked up front.
+//! The run carries a [`ResolveGrant`] instead ([`resolve_grant`]), and a
+//! reference to a type the token could not read directly stays unresolved.
 
 use std::borrow::Cow;
 
 use helios_audit::{AuditAction, AuditEventBuilder};
+use helios_auth::scope::{ResourceTypeSpec, ScopeContext, SmartPermissions};
 use helios_auth::{AccessScope, FhirOperation, Principal, SmartScopePolicy};
+use helios_persistence::core::sof_runner::ResolveGrant;
 use helios_persistence::tenant::TenantContext;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -28,6 +44,7 @@ use super::graph::{DependencyOrigin, GraphPlan, PlanNode};
 use super::subject::{ResolvedSubject, SubjectSource};
 use crate::audit::AttributeToPrincipal;
 use crate::error::RestError;
+use crate::export::controller::{ExportTask, ExportWork};
 use crate::state::AppState;
 
 /// The resource type a ViewDefinition reads, when it names one.
@@ -44,6 +61,97 @@ pub(super) fn plan_resource_types(plan: &GraphPlan) -> impl Iterator<Item = &str
         PlanNode::Terminology { relation, .. } => Some(relation.kind.as_str()),
         PlanNode::SqlView { .. } => None,
     })
+}
+
+/// The resource types the `patient` and `group` filters of a run read:
+/// `Patient` when a patient is named, `Group` and `Patient` (its members)
+/// when a group is named, none when neither is.
+pub(super) fn compartment_filter_types(
+    patient: &[String],
+    group: &[String],
+) -> &'static [&'static str] {
+    match (patient.is_empty(), group.is_empty()) {
+        (_, false) => &["Group", "Patient"],
+        (false, true) => &["Patient"],
+        (true, true) => &[],
+    }
+}
+
+impl ExportTask {
+    /// The resource types this job reads, sorted and without repeats: those
+    /// of its subjects ([`ExportWork::read_resource_types`]) and those of its
+    /// `patient` and `group` filters ([`compartment_filter_types`]).
+    pub(crate) fn read_resource_types(&self) -> Vec<String> {
+        let mut types = self.work.read_resource_types();
+        types.extend(
+            compartment_filter_types(&self.filters.patient, &self.filters.group)
+                .iter()
+                .copied()
+                .map(str::to_string),
+        );
+        types.sort_unstable();
+        types.dedup();
+        types
+    }
+}
+
+impl ExportWork {
+    /// The resource types this job's subjects read, sorted and without
+    /// repeats: the `resource` of every ViewDefinition subject, and what
+    /// [`plan_resource_types`] names for every Library subject's plan.
+    pub(crate) fn read_resource_types(&self) -> Vec<String> {
+        let mut types: Vec<String> = self
+            .views
+            .iter()
+            .filter_map(|named| view_resource_type(&named.view))
+            .chain(
+                self.queries
+                    .iter()
+                    .flat_map(|query| plan_resource_types(&query.plan)),
+            )
+            .map(str::to_string)
+            .collect();
+        types.sort_unstable();
+        types.dedup();
+        types
+    }
+}
+
+/// Requires, of whoever reads the output of a finished `$sql-export` job,
+/// the grant its kick-off required: an unrestricted Search grant on every
+/// resource type in `read_types`, the types the job's subjects and its
+/// `patient` and `group` filters read. A job
+/// that recorded no types (`None`) is readable only with a wildcard-type
+/// Search scope outside `patient/`. With authentication disabled there is no
+/// principal and nothing to check.
+pub(super) fn check_job_output_scopes(
+    principal: Option<&Principal>,
+    read_types: Option<&[String]>,
+) -> Result<(), RestError> {
+    let Some(principal) = principal else {
+        return Ok(());
+    };
+    let Some(read_types) = read_types else {
+        let reads_every_type = principal.scopes.scopes().iter().any(|s| {
+            s.resource_type == ResourceTypeSpec::Wildcard
+                && s.context != ScopeContext::Patient
+                && s.permissions.contains(SmartPermissions::SEARCH)
+        });
+        return if reads_every_type {
+            Ok(())
+        } else {
+            Err(RestError::Forbidden {
+                message: "this $sql-export job did not record the resource types it read; \
+                          its output needs a wildcard-type search scope outside patient/"
+                    .to_string(),
+            })
+        };
+    };
+    check_read_scopes(
+        Some(principal),
+        "$sql-export",
+        read_types.iter().map(String::as_str),
+    )
 }
 
 /// The resource types a terminology dependency may turn out to be.
@@ -79,6 +187,26 @@ pub(super) fn check_terminology_reachable(
             ),
         })
     }
+}
+
+/// The resource types a run for `principal` may read through FHIRPath
+/// `resolve()`: those the token holds an unrestricted Read or Search grant
+/// on, which are the types it could fetch directly. A type granted only by a
+/// `patient/` scope is not among them: the runner cannot confine a
+/// dereferenced resource to the launch patient's compartment. With
+/// authentication disabled there is no principal and no restriction.
+pub(super) fn resolve_grant(principal: Option<&Principal>) -> Option<ResolveGrant> {
+    let principal = principal?.clone();
+    Some(ResolveGrant::new(move |resource_type| {
+        [FhirOperation::Read, FhirOperation::Search]
+            .into_iter()
+            .any(|operation| {
+                matches!(
+                    SmartScopePolicy::check(&principal, resource_type, operation),
+                    Ok(AccessScope::Unrestricted)
+                )
+            })
+    }))
 }
 
 /// The subject an audit event names, and where its definition came from.
@@ -324,6 +452,161 @@ mod tests {
     }
 
     #[test]
+    fn job_output_needs_the_grant_the_kick_off_needed() {
+        let types = vec!["Observation".to_string(), "Patient".to_string()];
+        let types = Some(types.as_slice());
+        assert!(check_job_output_scopes(None, types).is_ok());
+        assert!(check_job_output_scopes(None, None).is_ok());
+        for scopes in ["user/Observation.rs user/Patient.rs", "system/*.rs"] {
+            assert!(
+                check_job_output_scopes(Some(&principal(scopes)), types).is_ok(),
+                "{scopes}"
+            );
+        }
+        for scopes in [
+            "user/Patient.rs",
+            "user/Observation.rs",
+            "patient/*.rs",
+            "user/Observation.c user/Patient.rs",
+            "openid",
+        ] {
+            let err = check_job_output_scopes(Some(&principal(scopes)), types).unwrap_err();
+            assert!(matches!(err, RestError::Forbidden { .. }), "{scopes}");
+        }
+    }
+
+    #[test]
+    fn job_output_without_recorded_types_needs_a_wildcard_search_scope() {
+        for scopes in ["user/*.rs", "system/*.s"] {
+            assert!(
+                check_job_output_scopes(Some(&principal(scopes)), None).is_ok(),
+                "{scopes}"
+            );
+        }
+        for scopes in ["user/Observation.rs", "patient/*.rs", "user/*.c", "openid"] {
+            assert!(
+                check_job_output_scopes(Some(&principal(scopes)), None).is_err(),
+                "{scopes}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_export_job_reads_the_types_of_its_views() {
+        let work = ExportWork {
+            views: vec![
+                crate::export::controller::NamedView {
+                    name: "b".to_string(),
+                    view: json!({"resourceType": "ViewDefinition", "resource": "Patient"}),
+                },
+                crate::export::controller::NamedView {
+                    name: "a".to_string(),
+                    view: json!({"resourceType": "ViewDefinition", "resource": "Observation"}),
+                },
+                crate::export::controller::NamedView {
+                    name: "c".to_string(),
+                    view: json!({"resourceType": "ViewDefinition", "resource": "Patient"}),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(work.read_resource_types(), ["Observation", "Patient"]);
+    }
+
+    #[test]
+    fn a_patient_filter_reads_patient_and_a_group_filter_reads_both() {
+        let none: Vec<String> = Vec::new();
+        let patient = vec!["Patient/p1".to_string()];
+        let group = vec!["Group/g1".to_string()];
+        assert!(compartment_filter_types(&none, &none).is_empty());
+        assert_eq!(compartment_filter_types(&patient, &none), ["Patient"]);
+        assert_eq!(
+            compartment_filter_types(&none, &group),
+            ["Group", "Patient"]
+        );
+        assert_eq!(
+            compartment_filter_types(&patient, &group),
+            ["Group", "Patient"]
+        );
+    }
+
+    #[test]
+    fn a_run_filtered_by_patient_or_group_needs_a_grant_on_them() {
+        let patient = vec!["Patient/p1".to_string()];
+        let group = vec!["Group/g1".to_string()];
+        let none: Vec<String> = Vec::new();
+        let reads = |patient: &[String], group: &[String]| -> Vec<&'static str> {
+            std::iter::once("Observation")
+                .chain(compartment_filter_types(patient, group).iter().copied())
+                .collect()
+        };
+        let allowed = |scopes: &str, types: Vec<&'static str>| {
+            check_read_scopes(Some(&principal(scopes)), "$sql-run", types).is_ok()
+        };
+
+        assert!(allowed("user/Observation.rs", reads(&none, &none)));
+        assert!(!allowed("user/Observation.rs", reads(&patient, &none)));
+        assert!(!allowed("user/Observation.rs", reads(&none, &group)));
+        assert!(allowed(
+            "user/Observation.rs user/Patient.rs",
+            reads(&patient, &none)
+        ));
+        assert!(!allowed(
+            "user/Observation.rs patient/Patient.rs",
+            reads(&patient, &none)
+        ));
+        assert!(!allowed(
+            "user/Observation.rs user/Group.rs",
+            reads(&none, &group)
+        ));
+        assert!(!allowed(
+            "user/Observation.rs user/Patient.rs",
+            reads(&none, &group)
+        ));
+        assert!(allowed(
+            "user/Observation.rs user/Group.rs user/Patient.rs",
+            reads(&none, &group)
+        ));
+        assert!(allowed("system/*.rs", reads(&patient, &group)));
+        assert!(check_read_scopes(None, "$sql-run", reads(&patient, &group)).is_ok());
+    }
+
+    #[test]
+    fn an_export_job_reads_the_types_of_its_filters() {
+        let task = |patient: &[&str], group: &[&str]| ExportTask {
+            work: ExportWork {
+                views: vec![crate::export::controller::NamedView {
+                    name: "a".to_string(),
+                    view: json!({"resourceType": "ViewDefinition", "resource": "Observation"}),
+                }],
+                ..Default::default()
+            },
+            tenant: helios_persistence::tenant::TenantContext::new(
+                helios_persistence::tenant::TenantId::new("default"),
+                helios_persistence::tenant::TenantPermissions::full_access(),
+            ),
+            filters: helios_persistence::core::sof_runner::ViewFilters {
+                patient: patient.iter().map(|s| s.to_string()).collect(),
+                group: group.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
+            format: "ndjson".to_string(),
+            header: true,
+            client_tracking_id: None,
+            owner_subject: None,
+        };
+        assert_eq!(task(&[], &[]).read_resource_types(), ["Observation"]);
+        assert_eq!(
+            task(&["Patient/p1"], &[]).read_resource_types(),
+            ["Observation", "Patient"]
+        );
+        assert_eq!(
+            task(&[], &["Group/g1"]).read_resource_types(),
+            ["Group", "Observation", "Patient"]
+        );
+    }
+
+    #[test]
     fn no_principal_is_allowed() {
         assert!(check_read_scopes(None, "$sql-run", ["Observation"]).is_ok());
     }
@@ -366,6 +649,52 @@ mod tests {
     fn one_ungranted_type_refuses_the_whole_set() {
         let p = principal("user/Observation.rs");
         assert!(check_read_scopes(Some(&p), "$sql-run", ["Observation", "Patient"]).is_err());
+    }
+
+    #[test]
+    fn no_principal_resolves_without_a_grant() {
+        assert!(resolve_grant(None).is_none());
+    }
+
+    #[test]
+    fn a_token_resolves_only_the_types_it_may_read_directly() {
+        let p = principal("user/Observation.rs");
+        let grant = resolve_grant(Some(&p)).expect("a principal is always restricted");
+        assert!(grant.permits("Observation"));
+        assert!(!grant.permits("Patient"));
+        assert!(!grant.permits("Practitioner"));
+    }
+
+    #[test]
+    fn a_read_or_a_search_grant_resolves_a_type() {
+        for scopes in ["user/Patient.r", "user/Patient.s", "system/Patient.rs"] {
+            let p = principal(scopes);
+            let grant = resolve_grant(Some(&p)).unwrap();
+            assert!(grant.permits("Patient"), "{scopes}");
+            assert!(!grant.permits("Encounter"), "{scopes}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_scope_resolves_every_type() {
+        let p = principal("system/*.rs");
+        let grant = resolve_grant(Some(&p)).unwrap();
+        assert!(grant.permits("Patient"));
+        assert!(grant.permits("Practitioner"));
+    }
+
+    #[test]
+    fn a_patient_scope_or_a_write_scope_resolves_nothing() {
+        for scopes in [
+            "openid",
+            "patient/*.rs",
+            "patient/Patient.rs",
+            "user/Patient.cud",
+        ] {
+            let p = principal(scopes);
+            let grant = resolve_grant(Some(&p)).unwrap();
+            assert!(!grant.permits("Patient"), "{scopes}");
+        }
     }
 
     fn plan(nodes: Vec<PlanNode>) -> GraphPlan {

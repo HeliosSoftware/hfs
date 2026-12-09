@@ -332,6 +332,9 @@ fn normalize_source(resource: &serde_json::Value) -> serde_json::Value {
 /// Default number of events remembered per subscription.
 const DEFAULT_EVENT_HISTORY_SIZE: usize = 100;
 
+/// Default number of Subscriptions one tenant may have registered at once.
+pub const DEFAULT_MAX_SUBSCRIPTIONS_PER_TENANT: usize = 1000;
+
 /// Result of an `$events` range query (see [`SubscriptionManager::events_in_range`]).
 #[derive(Debug, Clone)]
 pub struct EventQuery {
@@ -452,8 +455,19 @@ pub struct SubscriptionManager {
     /// Events remembered per subscription for `$events` (0 disables).
     event_history_size: usize,
 
+    /// Domains an email subscription may name as recipient or `Cc`.
+    email_recipient_domains: Vec<String>,
+
     /// Whether an email Subscription may carry a `From` header.
     email_from_override_allowed: bool,
+
+    /// Registered subscriptions per tenant. An entry changes only while the
+    /// `subscriptions` entry it accounts for is held, so the count never
+    /// drifts from the index.
+    tenant_counts: DashMap<String, usize>,
+
+    /// Most subscriptions one tenant may have registered at once.
+    max_subscriptions_per_tenant: usize,
 }
 
 impl SubscriptionManager {
@@ -467,8 +481,19 @@ impl SubscriptionManager {
             topic_registry,
             supported_channels,
             event_history_size: DEFAULT_EVENT_HISTORY_SIZE,
+            email_recipient_domains: Vec::new(),
             email_from_override_allowed: false,
+            tenant_counts: DashMap::new(),
+            max_subscriptions_per_tenant: DEFAULT_MAX_SUBSCRIPTIONS_PER_TENANT,
         }
+    }
+
+    /// Sets the domains an email subscription may name as recipient or `Cc`
+    /// (see [`crate::config::SmtpSettings::allowed_recipient_domains`]). None
+    /// by default, which refuses every email subscription.
+    pub fn with_email_recipient_domains(mut self, domains: Vec<String>) -> Self {
+        self.email_recipient_domains = domains;
+        self
     }
 
     /// Sets whether an email Subscription may carry a `From` header. Off by
@@ -483,6 +508,76 @@ impl SubscriptionManager {
     pub fn with_event_history_size(mut self, size: usize) -> Self {
         self.event_history_size = size;
         self
+    }
+
+    /// Sets how many subscriptions one tenant may have registered at once.
+    pub fn with_max_subscriptions_per_tenant(mut self, limit: usize) -> Self {
+        self.max_subscriptions_per_tenant = limit;
+        self
+    }
+
+    /// Most subscriptions one tenant may have registered at once.
+    pub fn max_subscriptions_per_tenant(&self) -> usize {
+        self.max_subscriptions_per_tenant
+    }
+
+    /// Number of subscriptions currently registered for a tenant, whatever
+    /// their status.
+    pub fn tenant_subscription_count(&self, tenant_id: &str) -> usize {
+        self.tenant_counts
+            .get(tenant_id)
+            .map_or(0, |count| *count.value())
+    }
+
+    /// Whether registering `subscription_id` for the tenant would pass the
+    /// per-tenant limit. A subscription that is already registered always
+    /// fits: re-registering it replaces its entry. `None` stands for a
+    /// subscription that has no id yet and is therefore new.
+    ///
+    /// This is an advisory answer for callers that want to refuse a write
+    /// before it is stored; [`Self::register`] enforces the limit itself.
+    pub fn check_tenant_capacity(
+        &self,
+        tenant_id: &str,
+        subscription_id: Option<&str>,
+    ) -> Result<(), SubscriptionError> {
+        if let Some(subscription_id) = subscription_id {
+            let key = (tenant_id.to_string(), subscription_id.to_string());
+            if self.subscriptions.contains_key(&key) {
+                return Ok(());
+            }
+        }
+        if self.tenant_subscription_count(tenant_id) >= self.max_subscriptions_per_tenant {
+            return Err(SubscriptionError::TenantLimitReached {
+                limit: self.max_subscriptions_per_tenant,
+            });
+        }
+        Ok(())
+    }
+
+    /// Takes one of the tenant's registration slots. Called with the vacant
+    /// `subscriptions` entry held.
+    fn reserve_tenant_slot(&self, tenant_id: &str) -> Result<(), SubscriptionError> {
+        let mut count = self.tenant_counts.entry(tenant_id.to_string()).or_insert(0);
+        if *count >= self.max_subscriptions_per_tenant {
+            return Err(SubscriptionError::TenantLimitReached {
+                limit: self.max_subscriptions_per_tenant,
+            });
+        }
+        *count += 1;
+        Ok(())
+    }
+
+    /// Returns one of the tenant's registration slots. Called with the
+    /// occupied `subscriptions` entry held.
+    fn release_tenant_slot(&self, tenant_id: &str) {
+        if let Entry::Occupied(mut count) = self.tenant_counts.entry(tenant_id.to_string()) {
+            if *count.get() <= 1 {
+                count.remove();
+            } else {
+                *count.get_mut() -= 1;
+            }
+        }
     }
 
     /// Registers a subscription from a FHIR Subscription resource JSON.
@@ -568,6 +663,12 @@ impl SubscriptionManager {
                     });
                 }
             }
+            crate::channels::email::check_recipient_domains(
+                endpoint,
+                &channel.headers,
+                &self.email_recipient_domains,
+            )
+            .map_err(|message| SubscriptionError::InvalidEndpoint { message })?;
             if !self.email_from_override_allowed
                 && crate::channels::email::has_from_override(&channel.headers)
             {
@@ -645,6 +746,7 @@ impl SubscriptionManager {
                 (snapshot, true)
             }
             Entry::Vacant(entry) => {
+                self.reserve_tenant_slot(tenant_id)?;
                 let snapshot = registered.snapshot();
                 entry.insert(registered);
                 (snapshot, false)
@@ -671,6 +773,7 @@ impl SubscriptionManager {
         let removed = match self.subscriptions.entry(key) {
             Entry::Occupied(entry) => {
                 entry.get().generation.invalidate();
+                self.release_tenant_slot(tenant_id);
                 entry.remove();
                 true
             }
@@ -1244,6 +1347,96 @@ fn extract_channel_config(
     }
 }
 
+/// Stores a client-written `status: active` as `requested`, so the engine runs
+/// the activation handshake before anything is delivered (#3022).
+///
+/// Only the server moves a Subscription to `active`. A client write keeps
+/// `active` only when it replaces `previous`, a stored `active` Subscription,
+/// and leaves the channel the handshake was sent over unchanged (see
+/// [`same_handshake_channel`]). The channel is compared under `fhir_version`
+/// and under the versions startup rehydration infers from either document's
+/// shape, so a document that reads differently after a restart cannot keep
+/// `active` either.
+///
+/// Returns whether the status was rewritten.
+pub fn require_activation_handshake(
+    incoming: &mut serde_json::Value,
+    previous: Option<&serde_json::Value>,
+    fhir_version: FhirVersion,
+    default_version: FhirVersion,
+) -> bool {
+    if status_code(incoming) != Some(SubscriptionStatusCode::Active) {
+        return false;
+    }
+    let keeps_active = previous.is_some_and(|previous| {
+        status_code(previous) == Some(SubscriptionStatusCode::Active)
+            && [
+                fhir_version,
+                crate::rehydrate::infer_fhir_version(incoming, default_version),
+                crate::rehydrate::infer_fhir_version(previous, default_version),
+            ]
+            .into_iter()
+            .all(|version| same_handshake_channel(previous, incoming, version))
+    });
+    if keeps_active {
+        return false;
+    }
+    let Some(object) = incoming.as_object_mut() else {
+        return false;
+    };
+    object.insert(
+        "status".to_string(),
+        serde_json::Value::String(SubscriptionStatusCode::Requested.as_fhir_str().to_string()),
+    );
+    true
+}
+
+fn status_code(resource: &serde_json::Value) -> Option<SubscriptionStatusCode> {
+    resource
+        .get("status")
+        .and_then(|v| v.as_str())
+        .and_then(SubscriptionStatusCode::from_fhir_str)
+}
+
+/// Whether two Subscriptions name the same handshake channel under
+/// `fhir_version`: the fields the handshake request is built from and judged
+/// on. The channel type picks the transport, the endpoint the receiver, the
+/// headers and payload MIME type the request it accepted, and the payload
+/// content what later notifications carry (a rest-hook `full-resource` channel
+/// also requires HTTPS). A channel that cannot be read never matches.
+fn same_handshake_channel(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    fhir_version: FhirVersion,
+) -> bool {
+    fn key(
+        channel: &ChannelConfig,
+    ) -> (
+        &ChannelType,
+        Option<&str>,
+        Option<&str>,
+        PayloadContent,
+        Vec<&str>,
+    ) {
+        let mut headers: Vec<&str> = channel.headers.iter().map(String::as_str).collect();
+        headers.sort_unstable();
+        (
+            &channel.channel_type,
+            channel.endpoint.as_deref(),
+            channel.payload_mime_type.as_deref(),
+            channel.payload_content,
+            headers,
+        )
+    }
+    match (
+        extract_channel_config(a, fhir_version),
+        extract_channel_config(b, fhir_version),
+    ) {
+        (Ok(a), Ok(b)) => key(&a) == key(&b),
+        _ => false,
+    }
+}
+
 /// Extract filter criteria strings from a Subscription resource.
 fn extract_filter_criteria(resource: &serde_json::Value, fhir_version: FhirVersion) -> Vec<String> {
     match fhir_version {
@@ -1783,6 +1976,109 @@ pub(crate) mod tests {
         ));
     }
 
+    fn email_manager(domains: &[&str]) -> SubscriptionManager {
+        SubscriptionManager::new(create_test_registry("t1"), vec!["email".to_string()])
+            .with_email_recipient_domains(domains.iter().map(|d| d.to_string()).collect())
+    }
+
+    fn email_subscription_json(endpoint: &str, cc: Option<&str>) -> serde_json::Value {
+        let mut sub = build_subscription_json(
+            "http://example.org/topic/encounter-start",
+            "email",
+            Some(endpoint),
+        );
+        if let Some(cc) = cc {
+            #[cfg(feature = "R4")]
+            {
+                sub["channel"]["header"] = json!([format!("Cc: {cc}")]);
+            }
+            #[cfg(not(feature = "R4"))]
+            {
+                sub["parameter"] = json!([{ "name": "Cc", "value": cc }]);
+            }
+        }
+        sub
+    }
+
+    #[test]
+    fn email_registration_accepts_a_recipient_in_an_allowed_domain() {
+        let manager = email_manager(&["hospital.example"]);
+        for (id, endpoint, cc) in [
+            ("s1", "mailto:nurse@hospital.example", None),
+            ("s2", "mailto:nurse@HOSPITAL.example", None),
+            (
+                "s3",
+                "mailto:nurse@hospital.example",
+                Some("audit@hospital.example"),
+            ),
+        ] {
+            let resource = email_subscription_json(endpoint, cc);
+            manager
+                .register("t1", id, &resource, FhirVersion::default())
+                .unwrap_or_else(|e| panic!("{endpoint} {cc:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn email_registration_refuses_a_recipient_outside_the_allowed_domains() {
+        let manager = email_manager(&["hospital.example"]);
+        for endpoint in [
+            "mailto:anyone@elsewhere.example",
+            "mailto:nurse@sub.hospital.example",
+            "mailto:not-an-email-address",
+        ] {
+            let resource = email_subscription_json(endpoint, None);
+            let err = manager
+                .register("t1", "s1", &resource, FhirVersion::default())
+                .expect_err(endpoint);
+            assert!(
+                matches!(err, SubscriptionError::InvalidEndpoint { .. }),
+                "{endpoint}: {err}"
+            );
+        }
+        assert!(manager.get_subscription("t1", "s1").is_none());
+    }
+
+    #[test]
+    fn email_registration_refuses_a_cc_outside_the_allowed_domains() {
+        let manager = email_manager(&["hospital.example"]);
+        let resource = email_subscription_json(
+            "mailto:nurse@hospital.example",
+            Some("third-party@elsewhere.example"),
+        );
+        let err = manager
+            .register("t1", "s1", &resource, FhirVersion::default())
+            .expect_err("Cc outside the allowed domains");
+        match err {
+            SubscriptionError::InvalidEndpoint { message } => {
+                assert!(message.contains("elsewhere.example"), "{message}")
+            }
+            other => panic!("expected InvalidEndpoint, got {other}"),
+        }
+    }
+
+    #[test]
+    fn email_registration_refuses_every_recipient_when_no_domain_is_allowed() {
+        let manager = email_manager(&[]);
+        let resource = email_subscription_json("mailto:nurse@hospital.example", None);
+        assert!(matches!(
+            manager.register("t1", "s1", &resource, FhirVersion::default()),
+            Err(SubscriptionError::InvalidEndpoint { .. })
+        ));
+    }
+
+    #[test]
+    fn email_registration_accepts_any_recipient_with_the_any_entry() {
+        let manager = email_manager(&["*"]);
+        let resource = email_subscription_json(
+            "mailto:anyone@elsewhere.example",
+            Some("third-party@other.example"),
+        );
+        manager
+            .register("t1", "s1", &resource, FhirVersion::default())
+            .expect("any recipient is allowed");
+    }
+
     #[test]
     fn test_register_rest_hook_missing_endpoint() {
         let registry = create_test_registry("t1");
@@ -1830,8 +2126,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_email_subscription_with_a_from_header_is_refused_by_default() {
-        let manager =
-            SubscriptionManager::new(create_test_registry("t1"), vec!["email".to_string()]);
+        let manager = email_manager(&["example.com"]);
 
         for name in ["From", "from", "FROM"] {
             let resource = email_subscription_with_headers(&[
@@ -1849,8 +2144,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_email_subscription_without_a_from_header_is_registered() {
-        let manager =
-            SubscriptionManager::new(create_test_registry("t1"), vec!["email".to_string()]);
+        let manager = email_manager(&["example.com"]);
 
         let resource = email_subscription_with_headers(&[
             ("Subject", "Lab result"),
@@ -1862,9 +2156,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_email_subscription_with_a_from_header_is_registered_when_allowed() {
-        let manager =
-            SubscriptionManager::new(create_test_registry("t1"), vec!["email".to_string()])
-                .with_email_from_override_allowed(true);
+        let manager = email_manager(&["example.com"]).with_email_from_override_allowed(true);
 
         let resource = email_subscription_with_headers(&[("From", "lab@example.com")]);
         let result = manager.register("t1", "s1", &resource, FhirVersion::default());
@@ -3100,5 +3392,304 @@ pub(crate) mod tests {
             .expect("register");
         assert_eq!(sub.status, SubscriptionStatusCode::EnteredInError);
         assert!(sub.status.is_terminal());
+    }
+
+    fn limited_manager(limit: usize) -> SubscriptionManager {
+        let registry = create_test_registry("t1");
+        registry.add_topic(
+            "t2",
+            registry
+                .get_topic("t1", "http://example.org/topic/encounter-start")
+                .expect("test topic"),
+        );
+        SubscriptionManager::new(registry, vec!["rest-hook".to_string()])
+            .with_max_subscriptions_per_tenant(limit)
+    }
+
+    fn register_default(
+        manager: &SubscriptionManager,
+        tenant_id: &str,
+        subscription_id: &str,
+    ) -> Result<ActiveSubscription, SubscriptionError> {
+        manager.register(
+            tenant_id,
+            subscription_id,
+            &default_subscription_json(),
+            FhirVersion::default(),
+        )
+    }
+
+    #[test]
+    fn a_tenant_cannot_register_more_subscriptions_than_the_limit() {
+        let manager = limited_manager(2);
+        register_default(&manager, "t1", "a").expect("first");
+        register_default(&manager, "t1", "b").expect("second");
+
+        let refused = register_default(&manager, "t1", "c").unwrap_err();
+        assert!(
+            matches!(refused, SubscriptionError::TenantLimitReached { limit: 2 }),
+            "{refused}"
+        );
+        let message = refused.to_string();
+        assert!(message.contains("maximum of 2"), "{message}");
+        assert!(
+            message.contains("HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT"),
+            "{message}"
+        );
+        assert!(manager.get_subscription("t1", "c").is_none());
+        assert_eq!(manager.tenant_subscription_count("t1"), 2);
+        assert_eq!(manager.all_subscriptions().len(), 2);
+    }
+
+    #[test]
+    fn the_subscription_limit_is_counted_per_tenant() {
+        let manager = limited_manager(1);
+        register_default(&manager, "t1", "a").expect("t1");
+        register_default(&manager, "t2", "a").expect("t2 has its own count");
+        assert!(register_default(&manager, "t1", "b").is_err());
+        assert!(register_default(&manager, "t2", "b").is_err());
+        assert_eq!(manager.tenant_subscription_count("t1"), 1);
+        assert_eq!(manager.tenant_subscription_count("t2"), 1);
+        assert_eq!(manager.tenant_subscription_count("t3"), 0);
+    }
+
+    #[test]
+    fn re_registering_at_the_limit_keeps_the_slot() {
+        let manager = limited_manager(2);
+        register_default(&manager, "t1", "a").expect("first");
+        register_default(&manager, "t1", "b").expect("second");
+
+        for _ in 0..3 {
+            manager
+                .register(
+                    "t1",
+                    "a",
+                    &subscription_with_status("off"),
+                    FhirVersion::default(),
+                )
+                .expect("an update of a registered subscription always fits");
+        }
+        assert_eq!(manager.tenant_subscription_count("t1"), 2);
+        assert!(register_default(&manager, "t1", "c").is_err());
+    }
+
+    #[test]
+    fn deregistering_frees_the_slot() {
+        let manager = limited_manager(1);
+        register_default(&manager, "t1", "a").expect("first");
+        assert!(register_default(&manager, "t1", "b").is_err());
+
+        assert!(manager.deregister("t1", "a"));
+        assert_eq!(manager.tenant_subscription_count("t1"), 0);
+        assert!(!manager.deregister("t1", "a"));
+        assert_eq!(manager.tenant_subscription_count("t1"), 0);
+
+        register_default(&manager, "t1", "b").expect("the freed slot is reusable");
+        assert_eq!(manager.tenant_subscription_count("t1"), 1);
+    }
+
+    #[test]
+    fn a_refused_registration_takes_no_slot() {
+        let manager = limited_manager(1);
+        let unsupported =
+            SubscriptionManager::new(create_test_registry("t1"), vec!["websocket".to_string()])
+                .with_max_subscriptions_per_tenant(1);
+        assert!(register_default(&unsupported, "t1", "bad").is_err());
+        assert_eq!(unsupported.tenant_subscription_count("t1"), 0);
+
+        assert!(register_default(&manager, "unknown-tenant", "bad").is_err());
+        assert_eq!(manager.tenant_subscription_count("unknown-tenant"), 0);
+        register_default(&manager, "t1", "a").expect("the slot is still free");
+    }
+
+    #[test]
+    fn check_tenant_capacity_matches_what_register_would_do() {
+        let manager = limited_manager(1);
+        manager
+            .check_tenant_capacity("t1", None)
+            .expect("room below the limit");
+        register_default(&manager, "t1", "a").expect("first");
+
+        manager
+            .check_tenant_capacity("t1", Some("a"))
+            .expect("a registered subscription always fits");
+        assert!(matches!(
+            manager.check_tenant_capacity("t1", Some("b")),
+            Err(SubscriptionError::TenantLimitReached { limit: 1 })
+        ));
+        assert!(manager.check_tenant_capacity("t1", None).is_err());
+        manager
+            .check_tenant_capacity("t2", None)
+            .expect("another tenant has its own count");
+    }
+
+    #[test]
+    fn concurrent_registrations_never_pass_the_limit() {
+        const LIMIT: usize = 5;
+        let manager = Arc::new(limited_manager(LIMIT));
+        let handles: Vec<_> = (0..32)
+            .map(|index| {
+                let manager = Arc::clone(&manager);
+                std::thread::spawn(move || {
+                    register_default(&manager, "t1", &format!("sub-{index}")).is_ok()
+                })
+            })
+            .collect();
+        let accepted = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("registration thread"))
+            .filter(|accepted| *accepted)
+            .count();
+        assert_eq!(accepted, LIMIT);
+        assert_eq!(manager.tenant_subscription_count("t1"), LIMIT);
+        assert_eq!(manager.all_subscriptions().len(), LIMIT);
+    }
+
+    mod activation_handshake {
+        use super::*;
+
+        fn with_status(mut resource: serde_json::Value, status: &str) -> serde_json::Value {
+            resource["status"] = json!(status);
+            resource
+        }
+
+        fn require(
+            incoming: &mut serde_json::Value,
+            previous: Option<&serde_json::Value>,
+            version: FhirVersion,
+        ) -> bool {
+            require_activation_handshake(incoming, previous, version, version)
+        }
+
+        #[test]
+        fn a_client_written_active_with_nothing_stored_is_requested() {
+            let mut incoming = with_status(default_subscription_json(), "active");
+            assert!(require(&mut incoming, None, FhirVersion::default()));
+            assert_eq!(incoming["status"], "requested");
+        }
+
+        #[test]
+        fn other_statuses_are_stored_as_written() {
+            let previous = with_status(default_subscription_json(), "active");
+            for status in ["requested", "error", "off", "entered-in-error"] {
+                let mut incoming = with_status(default_subscription_json(), status);
+                assert!(!require(&mut incoming, None, FhirVersion::default()));
+                assert!(!require(
+                    &mut incoming,
+                    Some(&previous),
+                    FhirVersion::default()
+                ));
+                assert_eq!(incoming["status"], status);
+            }
+        }
+
+        #[test]
+        fn an_active_subscription_whose_channel_is_unchanged_stays_active() {
+            let previous = with_status(default_subscription_json(), "active");
+            let mut incoming = previous.clone();
+            incoming["reason"] = json!("renamed");
+            assert!(!require(
+                &mut incoming,
+                Some(&previous),
+                FhirVersion::default()
+            ));
+            assert_eq!(incoming["status"], "active");
+        }
+
+        #[test]
+        fn a_subscription_that_is_not_active_yet_is_requested() {
+            for status in ["requested", "error", "off"] {
+                let previous = with_status(default_subscription_json(), status);
+                let mut incoming = with_status(default_subscription_json(), "active");
+                assert!(
+                    require(&mut incoming, Some(&previous), FhirVersion::default()),
+                    "{status}"
+                );
+                assert_eq!(incoming["status"], "requested");
+            }
+        }
+
+        #[cfg(feature = "R4")]
+        #[test]
+        fn a_backport_channel_change_is_requested() {
+            let previous = with_status(r4_subscription_json(), "active");
+            let changes: [fn(&mut serde_json::Value); 5] = [
+                |r| r["channel"]["endpoint"] = json!("https://other.example/hook"),
+                |r| r["channel"]["type"] = json!("message"),
+                |r| r["channel"]["header"] = json!(["Authorization: Bearer other"]),
+                |r| r["channel"]["payload"] = json!("application/fhir+xml"),
+                |r| r["extension"][1]["valueCode"] = json!("full-resource"),
+            ];
+            for change in changes {
+                let mut incoming = previous.clone();
+                change(&mut incoming);
+                assert!(require(&mut incoming, Some(&previous), FhirVersion::R4));
+                assert_eq!(incoming["status"], "requested", "{incoming}");
+            }
+
+            let mut unchanged = previous.clone();
+            unchanged["extension"][2]["valueUnsignedInt"] = json!(120);
+            assert!(!require(&mut unchanged, Some(&previous), FhirVersion::R4));
+        }
+
+        #[cfg(any(feature = "R4B", feature = "R5", feature = "R6"))]
+        #[test]
+        fn a_native_channel_change_is_requested() {
+            let previous = json!({
+                "resourceType": "Subscription", "id": "sub-1", "status": "active",
+                "topic": "http://example.org/topic/encounter-start",
+                "channelType": {
+                    "system": "http://terminology.hl7.org/CodeSystem/subscription-channel-type",
+                    "code": "rest-hook"
+                },
+                "endpoint": "https://example.com/webhook",
+                "contentType": "application/fhir+json", "content": "id-only",
+                "heartbeatPeriod": 60,
+                "parameter": [
+                    {"name": "Authorization", "value": "Bearer a"},
+                    {"name": "X-Trace", "value": "1"}
+                ]
+            });
+            let version = non_r4_test_version();
+            let changes: [fn(&mut serde_json::Value); 5] = [
+                |r| r["endpoint"] = json!("https://other.example/hook"),
+                |r| r["channelType"]["code"] = json!("message"),
+                |r| r["parameter"][0]["value"] = json!("Bearer b"),
+                |r| r["contentType"] = json!("application/fhir+xml"),
+                |r| r["content"] = json!("full-resource"),
+            ];
+            for change in changes {
+                let mut incoming = previous.clone();
+                change(&mut incoming);
+                assert!(require(&mut incoming, Some(&previous), version));
+                assert_eq!(incoming["status"], "requested", "{incoming}");
+            }
+
+            let mut unchanged = previous.clone();
+            unchanged["heartbeatPeriod"] = json!(120);
+            unchanged["parameter"] = json!([
+                {"name": "X-Trace", "value": "1"},
+                {"name": "Authorization", "value": "Bearer a"}
+            ]);
+            assert!(!require(&mut unchanged, Some(&previous), version));
+            assert_eq!(unchanged["status"], "active");
+        }
+
+        /// A backport-shaped document written under a native version reads no
+        /// channel under that version, but rehydration reads it as R4.
+        #[cfg(all(feature = "R4", any(feature = "R4B", feature = "R5", feature = "R6")))]
+        #[test]
+        fn the_channel_is_compared_as_rehydration_reads_it() {
+            let previous = with_status(r4_subscription_json(), "active");
+            let mut incoming = previous.clone();
+            incoming["channel"]["endpoint"] = json!("https://other.example/hook");
+            assert!(require_activation_handshake(
+                &mut incoming,
+                Some(&previous),
+                non_r4_test_version(),
+                FhirVersion::R4,
+            ));
+            assert_eq!(incoming["status"], "requested");
+        }
     }
 }

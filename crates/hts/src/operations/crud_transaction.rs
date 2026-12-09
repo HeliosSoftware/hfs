@@ -48,6 +48,12 @@ pub(super) trait CrudTransaction: Transaction {
         kind: ResourceKind,
         id: &str,
     ) -> Result<Option<Value>, HtsError>;
+    /// The `authority_rank` of the normalized row with this public id.
+    async fn authority_rank(
+        &mut self,
+        kind: ResourceKind,
+        id: &str,
+    ) -> Result<Option<i32>, HtsError>;
     async fn normalize(
         &mut self,
         kind: ResourceKind,
@@ -163,6 +169,21 @@ impl CrudTransaction for SqliteTransaction {
         .map_err(storage_error)?
     }
 
+    async fn authority_rank(
+        &mut self,
+        kind: ResourceKind,
+        id: &str,
+    ) -> Result<Option<i32>, HtsError> {
+        let id = id.to_owned();
+        self.run_on_connection(move |conn| {
+            Ok(crate::backends::sqlite::resource_identity::authority_rank(
+                conn, kind, &id,
+            ))
+        })
+        .await
+        .map_err(storage_error)?
+    }
+
     async fn normalize(
         &mut self,
         kind: ResourceKind,
@@ -250,6 +271,15 @@ impl CrudTransaction for PostgresTransaction {
             return Ok(None);
         }
         crate::backends::postgres::resource_identity::read(client, kind, id).await
+    }
+
+    async fn authority_rank(
+        &mut self,
+        kind: ResourceKind,
+        id: &str,
+    ) -> Result<Option<i32>, HtsError> {
+        let client = self.transaction_client().await.map_err(storage_error)?;
+        crate::backends::postgres::resource_identity::authority_rank(client, kind, id).await
     }
 
     async fn normalize(

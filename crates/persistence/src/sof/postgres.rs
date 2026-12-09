@@ -38,6 +38,7 @@ use crate::core::sof_runner::{
 use crate::tenant::TenantContext;
 
 use super::decode::{ColumnDecode, decode_text};
+use super::emit::repeat_limit_refusal;
 
 use super::compiler::SqlDialect;
 use super::runtime::{RuntimeParam, prepare_sql_export_page, prepare_sql_run};
@@ -478,11 +479,18 @@ async fn begin_with_statement_timeout(
 /// Classifies a driver error from a view statement under `context`: a
 /// statement PostgreSQL cancelled at its time limit (SQLSTATE `57014`, the
 /// view's budget or the session `statement_timeout`) is a
-/// [`SofError::Timeout`]; anything else is a [`SofError::Backend`]. `text` is
-/// the error as the caller renders it.
+/// [`SofError::Timeout`]; a `repeat` traversal the statement refused at a
+/// limit is the [`SofError::InvalidViewDefinition`] the in-process engine
+/// gives; anything else is a [`SofError::Backend`]. `text` is the error as
+/// the caller renders it.
 fn pg_statement_error(context: &str, e: &tokio_postgres::Error, text: String) -> SofError {
     if e.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) {
         SofError::Timeout(text)
+    } else if let Some(refusal) = e
+        .as_db_error()
+        .and_then(|db| repeat_limit_refusal(db.message()))
+    {
+        refusal
     } else {
         SofError::Backend(format!("{context}: {text}"))
     }

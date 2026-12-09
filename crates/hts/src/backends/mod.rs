@@ -19,6 +19,9 @@ pub(crate) mod closure;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod hierarchy;
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod request_scope;
+
 pub(crate) mod resource_identity;
 
 #[cfg(feature = "sqlite")]
@@ -32,6 +35,79 @@ pub mod postgres;
 
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresTerminologyBackend;
+
+/// Stored CodeSystem, ValueSet and ConceptMap rows that no import has ranked.
+///
+/// A row keeps `authority_rank = NULL` when it was written before the column
+/// existed and nothing has imported it since. The import check reads NULL as
+/// [`AUTHORITY_UNKNOWN`](crate::import::bundle_parser::AUTHORITY_UNKNOWN), so
+/// an unattributed import of the same canonical URL can replace such a row
+/// even when the package that supplied it owns that URL. Importing the owning
+/// package again ranks the row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnrankedContent {
+    /// Unranked `code_systems` rows.
+    pub code_systems: i64,
+    /// Unranked `value_sets` rows.
+    pub value_sets: i64,
+    /// Unranked `concept_maps` rows.
+    pub concept_maps: i64,
+    /// Up to [`UnrankedContent::SAMPLE_LIMIT`] distinct canonical URLs of
+    /// unranked rows, in ascending order.
+    pub sample_urls: Vec<String>,
+}
+
+impl UnrankedContent {
+    /// Most canonical URLs reported in [`UnrankedContent::sample_urls`].
+    pub const SAMPLE_LIMIT: usize = 20;
+
+    /// Number of unranked rows across the three resource tables.
+    pub fn total(&self) -> i64 {
+        self.code_systems + self.value_sets + self.concept_maps
+    }
+
+    /// Whether every stored row has a rank.
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+
+    /// Log a warning that names the unranked content and how to rank it.
+    /// Returns whether a warning was logged; nothing is logged when every row
+    /// is ranked.
+    pub fn warn_if_any(&self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        tracing::warn!(
+            code_systems = self.code_systems,
+            value_sets = self.value_sets,
+            concept_maps = self.concept_maps,
+            sample_urls = ?self.sample_urls,
+            "Terminology content stored before import ownership was recorded has no \
+             authority rank, so an unattributed import of the same canonical URL can \
+             replace it. Import the package or bundle that supplied it again \
+             (`hts import <file>`) to rank it"
+        );
+        true
+    }
+}
+
+/// Counts the unranked rows of each resource table, in the column order
+/// `code_systems`, `value_sets`, `concept_maps`. Valid on both backends.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const UNRANKED_COUNTS_SQL: &str = "SELECT \
+     (SELECT COUNT(*) FROM code_systems WHERE authority_rank IS NULL), \
+     (SELECT COUNT(*) FROM value_sets WHERE authority_rank IS NULL), \
+     (SELECT COUNT(*) FROM concept_maps WHERE authority_rank IS NULL)";
+
+/// Selects the distinct canonical URLs of unranked rows in ascending order,
+/// at most [`UnrankedContent::SAMPLE_LIMIT`]. Valid on both backends.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) const UNRANKED_SAMPLE_SQL: &str = "SELECT url FROM ( \
+     SELECT url FROM code_systems WHERE authority_rank IS NULL \
+     UNION SELECT url FROM value_sets WHERE authority_rank IS NULL \
+     UNION SELECT url FROM concept_maps WHERE authority_rank IS NULL \
+     ) AS unranked ORDER BY url LIMIT 20";
 
 /// Largest key, in bytes, a backend response cache stores.
 ///
@@ -194,6 +270,26 @@ fn build_vs_precedence_order_by(alias: &str) -> String {
 static VS_ORDER_BY_VALUE_SETS: LazyLock<String> =
     LazyLock::new(|| build_vs_precedence_order_by("value_sets"));
 
+/// Keep only the `$translate` rows that come from the ConceptMaps of the
+/// strongest authority rank among them (#3225).
+///
+/// Applied when the request names no `url`: when an owner-ranked map matches,
+/// the rows of weaker maps are dropped, so an unattributed import cannot add
+/// targets beside the owner's mapping. When every matching map has the same
+/// rank, all rows are kept. A map stored before `concept_maps.authority_rank`
+/// existed (NULL) reads as
+/// [`AUTHORITY_UNKNOWN`](crate::import::bundle_parser::AUTHORITY_UNKNOWN), as
+/// in [`claims_id`](crate::import::bundle_parser::claims_id).
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn retain_strongest_rank<T>(rows: &mut Vec<T>, rank_of: impl Fn(&T) -> Option<i32>) {
+    use crate::import::bundle_parser::AUTHORITY_UNKNOWN;
+
+    let rank = |row: &T| rank_of(row).unwrap_or(AUTHORITY_UNKNOWN);
+    if let Some(best) = rows.iter().map(rank).min() {
+        rows.retain(|row| rank(row) == best);
+    }
+}
+
 /// True when `ver` is the sentinel `current` (case-insensitive).
 ///
 /// IG Publisher, VSAC stubs, and CQL-generated Library `dataRequirement` entries
@@ -208,6 +304,24 @@ pub(super) fn code_system_version_is_current(ver: &str) -> bool {
 #[cfg(test)]
 mod precedence_tests {
     use super::*;
+
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[test]
+    fn retain_strongest_rank_keeps_the_strongest_rank_present() {
+        let ranked = |rows: &[(&'static str, Option<i32>)]| {
+            let mut rows = rows.to_vec();
+            retain_strongest_rank(&mut rows, |(_, rank)| *rank);
+            rows.into_iter().map(|(code, _)| code).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ranked(&[("x", Some(0)), ("evil", Some(1)), ("y", Some(0))]),
+            ["x", "y"]
+        );
+        assert_eq!(ranked(&[("a", Some(1)), ("b", Some(1))]), ["a", "b"]);
+        assert_eq!(ranked(&[("legacy", None), ("x", Some(0))]), ["x"]);
+        assert_eq!(ranked(&[("legacy", None), ("b", Some(1))]), ["legacy", "b"]);
+        assert!(ranked(&[]).is_empty());
+    }
 
     // Locks the exact ORDER BY text. The precedence order is the single arbiter
     // of which same-canonical-URL row wins (content > has-concepts > authority >

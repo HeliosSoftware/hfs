@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 
 use helios_fhir::FhirVersion;
 
-use super::tls::{self, PostgresSslMode, PostgresTlsSettings};
+use super::tls::{self, PostgresChannelBinding, PostgresSslMode, PostgresTlsSettings};
 use crate::core::{Backend, BackendCapability, BackendKind};
 use crate::error::{BackendError, StorageResult};
 use crate::search::{
@@ -217,6 +217,10 @@ pub struct PostgresConfig {
     #[serde(default)]
     pub ssl_key: Option<PathBuf>,
 
+    /// SCRAM channel binding (`channel_binding`). See [`tls`] for the modes.
+    #[serde(default)]
+    pub channel_binding: PostgresChannelBinding,
+
     /// Maximum number of connections in the pool.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
@@ -328,6 +332,10 @@ const SSL_ROOT_CERT_ENV: &str = "HFS_PG_SSL_ROOT_CERT";
 const SSL_CERT_ENV: &str = "HFS_PG_SSL_CERT";
 /// `HFS_PG_SSL_KEY`: `sslkey` when the URL does not set one.
 const SSL_KEY_ENV: &str = "HFS_PG_SSL_KEY";
+/// `HFS_PG_CHANNEL_BINDING`: the minimum `channel_binding` for every
+/// PostgreSQL connection HFS opens. It raises a weaker `channel_binding` on a
+/// connection URL and never lowers a stronger one.
+const CHANNEL_BINDING_ENV: &str = "HFS_PG_CHANNEL_BINDING";
 
 /// The source label of `HFS_DATABASE_URL` in configuration errors.
 const DATABASE_URL_ENV: &str = "HFS_DATABASE_URL";
@@ -372,6 +380,44 @@ fn resolve_ssl_mode(
         (Some((url_mode, _)), None) => url_mode,
         (None, Some(env_mode)) => env_mode,
         (None, None) => PostgresSslMode::default(),
+    })
+}
+
+/// The effective `channel_binding` from a URL's `channel_binding` (with the
+/// URL's source name) and the raw `HFS_PG_CHANNEL_BINDING` value.
+///
+/// Like `HFS_PG_SSL_MODE`, the variable is a minimum: the stronger of the two
+/// wins, and a weaker variable is ignored with a warning. An unknown variable
+/// value is an error. With neither set, the mode is `prefer`.
+fn resolve_channel_binding(
+    url: Option<(PostgresChannelBinding, &str)>,
+    env_value: Option<&str>,
+) -> StorageResult<PostgresChannelBinding> {
+    let env_mode = env_value
+        .map(|value| {
+            PostgresChannelBinding::parse(value).ok_or_else(|| {
+                config_error(tls::unknown_channel_binding_message(
+                    CHANNEL_BINDING_ENV,
+                    value,
+                ))
+            })
+        })
+        .transpose()?;
+    Ok(match (url, env_mode) {
+        (Some((url_mode, source)), Some(env_mode)) => {
+            if env_mode < url_mode {
+                tracing::warn!(
+                    "{CHANNEL_BINDING_ENV}={} is weaker than channel_binding={} on {source} and \
+                     is ignored for that connection: {CHANNEL_BINDING_ENV} sets a minimum",
+                    env_mode.as_str(),
+                    url_mode.as_str()
+                );
+            }
+            url_mode.max(env_mode)
+        }
+        (Some((url_mode, _)), None) => url_mode,
+        (None, Some(env_mode)) => env_mode,
+        (None, None) => PostgresChannelBinding::default(),
     })
 }
 
@@ -586,6 +632,7 @@ impl Debug for PostgresConfig {
             ssl_root_cert,
             ssl_cert,
             ssl_key,
+            channel_binding,
             max_connections,
             limit_pool_to_server,
             connect_timeout_secs,
@@ -607,6 +654,7 @@ impl Debug for PostgresConfig {
             .field("ssl_root_cert", ssl_root_cert)
             .field("ssl_cert", ssl_cert)
             .field("ssl_key", ssl_key)
+            .field("channel_binding", channel_binding)
             .field("max_connections", max_connections)
             .field("limit_pool_to_server", limit_pool_to_server)
             .field("connect_timeout_secs", connect_timeout_secs)
@@ -636,6 +684,7 @@ impl Default for PostgresConfig {
             ssl_root_cert: None,
             ssl_cert: None,
             ssl_key: None,
+            channel_binding: PostgresChannelBinding::default(),
             max_connections: default_max_connections(),
             limit_pool_to_server: false,
             connect_timeout_secs: default_connect_timeout_secs(),
@@ -701,8 +750,9 @@ impl PostgresConfig {
 
     /// Sets the TLS fields from a URL's parameters (`url`, with the URL's
     /// source name) and the `HFS_PG_SSL_*` variables: `HFS_PG_SSL_MODE` is a
-    /// minimum (see [`resolve_ssl_mode`]); the certificate paths on the URL win
-    /// over the variables.
+    /// minimum (see [`resolve_ssl_mode`]), as is `HFS_PG_CHANNEL_BINDING` (see
+    /// [`resolve_channel_binding`]); the certificate paths on the URL win over
+    /// the variables.
     fn apply_tls(&mut self, url: Option<(&tls::UrlTlsParams, &str)>) -> StorageResult<()> {
         let env_mode = std::env::var(SSL_MODE_ENV).ok();
         self.ssl_mode = resolve_ssl_mode(
@@ -719,6 +769,11 @@ impl PostgresConfig {
         self.ssl_key = params
             .and_then(|p| p.key.clone())
             .or_else(|| env_path(SSL_KEY_ENV).map(PathBuf::from));
+        let env_channel_binding = std::env::var(CHANNEL_BINDING_ENV).ok();
+        self.channel_binding = resolve_channel_binding(
+            url.and_then(|(params, source)| params.channel_binding.map(|mode| (mode, source))),
+            env_channel_binding.as_deref(),
+        )?;
         Ok(())
     }
 
@@ -729,6 +784,7 @@ impl PostgresConfig {
             root_cert: self.ssl_root_cert.clone(),
             cert: self.ssl_cert.clone(),
             key: self.ssl_key.clone(),
+            channel_binding: self.channel_binding,
         }
     }
 
@@ -844,7 +900,9 @@ impl PostgresBackend {
                 // error kind ("db error", "error performing TLS handshake"), and
                 // the reason (pg_hba rejection, certificate not trusted, ...)
                 // is in `source()`.
-                message: error_chain(&e),
+                message: config
+                    .tls_settings()
+                    .explain_connection_error(error_chain(&e)),
             })
         })?;
 
@@ -1061,7 +1119,8 @@ impl PostgresBackend {
         // The driver knows disable / prefer / require; the certificate checks of
         // the verify modes live in the connector (#2746).
         cfg.ssl_mode = Some(config.ssl_mode.driver_mode());
-        let tls = config.tls_settings().connector().map_err(|message| {
+        let tls_settings = config.tls_settings();
+        let tls = tls_settings.connector().map_err(|message| {
             config_error(format!(
                 "TLS for {}:{} (sslmode={}): {message}",
                 config.host,
@@ -1100,8 +1159,9 @@ impl PostgresBackend {
         let (cfg, tls) = Self::connection_config(config)?;
         let connect_timeout = Duration::from_secs(config.connect_timeout_secs);
 
-        let pool = cfg
-            .builder(tls)
+        let pool = config
+            .tls_settings()
+            .pool_builder(&cfg, tls)
             .map_err(|e| {
                 crate::error::StorageError::Backend(BackendError::Internal {
                     backend_name: "postgres".to_string(),
@@ -1130,10 +1190,7 @@ impl PostgresBackend {
             .runtime(Runtime::Tokio1)
             .build()
             .map_err(|e| {
-                crate::error::StorageError::Backend(BackendError::ConnectionFailed {
-                    backend_name: "postgres".to_string(),
-                    message: e.to_string(),
-                })
+                crate::error::StorageError::Backend(crate::error::connection_failed("postgres", &e))
             })?;
 
         Ok(pool)
@@ -2006,10 +2063,7 @@ impl Backend for PostgresBackend {
         client
             .query_one("SELECT 1", &[])
             .await
-            .map_err(|e| BackendError::Unavailable {
-                backend_name: "postgres".to_string(),
-                message: format!("Health check failed: {}", e),
-            })?;
+            .map_err(|e| crate::error::health_check_unavailable("postgres", &e))?;
         Ok(())
     }
 
@@ -2418,6 +2472,104 @@ mod tests {
         let tls = cfg.tls_settings();
         assert_eq!(tls.mode, PostgresSslMode::VerifyFull);
         assert_eq!(tls.root_cert.as_deref(), Some("/etc/pg/ca.pem"));
+    }
+
+    #[test]
+    fn reads_channel_binding_from_the_query_string() {
+        let cfg = PostgresBackend::parse_connection_string(
+            "postgres://u:p@h/db?sslmode=require&channel_binding=require",
+        )
+        .unwrap();
+        assert_eq!(cfg.dbname, "db");
+        assert_eq!(cfg.ssl_mode, PostgresSslMode::Require);
+        assert_eq!(cfg.channel_binding, PostgresChannelBinding::Require);
+        assert_eq!(
+            cfg.tls_settings().channel_binding,
+            PostgresChannelBinding::Require
+        );
+        assert!(format!("{cfg:?}").contains("channel_binding: Require"));
+    }
+
+    #[test]
+    fn refuses_an_unknown_channel_binding_naming_the_variable() {
+        let Err(err) = PostgresBackend::parse_connection_string_from(
+            "postgres://u:p@h/db?channel_binding=required",
+            "HFS_AUDIT_DATABASE_URL",
+        ) else {
+            panic!("an unknown channel_binding is refused, not ignored");
+        };
+        let text = err.to_string();
+        assert!(
+            text.starts_with("invalid postgres configuration: HFS_AUDIT_DATABASE_URL: "),
+            "{text}"
+        );
+        assert!(text.contains("channel_binding \"required\""), "{text}");
+        assert!(text.contains("disable, prefer, require"), "{text}");
+    }
+
+    #[test]
+    fn the_variable_is_a_minimum_for_the_url_channel_binding() {
+        let url = |mode| Some((mode, "HFS_AUDIT_DATABASE_URL"));
+        assert_eq!(
+            resolve_channel_binding(url(PostgresChannelBinding::Prefer), Some("require")).unwrap(),
+            PostgresChannelBinding::Require
+        );
+        assert_eq!(
+            resolve_channel_binding(url(PostgresChannelBinding::Require), Some("disable")).unwrap(),
+            PostgresChannelBinding::Require
+        );
+        assert_eq!(
+            resolve_channel_binding(url(PostgresChannelBinding::Disable), None).unwrap(),
+            PostgresChannelBinding::Disable
+        );
+        assert_eq!(
+            resolve_channel_binding(None, Some("Require")).unwrap(),
+            PostgresChannelBinding::Require
+        );
+        assert_eq!(
+            resolve_channel_binding(None, None).unwrap(),
+            PostgresChannelBinding::Prefer
+        );
+        for bad in ["required", ""] {
+            let err = resolve_channel_binding(url(PostgresChannelBinding::Require), Some(bad))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("HFS_PG_CHANNEL_BINDING: channel_binding"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_binding_require_with_sslmode_disable_is_a_configuration_error() {
+        let cfg = PostgresConfig {
+            ssl_mode: PostgresSslMode::Disable,
+            channel_binding: PostgresChannelBinding::Require,
+            ..Default::default()
+        };
+        let Err(err) = PostgresBackend::create_pool(&cfg) else {
+            panic!("channel_binding=require without TLS is refused at startup");
+        };
+        let text = err.to_string();
+        assert!(
+            text.starts_with("invalid postgres configuration: TLS for "),
+            "{text}"
+        );
+        assert!(text.contains("channel_binding=require needs TLS"), "{text}");
+
+        for channel_binding in PostgresChannelBinding::ALL {
+            let cfg = PostgresConfig {
+                ssl_mode: PostgresSslMode::Require,
+                channel_binding,
+                ..Default::default()
+            };
+            assert!(
+                PostgresBackend::create_pool(&cfg).is_ok(),
+                "{}",
+                channel_binding.as_str()
+            );
+        }
     }
 
     #[test]

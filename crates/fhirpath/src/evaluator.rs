@@ -1068,6 +1068,18 @@ pub fn evaluate(
     context: &EvaluationContext,
     current_item: Option<&EvaluationResult>,
 ) -> Result<EvaluationResult, EvaluationError> {
+    let _step = crate::work_budget::enter()?;
+    let result = evaluate_unbudgeted(expr, context, current_item)?;
+    crate::work_budget::charge_result(&result)?;
+    Ok(result)
+}
+
+/// [`evaluate`] without the work budget's accounting.
+fn evaluate_unbudgeted(
+    expr: &Expression,
+    context: &EvaluationContext,
+    current_item: Option<&EvaluationResult>,
+) -> Result<EvaluationResult, EvaluationError> {
     // FHIRPath Spec Section 3: Path Selection
     // "When resolving an identifier that is also the root of a FHIRPath expression,
     // it is resolved as a type name first, and if it resolves to a type, it must
@@ -1714,6 +1726,18 @@ fn is_fhir_primitive_without_value(result: &EvaluationResult) -> bool {
 }
 
 fn evaluate_with_context(
+    expr: &Expression,
+    context: EvaluationContext,
+    current_item: Option<&EvaluationResult>,
+) -> Result<(EvaluationResult, EvaluationContext), EvaluationError> {
+    crate::work_budget::charge(1)?;
+    let (result, context) = evaluate_with_context_unbudgeted(expr, context, current_item)?;
+    crate::work_budget::charge_result(&result)?;
+    Ok((result, context))
+}
+
+/// [`evaluate_with_context`] without the work budget's accounting.
+fn evaluate_with_context_unbudgeted(
     expr: &Expression,
     context: EvaluationContext,
     current_item: Option<&EvaluationResult>,
@@ -2495,10 +2519,21 @@ fn evaluate_invocation(
                 | EvaluationResult::OutOfRangeDecimal(_, _, _)
                 | EvaluationResult::Date(_, _, _)
                 | EvaluationResult::DateTime(_, _, _)
-                | EvaluationResult::Time(_, _, _)
-                | EvaluationResult::Quantity(_, _, _, _) => {
-                    primitive_member_access(invocation_base, name)
-                }
+                | EvaluationResult::Time(_, _, _) => primitive_member_access(invocation_base, name),
+                // A System.Quantity has a `value` (a Decimal) and a `unit` (a String:
+                // the UCUM code, or the calendar duration keyword), whether it comes
+                // from a literal, an operator or toQuantity().
+                EvaluationResult::Quantity(value, unit, _, _) => match name.as_str() {
+                    "value" => Ok(EvaluationResult::decimal(*value)),
+                    "unit" => Ok(EvaluationResult::string(unit.clone())),
+                    "id" | "extension" => primitive_member_access(invocation_base, name),
+                    // It has nothing else: no `code`, no `system`. The type of the
+                    // value is known, so asking for one is an error and not empty.
+                    _ => Err(EvaluationError::SemanticError(format!(
+                        "Member '{}' not found on System.Quantity, which has a value and a unit.",
+                        name
+                    ))),
+                },
                 // Accessing member on Empty returns Empty
                 EvaluationResult::Empty => Ok(EvaluationResult::Empty), // Wrap in Ok
             }
@@ -4569,9 +4604,15 @@ fn call_function_unchecked(
                             // Check if the unit part is valid (remove quotes if present)
                             let unit_str = unit_part.trim_matches('\'');
                             if is_valid_fhirpath_quantity_unit(unit_str) {
-                                // Convert calendar-based units to UCUM format for consistency
-                                let ucum_unit = convert_to_ucum_unit(unit_str);
-                                EvaluationResult::quantity(decimal_value, ucum_unit)
+                                // A calendar year or month in a string is the UCUM
+                                // year or month ('a', 'mo'). For a week and less the
+                                // keyword is the UCUM unit, so it is kept as written.
+                                let unit = if crate::ucum::is_calendar_year_or_month(unit_str) {
+                                    convert_to_ucum_unit(unit_str)
+                                } else {
+                                    unit_str.to_string()
+                                };
+                                EvaluationResult::quantity(decimal_value, unit)
                             } else {
                                 EvaluationResult::Empty // Invalid unit
                             }
@@ -8045,6 +8086,12 @@ fn apply_additive_unchecked(
         return Ok(EvaluationResult::Empty);
     }
 
+    // A quantity with only unit text does not add to one with a unit code, as
+    // it does not compare with it: the text is not a code.
+    if op != "&" && unit_text_meets_unit_code(left, right) {
+        return Ok(EvaluationResult::Empty);
+    }
+
     // A FHIR Quantity (or Age, Duration, ...) element adds and subtracts as a
     // System.Quantity, as it compares: `Observation.value + 1 'kg'`.
     let as_quantity = |v: &EvaluationResult| match v {
@@ -8823,8 +8870,14 @@ fn compare_inequality(
         }
     }
 
-    // A FHIR Quantity (or Age, Duration, ...) element orders as a System.Quantity,
-    // so a unit-text-only quantity compares with a coded one of the same unit.
+    // A quantity with only unit text does not order against one with a unit
+    // code, as it is not equal to it: the text is not a code.
+    if unit_text_meets_unit_code(left, right) {
+        return Ok(EvaluationResult::Empty);
+    }
+
+    // A FHIR Quantity (or Age, Duration, ...) element orders as a System.Quantity:
+    // by its UCUM code, or by its unit text against another with only unit text.
     let as_quantity = |v: &EvaluationResult| match v {
         EvaluationResult::Object { map, type_info, .. } => {
             fhir_quantity_from_object(map, type_info.as_ref())
@@ -9047,6 +9100,16 @@ pub(crate) fn compare_equality(
     // Quantity's value, compares by magnitude without being expanded (#2716).
     if let Some(result) = crate::out_of_range::compare(&l_cmp, op, &r_cmp) {
         return Ok(result);
+    }
+
+    // Unit text is not a unit code: `10 mg` held as text only is not known to be
+    // `10 'mg'`, so the two are not comparable for `=` and not equivalent.
+    if unit_text_meets_unit_code(&l_cmp, &r_cmp) {
+        match op {
+            "=" => return Ok(EvaluationResult::Empty),
+            "~" => return Ok(EvaluationResult::boolean(false)),
+            _ => {}
+        }
     }
 
     // Helper function for string equivalence normalization
@@ -9997,6 +10060,47 @@ fn fhir_quantity_from_object(
         _ => "1".to_string(),
     };
     Some(EvaluationResult::Quantity(value, unit, None, None))
+}
+
+/// How a quantity operand names its unit.
+#[derive(PartialEq)]
+enum QuantityUnitKind {
+    /// A unit code: a System.Quantity, or a FHIR Quantity with a `code`.
+    Code,
+    /// Display text only: a FHIR Quantity with a `unit` and no `code`.
+    Text,
+}
+
+fn quantity_unit_kind(value: &EvaluationResult) -> Option<QuantityUnitKind> {
+    match value {
+        EvaluationResult::Quantity(..) => Some(QuantityUnitKind::Code),
+        EvaluationResult::Object { map, type_info }
+            if crate::out_of_range::is_fhir_quantity_type(type_info.as_ref()) =>
+        {
+            if matches!(map.get("code"), Some(EvaluationResult::String(..))) {
+                Some(QuantityUnitKind::Code)
+            } else if matches!(map.get("unit"), Some(EvaluationResult::String(..))) {
+                Some(QuantityUnitKind::Text)
+            } else {
+                // Neither a code nor text: the quantity has no unit.
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// True when one operand is a FHIR Quantity with only unit text and the other
+/// is a quantity with a unit code. The text is for display and is not a code
+/// (`mg` as text is not known to be the UCUM `mg`), so the two are not
+/// comparable and do not add. Two quantities with only unit text still compare
+/// by that text.
+fn unit_text_meets_unit_code(left: &EvaluationResult, right: &EvaluationResult) -> bool {
+    matches!(
+        (quantity_unit_kind(left), quantity_unit_kind(right)),
+        (Some(QuantityUnitKind::Text), Some(QuantityUnitKind::Code))
+            | (Some(QuantityUnitKind::Code), Some(QuantityUnitKind::Text))
+    )
 }
 
 #[cfg(test)]

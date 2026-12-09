@@ -1899,7 +1899,13 @@ fn test_function_conversion_to_quantity() {
     );
     assert_eq!(
         eval("'100 days'.toQuantity()", &context).unwrap(),
-        EvaluationResult::quantity(rust_decimal::Decimal::from(100), "d".to_string()) // Expect Quantity with UCUM unit 'd' for days
+        // For a week and less the calendar keyword is the UCUM unit, and it is kept
+        // as written (upstream testSystemQuantity22); it still equals `100 'd'`.
+        EvaluationResult::quantity(rust_decimal::Decimal::from(100), "days".to_string())
+    );
+    assert_eq!(
+        eval("'100 days'.toQuantity() = 100 'd'", &context).unwrap(),
+        EvaluationResult::boolean(true)
     );
     assert_eq!(
         eval("'invalid'.toQuantity()", &context).unwrap(), // Add unwrap

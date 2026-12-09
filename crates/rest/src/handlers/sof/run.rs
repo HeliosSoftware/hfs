@@ -219,8 +219,10 @@ where
     // the same Search grant a plain search on it would. Inline `resource`
     // data is transformed instead of server data and reads nothing. A
     // Library subject is checked once its dependency graph is resolved, in
-    // `run_library_subject`.
+    // `run_library_subject`. A `patient` or `group` filter reads Patient and
+    // Group as well (#3482).
     if subject.kind == SubjectKind::ViewDefinition && body_params.inline_resources.is_empty() {
+        let (patient, group) = effective_patient_group(&query_params, &body_params);
         super::authz::authorize_reads(
             &state,
             tenant.context(),
@@ -228,7 +230,13 @@ where
             "$sql-run",
             super::authz::AuditedSubject::from(&subject),
             &[],
-            super::authz::view_resource_type(&subject.resource),
+            super::authz::view_resource_type(&subject.resource)
+                .into_iter()
+                .chain(
+                    super::authz::compartment_filter_types(&patient, &group)
+                        .iter()
+                        .copied(),
+                ),
         )
         .await?;
     }
@@ -270,6 +278,7 @@ where
     match subject.kind {
         SubjectKind::ViewDefinition => {
             let params = merge_params(query_params, &body_params);
+            let reader_idle_limit = std::time::Duration::from_secs(state.config().request_timeout);
             execute_view(
                 state,
                 params,
@@ -278,8 +287,10 @@ where
                 subject.resource,
                 &headers,
                 requested_version,
+                principal.as_ref(),
             )
             .await
+            .map(|response| end_stalled_stream(response, reader_idle_limit))
         }
         SubjectKind::SqlQuery | SubjectKind::SqlView => {
             let library_query = SqlQueryRunQuery {
@@ -296,6 +307,7 @@ where
                     &merge_params(query_params, &body_params),
                     &body_params,
                     requested_version,
+                    principal.as_ref(),
                 )?
             };
             run_library_subject(
@@ -394,6 +406,10 @@ fn merge_params(query: RunQueryParams, body: &ExtractedRunParams) -> RunQueryPar
 /// so this handler does not require any storage backend when the caller
 /// supplies resources inline. Persistent requests are dispatched to the
 /// backend's in-DB SOF runner.
+///
+/// `principal` bounds what a persistent run reads through FHIRPath
+/// `resolve()` ([`super::authz::resolve_grant`]).
+#[allow(clippy::too_many_arguments)]
 async fn execute_view<S>(
     state: AppState<S>,
     params: RunQueryParams,
@@ -402,6 +418,7 @@ async fn execute_view<S>(
     view_json: Value,
     headers: &HeaderMap,
     requested_version: Option<FhirVersion>,
+    principal: Option<&Principal>,
 ) -> Result<Response, RestError>
 where
     S: SearchProvider + Send + Sync + 'static,
@@ -495,7 +512,7 @@ where
         })?
         .clone();
     let effective_tenant = tenant.context().clone();
-    let filters = build_filters(&params, &body_params, requested_version)?;
+    let filters = build_filters(&params, &body_params, requested_version, principal)?;
 
     debug!(
         runner = runner.runner_name(),
@@ -1347,6 +1364,7 @@ fn channel_body_response(
 
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
+    response.extensions_mut().insert(RowStreamBody);
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -1354,6 +1372,79 @@ fn channel_body_response(
         response.headers_mut().insert("x-hfs-runner", v);
     }
     response
+}
+
+/// Response extension set by [`channel_body_response`]: the body is fed by a
+/// row stream that may hold a storage connection while it is being read.
+#[derive(Clone, Copy)]
+struct RowStreamBody;
+
+/// Ends a row-streamed response once its client has taken nothing for `idle`.
+///
+/// The request timeout stops at the response head. Past it, a runner that
+/// reads from a pooled connection (SQLite, PostgreSQL) keeps that connection
+/// for as long as the body is being read, so a client that stops reading, or
+/// reads a trickle, would hold it without limit.
+///
+/// The body is forwarded chunk by chunk through a one-chunk channel. When a
+/// chunk waits in it longer than `idle` the original body is dropped, which
+/// closes the row stream and returns the connection, and the response body
+/// ends with an error: the chunked transfer is aborted instead of looking
+/// complete. Waiting for the runner's next rows is not counted, and a
+/// response without the [`RowStreamBody`] mark is returned unchanged.
+///
+/// This is not only an idle limit. The HTTP side takes the next chunk when
+/// the socket accepts more, which can be long after the client's last read,
+/// so a client that reads steadily but slowly is ended too (on loopback with
+/// a 30 s limit, a reader at 30 kB/s was ended and one at 60 kB/s was not).
+fn end_stalled_stream(response: Response, idle: std::time::Duration) -> Response {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if response.extensions().get::<RowStreamBody>().is_none() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+    let stalled = std::sync::Arc::new(AtomicBool::new(false));
+    let stalled_flag = stalled.clone();
+    tokio::spawn(async move {
+        let mut chunks = body.into_data_stream();
+        loop {
+            let chunk = tokio::select! {
+                _ = tx.closed() => return,
+                chunk = chunks.next() => chunk,
+            };
+            let Some(chunk) = chunk else { return };
+            let chunk = chunk.map_err(std::io::Error::other);
+            match tokio::time::timeout(idle, tx.send(chunk)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    warn!(
+                        idle_secs = idle.as_secs(),
+                        "ending a streamed SQL-on-FHIR response: the client is not reading it"
+                    );
+                    stalled_flag.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
+    });
+    let body_stream = futures::stream::unfold((rx, stalled), |(mut rx, stalled)| async move {
+        match rx.recv().await {
+            Some(chunk) => Some((chunk, (rx, stalled))),
+            None if stalled.swap(false, Ordering::AcqRel) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the response was not read in time",
+                )),
+                (rx, stalled),
+            )),
+            None => None,
+        }
+    })
+    .fuse();
+    Response::from_parts(parts, axum::body::Body::from_stream(body_stream))
 }
 
 /// Size of the chunks the columnar encoder hands to the response body.
@@ -1787,11 +1878,13 @@ fn effective_patient_group(
 
 /// Builds `ViewFilters` from query parameters. An unparsable `_since` is a
 /// `400`, never a dropped filter. `fhir_version` is the version the request
-/// named, if any (#2254).
+/// named, if any (#2254). `principal` limits the resource types the run
+/// reads through `resolve()` to those its token could read directly.
 fn build_filters(
     params: &RunQueryParams,
     body_extra: &ExtractedRunParams,
     fhir_version: Option<FhirVersion>,
+    principal: Option<&Principal>,
 ) -> Result<ViewFilters, RestError> {
     let since = params
         .since
@@ -1807,6 +1900,7 @@ fn build_filters(
         since,
         limit: params.limit,
         fhir_version,
+        resolve_grant: super::authz::resolve_grant(principal),
     })
 }
 
@@ -2911,5 +3005,96 @@ mod tests {
             .await
             .expect("clean stream should drain");
         assert_eq!(rows.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod stalled_stream_tests {
+    use super::*;
+    use std::time::Duration;
+
+    type Chunk = Result<axum::body::Bytes, std::io::Error>;
+
+    const IDLE: Duration = Duration::from_secs(5);
+
+    fn chunk(text: &'static str) -> Chunk {
+        Ok(axum::body::Bytes::from_static(text.as_bytes()))
+    }
+
+    fn streamed(depth: usize) -> (tokio::sync::mpsc::Sender<Chunk>, Response) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(depth);
+        let response = channel_body_response(rx, "application/x-ndjson", None);
+        (tx, end_stalled_stream(response, IDLE))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_takes_nothing_is_ended_and_the_row_stream_is_dropped() {
+        let (tx, response) = streamed(4);
+        for text in ["one", "two", "three"] {
+            tx.send(chunk(text)).await.unwrap();
+        }
+        assert!(!tx.is_closed());
+
+        tokio::time::sleep(IDLE + Duration::from_secs(1)).await;
+        assert!(
+            tx.is_closed(),
+            "the producer side must see the stream closed once the reader stalls"
+        );
+
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"one");
+        assert!(
+            body.next().await.unwrap().is_err(),
+            "a stalled response must end as an aborted body, not a clean one"
+        );
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_keeps_reading_outlives_the_idle_limit() {
+        let (tx, response) = streamed(4);
+        let mut body = response.into_body().into_data_stream();
+        for text in ["one", "two", "three", "four"] {
+            tx.send(chunk(text)).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let got = body.next().await.unwrap().unwrap();
+            assert_eq!(&got[..], text.as_bytes());
+        }
+        drop(tx);
+        assert!(body.next().await.is_none(), "the body must end cleanly");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_the_producer_is_not_counted() {
+        let (tx, response) = streamed(4);
+        let mut body = response.into_body().into_data_stream();
+        tokio::spawn(async move {
+            tokio::time::sleep(IDLE * 4).await;
+            let _ = tx.send(chunk("late")).await;
+        });
+        let got = body.next().await.unwrap().unwrap();
+        assert_eq!(&got[..], b"late");
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_response_closes_the_row_stream_while_the_producer_is_idle() {
+        let (tx, response) = streamed(4);
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(1), tx.closed())
+            .await
+            .expect("the producer side must see the disconnect");
+    }
+
+    #[tokio::test]
+    async fn a_response_that_is_not_row_streamed_is_returned_unchanged() {
+        let response = Response::new(axum::body::Body::from("a,b"));
+        let response = end_stalled_stream(response, IDLE);
+        assert!(response.extensions().get::<RowStreamBody>().is_none());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"a,b");
     }
 }

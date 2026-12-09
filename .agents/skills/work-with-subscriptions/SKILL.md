@@ -33,6 +33,8 @@ Use this when working in `helios-subscriptions`, the FHIR topic-based Subscripti
 | `HFS_SUBSCRIPTION_PERSIST_STATUS` | Write server-driven status transitions back into the stored `Subscription` (default `true`) |
 | `HFS_SUBSCRIPTION_STATUS_WRITE_TIMEOUT_MS` | Per-write timeout for that write-back (default `5000`) |
 | `HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE` | Events remembered per subscription for `$events` (default `100`, `0` disables; in memory only, empty after a restart) |
+| `HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS` | WebSocket connections that may be waiting to bind at once (default `256`); further upgrades get `503` with `Retry-After` |
+| `HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT` | Subscriptions one tenant may have registered at once (default `1000`); a create past the limit is refused with `422`, and rehydration registers stored ones up to the limit |
 | `HFS_SUBSCRIPTION_REHYDRATE` | Replay stored topics/subscriptions into the engine at startup (default `true`) |
 | `HFS_SUBSCRIPTION_REHYDRATE_HANDSHAKE` | Re-run activation for stored `requested`/`error` subscriptions (default `true`) |
 | `HFS_SUBSCRIPTION_REHYDRATE_HANDSHAKE_CONCURRENCY` | Cap on concurrent startup handshakes (default `8`) |
@@ -71,6 +73,33 @@ Things to know when working here:
   an absolute subscription reference plus id-only entries for the requested
   `eventsSinceNumber`/`eventsUntilNumber` range; an invalid range is `400` + `OperationOutcome`,
   but `eventsSinceNumber` past the latest event (polling) is `200` with no events.
+
+## Client-written `active` (issue #3022)
+
+Only the server moves a Subscription to `active`. A client write that says
+`status: active` (create, update, patch, batch/transaction entries) is stored
+as `requested`, so the response shows `requested` and the engine runs the
+handshake like any `requested` write. The rule is
+`helios_subscriptions::manager::require_activation_handshake`, applied in
+`crates/rest/src/handlers/subscription_activation.rs` after `prepare_write` on
+every write path; transaction PATCH entries go through
+`PatchCandidateValidator::prepare_patch_candidate`. The engine's own write-back
+uses storage directly and is not affected.
+
+- Exception: an update whose stored predecessor is `active` keeps `active`
+  when channel type, endpoint, headers (order-insensitive), payload MIME type
+  and payload content are unchanged, compared under the request version and
+  the shape-inferred versions (`rehydrate::infer_fhir_version`). Other edits
+  (topic, filters, reason, heartbeat) keep it active without a handshake.
+- A conditional update has no predecessor before the write, so `active` is
+  always stored `requested` there.
+- Applies in builds with the `subscriptions` feature even when the engine is
+  disabled, since rehydration trusts a stored `active`. `$bulk-submit` writes
+  are not covered.
+- With `HFS_SUBSCRIPTION_PERSIST_STATUS=false` stored status never reads
+  `active`, so every client `active` write re-runs the handshake.
+- Tests: `crates/rest/tests/subscription_activation.rs` (needs
+  `--features subscriptions`) and `manager::tests::activation_handshake`.
 
 ## Key API
 
