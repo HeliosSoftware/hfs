@@ -114,12 +114,15 @@ impl QuantityHandler {
     ) -> Option<(String, Vec<SqlParam>)> {
         use helios_fhirpath::ucum::canonicalize_quantity as canon;
         let (_, unit) = canon(value, code)?;
-        let predicate = crate::search::quantity_interval_predicate(prefix, value, num_str);
+        let predicate =
+            crate::search::mapped_quantity_interval_predicate(prefix, value, num_str, |bound| {
+                canon(bound, code).map(|(c, _)| c)
+            })?;
         let fragment = Self::build_interval_condition(
             &format!("{table}value_quantity_canonical_value"),
             &format!("{table}value_quantity_canonical_high"),
             &predicate,
-            |bound| canon(bound, code).map(|(c, _)| c),
+            Some,
             param_num,
         )?;
         let mut params = fragment.params;
