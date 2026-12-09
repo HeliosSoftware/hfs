@@ -208,6 +208,7 @@ pub(super) async fn run_sql_query(
             let composed = ComposedQuery {
                 sql: wrap_peek_order(composed.sql, query.peek_order, max_rows),
                 params: composed.params,
+                has_join: composed.has_join,
             };
             debug!(runner = "sqlite-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
             trace!(runner = "sqlite-indb", sql = %composed.sql, "composed SQL query");
@@ -268,6 +269,7 @@ pub(super) async fn run_sql_query(
     let composed = ComposedQuery {
         sql: wrap_peek_order(composed.sql, query.peek_order, max_rows),
         params: composed.params,
+        has_join: composed.has_join,
     };
     debug!(runner = "sqlite-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
     trace!(runner = "sqlite-indb", sql = %composed.sql, "composed SQL query");
@@ -486,6 +488,7 @@ mod tests {
             ComposedQuery {
                 sql: sql.to_string(),
                 params: Vec::new(),
+                has_join: false,
             },
             10,
             Duration::from_secs(30),
@@ -661,6 +664,7 @@ mod tests {
             ComposedQuery {
                 sql: "SELECT 1".to_string(),
                 params: Vec::new(),
+                has_join: false,
             },
             10,
             Duration::from_secs(1),
@@ -688,6 +692,7 @@ mod tests {
                  SELECT COUNT(*) AS n FROM c"
             ),
             params: Vec::new(),
+            has_join: false,
         }
     }
 

@@ -71,6 +71,9 @@ pub(super) enum NativeParam {
 pub(super) struct ComposedQuery {
     pub sql: String,
     pub params: Vec<NativeParam>,
+    /// True when the subject SQL or any dependency SQL View contains a join
+    /// or subquery semi-/anti-join (`NativeSql::has_join`).
+    pub has_join: bool,
 }
 
 fn native_dialect(dialect: SqlDialect) -> NativeDialect {
@@ -291,6 +294,8 @@ struct Composer<'a> {
     /// True when the query has only one dependency relation (no cross-view join
     /// whose join selectivity could be skewed by pulling up `resources.id`).
     single_relation: bool,
+    /// True once any dependency SQL View contains a join or semi-/anti-join.
+    has_join: bool,
     /// Declared schemas for leaf ViewDefinition relations only, keyed by
     /// `label_keys(dialect, label)`. Used by strictly-gated PostgreSQL planner
     /// rewrites that require exact column types.
@@ -482,6 +487,7 @@ impl Composer<'_> {
             self.params.len() + 1,
         )
         .map_err(|e| in_sql_view(&relation.display, e))?;
+        self.has_join |= prepared.has_join;
         self.ctes.push(format!(
             "{} AS (\n{}\n)",
             quoted(&relation.name)?,
@@ -641,6 +647,7 @@ where
         params: Vec::new(),
         labels,
         single_relation: query.relations.len() == 1 && is_single_unjoined_table_query(&query.sql),
+        has_join: false,
         leaf_schemas: HashMap::new(),
     };
     for (index, relation) in query.relations.iter().enumerate() {
@@ -721,6 +728,7 @@ where
     Ok(ComposedQuery {
         sql,
         params: composer.params,
+        has_join: composer.has_join || subject.has_join,
     })
 }
 
@@ -1299,6 +1307,62 @@ mod tests {
                 "joined query over single zero-data view must keep barrier:\n{joined_sql}\n{}",
                 joined.sql
             );
+            assert!(joined.has_join, "joined query must set has_join=true");
         }
+        assert!(
+            !single.has_join,
+            "single-table COUNT(*) must keep has_join=false"
+        );
+    }
+
+    #[tokio::test]
+    async fn composed_has_join_propagates_from_dependency_sql_views() {
+        let view = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "status": "active",
+            "resource": "Patient",
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let query = NativeSqlQuery {
+            relations: vec![
+                NativeRelation {
+                    name: "__sof_node_0".to_string(),
+                    display: "p".to_string(),
+                    labels: vec!["p".to_string()],
+                    source: NativeRelationSource::View(view),
+                    slice: None,
+                },
+                NativeRelation {
+                    name: "__sof_node_1".to_string(),
+                    display: "joined_sv".to_string(),
+                    labels: vec!["joined_sv".to_string()],
+                    source: NativeRelationSource::Sql(
+                        "SELECT a.id FROM p a JOIN p b ON a.id = b.id".to_string(),
+                    ),
+                    slice: None,
+                },
+            ],
+            sql: "SELECT COUNT(*) FROM joined_sv".to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+            export: false,
+        };
+        let composed = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            composed.has_join,
+            "join inside dependency SqlView must propagate to ComposedQuery::has_join"
+        );
     }
 }

@@ -5,11 +5,13 @@
 //! limit, the layer below the SQL check of `helios_sof::sqlquery::native`:
 //! whatever the statement contains, PostgreSQL refuses a write and stops it
 //! at the limit. JIT thresholds are raised to `50_000_000` for the statement's
-//! transaction (`apply_jit_guard`): normal composed JSONB/view queries (cost
-//! ~10k–2M) avoid LLVM compilation overhead while genuinely massive
-//! nested-loop plans (cost >= 50M) still receive optimized+inlined JIT.
-//! cost thresholds on every supported version without benefitting from LLVM
-//! compilation of non-inlinable JSONB or regex expressions.
+//! transaction (`apply_planner_guards`): normal composed JSONB/view queries
+//! (cost ~10k–2M) avoid LLVM compilation overhead while genuinely massive
+//! nested-loop plans (cost >= 50M) still receive optimized+inlined JIT. On
+//! PostgreSQL 18+, full (non-peek, non-export, non-sliced, non-compartment)
+//! join queries also set `enable_nestloop = off` transaction-locally so
+//! multi-predicate JSONB selectivity collapse does not trap joins in nested
+//! loops.
 //!
 //! At most `max_rows` rows are returned: the statement runs as
 //! `SELECT * FROM (<statement>) AS hfs_query_result LIMIT <max_rows>`, so the
@@ -128,12 +130,9 @@ pub(super) async fn run_sql_query(
         let ms = u64::try_from(timeout.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        if let Err(e) = async {
-            apply_jit_guard(&tx).await?;
-            tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
-                .await
-        }
-        .await
+        if let Err(e) = tx
+            .batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
+            .await
         {
             let _ = tx.rollback().await;
             return Err(query_error(&e, secs));
@@ -177,6 +176,11 @@ pub(super) async fn run_sql_query(
                 return Err(e);
             }
         };
+        let disable_nestloop = should_disable_nestloop(&query, composed.has_join);
+        if let Err(e) = apply_planner_guards(&tx, disable_nestloop).await {
+            let _ = tx.rollback().await;
+            return Err(query_error(&e, secs));
+        }
         debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), "running SQL query in the primary database");
         trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
         let result = execute(
@@ -234,7 +238,8 @@ pub(super) async fn run_sql_query(
         .start()
         .await
         .map_err(|e| query_error(&e, secs))?;
-    if let Err(e) = apply_jit_guard(&tx).await {
+    let disable_nestloop = should_disable_nestloop(&query, composed.has_join);
+    if let Err(e) = apply_planner_guards(&tx, disable_nestloop).await {
         let _ = tx.rollback().await;
         return Err(query_error(&e, secs));
     }
@@ -325,8 +330,9 @@ pub(crate) async fn explain_sql_query(
         };
         let wrapped = wrap_peek_order(&composed.sql, query.peek_order, query.max_rows);
         let explain_sql = format!("EXPLAIN (FORMAT JSON)\n{wrapped}");
+        let disable_nestloop = should_disable_nestloop(&query, composed.has_join);
         let result: Result<Value, tokio_postgres::Error> = async {
-            apply_jit_guard(&tx).await?;
+            apply_planner_guards(&tx, disable_nestloop).await?;
             let statement = tx.prepare(&explain_sql).await?;
             let boxed = bind(composed.params);
             let refs: Vec<&(dyn ToSql + Sync)> = boxed
@@ -369,8 +375,9 @@ pub(crate) async fn explain_sql_query(
         .start()
         .await
         .map_err(|e| query_error(&e, secs))?;
+    let disable_nestloop = should_disable_nestloop(&query, composed.has_join);
     let result: Result<Value, tokio_postgres::Error> = async {
-        apply_jit_guard(&tx).await?;
+        apply_planner_guards(&tx, disable_nestloop).await?;
         if query.peek {
             tx.batch_execute("SET LOCAL max_parallel_workers_per_gather = 0")
                 .await?;
@@ -405,28 +412,60 @@ const JIT_GUARD: &str = "SET LOCAL jit_above_cost = 50000000; \
                          SET LOCAL jit_inline_above_cost = 50000000; \
                          SET LOCAL jit_optimize_above_cost = 50000000";
 
-/// Raises PostgreSQL's JIT cost thresholds for the statement's read-only
-/// transaction.
+/// Transaction-scoped JIT guard plus `enable_nestloop = off` on PostgreSQL 18+
+/// in the same round trip.
 ///
-/// Composed SQL Queries over JSONB views accumulate estimated costs in the
-/// hundreds of thousands to low millions even with the narrow-projection
-/// barrier, crossing PostgreSQL's default 100k/500k JIT thresholds on every
-/// supported major version (including PostgreSQL 18+). LLVM compilation of
-/// non-inlinable JSONB extraction and regex predicates adds 60–625 ms of
-/// latency without speeding up execution, whereas raising the three thresholds
-/// together to 50M eliminates compile overhead on normal queries while
-/// preserving optimized JIT on truly massive nested-loop plans. `SET LOCAL`
-/// scopes the change to this transaction so pooled connections keep their own
-/// settings.
+/// Gated strictly to `server_version_num >= 180000`:
+/// - PostgreSQL 18 tracks disabled plan nodes via `disabled_nodes` separately
+///   from `startup_cost` / `total_cost`, so mandatory `LATERAL` view detoast
+///   fences keep exact costs, preserve parallel workers, keep Hash Join over
+///   Merge Join on `LIMIT` queries, and never trip the 50M JIT threshold.
+/// - Earlier versions (16/17) add `disable_cost = 1e10` directly into cost for
+///   every `LATERAL` fence, causing PostgreSQL's 1% fuzzy cost tie-breaker
+///   (`STD_FUZZ_FACTOR`) to drop parallel plans and pick full-Sort Merge Joins
+///   even with `jit = off`.
+const JIT_AND_PG18_NESTLOOP_GUARD: &str = "SET LOCAL jit_above_cost = 50000000; \
+     SET LOCAL jit_inline_above_cost = 50000000; \
+     SET LOCAL jit_optimize_above_cost = 50000000; \
+     SELECT set_config('enable_nestloop', 'off', true) \
+     WHERE current_setting('server_version_num')::int >= 180000";
+
+/// Returns `true` when the composed statement should run with
+/// `enable_nestloop = off` on PostgreSQL 18+.
 ///
-/// `enable_nestloop` is intentionally left at PostgreSQL's default (`on`):
-/// the `generate_series(1, 1)` narrow-projection barrier in `native_query`
-/// prevents 1-group cardinality collapse without adding `disable_cost` to
-/// every `LATERAL` join.
-async fn apply_jit_guard(
+/// Multi-predicate JSONB filters on unindexed view CTEs can collapse
+/// PostgreSQL's row estimate to single digits while yielding tens of thousands
+/// of rows, trapping joins in nested loops that run for minutes where a hash
+/// join finishes in seconds. Disabling nested loops is strictly limited to:
+/// - full SQL Queries (`!peek`, `!export`, no per-relation `slice`);
+/// - queries without `patient` or `group` compartment filters (which compile
+///   to indexed `EXISTS` lookups over `search_index` that want nested loops);
+/// - queries whose user SQL or dependency SQL View actually contains a join or
+///   subquery semi-/anti-join (`composed_has_join`).
+fn should_disable_nestloop(query: &NativeSqlQuery, composed_has_join: bool) -> bool {
+    composed_has_join
+        && !query.peek
+        && !query.export
+        && query.relations.iter().all(|r| r.slice.is_none())
+        && query.filters.patient.is_empty()
+        && query.filters.group.is_empty()
+}
+
+/// Applies transaction-scoped JIT thresholds and (when `disable_nestloop` is
+/// set on PostgreSQL 18+) `enable_nestloop = off` in one round trip.
+///
+/// Every setting is transaction-local (`SET LOCAL` / `set_config(..., true)`),
+/// so pooled connections keep their default settings after rollback.
+async fn apply_planner_guards(
     tx: &tokio_postgres::Transaction<'_>,
+    disable_nestloop: bool,
 ) -> Result<(), tokio_postgres::Error> {
-    tx.batch_execute(JIT_GUARD).await
+    let sql = if disable_nestloop {
+        JIT_AND_PG18_NESTLOOP_GUARD
+    } else {
+        JIT_GUARD
+    };
+    tx.batch_execute(sql).await
 }
 
 enum Failure {
@@ -761,6 +800,66 @@ mod tests {
             "NaN"
         );
         assert!(numeric_text(&[0, 1]).is_err());
+    }
+
+    #[test]
+    fn nestloop_guard_applies_only_to_full_unfiltered_join_queries() {
+        use crate::core::sof_runner::{NativeRelation, ViewFilters, ViewSlice};
+        use serde_json::json;
+
+        let base = NativeSqlQuery {
+            relations: vec![NativeRelation {
+                name: "__sof_node_0".into(),
+                display: "obs".into(),
+                labels: vec!["obs".into()],
+                source: NativeRelationSource::View(json!({
+                    "resourceType": "ViewDefinition",
+                    "status": "active",
+                    "resource": "Observation",
+                    "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+                })),
+                slice: None,
+            }],
+            sql: "SELECT * FROM obs a JOIN obs b ON a.id = b.id".into(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 100,
+            timeout: Duration::from_secs(30),
+            peek: false,
+            peek_order: PeekOrder::Preserve,
+            export: false,
+        };
+
+        // Full unfiltered join query -> enabled (PG 18+ at runtime).
+        assert!(should_disable_nestloop(&base, true));
+
+        // Single-table / non-join query -> disabled.
+        assert!(!should_disable_nestloop(&base, false));
+
+        // Peek -> disabled.
+        let mut peek = base.clone();
+        peek.peek = true;
+        assert!(!should_disable_nestloop(&peek, true));
+
+        // Export -> disabled.
+        let mut export = base.clone();
+        export.export = true;
+        assert!(!should_disable_nestloop(&export, true));
+
+        // Per-relation slice -> disabled (even if peek were false).
+        let mut sliced = base.clone();
+        sliced.relations[0].slice = Some(ViewSlice::Ids(vec!["1".into()].into()));
+        assert!(!should_disable_nestloop(&sliced, true));
+
+        // Patient compartment filter -> disabled.
+        let mut patient = base.clone();
+        patient.filters.patient = vec!["Patient/1".into()];
+        assert!(!should_disable_nestloop(&patient, true));
+
+        // Group compartment filter -> disabled.
+        let mut group = base.clone();
+        group.filters.group = vec!["Group/1".into()];
+        assert!(!should_disable_nestloop(&group, true));
     }
 }
 
