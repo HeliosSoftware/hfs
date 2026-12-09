@@ -812,7 +812,9 @@ impl SchedulerOwner {
                             .dispatch_concurrency_per_tenant
                             .unwrap_or(config.dispatch_concurrency),
                         handshake_concurrency: config.handshake_concurrency,
-                        handshake_concurrency_per_tenant: config.handshake_concurrency.div_ceil(2),
+                        handshake_concurrency_per_tenant: config
+                            .handshake_concurrency_per_tenant
+                            .unwrap_or(config.handshake_concurrency),
                         ingress_queued: 0,
                         evaluating_events: 0,
                         resident_notifications: 0,
@@ -1814,6 +1816,62 @@ mod tests {
         );
         settle(|| state.snapshot().active_activations == 2).await;
         assert_eq!(state.snapshot().pending_activations, 4);
+    }
+
+    /// The configured share replaces the default of half the slots, and a share
+    /// equal to the limit lets one tenant run every slot.
+    #[tokio::test]
+    async fn the_configured_activation_share_is_used() {
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_uri = format!("http://{}/hook", stalled.local_addr().unwrap());
+        for (configured, running) in [(None, 2), (Some(3), 3), (Some(4), 4)] {
+            let engine = SubscriptionEngine::new(
+                SubscriptionConfig {
+                    handshake_concurrency: 4,
+                    handshake_concurrency_per_tenant: configured,
+                    allow_private_endpoints: true,
+                    ..Default::default()
+                },
+                "http://localhost".into(),
+            );
+            engine.topic_registry().add_topic(
+                "tenant",
+                TopicDefinition {
+                    canonical_url: "topic".into(),
+                    title: None,
+                    resource_triggers: vec![],
+                    can_filter_by: vec![],
+                    notification_shape: vec![],
+                },
+            );
+            assert!(engine.scheduler.start(&engine.core));
+            let state = &engine.scheduler.state;
+            assert_eq!(state.snapshot().handshake_concurrency_per_tenant, running);
+            for n in 0..4 {
+                let resource = crate::manager::tests::build_subscription_json(
+                    "topic",
+                    "rest-hook",
+                    Some(&stalled_uri),
+                );
+                engine
+                    .manager()
+                    .register(
+                        "tenant",
+                        &format!("s{n}"),
+                        &resource,
+                        FhirVersion::default(),
+                    )
+                    .unwrap();
+                state.request_activation(
+                    engine
+                        .manager()
+                        .get_snapshot("tenant", &format!("s{n}"))
+                        .unwrap(),
+                );
+            }
+            settle(|| state.snapshot().active_activations == running).await;
+            assert_eq!(state.snapshot().pending_activations, 4 - running);
+        }
     }
 
     /// An activation that is removed while it runs gives its slot and its place
