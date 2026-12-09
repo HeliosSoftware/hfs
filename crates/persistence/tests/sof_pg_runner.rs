@@ -4807,4 +4807,294 @@ mod total_order_acceptance {
             "forEachOrNull must still preserve missing and empty-array rows"
         );
     }
+
+    /// Randomized differential test for double eager aggregation: generates
+    /// deterministic PRNG datasets with NULL join keys, NULL group keys,
+    /// heavy duplicates on both sides, disjoint keys, empty-side cases,
+    /// multi-column joins, and boolean/integer/text types, then executes BOTH
+    /// the rewritten SQL (`peek: false, export: false`) and the unrewritten
+    /// reference SQL (`peek: false, export: true`, which bypasses the rewrite)
+    /// and asserts exact column + multiset/ordered row equality across every
+    /// case.
+    #[tokio::test]
+    async fn pg_double_eager_agg_randomized_differential_against_unrewritten() {
+        use helios_fhir::FhirVersion;
+        use helios_persistence::core::sof_runner::{
+            NativeRelation, NativeRelationSource, NativeSqlQuery, PeekOrder,
+        };
+        use std::time::Duration;
+
+        let pg = MatrixPg::start().await;
+        let backend = PostgresBackend::new(PostgresConfig {
+            host: pg.host.clone(),
+            port: pg.port,
+            dbname: "postgres".into(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            max_connections: 5,
+            ..Default::default()
+        })
+        .await
+        .expect("create pg backend");
+        backend.init_schema().await.expect("init schema");
+        let runner = backend.sof_runner().expect("pg sof runner");
+
+        let obs_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "subject_id", "path": "subject.reference", "type": "string"},
+                {"name": "category_code", "path": "category.coding.first().code", "type": "code"},
+                {"name": "status", "path": "status", "type": "code"},
+                {"name": "val_int", "path": "valueInteger", "type": "integer"},
+                {"name": "flag", "path": "valueBoolean", "type": "boolean"}
+            ]}]
+        });
+        let proc_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Procedure",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"},
+                {"name": "subject_id", "path": "subject.reference", "type": "string"},
+                {"name": "proc_code", "path": "code.coding.first().code", "type": "code"},
+                {"name": "val_int", "path": "usedCode.first().coding.first().code", "type": "integer"},
+                {"name": "flag", "path": "status", "type": "boolean"}
+            ]}]
+        });
+
+        let mut seed: u64 = 0x5EED_E46E_2026_0401;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let subjects = [
+            None,
+            Some("Patient/p1"),
+            Some("Patient/p2"),
+            Some("Patient/p3"),
+            Some("Patient/p4"),
+            Some("Patient/p5"),
+        ];
+        let categories = [
+            None,
+            Some("vital-signs"),
+            Some("laboratory"),
+            Some("imaging"),
+        ];
+        let statuses = ["final", "amended", "preliminary"];
+        let proc_codes = [None, Some("proc-a"), Some("proc-b"), Some("proc-c")];
+
+        let queries: &[(&str, bool)] = &[
+            (
+                "SELECT o.category_code, COUNT(*) AS n \
+                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
+                 GROUP BY o.category_code",
+                false,
+            ),
+            (
+                "SELECT o.category_code, COUNT(*) AS n \
+                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
+                 WHERE o.status = 'final' OR o.status = 'amended' \
+                 GROUP BY o.category_code \
+                 ORDER BY n DESC, o.category_code ASC NULLS LAST \
+                 LIMIT 3 OFFSET 1",
+                true,
+            ),
+            (
+                "SELECT o.category_code, o.status, COUNT(*) \
+                 FROM obs o JOIN proc p ON o.subject_id = p.subject_id AND o.val_int = p.val_int \
+                 WHERE o.category_code IS NULL OR o.status = 'final' \
+                 GROUP BY 1, 2",
+                false,
+            ),
+            (
+                "SELECT p.proc_code, COUNT(*) AS total \
+                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
+                 GROUP BY p.proc_code \
+                 ORDER BY total DESC, p.proc_code ASC NULLS FIRST",
+                true,
+            ),
+            (
+                "SELECT o.subject_id, COUNT(*) AS n \
+                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
+                 GROUP BY o.subject_id",
+                false,
+            ),
+            (
+                "SELECT o.flag, COUNT(*) AS n \
+                 FROM obs o JOIN proc p ON p.flag = o.flag AND p.subject_id = o.subject_id \
+                 GROUP BY o.flag",
+                false,
+            ),
+            (
+                "SELECT o.category_code, COUNT(*) AS n \
+                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
+                 WHERE status = 'preliminary' \
+                 GROUP BY o.category_code \
+                 ORDER BY COUNT(*) DESC, o.category_code ASC NULLS LAST",
+                true,
+            ),
+        ];
+
+        for round in 0..12usize {
+            let tenant = TenantContext::new(
+                TenantId::new(format!("pg-ea-diff-{round}-{}", uuid::Uuid::new_v4())),
+                TenantPermissions::full_access(),
+            );
+            let n_obs = match round {
+                0 => 15,
+                1 => 20,
+                2 => 18,
+                _ => 25 + (next_u64() % 35) as usize,
+            };
+            let n_proc = match round {
+                0 => 0,
+                1 => 20,
+                2 => 18,
+                _ => 20 + (next_u64() % 30) as usize,
+            };
+
+            for i in 0..n_obs {
+                let subj = match round {
+                    1 => None,
+                    2 => Some(format!("Patient/obs-only-{}", i % 3)),
+                    _ => subjects[(next_u64() as usize) % subjects.len()].map(str::to_string),
+                };
+                let cat = categories[(next_u64() as usize) % categories.len()];
+                let status = statuses[(next_u64() as usize) % statuses.len()];
+                let val_int: Option<i64> = match next_u64() % 4 {
+                    0 => None,
+                    n => Some(n as i64),
+                };
+                let flag: Option<bool> = match next_u64() % 3 {
+                    0 => None,
+                    1 => Some(true),
+                    _ => Some(false),
+                };
+                let mut doc = json!({
+                    "resourceType": "Observation",
+                    "id": format!("o-{round}-{i}"),
+                    "status": status,
+                });
+                if let Some(s) = subj {
+                    doc["subject"] = json!({"reference": s});
+                }
+                if let Some(c) = cat {
+                    doc["category"] = json!([{"coding": [{"code": c}]}]);
+                }
+                if let Some(v) = val_int {
+                    doc["valueInteger"] = json!(v);
+                }
+                if let Some(b) = flag {
+                    doc["valueBoolean"] = json!(b);
+                }
+                backend
+                    .create(&tenant, "Observation", doc, FhirVersion::R4)
+                    .await
+                    .expect("create obs");
+            }
+
+            for i in 0..n_proc {
+                let subj = match round {
+                    1 => None,
+                    2 => Some(format!("Patient/proc-only-{}", i % 3)),
+                    _ => subjects[(next_u64() as usize) % subjects.len()].map(str::to_string),
+                };
+                let code = proc_codes[(next_u64() as usize) % proc_codes.len()];
+                let val_int: Option<i64> = match next_u64() % 4 {
+                    0 => None,
+                    n => Some(n as i64),
+                };
+                let flag: Option<bool> = match next_u64() % 3 {
+                    0 => None,
+                    1 => Some(true),
+                    _ => Some(false),
+                };
+                let mut doc = json!({
+                    "resourceType": "Procedure",
+                    "id": format!("p-{round}-{i}"),
+                });
+                if let Some(s) = subj {
+                    doc["subject"] = json!({"reference": s});
+                }
+                if let Some(c) = code {
+                    doc["code"] = json!({"coding": [{"code": c}]});
+                }
+                if let Some(v) = val_int {
+                    doc["usedCode"] = json!([{"coding": [{"code": v.to_string()}]}]);
+                }
+                if let Some(b) = flag {
+                    doc["status"] = json!(if b { "true" } else { "false" });
+                }
+                backend
+                    .create(&tenant, "Procedure", doc, FhirVersion::R4)
+                    .await
+                    .expect("create proc");
+            }
+
+            for (qidx, &(sql, ordered)) in queries.iter().enumerate() {
+                let make_query = |export: bool| NativeSqlQuery {
+                    relations: vec![
+                        NativeRelation {
+                            name: "__sof_node_0".to_string(),
+                            display: "obs".to_string(),
+                            labels: vec!["obs".to_string()],
+                            source: NativeRelationSource::View(obs_view.clone()),
+                            slice: None,
+                        },
+                        NativeRelation {
+                            name: "__sof_node_1".to_string(),
+                            display: "proc".to_string(),
+                            labels: vec!["proc".to_string()],
+                            source: NativeRelationSource::View(proc_view.clone()),
+                            slice: None,
+                        },
+                    ],
+                    sql: sql.to_string(),
+                    bindings: Vec::new(),
+                    filters: ViewFilters::default(),
+                    max_rows: 1000,
+                    timeout: Duration::from_secs(30),
+                    peek: false,
+                    peek_order: PeekOrder::Preserve,
+                    export,
+                };
+
+                let rewritten = runner
+                    .run_sql_query(&tenant, make_query(false))
+                    .await
+                    .expect("rewritten eager-agg query");
+                let reference = runner
+                    .run_sql_query(&tenant, make_query(true))
+                    .await
+                    .expect("unrewritten reference query");
+
+                assert_eq!(
+                    rewritten.columns, reference.columns,
+                    "column names diverged on round={round} q={qidx}: {sql}"
+                );
+                let canon = |rows: &[Vec<Option<serde_json::Value>>]| -> Vec<String> {
+                    let mut out: Vec<String> = rows
+                        .iter()
+                        .map(|r| serde_json::to_string(r).unwrap())
+                        .collect();
+                    if !ordered {
+                        out.sort();
+                    }
+                    out
+                };
+                assert_eq!(
+                    canon(&rewritten.rows),
+                    canon(&reference.rows),
+                    "rows diverged on round={round} q={qidx}: {sql}"
+                );
+            }
+        }
+    }
 }

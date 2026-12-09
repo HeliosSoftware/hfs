@@ -28,7 +28,7 @@
 //! [`helios_sof::sqlquery::prepare_native_sql`], which is the check that keeps
 //! it from naming anything but these relations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use helios_fhir::FhirVersion;
@@ -287,6 +287,10 @@ struct Composer<'a> {
     /// Lookup keys of every label defined so far, and of all labels of the
     /// query (what its SQL may name).
     labels: HashSet<String>,
+    /// Declared schemas for leaf ViewDefinition relations only, keyed by
+    /// `label_keys(dialect, label)`. Used by strictly-gated PostgreSQL planner
+    /// rewrites that require exact column types.
+    leaf_schemas: HashMap<String, TableSchema>,
 }
 
 impl Composer<'_> {
@@ -308,6 +312,11 @@ impl Composer<'_> {
         let schema = TableSchema::try_from_view_definition(view).map_err(|e| {
             SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {e}"))
         })?;
+        for label in &relation.labels {
+            for key in label_keys(self.dialect, label) {
+                self.leaf_schemas.insert(key, schema.clone());
+            }
+        }
         let node = quoted(&relation.name)?;
         let filters = ViewFilters {
             slice: relation.slice.clone(),
@@ -621,6 +630,7 @@ where
         ctes: Vec::new(),
         params: Vec::new(),
         labels,
+        leaf_schemas: HashMap::new(),
     };
     for (index, relation) in query.relations.iter().enumerate() {
         match &relation.source {
@@ -651,7 +661,7 @@ where
         composer.add_labels(relation)?;
     }
 
-    let allow_cte_materialization = dialect == SqlDialect::Postgres
+    let allow_pg_rewrites = dialect == SqlDialect::Postgres
         && !query.peek
         && !query.export
         && query.relations.iter().all(|r| r.slice.is_none());
@@ -662,7 +672,8 @@ where
         &query.bindings,
         composer.params.len() + 1,
         NativeSqlOptions {
-            materialize_expensive_join_ctes: allow_cte_materialization,
+            materialize_expensive_join_ctes: allow_pg_rewrites,
+            eager_agg_schemas: allow_pg_rewrites.then_some(&composer.leaf_schemas),
         },
     )?;
     for name in &subject.cte_names {
@@ -1063,5 +1074,105 @@ mod tests {
             "SQLite query must never materialize CTEs:\n{}",
             sqlite_full.sql
         );
+    }
+
+    #[tokio::test]
+    async fn double_eager_agg_applies_only_to_non_peek_non_export_non_sliced_postgres() {
+        let obs = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "subject_id", "path": "subject.reference", "type": "string"},
+                {"name": "category_code", "path": "category.coding.first().code", "type": "code"}
+            ]}]
+        });
+        let proc = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Procedure",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "subject_id", "path": "subject.reference", "type": "string"}
+            ]}]
+        });
+        let sql = "SELECT o.category_code, COUNT(*) AS n \
+                   FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
+                   GROUP BY o.category_code";
+        let make = |peek: bool, export: bool, slice: Option<crate::core::sof_runner::ViewSlice>| {
+            NativeSqlQuery {
+                relations: vec![
+                    NativeRelation {
+                        name: "__sof_node_0".to_string(),
+                        display: "obs".to_string(),
+                        labels: vec!["obs".to_string()],
+                        source: NativeRelationSource::View(obs.clone()),
+                        slice,
+                    },
+                    NativeRelation {
+                        name: "__sof_node_1".to_string(),
+                        display: "proc".to_string(),
+                        labels: vec!["proc".to_string()],
+                        source: NativeRelationSource::View(proc.clone()),
+                        slice: None,
+                    },
+                ],
+                sql: sql.to_string(),
+                bindings: Vec::new(),
+                filters: ViewFilters::default(),
+                max_rows: 100,
+                timeout: std::time::Duration::from_secs(30),
+                peek,
+                peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+                export,
+            }
+        };
+
+        let pg_full = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &make(false, false, None),
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg_full.sql.contains("\"__sof_ea_g\"") && pg_full.sql.contains("\"__sof_ea_m\""),
+            "full PG grouped COUNT(*) join should apply double eager agg:\n{}",
+            pg_full.sql
+        );
+
+        for (label, dialect, q) in [
+            ("peek", SqlDialect::Postgres, make(true, false, None)),
+            ("export", SqlDialect::Postgres, make(false, true, None)),
+            (
+                "sliced",
+                SqlDialect::Postgres,
+                make(
+                    false,
+                    false,
+                    Some(crate::core::sof_runner::ViewSlice::Range {
+                        after: "a".into(),
+                        through: "z".into(),
+                    }),
+                ),
+            ),
+            ("sqlite", SqlDialect::Sqlite, make(false, false, None)),
+        ] {
+            let composed = compose(
+                dialect,
+                FhirVersion::default_enabled(),
+                "t",
+                &q,
+                |_| async { Ok(Vec::new()) },
+            )
+            .await
+            .unwrap();
+            assert!(
+                !composed.sql.contains("__sof_ea_g"),
+                "{label} must never apply double eager agg:\n{}",
+                composed.sql
+            );
+        }
     }
 }

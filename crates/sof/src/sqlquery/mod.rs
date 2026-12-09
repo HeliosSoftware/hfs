@@ -16,6 +16,7 @@
 
 pub mod bind;
 pub mod cte_materialize;
+pub mod eager_agg;
 pub mod engine;
 pub mod library;
 pub mod native;

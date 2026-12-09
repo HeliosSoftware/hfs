@@ -32,7 +32,7 @@
 //! The backends add their own layer below this one: a read-only transaction
 //! and statement timeout on PostgreSQL, a read-only authorizer on SQLite.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
@@ -42,7 +42,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
 
-use super::{BoundParam, SqlQueryError};
+use super::{BoundParam, SqlQueryError, TableSchema};
 
 /// Prefix of the relation names the server defines around a Library's SQL.
 /// A Library may not define a CTE under it.
@@ -139,8 +139,8 @@ fn rejected(message: impl Into<String>) -> SqlQueryError {
 }
 
 /// Optional planner-hint rewrites applied by [`prepare_native_sql_with_options`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NativeSqlOptions {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NativeSqlOptions<'a> {
     /// When `true` on PostgreSQL, mark non-recursive top-level CTEs that
     /// contain a `JOIN` and project an expensive expression (e.g. `regexp_*`)
     /// evaluated 2+ times downstream as `AS MATERIALIZED`, provided no
@@ -149,6 +149,12 @@ pub struct NativeSqlOptions {
     ///
     /// Callers must leave this `false` for peek, sliced, and `$sql-export` runs.
     pub materialize_expensive_join_ctes: bool,
+    /// When `Some` on PostgreSQL, maps leaf ViewDefinition relation lookup keys
+    /// to their declared [`TableSchema`]s so strictly-gated grouped `COUNT(*)`
+    /// inner equi-joins can apply double eager aggregation.
+    ///
+    /// Callers must leave this `None` for peek, sliced, and `$sql-export` runs.
+    pub eager_agg_schemas: Option<&'a HashMap<String, TableSchema>>,
 }
 
 /// Checks `sql` (see the module documentation) and re-serializes it for
@@ -182,7 +188,7 @@ pub fn prepare_native_sql_with_options(
     relations: &HashSet<String>,
     bindings: &[BoundParam],
     first_slot: usize,
-    options: NativeSqlOptions,
+    options: NativeSqlOptions<'_>,
 ) -> Result<NativeSql, SqlQueryError> {
     let mut statements = Parser::parse_sql(dialect.parser_dialect().as_ref(), sql)
         .map_err(|e| rejected(format!("SQL parse error: {e}")))?;
@@ -218,8 +224,13 @@ pub fn prepare_native_sql_with_options(
         return Err(error);
     }
 
-    if dialect == NativeDialect::Postgres && options.materialize_expensive_join_ctes {
-        super::cte_materialize::materialize_expensive_join_ctes(&mut query);
+    if dialect == NativeDialect::Postgres {
+        if options.materialize_expensive_join_ctes {
+            super::cte_materialize::materialize_expensive_join_ctes(&mut query);
+        }
+        if let Some(schemas) = options.eager_agg_schemas {
+            super::eager_agg::rewrite_double_eager_agg(&mut query, schemas);
+        }
     }
 
     let statement = query.to_string();
