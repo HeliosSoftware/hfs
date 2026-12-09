@@ -3245,8 +3245,14 @@ fn with_restart_safe_scratch(
 }
 
 /// Builds the bulk-export subsystem (output store + file auth + worker pool)
-/// from a caller-supplied job store and resource data provider. Returns `None`
-/// when bulk export is disabled.
+/// from a caller-supplied job store and resource data provider.
+///
+/// With bulk export disabled the bundle is still returned, and its stores are
+/// still registered with the web UI, so a tenant purge deletes the job rows
+/// and output files left from when export was enabled. No worker is spawned,
+/// and the export endpoints keep answering 501 from the configuration flag.
+/// `None` is returned only when export is disabled and the configured output
+/// backend is not compiled into this build.
 ///
 /// The job store is supplied by the caller so it reuses the same backend
 /// instance (and connection pool) that holds the FHIR resources. This means
@@ -3268,9 +3274,6 @@ where
         "Bulk export config: enabled={} output_backend={} requires_access_token={}",
         cfg.enabled, cfg.output_backend, cfg.requires_access_token
     );
-    if !cfg.enabled {
-        return Ok(None);
-    }
 
     // --- Output store ---------------------------------------------------
     let output: Arc<dyn ExportOutputStore> = match cfg.output_backend.as_str() {
@@ -3332,7 +3335,10 @@ where
                     AccessTokenMode::parse(&cfg.requires_access_token),
                     std::time::Duration::from_secs(cfg.file_url_ttl_secs),
                 );
-                let scratch = (!cfg.disable_local_worker).then(|| {
+                // A server with export disabled builds this store only for
+                // the tenant purge (#3184). It runs no worker, so it must not
+                // clear a scratch directory another process may be writing.
+                let scratch = (cfg.enabled && !cfg.disable_local_worker).then(|| {
                     s3_scratch_dir(
                         cfg.output_dir.as_deref(),
                         config.data_dir.as_deref(),
@@ -3344,6 +3350,13 @@ where
             }
             #[cfg(not(feature = "s3"))]
             {
+                if !cfg.enabled {
+                    warn!(
+                        "Bulk export is disabled and its s3 output backend is not compiled in: \
+                         a tenant purge will not delete bulk-export job rows or output files"
+                    );
+                    return Ok(None);
+                }
                 anyhow::bail!(
                     "HFS_BULK_EXPORT_OUTPUT_BACKEND=s3 requires the 's3' feature. \
                      Build with: cargo build -p helios-hfs --features s3"
@@ -3353,7 +3366,9 @@ where
         other => anyhow::bail!("invalid HFS_BULK_EXPORT_OUTPUT_BACKEND '{other}'"),
     };
 
-    spawn_export_workers(jobs.clone(), data, output.clone(), &cfg);
+    if cfg.enabled {
+        spawn_export_workers(jobs.clone(), data, output.clone(), &cfg);
+    }
     // A tenant purge from the web UI deletes this store's files too (#2279),
     // and this store's job rows, which may sit outside the primary.
     #[cfg(feature = "ui")]
@@ -7554,6 +7569,95 @@ mod tests {
                 "the deferred-path job store must mirror rollbacks to the search backend \
                  (#1161); nothing recorded means composite_submit_jobs handed the worker \
                  the raw primary"
+            );
+        }
+    }
+
+    // ── Tenant purge with bulk export disabled (#3184) ──────────
+
+    #[cfg(feature = "sqlite")]
+    mod disabled_export_purge_3184 {
+        use super::*;
+        use helios_persistence::core::{BulkExportStorage, ExportRequest, StartExportInput};
+        use helios_persistence::tenant::{TenantId, TenantPermissions};
+        use tower::ServiceExt;
+
+        /// With `HFS_BULK_EXPORT_ENABLED=false` the bundle still carries the
+        /// job store and the output store, so a tenant purge deletes the job
+        /// rows of a store that is not the primary (the sidecar of a MongoDB
+        /// or S3 primary) and the files written while export was enabled.
+        #[tokio::test]
+        async fn a_purge_empties_the_job_store_and_output_while_export_is_disabled() {
+            let root = std::env::temp_dir().join(format!(
+                "hfs-3184-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .subsec_nanos()
+            ));
+            let job_dir = root.join("acme").join("job-1");
+            std::fs::create_dir_all(&job_dir).unwrap();
+            std::fs::write(job_dir.join("output-Patient-0-1.ndjson"), "{}\n").unwrap();
+
+            let mut config = ServerConfig::for_testing();
+            config.seed_conformance = false;
+            config.bulk_export.enabled = false;
+            config.bulk_export.output_dir = Some(root.to_string_lossy().into_owned());
+
+            let primary = Arc::new(SqliteBackend::in_memory().unwrap());
+            primary.init_schema().unwrap();
+            let sidecar = Arc::new(SqliteBackend::in_memory().unwrap());
+            sidecar.init_schema().unwrap();
+
+            let acme = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+            let job = sidecar
+                .start_export(
+                    &acme,
+                    StartExportInput {
+                        request: ExportRequest::system(),
+                        transaction_time: chrono::Utc::now(),
+                        request_url: "http://localhost:8080/$export".to_string(),
+                        owner_subject: None,
+                        fhir_version: config.default_fhir_version,
+                    },
+                )
+                .await
+                .unwrap();
+
+            let bundle = build_bulk_export(
+                &config,
+                primary.clone(),
+                sidecar.clone() as Arc<dyn BulkExportJobStore>,
+            )
+            .await
+            .unwrap()
+            .expect("a disabled export still hands the purge its stores");
+
+            let state = helios_rest::AppState::new(primary, config).with_bulk_export(
+                bundle.jobs,
+                bundle.output,
+                bundle.file_auth,
+            );
+            let response = helios_rest::routing::admin_tenants::routes(state)
+                .oneshot(
+                    axum::http::Request::delete("/admin/tenants/acme?purge=true")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert!(
+                sidecar.get_export_status(&acme, &job).await.is_err(),
+                "the job store still holds the purged tenant's export job"
+            );
+            let files_left = root.join("acme").exists();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(
+                !files_left,
+                "the purged tenant's export files are still on disk"
             );
         }
     }

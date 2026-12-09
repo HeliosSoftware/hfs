@@ -34,10 +34,20 @@
 //! (e.g. Traefik) by hostname. The most dangerous ranges — loopback and
 //! link-local (incl. the cloud-metadata endpoint) — stay blocked either way.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use url::Url;
+
+/// The address rule shared with Subscription deliveries and `$bulk-submit`.
+///
+/// Applied by the fetch stage to addresses obtained from DNS resolution (to
+/// defeat DNS rebinding): an allowlisted *hostname* that resolves to a refused
+/// address is not fetched. `allow_private` is
+/// [`RemoteResolveConfig::allow_private_addresses`]: it permits RFC1918 and
+/// IPv6 ULA only, so an allowlisted hostname can point at an internal load
+/// balancer / reverse proxy.
+pub use helios_observability::egress::is_blocked_address;
 
 /// Environment variable names (documented in `book/src/ch06-sql-on-fhir.md`).
 pub mod env_keys {
@@ -95,8 +105,8 @@ pub struct RemoteResolveConfig {
     /// Needed for internal deployments where references point at an internal
     /// load balancer / reverse proxy (e.g. Traefik) by hostname. Even when `true`,
     /// the always-blocked ranges (loopback, link-local incl. cloud metadata,
-    /// multicast, broadcast, unspecified, CGNAT, reserved) remain refused — see
-    /// [`is_blocked_address`].
+    /// multicast, broadcast, unspecified, CGNAT, documentation, benchmarking,
+    /// reserved) remain refused — see [`is_blocked_address`].
     pub allow_private_addresses: bool,
     /// Maximum entries in the cross-chunk fetched-resource cache used by the
     /// streaming path (`SOF_RESOLVE_CACHE_MAX_ENTRIES`). The cache (LRU, with
@@ -384,65 +394,6 @@ pub enum DenyReason {
 /// canonical predicate used where private addresses are never acceptable.
 pub fn is_disallowed_ip(ip: IpAddr) -> bool {
     is_blocked_address(ip, false)
-}
-
-/// SSRF guard parameterised by whether private/internal addresses are permitted.
-///
-/// Applied by the fetch stage to addresses obtained from DNS resolution (to defeat
-/// DNS rebinding): an allowlisted *hostname* that resolves to a blocked address is
-/// refused.
-///
-/// - The **always-blocked** ranges are refused regardless of `allow_private`:
-///   loopback, link-local (incl. the `169.254.169.254` cloud-metadata endpoint),
-///   unspecified, broadcast, multicast, carrier-grade NAT, documentation/test, and
-///   reserved (`0.0.0.0/8`, `240.0.0.0/4`).
-/// - The **private/internal** ranges — RFC1918 (`10/8`, `172.16/12`, `192.168/16`)
-///   and IPv6 ULA (`fc00::/7`) — are refused only when `allow_private` is `false`.
-///   Setting it `true` (via `SOF_RESOLVE_ALLOW_PRIVATE_ADDRESSES`) lets an
-///   allowlisted hostname point at an internal load balancer / reverse proxy.
-pub fn is_blocked_address(ip: IpAddr, allow_private: bool) -> bool {
-    let (always_blocked, private) = match ip {
-        IpAddr::V4(v4) => (is_always_blocked_ipv4(v4), v4.is_private()),
-        IpAddr::V6(v6) => {
-            // IPv4-mapped (`::ffff:a.b.c.d`) addresses are reachable as IPv4.
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                (is_always_blocked_ipv4(mapped), mapped.is_private())
-            } else {
-                (is_always_blocked_ipv6(v6), is_unique_local_ipv6(v6))
-            }
-        }
-    };
-    always_blocked || (!allow_private && private)
-}
-
-fn is_always_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_multicast()
-        // "this network" 0.0.0.0/8
-        || a == 0
-        // carrier-grade NAT 100.64.0.0/10
-        || (a == 100 && (64..=127).contains(&b))
-        // reserved for future use 240.0.0.0/4 (and 255.* broadcast)
-        || a >= 240
-}
-
-fn is_always_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    let first = ip.segments()[0];
-    ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        // link-local unicast fe80::/10
-        || (first & 0xffc0) == 0xfe80
-}
-
-/// IPv6 unique-local addresses `fc00::/7` (the ULA "private" range).
-fn is_unique_local_ipv6(ip: Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
 /// Anchored path-prefix match: `path` must equal `prefix` or continue past it at
@@ -829,8 +780,10 @@ mod tests {
             "100.64.0.1",      // CGNAT
             "192.0.2.1",       // documentation
             "255.255.255.255",
-            "224.0.0.1", // multicast
-            "240.0.0.1", // reserved
+            "224.0.0.1",  // multicast
+            "240.0.0.1",  // reserved
+            "192.0.0.1",  // IETF protocol assignments
+            "198.18.0.1", // benchmarking
         ] {
             assert!(
                 is_disallowed_ip(ip.parse().unwrap()),
@@ -852,14 +805,19 @@ mod tests {
     #[test]
     fn disallowed_ipv6_ranges() {
         for ip in [
-            "::1",                    // loopback
-            "fe80::1",                // link-local
-            "fc00::1",                // unique local
-            "fd12:3456::1",           // unique local
-            "ff02::1",                // multicast
-            "::",                     // unspecified
-            "::ffff:127.0.0.1",       // v4-mapped loopback
-            "::ffff:169.254.169.254", // v4-mapped metadata
+            "::1",                               // loopback
+            "fe80::1",                           // link-local
+            "fc00::1",                           // unique local
+            "fd12:3456::1",                      // unique local
+            "ff02::1",                           // multicast
+            "::",                                // unspecified
+            "::ffff:127.0.0.1",                  // v4-mapped loopback
+            "::ffff:169.254.169.254",            // v4-mapped metadata
+            "::127.0.0.1",                       // v4-compatible loopback
+            "64:ff9b::10.0.0.1",                 // NAT64 private
+            "64:ff9b:1::1",                      // local-use NAT64
+            "2002:a00:1::1",                     // 6to4 private
+            "2001:0:5db8:d822:0:ffff:f5ff:fffe", // Teredo private
         ] {
             assert!(
                 is_disallowed_ip(ip.parse().unwrap()),
@@ -893,6 +851,7 @@ mod tests {
             "192.168.1.10",
             "fc00::1",
             "fd12:3456::1",
+            "64:ff9b::10.0.0.5",
         ] {
             let addr: IpAddr = ip.parse().unwrap();
             assert!(
@@ -917,8 +876,11 @@ mod tests {
             "224.0.0.1",  // multicast
             "240.0.0.1",  // reserved
             "::1",
-            "fe80::1",          // link-local
-            "::ffff:127.0.0.1", // v4-mapped loopback
+            "fe80::1",            // link-local
+            "::ffff:127.0.0.1",   // v4-mapped loopback
+            "198.18.0.1",         // benchmarking
+            "64:ff9b::a9fe:a9fe", // NAT64 metadata
+            "64:ff9b:1::1",       // local-use NAT64
         ] {
             let addr: IpAddr = ip.parse().unwrap();
             assert!(
