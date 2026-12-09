@@ -582,8 +582,22 @@ transaction. Bulk imports retain their separate partial-success behavior.
 A bulk import reports an error for a canonical resource already managed through
 REST, preserving its content and history. Use PUT to change that resource.
 
-Imported-only resources can be read, updated and deleted by their assigned ID.
-They have no persistence ETag until a REST write establishes history. An update
+Package content cannot be replaced through REST (#2898). A row is package
+content when the import that wrote it ranked it as owned: a package whose
+`canonical` covers the resource URL, or a native importer (SNOMED CT, LOINC,
+RxNorm, ...) for the CodeSystems it loads. PUT on such a CodeSystem, ValueSet or
+ConceptMap answers **409 Conflict** with an OperationOutcome and changes
+nothing; POST, or PUT under another ID, with the same canonical URL and
+business version answers 409 as well. Publish the change as a new package
+version, or under another canonical URL or version. DELETE stays allowed, so a
+terminology or a bad package can still be removed, and reimporting the package
+afterwards restores its content at the owned rank (under the new ID described
+below). Resources created through REST, rows from an unattributed import, and
+rows imported before the ranking existed stay writable.
+
+Imported-only resources that are not package content can be read, updated and
+deleted by their assigned ID; package content can be read and deleted. They
+have no persistence ETag until a REST write establishes history. An update
 records the imported content as version 1 and the replacement as version 2 in
 one transaction. An If-Match request without a persisted ETag fails with 412
 and makes no changes. A delete creates a persisted tombstone in the same
