@@ -11,7 +11,8 @@
 //!   is neither on the list a SQL Query may call
 //!   (`helios_sof::sqlquery::sqlite_function_allowed`) nor one the compiled
 //!   views call;
-//! - a progress handler that interrupts the statement at its time limit;
+//! - a progress handler that interrupts the statement at its time limit, or as
+//!   soon as nobody waits for its result;
 //! - `SQLITE_LIMIT_LENGTH` lowered to
 //!   [`MAX_SQL_VALUE_BYTES`], so a value past it fails the statement instead
 //!   of being allocated.
@@ -27,6 +28,7 @@ use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
+use tokio::sync::oneshot;
 use tracing::{debug, trace};
 
 use crate::core::sof_runner::NativeSqlQuery;
@@ -36,7 +38,8 @@ use super::compiler::SqlDialect;
 use super::native_query::{ComposedQuery, NativeParam, compose};
 use super::sqlite::{SqliteParam, load_group_documents};
 
-/// SQLite virtual-machine steps between two checks of the time limit.
+/// SQLite virtual-machine steps between two checks of the time limit and of
+/// whether the result is still wanted.
 const PROGRESS_STEPS: i32 = 10_000;
 
 /// Functions the compiled views call that are not on the list a Library's
@@ -53,7 +56,9 @@ fn function_allowed(name: &str) -> bool {
             .any(|function| function.eq_ignore_ascii_case(name))
 }
 
-/// Runs `query` for `tenant` as one read-only statement.
+/// Runs `query` for `tenant` as one read-only statement. Dropping the returned
+/// future (a request timeout, a disconnect, a cancelled export job) interrupts
+/// it.
 pub(super) async fn run_sql_query(
     pool: &Pool<SqliteConnectionManager>,
     fhir_version: FhirVersion,
@@ -77,7 +82,10 @@ pub(super) async fn run_sql_query(
     let pool = pool.clone();
     let max_rows = query.max_rows;
     let timeout = query.timeout;
-    tokio::task::spawn_blocking(move || execute(&pool, composed, max_rows, timeout))
+    // `_caller` lives as long as this future, so dropping the future closes
+    // `watch`.
+    let (watch, _caller) = oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || execute(&pool, composed, max_rows, timeout, watch))
         .await
         .map_err(|e| SqlQueryError::Internal(format!("sqlquery worker panicked: {e}")))?
 }
@@ -102,6 +110,7 @@ fn execute(
     composed: ComposedQuery,
     max_rows: usize,
     timeout: Duration,
+    watch: oneshot::Sender<()>,
 ) -> Result<QueryResult, SqlQueryError> {
     let mut conn = pool.get().map_err(|e| {
         SqlQueryError::SourceUnavailable(format!("failed to acquire SQLite connection: {e}"))
@@ -139,7 +148,7 @@ fn execute(
             if over {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            over
+            over || watch.is_closed()
         }),
     )?;
 
@@ -251,6 +260,7 @@ mod tests {
         pool: &Pool<SqliteConnectionManager>,
         sql: &str,
     ) -> Result<QueryResult, SqlQueryError> {
+        let (watch, _caller) = oneshot::channel::<()>();
         execute(
             pool,
             ComposedQuery {
@@ -260,6 +270,7 @@ mod tests {
             },
             10,
             Duration::from_secs(30),
+            watch,
         )
     }
 
@@ -315,5 +326,61 @@ mod tests {
 
         assert!(select(&pool, "DELETE FROM sqlite_master").is_err());
         assert_eq!(length_limit(&pool), before);
+    }
+
+    fn count_to(rows: u64) -> ComposedQuery {
+        ComposedQuery {
+            sql: format!(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT {rows}) \
+                 SELECT COUNT(*) AS n FROM c"
+            ),
+            params: Vec::new(),
+            used_stored: false,
+        }
+    }
+
+    /// #3131: a query whose caller is gone stops long before its time limit,
+    /// and its connection goes back without the handler that stopped it.
+    #[test]
+    fn a_query_nobody_waits_for_is_interrupted() {
+        let pool = pool();
+        let (watch, caller) = oneshot::channel::<()>();
+        drop(caller);
+        let abandoned = execute(
+            &pool,
+            count_to(100_000_000),
+            10,
+            Duration::from_secs(3_600),
+            watch,
+        );
+        let Err(SqlQueryError::Sqlite(e)) = abandoned else {
+            panic!("expected an interrupted statement");
+        };
+        assert_eq!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+
+        let counted: i64 = pool
+            .get()
+            .unwrap()
+            .query_row(&count_to(1_000_000).sql, [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(counted, 1_000_000);
+    }
+
+    /// #3131: a query somebody waits for runs to its end.
+    #[test]
+    fn a_query_with_a_waiting_caller_completes() {
+        let (watch, _caller) = oneshot::channel::<()>();
+        let result = execute(
+            &pool(),
+            count_to(1_000_000),
+            10,
+            Duration::from_secs(3_600),
+            watch,
+        )
+        .unwrap();
+        assert_eq!(result.rows.len(), 1);
     }
 }
