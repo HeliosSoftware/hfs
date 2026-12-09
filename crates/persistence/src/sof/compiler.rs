@@ -101,6 +101,8 @@ pub struct CompiledQuery {
     /// Bound by the runners as `$3..` / `?3..` after `tenant_id` and
     /// `resource_type`.
     pub constants: Vec<super::ir::LitValue>,
+    /// Whether the emitted SQL reads `resources.data` at all.
+    pub reads_resource_data: bool,
 }
 
 /// Compiled SQL-on-FHIR view, in the form the target backend executes:
@@ -191,6 +193,7 @@ pub(super) fn compile_view_definition_with_limit_strategy(
             columns: emitted.columns,
             column_decodes: emitted.column_decodes,
             constants,
+            reads_resource_data: emitted.reads_resource_data,
         },
         strategy,
     ))

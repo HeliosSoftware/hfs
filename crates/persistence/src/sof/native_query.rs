@@ -385,11 +385,19 @@ impl Composer<'_> {
         ));
         match self.dialect {
             SqlDialect::Postgres => {
-                // PostgreSQL limits a subquery targetlist to
-                // `MaxTupleAttributeNumber` (1664) entries. Skip the extra
-                // barrier column if a view already occupies all 1664 slots.
+                // Skip the barrier when:
+                // 1. The view never touches `resources.data` (e.g. an `id`-only
+                //    or constant-only fallback after projection pruning): there
+                //    is no `r.data` column to keep out of upstream joins/sorts
+                //    and no lateral `jsonb_extract_path` scan causing 1-row
+                //    cardinality collapse, so omitting `generate_series(1, 1)`
+                //    lets PostgreSQL pull up the scan and use an Index-Only Scan
+                //    for `SELECT COUNT(*)`.
+                // 2. The view already occupies all `MaxTupleAttributeNumber`
+                //    (1664) subquery targetlist entries, so an extra barrier
+                //    column would exceed PostgreSQL's column limit.
                 const PG_MAX_TARGET_COLUMNS: usize = 1664;
-                if output_names.len() >= PG_MAX_TARGET_COLUMNS {
+                if !compiled.reads_resource_data || output_names.len() >= PG_MAX_TARGET_COLUMNS {
                     self.ctes.push(format!(
                         "{node} AS (SELECT {} FROM {raw})",
                         projection.join(", "),
@@ -773,9 +781,12 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_barrier_is_omitted_at_1664_column_limit() {
-        let cols: Vec<Value> = (0..1664)
+        let mut cols: Vec<Value> = (0..1663)
             .map(|i| serde_json::json!({"name": format!("c_{i}"), "path": "id", "type": "id"}))
             .collect();
+        // Include one `r.data`-reading column so this test exercises the 1664
+        // targetlist limit rather than the zero-`r.data` barrier skip.
+        cols.push(serde_json::json!({"name": "c_1663", "path": "gender", "type": "code"}));
         let view = serde_json::json!({
             "resourceType": "ViewDefinition",
             "resource": "Patient",
@@ -810,6 +821,94 @@ mod tests {
         assert!(
             !pg.sql.contains("generate_series"),
             "1664-column view must skip barrier to avoid PG MaxTupleAttributeNumber error"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_barrier_is_omitted_when_view_reads_no_resource_data() {
+        let id_only = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"}
+            ]}]
+        });
+        let const_only = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{"column": [
+                {"name": "marker", "path": "'1'", "type": "string"}
+            ]}]
+        });
+        let filtered_on_data = serde_json::json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Patient",
+            "status": "active",
+            "where": [{"path": "gender = 'female'"}],
+            "select": [{"column": [
+                {"name": "id", "path": "id", "type": "id"}
+            ]}]
+        });
+        let query = NativeSqlQuery {
+            relations: vec![
+                NativeRelation {
+                    name: "__sof_node_0".to_string(),
+                    display: "p".to_string(),
+                    labels: vec!["p".to_string()],
+                    source: NativeRelationSource::View(id_only),
+                    slice: None,
+                },
+                NativeRelation {
+                    name: "__sof_node_1".to_string(),
+                    display: "o".to_string(),
+                    labels: vec!["o".to_string()],
+                    source: NativeRelationSource::View(const_only),
+                    slice: None,
+                },
+                NativeRelation {
+                    name: "__sof_node_2".to_string(),
+                    display: "f".to_string(),
+                    labels: vec!["f".to_string()],
+                    source: NativeRelationSource::View(filtered_on_data),
+                    slice: None,
+                },
+            ],
+            sql: "SELECT (SELECT COUNT(*) FROM p) + (SELECT COUNT(*) FROM o) + (SELECT COUNT(*) FROM f)".to_string(),
+            bindings: Vec::new(),
+            filters: ViewFilters::default(),
+            max_rows: 10,
+            timeout: std::time::Duration::from_secs(30),
+            peek: false,
+            peek_order: crate::core::sof_runner::PeekOrder::Preserve,
+        };
+        let pg = compose(
+            SqlDialect::Postgres,
+            FhirVersion::default_enabled(),
+            "t",
+            &query,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            pg.sql
+                .contains("\"__sof_node_0\" AS (SELECT \"c0\" AS \"id\" FROM \"__sof_raw_0\")"),
+            "id-only view should omit generate_series barrier:\n{}",
+            pg.sql
+        );
+        assert!(
+            pg.sql
+                .contains("\"__sof_node_1\" AS (SELECT \"c0\" AS \"marker\" FROM \"__sof_raw_1\")"),
+            "constant-only view should omit generate_series barrier:\n{}",
+            pg.sql
+        );
+        assert!(
+            pg.sql.contains("pg_catalog.generate_series(1, 1)")
+                && pg.sql.contains("\"__sof_raw_2\""),
+            "view with WHERE reading r.data must keep generate_series barrier:\n{}",
+            pg.sql
         );
     }
 }

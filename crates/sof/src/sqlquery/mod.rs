@@ -38,7 +38,9 @@ pub use library::{
 pub use native::{NativeDialect, NativeSql, RESERVED_RELATION_PREFIX, prepare_native_sql};
 pub use output::format_fhir_parameters;
 pub use params::{SqlQueryRunParams, extract_sqlquery_params_from_json};
-pub use projection::{project_view_definition, referenced_identifiers};
+pub use projection::{
+    ReferencedColumns, project_view_definition, referenced_columns_by_table, referenced_identifiers,
+};
 pub use pushdown::{
     Predicate, push_down_selective_code_predicates, push_down_view_definition, pushable_predicates,
 };

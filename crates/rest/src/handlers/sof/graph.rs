@@ -62,7 +62,7 @@ use helios_sof::sqlquery::{
     BoundParam, DependencyKind, DependsOnView, InMemorySqlEngine, NativeDialect, QueryResult,
     SqlQueryError, TableSchema, TerminologyKind, TerminologyRelation, project_view_definition,
     push_down_selective_code_predicates, push_down_view_definition, pushable_predicates,
-    referenced_identifiers,
+    referenced_columns_by_table,
 };
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -1073,10 +1073,12 @@ pub(crate) async fn execute_plan_counting(
                         artifact_display_name(view, internal_name)
                     ))
                 })?;
-                // #2574: read only the columns some SQL in the plan can name.
+                // #2574: read only the columns some SQL in the plan can name
+                // on this dependency.
                 let projected = referenced
                     .as_ref()
-                    .and_then(|referenced| project_view_definition(view, referenced));
+                    .and_then(|by_node| by_node.get(internal_name))
+                    .and_then(|cols| project_view_definition(view, cols));
                 let (view, schema) = match &projected {
                     Some(projected) => match TableSchema::try_from_view_definition(projected) {
                         Ok(schema) => (projected, schema),
@@ -1437,10 +1439,12 @@ async fn execute_plan_native(
                 let declared = TableSchema::try_from_view_definition(view).map_err(|e| {
                     SqlQueryError::MalformedLibrary(format!("dependency view '{display}': {e}"))
                 })?;
-                // Compile only the columns some SQL in the plan can name.
+                // Compile only the columns some SQL in the plan can name on
+                // this dependency.
                 let projected = referenced
                     .as_ref()
-                    .and_then(|referenced| project_view_definition(view, referenced));
+                    .and_then(|by_node| by_node.get(internal_name))
+                    .and_then(|cols| project_view_definition(view, cols));
                 let (view, schema) = match projected {
                     Some(projected) => match TableSchema::try_from_view_definition(&projected) {
                         Ok(schema) => (projected, schema),
@@ -1548,22 +1552,44 @@ async fn execute_plan_native(
     Ok((result, leaf_schemas))
 }
 
-/// Every identifier the plan's SQL — the subject's and each interior SQLView
-/// node's — can resolve to a column, lower-cased; `None` when any of them may
-/// read columns it does not name (see
-/// [`helios_sof::sqlquery::referenced_identifiers`]).
+/// For each leaf dependency node (keyed by `internal_name`), the set of
+/// lower-cased column names any consumer SQL in the plan can resolve on it;
+/// `None` when any SQL in the plan may read columns it does not name (see
+/// [`helios_sof::sqlquery::referenced_columns_by_table`]).
 ///
-/// One set for the whole plan: a dependency is read under labels by several
-/// consumers, and a name any of them spells is kept in every view. Coarser
-/// than a per-table analysis, and never wrong.
-fn referenced_columns(plan: &GraphPlan, subject_sql: &str) -> Option<HashSet<String>> {
-    let mut referenced = referenced_identifiers(subject_sql)?;
+/// Qualified references (`o.category_code`) stay scoped to the dependency
+/// bound to `o`, while unqualified references and `USING` columns are
+/// attributed to every in-scope dependency of that statement. A leaf read
+/// under multiple labels receives the union across all edges targeting it.
+fn referenced_columns(
+    plan: &GraphPlan,
+    subject_sql: &str,
+) -> Option<HashMap<String, HashSet<String>>> {
+    let mut by_node: HashMap<String, HashSet<String>> = HashMap::new();
     for node in &plan.nodes {
-        if let PlanNode::SqlView { sql, .. } = node {
-            referenced.extend(referenced_identifiers(sql)?);
+        if let PlanNode::Leaf { internal_name, .. } = node {
+            by_node.entry(internal_name.clone()).or_default();
         }
     }
-    Some(referenced)
+
+    let mut absorb = |sql: &str, edges: &[Edge]| -> Option<()> {
+        let refs = referenced_columns_by_table(sql)?;
+        for edge in edges {
+            by_node
+                .entry(edge.target_internal_name.clone())
+                .or_default()
+                .extend(refs.columns_for(&edge.label));
+        }
+        Some(())
+    };
+
+    absorb(subject_sql, &plan.subject_edges)?;
+    for node in &plan.nodes {
+        if let PlanNode::SqlView { sql, edges, .. } = node {
+            absorb(sql, edges)?;
+        }
+    }
+    Some(by_node)
 }
 
 /// Picks a human-readable name for a dependency artifact (a ViewDefinition
@@ -3874,6 +3900,36 @@ mod tests {
         let (result, _, seen) = run_recorded(&wide_leaf_plan(), "SELECT count(*) FROM p").await;
         assert_eq!(seen, [["id"]]);
         assert_eq!(result.rows[0][0], Some(json!(2)));
+    }
+
+    #[tokio::test]
+    async fn joined_dependencies_keep_only_their_own_qualified_columns() {
+        let plan = GraphPlan {
+            nodes: vec![
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_0".to_string(),
+                    view: wide_view("obs", &["id", "subject_id", "category_code", "status"]),
+                },
+                PlanNode::Leaf {
+                    internal_name: "__sof_node_1".to_string(),
+                    view: wide_view("proc", &["id", "subject_id", "category_code", "status"]),
+                },
+            ],
+            dependencies: Vec::new(),
+            subject_edges: vec![edge("obs", "__sof_node_0"), edge("proc", "__sof_node_1")],
+        };
+        let (result, _, seen) = run_recorded(
+            &plan,
+            "SELECT o.category_code, COUNT(*) AS n \
+             FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
+             GROUP BY o.category_code ORDER BY o.category_code",
+        )
+        .await;
+        assert_eq!(
+            seen,
+            vec![vec!["subject_id", "category_code"], vec!["subject_id"]]
+        );
+        assert_eq!(result.rows.len(), 2);
     }
 
     #[tokio::test]

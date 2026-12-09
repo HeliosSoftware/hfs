@@ -208,24 +208,33 @@ impl ResourceScan {
 }
 
 /// Conservative upper bound on how many times a single PostgreSQL `emit_select`
-/// evaluates an operator on `r.data` per resource row. Returns `true` when the
-/// query needs the `#2574` detoast-once fence (`LateralUnnest` present, or more
-/// than one `r.data` read across columns and filters).
-fn needs_pg_detoast_fence(project_cols: &[Column], body: &PlanNode) -> bool {
+/// evaluates an operator on `r.data` per resource row, clamped at 2 (since
+/// callers only distinguish 0, 1, and > 1).
+///
+/// - `0`: the query never touches `r.data` (e.g. `id` and constant columns only),
+///   so PostgreSQL can skip both the `#2574` detoast fence and the
+///   `generate_series(1, 1)` projection barrier (unlocking Index-Only Scans for
+///   `SELECT COUNT(*)` over a view).
+/// - `1`: at most one `r.data` operator per row, so the detoast fence is skipped
+///   while the projection barrier stays active to keep `r.data` out of upstream
+///   joins/sorts.
+/// - `>= 2`: `LateralUnnest` is present or multiple `r.data` reads exist across
+///   columns/filters, so the `#2574` detoast-once fence is emitted.
+fn root_data_reads_for_select(project_cols: &[Column], body: &PlanNode) -> usize {
     let mut reads = 0usize;
     let mut node = body;
     loop {
         match node {
-            PlanNode::LateralUnnest { .. } => return true,
+            PlanNode::LateralUnnest { .. } => return 2,
             PlanNode::Filter { parent, predicate } => {
                 reads = reads.saturating_add(count_root_data_reads(predicate));
                 if reads > 1 {
-                    return true;
+                    return 2;
                 }
                 node = parent.as_ref();
             }
             PlanNode::Scan { .. } => break,
-            _ => return true,
+            _ => return 2,
         }
     }
     for col in project_cols {
@@ -238,10 +247,10 @@ fn needs_pg_detoast_fence(project_cols: &[Column], body: &PlanNode) -> bool {
         };
         reads = reads.saturating_add(multiplied);
         if reads > 1 {
-            return true;
+            return 2;
         }
     }
-    false
+    reads
 }
 
 /// True when `focus` reads `r.data` after unnest lowering — including bare root
@@ -256,7 +265,8 @@ fn unnest_focus_reads_root_data(focus: &SqlExpr) -> bool {
 /// `expr` emits (saturated once > 1).
 fn count_root_data_reads(expr: &SqlExpr) -> usize {
     match expr {
-        SqlExpr::Lit(_) | SqlExpr::Param(_) | SqlExpr::ColRef(_) | SqlExpr::RowIndex(_) => 0,
+        SqlExpr::Lit(_) | SqlExpr::Param(_) | SqlExpr::RowIndex(_) => 0,
+        SqlExpr::ColRef(name) => usize::from(name == "r.data"),
         SqlExpr::JsonPath {
             root,
             path,
@@ -496,6 +506,11 @@ pub struct EmittedSql {
     /// Expression-local parameter allocation marker (`$N` / `?N`). Runtime
     /// filters allocate from the view's consumed constant bindings instead.
     pub next_param_index: usize,
+    /// Whether the emitted SQL reads `resources.data` at all. False only for
+    /// flat views whose columns and filters touch native columns / constants
+    /// exclusively (e.g. `id`, `'1'`), allowing native query composition to
+    /// skip PostgreSQL's narrow-projection barrier and unlock Index-Only Scans.
+    pub reads_resource_data: bool,
 }
 
 /// Lowers a plan tree to SQL for the given dialect.
@@ -544,7 +559,8 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
         }
     };
 
-    let detoast_fence = dialect.name() == "postgres" && needs_pg_detoast_fence(project_cols, body);
+    let root_data_reads = root_data_reads_for_select(project_cols, body);
+    let detoast_fence = dialect.name() == "postgres" && root_data_reads > 1;
     let resource_id_col = if detoast_fence {
         PG_RESOURCE_ID_COLUMN
     } else {
@@ -626,6 +642,7 @@ fn emit_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<EmittedSql, Sof
         columns,
         column_decodes,
         next_param_index: frame.next_param,
+        reads_resource_data: root_data_reads > 0,
     })
 }
 
@@ -807,6 +824,7 @@ fn emit_recurse_select(plan: &PlanNode, dialect: &dyn Dialect) -> Result<Emitted
         columns,
         column_decodes,
         next_param_index: frame.next_param,
+        reads_resource_data: true,
     })
 }
 
@@ -1417,6 +1435,7 @@ fn emit_recurse_general(
         columns,
         column_decodes,
         next_param_index: frame.next_param,
+        reads_resource_data: true,
     })
 }
 
@@ -1553,12 +1572,14 @@ fn emit_union(branches: &[PlanNode], dialect: &dyn Dialect) -> Result<EmittedSql
         }
     }
 
+    let reads_resource_data = emitted_branches.iter().any(|b| b.reads_resource_data);
     let sql = branch_sqls.join("\nUNION ALL\n");
     Ok(EmittedSql {
         sql,
         columns,
         column_decodes,
         next_param_index: next_param,
+        reads_resource_data,
     })
 }
 

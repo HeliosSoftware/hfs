@@ -198,6 +198,7 @@ impl SqlRunPlan {
             columns: emitted.columns,
             column_decodes: emitted.column_decodes,
             constants: self.constants,
+            reads_resource_data: emitted.reads_resource_data,
         };
         // Explicit total order inside a slice page for unionAll/repeat plans,
         // which emit no outer ORDER BY on their own. Flat and forEach plans
