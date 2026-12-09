@@ -253,20 +253,21 @@ impl TenantExtractor {
         // verify that the JWT tenant matches any header/URL tenant to prevent
         // confusion between URL context and actual data access.
         if let Some(principal) = parts.extensions.get::<helios_auth::Principal>() {
-            if let Some(jwt_tenant) = principal.tenant_id().filter(|t| !t.is_empty()) {
-                // The claim is authoritative for every request below, so it is
-                // validated *first* — before any consistency check and before it
-                // can reach a storage key. It used to be validated by nothing at
-                // all (issue #385), making it the one ingress that could put an
-                // arbitrary string into a backend keyspace.
-                //
-                // 403 rather than 400: the token is well-formed and
-                // authenticated, so nothing about the *request* is malformed —
-                // it is the authorization context that is unusable. This matches
-                // the claimless-token case below.
-                let jwt_tenant = TenantId::parse(jwt_tenant).map_err(|e| RestError::Forbidden {
+            // The claim is authoritative for every request below, so it is
+            // validated *first* — before any consistency check and before it
+            // can reach a storage key. It used to be validated by nothing at
+            // all (issue #385), making it the one ingress that could put an
+            // arbitrary string into a backend keyspace.
+            //
+            // 403 rather than 400: the token is well-formed and
+            // authenticated, so nothing about the *request* is malformed —
+            // it is the authorization context that is unusable. This matches
+            // the claimless-token case below.
+            let claimed =
+                TenantId::from_claim(principal.tenant_id()).map_err(|e| RestError::Forbidden {
                     message: format!("Authenticated token carries an invalid tenant claim: {e}"),
                 })?;
+            if let Some(jwt_tenant) = claimed {
                 if config.multitenancy.strict_validation {
                     let resolver = TenantResolver::new(&config.multitenancy);
                     let resolved = resolver
@@ -341,6 +342,13 @@ impl TenantExtractor {
             // never calls `validate()`, and collapsing to a reserved default
             // would put every unauthenticated request in the shared tenant.
             reject_reserved_tenant(&config.default_tenant, TenantSource::Default)?;
+            tracing::debug!(
+                sub = %principal.subject(),
+                iss = %principal.issuer(),
+                tenant = %config.default_tenant,
+                "Authenticated token carries no tenant claim; serving the default tenant"
+            );
+            helios_observability::auth_metrics::record_tenant_claim_fallback();
             return Ok(TenantExtractor::new_with_url_route(
                 &config.default_tenant,
                 TenantSource::Default,

@@ -32,6 +32,7 @@ HFS_SERVER_PORT=3000 HFS_LOG_LEVEL=debug cargo run --bin hfs
 |---|---|---|
 | `HFS_SERVER_PORT` | `8080` | Server port |
 | `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names and the `HFS_BASE_URL` host on a loopback bind, no check on any other bind |
 | `HFS_LOG_LEVEL` | `info` | Log level: error, warn, info, debug, trace |
 | `HFS_BASE_URL` | `http://localhost:8080` | Public HTTP(S) base for Location headers and Bundle links |
 | `HFS_DATA_DIR` | `./data` | FHIR data directory, including search parameters |
@@ -53,10 +54,12 @@ a startup warning.
 |---|---|---|
 | `HFS_MAX_BODY_SIZE` | `134217728` | Max request body size in bytes (128 MiB), applied after decompression; sized for the largest per-patient Synthea Bundle (#1662); such a bundle takes minutes, so raise `HFS_REQUEST_TIMEOUT` too |
 | `HFS_LARGE_BUNDLE_CONCURRENCY` | `2` on SQLite, off elsewhere | Most Bundle requests with bodies of 8 MiB or more parsed and executed at once; further ones queue (#2020). A SQLite setting: unset, the gate is on (2) only when the primary backend is SQLite, where it stops write-lock timeouts under concurrent large imports; other backends handle that concurrency well, so it stays off there unless set. `0` disables it. The permit is taken after the body is buffered, so it bounds parse-and-execute memory, not the buffered bodies themselves, and time spent queued counts toward `HFS_REQUEST_TIMEOUT` — queued Bundles can time out without running if that is set tightly. |
-| `HFS_REQUEST_TIMEOUT` | `30` | Request timeout in seconds |
+| `HFS_REQUEST_TIMEOUT` | `30` | Request timeout in seconds; `/ui` routes answer within it plus 5 seconds (`504`), except a tenant delete |
 | `HFS_DEFAULT_PAGE_SIZE` | `20` | Default search result page size |
 | `HFS_MAX_PAGE_SIZE` | `1000` | Maximum search result page size |
 | `HFS_EVERYTHING_MAX_UNPAGED` | `10000` | Ceiling on `match` entries for an unpaged `Patient/$everything`; when reached the response is paged and carries a `next` link. |
+| `HFS_RATE_LIMIT_IPV6_PREFIX` | `64` | Prefix length (0-128) an unauthenticated IPv6 client is rate limited by (`$nl-search`, bulk-submit status polls); IPv4 clients are limited per address |
+| `HFS_TRUSTED_PROXIES` | (unset) | Comma-separated CIDR blocks or addresses of the reverse proxies in front of the server. Only a connection from one of them has its `X-Forwarded-For` read, and the per-address rate limits (`$nl-search`, bulk-submit status polls) then count the right-most address in it that is not itself a trusted proxy. Unset, the header is never read, so behind a proxy every anonymous client shares the proxy's bucket |
 
 ## Compression
 
@@ -67,7 +70,7 @@ a startup warning.
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_ENABLE_CORS` | `true` | Enable CORS |
-| `HFS_CORS_ORIGINS` | `*` | Allowed origins |
+| `HFS_CORS_ORIGINS` | `*` | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
 | `HFS_CORS_METHODS` | `GET,POST,PUT,PATCH,DELETE,OPTIONS` | Allowed methods |
 | `HFS_CORS_HEADERS` | `Content-Type,Authorization,Accept,...` | Allowed headers |
 
@@ -88,6 +91,8 @@ a startup warning.
 | `HFS_COMPOSITE_SYNC_MODE` | `asynchronous` | ES-backed composite write sync mode: asynchronous, synchronous, or hybrid |
 | `HFS_COMPOSITE_SYNC_SHUTDOWN_TIMEOUT` | `8` | Seconds the graceful shutdown spends flushing the composite sync queue to the search backend (#2277). What is still queued when it runs out is recorded as needs-reindex instead of written; `0` skips the flush. Runs after the bulk workers drain (`HFS_WORKER_SHUTDOWN_TIMEOUT`, 20 by default), so the two fit the usual 30 s grace period. Without a ledger (S3-backed composite) those items are only counted and logged |
 | `HFS_MONGODB_SOF_CURSOR_BATCH_SIZE` | `512` | Documents per cursor batch of a SQL-on-FHIR scan (`1` to `100000`; anything else fails startup). Lower = lower first-row latency on selective views (the first row waits for one full batch); higher = fewer round trips against a remote MongoDB (about 3,500 `getMore` per 1.8M rows at `512`, about 7,000 at `256`). Memory is bounded by this many documents per reply. |
+| `HFS_MONGODB_COMPOSITE_TUPLE_AUTO_CHECK` | `true` | A token+quantity composite search of a tenant without a `tuple_code` marker starts a background coverage check (one check at a time per instance, one per tenant; none while the post-upgrade block is in force); a clean tenant gets marked and switches to the tuple index without `$reindex`. `false` turns the check off on this instance. See `crates/persistence/mongodb/search-indexes.md` |
+| `HFS_MONGODB_COMPOSITE_TUPLE_AUTO_BLOCK_HOURS` | `24` | Hours, from its `blocked_at`, that the post-upgrade block (the `composite_tuple_auto_blocked` document in `search_layout`, written on an upgrade from generation 5 or lower) stops the background check; covers older instances still running after a rolling deploy. `0` keeps it until deleted; a hand-inserted block without `blocked_at` never expires. Stop every older instance before the grace ends. See `crates/persistence/mongodb/search-indexes.md` |
 
 MongoDB pool and timeout options resolve as: an explicitly set `HFS_MONGODB_*` variable (`MAX_CONNECTIONS`, `CONNECT_TIMEOUT_MS`, `SERVER_SELECTION_TIMEOUT_MS`) > the same option in the connection URI (`maxPoolSize`, `connectTimeoutMS`, `serverSelectionTimeoutMS`) > the HFS default (pool `10`, idle `60s`). `appName` and `maxIdleTimeMS` have no variable: URI, else the default (`helios-persistence`, `60s`). An unset variable defers to the URI; an unparsable one is treated as unset. `waitQueueTimeoutMS` has no effect (the Rust driver has no checkout timeout); watch `mongodb_pool_waiting_callers` and `mongodb_pool_checkout_wait_seconds` on `/metrics`. Full table: `README.md`, "MongoDB pool and timeout precedence".
 
@@ -313,6 +318,7 @@ endpoints.
 | `HFS_TENANT_ROUTING_MODE` | `header_only` | `header_only`, `url_path`, or `both` |
 | `HFS_TENANT_STRICT_VALIDATION` | `false` | Error if URL and header tenant disagree |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim carrying the tenant id when authentication is enabled (`helios-auth`); `HFS_JWT_TENANT_CLAIM` is refused at startup |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt (`helios-auth`) |
 
 ```bash
 # Via header, default

@@ -201,6 +201,7 @@ mod parquet_zip;
 pub mod reference_collector;
 pub mod remote_fetch;
 pub mod remote_resolver;
+pub mod run_limits;
 pub mod sqlquery;
 pub mod traits;
 
@@ -219,6 +220,7 @@ pub use remote_resolver::{
     AllowedBaseUrl, DenyReason, FetchDecision, RemoteResolveConfig, is_blocked_address,
     is_disallowed_ip, parse_allowed_base_urls,
 };
+pub use run_limits::{MAX_REPEAT_NODES_PER_RUN, RunLimits, run_blocking, with_run_limits};
 pub use sqlquery::{
     BINDABLE_PARAMETER_TYPES, BoundParam, ColumnFhirType, DependsOnView, InMemorySqlEngine,
     LibraryParameter, NativeDialect, Placeholder, QueryResult, ScanError, ScanResult,
@@ -660,6 +662,11 @@ pub enum SofError {
     /// `invalid`), not a silent empty-result.
     #[error("Referenced resource not found: {0}")]
     ReferencedResourceNotFound(String),
+
+    /// The run was cancelled through its [`RunLimits`] before it finished,
+    /// because the caller that was waiting for it went away.
+    #[error("View execution was cancelled")]
+    Cancelled,
 }
 
 /// Supported output content types for ViewDefinition transformations.
@@ -1907,6 +1914,8 @@ impl PreparedViewDefinition {
         let resolution_scope: std::sync::Arc<Vec<helios_fhir::FhirResource>> =
             std::sync::Arc::new(pool);
 
+        let limits = run_limits::current();
+
         // Process resources in parallel using rayon
         let results: Result<Vec<Vec<ProcessedRow>>, SofError> = chunk
             .resources
@@ -1922,7 +1931,10 @@ impl PreparedViewDefinition {
                     None
                 } else {
                     // Process single resource based on version
-                    Some(self.process_single_resource(resource_json, &resolution_scope))
+                    Some(run_limits::scope(limits.clone(), || {
+                        run_limits::check_cancelled()?;
+                        self.process_single_resource(resource_json, &resolution_scope)
+                    }))
                 }
             })
             .collect();
@@ -2864,6 +2876,10 @@ fn validate_view_definition<VD: ViewDefinitionTrait + Serialize>(
         };
     }
 
+    if let Some(selects) = json.get("select").and_then(serde_json::Value::as_array) {
+        check_crossed_iterations(selects)?;
+    }
+
     // Checks that depend on the relationship between selects — how a
     // `collection` attribute reads against an ancestor's `forEach`/
     // `forEachOrNull`/`repeat`, and whether `unionAll` branches agree on
@@ -3078,6 +3094,7 @@ where
         let mut filtered = Vec::new();
 
         for resource in resources {
+            run_limits::check_cancelled()?;
             let mut include_resource = true;
 
             // All where clauses must evaluate to true for the resource to be included
@@ -3271,21 +3288,26 @@ where
     S: ViewDefinitionSelectTrait + Sync,
     S::Select: ViewDefinitionSelectTrait,
 {
+    let limits = run_limits::current();
+
     // Process resources in parallel
     let resource_results: Result<Vec<_>, _> = resources
         .par_iter()
         .map(|resource| {
-            // Each thread gets its own local column vector
-            let mut local_columns = Vec::new();
-            let resource_rows = generate_rows_for_resource(
-                *resource,
-                selects,
-                &mut local_columns,
-                variables,
-                resolution_scope,
-                terminology,
-            )?;
-            Ok::<(Vec<String>, Vec<ProcessedRow>), SofError>((local_columns, resource_rows))
+            run_limits::scope(limits.clone(), || {
+                run_limits::check_cancelled()?;
+                // Each thread gets its own local column vector
+                let mut local_columns = Vec::new();
+                let resource_rows = generate_rows_for_resource(
+                    *resource,
+                    selects,
+                    &mut local_columns,
+                    variables,
+                    resolution_scope,
+                    terminology,
+                )?;
+                Ok::<(Vec<String>, Vec<ProcessedRow>), SofError>((local_columns, resource_rows))
+            })
         })
         .collect();
 
@@ -3419,6 +3441,8 @@ where
     S: ViewDefinitionSelectTrait,
     S::Select: ViewDefinitionSelectTrait,
 {
+    run_limits::check_cancelled()?;
+
     // Handle forEach and forEachOrNull
     if let Some(for_each_path) = select.for_each() {
         return expand_for_each_combinations(
@@ -3460,6 +3484,7 @@ where
     let mut new_combinations = Vec::new();
 
     for existing_combo in existing_combinations {
+        run_limits::check_cancelled()?;
         let mut new_combo = existing_combo.clone();
 
         // Add values from this select's columns
@@ -3587,6 +3612,7 @@ where
             let item_vars = vars_with_row_index(variables, 0);
             let mut new_combinations = Vec::new();
             for existing_combo in existing_combinations {
+                run_limits::check_cancelled()?;
                 let mut new_combo = existing_combo.clone();
 
                 if let Some(columns) = select.column() {
@@ -3635,6 +3661,7 @@ where
         let item_vars = vars_with_row_index(variables, idx);
 
         for existing_combo in existing_combinations {
+            run_limits::check_cancelled()?;
             let mut new_combo = existing_combo.clone();
 
             // Evaluate columns in the context of the iteration item
@@ -3688,6 +3715,7 @@ where
             // For each iteration item, we need to start with the combinations that have
             // the correct column values for this forEach scope
             for existing_combo in existing_combinations {
+                run_limits::check_cancelled()?;
                 // Find the combination that corresponds to this iteration item
                 // by looking at the values we set for columns in this forEach scope
                 let mut base_combo = existing_combo.clone();
@@ -3757,6 +3785,7 @@ where
 
             // For each iteration item, process all unionAll selects
             for existing_combo in existing_combinations {
+                run_limits::check_cancelled()?;
                 let mut base_combo = existing_combo.clone();
 
                 // Update the base combination with column values for this iteration item
@@ -3861,6 +3890,64 @@ pub const MAX_REPEAT_DEPTH: usize = 64;
 /// every level, so the list can grow exponentially with the data's depth.
 pub const MAX_REPEAT_NODES: usize = 10_000;
 
+/// Most iterations one output row may cross (#3130). Sibling `forEach`,
+/// `forEachOrNull` and `repeat` clauses form a cross product, so the rows of
+/// one resource grow as the product of their sizes. See
+/// [`crossed_iterations`] for how a view is counted.
+pub const MAX_CROSSED_ITERATIONS: usize = 8;
+
+/// Number of iterations each output row of `selects` crosses: the
+/// `forEach`, `forEachOrNull` and `repeat` clauses a row takes one element
+/// from, none of them nested in another.
+///
+/// Sibling clauses add up. An iterating clause counts once, or as the
+/// iterations nested in it when there are any, since those already run once
+/// per element of it. A `unionAll` counts as its widest branch, because its
+/// branches add rows rather than multiply them.
+pub fn crossed_iterations(selects: &[serde_json::Value]) -> usize {
+    selects
+        .iter()
+        .map(clause_crossed_iterations)
+        .fold(0, usize::saturating_add)
+}
+
+fn clause_crossed_iterations(clause: &serde_json::Value) -> usize {
+    let Some(clause) = clause.as_object() else {
+        return 0;
+    };
+    let nested = clause
+        .get("select")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, |selects| crossed_iterations(selects.as_slice()));
+    let widest_branch = clause
+        .get("unionAll")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|branches| branches.iter().map(clause_crossed_iterations).max())
+        .unwrap_or(0);
+    let inner = nested.saturating_add(widest_branch);
+    let iterates = ["forEach", "forEachOrNull", "repeat"]
+        .iter()
+        .any(|key| clause.get(*key).is_some_and(|value| !value.is_null()));
+    if iterates { inner.max(1) } else { inner }
+}
+
+/// Refuses `selects` with [`SofError::InvalidViewDefinition`] when its rows
+/// cross more than [`MAX_CROSSED_ITERATIONS`] iterations. Every runner
+/// checks this before it reads a resource: the in-process engine in
+/// [`PreparedViewDefinition::new`], and the SQLite, PostgreSQL and MongoDB
+/// runners when they compile the view.
+pub fn check_crossed_iterations(selects: &[serde_json::Value]) -> Result<(), SofError> {
+    let count = crossed_iterations(selects);
+    if count > MAX_CROSSED_ITERATIONS {
+        return Err(SofError::InvalidViewDefinition(format!(
+            "each row of this view crosses {count} iterations, more than the limit of \
+             {MAX_CROSSED_ITERATIONS}: sibling forEach, forEachOrNull and repeat clauses \
+             multiply each other's rows"
+        )));
+    }
+    Ok(())
+}
+
 /// Flatten a `repeat` recursive traversal into a pre-order list of descendant nodes.
 ///
 /// Mirrors the reference implementation's `recursiveTraverse`: starting from `context`'s node,
@@ -3870,7 +3957,8 @@ pub const MAX_REPEAT_NODES: usize = 10_000;
 /// what `%rowIndex` enumerates over.
 ///
 /// A traversal deeper than [`MAX_REPEAT_DEPTH`] or longer than [`MAX_REPEAT_NODES`] is an
-/// [`SofError::InvalidViewDefinition`].
+/// [`SofError::InvalidViewDefinition`]. Under [`RunLimits`] every collected node also counts
+/// against the run's budget, and a cancelled run stops here with [`SofError::Cancelled`].
 fn collect_repeat_nodes(
     context: &EvaluationContext,
     repeat_paths: &[&str],
@@ -3911,6 +3999,7 @@ fn collect_repeat_nodes_at(
                     "repeat traversal collected more than {MAX_REPEAT_NODES} nodes"
                 )));
             }
+            run_limits::charge_repeat_node()?;
             let child_context = create_iteration_context(&child_item, variables, context);
             out.push(child_item);
             collect_repeat_nodes_at(&child_context, repeat_paths, variables, out, depth + 1)?;
@@ -3947,6 +4036,7 @@ where
     // Process each existing combination, emitting one row per traversed node (cross product).
     for existing_combo in existing_combinations {
         for (idx, node) in nodes.iter().enumerate() {
+            run_limits::check_cancelled()?;
             // Each traversed node gets its own `%rowIndex` (its position in the flattened list).
             let item_vars = vars_with_row_index(variables, idx);
             let node_context = create_iteration_context(node, &item_vars, context);
@@ -4995,6 +5085,83 @@ mod tests {
             "select": [{ "column": [{ "name": "id", "path": "id" }] }]
         }));
         assert!(validate_view_definition(&vd).is_ok());
+    }
+
+    /// Sibling iterations add up, nested ones count as the deepest
+    /// iterations under them, and a `unionAll` as its widest branch (#3130).
+    #[test]
+    fn crossed_iterations_counts_siblings_not_nesting() {
+        use serde_json::json;
+        let column = json!([{ "name": "c", "path": "id" }]);
+        let each = |path: &str| json!({ "forEach": path, "column": column.clone() });
+        let cases = [
+            (json!([{ "column": column.clone() }]), 0),
+            (json!([each("name")]), 1),
+            (json!([each("name"), each("telecom"), each("address")]), 3),
+            (
+                json!([{ "forEachOrNull": "contact", "select": [{ "forEach": "telecom",
+                    "select": [{ "repeat": ["extension"], "column": column.clone() }] }] }]),
+                1,
+            ),
+            (
+                json!([{ "forEach": "contact", "select": [each("telecom"), each("name.given")] }]),
+                2,
+            ),
+            (
+                json!([each("name"), { "unionAll": [
+                    each("telecom"),
+                    { "select": [each("address"), each("identifier")] },
+                    { "column": column.clone() }
+                ] }]),
+                3,
+            ),
+            (
+                json!([{ "forEach": "contact", "unionAll": [
+                    { "column": column.clone() },
+                    { "select": [each("telecom"), each("name.given")] }
+                ] }]),
+                2,
+            ),
+        ];
+        for (selects, expected) in cases {
+            let selects = selects.as_array().expect("cases are select arrays").clone();
+            assert_eq!(crossed_iterations(&selects), expected, "{selects:?}");
+        }
+    }
+
+    /// A view whose rows cross more sibling iterations than
+    /// `MAX_CROSSED_ITERATIONS` is refused before any resource is read, with
+    /// a message that names the limit (#3130).
+    #[cfg(feature = "R4")]
+    #[test]
+    fn validate_view_definition_refuses_more_crossed_iterations_than_the_limit() {
+        let view = |iterations: usize| {
+            let select: Vec<serde_json::Value> = (0..iterations)
+                .map(|index| {
+                    serde_json::json!({
+                        "forEach": "name",
+                        "column": [{ "name": format!("family_{index}"), "path": "family" }]
+                    })
+                })
+                .collect();
+            view_definition_from_json(serde_json::json!({
+                "status": "active",
+                "resource": "Patient",
+                "select": select
+            }))
+        };
+        assert!(validate_view_definition(&view(MAX_CROSSED_ITERATIONS)).is_ok());
+        let message = invalid_view_definition_message(
+            validate_view_definition(&view(MAX_CROSSED_ITERATIONS + 1))
+                .expect_err("one iteration over the limit must fail"),
+        );
+        assert!(
+            message.contains(&format!(
+                "crosses {} iterations, more than the limit of {MAX_CROSSED_ITERATIONS}",
+                MAX_CROSSED_ITERATIONS + 1
+            )),
+            "got: {message}"
+        );
     }
 
     /// #821: the generated FHIR struct's own `Serialize` impl carries no

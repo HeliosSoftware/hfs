@@ -18,8 +18,9 @@
 //!   returned; unknown resource types or parameters fail closed.
 //!
 //! A per-key sliding-window rate limiter plus a daily ceiling and an input
-//! length cap protect the operator's LLM credentials; limits are
-//! `HFS_NL_SEARCH_*`-configurable.
+//! length cap protect the operator's LLM credentials; a server-wide daily
+//! ceiling on provider calls bounds the total whatever the number of keys.
+//! Limits are `HFS_NL_SEARCH_*`-configurable.
 
 use axum::{
     Json,
@@ -158,6 +159,10 @@ where
     // user sees an error. Two calls, hard maximum.
     let mut attempt = 0;
     let response = loop {
+        charge_global_llm_call(
+            &NL_SEARCH_GLOBAL_LIMITER,
+            config.nl_search_global_daily_limit,
+        )?;
         let raw = call_llm(
             &config.nl_search_base_url,
             &api_key,
@@ -514,6 +519,27 @@ fn check_rate_limit(key: &str, limit: u32, window: Duration, daily_limit: u32) -
         })
 }
 
+/// One bucket for the whole server: every LLM call this surface makes is
+/// counted here, whichever key the request was admitted under.
+static NL_SEARCH_GLOBAL_LIMITER: RateLimiter = RateLimiter::new();
+
+const GLOBAL_LIMIT_KEY: &str = "global";
+
+/// Counts one LLM call against the server-wide daily ceiling, refusing it
+/// once `daily_limit` calls have been made this UTC day. `0` disables the
+/// ceiling and counts nothing.
+fn charge_global_llm_call(limiter: &RateLimiter, daily_limit: u32) -> RestResult<()> {
+    if daily_limit == 0 {
+        return Ok(());
+    }
+    limiter
+        .check(GLOBAL_LIMIT_KEY, u32::MAX, Duration::ZERO, daily_limit)
+        .map_err(|limited| RestError::TooManyRequests {
+            message: "Server-wide daily natural-language search limit reached".to_string(),
+            retry_after_secs: Some(limited.retry_after_secs),
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,6 +771,32 @@ mod tests {
         }
         let err = check_rate_limit(key2, 100, Duration::from_secs(60), 2).unwrap_err();
         assert!(matches!(err, RestError::TooManyRequests { .. }));
+    }
+
+    #[test]
+    fn global_ceiling_refuses_the_call_after_the_last_one_allowed() {
+        let limiter = RateLimiter::new();
+        for _ in 0..3 {
+            charge_global_llm_call(&limiter, 3).unwrap();
+        }
+        match charge_global_llm_call(&limiter, 3).unwrap_err() {
+            RestError::TooManyRequests {
+                retry_after_secs: Some(secs),
+                ..
+            } => assert!((1..=86_400).contains(&secs), "retry after {secs}"),
+            other => panic!("expected TooManyRequests, got {other:?}"),
+        }
+        assert!(charge_global_llm_call(&limiter, 3).is_err());
+    }
+
+    #[test]
+    fn global_ceiling_of_zero_is_disabled_and_counts_nothing() {
+        let limiter = RateLimiter::new();
+        for _ in 0..50 {
+            charge_global_llm_call(&limiter, 0).unwrap();
+        }
+        charge_global_llm_call(&limiter, 1).unwrap();
+        assert!(charge_global_llm_call(&limiter, 1).is_err());
     }
 
     /// The checked-in prompt carries the abuse-prevention instructions and

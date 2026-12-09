@@ -218,6 +218,8 @@ chart-approximate-history-note = Näherungswert: aus den jüngsten Schreibvorgä
 chart-legend-history-loading = Verlauf wird geladen
 chart-counts-unsupported = Ressourcenzählungen sind für dieses Speicher-Backend nicht verfügbar.
 chart-counts-unsupported-note = Dieses Speicher-Backend kann gespeicherte Ressourcen nicht zählen, daher werden weder Summen noch ein Diagramm angezeigt. Das bedeutet nicht, dass der Mandant leer ist.
+chart-withheld = Ressourcenzahlen werden ohne verifizierte Anmeldung nicht angezeigt.
+chart-withheld-note = Es werden weder Summen noch ein Diagramm angezeigt: Diese Anfrage enthält keine verifizierte Anmeldung, daher kann der Server nicht feststellen, für welchen Mandanten er Zahlen zeigen darf. Das bedeutet nicht, dass der Mandant leer ist.
 # #1078: wann die Zahlen auf der Seite gelesen wurden. $time ist eine UTC-Uhrzeit,
 # mit vorangestelltem Datum, wenn sie nicht von heute ist (z. B. "14:02:31 UTC").
 chart-as-of = Stand: { $time }.
@@ -275,6 +277,8 @@ history-metadata-hidden = { $count ->
    *[other] { $count } Metadatenänderungen ausgeblendet
 }
 history-textual = Vollständigen Text-Diff anzeigen
+history-changes-truncated = Es werden nur die ersten { $count } Feldänderungen angezeigt; diese Versionen unterscheiden sich in weiteren.
+history-textual-truncated = Es werden nur die ersten { $count } Zeilen angezeigt; diese Versionen sind für eine vollständige zeilenweise Ansicht zu unterschiedlich.
 history-only-metadata = Zwischen diesen Versionen änderten sich nur die Metadaten.
 history-identical = Diese beiden Versionen sind identisch.
 history-deleted = { $version } ist eine Löschung — es gibt nichts zu vergleichen.
@@ -1102,6 +1106,7 @@ lib-tables-target-not-a-table = Keine Tabelle
 lib-tables-target-not-a-table-detail = Es kann nur eine ViewDefinition, eine SQL View, ein ValueSet oder eine ConceptMap gelesen werden.
 lib-tables-target-unresolved = Nicht nachgeschlagen
 lib-tables-target-unresolved-detail = Nur die ersten { $max } verschiedenen Abhängigkeiten werden nachgeschlagen.
+lib-tables-target-withheld-detail = { $resource } ist keine gespeicherte ViewDefinition oder SQL View. Für die Prüfung auf dem Terminologieserver ist die Suchberechtigung für ValueSet und ConceptMap erforderlich, die diese Sitzung nicht hat.
 lib-tables-add-table-label = Tabelle
 lib-tables-add-table-placeholder = Tabelle hinzufügen…
 lib-tables-add-table-fallback-placeholder = ViewDefinition/{"{"}id{"}"} oder Library/{"{"}id{"}"}
@@ -1916,6 +1921,8 @@ auth-bearer-only = Die Authentifizierung ist auf diesem Server aktiviert, aber k
 auth-admin-scope = Diese Seite verwaltet Mandanten und Massenimport-Übermittlungen für den gesamten Server. Ihre Anmeldung enthält keinen System-Scope mit der nötigen Berechtigung (system/*.r zum Anzeigen, system/*.c zum Anlegen, system/*.d zum Löschen), daher wurde die Anfrage abgelehnt.
 auth-admin-tenant-bound = Diese Seite verwaltet Mandanten und Massenimport-Übermittlungen für den gesamten Server. Ihre Anmeldung ist an einen Mandanten gebunden und kann den Server daher unabhängig von ihren Scopes nicht verwalten. Melden Sie sich mit einem Systemkonto ohne Mandanten-Claim an.
 auth-unverified-session = Dieser Server konnte das Zugriffstoken Ihrer Anmeldung nicht verifizieren und kann daher nicht feststellen, welchen Mandanten Sie sehen dürfen; diese Seite wurde abgelehnt. Melden Sie sich ab und erneut an; tritt das weiterhin auf, bitten Sie die Administration, die Token-Validierung des Servers zu prüfen (Aussteller, Zielgruppe und Signaturschlüssel).
+auth-login-unavailable = Anmeldung fehlgeschlagen: Dieser Server konnte die Anmeldung nicht abschließen. Das Problem liegt beim Server, nicht bei Ihrer Anfrage. Versuchen Sie es gleich noch einmal; tritt das weiterhin auf, bitten Sie die Administration, das Serverprotokoll zu prüfen.
+auth-tenant-claim-refused = Ihre Anmeldung ist verifiziert, aber der im Zugriffstoken genannte Mandant kann von diesem Server nicht bedient werden (der Claim ist fehlerhaft oder nennt einen für interne Zwecke reservierten Mandanten); diese Seite wurde daher abgelehnt. Bitten Sie die Administration, den Mandanten-Claim zu prüfen, den Ihr Identitätsanbieter für Ihr Konto ausstellt.
 batch-sign-in-required = Dieser Server hat keine Browser-Anmeldung konfiguriert, daher kann diese Seite die Anfrage nicht authentifizieren. Setzen Sie HFS_UI_LOGIN_CLIENT_ID, um Bundles von hier auszuführen.
 batch-too-large = Das Bundle ist größer, als dieser Server annimmt. Teilen Sie es in kleinere Bundles auf oder erhöhen Sie HFS_MAX_BODY_SIZE auf dem Server.
 batch-connection-dropped = Die Verbindung wurde geschlossen, bevor der Server geantwortet hat. Falls Ihre Sitzung abgelaufen ist, melden Sie sich erneut an; das Bundle kann auch größer sein, als dieser Server annimmt.

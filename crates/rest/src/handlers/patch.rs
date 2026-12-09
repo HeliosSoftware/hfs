@@ -15,8 +15,16 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use helios_persistence::core::{ConditionalStorage, PatchFormat, ResourceStorage, SearchProvider};
+use helios_auth::{FhirOperation, Principal, SmartScopePolicy};
+use helios_persistence::core::{
+    ConditionalStorage, PatchFormat, ResourceStorage, SearchProvider, StoredContentUse,
+    patch_stored_content_use,
+};
+use helios_persistence::search::SearchParameterRegistry;
+use helios_persistence::types::StoredResource;
+use parking_lot::RwLock;
 use serde_json::Value;
+use std::sync::Arc;
 use tracing::debug;
 
 use crate::error::{RestError, RestResult};
@@ -30,9 +38,148 @@ use crate::responses::format_resource_response;
 use crate::responses::headers::ResourceHeaders;
 use crate::state::AppState;
 
+/// What the caller's `read` grant on the patched type lets a patch disclose.
+///
+/// A patch is authorized as an update, and an update grant is not a grant to
+/// read. Two things about a patch answer what the resource holds: the patched
+/// resource in the response, and a patch that uses stored content (see
+/// [`patch_stored_content_use`]). One that tests it confirms a value by its
+/// success or failure even when no body is returned; one that relocates it
+/// (a JSON Patch `copy` or `move`) can have the value quoted back by a
+/// validation failure of the patched resource (#3485). Both need `read` on
+/// the type, confined to the launch patient's compartment when that grant
+/// rests on a `patient/` scope. Without a principal (authentication disabled)
+/// nothing is withheld.
+pub(crate) struct StoredContentGrant(Option<PatientCompartment>);
+
+impl StoredContentGrant {
+    /// The `read` grant `principal` holds on `resource_type`.
+    pub(crate) fn of(principal: Option<&Principal>, resource_type: &str) -> Self {
+        let Some(principal) = principal else {
+            return Self(Some(PatientCompartment::unconfined()));
+        };
+        Self(
+            SmartScopePolicy::check(principal, resource_type, FhirOperation::Read)
+                .ok()
+                .map(|scope| PatientCompartment::from_access_scope(Some(&scope))),
+        )
+    }
+
+    /// True when the grant covers every resource of the type.
+    pub(crate) fn is_unconfined(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|compartment| !compartment.is_confined())
+    }
+
+    /// Refuses, with `403`, a patch that tests or relocates the content of
+    /// `existing` when the grant does not cover reading it.
+    pub(crate) fn admit_use_of(
+        &self,
+        registry: impl FnOnce() -> Arc<RwLock<SearchParameterRegistry>>,
+        existing: &StoredResource,
+        patch: &PatchFormat,
+    ) -> RestResult<()> {
+        let Some(usage) = patch_stored_content_use(patch) else {
+            return Ok(());
+        };
+        match &self.0 {
+            Some(compartment) => compartment.assert_member(
+                registry,
+                existing.fhir_version(),
+                existing.content(),
+                &format!("a patch that {} the stored content", verb(usage)),
+            ),
+            None => Err(use_needs_read(existing.resource_type(), None, usage)),
+        }
+    }
+
+    /// [`Self::admit_use_of`] for a patch whose target is not loaded before
+    /// the patch is evaluated: a conditional patch, and a Bundle entry.
+    /// Membership of a compartment cannot be judged first there, so a grant
+    /// that rests on a `patient/` scope is refused too. `entry` names the
+    /// Bundle entry the refusal is about.
+    pub(crate) fn admit_unseen_use(
+        &self,
+        resource_type: &str,
+        patch: &PatchFormat,
+        entry: Option<&str>,
+    ) -> RestResult<()> {
+        let Some(usage) = patch_stored_content_use(patch) else {
+            return Ok(());
+        };
+        if self.is_unconfined() {
+            return Ok(());
+        }
+        if self.0.is_none() {
+            return Err(use_needs_read(resource_type, entry, usage));
+        }
+        let location = entry.map(|entry| format!(" ({entry})")).unwrap_or_default();
+        let verb = verb(usage);
+        let moment = match usage {
+            StoredContentUse::Tests => "the test runs",
+            StoredContentUse::Relocates => "the patch is applied",
+        };
+        Err(RestError::Forbidden {
+            message: format!(
+                "A patch that {verb} stored content of {resource_type}{location} is not available \
+                 here under a patient/ read scope: the target cannot be confined to the launch \
+                 patient's compartment before {moment}; use PATCH {resource_type}/[id]"
+            ),
+        })
+    }
+
+    /// Whether the patched resource may be returned: the grant must cover the
+    /// resource as it was before the patch and as it is stored now.
+    pub(crate) fn discloses(
+        &self,
+        registry: impl Fn() -> Arc<RwLock<SearchParameterRegistry>>,
+        before: &StoredResource,
+        after: &StoredResource,
+    ) -> bool {
+        self.0.as_ref().is_some_and(|compartment| {
+            compartment.is_member(&registry, before.fhir_version(), before.content())
+                && compartment.is_member(&registry, after.fhir_version(), after.content())
+        })
+    }
+}
+
+fn verb(usage: StoredContentUse) -> &'static str {
+    match usage {
+        StoredContentUse::Tests => "tests",
+        StoredContentUse::Relocates => "relocates",
+    }
+}
+
+/// The `403` for a patch that tests or relocates stored content without a
+/// `read` grant.
+fn use_needs_read(resource_type: &str, entry: Option<&str>, usage: StoredContentUse) -> RestError {
+    let location = entry.map(|entry| format!(" ({entry})")).unwrap_or_default();
+    let reason = match usage {
+        StoredContentUse::Tests => {
+            "the patch tests stored content (a JSON Patch 'test' operation or a FHIRPath where() \
+             predicate), and its outcome tells what the resource holds"
+        }
+        StoredContentUse::Relocates => {
+            "the patch relocates stored content (a JSON Patch 'copy' or 'move' operation), and \
+             its outcome can tell what the resource holds"
+        }
+    };
+    RestError::Forbidden {
+        message: format!("Insufficient scope for read on {resource_type}{location}: {reason}"),
+    }
+}
+
 /// Handler for the patch interaction.
 ///
 /// Applies a partial update to a resource.
+///
+/// The patched resource is returned only to a caller that may read it: one
+/// whose token holds `update` without `read` on the type is answered as with
+/// `Prefer: return=minimal` (or with the OperationOutcome it asked for), and
+/// a patch that tests or relocates stored content (a JSON Patch `test`,
+/// `copy` or `move`, a FHIRPath `where()` predicate) is refused with `403`.
+/// See `StoredContentGrant`.
 ///
 /// # HTTP Request
 ///
@@ -121,6 +268,13 @@ where
         "patch",
     )?;
 
+    let read = StoredContentGrant::of(principal.as_ref().map(|p| &p.0), &resource_type);
+    read.admit_use_of(
+        || state.storage().search_param_registry(tenant.context()),
+        &existing,
+        &patch_format,
+    )?;
+
     // Check the If-Match precondition (RFC 9110 §13.1.1).
     //
     // List-aware: satisfied when ANY supplied entity-tag matches. A malformed
@@ -145,11 +299,18 @@ where
     // Apply the patch: the applier `PATCH [type]?criteria` uses inside the
     // storage layer (#1406). It refuses a patch that changes `resourceType` or
     // `id`.
-    let patched_content = helios_persistence::core::apply_patch_for_version(
+    let mut patched_content = helios_persistence::core::apply_patch_for_version(
         existing.content(),
         &patch_format,
         existing.fhir_version(),
     )?;
+    super::subscription_activation::apply(
+        &state,
+        existing.fhir_version(),
+        &resource_type,
+        &mut patched_content,
+        Some(existing.content()),
+    );
 
     // The patch may not move the resource out of the compartment (#1618).
     compartment.assert_member(
@@ -214,16 +375,26 @@ where
         )),
     );
 
-    build_patch_response(&stored, headers, &prefer, negotiated.format).map(|mut response| {
-        response
-            .extensions_mut()
-            .insert(helios_audit::AuditResponseContext {
-                resource_type: Some(resource_type.clone()),
-                resource_id: Some(stored.id().to_string()),
-                patient_reference: extract_patient_from_resource(&resource_type, stored.content()),
-            });
-        response
-    })
+    let disclose = read.discloses(
+        || state.storage().search_param_registry(tenant.context()),
+        &existing,
+        &stored,
+    );
+    build_patch_response(&stored, headers, &prefer, negotiated.format, disclose).map(
+        |mut response| {
+            response
+                .extensions_mut()
+                .insert(helios_audit::AuditResponseContext {
+                    resource_type: Some(resource_type.clone()),
+                    resource_id: Some(stored.id().to_string()),
+                    patient_reference: extract_patient_from_resource(
+                        &resource_type,
+                        stored.content(),
+                    ),
+                });
+            response
+        },
+    )
 }
 
 /// Conditional patch handler.
@@ -336,6 +507,9 @@ where
 
     let patch_format = parse_patch_format(content_type, &body)?;
 
+    let read = StoredContentGrant::of(principal.as_ref().map(|p| &p.0), &resource_type);
+    read.admit_unseen_use(&resource_type, &patch_format, None)?;
+
     let prepared = state
         .storage()
         .prepare_conditional_patch(
@@ -350,7 +524,17 @@ where
 
     use helios_persistence::core::ConditionalPatchPreparation;
     match prepared {
-        ConditionalPatchPreparation::Ready { current, patched } => {
+        ConditionalPatchPreparation::Ready {
+            current,
+            mut patched,
+        } => {
+            super::subscription_activation::apply(
+                &state,
+                current.fhir_version(),
+                &resource_type,
+                &mut patched,
+                Some(current.content()),
+            );
             state
                 .validation()
                 .check_write(
@@ -394,7 +578,8 @@ where
                 )),
             );
             let headers = ResourceHeaders::from_stored(&stored, &state);
-            build_patch_response(&stored, headers, &prefer, negotiated.format).map(
+            let disclose = read.is_unconfined();
+            build_patch_response(&stored, headers, &prefer, negotiated.format, disclose).map(
                 |mut response| {
                     response
                         .extensions_mut()
@@ -470,11 +655,18 @@ fn require_writable_answer(format: FhirFormat, prefer: &PreferHeader) -> RestRes
 /// [`format_resource_response`], as on create and update, so a build without
 /// the `xml` feature refuses an XML request with `406`. `Prefer:
 /// return=minimal` sends no body and needs no format.
+///
+/// `disclose` is whether the caller may read the patched resource (see
+/// [`StoredContentGrant`]). When it may not, the default
+/// `return=representation` is answered as `return=minimal`; the
+/// OperationOutcome names only the type and id the request addressed and is
+/// sent either way.
 fn build_patch_response(
-    stored: &helios_persistence::types::StoredResource,
+    stored: &StoredResource,
     headers: ResourceHeaders,
     prefer: &PreferHeader,
     format: FhirFormat,
+    disclose: bool,
 ) -> RestResult<Response> {
     let content = match prefer.return_preference() {
         Some("minimal") => return Ok((StatusCode::OK, headers.to_header_map()).into_response()),
@@ -488,6 +680,7 @@ fn build_patch_response(
                 }
             }]
         }),
+        _ if !disclose => return Ok((StatusCode::OK, headers.to_header_map()).into_response()),
         _ => stored.content_with_meta(),
     };
 

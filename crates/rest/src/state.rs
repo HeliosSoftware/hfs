@@ -650,7 +650,7 @@ impl<S: ResourceStorage> AppState<S> {
     /// Returns the configured terminology server URL, if any.
     ///
     /// When `Some`, the search handler will use this URL to expand ValueSets
-    /// for `:in` and `:not-in` search modifiers.
+    /// for the `:in` search modifier and token `:below` / `:above`.
     pub fn terminology_server_url(&self) -> Option<&str> {
         self.config.terminology_server.as_deref()
     }

@@ -245,6 +245,80 @@ async fn postgres_unattributed_import_cannot_replace_a_native_import() {
     native_import_contract(backend).await;
 }
 
+/// A ConceptMap a native importer built is owned too: an unattributed bundle
+/// with the same canonical URL cannot replace it, and the importer can still
+/// update it.
+async fn native_concept_map_contract<B>(backend: B)
+where
+    B: TerminologyBackend + BundleImportBackend + Clone + 'static,
+{
+    let importer: Arc<dyn BundleImportBackend> = Arc::new(backend.clone());
+    let id = "snomed-assoc-900000000000526001";
+    let url = "http://snomed.info/sct?fhir_cm=900000000000526001";
+    let stored_title = |backend: &B| {
+        backend
+            .resource_by_id("ConceptMap", id)
+            .unwrap()
+            .expect("the native map is still stored")["title"]
+            .clone()
+    };
+
+    let stats = importer
+        .import_native_bundle(
+            &TenantContext::system(),
+            &bundle(&[concept_map(id, url, "Native title", "x")]),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert_eq!(stats.concept_maps, 1);
+
+    let errors = import_as(&importer, &[concept_map(id, url, "Replaced", "y")], None).await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("authoritative source"), "{errors:?}");
+    assert_eq!(stored_title(&backend), "Native title");
+
+    let errors = import_as(
+        &importer,
+        &[concept_map("other-id", url, "Replaced", "y")],
+        None,
+    )
+    .await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(stored_title(&backend), "Native title");
+
+    let stats = importer
+        .import_native_bundle(
+            &TenantContext::system(),
+            &bundle(&[concept_map(id, url, "Native update", "z")]),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert_eq!(stored_title(&backend), "Native update");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_unattributed_import_cannot_replace_a_native_concept_map() {
+    native_concept_map_contract(
+        helios_hts::backends::SqliteTerminologyBackend::in_memory().unwrap(),
+    )
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_unattributed_import_cannot_replace_a_native_concept_map() {
+    let url = common::pg_http_url().await;
+    let backend = helios_hts::backends::PostgresTerminologyBackend::new(url)
+        .await
+        .unwrap();
+    native_concept_map_contract(backend).await;
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_unattributed_import_cannot_replace_owned_content() {
@@ -359,6 +433,111 @@ where
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(read(&id).unwrap().0, "Owner update");
     assert_eq!(read(&format!("renamed-{tag}")), None);
+}
+
+/// `$translate` without a `url` answers from the maps of the strongest rank
+/// that match, so an unattributed map cannot add targets beside an owner's
+/// mapping of the same code (#3225). Naming a map by `url` still answers from
+/// that map alone.
+async fn translate_strongest_rank_contract<B>(backend: B)
+where
+    B: TerminologyBackend + BundleImportBackend + Clone + 'static,
+{
+    let importer: Arc<dyn BundleImportBackend> = Arc::new(backend.clone());
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let source = format!("http://src.example/{tag}");
+    let map = |url: &str, target_system: &str, target: &str| {
+        json!({
+            "resourceType": "ConceptMap",
+            "url": url,
+            "status": "active",
+            "group": [{
+                "source": source,
+                "target": target_system,
+                "element": [{"code": "a", "target": [{"code": target, "equivalence": "equivalent"}]}]
+            }]
+        })
+    };
+    let translate = |url: Option<String>, target_system: Option<&str>| {
+        let backend = backend.clone();
+        let request = helios_hts::types::TranslateRequest {
+            url,
+            system: Some(source.clone()),
+            target_system: target_system.map(String::from),
+            code: "a".into(),
+            ..Default::default()
+        };
+        async move {
+            let mut codes = helios_hts::traits::ConceptMapOperations::translate(
+                &backend,
+                &TenantContext::system(),
+                request,
+            )
+            .await
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|m| m.concept_code)
+            .collect::<Vec<_>>();
+            codes.sort();
+            codes
+        }
+    };
+
+    let unknown_url = format!("http://imports.example/cm/{tag}");
+    let other_unknown_url = format!("http://imports.example/cm/other-{tag}");
+    let owner_url = format!("{OWNER_BASE}/ConceptMap/translate-{tag}");
+    let target = "http://target.example/cs";
+    let other_target = "http://other-target.example/cs";
+
+    let unknown = [
+        map(&unknown_url, target, "EVIL"),
+        map(&other_unknown_url, other_target, "OTHER"),
+    ];
+    assert!(import_as(&importer, &unknown, None).await.is_empty());
+    assert_eq!(
+        translate(None, None).await,
+        ["EVIL", "OTHER"],
+        "with only unknown-ranked maps, every match answers"
+    );
+
+    let owned = [map(&owner_url, target, "x")];
+    assert!(
+        import_as(&importer, &owned, Some(OWNER_BASE))
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        translate(None, None).await,
+        ["x"],
+        "an unknown-ranked map answered beside the owner's"
+    );
+    assert_eq!(translate(Some(owner_url), None).await, ["x"]);
+    assert_eq!(translate(Some(unknown_url), None).await, ["EVIL"]);
+    assert_eq!(
+        translate(None, Some(other_target)).await,
+        ["OTHER"],
+        "the rank is chosen among the maps that match the request"
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_translate_answers_from_the_strongest_rank() {
+    translate_strongest_rank_contract(
+        helios_hts::backends::SqliteTerminologyBackend::in_memory().unwrap(),
+    )
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_translate_answers_from_the_strongest_rank() {
+    let url = common::pg_http_url().await;
+    let backend = helios_hts::backends::PostgresTerminologyBackend::new(url)
+        .await
+        .unwrap();
+    translate_strongest_rank_contract(backend).await;
 }
 
 #[cfg(feature = "sqlite")]
