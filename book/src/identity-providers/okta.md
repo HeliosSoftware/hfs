@@ -421,7 +421,7 @@ refuses to start without them. The browser login is off unless
 | `HFS_UI_LOGIN_CLIENT_SECRET` | *(unset)* | Client secret of a confidential login application. Leave unset for a public PKCE client. |
 | `HFS_UI_LOGIN_REDIRECT_URI` | `{HFS_BASE_URL}/ui/callback` | Redirect URI registered at the IdP. Derived from `HFS_BASE_URL`, trailing slash trimmed. |
 | `HFS_UI_LOGIN_SCOPES` | `openid profile email` | Scopes requested at login. Override it; see below. |
-| `HFS_UI_LOGIN_COOKIE_SECURE` | `true` | `Secure` attribute of the session cookie. `false` or `0` is for plain-HTTP local development and logs a warning. |
+| `HFS_UI_LOGIN_COOKIE_SECURE` | `true` | `Secure` attribute of the session cookie, which is then named `__Host-hfs_session`. `false` or `0` is for plain-HTTP local development and logs a warning; the cookie is then named `hfs_session`. |
 | `HFS_BASE_URL` | `http://localhost:8080` | Public base URL; feeds the default redirect URI. |
 | `HFS_SERVER_PORT` | `8080` | Port to listen on. |
 | `HFS_UI_ENABLED` | `true` | Enables the `/ui` router. Has no effect on builds without the `ui` feature, where `/ui` is always 404. |
@@ -538,6 +538,31 @@ Observed: the GET on Patient returns 200. The POST returns `403 Forbidden`
 with `details.text` `Forbidden: insufficient scope for create on Patient`.
 The GET on Observation returns `403 Forbidden` with `details.text`
 `Forbidden: insufficient scope for search on Observation`.
+
+The read-only token must also be refused everywhere a destructive or
+administrative action is possible:
+
+```bash
+for req in "POST /Patient/\$purge" "POST /\$reindex" "POST /\$bulk-submit" \
+           "POST /admin/tenants" "DELETE /admin/tenants/probe?purge=true" \
+           "GET /admin/tenants"; do
+  set -- $req
+  curl -s -o /dev/null -w "$req: %{http_code}\n" -X "$1" \
+    -H "Authorization: Bearer $READONLY_TOKEN" "$HFS$2"
+done
+```
+
+Expected: `403` on each of the six lines. This block was **not run** against
+an Okta org; the answers are the ones HFS gives a token whose only SMART
+scope is `system/Patient.rs`. The `details.text` of each refusal names what
+is missing: the `system/purge`, `system/reindex` or `system/bulk-submit`
+scope on the three operations, and a `system/*` scope with `c`, `d` or `r` on
+the three `/admin/tenants` requests. Unlike a `system/*.rs` token, this one
+cannot list tenants either, because its scope is not a `system/*` scope.
+
+`POST /$bulk-submit` answers `501` instead of `403` where Bulk Data Submit is
+not served: with `HFS_BULK_SUBMIT_ENABLED=false`, or on a storage backend
+that cannot run it. That check comes before the scope check.
 
 ### Bad tokens
 
@@ -744,6 +769,12 @@ only.
   not tried. An Okta Verify push was not tried either: the method was
   inactive in the org.
 - **Other storage backends and multi-version builds.**
+- **The read-only token on the administrative routes.** The loop in step 7
+  that sends `$purge`, `$reindex`, `$bulk-submit` and the `/admin/tenants`
+  requests with the read-only token was not run against an Okta org. Its
+  expected answers come from the HFS code and are covered by the integration
+  test `crates/rest/tests/read_only_system_role_refusals.rs`, which uses a
+  stand-in token with the scope `system/Patient.rs`.
 - **`/ui/` with a trailing slash.** Only `/ui` was checked.
 - **Scopes from `roles` or from a string `scp`, and the launch-context
   claims.** HFS gained them after the setup was verified. They are

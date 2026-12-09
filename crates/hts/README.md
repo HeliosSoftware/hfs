@@ -2,7 +2,7 @@
 
 A FHIR Terminology Server built in Rust, implementing the [HL7 FHIR Terminology Service](http://hl7.org/fhir/terminology-service.html) specification. HTS runs as a standalone binary and can be wired into any of the other Helios Software binaries via a single environment variable:
 
-- [HFS](../hfs/README.md) - `HFS_TERMINOLOGY_SERVER` enables `:in`/`:not-in` search modifiers and FHIRPath `memberOf()`/`subsumes()` ([details](../hfs/README.md#configuration))
+- [HFS](../hfs/README.md) - `HFS_TERMINOLOGY_SERVER` enables the `:in` and token `:below`/`:above` search modifiers (`:not-in` is not implemented) and FHIRPath `memberOf()`/`subsumes()` ([details](../hfs/README.md#configuration))
 - [FHIRPath CLI and Server](../fhirpath/README.md) - `FHIRPATH_TERMINOLOGY_SERVER` powers terminology-aware FHIRPath evaluation ([details](../fhirpath/README.md#terminology-service-integration))
 - [SOF CLI and Server](../sof/README.md) - `SOF_TERMINOLOGY_SERVER` enables FHIRPath terminology functions inside ViewDefinitions ([details](../sof/README.md#configuration))
 
@@ -127,6 +127,8 @@ docker run -p 8090:8090 \
   -e HTS_BOOTSTRAP_DIR= \
   ghcr.io/heliossoftware/hts:latest
 ```
+
+A bootstrap file is imported once and skipped while it is unchanged. A resource in it is left out when a resource created through the REST API holds its canonical URL and version (or, for a ConceptMap, its id). The file is then still recorded, together with the resources it left out, and later startups only check whether those REST resources still exist: the file is imported again at the first startup after one of them is deleted. While resources are left out, each startup logs a warning naming the files, and `/metrics` reports `hts_bootstrap_refused_files` and `hts_bootstrap_refused_resources` (both `0` when nothing is left out; absent when `HTS_BOOTSTRAP_DIR` is empty).
 
 See [Environment Variables](#environment-variables) for all available configuration options.
 
@@ -356,6 +358,8 @@ Usage: hts run [OPTIONS]
 Options:
       --port <PORT>                Server port [env: HTS_SERVER_PORT=] [default: 8090]
       --host <HOST>                Host to bind [env: HTS_SERVER_HOST=] [default: 127.0.0.1]
+      --allowed-hosts <HOSTS>      Host names requests may be addressed to (comma-separated,
+                                   or * for any) [env: HTS_ALLOWED_HOSTS=] [default: ]
       --log-level <LOG_LEVEL>      Log level (error, warn, info, debug, trace)
                                    [env: HTS_LOG_LEVEL=] [default: info]
       --database-url <URL>         Database URL [env: HTS_DATABASE_URL=] [default: ./data/hts.db]
@@ -377,12 +381,15 @@ Options:
 |----------|---------|-------------|
 | `HTS_SERVER_PORT` | 8090 | Server port |
 | `HTS_SERVER_HOST` | 127.0.0.1 | Host to bind |
+| `HTS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `HTS_SERVER_HOST` is a loopback address, and then only `localhost` and loopback addresses are allowed; any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HTS, list the public name here. |
 | `HTS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HTS_DATABASE_URL` | ./data/hts.db | SQLite database file path |
 | `HTS_STORAGE_BACKEND` | sqlite | Storage backend (`sqlite` or `postgres`) |
 | `HTS_ENABLE_CORS` | true | Enable CORS |
 | `HTS_CORS_ORIGINS` | * | Allowed CORS origins. A write (`POST /import`, resource create, update or delete, `$closure`) sent by a page on another origin is refused with `403` unless its origin is listed here explicitly; `*` lists none. Reads and non-browser clients are not affected. |
+| `HTS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the HTS web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui/hts` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. |
 | `HTS_MAX_BODY_SIZE` | 10485760 | Max request body size (bytes; applies to the decompressed body for compressed requests) |
+| `HTS_MAX_SEARCH_PAGE_BYTES` | 10485760 | Max size in bytes of the entries on one search page (`GET /CodeSystem`, `/ValueSet`, `/ConceptMap`). A page that would exceed it ends early, with fewer entries than `_count`, and carries a `next` link for the rest. A page always holds at least one entry, so a single resource larger than the limit is still returned, alone. |
 | `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. A request that sets `count` is served a page instead: the total is not checked, and a `count` above the limit in force for the request is lowered to it (`expansion.parameter` reports the page size served). A tree (`hierarchical=true`) expansion ignores `count` and is always checked. A tree lists a concept under each of its parents, so it can hold more entries than `expansion.total` reports; the limit applies to the entries of the tree as well as to the total. |
 | `HTS_MAX_EXPANSION_SIZE_CEILING` | 100000 | Largest value a request may set the limit to through the `X-TOO-COSTLY-THRESHOLD` header. The header lowers the limit for its own request or raises it up to this ceiling, never beyond. A ceiling below `HTS_MAX_EXPANSION_SIZE` is treated as `HTS_MAX_EXPANSION_SIZE`, with a warning at startup. The built-in web UI offers thresholds up to this value. |
 | `HTS_BOOTSTRAP_DIR` | (none) | Directory of terminology files synchronized into the database on startup. The Docker image sets this to `/app/terminology-data`. |
@@ -575,8 +582,22 @@ transaction. Bulk imports retain their separate partial-success behavior.
 A bulk import reports an error for a canonical resource already managed through
 REST, preserving its content and history. Use PUT to change that resource.
 
-Imported-only resources can be read, updated and deleted by their assigned ID.
-They have no persistence ETag until a REST write establishes history. An update
+Package content cannot be replaced through REST (#2898). A row is package
+content when the import that wrote it ranked it as owned: a package whose
+`canonical` covers the resource URL, or a native importer (SNOMED CT, LOINC,
+RxNorm, ...) for the CodeSystems it loads. PUT on such a CodeSystem, ValueSet or
+ConceptMap answers **409 Conflict** with an OperationOutcome and changes
+nothing; POST, or PUT under another ID, with the same canonical URL and
+business version answers 409 as well. Publish the change as a new package
+version, or under another canonical URL or version. DELETE stays allowed, so a
+terminology or a bad package can still be removed, and reimporting the package
+afterwards restores its content at the owned rank (under the new ID described
+below). Resources created through REST, rows from an unattributed import, and
+rows imported before the ranking existed stay writable.
+
+Imported-only resources that are not package content can be read, updated and
+deleted by their assigned ID; package content can be read and deleted. They
+have no persistence ETag until a REST write establishes history. An update
 records the imported content as version 1 and the replacement as version 2 in
 one transaction. An If-Match request without a persisted ETag fails with 412
 and makes no changes. A delete creates a persisted tombstone in the same
@@ -609,6 +630,8 @@ Search results are returned as a FHIR `Bundle` of type `searchset`. Five search 
 | `status` | token | Publication status (`active`, `draft`, `retired`, `unknown`) |
 
 Pagination is controlled by `_count` (page size, default 20) and `_offset` (zero-based start).
+
+A page is also bounded in bytes (`HTS_MAX_SEARCH_PAGE_BYTES`, 10 MiB by default). A page that would exceed the bound ends early and may hold fewer entries than `_count`; follow the Bundle's `next` link to read the rest instead of computing offsets from `_count`.
 
 ```bash
 # Search by canonical URL
@@ -903,11 +926,14 @@ HFS propagates the URL to its embedded FHIRPath engine as `FHIRPATH_TERMINOLOGY_
 | Feature | Delegation |
 |---------|-----------|
 | FHIR search `:in` modifier | `POST /ValueSet/$expand` - expands the ValueSet, then filters results |
-| FHIR search `:not-in` modifier | `POST /ValueSet/$expand` - expands the ValueSet, then excludes matches |
+| FHIR search `:below` / `:above` on a `system\|code` value | `POST /ValueSet/$expand` - expands the code hierarchy, then filters results |
+| FHIR search `:not-in` modifier | Not implemented: answered `501 Not Implemented` |
 | FHIRPath `memberOf()` | `POST /ValueSet/$validate-code` |
 | FHIRPath `subsumes()` | `POST /CodeSystem/$subsumes` |
 
 Without `HFS_TERMINOLOGY_SERVER`, these features fail with a clear error naming the variable to set — the search modifiers return `501 Not Implemented`, and the FHIRPath functions raise an evaluation error. They deliberately do not fall back to a public terminology server or to a silent `false`, because both would send codes to a server the operator never chose, or quietly produce wrong answers.
+
+When HTS is set but a search expansion fails, HFS answers according to the request's `Prefer: handling` (#3466); a search entry in a batch or transaction Bundle follows the Bundle request's. With `Prefer: handling=strict` the search fails with an OperationOutcome: `400` when HTS answers `404` (unknown ValueSet) or another `4xx`, `422` when it answers `422` (an expansion above `HTS_MAX_EXPANSION_SIZE`, default 3500, with issue code `too-costly`, or for example a circular ValueSet reference), `501` when it answers `501`, and `503` (with `Retry-After`) when HTS cannot be reached, answers `401`, `403`, `429` or another `5xx`, or answers something that is not an expansion. Under lenient handling (the default) the parameter is dropped and the first searchset page reports it in a `search.mode = outcome` warning entry; a `_summary=count` answer has no entries to carry it, so count with `handling=strict` when an over-count matters. An expansion with no codes is not a failure: the parameter then matches nothing. See [helios-rest](../rest/README.md) for the full search behavior, including chained and `_has` parameters.
 
 ## Terminology Support
 
@@ -1071,4 +1097,4 @@ National Institutes of Health, Department of Health and Human Services.
 
 ---
 
-> **Note:** UCUM and HL7 v2 tables are already included in the HL7 THO NPM package. If you've already run `hts import <tgz>`, no separate import is needed for those two.
+> **Note:** UCUM and HL7 v2 tables are already included in the HL7 THO NPM package. If you've already run `hts import <tgz>`, no separate import is needed for those two. Rows from `--format hl7-v2-tables` are ranked unknown, not owner: an unattributed import can replace them, and on a server that also loads THO, THO's copies answer unversioned reads. The bundled seed loads the v2 tables from THO only. See [ig-publisher-compatibility.md §2a](docs/ig-publisher-compatibility.md).
