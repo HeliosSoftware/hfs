@@ -40,10 +40,11 @@ use super::sqlite::{SqliteParam, load_group_documents};
 const PROGRESS_STEPS: i32 = 10_000;
 
 /// Functions the compiled views call that are not on the list a Library's
-/// own SQL may call. The authorizer sees the composed statement, compiled
-/// views included, so it allows them; the SQL check refuses them in the
-/// Library's SQL before the statement is composed.
-const COMPILED_VIEW_FUNCTIONS: &[&str] = &["fhir_last_segment"];
+/// own SQL may call: `fhir_last_segment` for `getReferenceKey()` and
+/// `sof_repeat_guard` for `repeat`. The authorizer sees the composed
+/// statement, compiled views included, so it allows them; the SQL check
+/// refuses them in the Library's SQL before the statement is composed.
+const COMPILED_VIEW_FUNCTIONS: &[&str] = &["fhir_last_segment", "sof_repeat_guard"];
 
 fn function_allowed(name: &str) -> bool {
     sqlite_function_allowed(name)
@@ -215,8 +216,13 @@ mod tests {
             "->>",
             "fhir_last_segment",
             "FHIR_LAST_SEGMENT",
+            "sof_repeat_guard",
         ] {
             assert!(function_allowed(name), "{name}");
+        }
+        // Only the composed statement may call these, not a Library's SQL.
+        for name in COMPILED_VIEW_FUNCTIONS {
+            assert!(!sqlite_function_allowed(name), "{name}");
         }
         for name in [
             "load_extension",
