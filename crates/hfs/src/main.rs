@@ -3728,9 +3728,17 @@ fn composite_submit_jobs(
 }
 
 /// Builds the bulk-submit subsystem (input fetcher + output store + file auth +
-/// worker pool) from a caller-supplied job store. Returns `None` when bulk submit
-/// is disabled. The job store is the same backend instance that holds the FHIR
-/// resources (so ingestion writes go to the primary store).
+/// worker pool) from a caller-supplied job store. The job store is the same
+/// backend instance that holds the FHIR resources (so ingestion writes go to
+/// the primary store).
+///
+/// With bulk submit disabled the bundle is still returned, without a fetcher,
+/// and its output store is still registered with the web UI, so a tenant purge
+/// deletes the status files left from when bulk submit was enabled (#3673). No
+/// fetcher is built, no worker is spawned, and the `$bulk-submit` endpoints
+/// keep answering 501 from the configuration flag. `None` is returned only
+/// when bulk submit is disabled and the output store cannot be built: the `s3`
+/// backend is not compiled into this build, or its settings are incomplete.
 ///
 /// Unlike bulk *export*, every backend that can run `$bulk-submit` hosts its own
 /// job state — MongoDB in its own collections, S3 in the same objects its
@@ -3776,9 +3784,6 @@ async fn build_bulk_submit(
         "Bulk submit config: enabled={} output_backend={} requires_access_token={}",
         cfg.enabled, cfg.output_backend, cfg.requires_access_token
     );
-    if !cfg.enabled {
-        return Ok(None);
-    }
 
     // --- Output store (status-manifest artifacts) -----------------------
     let output: Arc<dyn ExportOutputStore> = match cfg.output_backend.as_str() {
@@ -3801,9 +3806,16 @@ async fn build_bulk_submit(
                 use helios_persistence::backends::s3::{
                     AccessTokenMode, AwsS3Client, AwsS3ClientOptions, S3OutputStore,
                 };
-                let bucket = cfg.s3_bucket.clone().ok_or_else(|| {
-                    anyhow::anyhow!("HFS_BULK_SUBMIT_S3_BUCKET is required for OUTPUT_BACKEND=s3")
-                })?;
+                let Some(bucket) = cfg.s3_bucket.clone() else {
+                    if !cfg.enabled {
+                        warn!(
+                            "Bulk submit is disabled and HFS_BULK_SUBMIT_S3_BUCKET is not set: \
+                             a tenant purge will not delete bulk-submit status files"
+                        );
+                        return Ok(None);
+                    }
+                    anyhow::bail!("HFS_BULK_SUBMIT_S3_BUCKET is required for OUTPUT_BACKEND=s3");
+                };
                 let region = std::env::var("HFS_BULK_SUBMIT_S3_REGION")
                     .ok()
                     .or_else(|| std::env::var("HFS_S3_REGION").ok());
@@ -3828,7 +3840,10 @@ async fn build_bulk_submit(
                     AccessTokenMode::parse(&cfg.requires_access_token),
                     std::time::Duration::from_secs(cfg.file_url_ttl_secs),
                 );
-                let scratch = (!cfg.disable_local_worker).then(|| {
+                // A server with bulk submit disabled builds this store only
+                // for the tenant purge (#3673). It runs no worker, so it must
+                // not clear a scratch directory another process may be writing.
+                let scratch = (cfg.enabled && !cfg.disable_local_worker).then(|| {
                     s3_scratch_dir(
                         cfg.output_dir.as_deref(),
                         config.data_dir.as_deref(),
@@ -3840,14 +3855,44 @@ async fn build_bulk_submit(
             }
             #[cfg(not(feature = "s3"))]
             {
+                if !cfg.enabled {
+                    warn!(
+                        "Bulk submit is disabled and its s3 output backend is not compiled in: \
+                         a tenant purge will not delete bulk-submit status files"
+                    );
+                    return Ok(None);
+                }
                 anyhow::bail!(
                     "HFS_BULK_SUBMIT_OUTPUT_BACKEND=s3 requires the 's3' feature. \
                      Build with: cargo build -p helios-hfs --features s3"
                 );
             }
         }
-        other => anyhow::bail!("invalid HFS_BULK_SUBMIT_OUTPUT_BACKEND '{other}'"),
+        other => {
+            if !cfg.enabled {
+                warn!(
+                    "Bulk submit is disabled and HFS_BULK_SUBMIT_OUTPUT_BACKEND '{other}' is invalid: \
+                     a tenant purge will not delete bulk-submit status files"
+                );
+                return Ok(None);
+            }
+            anyhow::bail!("invalid HFS_BULK_SUBMIT_OUTPUT_BACKEND '{other}'")
+        }
     };
+
+    // A tenant purge deletes this store's files too (#2279), from the web UI
+    // through this registration and from the admin API through the bundle.
+    #[cfg(feature = "ui")]
+    helios_ui::register_tenant_purge_output(output.clone());
+
+    if !cfg.enabled {
+        return Ok(Some(helios_rest::BulkSubmitBundle {
+            jobs,
+            fetcher: None,
+            output,
+            file_auth: Arc::new(BearerScopeAuth),
+        }));
+    }
 
     // --- Remote input fetcher (+ optional outbound SMART client) --------
     // When a client_id + private key are configured, protected-file fetches use
@@ -3986,13 +4031,10 @@ async fn build_bulk_submit(
         reindex_hook,
         write_observer,
     );
-    // A tenant purge from the web UI deletes this store's files too (#2279).
-    #[cfg(feature = "ui")]
-    helios_ui::register_tenant_purge_output(output.clone());
 
     Ok(Some(helios_rest::BulkSubmitBundle {
         jobs,
-        fetcher,
+        fetcher: Some(fetcher),
         output,
         file_auth: Arc::new(BearerScopeAuth),
     }))
@@ -7644,6 +7686,125 @@ mod tests {
                 !files_left,
                 "the purged tenant's export files are still on disk"
             );
+        }
+    }
+
+    // ── Tenant purge with bulk submit disabled (#3673) ──────────
+
+    #[cfg(feature = "sqlite")]
+    mod disabled_submit_purge_3673 {
+        use super::*;
+        use tower::ServiceExt;
+
+        fn scratch_root(label: &str) -> std::path::PathBuf {
+            std::env::temp_dir().join(format!(
+                "hfs-3673-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .subsec_nanos()
+            ))
+        }
+
+        async fn disabled_bundle(config: &ServerConfig) -> Option<helios_rest::BulkSubmitBundle> {
+            let jobs = Arc::new(SqliteBackend::in_memory().unwrap());
+            jobs.init_schema().unwrap();
+            build_bulk_submit(
+                config,
+                jobs as Arc<dyn BulkSubmitJobStore>,
+                None,
+                helios_rest::WriteObservability::new().observers,
+            )
+            .await
+            .expect("a disabled bulk submit does not fail startup")
+        }
+
+        /// With `HFS_BULK_SUBMIT_ENABLED=false` the bundle still carries the
+        /// output store, so a tenant purge deletes the status files written
+        /// while bulk submit was enabled. The bundle has no fetcher, so the
+        /// app wires the output store alone and `$bulk-submit` answers 501.
+        #[tokio::test]
+        async fn a_purge_empties_the_output_while_submit_is_disabled() {
+            let root = scratch_root("purge");
+            let submission_dir = root.join("acme").join("submission-1");
+            std::fs::create_dir_all(&submission_dir).unwrap();
+            std::fs::write(submission_dir.join("error-Patient-0-1.ndjson"), "{}\n").unwrap();
+
+            let mut config = ServerConfig::for_testing();
+            config.seed_conformance = false;
+            config.bulk_submit.enabled = false;
+            config.bulk_submit.output_dir = Some(root.to_string_lossy().into_owned());
+
+            let bundle = disabled_bundle(&config)
+                .await
+                .expect("a disabled bulk submit still hands the purge its output store");
+            assert!(
+                bundle.fetcher.is_none(),
+                "a disabled bulk submit built an input fetcher"
+            );
+
+            let primary = Arc::new(SqliteBackend::in_memory().unwrap());
+            primary.init_schema().unwrap();
+            let state = helios_rest::AppState::new(primary, config)
+                .with_bulk_submit_purge_output(bundle.output);
+            assert!(state.bulk_submit_jobs().is_none());
+
+            let kickoff = helios_rest::routing::fhir_routes::create_routes(state.clone())
+                .oneshot(
+                    axum::http::Request::post("/$bulk-submit")
+                        .header("x-tenant-id", "acme")
+                        .header("content-type", "application/fhir+json")
+                        .body(axum::body::Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(kickoff.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+
+            let purge = helios_rest::routing::admin_tenants::routes(state)
+                .oneshot(
+                    axum::http::Request::delete("/admin/tenants/acme?purge=true")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(purge.status(), axum::http::StatusCode::OK);
+            let files_left = root.join("acme").exists();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(
+                !files_left,
+                "the purged tenant's bulk-submit status files are still on disk"
+            );
+        }
+
+        /// Fetcher settings that fail the startup of an enabled server are
+        /// not read while bulk submit is disabled.
+        #[tokio::test]
+        async fn disabled_submit_ignores_invalid_fetcher_settings() {
+            let mut config = ServerConfig::for_testing();
+            config.bulk_submit.enabled = false;
+            config.bulk_submit.output_dir =
+                Some(scratch_root("fetcher").to_string_lossy().into_owned());
+            config.bulk_submit.client_id = Some("hfs".to_string());
+            config.bulk_submit.private_key = Some("not a PEM key".to_string());
+
+            let bundle = disabled_bundle(&config).await;
+
+            assert!(bundle.is_some_and(|bundle| bundle.fetcher.is_none()));
+        }
+
+        /// An output store that cannot be built is not wired, and does not
+        /// stop a server that has bulk submit disabled.
+        #[tokio::test]
+        async fn disabled_submit_starts_without_a_usable_output_backend() {
+            let mut config = ServerConfig::for_testing();
+            config.bulk_submit.enabled = false;
+            config.bulk_submit.output_backend = "s3".to_string();
+            config.bulk_submit.s3_bucket = None;
+
+            assert!(disabled_bundle(&config).await.is_none());
         }
     }
 
