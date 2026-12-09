@@ -28,6 +28,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tracing::{debug, trace, warn};
 
+use crate::backends::postgres::tls::PostgresTlsConnector;
 use crate::core::sof_runner::{
     NativeRelation, NativeRelationSource, NativeSqlQuery, view_definition_key,
 };
@@ -36,7 +37,7 @@ use crate::tenant::TenantContext;
 use super::compiler::SqlDialect;
 use super::decode::{ColumnDecode, decode_text};
 use super::native_query::{NativeParam, StoredViewRef, StoredViews, compose};
-use super::postgres::{PgParam, box_params, load_group_documents};
+use super::postgres::{PgCancelGuard, PgParam, box_params, load_group_documents};
 use super::stored_view::{CATALOG_TABLE, STALE_TABLE, StoredViewsState, qualified_table};
 
 /// Stored copies of the query's ViewDefinitions that are complete as of the
@@ -167,6 +168,7 @@ async fn builds_to_wait_for(
 /// passed. Holds no connection while it sleeps.
 async fn wait_for_builds(
     pool: &Pool,
+    tls: Option<&PostgresTlsConnector>,
     tenant_id: &str,
     fhir_version: FhirVersion,
     candidates: &[Candidate],
@@ -177,11 +179,21 @@ async fn wait_for_builds(
     while let Some(rest) = left.checked_sub(started.elapsed()).filter(|r| !r.is_zero()) {
         tokio::time::sleep(BUILD_POLL.min(rest)).await;
         let Ok(client) = pool.get().await else { break };
-        let pending = builds_to_wait_for(&client, tenant_id, fhir_version, candidates, wait).await;
+        let mut guard = PgCancelGuard::armed(client, tls.cloned());
+        let pending =
+            builds_to_wait_for(guard.client(), tenant_id, fhir_version, candidates, wait).await;
         match pending {
-            Ok(Some(_)) => {}
-            Ok(None) => break,
+            Ok(Some(_)) => {
+                guard.disarm();
+            }
+            Ok(None) => {
+                guard.disarm();
+                break;
+            }
             Err(e) => {
+                if e.as_db_error().is_some() {
+                    guard.disarm();
+                }
                 warn!(runner = "postgres-indb", error = %e, "stored view wait ended early");
                 break;
             }
@@ -210,6 +222,7 @@ async fn wait_for_builds(
 /// compiled live.
 pub(super) async fn run_sql_query(
     pool: &Pool,
+    tls: Option<&PostgresTlsConnector>,
     fhir_version: FhirVersion,
     tenant: &TenantContext,
     query: NativeSqlQuery,
@@ -234,10 +247,11 @@ pub(super) async fn run_sql_query(
 
     let secs = query.timeout.as_secs();
     loop {
-        let mut client = pool.get().await.map_err(|e| {
+        let client = pool.get().await.map_err(|e| {
             SqlQueryError::SourceUnavailable(format!("failed to acquire Postgres connection: {e}"))
         })?;
-        let mut builder = client.build_transaction().read_only(true);
+        let mut guard = PgCancelGuard::armed(client, tls.cloned());
+        let mut builder = guard.client_mut().build_transaction().read_only(true);
         if try_stored {
             builder = builder.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead);
         }
@@ -248,7 +262,9 @@ pub(super) async fn run_sql_query(
                 Err(e) => {
                     // The failed statement aborted the transaction.
                     warn!(runner = "postgres-indb", error = %e, "stored view lookup failed; compiling every view");
-                    let _ = tx.rollback().await;
+                    if tx.rollback().await.is_ok() {
+                        guard.disarm();
+                    }
                     try_stored = false;
                     continue;
                 }
@@ -267,41 +283,47 @@ pub(super) async fn run_sql_query(
                 match builds_to_wait_for(&tx, &tenant_id, fhir_version, &missing, wait).await {
                     Ok(None) => {}
                     Ok(Some(left)) => {
-                        let _ = tx.rollback().await;
-                        drop(client);
+                        if tx.rollback().await.is_ok() {
+                            guard.disarm();
+                        }
+                        drop(guard);
                         // The write has asked already, unless the listener
                         // is down.
                         state.wake();
-                        wait_for_builds(pool, &tenant_id, fhir_version, &missing, wait, left).await;
+                        wait_for_builds(pool, tls, &tenant_id, fhir_version, &missing, wait, left)
+                            .await;
                         continue;
                     }
                     Err(e) => {
                         warn!(runner = "postgres-indb", error = %e, "looking for stored views being built failed; not waiting");
-                        let _ = tx.rollback().await;
+                        if tx.rollback().await.is_ok() {
+                            guard.disarm();
+                        }
                         continue;
                     }
                 }
             }
         }
-        let composed =
-            match compose(
-                SqlDialect::Postgres,
-                fhir_version,
-                &tenant_id,
-                &query,
-                &stored,
-                |refs| async move {
-                    load_group_documents(pool, group_tenant, stored_version, &refs).await
-                },
-            )
-            .await
-            {
-                Ok(composed) => composed,
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    return Err(e);
+        let composed = match compose(
+            SqlDialect::Postgres,
+            fhir_version,
+            &tenant_id,
+            &query,
+            &stored,
+            |refs| async move {
+                load_group_documents(pool, tls, group_tenant, stored_version, &refs).await
+            },
+        )
+        .await
+        {
+            Ok(composed) => composed,
+            Err(e) => {
+                if tx.rollback().await.is_ok() {
+                    guard.disarm();
                 }
-            };
+                return Err(e);
+            }
+        };
         debug!(runner = "postgres-indb", tenant = %tenant_id, relations = query.relations.len(), stored = composed.used_stored, "running SQL query in the primary database");
         trace!(runner = "postgres-indb", sql = %composed.sql, "composed SQL query");
 
@@ -314,7 +336,9 @@ pub(super) async fn run_sql_query(
             query.timeout,
         )
         .await;
-        let _ = tx.rollback().await;
+        if tx.rollback().await.is_ok() {
+            guard.disarm();
+        }
         return match result {
             Ok(result) => Ok(result),
             Err(Failure::Postgres(e))

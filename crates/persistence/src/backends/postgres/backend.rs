@@ -158,6 +158,10 @@ pub struct PostgresBackend {
     /// State of the stored copies of ViewDefinitions, shared by clones and by
     /// the SQL-on-FHIR runner; see `sof_views.rs`.
     pub(super) stored_views: Arc<crate::sof::stored_view::StoredViewsState>,
+    /// TLS connector matching the pool's configuration, shared with
+    /// [`crate::sof::postgres::PgInDbRunner`] so out-of-band `CancelRequest`
+    /// connections use the same TLS settings.
+    pub(super) tls_connector: tls::PostgresTlsConnector,
     #[cfg(test)]
     pub(super) reindex_test_hook: Option<Arc<super::storage::ReindexTestHook>>,
     #[cfg(test)]
@@ -883,7 +887,7 @@ impl PostgresBackend {
                     source: None,
                 })
             })?;
-        let pool = Self::create_pool(&config)?;
+        let (pool, tls_connector) = Self::create_pool(&config)?;
 
         // Verify connectivity.
         //
@@ -977,6 +981,7 @@ impl PostgresBackend {
             cleanup_tracker: super::cleanup::CleanupTracker::new(),
             bulk_index_rebuild: Default::default(),
             stored_views: Arc::default(),
+            tls_connector,
             #[cfg(test)]
             reindex_test_hook: None,
             #[cfg(test)]
@@ -1155,13 +1160,13 @@ impl PostgresBackend {
         Ok((cfg, tls))
     }
 
-    fn create_pool(config: &PostgresConfig) -> StorageResult<Pool> {
+    fn create_pool(config: &PostgresConfig) -> StorageResult<(Pool, tls::PostgresTlsConnector)> {
         let (cfg, tls) = Self::connection_config(config)?;
         let connect_timeout = Duration::from_secs(config.connect_timeout_secs);
 
         let pool = config
             .tls_settings()
-            .pool_builder(&cfg, tls)
+            .pool_builder(&cfg, tls.clone())
             .map_err(|e| {
                 crate::error::StorageError::Backend(BackendError::Internal {
                     backend_name: "postgres".to_string(),
@@ -1193,7 +1198,7 @@ impl PostgresBackend {
                 crate::error::StorageError::Backend(crate::error::connection_failed("postgres", &e))
             })?;
 
-        Ok(pool)
+        Ok((pool, tls))
     }
 
     #[cfg(test)]

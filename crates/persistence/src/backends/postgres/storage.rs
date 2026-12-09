@@ -1506,7 +1506,8 @@ impl ResourceStorage for PostgresBackend {
         Some(std::sync::Arc::new(
             PgInDbRunner::new(self.pool())
                 .with_fhir_version(fhir_version)
-                .with_stored_views(self.stored_views.clone()),
+                .with_stored_views(self.stored_views.clone())
+                .with_tls_connector(self.tls_connector.clone()),
         ))
     }
 
