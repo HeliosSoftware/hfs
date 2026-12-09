@@ -42,7 +42,7 @@ const ERROR_BODY_BYTES: usize = 64 * 1024;
 ///
 /// Falls back to [`DEFAULT_MAX_RESPONSE_BYTES`] when unset or unparseable.
 /// `0` means "no limit".
-fn max_response_bytes() -> u64 {
+pub(crate) fn max_response_bytes() -> u64 {
     parse_max_response_bytes(std::env::var(MAX_RESPONSE_BYTES_ENV).ok().as_deref())
 }
 
@@ -60,7 +60,7 @@ fn parse_max_response_bytes(raw: Option<&str>) -> u64 {
 /// failing as soon as the limit is passed rather than after the whole body
 /// has been buffered. A `Content-Length` above the limit fails before any
 /// byte of the body is read.
-async fn read_json(
+pub(crate) async fn read_json(
     mut response: reqwest::Response,
     max_bytes: u64,
 ) -> Result<Value, TerminologyError> {
