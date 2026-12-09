@@ -18,8 +18,34 @@ use crate::core::ResourceStorage;
 use crate::error::StorageResult;
 use crate::tenant::TenantContext;
 use crate::types::{
-    SearchParamType, SearchParameter, SearchQuery, SearchValue, strip_reference_version,
+    SearchParamType, SearchParameter, SearchQuery, SearchValue, StoredResource,
+    strip_reference_version,
 };
+
+/// Judges the containers a `_list` or `_in` search reads, as the caller's
+/// direct read of each would be judged (#3070).
+///
+/// The base query of a search is authorized and confined by the caller before
+/// the resolvers run. The `List` or `Group` that `_list` / `_in` names,
+/// though, is read by the resolver straight from storage: without a guard a
+/// caller that may search one type learns which of its resources are members
+/// of any container in the tenant. The REST layer's guard checks the
+/// container's type against the token's scopes and, under a `patient/` scope,
+/// the container itself against the launch patient's compartment.
+pub trait MembershipGuard: Send + Sync {
+    /// Called with a container type (`List`, `Group`) before any container of
+    /// that type is read. Refuse it with
+    /// [`SearchError::ChainHopRefused`](crate::error::SearchError::ChainHopRefused).
+    ///
+    /// Where an untyped `_in` value has two candidate types (`_in=42` is
+    /// `List/42` or `Group/42`), a refused type contributes nothing and the
+    /// search is refused only when both are; a typed value has one candidate.
+    fn admit_type(&self, container_type: &str) -> StorageResult<()>;
+
+    /// Whether the caller may see this container. One it may not see
+    /// contributes no members, exactly as a missing one does.
+    fn admit_container(&self, container: &StoredResource) -> bool;
+}
 
 /// Sentinel `_id` value that cannot match any real resource, used to force an
 /// empty result when a `_list` resolves to no members.
@@ -37,6 +63,9 @@ pub fn query_has_list(query: &SearchQuery) -> bool {
 /// the referenced `List`; the sets are intersected (`AND`). If any list is
 /// missing or contributes no members, the rewritten query is forced to match
 /// nothing. Queries without `_list` are returned unchanged.
+///
+/// Every `List` is read over the whole tenant, which is right only for a
+/// caller with access to all of it; see [`resolve_list_with`].
 pub async fn resolve_list<S>(
     storage: &S,
     tenant: &TenantContext,
@@ -45,8 +74,26 @@ pub async fn resolve_list<S>(
 where
     S: ResourceStorage + ?Sized,
 {
+    resolve_list_with(storage, tenant, query, None).await
+}
+
+/// [`resolve_list`] with the caller's judge of the lists it reads. With a
+/// guard, the search is refused when the guard refuses `List`, and a list the
+/// guard does not admit contributes no members.
+pub async fn resolve_list_with<S>(
+    storage: &S,
+    tenant: &TenantContext,
+    query: &SearchQuery,
+    guard: Option<&dyn MembershipGuard>,
+) -> StorageResult<SearchQuery>
+where
+    S: ResourceStorage + ?Sized,
+{
     if !query_has_list(query) {
         return Ok(query.clone());
+    }
+    if let Some(guard) = guard {
+        guard.admit_type("List")?;
     }
 
     let base_type = query.resource_type.as_str();
@@ -54,7 +101,7 @@ where
     for list_ref in &query.list {
         // Accept both a bare logical id (`42`) and a `List/42` reference.
         let list_id = list_ref.strip_prefix("List/").unwrap_or(list_ref);
-        id_sets.push(member_ids(storage, tenant, base_type, list_id).await?);
+        id_sets.push(member_ids(storage, tenant, base_type, list_id, guard).await?);
     }
 
     let matched_ids = intersect(id_sets);
@@ -84,12 +131,14 @@ where
 
 /// Reads `List/<list_id>` and collects the logical ids of its `entry.item`
 /// references that point at `base_type`. A missing list yields an empty set
-/// (which forces an empty result). Entries flagged `deleted` are skipped.
+/// (which forces an empty result), and so does one the guard does not admit.
+/// Entries flagged `deleted` are skipped.
 async fn member_ids<S>(
     storage: &S,
     tenant: &TenantContext,
     base_type: &str,
     list_id: &str,
+    guard: Option<&dyn MembershipGuard>,
 ) -> StorageResult<HashSet<String>>
 where
     S: ResourceStorage + ?Sized,
@@ -97,6 +146,9 @@ where
     let Some(list) = storage.read(tenant, "List", list_id).await? else {
         return Ok(HashSet::new());
     };
+    if guard.is_some_and(|guard| !guard.admit_container(&list)) {
+        return Ok(HashSet::new());
+    }
 
     let mut ids = HashSet::new();
     if let Some(entries) = list.content().get("entry").and_then(|e| e.as_array()) {
@@ -320,5 +372,109 @@ mod tests {
         let mut query = SearchQuery::new("Patient");
         query.list.push("does-not-exist".to_string());
         assert!(matched_ids(&b, &t, &query).await.is_empty());
+    }
+
+    /// Refuses the types in `refused` and admits only the containers whose id
+    /// is in `visible`.
+    struct Guard {
+        refused: &'static [&'static str],
+        visible: &'static [&'static str],
+    }
+
+    impl MembershipGuard for Guard {
+        fn admit_type(&self, container_type: &str) -> StorageResult<()> {
+            if self.refused.contains(&container_type) {
+                return Err(crate::error::StorageError::Search(
+                    crate::error::SearchError::ChainHopRefused {
+                        message: format!("no {container_type}"),
+                    },
+                ));
+            }
+            Ok(())
+        }
+
+        fn admit_container(&self, container: &StoredResource) -> bool {
+            self.visible.contains(&container.id())
+        }
+    }
+
+    async fn guarded_ids(
+        b: &SqliteBackend,
+        t: &TenantContext,
+        list: &str,
+        guard: &Guard,
+    ) -> Vec<String> {
+        let mut query = SearchQuery::new("Patient");
+        query.list.push(list.to_string());
+        let rewritten = resolve_list_with(b, t, &query, Some(guard)).await.unwrap();
+        let result = b.search(t, &rewritten).await.unwrap();
+        result
+            .resources
+            .items
+            .iter()
+            .map(|r| r.id().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_guard_refuses_the_list_type_before_any_list_is_read() {
+        let b = backend();
+        let t = tenant();
+        seed_patients(&b, &t).await;
+        create_list(
+            &b,
+            &t,
+            "l1",
+            json!([{ "item": { "reference": "Patient/smith" } }]),
+        )
+        .await;
+
+        let guard = Guard {
+            refused: &["List"],
+            visible: &["l1"],
+        };
+        for list in ["l1", "does-not-exist"] {
+            let mut query = SearchQuery::new("Patient");
+            query.list.push(list.to_string());
+            let err = resolve_list_with(&b, &t, &query, Some(&guard))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::error::StorageError::Search(
+                        crate::error::SearchError::ChainHopRefused { .. }
+                    )
+                ),
+                "{list}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_the_guard_does_not_admit_contributes_no_members() {
+        let b = backend();
+        let t = tenant();
+        seed_patients(&b, &t).await;
+        for id in ["mine", "theirs"] {
+            create_list(
+                &b,
+                &t,
+                id,
+                json!([{ "item": { "reference": "Patient/smith" } }]),
+            )
+            .await;
+        }
+
+        let guard = Guard {
+            refused: &[],
+            visible: &["mine"],
+        };
+        assert_eq!(guarded_ids(&b, &t, "mine", &guard).await, vec!["smith"]);
+        assert!(guarded_ids(&b, &t, "theirs", &guard).await.is_empty());
+
+        let mut query = SearchQuery::new("Patient");
+        query.list.push("theirs".to_string());
+        assert_eq!(matched_ids(&b, &t, &query).await, vec!["smith"]);
     }
 }

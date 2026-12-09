@@ -56,6 +56,7 @@ be reviewed and changed like any other code.
 | `HFS_NL_SEARCH_RATE_LIMIT` | `10` | Requests allowed per window, per caller. |
 | `HFS_NL_SEARCH_RATE_WINDOW_SECS` | `60` | Window size, in seconds. |
 | `HFS_NL_SEARCH_DAILY_LIMIT` | `200` | Requests per caller per UTC day. |
+| `HFS_NL_SEARCH_GLOBAL_DAILY_LIMIT` | `10000` | LLM calls per UTC day for the whole server, across all callers. `0` disables the ceiling. |
 | `HFS_NL_SEARCH_MAX_CHARS` | `500` | Longest accepted input. |
 | `HFS_RATE_LIMIT_IPV6_PREFIX` | `64` | With authentication disabled, the prefix length an IPv6 client is counted by. |
 | `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` | `48` | With authentication disabled, the shorter prefix length an IPv6 client is also counted by, together with every other client in it. Not applied unless shorter than `HFS_RATE_LIMIT_IPV6_PREFIX`. |
@@ -165,10 +166,17 @@ The ceilings are:
 - a sliding window (`RATE_LIMIT` per `RATE_WINDOW_SECS`),
 - a daily ceiling (`DAILY_LIMIT`) as a backstop against a slow-drip abuser who
   stays under the window,
+- a server-wide daily ceiling (`GLOBAL_DAILY_LIMIT`) on calls to the LLM
+  provider, whoever makes them. The per-caller limits bound one caller, not
+  the number of callers, so this is what bounds a day's total spend. It counts
+  provider calls, not requests: a translation that fails validation is retried
+  once, and the retry counts too. `0` turns it off,
 - an input length cap (`MAX_CHARS`) so nobody can paste a novel and bill it to
   you.
 
-Exceeding a limit returns `429` with a FHIR `OperationOutcome` (`throttled`).
+Exceeding a limit returns `429` with a FHIR `OperationOutcome` (`throttled`)
+and a `Retry-After` header; for either daily ceiling that is the time left
+until the next UTC midnight.
 
 ## Using the endpoint directly
 

@@ -10,6 +10,7 @@ At startup, `hfs` logs a warning for each `HFS_*` variable that is set but that 
 |----------|---------|-------------|
 | `HFS_SERVER_PORT` | `8080` | Server port |
 | `HFS_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `HFS_SERVER_HOST` is a loopback address, and then `localhost`, loopback addresses and the host of `HFS_BASE_URL` are allowed; any other bind is not checked. Loopback names and the `HFS_BASE_URL` host stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HFS, set `HFS_BASE_URL` or list the name here. |
 | `HFS_LOG_LEVEL` | `info` | Log level: `error`, `warn`, `info`, `debug`, `trace` |
 | `HFS_BASE_URL` | `http://localhost:8080` | Public HTTP(S) base for Location headers and Bundle links |
 | `HFS_DATA_DIR` | `./data` | Path to FHIR data directory (search parameters) |
@@ -44,7 +45,7 @@ are compressed when the client sends `Accept-Encoding`.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_ENABLE_CORS` | `true` | Enable CORS |
-| `HFS_CORS_ORIGINS` | `*` | Allowed origins |
+| `HFS_CORS_ORIGINS` | `*` | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
 | `HFS_CORS_METHODS` | `GET,POST,PUT,PATCH,DELETE,OPTIONS` | Allowed methods |
 | `HFS_CORS_HEADERS` | `Content-Type,Authorization,Accept,...` | Allowed headers |
 
@@ -91,6 +92,7 @@ are compressed when the client sends `Accept-Encoding`.
 | `HFS_TENANT_ROUTING_MODE` | `header_only` | Routing mode: `header_only`, `url_path`, `both` |
 | `HFS_TENANT_STRICT_VALIDATION` | `false` | Error if URL and header tenant disagree |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim carrying the tenant id when authentication is enabled |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt |
 
 ## Behavior
 
@@ -118,6 +120,7 @@ sent to the model (never patient data), cost, and abuse prevention.
 | `HFS_NL_SEARCH_RATE_LIMIT` | `10` | Requests per window, per caller |
 | `HFS_NL_SEARCH_RATE_WINDOW_SECS` | `60` | Rate-limit window (seconds) |
 | `HFS_NL_SEARCH_DAILY_LIMIT` | `200` | Requests per caller per UTC day |
+| `HFS_NL_SEARCH_GLOBAL_DAILY_LIMIT` | `10000` | LLM calls per UTC day for the whole server, across all callers. `0` disables the ceiling |
 | `HFS_NL_SEARCH_MAX_CHARS` | `500` | Maximum input length (characters) |
 | `HFS_RATE_LIMIT_IPV6_PREFIX` | `64` | Prefix length (0–128) an unauthenticated IPv6 client is rate limited by, for natural-language search and bulk-submit status polls; IPv4 clients are limited per address |
 | `HFS_RATE_LIMIT_IPV6_WIDE_PREFIX` | `48` | Shorter prefix length (0–128) an unauthenticated IPv6 client is also rate limited by, together with every other client in it; not applied unless shorter than `HFS_RATE_LIMIT_IPV6_PREFIX` |

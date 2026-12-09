@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 use crate::error::AuditResult;
+use crate::limits;
 use crate::metrics;
 use crate::sink::AuditSink;
 
@@ -57,6 +58,7 @@ impl FileSink {
 #[async_trait]
 impl AuditSink for FileSink {
     async fn record(&self, event: AuditEvent) {
+        let event = limits::bound_event(event, self.name());
         let json = match serde_json::to_string(&event) {
             Ok(j) => j,
             Err(e) => {
@@ -134,6 +136,44 @@ mod tests {
         let content = tokio::fs::read_to_string(&path).await.unwrap();
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_oversized_event_is_truncated_beside_a_normal_one() {
+        use crate::fhir_model::AuditEventEntity;
+        use crate::helpers::fhir_string;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.ndjson");
+
+        let sink = FileSink::new(&path).await.unwrap();
+        let oversized = AuditEventBuilder::new("Device/hfs")
+            .action(AuditAction::Execute)
+            .resource("Patient", "big")
+            .entity(AuditEventEntity {
+                description: Some(fhir_string("x".repeat(4 * limits::MAX_EVENT_BYTES))),
+                ..Default::default()
+            })
+            .build();
+        let normal = AuditEventBuilder::new("Device/hfs")
+            .action(AuditAction::Read)
+            .resource("Patient", "123")
+            .build();
+        sink.record(oversized).await;
+        sink.record(normal).await;
+        sink.flush().await;
+
+        let content = tokio::fs::read_to_string(&path).await.unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.len() <= limits::MAX_EVENT_BYTES));
+
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["entity"][0]["what"]["reference"], "Patient/big");
+        assert!(lines[0].contains(limits::TRUNCATED_DETAIL));
+        let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(second["entity"][0]["what"]["reference"], "Patient/123");
+        assert!(!lines[1].contains(limits::TRUNCATED_DETAIL));
     }
 
     #[tokio::test]

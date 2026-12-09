@@ -372,27 +372,27 @@ impl RateLimiter {
         self.admit(key, limit, window, None)
     }
 
-    /// Drops the bucket held under `key`, if any, with everything recorded in
-    /// it. For a request that was admitted and then turned out not to belong
-    /// on this surface, so that it neither keeps a slot in a capped map nor
-    /// counts against the key.
+    /// Takes back the newest request recorded under `key`, and drops the
+    /// bucket when nothing is left in it. For a request that was admitted and
+    /// then turned out not to belong on this surface: it no longer counts
+    /// against the key, and a bucket it alone opened no longer keeps a slot in
+    /// a capped map. Requests recorded before it stay, so giving one back never
+    /// clears the count of the others.
     ///
-    /// A wider key shares its bucket with other clients, so it only gives back
-    /// one request, and its bucket goes when nothing is left in it.
-    pub(crate) fn forget(&self, key: &(impl RateKey + ?Sized)) {
+    /// A key that shares a wider allowance gives the request back to both, as
+    /// it was charged to both.
+    pub(crate) fn refund(&self, key: &(impl RateKey + ?Sized)) {
         let Some(buckets) = self.buckets.get() else {
             return;
         };
         let mut buckets = buckets.lock().expect("rate limiter lock");
-        let [own, wide] = key.charges();
-        if let Some((key, _)) = own {
-            buckets.map.remove(key);
-        }
-        if let Some((key, _)) = wide
-            && let Some(state) = buckets.map.get_mut(key)
-        {
-            state.window.pop_back();
-            state.day_count = state.day_count.saturating_sub(1);
+        for (key, _) in key.charges().into_iter().flatten() {
+            let Some(state) = buckets.map.get_mut(key) else {
+                continue;
+            };
+            if state.window.pop_back().is_some() {
+                state.day_count = state.day_count.saturating_sub(1);
+            }
             if state.window.is_empty() && state.day_count == 0 {
                 buckets.map.remove(key);
             }
@@ -683,12 +683,13 @@ mod tests {
             .expect("a held key keeps its budget");
     }
 
-    /// `forget` drops the bucket and what it recorded; a key that was never
-    /// seen, or a limiter that was never used, is left alone.
+    /// `refund` takes back one request, the newest, and drops a bucket it
+    /// leaves empty; a key that was never seen, or a limiter that was never
+    /// used, is left alone.
     #[test]
-    fn forget_drops_the_bucket_and_its_count() {
+    fn refund_takes_back_one_request_and_drops_an_empty_bucket() {
         let unused = RateLimiter::new();
-        unused.forget("k");
+        unused.refund("k");
         assert_eq!(unused.len(), 0);
 
         let limiter = RateLimiter::new();
@@ -696,20 +697,49 @@ mod tests {
         limiter.check_window("k", 1, window).expect("first");
         limiter.check_window("other", 1, window).expect("other");
         assert!(limiter.check_window("k", 1, window).is_err());
-        limiter.forget("k");
-        limiter.forget("never-seen");
+        limiter.refund("k");
+        limiter.refund("never-seen");
         assert!(!limiter.contains("k"));
         assert!(limiter.contains("other"));
         assert_eq!(limiter.len(), 1);
         limiter
             .check_window("k", 1, window)
-            .expect("a forgotten key starts over");
+            .expect("a refunded request leaves room for another");
     }
 
-    /// Keys that are forgotten after being admitted never fill a capped
-    /// limiter, however many of them there are (#3082).
+    /// A refund never clears the requests recorded before it: the key gets
+    /// back the one slot and no more (#3082).
     #[test]
-    fn forgotten_keys_do_not_fill_a_capped_limiter() {
+    fn refund_keeps_the_requests_recorded_before_it() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        for _ in 0..3 {
+            limiter
+                .check_window("k", 3, window)
+                .expect("within the limit");
+        }
+        limiter.refund("k");
+        assert!(limiter.contains("k"));
+        limiter
+            .check_window("k", 3, window)
+            .expect("the slot given back");
+        assert!(limiter.check_window("k", 3, window).is_err());
+
+        // Under a daily ceiling the day's count is given back with it.
+        let daily = RateLimiter::new();
+        daily.check("d", 5, window, 1).expect("first of the day");
+        daily.refund("d");
+        assert!(!daily.contains("d"));
+        daily
+            .check("d", 5, window, 1)
+            .expect("the day's request given back");
+        assert!(daily.check("d", 5, window, 1).is_err());
+    }
+
+    /// Keys whose only request is refunded never fill a capped limiter,
+    /// however many of them there are (#3082).
+    #[test]
+    fn refunded_keys_do_not_fill_a_capped_limiter() {
         let limiter = RateLimiter::with_max_keys(3);
         let window = Duration::from_secs(60);
         limiter.check_window("held", 2, window).expect("held key");
@@ -717,8 +747,8 @@ mod tests {
             let key = format!("invented-{i}");
             limiter
                 .check_window(&key, 2, window)
-                .expect("room for a key that will be forgotten");
-            limiter.forget(&key);
+                .expect("room for a key that will be refunded");
+            limiter.refund(&key);
         }
         assert_eq!(limiter.len(), 1);
         limiter
@@ -729,11 +759,12 @@ mod tests {
             .expect("the held key keeps its bucket");
     }
 
-    /// Forgetting a key that shares a wider allowance drops its own bucket and
-    /// gives one request back to the wider one, whose bucket stays while other
-    /// clients have requests in it.
+    /// Refunding a key that shares a wider allowance gives one request back to
+    /// each, as it was charged to each: the requests recorded before it stay
+    /// under both, and the wider bucket stays while other clients have requests
+    /// in it.
     #[test]
-    fn forget_gives_one_request_back_to_the_wider_key() {
+    fn refund_gives_one_request_back_to_the_key_and_the_wider_one() {
         let limiter = RateLimiter::new();
         let window = Duration::from_secs(60);
         for key in ["a", "a", "b"] {
@@ -741,28 +772,38 @@ mod tests {
                 .check_window(&shared(key, "net", 2), 2, window)
                 .expect("within both limits");
         }
-        limiter.forget(&shared("b", "net", 2));
+        limiter.refund(&shared("b", "net", 2));
         assert!(!limiter.contains("b"));
         assert!(limiter.contains("net"));
 
-        limiter.forget(&shared("a", "net", 2));
-        assert!(!limiter.contains("a"));
-        assert!(limiter.contains("net"), "one of a's two requests is left");
-        for key in ["c", "d", "e"] {
+        limiter.refund(&shared("a", "net", 2));
+        assert!(limiter.contains("a"), "one of a's two requests is left");
+        assert!(limiter.contains("net"));
+        limiter
+            .check_window(&shared("a", "net", 2), 2, window)
+            .expect("the slot given back");
+        assert!(
+            limiter
+                .check_window(&shared("a", "net", 2), 2, window)
+                .is_err(),
+            "the request that was not given back still counts for the key"
+        );
+        for key in ["c", "d"] {
             limiter
                 .check_window(&shared(key, "net", 2), 2, window)
-                .expect("three of the shared four are free");
+                .expect("two of the shared four are free");
         }
         assert!(
             limiter
-                .check_window(&shared("f", "net", 2), 2, window)
+                .check_window(&shared("e", "net", 2), 2, window)
                 .is_err(),
-            "the request that was not given back still counts"
+            "the requests that were not given back still count for the wider key"
         );
 
-        for _ in 0..4 {
-            limiter.forget(&shared("f", "net", 2));
+        for key in ["a", "a", "c", "d"] {
+            limiter.refund(&shared(key, "net", 2));
         }
+        assert!(!limiter.contains("a"));
         assert!(!limiter.contains("net"), "an empty wider bucket is dropped");
     }
 

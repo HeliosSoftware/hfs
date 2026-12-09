@@ -274,7 +274,7 @@ pub(crate) fn rate_limit_peer(ip: IpAddr, config: &ServerConfig) -> RateLimitPee
 /// fresh budget per request. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`)
 /// is billed as its IPv4 address, not by a prefix it shares with every other
 /// mapped host.
-fn rate_limit_network(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
+pub(crate) fn rate_limit_network(ip: IpAddr, ipv6_prefix: u8) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {

@@ -440,6 +440,9 @@ pub async fn render_body(
     rv: RequestVersion,
     Form(form): Form<EditorForm>,
 ) -> Response {
+    let Some(_permit) = crate::limits::cpu_permit().await else {
+        return crate::limits::busy();
+    };
     let i18n = I18n::new(locale);
     // The sidebar's FHIR version picks the schema pack (#488): an R4B build
     // edits against R4B schemas — and offers R4B's extension catalogue.

@@ -8,11 +8,14 @@
 //! 2. [`authz_middleware`] — Checks the [`Principal`]'s SMART scopes against
 //!    the requested FHIR operation. Returns 403 for insufficient scopes.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::{
     Json,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -20,6 +23,7 @@ use axum::{
 use helios_audit::{AuditAction, AuditEventBuilder, AuditSink, ExclusionFilter};
 
 use crate::audit::AttributeToPrincipal;
+use crate::error::ForbiddenReason;
 use helios_auth::{
     AccessScope, AuthConfig, AuthError, AuthProvider, FhirOperation, Principal, SmartPermissions,
     SmartScopePolicy,
@@ -83,25 +87,309 @@ fn is_exempt_path(path: &str) -> bool {
     EXEMPT_PATHS.contains(&path)
 }
 
-/// The bearer a web-UI session stands for, when this request carries a valid
-/// session cookie, sessions are configured, and the request is not cross-site
-/// (issue #1449). `None` otherwise — including when the session's access
-/// token has expired and could not be refreshed, which drops the session.
+/// The span over which one peer's failed authentications are counted.
+const FAILED_AUTH_WINDOW: Duration = Duration::from_secs(60);
+
+/// Failed authentications from one peer that are logged and audited in full
+/// per [`FAILED_AUTH_WINDOW`]. The rest of the window's failures are counted
+/// and reported as one summary.
+const FAILED_AUTH_REPORTED_PER_WINDOW: u32 = 10;
+
+/// Most peers tracked at once. Past it, a peer not yet tracked shares the
+/// [`FAILED_AUTH_OVERFLOW_SOURCE`] budget, so inventing source addresses
+/// neither grows the map nor buys a fresh budget each.
+const FAILED_AUTH_MAX_PEERS: usize = 4096;
+
+/// An IPv6 peer is tracked by its network of this many bits, as a client is
+/// normally given at least that much and can send from any address in it.
+const FAILED_AUTH_IPV6_PREFIX: u8 = 64;
+
+/// How often a full map is scanned for peers whose window has closed.
+const FAILED_AUTH_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The source a failure is counted under when the map is full.
+const FAILED_AUTH_OVERFLOW_SOURCE: &str = "other peers";
+
+/// The source a failure is counted under when the server records no peer
+/// address for the request.
+const FAILED_AUTH_UNKNOWN_SOURCE: &str = "unknown peer";
+
+/// One source's failed authentications in its current window.
+struct PeerFailures {
+    window_start: Instant,
+    reported: u32,
+    suppressed: u64,
+}
+
+/// What to do about one failed authentication.
+#[derive(Debug, PartialEq, Eq)]
+struct FailureReport {
+    /// What the failure was counted under: the peer address (an IPv6 one as
+    /// its network), or one of the shared sources.
+    source: String,
+    /// Whether this failure is logged and audited in full.
+    report: bool,
+    /// Whether this is the first failure of the window left unreported.
+    suppression_starts: bool,
+    /// Failures from this source left unreported in its previous window.
+    suppressed_earlier: u64,
+    /// Failures left unreported from sources that are no longer tracked.
+    suppressed_evicted: u64,
+}
+
+/// Bounds the log lines and audit records failed authentication produces.
+///
+/// Each source gets [`FAILED_AUTH_REPORTED_PER_WINDOW`] full reports per
+/// [`FAILED_AUTH_WINDOW`]; further failures are only counted. The count is
+/// handed back with the source's first failure after the window closes, or,
+/// when the source was dropped from a full map first, with the next reported
+/// failure from any source.
+struct FailedAuthThrottle {
+    peers: HashMap<String, PeerFailures>,
+    evicted_suppressed: u64,
+    last_prune: Option<Instant>,
+}
+
+impl FailedAuthThrottle {
+    fn new() -> Self {
+        Self {
+            peers: HashMap::new(),
+            evicted_suppressed: 0,
+            last_prune: None,
+        }
+    }
+
+    /// Counts one failed authentication from `peer` at `now`.
+    fn note(&mut self, peer: Option<IpAddr>, now: Instant) -> FailureReport {
+        let mut source = match peer {
+            Some(ip) => {
+                crate::extractors::rate_limit_network(ip, FAILED_AUTH_IPV6_PREFIX).to_string()
+            }
+            None => FAILED_AUTH_UNKNOWN_SOURCE.to_string(),
+        };
+        if self.peers.len() >= FAILED_AUTH_MAX_PEERS && !self.peers.contains_key(&source) {
+            if self
+                .last_prune
+                .is_none_or(|at| now.duration_since(at) >= FAILED_AUTH_PRUNE_INTERVAL)
+            {
+                self.prune(now);
+            }
+            if self.peers.len() >= FAILED_AUTH_MAX_PEERS {
+                source = FAILED_AUTH_OVERFLOW_SOURCE.to_string();
+            }
+        }
+
+        let failures = self.peers.entry(source.clone()).or_insert(PeerFailures {
+            window_start: now,
+            reported: 0,
+            suppressed: 0,
+        });
+        let mut suppressed_earlier = 0;
+        if now.duration_since(failures.window_start) >= FAILED_AUTH_WINDOW {
+            suppressed_earlier = failures.suppressed;
+            *failures = PeerFailures {
+                window_start: now,
+                reported: 0,
+                suppressed: 0,
+            };
+        }
+
+        if failures.reported < FAILED_AUTH_REPORTED_PER_WINDOW {
+            failures.reported += 1;
+            FailureReport {
+                source,
+                report: true,
+                suppression_starts: false,
+                suppressed_earlier,
+                suppressed_evicted: std::mem::take(&mut self.evicted_suppressed),
+            }
+        } else {
+            failures.suppressed = failures.suppressed.saturating_add(1);
+            FailureReport {
+                source,
+                report: false,
+                suppression_starts: failures.suppressed == 1,
+                suppressed_earlier: 0,
+                suppressed_evicted: 0,
+            }
+        }
+    }
+
+    /// Drops the sources whose window has closed, keeping the count of the
+    /// failures they left unreported.
+    fn prune(&mut self, now: Instant) {
+        let mut evicted: u64 = 0;
+        self.peers.retain(|_, failures| {
+            let open = now.duration_since(failures.window_start) < FAILED_AUTH_WINDOW;
+            if !open {
+                evicted = evicted.saturating_add(failures.suppressed);
+            }
+            open
+        });
+        self.evicted_suppressed = self.evicted_suppressed.saturating_add(evicted);
+        self.last_prune = Some(now);
+    }
+}
+
+/// The failed-authentication counts, shared by every route the auth
+/// middleware guards.
+static FAILED_AUTH: LazyLock<Mutex<FailedAuthThrottle>> =
+    LazyLock::new(|| Mutex::new(FailedAuthThrottle::new()));
+
+/// What a request refused for its origin adds to its failure report (#3183).
+struct OriginRefusal<'a> {
+    /// The `Origin` and `Sec-Fetch-Site` the request declared.
+    origin: &'a helios_auth::RequestOrigin,
+    /// The owner of the session the request's cookie names, when this node
+    /// holds such a session.
+    user: Option<&'a helios_auth::SessionPrincipal>,
+}
+
+/// Logs and audits one failed authentication, within the peer's budget.
+///
+/// The first [`FAILED_AUTH_REPORTED_PER_WINDOW`] failures from a peer in a
+/// [`FAILED_AUTH_WINDOW`] each write an AuditEvent with outcome `8` (unless
+/// the path is excluded from auditing) and, for anything but a missing
+/// header, a `warn!` line. Later ones in the window are counted, logged at
+/// `debug!`, and reported as one summary line and one summary AuditEvent
+/// once the window has closed.
+///
+/// A session cookie refused for the request's origin (`refusal`) is a failure
+/// like any other and draws on the same budget: a request needs no credential
+/// to be refused that way. When it is reported, its line and its event carry
+/// the declared origin and the session's user.
+async fn report_auth_failure(
+    auth_state: &AuthMiddlewareState,
+    peer: Option<IpAddr>,
+    path: &str,
+    method: &str,
+    err: &AuthError,
+    refusal: Option<&OriginRefusal<'_>>,
+) {
+    let report = FAILED_AUTH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .note(peer, Instant::now());
+
+    if report.suppressed_earlier > 0 {
+        record_suppressed_failures(auth_state, report.suppressed_earlier, &report.source).await;
+    }
+    if report.suppressed_evicted > 0 {
+        record_suppressed_failures(
+            auth_state,
+            report.suppressed_evicted,
+            "peers that are no longer tracked",
+        )
+        .await;
+    }
+
+    if !report.report {
+        if report.suppression_starts {
+            warn!(
+                peer = %report.source,
+                window_secs = FAILED_AUTH_WINDOW.as_secs(),
+                "Repeated authentication failures: further ones from this peer are counted, \
+                 not logged or audited one by one, until the window closes"
+            );
+        }
+        debug!(error = %err, path = %path, peer = %report.source, "Authentication failed");
+        return;
+    }
+
+    if let Some(refusal) = refusal {
+        warn!(
+            path = %path,
+            method = %method,
+            origin = refusal.origin.origin.as_deref().unwrap_or(""),
+            sec_fetch_site = refusal.origin.sec_fetch_site.as_deref().unwrap_or(""),
+            sub = refusal.user.map(|u| u.subject.as_str()).unwrap_or(""),
+            "Session cookie refused: cross-origin request"
+        );
+        if !auth_state.audit_exclusion_filter.is_excluded(path, method) {
+            crate::audit::record_cross_origin_refusal(
+                auth_state.audit_sink.as_ref(),
+                &auth_state.audit_source_observer,
+                refusal.origin,
+                refusal.user,
+            )
+            .await;
+        }
+        return;
+    }
+
+    if !matches!(err, AuthError::MissingToken) {
+        warn!(error = %err, path = %path, "Authentication failed");
+    }
+    if !auth_state.audit_exclusion_filter.is_excluded(path, method) {
+        let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
+            .action(AuditAction::Execute)
+            .outcome("8")
+            .outcome_desc(err.to_string())
+            .build();
+        auth_state.audit_sink.record(event).await;
+    }
+}
+
+/// Writes the one log line and the one AuditEvent that stand for `count`
+/// failed authentications from `source` that were not reported one by one.
+async fn record_suppressed_failures(auth_state: &AuthMiddlewareState, count: u64, source: &str) {
+    warn!(
+        count,
+        peer = %source,
+        "Authentication failures that were not logged or audited one by one"
+    );
+    let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
+        .action(AuditAction::Execute)
+        .outcome("8")
+        .outcome_desc(format!(
+            "{count} further failed authentications from {source} were not recorded individually"
+        ))
+        .build();
+    auth_state.audit_sink.record(event).await;
+}
+
+/// What a request's web-UI session cookie amounts to (issue #1449).
+enum SessionBearer {
+    /// The bearer the session stands for.
+    Bearer(String),
+    /// No usable session: none is configured, the request carries no session
+    /// cookie, or the session's access token has expired and could not be
+    /// refreshed, which drops the session.
+    NoSession,
+    /// The request carries a session cookie but came from another origin, a
+    /// sibling subdomain included, so the cookie was not looked at as a
+    /// credential. Holds the owner of the session the cookie names, when
+    /// this node holds such a session.
+    RefusedForOrigin(Option<helios_auth::SessionPrincipal>),
+}
+
+/// Resolves the session cookie of a request that sent no `Authorization`.
+///
+/// The cookie stands in for a bearer only when the request comes from this
+/// origin ([`helios_auth::is_cross_origin`]), whatever its method: a read
+/// from another origin runs searches as the user and keeps the session
+/// alive just as a write would.
 async fn session_bearer(
     auth_state: &AuthMiddlewareState,
-    method: &axum::http::Method,
     headers: &axum::http::HeaderMap,
-) -> Option<String> {
-    let sessions = auth_state.sessions.as_ref()?;
-    if helios_auth::is_cross_site(headers)
-        || helios_auth::is_foreign_write(method, headers, &auth_state.public_base_url)
-    {
-        return None;
+) -> SessionBearer {
+    let Some(sessions) = auth_state.sessions.as_ref() else {
+        return SessionBearer::NoSession;
+    };
+    let Some(session_id) = helios_auth::cookie_value(headers, sessions.config().session_cookie())
+    else {
+        return SessionBearer::NoSession;
+    };
+    if helios_auth::is_cross_origin(headers, &auth_state.public_base_url) {
+        return SessionBearer::RefusedForOrigin(
+            sessions.get(&session_id).map(|session| session.principal),
+        );
     }
-    let session_id = helios_auth::cookie_value(headers, helios_auth::SESSION_COOKIE)?;
     match sessions.access_token(&session_id).await {
-        helios_auth::AccessOutcome::Token(token) => Some(format!("Bearer {token}")),
-        helios_auth::AccessOutcome::NoSession => None,
+        helios_auth::AccessOutcome::Token(token) => {
+            SessionBearer::Bearer(format!("Bearer {token}"))
+        }
+        helios_auth::AccessOutcome::NoSession => SessionBearer::NoSession,
     }
 }
 
@@ -119,6 +407,10 @@ pub async fn auth_middleware(
 ) -> Response {
     let path = request.uri().path().to_string();
     let method = request.method().to_string();
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
 
     // Skip auth for exempt paths
     if is_exempt_path(&path) {
@@ -137,34 +429,49 @@ pub async fn auth_middleware(
     // bearer (#1449). Turn a valid session into the bearer it stands for and
     // let the normal validation below run on it. Only when the request sent no
     // `Authorization` of its own — an explicit bearer always wins — and never
-    // for a cross-site request, so another origin cannot ride the cookie.
+    // for a request from another origin, so no other origin can ride the
+    // cookie.
     let auth_header = match auth_header {
         Some(h) => Some(h),
-        None => match session_bearer(&auth_state, request.method(), request.headers()).await {
-            Some(bearer) => {
+        None => match session_bearer(&auth_state, request.headers()).await {
+            SessionBearer::Bearer(bearer) => {
                 if let Ok(value) = bearer.parse() {
                     request.headers_mut().insert(header::AUTHORIZATION, value);
                 }
                 Some(bearer)
             }
-            None => None,
+            SessionBearer::NoSession => None,
+            SessionBearer::RefusedForOrigin(user) => {
+                let origin = helios_auth::RequestOrigin::from_headers(request.headers());
+                report_auth_failure(
+                    &auth_state,
+                    peer,
+                    &path,
+                    &method,
+                    &AuthError::CrossOriginRefused,
+                    Some(&OriginRefusal {
+                        origin: &origin,
+                        user: user.as_ref(),
+                    }),
+                )
+                .await;
+                return unauthorized_response(&AuthError::CrossOriginRefused.to_string());
+            }
         },
     };
 
     let auth_header = match auth_header {
         Some(h) => h,
         None => {
-            if !auth_state
-                .audit_exclusion_filter
-                .is_excluded(&path, &method)
-            {
-                let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
-                    .action(AuditAction::Execute)
-                    .outcome("8")
-                    .outcome_desc(AuthError::MissingToken.to_string())
-                    .build();
-                auth_state.audit_sink.record(event).await;
-            }
+            report_auth_failure(
+                &auth_state,
+                peer,
+                &path,
+                &method,
+                &AuthError::MissingToken,
+                None,
+            )
+            .await;
             return unauthorized_response("Missing Authorization header");
         }
     };
@@ -195,18 +502,7 @@ pub async fn auth_middleware(
             next.run(request).await
         }
         Err(err) => {
-            warn!(error = %err, path = %path, "Authentication failed");
-            if !auth_state
-                .audit_exclusion_filter
-                .is_excluded(&path, &method)
-            {
-                let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
-                    .action(AuditAction::Execute)
-                    .outcome("8")
-                    .outcome_desc(err.to_string())
-                    .build();
-                auth_state.audit_sink.record(event).await;
-            }
+            report_auth_failure(&auth_state, peer, &path, &method, &err, None).await;
             unauthorized_response(&err.to_string())
         }
     }
@@ -228,6 +524,12 @@ pub async fn auth_middleware(
 /// does not classify, except the root batch endpoint whose handler authorizes
 /// each entry itself.
 ///
+/// A request granted here can still be refused by its handler, on a scope
+/// check of its own (a conditional write without `search`, a payload outside
+/// the launch patient's compartment). When the response to a granted request
+/// is a `403`, a denial event (outcome `8`) is recorded after the grant, with
+/// the handler's reason, so the trail does not end on "Granted".
+///
 /// If no [`Principal`] is present in extensions (exempt path or auth disabled),
 /// the request passes through.
 pub async fn authz_middleware(
@@ -248,6 +550,7 @@ pub async fn authz_middleware(
     // URL-path tenant routing the tenant prefix has not been stripped yet (that
     // happens downstream, inside the FHIR router), so strip it here first.
     let routed = routed_path(&path, auth_state.tenant_url_routing);
+    let mut granted = None;
     match extract_operation(&routed, method.as_str()) {
         Some((resource_type, operation)) => {
             match SmartScopePolicy::check(&principal, &resource_type, operation) {
@@ -290,6 +593,7 @@ pub async fn authz_middleware(
                         .build();
                     auth_state.audit_sink.record(event).await;
                     request.extensions_mut().insert(scope);
+                    granted = Some((resource_type, operation));
                 }
                 Err(err) => {
                     warn!(
@@ -336,7 +640,58 @@ pub async fn authz_middleware(
         None => {}
     }
 
-    next.run(request).await
+    let response = next.run(request).await;
+    if let Some((resource_type, operation)) = granted
+        && response.status() == StatusCode::FORBIDDEN
+    {
+        let outcome_desc = handler_denial_desc(
+            operation,
+            &resource_type,
+            response
+                .extensions()
+                .get::<ForbiddenReason>()
+                .map(|reason| reason.0.as_str()),
+        );
+        warn!(
+            sub = %principal.subject(),
+            resource_type = %resource_type,
+            operation = %operation,
+            "Authorization denied by the handler after the scope grant"
+        );
+        let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
+            .action(AuditAction::Execute)
+            .outcome("8")
+            .outcome_desc(outcome_desc)
+            .principal(&principal)
+            .resource(&resource_type, "")
+            .build();
+        auth_state.audit_sink.record(event).await;
+    }
+    response
+}
+
+/// The most characters of a handler's refusal an audit event records. The
+/// text can quote values the request supplied.
+const HANDLER_DENIAL_REASON_MAX_CHARS: usize = 512;
+
+/// The outcome description of the denial recorded when a handler answers
+/// `403` to a request this layer granted: the operation and type the grant
+/// named, then the handler's reason when the response carries one.
+fn handler_denial_desc(
+    operation: FhirOperation,
+    resource_type: &str,
+    reason: Option<&str>,
+) -> String {
+    match reason {
+        Some(reason) => {
+            let reason: String = reason
+                .chars()
+                .take(HANDLER_DENIAL_REASON_MAX_CHARS)
+                .collect();
+            format!("Forbidden: {operation} on {resource_type}: {reason}")
+        }
+        None => format!("Forbidden: {operation} on {resource_type}"),
+    }
 }
 
 /// The refusal for an endpoint a `patient/` scope cannot reach.
@@ -348,7 +703,8 @@ const PATIENT_SCOPE_ENDPOINT_REFUSED: &str = "This endpoint is not available und
 fn patient_only_unclassified_path_allowed(routed_path: &str) -> bool {
     let segments: Vec<&str> = routed_path.split('/').filter(|s| !s.is_empty()).collect();
     // A `Patient/$export` job is confined to the launch patient when it is
-    // started, and its handlers admit only the token that started it.
+    // started, and its handlers admit a patient-only token only as the
+    // job's owner under that same launch patient.
     segments.is_empty() || is_bulk_export_job_route(&segments)
 }
 
@@ -715,20 +1071,29 @@ fn extract_operation(path: &str, method: &str) -> Option<(String, FhirOperation)
     }
 
     // Read-shaped operations (e.g. `$everything`) are authorized as Read
-    // against the resource type in the first path segment, for any HTTP
-    // method — checked before the method-based fallthrough below so a POST
-    // is not misclassified as Create. Covers both `/{type}/$op` and
-    // `/{type}/{id}/$op`.
-    if segments
-        .last()
-        .is_some_and(|s| READ_SHAPED_OPERATIONS.contains(s))
-    {
+    // against the resource type in the first path segment, checked before
+    // the method-based fallthrough below so a POST is not misclassified as
+    // Create.
+    //
+    // As above, the match is on the route shape and the methods the
+    // operation routes serve, not on the segment text. A path that carries
+    // one of these names where a resource id or version id goes
+    // (`PUT /{type}/$everything`, `DELETE /{type}/{id}/_history/$meta`) is
+    // dispatched to the ordinary instance handlers and is classified by its
+    // method like any other id.
+    let operation_method = matches!(method, "GET" | "HEAD" | "POST");
+    let read_shaped = operation_method
+        && match segments.as_slice() {
+            [_, op] | [_, _, op] => READ_SHAPED_OPERATIONS.contains(op),
+            [_, _, "_history", _, "$meta"] => true,
+            _ => false,
+        };
+    if read_shaped {
         return Some((resource_type, FhirOperation::Read));
     }
-    if segments
-        .last()
-        .is_some_and(|s| UPDATE_SHAPED_OPERATIONS.contains(s))
-    {
+    let update_shaped = method == "POST"
+        && matches!(segments.as_slice(), [_, _, op] if UPDATE_SHAPED_OPERATIONS.contains(op));
+    if update_shaped {
         return Some((resource_type, FhirOperation::Update));
     }
 
@@ -1128,6 +1493,50 @@ mod tests {
     }
 
     #[test]
+    fn an_operation_name_in_an_id_position_is_classified_by_method() {
+        let op = |path: &str, method: &str| extract_operation(path, method).map(|(_, op)| op);
+        for name in [
+            "$everything",
+            "$export",
+            "$meta",
+            "$meta-add",
+            "$meta-delete",
+        ] {
+            let as_id = format!("/Observation/{name}");
+            assert_eq!(op(&as_id, "PUT"), Some(FhirOperation::Update), "{as_id}");
+            assert_eq!(op(&as_id, "PATCH"), Some(FhirOperation::Update), "{as_id}");
+            assert_eq!(op(&as_id, "DELETE"), Some(FhirOperation::Delete), "{as_id}");
+
+            let as_version = format!("/Observation/o1/_history/{name}");
+            assert_eq!(
+                op(&as_version, "DELETE"),
+                Some(FhirOperation::Delete),
+                "{as_version}"
+            );
+            assert_eq!(
+                op(&as_version, "GET"),
+                Some(FhirOperation::Read),
+                "{as_version}"
+            );
+        }
+        for name in ["$meta-add", "$meta-delete"] {
+            let as_id = format!("/Observation/{name}");
+            assert_eq!(op(&as_id, "GET"), Some(FhirOperation::Read), "{as_id}");
+            assert_eq!(op(&as_id, "POST"), Some(FhirOperation::Create), "{as_id}");
+            let instance = format!("/Observation/o1/{name}");
+            assert_eq!(
+                op(&instance, "DELETE"),
+                Some(FhirOperation::Delete),
+                "{instance}"
+            );
+        }
+        for path in ["/Observation/o1/$meta", "/Observation/o1/_history/2/$meta"] {
+            assert_eq!(op(path, "DELETE"), Some(FhirOperation::Delete), "{path}");
+            assert_eq!(op(path, "PUT"), Some(FhirOperation::Update), "{path}");
+        }
+    }
+
+    #[test]
     fn test_extract_operation_export_is_read_for_get_and_post() {
         // $export is read-shaped: GET and POST must both authorize as a Read of
         // the first-segment type, at type and Group-instance level (#1123).
@@ -1501,5 +1910,133 @@ mod tests {
             extract_operation_for_routing("/acme/Patient/_search", "POST", true).unwrap();
         assert_eq!(rt, "Patient");
         assert_eq!(op, FhirOperation::Search);
+    }
+
+    fn peer(ip: &str) -> Option<IpAddr> {
+        Some(ip.parse().unwrap())
+    }
+
+    /// A flood from one peer is reported in full only up to the budget; the
+    /// rest is counted, and the first uncounted failure says so once.
+    #[test]
+    fn failed_auth_from_one_peer_is_reported_up_to_the_budget() {
+        let mut throttle = FailedAuthThrottle::new();
+        let now = Instant::now();
+        let reports: Vec<FailureReport> = (0..300)
+            .map(|_| throttle.note(peer("203.0.113.7"), now))
+            .collect();
+
+        let budget = FAILED_AUTH_REPORTED_PER_WINDOW as usize;
+        assert_eq!(reports.iter().filter(|r| r.report).count(), budget);
+        assert!(reports[..budget].iter().all(|r| r.report));
+        assert_eq!(reports.iter().filter(|r| r.suppression_starts).count(), 1);
+        assert!(reports[budget].suppression_starts);
+        assert!(reports.iter().all(|r| r.source == "203.0.113.7"));
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.suppressed_earlier == 0 && r.suppressed_evicted == 0)
+        );
+    }
+
+    /// One peer spending its budget leaves another's untouched.
+    #[test]
+    fn failed_auth_budgets_are_per_peer() {
+        let mut throttle = FailedAuthThrottle::new();
+        let now = Instant::now();
+        for _ in 0..50 {
+            throttle.note(peer("203.0.113.7"), now);
+        }
+        assert!(!throttle.note(peer("203.0.113.7"), now).report);
+        assert!(throttle.note(peer("203.0.113.8"), now).report);
+    }
+
+    /// The first failure after the window closes is reported again and
+    /// carries the count the closed window left unreported, once.
+    #[test]
+    fn failed_auth_summary_follows_the_closed_window() {
+        let mut throttle = FailedAuthThrottle::new();
+        let start = Instant::now();
+        for _ in 0..(FAILED_AUTH_REPORTED_PER_WINDOW + 25) {
+            throttle.note(peer("203.0.113.7"), start);
+        }
+
+        let still_open = start + FAILED_AUTH_WINDOW - Duration::from_secs(1);
+        let report = throttle.note(peer("203.0.113.7"), still_open);
+        assert!(!report.report);
+        assert_eq!(report.suppressed_earlier, 0);
+
+        let closed = start + FAILED_AUTH_WINDOW;
+        let report = throttle.note(peer("203.0.113.7"), closed);
+        assert!(report.report);
+        assert_eq!(report.suppressed_earlier, 26);
+
+        let report = throttle.note(peer("203.0.113.7"), closed);
+        assert!(report.report);
+        assert_eq!(report.suppressed_earlier, 0);
+    }
+
+    /// Addresses in one IPv6 /64 share a budget; a request with no recorded
+    /// peer is counted under the shared unknown source.
+    #[test]
+    fn failed_auth_source_is_the_ipv6_network_or_the_unknown_peer() {
+        let mut throttle = FailedAuthThrottle::new();
+        let now = Instant::now();
+        let first = throttle.note(peer("2001:db8:1:2::1"), now);
+        let second = throttle.note(peer("2001:db8:1:2:ffff::9"), now);
+        assert_eq!(first.source, "2001:db8:1:2::");
+        assert_eq!(second.source, first.source);
+        assert_eq!(throttle.peers.len(), 1);
+
+        assert_eq!(throttle.note(None, now).source, FAILED_AUTH_UNKNOWN_SOURCE);
+    }
+
+    /// A full map does not grow: a new peer is counted under the shared
+    /// overflow source while every tracked window is still open.
+    #[test]
+    fn failed_auth_tracks_a_bounded_number_of_peers() {
+        let mut throttle = FailedAuthThrottle::new();
+        let now = Instant::now();
+        for i in 0..FAILED_AUTH_MAX_PEERS as u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            assert!(throttle.note(Some(ip), now).report);
+        }
+        assert_eq!(throttle.peers.len(), FAILED_AUTH_MAX_PEERS);
+
+        let mut reported = 0;
+        for i in 0..1000u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000 + i));
+            let report = throttle.note(Some(ip), now);
+            assert_eq!(report.source, FAILED_AUTH_OVERFLOW_SOURCE);
+            reported += usize::from(report.report);
+        }
+        assert_eq!(reported, FAILED_AUTH_REPORTED_PER_WINDOW as usize);
+        assert_eq!(throttle.peers.len(), FAILED_AUTH_MAX_PEERS + 1);
+    }
+
+    /// Once the tracked windows have closed, a full map is emptied to admit a
+    /// new peer, and the failures the dropped peers left unreported are handed
+    /// to the next reported failure.
+    #[test]
+    fn failed_auth_prune_keeps_the_unreported_count() {
+        let mut throttle = FailedAuthThrottle::new();
+        let start = Instant::now();
+        for i in 0..FAILED_AUTH_MAX_PEERS as u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            throttle.note(Some(ip), start);
+        }
+        for _ in 0..(FAILED_AUTH_REPORTED_PER_WINDOW + 4) {
+            throttle.note(peer("10.0.0.0"), start);
+        }
+
+        let later = start + FAILED_AUTH_WINDOW;
+        let report = throttle.note(peer("198.51.100.1"), later);
+        assert_eq!(report.source, "198.51.100.1");
+        assert!(report.report);
+        assert_eq!(report.suppressed_evicted, 5);
+        assert_eq!(throttle.peers.len(), 1);
+
+        let report = throttle.note(peer("198.51.100.2"), later);
+        assert_eq!(report.suppressed_evicted, 0);
     }
 }
