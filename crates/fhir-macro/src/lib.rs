@@ -1022,10 +1022,9 @@ fn generate_serialize_impl(data: &Data, name: &Ident) -> proc_macro2::TokenStrea
                         let field_serializing_code = if field_is_flattened {
                             // For flattened fields, use FlatMapSerializer
                             quote! {
-                                // Use serde::Serialize::serialize with FlatMapSerializer
                                 serde::Serialize::serialize(
                                     &#field_access,
-                                    serde::__private::ser::FlatMapSerializer(&mut state)
+                                    ::helios_serde_support::FlatMapSerializer(&mut state)
                                 )?;
                             }
                         } else if is_vec && is_fhir_element {
