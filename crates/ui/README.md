@@ -95,6 +95,10 @@ page issues an off-origin request.
 back as a cheap `304` while a rebuilt one is always re-fetched rather than served
 stale.
 
+Pages and htmx fragments are served with `Cache-Control: no-store` unless the
+handler sets its own policy, so the browser never redisplays one from its cache
+(for example on Back after sign-out) without asking the server.
+
 To update htmx, replace `assets/htmx.min.js` with the new pinned release and
 note the version bump in the commit.
 
@@ -550,7 +554,16 @@ link (`?vd=`/`?lib=`, the artifact's own `name`); nothing answering to the
 reference is `NotFound` (`.tag--failed` "Not found"); a `sql-query` Library
 or any other resource type is `NotATable` (`.tag--failed` "Not a table") —
 distinct messages, since the first is a bad reference and the second names
-something the server itself would refuse to read from. Resolution runs once
+something the server itself would refuse to read from. A canonical storage
+does not hold is looked up on the terminology server
+(`HFS_TERMINOLOGY_SERVER`) with the server's own credentials, so the caller's
+scopes decide what is asked (`terminology_access::TerminologyAccess`, the
+rule `$sql-run` applies): a kind — `ValueSet`, `ConceptMap` — is requested
+and shown only with an unrestricted Search grant on it, no request is made
+for a caller with neither, and a dependency left unanswered for that reason
+is `Withheld` ("Not looked up"), never "Not found". With authentication on
+and no interactive login, no caller can be identified and nothing is looked
+up. Resolution runs once
 per render, is memoized per request by `dep.resource` (a repeated dependency
 never triggers a second lookup), and only ever runs again — on `/run` — when
 the posted `tables_sig` no longer matches; #842/04 extends that signature

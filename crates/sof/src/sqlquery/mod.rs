@@ -26,7 +26,10 @@ pub mod scan;
 pub mod terminology;
 
 pub use bind::{BINDABLE_PARAMETER_TYPES, BoundParam, SqlValue, bind_supplied_params};
-pub use engine::{ColumnFhirType, InMemorySqlEngine, QueryResult, TableSchema, read_query_result};
+pub use engine::{
+    ColumnFhirType, InMemorySqlEngine, MAX_SQL_VALUE_BYTES, QueryResult, TableSchema,
+    read_query_result,
+};
 pub use library::{
     DependsOnView, LibraryParameter, SqlQueryLibrary, parse_sqlquery_library,
     parse_sqlquery_library_for,

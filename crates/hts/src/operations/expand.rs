@@ -15,7 +15,7 @@
 //! |-----------|------|-------------|
 //! | `url` | uri | Canonical URL of the ValueSet (type-level) |
 //! | `filter` | string | Substring filter on code or display |
-//! | `count` | integer | Page size |
+//! | `count` | integer | Page size, lowered to the expansion limit when larger |
 //! | `offset` | integer | Zero-based page start |
 //! | `date` | dateTime | Point-in-time ISO-8601 date for evaluation |
 //! | `hierarchical` | boolean | Return a tree-structured expansion instead of a flat list |
@@ -1294,11 +1294,75 @@ fn apply_display_language<'a, B: TerminologyBackend>(
     })
 }
 
+/// Value-carrying parameters `$expand` defines or reads whose values may
+/// enter a cache key. Any other value-carrying parameter is echoed in
+/// `expansion.parameter`, so it cannot be dropped from a key; a request
+/// carrying one is answered without the `$expand` caches instead, and so
+/// cannot mint a cache entry per name or value.
+///
+/// `_format` is listed because a GET query string puts it in the parameter
+/// list and the expansion echoes it. `__max_expansion_size__` is the entry
+/// the `X-TOO-COSTLY-THRESHOLD` header becomes.
+const EXPAND_CACHE_PARAMS: &[&str] = &[
+    "url",
+    "valueSetVersion",
+    "context",
+    "contextDirection",
+    "filter",
+    "date",
+    "offset",
+    "count",
+    "includeDesignations",
+    "designation",
+    "includeDefinition",
+    "activeOnly",
+    "excludeNested",
+    "excludeNotForUI",
+    "excludePostCoordinated",
+    "displayLanguage",
+    "property",
+    "exclude-system",
+    "hierarchical",
+    "limitedExpansion",
+    "_format",
+    "__max_expansion_size__",
+];
+
+/// Parameters `$expand` accepts and neither reads nor echoes. They are left
+/// out of every cache key.
+const EXPAND_UNKEYED_PARAMS: &[&str] = &["uuid", "binding-style"];
+
+/// Parameters the handler-tier key builders refuse or hash but the inner
+/// `$expand` cache covers through [`ExpandCacheKey`].
+const EXPAND_INNER_CACHE_PARAMS: &[&str] = &[
+    "valueSet",
+    "tx-resource",
+    "useSupplement",
+    "default-valueset-version",
+    "force-system-version",
+    "system-version",
+    "check-system-version",
+];
+
+/// `true` when every parameter is one `$expand` recognises, so the response
+/// may be stored in the inner `$expand` cache.
+fn expand_params_are_recognised(params: &[Value]) -> bool {
+    params.iter().all(|p| {
+        p.get("name").and_then(|v| v.as_str()).is_some_and(|name| {
+            EXPAND_CACHE_PARAMS.contains(&name)
+                || EXPAND_UNKEYED_PARAMS.contains(&name)
+                || EXPAND_INNER_CACHE_PARAMS.contains(&name)
+        })
+    })
+}
+
 /// Build a canonical cache key for the `$expand` handler-response cache.
 ///
 /// Returns `None` when caching MUST be skipped because the response is
 /// effectively unique-per-request:
 ///
+/// * any parameter is in neither [`EXPAND_CACHE_PARAMS`] nor
+///   [`EXPAND_UNKEYED_PARAMS`];
 /// * any parameter carries an inline `resource` body (`valueSet`,
 ///   `tx-resource`, `system`, …) — those vary on every distinct compose /
 ///   supplement payload and would pollute the cache;
@@ -1339,6 +1403,12 @@ fn build_expand_cache_key(params: &[Value]) -> Option<String> {
         if SKIP_NAMES.contains(&name) {
             return None;
         }
+        if EXPAND_UNKEYED_PARAMS.contains(&name) {
+            continue;
+        }
+        if !EXPAND_CACHE_PARAMS.contains(&name) {
+            return None;
+        }
         // Compact JSON of the whole entry — captures every `valueXxx`,
         // including `valueUri`, `valueString`, `valueBoolean`, `valueInteger`.
         // The serialiser preserves field order from the input map; for a
@@ -1377,6 +1447,9 @@ fn build_expand_cache_key(params: &[Value]) -> Option<String> {
 ///   (`useSupplement`, `default-valueset-version`, `force-system-version`,
 ///   `system-version`, `check-system-version`).
 /// * A param has neither a `name` nor anything we can serialise.
+/// * A `resource` param is named something other than `valueSet` or
+///   `tx-resource`, or a value param is in neither [`EXPAND_CACHE_PARAMS`]
+///   nor [`EXPAND_UNKEYED_PARAMS`] (the latter are left out of the key).
 ///
 /// Otherwise builds a key shaped as:
 /// `"inline:" + hex(combined hash of every `resource` body, sorted) + "|" +
@@ -1404,6 +1477,9 @@ fn build_inline_compose_cache_key(params: &[Value]) -> Option<String> {
             return None;
         }
         if let Some(resource) = p.get("resource") {
+            if !matches!(name, "valueSet" | "tx-resource") {
+                return None;
+            }
             if name == "valueSet" {
                 has_inline_vs = true;
             }
@@ -1415,6 +1491,12 @@ fn build_inline_compose_cache_key(params: &[Value]) -> Option<String> {
             serialised.hash(&mut hasher);
             resource_hashes.push(hasher.finish());
         } else {
+            if EXPAND_UNKEYED_PARAMS.contains(&name) {
+                continue;
+            }
+            if !EXPAND_CACHE_PARAMS.contains(&name) {
+                return None;
+            }
             // Compact JSON of the whole entry — captures every `valueXxx`
             // (Uri / String / Boolean / Integer / …).
             let frag = serde_json::to_string(p).ok()?;
@@ -1519,6 +1601,7 @@ async fn process_expand_target<B: TerminologyBackend>(
     params: Vec<Value>,
     instance: Option<&InstanceValueSet>,
 ) -> Result<Bytes, HtsError> {
+    super::params::ensure_value_set_scalar_params_within_limit(&params)?;
     // A VCL implicit-ValueSet `url` becomes an inline `valueSet` before any
     // cache key is computed, so the keys hash the translated body and the
     // `url|version` split / negative cache never see the VCL expression.
@@ -1593,7 +1676,7 @@ fn expand_not_found_key(url: &str, qualifiers: [Option<&str>; 4]) -> String {
 
 async fn process_expand_inner<B: TerminologyBackend>(
     state: &AppState<B>,
-    params: Vec<Value>,
+    mut params: Vec<Value>,
     instance: Option<&InstanceValueSet>,
     epoch: &CacheEpoch,
 ) -> Result<Bytes, HtsError> {
@@ -1637,16 +1720,31 @@ async fn process_expand_inner<B: TerminologyBackend>(
 
     let filter = find_str_param(&params, "filter");
 
+    // The expansion limit in force for this request: the configured limit,
+    // or the value the `X-TOO-COSTLY-THRESHOLD` header moved it to.
+    let expansion_limit = params
+        .iter()
+        .find(|p| p.get("name").and_then(|v| v.as_str()) == Some("__max_expansion_size__"))
+        .and_then(|p| p.get("valueInteger").and_then(|v| v.as_u64()))
+        .map(|v| v as u32)
+        .unwrap_or(state.max_expansion_size);
+
     // `count` and `offset` may arrive as integer or string parameters.
-    let count = find_str_param(&params, "count")
-        .and_then(|s| s.parse::<u32>().ok())
+    let requested_count = find_str_param(&params, "count")
+        .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| {
             params
                 .iter()
                 .find(|p| p.get("name").and_then(|v| v.as_str()) == Some("count"))
                 .and_then(|p| p.get("valueInteger").and_then(|v| v.as_u64()))
-                .map(|v| v as u32)
         });
+    // A paged expansion is not checked against the limit, so a page is never
+    // larger than the limit. The `count` parameter is rewritten to the page
+    // size served, which is what `expansion.parameter` echoes.
+    let count = clamp_count_to_limit(requested_count, expansion_limit);
+    if let Some(served) = count.filter(|&c| requested_count != Some(u64::from(c))) {
+        set_count_param(&mut params, served);
+    }
 
     let offset = find_str_param(&params, "offset")
         .and_then(|s| s.parse::<u32>().ok())
@@ -1798,12 +1896,13 @@ async fn process_expand_inner<B: TerminologyBackend>(
     // ones already captured in `url_or_body`. This makes cache entries unique
     // per combination of "extra" inputs that the response will echo back in
     // `expansion.parameter`.
+    let inner_cacheable = expand_params_are_recognised(&params);
     let extra_params = {
         let mut sorted: Vec<&Value> = params
             .iter()
             .filter(|p| {
                 let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                !matches!(name, "url" | "valueSet")
+                !matches!(name, "url" | "valueSet") && !EXPAND_UNKEYED_PARAMS.contains(&name)
             })
             .collect();
         sorted.sort_by(|a, b| {
@@ -2030,14 +2129,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
         filter: filter.clone(),
         count,
         offset,
-        max_expansion_size: Some(
-            params
-                .iter()
-                .find(|p| p.get("name").and_then(|v| v.as_str()) == Some("__max_expansion_size__"))
-                .and_then(|p| p.get("valueInteger").and_then(|v| v.as_u64()))
-                .map(|v| v as u32)
-                .unwrap_or(state.max_expansion_size),
-        ),
+        max_expansion_size: Some(expansion_limit),
         persisted_expansion_limit: Some(state.max_expansion_size),
         date: find_str_param(&params, "date"),
         hierarchical,
@@ -4165,7 +4257,7 @@ async fn process_expand_inner<B: TerminologyBackend>(
     );
 
     if let Ok(mut cache) = state.expand_cache.write() {
-        if epoch.is_current() {
+        if inner_cacheable && epoch.is_current() {
             // `Bytes::clone` is O(1); storing it here and returning the clone
             // below means both the cache and the caller share the same buffer.
             cache.insert(cache_key, bytes.clone());
@@ -4562,6 +4654,34 @@ fn inject_too_costly_threshold(headers: &HeaderMap, params: &mut Vec<Value>, cei
     }
 }
 
+/// The page size served for a request that asked for `requested` codes while
+/// `limit` is its expansion limit: the smaller of the two. `None` (no `count`)
+/// stays `None`, which leaves the whole expansion subject to the limit.
+fn clamp_count_to_limit(requested: Option<u64>, limit: u32) -> Option<u32> {
+    requested.map(|count| u32::try_from(count).map_or(limit, |count| count.min(limit)))
+}
+
+/// Set the request's `count` parameter to `count`, keeping the `value[x]`
+/// type it arrived with.
+fn set_count_param(params: &mut [Value], count: u32) {
+    let Some(values) = params
+        .iter_mut()
+        .find(|p| p.get("name").and_then(|v| v.as_str()) == Some("count"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for (key, value) in values.iter_mut() {
+        if key.starts_with("value") {
+            *value = if value.is_string() {
+                json!(count.to_string())
+            } else {
+                json!(count)
+            };
+        }
+    }
+}
+
 /// If the request carried an `Accept-Language` header and the params don't
 /// already pin a `displayLanguage`, inject one synthesised from the header.
 /// This is what the IG validator uses to express the language it wants
@@ -4695,6 +4815,87 @@ mod tests {
         );
         assert!(guard.get(&over_limit).is_none(), "a key above it is not");
         assert_eq!(guard.len(), 1);
+    }
+
+    #[test]
+    fn cache_key_is_refused_for_a_parameter_expand_does_not_recognise() {
+        let recognised = vec![
+            json!({"name": "url", "valueUri": "http://example.org/vs"}),
+            json!({"name": "filter", "valueString": "al"}),
+            json!({"name": "count", "valueInteger": 10}),
+            json!({"name": "includeDesignations", "valueBoolean": true}),
+            json!({"name": "__max_expansion_size__", "valueInteger": 500}),
+        ];
+        assert!(build_expand_cache_key(&recognised).is_some());
+        assert!(expand_params_are_recognised(&recognised));
+
+        let mut with_junk = recognised.clone();
+        with_junk.push(json!({"name": "junk", "valueString": "1"}));
+        assert!(build_expand_cache_key(&with_junk).is_none());
+        assert!(!expand_params_are_recognised(&with_junk));
+
+        let mut pinned = recognised.clone();
+        pinned.push(json!({"name": "system-version", "valueUri": "http://example.org/cs|1"}));
+        assert!(build_expand_cache_key(&pinned).is_none());
+        assert!(
+            expand_params_are_recognised(&pinned),
+            "the inner cache still covers version pins"
+        );
+    }
+
+    #[test]
+    fn cache_keys_leave_out_parameters_expand_neither_reads_nor_echoes() {
+        let plain = vec![json!({"name": "url", "valueUri": "http://example.org/vs"})];
+        let mut with_uuid = plain.clone();
+        with_uuid.push(json!({"name": "uuid", "valueString": "9b0e"}));
+        with_uuid.push(json!({"name": "binding-style", "valueString": "x"}));
+        assert_eq!(
+            build_expand_cache_key(&plain),
+            build_expand_cache_key(&with_uuid)
+        );
+
+        let value_set = json!({
+            "name": "valueSet",
+            "resource": {"resourceType": "ValueSet", "compose": {"include": []}}
+        });
+        let inline = vec![value_set.clone()];
+        let inline_with_uuid = vec![
+            value_set.clone(),
+            json!({"name": "uuid", "valueString": "9b0e"}),
+        ];
+        assert!(build_inline_compose_cache_key(&inline).is_some());
+        assert_eq!(
+            build_inline_compose_cache_key(&inline),
+            build_inline_compose_cache_key(&inline_with_uuid)
+        );
+    }
+
+    #[test]
+    fn inline_cache_key_is_refused_for_an_unrecognised_parameter() {
+        let value_set = json!({
+            "name": "valueSet",
+            "resource": {"resourceType": "ValueSet", "compose": {"include": []}}
+        });
+        let with_tx_resource = vec![
+            value_set.clone(),
+            json!({"name": "tx-resource", "resource": {"resourceType": "CodeSystem"}}),
+            json!({"name": "excludeNested", "valueBoolean": true}),
+        ];
+        assert!(build_inline_compose_cache_key(&with_tx_resource).is_some());
+        assert!(expand_params_are_recognised(&with_tx_resource));
+
+        let with_junk_value = vec![
+            value_set.clone(),
+            json!({"name": "junk", "valueString": "1"}),
+        ];
+        assert!(build_inline_compose_cache_key(&with_junk_value).is_none());
+
+        let with_junk_resource = vec![
+            value_set,
+            json!({"name": "junk", "resource": {"resourceType": "CodeSystem"}}),
+        ];
+        assert!(build_inline_compose_cache_key(&with_junk_resource).is_none());
+        assert!(!expand_params_are_recognised(&with_junk_resource));
     }
 
     /// A miss computed before a terminology write is not remembered after it.
@@ -5983,6 +6184,114 @@ mod tests {
                 .any(|s| s["url"] == "value" && s["valueCode"] == "deprecated"),
             "valueCode preserved for status property"
         );
+    }
+
+    #[test]
+    fn a_count_is_lowered_to_the_expansion_limit() {
+        assert_eq!(clamp_count_to_limit(None, 10), None);
+        assert_eq!(clamp_count_to_limit(Some(0), 10), Some(0));
+        assert_eq!(clamp_count_to_limit(Some(3), 10), Some(3));
+        assert_eq!(clamp_count_to_limit(Some(10), 10), Some(10));
+        assert_eq!(clamp_count_to_limit(Some(11), 10), Some(10));
+        assert_eq!(
+            clamp_count_to_limit(Some(u64::from(u32::MAX)), 10),
+            Some(10)
+        );
+        assert_eq!(
+            clamp_count_to_limit(Some(u64::from(u32::MAX) + 2), 10),
+            Some(10)
+        );
+        assert_eq!(
+            clamp_count_to_limit(Some(u64::MAX), u32::MAX),
+            Some(u32::MAX)
+        );
+        assert_eq!(clamp_count_to_limit(Some(5), 0), Some(0));
+    }
+
+    #[test]
+    fn the_count_parameter_keeps_its_value_type_when_rewritten() {
+        let mut params = vec![
+            json!({"name": "url", "valueUri": "http://example.org/vs"}),
+            json!({"name": "count", "valueInteger": 4_000_000_000u64}),
+        ];
+        set_count_param(&mut params, 7);
+        assert_eq!(
+            params[0],
+            json!({"name": "url", "valueUri": "http://example.org/vs"})
+        );
+        assert_eq!(params[1], json!({"name": "count", "valueInteger": 7}));
+
+        let mut params = vec![json!({"name": "count", "valueString": "4000000000"})];
+        set_count_param(&mut params, 7);
+        assert_eq!(params[0], json!({"name": "count", "valueString": "7"}));
+
+        let mut params = vec![json!({"name": "url", "valueUri": "http://example.org/vs"})];
+        set_count_param(&mut params, 7);
+        assert_eq!(params.len(), 1);
+    }
+
+    /// Three codes in the value set, a limit of two: a `count` over the limit
+    /// is served as a page of two, and the response says so.
+    #[tokio::test]
+    async fn expand_lowers_a_count_above_the_limit() {
+        let backend = SqliteTerminologyBackend::in_memory().unwrap();
+        {
+            let conn = backend.pool().get().unwrap();
+            conn.execute_batch(
+                "INSERT INTO code_systems
+                     (id, url, version, name, status, content, created_at, updated_at)
+                 VALUES ('cs1', 'http://example.org/cs', '1.0', 'TestCS',
+                         'active', 'complete', '2024-01-01', '2024-01-01');
+
+                 INSERT INTO concepts (id, system_id, code, display)
+                 VALUES (1, 'cs1', 'A', 'Alpha'),
+                        (2, 'cs1', 'B', 'Beta'),
+                        (3, 'cs1', 'C', 'Gamma');
+
+                 INSERT INTO value_sets
+                     (id, url, name, status, compose_json, created_at, updated_at)
+                 VALUES ('vs3', 'http://example.org/vs3', 'TestVS3', 'active',
+                         '{\"include\":[{\"system\":\"http://example.org/cs\",\"concept\":[{\"code\":\"A\"},{\"code\":\"B\"},{\"code\":\"C\"}]}]}',
+                         '2024-01-01', '2024-01-01');",
+            )
+            .unwrap();
+        }
+        let app = Router::new()
+            .route(
+                "/ValueSet/$expand",
+                post(expand_handler::<SqliteTerminologyBackend>),
+            )
+            .with_state(AppState::new(backend).with_max_expansion_size(2));
+        let request = |count: Option<u64>| {
+            let mut parameter = vec![json!({"name": "url", "valueUri": "http://example.org/vs3"})];
+            if let Some(count) = count {
+                parameter.push(json!({"name": "count", "valueInteger": count}));
+            }
+            json!({"resourceType": "Parameters", "parameter": parameter})
+        };
+
+        let resp = post_json(app.clone(), "/ValueSet/$expand", request(None)).await;
+        assert_eq!(resp.status(), 422);
+
+        let resp = post_json(
+            app.clone(),
+            "/ValueSet/$expand",
+            request(Some(4_294_967_295)),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let json = body_json(resp).await;
+        assert_eq!(json["expansion"]["contains"].as_array().unwrap().len(), 2);
+        let echoed = json["expansion"]["parameter"]
+            .as_array()
+            .and_then(|parameters| parameters.iter().find(|p| p["name"] == "count"))
+            .and_then(|p| p["valueInteger"].as_u64());
+        assert_eq!(echoed, Some(2), "{json}");
+
+        let resp = post_json(app, "/ValueSet/$expand", request(Some(1))).await;
+        assert_eq!(resp.status(), 200);
+        let json = body_json(resp).await;
+        assert_eq!(json["expansion"]["contains"].as_array().unwrap().len(), 1);
     }
 
     fn threshold_param(params: &[Value]) -> Option<u64> {
