@@ -1394,12 +1394,17 @@ test("critical destination assets are ready before kickoff navigation starts", a
 
   const startButton = await bulkExport.startButton.elementHandle();
   expect(startButton).not.toBeNull();
-  const criticalAssetsReady = page
-    .waitForFunction(() => {
-      type PrefetchWindow = Window &
-        typeof globalThis & { __issue831Prefetch: { links: HTMLLinkElement[] } };
-      return (window as PrefetchWindow).__issue831Prefetch.links.length === 2;
-    })
+  const criticalAssetsReady = expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          type PrefetchWindow = Window &
+            typeof globalThis & { __issue831Prefetch: { links: HTMLLinkElement[] } };
+          return (window as PrefetchWindow).__issue831Prefetch.links.length;
+        }),
+      { timeout: 30_000 },
+    )
+    .toBe(2)
     .then(() => "critical-assets" as const);
   await startButton!.click({ noWaitAfter: true });
 

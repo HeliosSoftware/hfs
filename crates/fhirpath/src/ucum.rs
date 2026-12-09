@@ -96,7 +96,7 @@ pub fn is_calendar_vs_ucum_year_or_month(unit1: &str, unit2: &str) -> bool {
 }
 
 /// Whether `unit` is the calendar keyword `year` or `month` (singular or plural).
-fn is_calendar_year_or_month(unit: &str) -> bool {
+pub(crate) fn is_calendar_year_or_month(unit: &str) -> bool {
     matches!(
         unit.to_lowercase().as_str(),
         "year" | "years" | "month" | "months"
@@ -148,6 +148,8 @@ fn additive_ucum_unit(unit: &str) -> String {
 ///
 /// - The same unit, or the singular and plural of one calendar keyword: the
 ///   values as they are, in the left unit.
+/// - A calendar keyword and the UCUM unit it stands for (`4 days + 1 'd'`):
+///   the values as they are, in the UCUM unit.
 /// - A unit of `'1'` (which is also what a plain number converts to) against
 ///   a unit that has a dimension: the number counts in the other side's unit,
 ///   so `1 'mg' + 1` is `2 'mg'` and `1 day + 1` is `2 days`.
@@ -159,7 +161,25 @@ fn additive_ucum_unit(unit: &str) -> String {
 ///   of the same size the one that is not `'1'` is kept
 ///   (`1 + 2 '{tablets}'` is `3 '{tablets}'`), otherwise the left one.
 /// - Different dimensions, or a unit that is not valid: `None`.
+///
+/// A calendar keyword as the unit of the result is the plural, whichever way
+/// the operands were written: `1 year + 1 year` is `2 years`.
 pub fn additive_operands(
+    val_l: Decimal,
+    unit_l: &str,
+    val_r: Decimal,
+    unit_r: &str,
+) -> Option<(Decimal, Decimal, String)> {
+    let (val_l, val_r, unit) = additive_operands_in_one_unit(val_l, unit_l, val_r, unit_r)?;
+    let unit = if is_calendar_keyword(&unit) && !unit.ends_with('s') {
+        format!("{unit}s")
+    } else {
+        unit
+    };
+    Some((val_l, val_r, unit))
+}
+
+fn additive_operands_in_one_unit(
     val_l: Decimal,
     unit_l: &str,
     val_r: Decimal,
@@ -190,7 +210,12 @@ pub fn additive_operands(
     }
     // Two spellings of one UCUM unit (`day` and `'d'`, `{tablets}` and `1`).
     if ucum_l == ucum_r && (ucum_l == "1" || validate(&ucum_l).is_ok()) {
-        let unit = if unit_l == "1" { unit_r } else { unit_l };
+        let unit = if unit_l == "1" || (is_calendar_keyword(unit_l) && !is_calendar_keyword(unit_r))
+        {
+            unit_r
+        } else {
+            unit_l
+        };
         return Some((val_l, val_r, unit.to_string()));
     }
     if !is_comparable(&ucum_l, &ucum_r).unwrap_or(false) {

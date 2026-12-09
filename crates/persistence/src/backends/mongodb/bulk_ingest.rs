@@ -948,10 +948,14 @@ impl MongoBackend {
                             let diagnostics = if write_error.code == 11000 {
                                 already_exists(plan)
                             } else {
-                                format!(
-                                    "Failed to insert {}/{}: {}",
-                                    plan.resource_type, plan.id, write_error.message
-                                )
+                                tracing::warn!(
+                                    resource_type = %plan.resource_type,
+                                    resource_id = %plan.id,
+                                    code = write_error.code,
+                                    error = %write_error.message,
+                                    "bulk-submit entry failed on an insert write error"
+                                );
+                                insert_failed(plan)
                             };
                             failed.insert(plan_idx, diagnostics);
                         }
@@ -1722,15 +1726,13 @@ async fn run_update_command(
     Ok(UpdateOutcome { failures })
 }
 
-/// The failure reason for a per-entry receipt: for `Unavailable`, its message
-/// (which carries the exhausted-attempts count) without the
-/// `backend unavailable: <name>: ` prefix. Falls back to `Display` for every
-/// other variant.
+/// The failure reason for a per-entry receipt, [`StorageError::client_text`]:
+/// for `Unavailable`, its message (which carries the exhausted-attempts count)
+/// without the `backend unavailable: <name>: ` prefix; for a server-side
+/// fault, a fixed sentence with the detail in the log; `Display` for an error
+/// about the submitted content.
 fn detail(err: &StorageError) -> String {
-    match err {
-        StorageError::Backend(BackendError::Unavailable { message, .. }) => message.clone(),
-        _ => err.to_string(),
-    }
+    err.client_text()
 }
 
 /// One `processing-error` per entry of a batch whose flush failed. `transient`
@@ -1784,6 +1786,18 @@ fn already_exists(plan: &ResourcePlan) -> String {
         id: plan.id.clone(),
     })
     .to_string()
+}
+
+/// The diagnostics a create gets when the server refused its document for a
+/// reason other than a duplicate id. The server's write-error message is
+/// logged, not served.
+fn insert_failed(plan: &ResourcePlan) -> String {
+    format!(
+        "Failed to insert {}/{}: {}",
+        plan.resource_type,
+        plan.id,
+        crate::error::INTERNAL_STORAGE_TEXT
+    )
 }
 
 /// The diagnostics an update guard that matched nothing gets, whether that
@@ -1990,6 +2004,67 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!("backend unavailable: mongodb: {text}")
+        );
+    }
+
+    #[test]
+    fn a_failed_batch_receipt_withholds_the_text_of_a_server_side_fault() {
+        let err = StorageError::Backend(BackendError::Internal {
+            backend_name: "mongodb".to_string(),
+            message: "apply bulk ingest receipts: statement 3 failed: E11000 duplicate key \
+                      error collection: fhir.bulk_submit_entry_results index: _id_"
+                .to_string(),
+            source: None,
+        });
+        assert_eq!(detail(&err), crate::error::INTERNAL_STORAGE_TEXT);
+
+        let entries = vec![
+            NdjsonEntry::new(
+                7,
+                "Patient",
+                serde_json::json!({"resourceType": "Patient", "id": "a"}),
+            ),
+            NdjsonEntry::new(
+                8,
+                "Patient",
+                serde_json::json!({"resourceType": "Patient", "id": "b"}),
+            ),
+        ];
+        let receipts = all_failed(&entries, &err);
+        assert_eq!(receipts.len(), 2);
+        for (receipt, line) in receipts.iter().zip([7, 8]) {
+            assert_eq!(receipt.line_number, line);
+            let issue = &receipt.operation_outcome.as_ref().unwrap()["issue"][0];
+            assert_eq!(issue["code"], "exception");
+            let diagnostics = issue["diagnostics"].as_str().unwrap();
+            assert!(
+                diagnostics.starts_with(crate::error::INTERNAL_STORAGE_TEXT),
+                "{diagnostics}"
+            );
+            assert!(!diagnostics.contains("E11000"), "{diagnostics}");
+            assert!(
+                !diagnostics.contains("bulk_submit_entry_results"),
+                "{diagnostics}"
+            );
+            assert!(
+                diagnostics.contains("re-ingesting this file"),
+                "{diagnostics}"
+            );
+        }
+
+        let transient = StorageError::Transaction(crate::error::TransactionError::Transient {
+            attempts: 4,
+            reason: "WriteConflict at 10.0.3.7:27017".to_string(),
+        });
+        let text = detail(&transient);
+        assert!(!text.contains("WriteConflict"), "{text}");
+        assert!(!text.contains("10.0.3.7"), "{text}");
+
+        let text = insert_failed(&plan());
+        assert!(text.starts_with("Failed to insert Patient/"), "{text}");
+        assert!(
+            text.ends_with(crate::error::INTERNAL_STORAGE_TEXT),
+            "{text}"
         );
     }
 }

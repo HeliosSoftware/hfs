@@ -2180,7 +2180,21 @@ mod seeding_retry;
 /// A short bounded retry absorbs a transient dropped handshake ("unexpected end
 /// of file") that can hit `createCollection`/`createIndexes` (not retryable
 /// writes) under load, without masking real bugs — those fail every attempt.
+///
+/// Turns the background `tuple_code` coverage check off (#3438): a composite
+/// search in any test or timing harness (the `composite_plan` harnesses, for
+/// one) must not start a background scan, or mark the tenant behind the
+/// test's back. The tests of the check opt in through
+/// [`build_backend_with_config_auto_check`].
 async fn build_backend(mut config: MongoBackendConfig) -> Option<MongoBackend> {
+    config.composite_tuple_auto_check = false;
+    build_backend_with_config_auto_check(config).await
+}
+
+/// [`build_backend`], keeping `config.composite_tuple_auto_check` as given.
+async fn build_backend_with_config_auto_check(
+    mut config: MongoBackendConfig,
+) -> Option<MongoBackend> {
     const MAX_ATTEMPTS: u32 = 3;
     config.max_connections = Some(config.effective_max_pool_size().min(TEST_BACKEND_MAX_POOL));
     // Generation-2 indexes are built after boot by default; tests assert
@@ -2240,6 +2254,9 @@ async fn create_backend_with_search_offloaded(
         database_name: build_test_database_name(test_name),
         search_offloaded,
         data_dir: Some(repo_data_dir()),
+        // #3438: a composite search must not mark the tenant behind the
+        // test's back; `composite_tuple` builds its own backends with it on.
+        composite_tuple_auto_check: false,
         ..Default::default()
     };
 
@@ -2334,6 +2351,8 @@ async fn create_backend_with_stable_probes(test_name: &str) -> Option<MongoBacke
         database_name: build_test_database_name(test_name),
         data_dir: Some(repo_data_dir()),
         probe_timeout_ms: 10_000,
+        // #3438: the plan assertions expect pair validation until a `$reindex`.
+        composite_tuple_auto_check: false,
         ..Default::default()
     })
     .await
@@ -15763,9 +15782,14 @@ mod bulk_submit {
             .as_ref()
             .and_then(|oo| oo["issue"][0]["diagnostics"].as_str())
             .unwrap_or_default();
+        // The history-stage error is logged; the receipt carries the fixed text.
         assert!(
-            diagnostics.contains("insert batch resource history"),
-            "the batch failed at the history stage: {diagnostics}"
+            diagnostics.starts_with(helios_persistence::error::INTERNAL_STORAGE_TEXT),
+            "the batch failed with a storage fault: {diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains("resource_history"),
+            "the receipt names no collection: {diagnostics}"
         );
 
         assert!(
@@ -16929,8 +16953,22 @@ mod bulk_submit {
         backend.complete_submission(&tenant, &id).await.unwrap();
         assert_eq!(
             backend.count_active_submissions(&tenant).await.unwrap(),
+            1,
+            "a completed submission keeps its slot while its manifest is still queued"
+        );
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
+            .await
+            .unwrap()
+            .expect("the seeded manifest is claimable");
+        backend
+            .fail_manifest(&lease, "worker gave up")
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.count_active_submissions(&tenant).await.unwrap(),
             0,
-            "a completed submission must free its slot"
+            "a completed submission with no manifest left to run must free its slot"
         );
 
         // A zero TTL expires every submission older than the scan instant; a
@@ -19828,8 +19866,10 @@ async fn seed_generation1_indexes(db: &mongodb::Database) {
 /// Generation 7: `idx_search_date_end` (descending date sorts, #2588).
 /// Generation 8: `idx_search_quantity_high` and `idx_search_quantity_range`
 /// (quantity `Range` intervals, #2602).
+/// Generation 9: `idx_search_composite_tuple_qty_v2` replaces generation 6's
+/// tuple index, partial on the composite quantity rows (#3438).
 const CURRENT_BACKGROUND_NAMES: [&str; 14] = [
-    "idx_search_composite_tuple_qty",
+    "idx_search_composite_tuple_qty_v2",
     "idx_search_date_end",
     "idx_search_date_v3",
     "idx_search_identifier_type_v2",
@@ -19974,7 +20014,7 @@ async fn mongodb_integration_builder_fresh_database_ends_with_generation2_set() 
             .get_document("search_indexes")
             .unwrap()
             .get_i32("generation"),
-        Ok(8)
+        Ok(9)
     );
 }
 
@@ -20099,7 +20139,7 @@ async fn mongodb_integration_builder_upgrades_a_generation3_database_and_drops_d
             .get_document("search_indexes")
             .unwrap()
             .get_i32("generation"),
-        Ok(8)
+        Ok(9)
     );
 }
 
@@ -20187,7 +20227,7 @@ async fn mongodb_integration_builder_moves_contained_rows_and_drops_the_old_part
         .unwrap()
         .unwrap();
     let si = sv.get_document("search_indexes").unwrap();
-    assert_eq!(si.get_i32("generation"), Ok(8));
+    assert_eq!(si.get_i32("generation"), Ok(9));
     assert_eq!(si.get_bool("contained_rows_moved"), Ok(true));
 
     // Second boot: nothing to move, nothing to build.
