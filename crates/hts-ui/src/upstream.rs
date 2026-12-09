@@ -3989,13 +3989,24 @@ impl UpstreamClient {
     /// generic `UpstreamError::Outcome` / `HttpStatus` arms. 5xx
     /// still flows through `UpstreamError` so the shared degraded
     /// banner picks it up.
-    pub async fn import_bundle(&self, bundle_json: &str) -> Result<ImportResult, UpstreamError> {
+    ///
+    /// `authorization` is the caller's `Authorization` header, passed on
+    /// as is so an HTS with `HTS_API_TOKEN` set admits the import.
+    pub async fn import_bundle(
+        &self,
+        bundle_json: &str,
+        authorization: Option<&str>,
+    ) -> Result<ImportResult, UpstreamError> {
         let url = format!("{}/import", self.base_url);
-        let response = self
+        let mut request = self
             .client
             .post(&url)
             .header("Accept", "application/fhir+json")
-            .header("Content-Type", "application/fhir+json")
+            .header("Content-Type", "application/fhir+json");
+        if let Some(authorization) = authorization {
+            request = request.header("Authorization", authorization);
+        }
+        let response = request
             .body(bundle_json.to_owned())
             .send()
             .await
@@ -4029,10 +4040,11 @@ impl UpstreamClient {
             return Err(status_to_error("import", &url, status_u16, &parsed));
         }
 
-        // 400 — body is an OperationOutcome per HTS's error mapping.
+        // 400, and 401 from an HTS whose `HTS_API_TOKEN` the request
+        // lacked — body is an OperationOutcome per HTS's error mapping.
         // Parse loosely so a body that isn't quite an OO still surfaces
         // a rejection state (never a 5xx-shaped panic).
-        if status_u16 == 400 {
+        if status_u16 == 400 || status_u16 == 401 {
             let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
             let outcome = if parsed
                 .get("resourceType")
