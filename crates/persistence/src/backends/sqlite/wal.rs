@@ -196,6 +196,32 @@ mod tests {
             .any(|window| window == needle.as_bytes())
     }
 
+    /// [`file_contains`] without regard to ASCII case. FTS5 stores its terms
+    /// lower-cased, so a search for the text as written misses them.
+    fn file_contains_ignoring_case(path: &std::path::Path, needle: &str) -> bool {
+        let bytes = std::fs::read(path).unwrap_or_default().to_ascii_lowercase();
+        let needle = needle.to_ascii_lowercase();
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    }
+
+    async fn create_patient(backend: &SqliteBackend, tenant: &TenantContext, family: &str) {
+        backend
+            .create(
+                tenant,
+                "Patient",
+                json!({
+                    "resourceType": "Patient",
+                    "id": "p1",
+                    "name": [{ "family": family }]
+                }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+    }
+
     fn export_input(request_url: &str) -> StartExportInput {
         StartExportInput {
             request: ExportRequest::system(),
@@ -366,27 +392,115 @@ mod tests {
         let gone = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
         let kept = TenantContext::new(TenantId::new("other"), TenantPermissions::full_access());
         for (tenant, family) in [(&gone, "SecretAcme42"), (&kept, "KeptOther77")] {
-            backend
-                .create(
-                    tenant,
-                    "Patient",
-                    json!({
-                        "resourceType": "Patient",
-                        "id": "p1",
-                        "name": [{ "family": family }]
-                    }),
-                    FhirVersion::default(),
-                )
-                .await
-                .unwrap();
+            create_patient(&backend, tenant, family).await;
         }
         assert!(file_contains(&wal, "SecretAcme42") || file_contains(&db, "SecretAcme42"));
+        // The lower-cased form is the FTS5 term (#3666).
+        assert!(
+            file_contains(&wal, "secretacme42") || file_contains(&db, "secretacme42"),
+            "the full-text term must be on disk before the purge for the test to mean anything"
+        );
 
         assert_eq!(backend.purge_tenant_data("acme").await.unwrap(), 1);
 
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
-        assert!(!file_contains(&db, "SecretAcme42"));
+        assert!(!file_contains_ignoring_case(&wal, "SecretAcme42"));
+        assert!(!file_contains_ignoring_case(&db, "SecretAcme42"));
         assert!(file_contains(&db, "KeptOther77"));
+        assert!(file_contains(&db, "keptother77"));
+    }
+
+    /// The FTS5 `secure-delete` option is on only inside the purge's
+    /// transaction, and the other tenant's full-text entries survive it.
+    #[tokio::test]
+    async fn a_tenant_purge_leaves_fts_secure_delete_off_and_the_other_tenant_searchable() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SqliteBackend::open(dir.path().join("hfs.db")).unwrap();
+        backend.init_schema().unwrap();
+        let gone = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        let kept = TenantContext::new(TenantId::new("other"), TenantPermissions::full_access());
+        for (tenant, family) in [(&gone, "SecretAcme42"), (&kept, "KeptOther77")] {
+            create_patient(&backend, tenant, family).await;
+        }
+        let matches = |conn: &rusqlite::Connection, table: &str, term: &str| -> bool {
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE {table} MATCH '{term}'"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+                > 0
+        };
+        {
+            // One string entry per tenant, so `search_index_fts` holds both
+            // terms whatever the search parameters in force index.
+            let conn = backend.get_connection().unwrap();
+            for (tenant, family) in [("acme", "SecretAcme42"), ("other", "KeptOther77")] {
+                conn.execute(
+                    "INSERT INTO search_index
+                         (tenant_id, resource_type, resource_id, param_name, value_string)
+                     VALUES (?1, 'Patient', 'p1', 'family', ?2)",
+                    rusqlite::params![tenant, family],
+                )
+                .unwrap();
+            }
+            for table in ["resource_fts", "search_index_fts"] {
+                for term in ["secretacme42", "keptother77"] {
+                    assert!(
+                        matches(&conn, table, term),
+                        "{table} {term} before the purge"
+                    );
+                }
+            }
+        }
+
+        assert_eq!(backend.purge_tenant_data("acme").await.unwrap(), 1);
+
+        for file in ["hfs.db", "hfs.db-wal"] {
+            assert!(
+                !file_contains_ignoring_case(&dir.path().join(file), "SecretAcme42"),
+                "{file}"
+            );
+        }
+
+        let conn = backend.get_connection().unwrap();
+        for table in ["resource_fts", "search_index_fts"] {
+            let secure_delete: i64 = conn
+                .query_row(
+                    &format!("SELECT v FROM {table}_config WHERE k = 'secure-delete'"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(secure_delete, 0, "{table}");
+            for (term, found) in [("secretacme42", false), ("keptother77", true)] {
+                assert_eq!(matches(&conn, table, term), found, "{table} {term}");
+            }
+        }
+    }
+
+    /// A database created without FTS5 has neither full-text table; the purge
+    /// skips them.
+    #[tokio::test]
+    async fn a_tenant_purge_works_without_the_fts_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SqliteBackend::open(dir.path().join("hfs.db")).unwrap();
+        backend.init_schema().unwrap();
+        let gone = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        create_patient(&backend, &gone, "SecretAcme42").await;
+        {
+            let conn = backend.get_connection().unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS search_index_fts_insert;
+                 DROP TRIGGER IF EXISTS search_index_fts_delete;
+                 DROP TRIGGER IF EXISTS search_index_fts_update;
+                 DROP TABLE search_index_fts;
+                 DROP TABLE resource_fts;",
+            )
+            .unwrap();
+        }
+
+        assert_eq!(backend.purge_tenant_data("acme").await.unwrap(), 1);
     }
 
     /// A reader holding a WAL snapshot keeps the purge from truncating; the
