@@ -371,19 +371,19 @@ fn where_only_touches_side(where_expr: &Expr, g_side: usize, sides: &[SideInfo; 
             op: UnaryOperator::Plus | UnaryOperator::Minus,
             expr,
         } => matches!(unwrap_nested(expr), Expr::Value(Value::Number(_, _))),
-        Expr::BinaryOp { left, op, right }
-            if matches!(
-                op,
+        Expr::BinaryOp {
+            left,
+            op:
                 BinaryOperator::And
-                    | BinaryOperator::Or
-                    | BinaryOperator::Eq
-                    | BinaryOperator::NotEq
-                    | BinaryOperator::Lt
-                    | BinaryOperator::LtEq
-                    | BinaryOperator::Gt
-                    | BinaryOperator::GtEq
-            ) =>
-        {
+                | BinaryOperator::Or
+                | BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq,
+            right,
+        } => {
             where_only_touches_side(left, g_side, sides)
                 && where_only_touches_side(right, g_side, sides)
         }
