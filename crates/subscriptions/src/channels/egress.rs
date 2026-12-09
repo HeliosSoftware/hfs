@@ -20,10 +20,12 @@
 //! With `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` set, the client hands a DNS
 //! name to the proxy and never resolves it, so rule 2 does not see it. While
 //! a proxy is set ([`ProxyHosts`]), a name is resolved here before the
-//! delivery and refused when it resolves only to such addresses
-//! ([`check_endpoint_resolution`]); the proxy resolves it again, so a name
-//! only the proxy can resolve, or one that answers differently the second
-//! time, is the proxy's to refuse. The proxy's own host is the operator's
+//! delivery and refused when any address it resolves to is such an address
+//! ([`check_endpoint_resolution`]): the proxy, not this check, picks the
+//! address it connects to, so a name carrying both a public and a private
+//! record is refused (#3509). The proxy resolves it again, so a name only
+//! the proxy can resolve, or one that answers differently the second time,
+//! is the proxy's to refuse. The proxy's own host is the operator's
 //! choice and is resolved without the filter.
 
 use std::error::Error as StdError;
@@ -32,7 +34,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use helios_persistence::core::bulk_submit_input::redact_url;
+use helios_persistence::core::bulk_submit_input::{is_refused_outbound_header, redact_url};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Client, Url};
 
@@ -152,49 +154,15 @@ fn is_v6_private_or_link(addr: &Ipv6Addr) -> bool {
     unique_local || link_local
 }
 
-/// Whether a Subscription's `channel.header` entry is skipped on delivery.
+/// Whether a Subscription's `channel.header` entry is skipped on delivery:
+/// the names [`is_refused_outbound_header`] refuses, with nothing added.
 /// `Host` decides which backend answers on an origin that routes by it, so
 /// the endpoint check above, and the credential check that picks which
 /// receivers get the server's bearer token, would judge one host while
-/// another answered. The rest would reframe the request (`Content-Length`,
-/// `Transfer-Encoding`) or are hop-by-hop. The forwarding and rewrite
-/// headers (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Original-URL`,
-/// `X-Rewrite-URL` and the method overrides) are refused for the same reason
-/// as `Host`: a proxy or framework in front of the receiver reads the host,
-/// client address, path or method from them. Credentials (`Authorization`,
-/// API keys) stay allowed: carrying them is what the element is for.
+/// another answered. Credentials (`Authorization`, API keys) stay allowed:
+/// carrying them is what the element is for.
 pub(crate) fn is_refused_delivery_header(name: &str) -> bool {
-    let name = name.trim();
-    [
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "keep-alive",
-        "te",
-        "trailer",
-        "upgrade",
-        "forwarded",
-        "x-real-ip",
-        "x-original-url",
-        "x-rewrite-url",
-        "x-http-method-override",
-        "x-method-override",
-        "x-http-method",
-    ]
-    .iter()
-    .any(|refused| name.eq_ignore_ascii_case(refused))
-        || ["proxy-", "x-forwarded-"]
-            .iter()
-            .any(|prefix| starts_with_ignore_ascii_case(name, prefix))
-}
-
-/// Compares bytes: a `str` slice panics when the prefix length falls inside
-/// a character.
-fn starts_with_ignore_ascii_case(name: &str, prefix: &str) -> bool {
-    name.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    is_refused_outbound_header(name)
 }
 
 /// Inspect the receiver URL and return a rejection reason if it does not
@@ -225,7 +193,7 @@ pub(crate) fn check_endpoint_host(endpoint: &str) -> Option<String> {
 }
 
 /// With a proxy set, resolve the endpoint's name here and return a rejection
-/// reason if it resolves only to blocked addresses. Without a proxy this is
+/// reason if any address it resolves to is blocked. Without a proxy this is
 /// `None`: the client's own resolver refuses such a name when it connects.
 pub(crate) async fn check_endpoint_resolution(endpoint: &str) -> Option<String> {
     check_endpoint_resolution_when(proxy_is_set(), endpoint).await
@@ -247,13 +215,21 @@ async fn check_endpoint_resolution_when(proxied: bool, endpoint: &str) -> Option
         Ok(Ok(addrs)) => addrs.collect(),
         _ => return None,
     };
-    let inward = !resolved.is_empty() && resolved.iter().all(|addr| is_blocked_ip(addr.ip()));
-    inward.then(|| {
+    any_blocked(&resolved).then(|| {
         BlockedResolution {
             host: host.to_string(),
         }
         .to_string()
     })
+}
+
+/// Whether any of the addresses a name resolved to is blocked. This is the
+/// rule ahead of a proxied delivery, where the proxy picks the address it
+/// connects to. [`PublicOnlyResolver`] serves the direct path, where the
+/// connection goes to an address that passed, and refuses a name only when
+/// every address is blocked. No address at all is not a refusal.
+fn any_blocked(addrs: &[SocketAddr]) -> bool {
+    addrs.iter().any(|addr| is_blocked_ip(addr.ip()))
 }
 
 /// The reason a request failed because its endpoint's name resolved only to
@@ -410,6 +386,9 @@ mod tests {
             "Accept",
             "Hostname",
             "Proxy",
+            "Range",
+            "If-Range",
+            "Accept-Encoding",
             "X-Forwarded",
             "X-Forwardedfor",
             "Forwarded-For",
@@ -505,6 +484,32 @@ mod tests {
                 "{endpoint}"
             );
         }
+    }
+
+    fn addrs(ips: &[&str]) -> Vec<SocketAddr> {
+        ips.iter()
+            .map(|ip| SocketAddr::new(ip.parse().unwrap(), 0))
+            .collect()
+    }
+
+    #[test]
+    fn ahead_of_a_proxied_delivery_one_blocked_address_refuses_the_name() {
+        for mixed in [
+            ["93.184.216.34", "10.0.0.5"],
+            ["10.0.0.5", "93.184.216.34"],
+            ["2606:4700::1", "::1"],
+            ["93.184.216.34", "169.254.169.254"],
+            ["93.184.216.34", "::ffff:127.0.0.1"],
+        ] {
+            assert!(any_blocked(&addrs(&mixed)), "{mixed:?}");
+        }
+        assert!(any_blocked(&addrs(&["127.0.0.1", "::1"])));
+        assert!(any_blocked(&addrs(&["192.168.1.1"])));
+
+        assert!(!any_blocked(&addrs(&["93.184.216.34", "2606:4700::1"])));
+        assert!(!any_blocked(&addrs(&["8.8.8.8"])));
+        // A name that resolved to nothing is left to the proxy.
+        assert!(!any_blocked(&addrs(&[])));
     }
 
     /// The proxy is reached although its name resolves to loopback, and it is

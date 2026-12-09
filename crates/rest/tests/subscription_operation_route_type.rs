@@ -1,8 +1,9 @@
 //! The Subscription operations ($status, $events, $get-ws-binding-token) are
-//! mounted under a wildcard `/{resource_type}/{id}/$op` route. They exist on
-//! `Subscription` only: another type segment is an unknown path, whatever the
-//! token is granted on that type, and the Subscription form is judged by a
-//! read grant on Subscription.
+//! routed on a static `/Subscription/{id}/$op` path. Another type segment
+//! never reaches them: it falls through to the compartment search route, which
+//! refuses the operation name as a target type with `400`, whatever the token
+//! is granted on that type. The Subscription form is judged by a read grant on
+//! Subscription.
 #![cfg(feature = "subscriptions")]
 
 use std::sync::Arc;
@@ -79,7 +80,13 @@ async fn the_operations_exist_on_subscription_only() {
             .await;
         assert_eq!(
             other.status_code(),
-            StatusCode::NOT_FOUND,
+            StatusCode::BAD_REQUEST,
+            "{op} under another type: {}",
+            other.text()
+        );
+        assert_eq!(
+            other.json::<serde_json::Value>()["resourceType"],
+            "OperationOutcome",
             "{op} under another type: {}",
             other.text()
         );

@@ -389,6 +389,162 @@ fn combines_discriminators_in_one_repeating_coding() {
     );
 }
 
+/// A Patient profile slicing `identifier` into one slice `S` (`min: 1`) with
+/// the given discriminators and the given ElementDefinitions below the slice.
+fn identifier_slicing_sd(discriminators: Value, slice_elements: Vec<Value>) -> Value {
+    let mut elements = vec![
+        json!({ "id": "Patient", "path": "Patient" }),
+        json!({
+            "id": "Patient.identifier", "path": "Patient.identifier", "max": "*",
+            "slicing": { "rules": "open", "discriminator": discriminators }
+        }),
+        json!({
+            "id": "Patient.identifier:S", "path": "Patient.identifier",
+            "sliceName": "S", "min": 1, "max": "1"
+        }),
+    ];
+    elements.extend(slice_elements);
+    json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/identifier-slicing",
+        "name": "IdentifierSlicing", "kind": "resource", "derivation": "constraint",
+        "type": "Patient",
+        "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Patient",
+        "snapshot": { "element": elements }
+    })
+}
+
+/// Asserts that slice `S` was kept with neither a match nor a minimum and that
+/// the conversion warned about it.
+fn assert_slice_kept_without_match(sd: &Value) {
+    let conversion = convert(sd).expect("conversion");
+    let value = serde_json::to_value(&conversion.schema).unwrap();
+    let slice = &value["elements"]["identifier"]["slicing"]["slices"]["S"];
+    assert!(slice.is_object(), "slice S is kept: {value}");
+    assert!(
+        slice.get("match").is_none(),
+        "slice S has no match: {slice}"
+    );
+    assert!(slice.get("min").is_none(), "slice S has no min: {slice}");
+    assert_eq!(slice["max"], json!(1));
+    assert!(
+        conversion
+            .warnings
+            .iter()
+            .any(|w| w.contains("slice 'S'") && w.contains("not translatable to a match")),
+        "expected an untranslatable-discriminator warning, got: {:?}",
+        conversion.warnings
+    );
+}
+
+/// A discriminator path that descends into another discriminator's scalar
+/// constant leaves the slice without a match (#3403).
+#[test]
+fn a_discriminator_below_a_scalar_constant_keeps_the_slice_without_a_match() {
+    let sd = identifier_slicing_sd(
+        json!([
+            { "type": "value", "path": "system" },
+            { "type": "value", "path": "system.value" }
+        ]),
+        vec![
+            json!({
+                "id": "Patient.identifier:S.system", "path": "Patient.identifier.system",
+                "fixedUri": "http://example.org/mrn"
+            }),
+            json!({
+                "id": "Patient.identifier:S.system.value",
+                "path": "Patient.identifier.system.value",
+                "fixedString": "http://example.org/mrn"
+            }),
+        ],
+    );
+    assert_slice_kept_without_match(&sd);
+}
+
+/// A discriminator path that descends into an array constant holding no
+/// object leaves the slice without a match (#3403).
+#[test]
+fn a_discriminator_below_an_array_constant_keeps_the_slice_without_a_match() {
+    for coding_constant in [json!([]), json!(["x"])] {
+        for coding_base_max in ["*", "1"] {
+            let sd = identifier_slicing_sd(
+                json!([
+                    { "type": "pattern", "path": "type.coding" },
+                    { "type": "value", "path": "type.coding.code" }
+                ]),
+                vec![
+                    json!({
+                        "id": "Patient.identifier:S.type.coding",
+                        "path": "Patient.identifier.type.coding",
+                        "max": "1", "base": { "max": coding_base_max },
+                        "patternCoding": coding_constant.clone()
+                    }),
+                    json!({
+                        "id": "Patient.identifier:S.type.coding.code",
+                        "path": "Patient.identifier.type.coding.code",
+                        "fixedCode": "MR"
+                    }),
+                ],
+            );
+            assert_slice_kept_without_match(&sd);
+        }
+    }
+}
+
+/// Two of three discriminators overlap, the longer path declared first: the
+/// shorter one would replace the constant already nested below it (#3403).
+#[test]
+fn a_discriminator_that_is_a_prefix_of_an_earlier_one_keeps_the_slice_without_a_match() {
+    let sd = identifier_slicing_sd(
+        json!([
+            { "type": "value", "path": "use" },
+            { "type": "value", "path": "system.value" },
+            { "type": "value", "path": "system" }
+        ]),
+        vec![
+            json!({
+                "id": "Patient.identifier:S.use", "path": "Patient.identifier.use",
+                "fixedCode": "official"
+            }),
+            json!({
+                "id": "Patient.identifier:S.system", "path": "Patient.identifier.system",
+                "fixedUri": "http://example.org/mrn"
+            }),
+            json!({
+                "id": "Patient.identifier:S.system.value",
+                "path": "Patient.identifier.system.value",
+                "fixedString": "http://example.org/mrn"
+            }),
+        ],
+    );
+    assert_slice_kept_without_match(&sd);
+}
+
+/// The same discriminator path listed twice carries the same constant and
+/// still yields a match.
+#[test]
+fn a_repeated_discriminator_path_still_matches() {
+    let sd = identifier_slicing_sd(
+        json!([
+            { "type": "value", "path": "system" },
+            { "type": "pattern", "path": "system" }
+        ]),
+        vec![json!({
+            "id": "Patient.identifier:S.system", "path": "Patient.identifier.system",
+            "fixedUri": "http://example.org/mrn"
+        })],
+    );
+    let conversion = convert(&sd).expect("conversion");
+    let value = serde_json::to_value(&conversion.schema).unwrap();
+    let slice = &value["elements"]["identifier"]["slicing"]["slices"]["S"];
+    assert_eq!(
+        slice["match"]["value"],
+        json!({ "system": "http://example.org/mrn" })
+    );
+    assert_eq!(slice["min"], json!(1));
+    assert!(conversion.warnings.is_empty(), "{:?}", conversion.warnings);
+}
+
 /// `ordered: true` slicing carries each slice's declaration ordinal as
 /// `order` — without it the engine's ordered check has nothing to compare and
 /// silently passes (`engine/slicing.rs`).

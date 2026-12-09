@@ -519,4 +519,33 @@ mod tests {
         let err = expand_value_set(&client, "http://vs", 1).await.unwrap_err();
         assert!(matches!(err, FetchError::TooManyRows { max: 1 }));
     }
+
+    #[tokio::test]
+    async fn a_failed_fetch_does_not_relay_the_terminology_server_body() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(502).set_body_raw(
+                "<html><body>internal-host.corp: stack trace at db.rs:12</body></html>",
+                "text/html",
+            ))
+            .mount(&server)
+            .await;
+        let client = TerminologyServiceClient::new(server.uri());
+        let url = "http://example.org/ValueSet/vs";
+        let Err(error) = fetch_relation(&client, url, 100).await else {
+            panic!("a 502 fails the fetch");
+        };
+        let message = error.into_rest("cardio", url).to_string();
+        assert!(
+            message.ends_with(
+                "the terminology server could not resolve depends-on 'cardio' \
+                 (http://example.org/ValueSet/vs): Terminology server returned HTTP 502"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("internal-host"), "{message}");
+    }
 }
