@@ -4473,7 +4473,7 @@ fn apply_compose_filters(
                 continue;
             }
             if is_concept_prop(property) || property.is_empty() {
-                prev.retain(|c| regex.is_match(&c.code));
+                retain_regex_code_matches(prev, &regex)?;
             } else {
                 let codes: Vec<String> = prev.iter().map(|c| c.code.clone()).collect();
                 let json_codes = serde_json::to_string(&codes)
@@ -4494,12 +4494,7 @@ fn apply_compose_filters(
                     .map_err(|e| HtsError::StorageError(e.to_string()))?
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(|e| HtsError::StorageError(e.to_string()))?;
-                let mut keep: HashSet<String> = HashSet::new();
-                for (code, val) in rows {
-                    if regex.is_match(&val) {
-                        keep.insert(code);
-                    }
-                }
+                let keep = codes_with_regex_value_match(rows, &regex)?;
                 prev.retain(|c| keep.contains(&c.code));
             }
             continue;
@@ -5071,11 +5066,49 @@ fn compile_vs_regex(pattern: &str) -> Result<Regex, HtsError> {
     })
 }
 
+/// Keeps the concepts whose code fully matches `regex`.
+///
+/// Fails once the request this thread is working for has been dropped.
+fn retain_regex_code_matches(
+    concepts: &mut Vec<ExpansionContains>,
+    regex: &Regex,
+) -> Result<(), HtsError> {
+    let mut outcome: Result<(), HtsError> = Ok(());
+    let mut index = 0usize;
+    concepts.retain(|c| {
+        if outcome.is_ok() {
+            outcome = super::request_scope::check_every(index);
+        }
+        index += 1;
+        outcome.is_ok() && regex.is_match(&c.code)
+    });
+    outcome
+}
+
+/// The codes of the `(code, value)` rows whose value fully matches `regex`.
+///
+/// Fails once the request this thread is working for has been dropped.
+fn codes_with_regex_value_match(
+    rows: Vec<(String, String)>,
+    regex: &Regex,
+) -> Result<HashSet<String>, HtsError> {
+    let mut keep: HashSet<String> = HashSet::new();
+    for (index, (code, value)) in rows.into_iter().enumerate() {
+        super::request_scope::check_every(index)?;
+        if regex.is_match(&value) {
+            keep.insert(code);
+        }
+    }
+    Ok(keep)
+}
+
 /// Evaluate a `regex` compose filter — returns concepts in `system_id` whose
 /// code (when `property` is `code` or `concept`) or whose `concept_properties`
 /// value for `property` fully matches `pattern`.
 ///
-/// The match is performed in Rust after the candidate rows have been loaded.
+/// The match is performed in Rust after the candidate rows have been loaded,
+/// and ends with an error once the request this thread is working for has
+/// been dropped.
 /// For property-value regex we narrow at the SQL level to rows that even have
 /// a value for `property`; for `code` regex we scan all concepts in the system.
 fn query_regex_match(
@@ -5103,22 +5136,25 @@ fn query_regex_match(
             .map_err(|e| HtsError::StorageError(e.to_string()))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| HtsError::StorageError(e.to_string()))?;
-        Ok(rows
-            .into_iter()
-            .filter(|(code, _)| regex.is_match(code))
-            .map(|(code, display)| ExpansionContains {
-                system: system_url.to_owned(),
-                version: None,
-                code,
-                display,
-                is_abstract: None,
-                inactive: None,
-                designations: vec![],
-                properties: vec![],
-                extensions: vec![],
-                contains: vec![],
-            })
-            .collect())
+        let mut out: Vec<ExpansionContains> = Vec::new();
+        for (index, (code, display)) in rows.into_iter().enumerate() {
+            super::request_scope::check_every(index)?;
+            if regex.is_match(&code) {
+                out.push(ExpansionContains {
+                    system: system_url.to_owned(),
+                    version: None,
+                    code,
+                    display,
+                    is_abstract: None,
+                    inactive: None,
+                    designations: vec![],
+                    properties: vec![],
+                    extensions: vec![],
+                    contains: vec![],
+                });
+            }
+        }
+        Ok(out)
     } else {
         // Match against a named property value.  Pre-narrow at SQL to rows
         // that carry the property — the `idx_concept_properties_value` index
@@ -5146,7 +5182,8 @@ fn query_regex_match(
         // any value matches.  Dedupe by code in case more than one value matches.
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<ExpansionContains> = Vec::new();
-        for (code, display, value) in rows {
+        for (index, (code, display, value)) in rows.into_iter().enumerate() {
+            super::request_scope::check_every(index)?;
             if regex.is_match(&value) && seen.insert(code.clone()) {
                 out.push(ExpansionContains {
                     system: system_url.to_owned(),
@@ -5475,7 +5512,7 @@ fn apply_compose_filters_to_candidates(
             (_, "regex") => {
                 let regex = compile_vs_regex(value)?;
                 if is_concept_prop(property) || property.is_empty() {
-                    candidates.retain(|c| regex.is_match(&c.code));
+                    retain_regex_code_matches(&mut candidates, &regex)?;
                 } else {
                     let codes: Vec<String> = candidates.iter().map(|c| c.code.clone()).collect();
                     let json_codes = serde_json::to_string(&codes)
@@ -5496,12 +5533,7 @@ fn apply_compose_filters_to_candidates(
                         .map_err(|e| HtsError::StorageError(e.to_string()))?
                         .collect::<rusqlite::Result<Vec<_>>>()
                         .map_err(|e| HtsError::StorageError(e.to_string()))?;
-                    let mut keep: HashSet<String> = HashSet::new();
-                    for (code, val) in rows {
-                        if regex.is_match(&val) {
-                            keep.insert(code);
-                        }
-                    }
+                    let keep = codes_with_regex_value_match(rows, &regex)?;
                     candidates.retain(|c| keep.contains(&c.code));
                 }
             }
@@ -12496,6 +12528,122 @@ mod tests {
             )
             .await;
             assert_eq!(codes, ["lung"], "property={property}");
+        }
+    }
+
+    fn regex_test_concept(code: &str) -> ExpansionContains {
+        ExpansionContains {
+            system: "http://example.org/cs".to_owned(),
+            version: None,
+            code: code.to_owned(),
+            display: None,
+            is_abstract: None,
+            inactive: None,
+            designations: vec![],
+            properties: vec![],
+            extensions: vec![],
+            contains: vec![],
+        }
+    }
+
+    /// The regex matching loops keep what they kept before for a request
+    /// that is still awaited (#3545).
+    #[test]
+    fn regex_matching_is_unchanged_for_a_request_that_is_awaited() {
+        let regex = compile_vs_regex("A[0-9]+").unwrap();
+        let rows = 3 * crate::backends::request_scope::CHECK_ITEMS;
+
+        let mut concepts: Vec<ExpansionContains> = (0..rows)
+            .flat_map(|i| [format!("A{i}"), format!("B{i}")])
+            .map(|code| regex_test_concept(&code))
+            .collect();
+        retain_regex_code_matches(&mut concepts, &regex).unwrap();
+        let kept: Vec<String> = concepts.into_iter().map(|c| c.code).collect();
+        let expected: Vec<String> = (0..rows).map(|i| format!("A{i}")).collect();
+        assert_eq!(kept, expected);
+
+        let values: Vec<(String, String)> = (0..rows)
+            .flat_map(|i| {
+                [
+                    (format!("c{i}"), "other".to_owned()),
+                    (format!("c{i}"), format!("A{i}")),
+                    (format!("d{i}"), format!("A{i}x")),
+                ]
+            })
+            .collect();
+        let keep = codes_with_regex_value_match(values, &regex).unwrap();
+        let expected: HashSet<String> = (0..rows).map(|i| format!("c{i}")).collect();
+        assert_eq!(keep, expected);
+    }
+
+    /// Once its request is dropped, a regex matching loop ends with an error
+    /// instead of matching the remaining rows (#3545).
+    #[test]
+    fn regex_matching_stops_for_an_abandoned_request() {
+        let regex = compile_vs_regex("A[0-9]+").unwrap();
+        let _abandoned = super::super::request_scope::abandoned_for_test();
+
+        let mut concepts = vec![regex_test_concept("A1"), regex_test_concept("A2")];
+        assert!(matches!(
+            retain_regex_code_matches(&mut concepts, &regex),
+            Err(HtsError::TooCostly(_))
+        ));
+
+        let values = vec![("c1".to_owned(), "A1".to_owned())];
+        assert!(matches!(
+            codes_with_regex_value_match(values, &regex),
+            Err(HtsError::TooCostly(_))
+        ));
+    }
+
+    /// A regex filter over the concepts of a system stops when the request
+    /// is dropped while its rows are being matched (#3545).
+    #[tokio::test]
+    async fn regex_filter_over_a_system_stops_for_an_abandoned_request() {
+        let b = backend();
+        let bundle = r#"{
+          "resourceType": "Bundle", "type": "collection",
+          "entry": [{
+            "resource": {
+              "resourceType": "CodeSystem",
+              "id": "cs-regex-stop",
+              "url": "http://example.org/cs-regex-stop",
+              "status": "active", "content": "complete",
+              "property": [{ "code": "kind", "type": "string" }],
+              "concept": [
+                { "code": "A1", "display": "One",
+                  "property": [{ "code": "kind", "valueString": "A9" }] },
+                { "code": "B1", "display": "Two",
+                  "property": [{ "code": "kind", "valueString": "B9" }] }
+              ]
+            }
+          }]
+        }"#;
+        b.import_bundle(&ctx(), bundle.as_bytes()).await.unwrap();
+
+        let conn = b.pool().get().unwrap();
+        let system_url = "http://example.org/cs-regex-stop";
+        let system_id: String = conn
+            .query_row(
+                "SELECT id FROM code_systems WHERE url = ?1",
+                [system_url],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        for property in ["code", "kind"] {
+            let matched =
+                query_regex_match(&conn, system_url, &system_id, property, "A[0-9]").unwrap();
+            let codes: Vec<&str> = matched.iter().map(|c| c.code.as_str()).collect();
+            assert_eq!(codes, ["A1"], "property={property}");
+        }
+
+        let _abandoned = super::super::request_scope::abandoned_for_test();
+        for property in ["code", "kind"] {
+            assert!(
+                query_regex_match(&conn, system_url, &system_id, property, "A[0-9]").is_err(),
+                "property={property}"
+            );
         }
     }
 

@@ -1,7 +1,8 @@
 //! System-level operations under SMART scopes: `GET /_history` needs an
-//! all-resource read grant, and `$sql-run` / `$sql-export` need a Search grant
-//! on every resource type the subject reads. A token whose grants do not
-//! cover them is refused with 403, as it is for the equivalent plain read.
+//! all-resource search grant (SMART App Launch 2.2, #2980), and `$sql-run` /
+//! `$sql-export` need a Search grant on every resource type the subject reads.
+//! A token whose grants do not cover them is refused with 403, as it is for
+//! the equivalent plain search.
 
 use std::sync::Arc;
 
@@ -20,6 +21,10 @@ const OBSERVATION_TOKEN: &str = "observation-token";
 const APPOINTMENT_TOKEN: &str = "appointment-token";
 /// `user/*.rs`
 const WILDCARD_TOKEN: &str = "wildcard-token";
+/// `user/*.r`: reads every type by id, searches none.
+const WILDCARD_READ_TOKEN: &str = "wildcard-read-token";
+/// `user/*.s`: searches every type, reads none by id.
+const WILDCARD_SEARCH_TOKEN: &str = "wildcard-search-token";
 /// `openid`: a valid token with no resource scope at all.
 const NO_RESOURCE_SCOPE_TOKEN: &str = "no-resource-scope-token";
 /// `patient/*.rs` with no launch context.
@@ -37,6 +42,8 @@ impl AuthProvider for StubProvider {
             OBSERVATION_TOKEN => "user/Observation.rs",
             APPOINTMENT_TOKEN => "user/Appointment.rs",
             WILDCARD_TOKEN => "user/*.rs",
+            WILDCARD_READ_TOKEN => "user/*.r",
+            WILDCARD_SEARCH_TOKEN => "user/*.s",
             NO_RESOURCE_SCOPE_TOKEN => "openid",
             PATIENT_TOKEN => "patient/*.rs",
             _ => return Err(AuthError::InvalidSignature),
@@ -125,8 +132,13 @@ async fn sql_export(token: &str) -> (StatusCode, String) {
 }
 
 #[tokio::test]
-async fn system_history_needs_an_all_resource_read_grant() {
+async fn system_history_needs_an_all_resource_search_grant() {
     assert_eq!(system_history(WILDCARD_TOKEN).await, StatusCode::OK);
+    assert_eq!(system_history(WILDCARD_SEARCH_TOKEN).await, StatusCode::OK);
+    assert_eq!(
+        system_history(WILDCARD_READ_TOKEN).await,
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(
         system_history(OBSERVATION_TOKEN).await,
         StatusCode::FORBIDDEN

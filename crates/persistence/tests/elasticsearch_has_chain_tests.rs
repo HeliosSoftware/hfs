@@ -31,6 +31,9 @@
 
 #![cfg(feature = "elasticsearch")]
 
+#[path = "common/elasticsearch_timeout.rs"]
+mod elasticsearch_timeout;
+
 #[path = "common/container_cleanup.rs"]
 mod container_cleanup;
 
@@ -73,12 +76,6 @@ fn es_image_tag() -> String {
     std::env::var("HFS_TEST_ES_IMAGE_TAG").unwrap_or_else(|_| DEFAULT_ES_IMAGE_TAG.to_string())
 }
 const ES_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// The client timeout for backends on the shared node, the same as
-/// `SHARED_NODE_REQUEST_TIMEOUT_MS` in `elasticsearch_tests.rs`: Elasticsearch
-/// applies index creations one at a time, so on a loaded host a create can wait
-/// past the 30 s default.
-const SHARED_NODE_REQUEST_TIMEOUT_MS: u64 = 120_000;
 
 const ES_START_ATTEMPTS: usize = 2;
 
@@ -169,7 +166,7 @@ fn build_search_registry() -> Arc<TenantSearchRegistries> {
 fn es_config(es: &SharedEs) -> ElasticsearchConfig {
     ElasticsearchConfig {
         nodes: vec![format!("http://{}:{}", es.host, es.port)],
-        request_timeout_ms: SHARED_NODE_REQUEST_TIMEOUT_MS,
+        request_timeout_ms: crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS,
         // A fresh prefix per backend keeps every test's indices apart.
         index_prefix: format!("hfs_{}", uuid::Uuid::new_v4().simple()),
         number_of_replicas: 0,
