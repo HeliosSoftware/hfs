@@ -493,6 +493,13 @@ fn purge_fts_rows(
 /// delete removes the entries from the segments, and the connection's
 /// `secure_delete` zeroes the bytes that frees.
 ///
+/// This covers only the entries the purge itself deletes. A document that an
+/// ordinary update or delete removed before the purge, with the option off,
+/// left its entries in an older segment behind a delete marker; those stay in
+/// live segment pages until FTS5 merges the segment (#3666 stays open for
+/// that). It also makes the purge slower: measured at 10,000 resources, 15 to
+/// 40 times the time without it, all under the write lock.
+///
 /// The option is stored in the table's `_config` shadow table, so it applies
 /// to every connection. Call this inside the purge's transaction: a rollback
 /// then undoes it, and no other writer runs while it is on.
