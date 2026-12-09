@@ -9,6 +9,9 @@ use axum::{
 use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
 
+/// The script policy every UI response carries next to the framing policy.
+const SCRIPT_POLICY: &str = "script-src 'self'; object-src 'none'; base-uri 'none'";
+
 fn state() -> Arc<helios_hts_ui::HtsUiState> {
     Arc::new(helios_hts_ui::HtsUiState {
         fhir_version: "R4",
@@ -39,7 +42,7 @@ fn values(headers: &HeaderMap, name: header::HeaderName) -> Vec<String> {
 fn assert_framing_denied(headers: &HeaderMap, what: &str) {
     assert_eq!(
         values(headers, header::CONTENT_SECURITY_POLICY),
-        ["frame-ancestors 'none'"],
+        ["frame-ancestors 'none'", SCRIPT_POLICY],
         "{what}"
     );
     assert_eq!(values(headers, header::X_FRAME_OPTIONS), ["DENY"], "{what}");
@@ -87,7 +90,7 @@ async fn listed_origins_are_named_and_x_frame_options_is_left_out() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         values(response.headers(), header::CONTENT_SECURITY_POLICY),
-        ["frame-ancestors https://portal.example.org"]
+        ["frame-ancestors https://portal.example.org", SCRIPT_POLICY]
     );
     assert!(response.headers().get(header::X_FRAME_OPTIONS).is_none());
 }
