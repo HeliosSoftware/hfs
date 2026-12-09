@@ -29,6 +29,8 @@
 //! manifest referencing multi-gigabyte files costs a fixed amount of memory per
 //! concurrent fetch. The one exception is `fileEncryptionKey` (JWE) files, whose
 //! format forces whole-body buffering — see [`HttpSubmitInputFetcher::open_file_stream`].
+//! What those files hold together is bounded process-wide: see
+//! [`HttpSubmitInputFetcher::with_encrypted_memory_budget`].
 //!
 //! When the submission carries a `fileEncryptionKey`, the manifest and every
 //! file are decrypted with the [`crate::jwe`] module (built unconditionally).
@@ -50,6 +52,18 @@
 //! every attempt is logged at `warn`. JWE files, buffered whole, are
 //! re-fetched whole instead.
 //!
+//! # Slow bodies (#2773)
+//!
+//! The idle read timeout resets on every chunk, and a resume budget is only
+//! spent by a body that fails, so neither ends a body that keeps arriving a
+//! little at a time. A streamed file is therefore held to a minimum average
+//! rate: the wire bytes received over each
+//! `HFS_BULK_SUBMIT_MIN_STREAM_WINDOW` seconds spent waiting on the origin
+//! must reach `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC`, or the read fails
+//! and the file is not requested again. Only time spent waiting on the origin
+//! counts (reads, resume back-offs and re-requests), so an ingest that reads
+//! slowly does not fail an origin that sends quickly.
+//!
 //! Every URL that reaches an error message or a log line goes through
 //! [`redact_url`]: a presigned input URL carries its signature in the query
 //! string, and those messages end up in the manifest's `error` artifact.
@@ -61,7 +75,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use helios_persistence::core::bulk_submit_input::{error_chain, redact_url};
+use helios_persistence::core::bulk_submit_input::{
+    error_chain, is_refused_outbound_header, redact_url,
+};
 use helios_persistence::core::{
     FileTokenError, FileTokenProvider, RemoteManifest, SubmitInputFetcher,
 };
@@ -70,6 +86,7 @@ use helios_persistence::tenant::TenantId;
 use reqwest::header::{self, HeaderMap};
 use serde_json::Value;
 use tokio::io::AsyncBufRead;
+use tokio::sync::Semaphore;
 use tokio_util::io::StreamReader;
 
 use crate::bulk_submit_oauth::TrustedProviders;
@@ -83,29 +100,17 @@ const FILE_ENCRYPTION_TYPE_JWE: &str = "jwe";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether a `fileRequestHeader` name is refused on a kick-off and skipped
-/// on a stored submission: `Host` decides which backend answers on an origin
-/// that routes by it, so the trusted-provider check on the URL would not;
-/// the range and encoding headers are the fetcher's own resume and framing
-/// logic; the rest are hop-by-hop. Credentials (`Authorization`) stay
-/// allowed: carrying them is what the parameter is for.
+/// on a stored submission: every name [`is_refused_outbound_header`] refuses
+/// (`Host`, the framing, hop-by-hop, forwarding and rewrite headers), plus
+/// `Range`, `If-Range` and `Accept-Encoding`, which are the fetcher's own
+/// resume and framing logic. Credentials (`Authorization`) stay allowed:
+/// carrying them is what the parameter is for.
 pub fn is_refused_file_request_header(name: &str) -> bool {
     let name = name.trim();
-    name.eq_ignore_ascii_case("host")
+    is_refused_outbound_header(name)
         || name.eq_ignore_ascii_case("range")
         || name.eq_ignore_ascii_case("if-range")
         || name.eq_ignore_ascii_case("accept-encoding")
-        || name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("te")
-        || name.eq_ignore_ascii_case("trailer")
-        || name.eq_ignore_ascii_case("upgrade")
-        || name.eq_ignore_ascii_case("keep-alive")
-        // By bytes: a `str` slice panics when byte 6 is inside a character.
-        || name
-            .as_bytes()
-            .get(..6)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"proxy-"))
 }
 
 /// Default idle time allowed between two reads of a response before the read
@@ -120,9 +125,136 @@ pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 /// (`HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES`).
 pub const DEFAULT_MAX_ENCRYPTED_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// How many times its own size a JWE-encrypted file is charged against the
+/// encrypted-file memory budget while it is downloaded and decrypted. The
+/// compact body, its base64-decoded ciphertext and the plaintext are held at
+/// once, in buffers that grow by doubling: about 3.6 times the file, measured.
+pub const ENCRYPTED_FILE_MEMORY_MULTIPLE: u64 = 4;
+
+/// Bytes one permit of the encrypted-file memory budget stands for.
+const MEMORY_BUDGET_UNIT_BYTES: u64 = 4096;
+
+/// The process-wide allowance of memory for JWE-encrypted input files
+/// (`HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES`), counted in permits of
+/// [`MEMORY_BUDGET_UNIT_BYTES`]. One fetcher serves every worker of the
+/// process, so what the files in flight hold together stays under the budget
+/// whatever the worker and file concurrency.
+struct MemoryBudget {
+    semaphore: Arc<Semaphore>,
+    total: u32,
+}
+
+impl MemoryBudget {
+    fn new(bytes: u64) -> Self {
+        let most = u32::try_from(Semaphore::MAX_PERMITS).unwrap_or(u32::MAX);
+        let total = Self::units(bytes).clamp(1, most);
+        Self {
+            semaphore: Arc::new(Semaphore::new(total as usize)),
+            total,
+        }
+    }
+
+    /// The permits that cover `bytes`, rounded up.
+    fn units(bytes: u64) -> u32 {
+        u32::try_from(bytes.div_ceil(MEMORY_BUDGET_UNIT_BYTES)).unwrap_or(u32::MAX)
+    }
+
+    fn reservation(&self, units: u32) -> MemoryReservation {
+        MemoryReservation {
+            semaphore: Arc::clone(&self.semaphore),
+            units,
+        }
+    }
+
+    /// Takes `units` when they are free now.
+    fn try_reserve(&self, units: u32) -> Option<MemoryReservation> {
+        self.semaphore.try_acquire_many(units).ok()?.forget();
+        Some(self.reservation(units))
+    }
+
+    /// Takes `units`, waiting in arrival order for other files to release
+    /// theirs.
+    async fn reserve(&self, units: u32) -> MemoryReservation {
+        self.semaphore
+            .acquire_many(units)
+            .await
+            .expect("the encrypted-file memory budget is never closed")
+            .forget();
+        self.reservation(units)
+    }
+}
+
+/// A share of the [`MemoryBudget`], returned to it on drop.
+struct MemoryReservation {
+    semaphore: Arc<Semaphore>,
+    units: u32,
+}
+
+impl MemoryReservation {
+    /// Raises the share to `units` when the difference is free now. A share
+    /// already that large is left as it is.
+    fn try_grow(&mut self, units: u32) -> bool {
+        if units <= self.units {
+            return true;
+        }
+        match self.semaphore.try_acquire_many(units - self.units) {
+            Ok(permit) => {
+                permit.forget();
+                self.units = units;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Returns everything above `units` to the budget.
+    fn shrink_to(&mut self, units: u32) {
+        if units < self.units {
+            self.semaphore.add_permits((self.units - units) as usize);
+            self.units = units;
+        }
+    }
+}
+
+impl Drop for MemoryReservation {
+    fn drop(&mut self) {
+        self.semaphore.add_permits(self.units as usize);
+    }
+}
+
+/// A decrypted file together with the share of the memory budget that covers
+/// it, so the share is released when the reader over the bytes is dropped.
+struct ReservedBytes {
+    bytes: Vec<u8>,
+    _reservation: Option<MemoryReservation>,
+}
+
+impl AsRef<[u8]> for ReservedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// What one attempt to download an encrypted file whole came to.
+enum WholeFile {
+    /// The body, with the memory budget holding its charge.
+    Ready(Vec<u8>),
+    /// Nothing was read: this many permits of the memory budget are needed
+    /// first and were not free.
+    NeedsBudget(u32),
+}
+
 /// Default wall-clock budget for downloading one JWE-encrypted file
 /// (`HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`).
 pub const DEFAULT_ENCRYPTED_FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Default floor on the average rate of a streamed file, in wire bytes per
+/// second (`HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC`).
+pub const DEFAULT_MIN_STREAM_BYTES_PER_SEC: u64 = 1024;
+
+/// Default time spent waiting on the origin over which the rate of a streamed
+/// file is averaged (`HFS_BULK_SUBMIT_MIN_STREAM_WINDOW`).
+pub const DEFAULT_MIN_STREAM_WINDOW: Duration = Duration::from_secs(120);
 
 /// How many times one file may be re-requested after its transfer broke.
 pub const MAX_BODY_RETRIES: u32 = 3;
@@ -154,6 +286,75 @@ impl Default for RetryPolicy {
     }
 }
 
+/// The slowest a streamed file may arrive: `bytes_per_sec` on average over
+/// each `window` spent waiting on the origin. A zero rate sets no floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MinStreamRate {
+    bytes_per_sec: u64,
+    window: Duration,
+}
+
+impl Default for MinStreamRate {
+    fn default() -> Self {
+        Self {
+            bytes_per_sec: DEFAULT_MIN_STREAM_BYTES_PER_SEC,
+            window: DEFAULT_MIN_STREAM_WINDOW,
+        }
+    }
+}
+
+/// A window that averaged below the floor: what arrived, and in how long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BelowFloor {
+    received: u64,
+    waited: Duration,
+}
+
+/// Holds a body to a [`MinStreamRate`]. It is told how long each wait on the
+/// origin took and how many wire bytes the wait produced; time the reader
+/// spends elsewhere is never reported to it. Each time the reported waits add
+/// up to a window, the bytes of that window are compared with the floor and
+/// the window starts again, so a fast start buys no credit for a later crawl.
+#[derive(Debug)]
+struct RateMeter {
+    floor: MinStreamRate,
+    waited: Duration,
+    received: u64,
+}
+
+impl RateMeter {
+    fn new(floor: MinStreamRate) -> Self {
+        Self {
+            floor,
+            waited: Duration::ZERO,
+            received: 0,
+        }
+    }
+
+    /// Adds one wait on the origin and the bytes it produced.
+    fn record(&mut self, waited: Duration, bytes: u64) -> Result<(), BelowFloor> {
+        if self.floor.bytes_per_sec == 0 || self.floor.window.is_zero() {
+            return Ok(());
+        }
+        self.waited = self.waited.saturating_add(waited);
+        self.received = self.received.saturating_add(bytes);
+        if self.waited < self.floor.window {
+            return Ok(());
+        }
+        let required = u128::from(self.floor.bytes_per_sec) * self.waited.as_millis() / 1000;
+        let window = BelowFloor {
+            received: self.received,
+            waited: self.waited,
+        };
+        self.waited = Duration::ZERO;
+        self.received = 0;
+        if u128::from(window.received) < required {
+            return Err(window);
+        }
+        Ok(())
+    }
+}
+
 /// Fetches submit input over HTTP(S) using `reqwest`.
 pub struct HttpSubmitInputFetcher {
     /// Decodes `gzip` transparently: manifests and JWE files, read whole.
@@ -179,6 +380,12 @@ pub struct HttpSubmitInputFetcher {
     max_encrypted_file_bytes: u64,
     /// Wall-clock budget for reading one JWE file whole, retries included.
     encrypted_file_fetch_timeout: Duration,
+    /// Floor on the average rate of a streamed file.
+    min_stream_rate: MinStreamRate,
+    /// Memory the JWE files in flight may hold together.
+    memory_budget: MemoryBudget,
+    /// Whether the budget was set rather than derived from the file ceiling.
+    memory_budget_is_set: bool,
 }
 
 /// Builds the decoding and the non-decoding client with the same timeouts,
@@ -223,6 +430,11 @@ impl HttpSubmitInputFetcher {
             max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
             max_encrypted_file_bytes: DEFAULT_MAX_ENCRYPTED_FILE_BYTES,
             encrypted_file_fetch_timeout: DEFAULT_ENCRYPTED_FILE_FETCH_TIMEOUT,
+            min_stream_rate: MinStreamRate::default(),
+            memory_budget: MemoryBudget::new(default_encrypted_memory_budget(
+                DEFAULT_MAX_ENCRYPTED_FILE_BYTES,
+            )),
+            memory_budget_is_set: false,
         }
     }
 
@@ -274,10 +486,15 @@ impl HttpSubmitInputFetcher {
         !self.trusted_providers.is_empty()
     }
 
-    /// Refuses a URL outside the trusted providers, or a literal private
-    /// address, before any request is sent.
-    fn check_source(&self, url: &str) -> StorageResult<()> {
-        match self.trusted_providers.refusal(url) {
+    /// Refuses a URL outside the trusted providers, a literal private
+    /// address or, with a proxy set, a name that resolves only to private
+    /// addresses, before any request is sent.
+    async fn check_source(&self, url: &str) -> StorageResult<()> {
+        let refusal = match self.trusted_providers.refusal(url) {
+            Some(reason) => Some(reason),
+            None => self.trusted_providers.resolved_refusal(url).await,
+        };
+        match refusal {
             None => Ok(()),
             Some(reason) => Err(Self::err(format!("{} {reason}", redact_url(url)))),
         }
@@ -300,7 +517,73 @@ impl HttpSubmitInputFetcher {
     ) -> Self {
         self.max_manifest_bytes = max_manifest_bytes;
         self.max_encrypted_file_bytes = max_encrypted_file_bytes;
+        if !self.memory_budget_is_set {
+            self.memory_budget =
+                MemoryBudget::new(default_encrypted_memory_budget(max_encrypted_file_bytes));
+        }
         self
+    }
+
+    /// The memory, in bytes, that the JWE-encrypted files in flight may hold
+    /// together across every worker of the process
+    /// (`HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES`). A file is charged
+    /// [`ENCRYPTED_FILE_MEMORY_MULTIPLE`] times its declared length before
+    /// its body is read, or that multiple of the file ceiling when the length
+    /// is not known beforehand (a `gzip` transfer, a `zip` JWE), and keeps
+    /// the size of its plaintext until its reader is dropped. A file waits
+    /// for the others when its charge is not free, and fails when the charge
+    /// is above the whole budget. Without this call the budget is
+    /// [`default_encrypted_memory_budget`] of the file ceiling.
+    pub fn with_encrypted_memory_budget(mut self, bytes: u64) -> Self {
+        self.memory_budget = MemoryBudget::new(bytes);
+        self.memory_budget_is_set = true;
+        self
+    }
+
+    /// What a file of the given declared length is charged; `None` when the
+    /// size it comes to in memory is not known beforehand.
+    fn encrypted_file_charge(&self, declared: Option<u64>) -> u64 {
+        declared
+            .unwrap_or(self.max_encrypted_file_bytes)
+            .min(self.max_encrypted_file_bytes)
+            .saturating_mul(ENCRYPTED_FILE_MEMORY_MULTIPLE)
+    }
+
+    /// Brings `reservation` up to `bytes` without waiting. `Ok(None)` when it
+    /// now covers them; `Ok(Some(units))` when they are not free, with
+    /// whatever was held released so that no file waits while holding a
+    /// share; an error when `bytes` is more than the whole budget.
+    fn hold(
+        &self,
+        reservation: &mut Option<MemoryReservation>,
+        bytes: u64,
+        shown: &str,
+    ) -> StorageResult<Option<u32>> {
+        let units = MemoryBudget::units(bytes);
+        if units > self.memory_budget.total {
+            return Err(self.failure(
+                shown,
+                format!(
+                    "encrypted file {shown} needs about {bytes} bytes of memory, above the \
+                     whole encrypted-file memory budget \
+                     (HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES)"
+                ),
+            ));
+        }
+        if let Some(held) = reservation.as_mut() {
+            if held.try_grow(units) {
+                return Ok(None);
+            }
+            *reservation = None;
+            return Ok(Some(units));
+        }
+        match self.memory_budget.try_reserve(units) {
+            Some(held) => {
+                *reservation = Some(held);
+                Ok(None)
+            }
+            None => Ok(Some(units)),
+        }
     }
 
     /// The wall-clock budget for downloading one JWE-encrypted file
@@ -309,6 +592,20 @@ impl HttpSubmitInputFetcher {
     /// time holds a worker for as long as the provider likes.
     pub fn with_encrypted_file_fetch_timeout(mut self, timeout: Duration) -> Self {
         self.encrypted_file_fetch_timeout = timeout;
+        self
+    }
+
+    /// The slowest a streamed (unencrypted) file may arrive:
+    /// `bytes_per_sec` wire bytes per second
+    /// (`HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC`) on average over each
+    /// `window` spent waiting on the origin
+    /// (`HFS_BULK_SUBMIT_MIN_STREAM_WINDOW`). A window below it fails the
+    /// file, which is not requested again. A zero rate sets no floor.
+    pub fn with_min_stream_rate(mut self, bytes_per_sec: u64, window: Duration) -> Self {
+        self.min_stream_rate = MinStreamRate {
+            bytes_per_sec,
+            window,
+        };
         self
     }
 
@@ -391,6 +688,34 @@ impl HttpSubmitInputFetcher {
         &self,
         encryption_key: Option<&Value>,
     ) -> StorageResult<Option<DecryptionKeys>> {
+        Self::resolve_keys_with(self.decryption_keys.clone(), encryption_key)
+    }
+
+    /// [Self::resolve_keys] for async callers. A `fileEncryptionKey.value`
+    /// that is itself a JWE is unwrapped on the blocking pool; every other
+    /// form is cheap and is resolved in place.
+    async fn resolve_keys_off_runtime(
+        &self,
+        encryption_key: Option<&Value>,
+    ) -> StorageResult<Option<DecryptionKeys>> {
+        let wrapped = encryption_key
+            .and_then(|key| Self::key_part(key, "value"))
+            .and_then(|value| value.as_str())
+            .is_some_and(|value| jwe::looks_like_jwe(value.as_bytes()));
+        if !wrapped {
+            return self.resolve_keys(encryption_key);
+        }
+        let private = self.decryption_keys.clone();
+        let key = encryption_key.cloned();
+        off_runtime(move || Self::resolve_keys_with(private, key.as_ref()))
+            .await
+            .map_err(Self::err)?
+    }
+
+    fn resolve_keys_with(
+        private: Vec<PrivateKey>,
+        encryption_key: Option<&Value>,
+    ) -> StorageResult<Option<DecryptionKeys>> {
         let Some(key) = encryption_key else {
             return Ok(None);
         };
@@ -415,7 +740,6 @@ impl HttpSubmitInputFetcher {
             .and_then(|v| v.as_str())
             .ok_or_else(|| Self::err("fileEncryptionKey.value is required"))?;
 
-        let private = self.decryption_keys.clone();
         // The spec calls `value` "the JSON Web Encryption structure to deliver a
         // Content Encryption Key". When it *is* a JWE, unwrap it with a locally
         // configured private key; otherwise it carries the CEK directly.
@@ -447,7 +771,9 @@ impl HttpSubmitInputFetcher {
     ///
     /// The error is the bare reason: it describes the body a URL answered
     /// with, so the caller words it for the submitter with [`Self::failure`].
-    fn decrypt_file(
+    ///
+    /// The decode, the AEAD pass and the inflate run on the blocking pool.
+    async fn decrypt_file(
         &self,
         bytes: Vec<u8>,
         keys: Option<&DecryptionKeys>,
@@ -455,16 +781,30 @@ impl HttpSubmitInputFetcher {
         let Some(keys) = keys else {
             return Ok(bytes);
         };
-        if !jwe::looks_like_jwe(&bytes) {
-            return Err("fileEncryptionKey was supplied but the file is not a JWE".to_string());
-        }
-        jwe::decrypt_with_limit(&bytes, keys, self.max_encrypted_file_bytes)
+        let keys = keys.clone();
+        let max_bytes = self.max_encrypted_file_bytes;
+        off_runtime(move || {
+            if !jwe::looks_like_jwe(&bytes) {
+                return Err("fileEncryptionKey was supplied but the file is not a JWE".to_string());
+            }
+            jwe::decrypt_with_limit(&bytes, &keys, max_bytes)
+        })
+        .await
+        .unwrap_or_else(Err)
     }
 
     /// Downloads a whole file, re-fetching it from the start when the
     /// transfer breaks (bounded by the retry policy). Used for JWE files,
     /// which are buffered anyway, so there is no offset to resume from.
-    async fn fetch_whole_file(&self, request: &FileRequest) -> StorageResult<Vec<u8>> {
+    ///
+    /// The body is read only once `reservation` covers the file's charge
+    /// against the memory budget; when the charge is not free the attempt
+    /// ends with [`WholeFile::NeedsBudget`] and nothing read.
+    async fn fetch_whole_file(
+        &self,
+        request: &FileRequest,
+        reservation: &mut Option<MemoryReservation>,
+    ) -> StorageResult<WholeFile> {
         let shown = &request.shown_url;
         let mut retries = 0u32;
         loop {
@@ -486,22 +826,33 @@ impl HttpSubmitInputFetcher {
                         format!("file GET {shown} returned HTTP {}", resp.status()),
                     ));
                 }
-                Ok(resp) => match read_capped(
-                    resp,
-                    self.max_encrypted_file_bytes,
-                    "file",
-                    shown,
-                    "HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES",
-                )
-                .await
-                {
-                    Ok(bytes) => return Ok(bytes),
-                    // Re-fetching a file that is too large cannot help.
-                    Err(ReadCapped::TooLarge(message)) => {
-                        return Err(self.failure(shown, message));
+                Ok(resp) => {
+                    // A declared length above the ceiling is refused below
+                    // without a byte read, so it needs no share.
+                    let declared = resp.content_length();
+                    if declared.is_none_or(|d| d <= self.max_encrypted_file_bytes)
+                        && let Some(units) =
+                            self.hold(reservation, self.encrypted_file_charge(declared), shown)?
+                    {
+                        return Ok(WholeFile::NeedsBudget(units));
                     }
-                    Err(ReadCapped::Broken(cause)) => cause,
-                },
+                    match read_capped(
+                        resp,
+                        self.max_encrypted_file_bytes,
+                        "file",
+                        shown,
+                        "HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES",
+                    )
+                    .await
+                    {
+                        Ok(bytes) => return Ok(WholeFile::Ready(bytes)),
+                        // Re-fetching a file that is too large cannot help.
+                        Err(ReadCapped::TooLarge(message)) => {
+                            return Err(self.failure(shown, message));
+                        }
+                        Err(ReadCapped::Broken(cause)) => cause,
+                    }
+                }
             };
             if retries >= self.retry.max_retries {
                 tracing::warn!(
@@ -525,6 +876,79 @@ impl HttpSubmitInputFetcher {
             tokio::time::sleep(self.retry.delay(retries)).await;
         }
     }
+
+    /// Downloads and decrypts one JWE file under the memory budget, and
+    /// returns the plaintext holding a share of the budget for its own size.
+    ///
+    /// The download budget (`HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`)
+    /// covers each attempt to read the body, not the wait for memory: a file
+    /// whose charge is not free drops its response, waits its turn holding
+    /// nothing, and is requested again once it holds the charge.
+    async fn fetch_decrypted(
+        &self,
+        request: &FileRequest,
+        keys: &DecryptionKeys,
+    ) -> StorageResult<ReservedBytes> {
+        let shown = &request.shown_url;
+        let mut reservation = None;
+        loop {
+            // Final, like a file past its byte ceiling: fetching it again
+            // would only hold the worker for another budget.
+            let fetched = tokio::time::timeout(
+                self.encrypted_file_fetch_timeout,
+                self.fetch_whole_file(request, &mut reservation),
+            )
+            .await
+            .map_err(|_| {
+                Self::err(format!(
+                    "encrypted file {shown} was not downloaded within {} s \
+                     (HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT)",
+                    self.encrypted_file_fetch_timeout.as_secs()
+                ))
+            })??;
+            let units = match fetched {
+                WholeFile::NeedsBudget(units) => units,
+                WholeFile::Ready(bytes) => {
+                    // A `zip` payload inflates up to the file ceiling
+                    // whatever the length of the JWE around it.
+                    let short = if jwe::may_inflate(&bytes) {
+                        self.hold(&mut reservation, self.encrypted_file_charge(None), shown)?
+                    } else {
+                        None
+                    };
+                    match short {
+                        Some(units) => units,
+                        None => {
+                            let bytes =
+                                self.decrypt_file(bytes, Some(keys)).await.map_err(|e| {
+                                    self.failure(shown, format!("decrypting file {shown}: {e}"))
+                                })?;
+                            if let Some(held) = reservation.as_mut() {
+                                held.shrink_to(MemoryBudget::units(bytes.capacity() as u64));
+                            }
+                            return Ok(ReservedBytes {
+                                bytes,
+                                _reservation: reservation,
+                            });
+                        }
+                    }
+                }
+            };
+            tracing::info!(
+                url = %shown,
+                bytes = u64::from(units) * MEMORY_BUDGET_UNIT_BYTES,
+                "bulk-submit encrypted file is waiting for the encrypted-file memory budget \
+                 (HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES)"
+            );
+            reservation = Some(self.memory_budget.reserve(units).await);
+        }
+    }
+}
+
+/// The encrypted-file memory budget used when none is set: room for one file
+/// at the ceiling, [`ENCRYPTED_FILE_MEMORY_MULTIPLE`] times it.
+pub fn default_encrypted_memory_budget(max_encrypted_file_bytes: u64) -> u64 {
+    max_encrypted_file_bytes.saturating_mul(ENCRYPTED_FILE_MEMORY_MULTIPLE)
 }
 
 /// The text of a failed request for the manifest's `error` artifact: the
@@ -588,6 +1012,19 @@ async fn read_capped(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// Runs CPU-bound JWE work on the blocking pool, so that no runtime thread is
+/// held for its duration and a caller that is dropped does not wait for it.
+/// The work itself runs to completion once started.
+async fn off_runtime<T, F>(work: F) -> Result<T, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("JWE decryption task did not finish: {e}"))
 }
 
 /// Interprets raw key material as an AES key.
@@ -711,7 +1148,10 @@ impl FileRequest {
     }
 
     /// Sends the GET. A transport failure is [`Retry::Transient`]; a request
-    /// that cannot even be built (no token) is [`Retry::Fatal`].
+    /// that cannot even be built (no token) is [`Retry::Fatal`], and so is a
+    /// host that resolved only to refused addresses. That last failure reads,
+    /// to the submitter, like any other transport failure: which name
+    /// resolved inward stays in the server log.
     async fn send(
         &self,
         accept_encoding: &str,
@@ -724,7 +1164,11 @@ impl FileRequest {
         rb.send().await.map_err(|e| {
             let message = format!("file GET {} failed: {}", self.shown_url, error_chain(&e));
             if crate::bulk_submit_egress::is_blocked_resolution(&e) {
-                Retry::Fatal(message)
+                Retry::Fatal(submitter_text(
+                    self.detail_to_submitter,
+                    &self.shown_url,
+                    message,
+                ))
             } else {
                 Retry::Transient(message)
             }
@@ -845,6 +1289,8 @@ struct ResumableBody {
     /// progress, so a resent prefix that breaks again does not count.
     progress_mark: u64,
     policy: RetryPolicy,
+    /// Wire bytes received against time spent waiting on the origin.
+    meter: RateMeter,
 }
 
 impl ResumableBody {
@@ -853,6 +1299,7 @@ impl ResumableBody {
         first: reqwest::Response,
         encoding: BodyEncoding,
         policy: RetryPolicy,
+        floor: MinStreamRate,
     ) -> Self {
         let (validator, complete_length) = match encoding {
             BodyEncoding::Identity => (if_range_validator(first.headers()), first.content_length()),
@@ -870,6 +1317,7 @@ impl ResumableBody {
             retries: 0,
             progress_mark: 0,
             policy,
+            meter: RateMeter::new(floor),
         }
     }
 
@@ -888,6 +1336,7 @@ impl ResumableBody {
     }
 
     async fn next_chunk(&mut self) -> std::io::Result<Option<Bytes>> {
+        let mut asked = tokio::time::Instant::now();
         loop {
             let Some(body) = self.body.as_mut() else {
                 return Ok(None);
@@ -904,6 +1353,13 @@ impl ResumableBody {
                     Some(cause) => cause,
                 },
                 Some(Ok(mut chunk)) => {
+                    let arrived = tokio::time::Instant::now();
+                    let waited = arrived.duration_since(asked);
+                    asked = arrived;
+                    if let Err(window) = self.meter.record(waited, chunk.len() as u64) {
+                        self.body = None;
+                        return Err(self.too_slow(window));
+                    }
                     if self.skip > 0 {
                         let dropped = self.skip.min(chunk.len() as u64);
                         chunk = chunk.slice(dropped as usize..);
@@ -1005,6 +1461,32 @@ impl ResumableBody {
         } else {
             withheld_text(&self.request.shown_url)
         })
+    }
+
+    /// The error for a window below the rate floor. It ends the read: a
+    /// resume would only give the origin another window. The message names
+    /// the settings and states HFS's own limit, not what the origin answered,
+    /// so the submitter reads it with or without trusted providers.
+    fn too_slow(&self, window: BelowFloor) -> std::io::Error {
+        let floor = self.meter.floor;
+        let message = format!(
+            "file {} sent {} bytes in {} s, below the floor of {} bytes/s averaged over {} s \
+             (HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC, HFS_BULK_SUBMIT_MIN_STREAM_WINDOW)",
+            self.request.shown_url,
+            window.received,
+            window.waited.as_secs_f64().ceil(),
+            floor.bytes_per_sec,
+            floor.window.as_secs_f64().ceil(),
+        );
+        tracing::warn!(
+            url = %self.request.shown_url,
+            delivered_bytes = self.delivered,
+            window_bytes = window.received,
+            window_secs = window.waited.as_secs_f64(),
+            min_bytes_per_sec = floor.bytes_per_sec,
+            "bulk-submit file stream is slower than the minimum rate; the file is abandoned"
+        );
+        std::io::Error::other(message)
     }
 
     /// Records a complete length a response stated, failing when it
@@ -1141,7 +1623,7 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         // The manifest itself may be protected; attempt with a token when one is
         // configured, falling back to anonymous when not.
         let with_token = self.token_provider.is_some() && !oauth_metadata_urls.is_empty();
-        self.check_source(url)?;
+        self.check_source(url).await?;
         let shown = redact_url(url);
         let rb = self
             .build_get(
@@ -1184,12 +1666,16 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         // Manifests carry URLs rather than PHI and several providers leave them
         // in the clear, so a plaintext manifest is accepted with a warning while
         // a plaintext *file* is rejected outright.
-        let keys = self.resolve_keys(encryption_key)?;
-        let bytes = match &keys {
+        let keys = self.resolve_keys_off_runtime(encryption_key).await?;
+        let bytes = match keys {
             Some(keys) if jwe::looks_like_jwe(&bytes) => {
-                jwe::decrypt_with_limit(&bytes, keys, self.max_manifest_bytes).map_err(|e| {
-                    self.failure(&shown, format!("decrypting manifest {shown}: {e}"))
-                })?
+                let max_bytes = self.max_manifest_bytes;
+                off_runtime(move || jwe::decrypt_with_limit(&bytes, &keys, max_bytes))
+                    .await
+                    .unwrap_or_else(Err)
+                    .map_err(|e| {
+                        self.failure(&shown, format!("decrypting manifest {shown}: {e}"))
+                    })?
             }
             Some(_) => {
                 tracing::warn!(
@@ -1221,10 +1707,10 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         oauth_metadata_urls: &[String],
         encryption_key: Option<&Value>,
     ) -> StorageResult<(Box<dyn AsyncBufRead + Send + Unpin>, Option<u64>)> {
-        self.check_source(url)?;
+        self.check_source(url).await?;
         // Resolve the key before the fetch so a misconfigured submission fails
         // without pulling the file body.
-        let keys = self.resolve_keys(encryption_key)?;
+        let keys = self.resolve_keys_off_runtime(encryption_key).await?;
         if let Some(keys) = &keys {
             // A JWE is a single AEAD ciphertext whose authentication tag is the
             // final segment: no plaintext may be released before the whole body
@@ -1238,27 +1724,10 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
                 requires_access_token,
                 oauth_metadata_urls,
             );
-            let shown = &request.shown_url;
-            // Final, like a file past its byte ceiling: fetching it again
-            // would only hold the worker for another budget.
-            let bytes = tokio::time::timeout(
-                self.encrypted_file_fetch_timeout,
-                self.fetch_whole_file(&request),
-            )
-            .await
-            .map_err(|_| {
-                Self::err(format!(
-                    "encrypted file {shown} was not downloaded within {} s \
-                     (HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT)",
-                    self.encrypted_file_fetch_timeout.as_secs()
-                ))
-            })??;
-            let bytes = self
-                .decrypt_file(bytes, Some(keys))
-                .map_err(|e| self.failure(shown, format!("decrypting file {shown}: {e}")))?;
-            let len = bytes.len() as u64;
+            let plaintext = self.fetch_decrypted(&request, keys).await?;
+            let len = plaintext.bytes.len() as u64;
             return Ok((
-                Box::new(tokio::io::BufReader::new(std::io::Cursor::new(bytes))),
+                Box::new(tokio::io::BufReader::new(std::io::Cursor::new(plaintext))),
                 Some(len),
             ));
         }
@@ -1292,7 +1761,10 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         };
         // Stream the body straight through to the ingestion engine, so peak
         // memory stays bounded by the buffer size rather than by the file size.
-        let wire = Box::pin(ResumableBody::new(request, resp, encoding, self.retry).into_stream());
+        let wire = Box::pin(
+            ResumableBody::new(request, resp, encoding, self.retry, self.min_stream_rate)
+                .into_stream(),
+        );
         let reader = StreamReader::new(wire);
         let reader: Box<dyn AsyncBufRead + Send + Unpin> = match encoding {
             BodyEncoding::Identity => Box::new(tokio::io::BufReader::new(reader)),
@@ -1314,7 +1786,9 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         requires_access_token: bool,
         oauth_metadata_urls: &[String],
     ) -> StorageResult<Option<u64>> {
-        if !self.trusted_providers.permits_url(url) {
+        if !self.trusted_providers.permits_url(url)
+            || self.trusted_providers.resolved_refusal(url).await.is_some()
+        {
             // The GET that follows refuses the URL with the reason; the probe
             // is best-effort and says nothing.
             return Ok(None);
@@ -1397,6 +1871,27 @@ mod tests {
             "Keep-Alive",
             "Proxy-Authorization",
             "proxy-connection",
+            "range",
+            " If-Range ",
+            "ACCEPT-ENCODING",
+            "Forwarded",
+            "forwarded",
+            "X-Forwarded-Host",
+            "x-forwarded-host",
+            "X-FORWARDED-FOR",
+            "X-Forwarded-Proto",
+            "X-Forwarded-Port",
+            "X-Forwarded-Prefix",
+            "X-Forwarded-Server",
+            " X-Forwarded-Host ",
+            "X-Real-IP",
+            "x-real-ip",
+            "X-Original-URL",
+            "x-original-url",
+            "X-Rewrite-URL",
+            "X-HTTP-Method-Override",
+            "X-HTTP-Method",
+            "X-Method-Override",
         ] {
             assert!(is_refused_file_request_header(name), "{name}");
         }
@@ -1406,6 +1901,13 @@ mod tests {
             "Accept",
             "X-Proxy-Hint",
             "Proxy",
+            "X-Api-Key",
+            "X-Forwarded",
+            "X-Forward",
+            "X-Real-IP-Hint",
+            "X-Original-URL-Hint",
+            "Forwarded-For",
+            "x-forwardeé-",
             // Byte 6 falls inside a character: not refused, and no panic.
             "abcde\u{e9}",
             "prox\u{e9}-",
@@ -1447,9 +1949,12 @@ mod tests {
         )
     }
 
-    #[test]
-    fn test_decrypt_file_passthrough_when_unencrypted() {
-        let out = fetcher().decrypt_file(b"hello".to_vec(), None).unwrap();
+    #[tokio::test]
+    async fn test_decrypt_file_passthrough_when_unencrypted() {
+        let out = fetcher()
+            .decrypt_file(b"hello".to_vec(), None)
+            .await
+            .unwrap();
         assert_eq!(out, b"hello");
     }
 
@@ -2002,6 +2507,68 @@ mod tests {
         assert!(!requests[1].contains("range:"), "a JWE is re-fetched whole");
     }
 
+    /// Runs `work` beside a 2 ms ticker on the same runtime and returns the
+    /// longest the ticker went between two ticks.
+    async fn longest_stall<T>(work: impl std::future::Future<Output = T>) -> (T, Duration) {
+        let longest = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let seen = Arc::clone(&longest);
+        let ticker = tokio::spawn(async move {
+            let mut last = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let now = std::time::Instant::now();
+                let mut longest = seen.lock().unwrap();
+                *longest = (*longest).max(now - last);
+                last = now;
+            }
+        });
+        // The ticker starts its first interval before the work begins.
+        tokio::task::yield_now().await;
+        let out = work.await;
+        // A stall that lasted until the work returned is recorded by the
+        // tick that follows it.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        ticker.abort();
+        let stall = *longest.lock().unwrap();
+        (out, stall)
+    }
+
+    #[tokio::test]
+    async fn test_decrypting_a_large_file_does_not_stall_the_runtime() {
+        let key = [7u8; 32];
+        let plaintext = vec![b'a'; 8 * 1024 * 1024];
+        let compact = seal(&key, &plaintext).into_bytes();
+        let enc_key = json!({"coding": {"code": "jwe"}, "value": B64URL.encode(key)});
+        let f = fetcher();
+        let keys = f.resolve_keys(Some(&enc_key)).unwrap().expect("a key set");
+
+        let started = std::time::Instant::now();
+        jwe::decrypt_with_limit(&compact, &keys, u64::MAX).expect("decrypts on this thread");
+        let on_this_thread = started.elapsed();
+
+        let (out, stall) = longest_stall(f.decrypt_file(compact, Some(&keys))).await;
+        assert_eq!(out.expect("decrypted").len(), plaintext.len());
+        let allowed = (on_this_thread / 2).max(Duration::from_millis(100));
+        assert!(
+            stall < allowed,
+            "the runtime thread stalled for {stall:?} while a file that takes \
+             {on_this_thread:?} to decrypt was decrypted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_decrypt_off_the_runtime_keeps_its_reason() {
+        let compact = seal(&[7u8; 32], b"{}\n").into_bytes();
+        let f = fetcher();
+        let wrong = json!({"value": B64URL.encode([9u8; 32])});
+        let keys = f.resolve_keys(Some(&wrong)).unwrap();
+        let on_this_thread =
+            jwe::decrypt_with_limit(&compact, keys.as_ref().unwrap(), u64::MAX).unwrap_err();
+
+        let err = f.decrypt_file(compact, keys.as_ref()).await.unwrap_err();
+        assert_eq!(err, on_this_thread);
+    }
+
     #[tokio::test]
     async fn test_a_server_error_on_an_encrypted_refetch_is_retried() {
         let key = [7u8; 32];
@@ -2277,17 +2844,15 @@ mod tests {
         );
 
         // A name that resolves to loopback is refused when the client
-        // connects, and is not retried.
+        // connects, and is not retried. The submitter is not told why.
         let named = format!("http://localhost:{port}/file.ndjson");
         let err = stream_err(
             fetcher
                 .open_file_stream(&tenant(), &named, &[], false, &[], None)
                 .await,
         );
-        assert!(
-            err.contains("localhost is not a permitted destination"),
-            "{err}"
-        );
+        assert!(!err.contains("is not a permitted destination"), "{err}");
+        assert!(err.contains("the reason is in the server log"), "{err}");
         assert!(requests.lock().unwrap().is_empty(), "no request was sent");
 
         fetcher
@@ -2295,6 +2860,45 @@ mod tests {
             .fetch_manifest(&tenant(), &format!("{base}/manifest.json"), &[], &[], None)
             .await
             .expect("private networks allowed");
+    }
+
+    /// The receipt of a failed file fetch with the host name taken out, so
+    /// two hosts can be compared.
+    fn receipt_without_host(error: &str, host: &str) -> String {
+        assert!(error.contains(host), "{error}");
+        error.replace(host, "HOST")
+    }
+
+    #[tokio::test]
+    async fn test_a_name_that_resolves_inward_reads_like_a_name_that_does_not_resolve() {
+        const INWARD: &str = "localhost";
+        const UNRESOLVABLE: &str = "no-such-host.invalid";
+        let (base, requests) = scripted_server(vec![Scripted::ok(b"{}")]).await;
+        let port = base.rsplit(':').next().unwrap();
+        let fetcher = HttpSubmitInputFetcher::new(None, "system/*.rs".to_string())
+            .with_retry_policy(1, Duration::from_millis(10));
+        let key = json!({"coding": {"code": "jwe"}, "value": B64URL.encode([7u8; 32])});
+
+        for encryption_key in [None, Some(&key)] {
+            let mut receipts = Vec::new();
+            for host in [INWARD, UNRESOLVABLE] {
+                let url = format!("http://{host}:{port}/file.ndjson?sig=secret123");
+                let err = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    fetcher.open_file_stream(&tenant(), &url, &[], false, &[], encryption_key),
+                )
+                .await
+                .expect("the fetch fails instead of hanging");
+                let err = stream_err(err);
+                assert!(!err.contains("permitted destination"), "{err}");
+                assert!(!err.contains("dns error"), "{err}");
+                assert!(!err.contains("secret123"), "{err}");
+                assert!(err.contains("the reason is in the server log"), "{err}");
+                receipts.push(receipt_without_host(&err, host));
+            }
+            assert_eq!(receipts[0], receipts[1]);
+        }
+        assert!(requests.lock().unwrap().is_empty(), "no request was sent");
     }
 
     #[tokio::test]
@@ -2620,6 +3224,235 @@ mod tests {
         );
     }
 
+    const SLOW_FLOOR: MinStreamRate = MinStreamRate {
+        bytes_per_sec: 1024,
+        window: Duration::from_secs(60),
+    };
+
+    #[test]
+    fn test_rate_meter_fails_the_first_full_window_below_the_floor() {
+        let mut meter = RateMeter::new(SLOW_FLOOR);
+        for _ in 0..29 {
+            assert_eq!(meter.record(Duration::from_secs(2), 100), Ok(()));
+        }
+        assert_eq!(
+            meter.record(Duration::from_secs(2), 100),
+            Err(BelowFloor {
+                received: 3000,
+                waited: Duration::from_secs(60),
+            })
+        );
+    }
+
+    #[test]
+    fn test_rate_meter_passes_a_window_at_the_floor_and_starts_again() {
+        let mut meter = RateMeter::new(SLOW_FLOOR);
+        assert_eq!(meter.record(Duration::from_secs(60), 60 * 1024), Ok(()));
+        assert_eq!(meter.record(Duration::from_secs(59), 0), Ok(()));
+        assert_eq!(meter.record(Duration::from_secs(1), 60 * 1024), Ok(()));
+    }
+
+    #[test]
+    fn test_rate_meter_gives_no_credit_for_an_earlier_fast_window() {
+        let mut meter = RateMeter::new(SLOW_FLOOR);
+        assert_eq!(
+            meter.record(Duration::from_secs(60), 1024 * 1024 * 1024),
+            Ok(())
+        );
+        assert_eq!(
+            meter.record(Duration::from_secs(60), 100),
+            Err(BelowFloor {
+                received: 100,
+                waited: Duration::from_secs(60),
+            })
+        );
+    }
+
+    #[test]
+    fn test_rate_meter_measures_one_long_wait_against_its_own_length() {
+        let mut meter = RateMeter::new(SLOW_FLOOR);
+        assert_eq!(
+            meter.record(Duration::from_secs(120), 100 * 1024),
+            Err(BelowFloor {
+                received: 100 * 1024,
+                waited: Duration::from_secs(120),
+            })
+        );
+        assert_eq!(meter.record(Duration::from_secs(120), 120 * 1024), Ok(()));
+    }
+
+    #[test]
+    fn test_rate_meter_with_a_zero_rate_never_fails() {
+        let mut meter = RateMeter::new(MinStreamRate {
+            bytes_per_sec: 0,
+            window: Duration::from_secs(1),
+        });
+        for _ in 0..10 {
+            assert_eq!(meter.record(Duration::from_secs(3600), 0), Ok(()));
+        }
+    }
+
+    /// A body of `chunks` chunks of `chunk_len` bytes, each arriving `every`
+    /// after the one before was taken, on the tokio clock. No request is sent.
+    fn paced_body(
+        chunks: usize,
+        chunk_len: usize,
+        every: Duration,
+        floor: MinStreamRate,
+    ) -> ResumableBody {
+        let fetcher = fetcher();
+        let request = fetcher.file_request(
+            &fetcher.stream_client,
+            &tenant(),
+            "http://provider.example/f.ndjson?sig=secret",
+            &[],
+            false,
+            &[],
+        );
+        let wire = futures::stream::unfold(0usize, move |sent| async move {
+            if sent == chunks {
+                return None;
+            }
+            if !every.is_zero() {
+                tokio::time::sleep(every).await;
+            }
+            Some((
+                Ok::<Bytes, reqwest::Error>(Bytes::from(vec![b'a'; chunk_len])),
+                sent + 1,
+            ))
+        });
+        ResumableBody {
+            request,
+            body: Some(Box::pin(wire)),
+            encoding: BodyEncoding::Identity,
+            delivered: 0,
+            skip: 0,
+            validator: None,
+            complete_length: None,
+            body_end: None,
+            retries: 0,
+            progress_mark: 0,
+            policy: RetryPolicy::default(),
+            meter: RateMeter::new(floor),
+        }
+    }
+
+    /// One line every 2 s never trips the idle read timeout and never fails,
+    /// so only the rate floor ends it: at the end of the first window, with
+    /// an error naming both settings, and without a resume (#2773).
+    #[tokio::test(start_paused = true)]
+    async fn test_a_dripping_stream_fails_at_the_end_of_its_first_window() {
+        let mut body = paced_body(1_000_000, 100, Duration::from_secs(2), SLOW_FLOOR);
+        let started = tokio::time::Instant::now();
+        let mut chunks = 0usize;
+        let err = loop {
+            match body.next_chunk().await {
+                Ok(Some(_)) => chunks += 1,
+                Ok(None) => panic!("a dripping body does not end cleanly"),
+                Err(e) => break e.to_string(),
+            }
+        };
+        assert_eq!(chunks, 29);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(60) && elapsed < Duration::from_secs(61),
+            "{elapsed:?}"
+        );
+        assert!(
+            err.contains("HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC"),
+            "{err}"
+        );
+        assert!(err.contains("HFS_BULK_SUBMIT_MIN_STREAM_WINDOW"), "{err}");
+        assert!(err.contains("http://provider.example/f.ndjson"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+        assert_eq!(body.retries, 0, "a slow file is not resumed");
+        assert!(matches!(body.next_chunk().await, Ok(None)));
+    }
+
+    /// The same origin read by an ingest that takes far longer than a window
+    /// between reads: the time the reader spends elsewhere is not the
+    /// origin's, so the file completes.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_slow_reader_does_not_fail_a_fast_origin() {
+        let mut body = paced_body(20, 100, Duration::ZERO, SLOW_FLOOR);
+        let started = tokio::time::Instant::now();
+        let mut delivered = 0usize;
+        while let Some(chunk) = body.next_chunk().await.expect("the origin is not slow") {
+            delivered += chunk.len();
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+        assert_eq!(delivered, 2000);
+        assert!(started.elapsed() >= Duration::from_secs(6000));
+    }
+
+    /// Hours of a body arriving above the floor are left alone.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_long_stream_above_the_floor_completes() {
+        let mut body = paced_body(7200, 2048, Duration::from_secs(1), SLOW_FLOOR);
+        let mut delivered = 0usize;
+        while let Some(chunk) = body.next_chunk().await.expect("the body is fast enough") {
+            delivered += chunk.len();
+        }
+        assert_eq!(delivered, 7200 * 2048);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_dripping_stream_completes_when_the_floor_is_off() {
+        let off = MinStreamRate {
+            bytes_per_sec: 0,
+            window: Duration::from_secs(60),
+        };
+        let mut body = paced_body(500, 1, Duration::from_secs(30), off);
+        let mut delivered = 0usize;
+        while let Some(chunk) = body.next_chunk().await.expect("no floor is set") {
+            delivered += chunk.len();
+        }
+        assert_eq!(delivered, 500);
+    }
+
+    /// Through `open_file_stream`, against a socket: the configured floor
+    /// reaches the body, the read fails naming the setting, and the file is
+    /// requested once.
+    #[tokio::test]
+    async fn test_a_dripping_file_fails_through_open_file_stream_and_is_not_requested_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let _ = socket.read(&mut request).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50000000\r\n\r\n")
+                        .await;
+                    let line = b"{\"resourceType\":\"Patient\",\"id\":\"p\"}\n";
+                    while socket.write_all(line).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                });
+            }
+        });
+
+        let fetcher = quick_fetcher().with_min_stream_rate(1_000_000, Duration::from_millis(100));
+        let (read, len) = read_file(&fetcher, &format!("http://{addr}/f.ndjson"), None).await;
+        assert_eq!(len, Some(50_000_000));
+        let err = read.expect_err("a dripping file fails").to_string();
+        assert!(
+            err.contains("HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC"),
+            "{err}"
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "{err}");
+    }
+
     #[test]
     fn test_retry_delays_double() {
         let policy = RetryPolicy::default();
@@ -2667,8 +3500,8 @@ mod tests {
         assert_eq!(parse_unsatisfied_range(&headers), Some(200));
     }
 
-    #[test]
-    fn test_decrypts_file_with_flattened_key_value() {
+    #[tokio::test]
+    async fn test_decrypts_file_with_flattened_key_value() {
         let key = [7u8; 32];
         let plaintext = b"{\"resourceType\":\"Patient\",\"id\":\"x\"}\n";
         let compact = seal(&key, plaintext);
@@ -2678,6 +3511,7 @@ mod tests {
         let keys = f.resolve_keys(Some(&enc_key)).unwrap();
         let out = f
             .decrypt_file(compact.clone().into_bytes(), keys.as_ref())
+            .await
             .unwrap();
         assert_eq!(out, plaintext);
 
@@ -2686,12 +3520,13 @@ mod tests {
         let wrong_keys = f.resolve_keys(Some(&wrong)).unwrap();
         assert!(
             f.decrypt_file(compact.into_bytes(), wrong_keys.as_ref())
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn test_decrypts_file_with_spec_shaped_parts() {
+    #[tokio::test]
+    async fn test_decrypts_file_with_spec_shaped_parts() {
         // The spec shape: fileEncryptionKey is a part with `coding`/`value` parts.
         let key = [11u8; 32];
         let plaintext = b"line\n";
@@ -2708,12 +3543,15 @@ mod tests {
         });
         let f = fetcher();
         let keys = f.resolve_keys(Some(&enc_key)).unwrap();
-        let out = f.decrypt_file(compact.into_bytes(), keys.as_ref()).unwrap();
+        let out = f
+            .decrypt_file(compact.into_bytes(), keys.as_ref())
+            .await
+            .unwrap();
         assert_eq!(out, plaintext);
     }
 
-    #[test]
-    fn test_accepts_an_oct_jwk_as_the_key_value() {
+    #[tokio::test]
+    async fn test_accepts_an_oct_jwk_as_the_key_value() {
         let key = [13u8; 32];
         let plaintext = b"jwk\n";
         let compact = seal(&key, plaintext);
@@ -2721,12 +3559,15 @@ mod tests {
         let enc_key = json!({"value": jwk});
         let f = fetcher();
         let keys = f.resolve_keys(Some(&enc_key)).unwrap();
-        let out = f.decrypt_file(compact.into_bytes(), keys.as_ref()).unwrap();
+        let out = f
+            .decrypt_file(compact.into_bytes(), keys.as_ref())
+            .await
+            .unwrap();
         assert_eq!(out, plaintext);
     }
 
-    #[test]
-    fn test_unwraps_a_jwe_wrapped_content_encryption_key() {
+    #[tokio::test]
+    async fn test_unwraps_a_jwe_wrapped_content_encryption_key() {
         use p256::elliptic_curve::Generate;
 
         // The provider delivers the CEK as an ECDH-ES JWE addressed to HFS's
@@ -2773,8 +3614,11 @@ mod tests {
             kid: None,
             key: recipient,
         }]);
-        let keys = f.resolve_keys(Some(&enc_key)).unwrap();
-        let out = f.decrypt_file(file.into_bytes(), keys.as_ref()).unwrap();
+        let keys = f.resolve_keys_off_runtime(Some(&enc_key)).await.unwrap();
+        let out = f
+            .decrypt_file(file.into_bytes(), keys.as_ref())
+            .await
+            .unwrap();
         assert_eq!(out, plaintext);
 
         // Without the private key the failure names the missing configuration.
@@ -2806,13 +3650,14 @@ mod tests {
         assert!(err.to_string().contains("base64url"), "{err}");
     }
 
-    #[test]
-    fn test_rejects_a_plaintext_file_when_a_key_was_supplied() {
+    #[tokio::test]
+    async fn test_rejects_a_plaintext_file_when_a_key_was_supplied() {
         let enc_key = json!({"value": B64URL.encode([5u8; 32])});
         let f = fetcher();
         let keys = f.resolve_keys(Some(&enc_key)).unwrap();
         let err = f
             .decrypt_file(b"{\"resourceType\":\"Patient\"}\n".to_vec(), keys.as_ref())
+            .await
             .unwrap_err();
         assert!(err.to_string().contains("is not a JWE"), "{err}");
     }
@@ -2834,5 +3679,78 @@ mod tests {
         // nothing usable
         assert!(interpret_cek(b"nope").is_none());
         assert!(interpret_cek(&[4u8; 17]).is_none());
+    }
+
+    #[test]
+    fn test_memory_budget_counts_in_whole_units_and_releases_on_drop() {
+        assert_eq!(MemoryBudget::units(0), 0);
+        assert_eq!(MemoryBudget::units(1), 1);
+        assert_eq!(MemoryBudget::units(MEMORY_BUDGET_UNIT_BYTES), 1);
+        assert_eq!(MemoryBudget::units(MEMORY_BUDGET_UNIT_BYTES + 1), 2);
+        assert_eq!(MemoryBudget::units(u64::MAX), u32::MAX);
+
+        let budget = MemoryBudget::new(10 * MEMORY_BUDGET_UNIT_BYTES);
+        assert_eq!(budget.total, 10);
+        let mut held = budget.try_reserve(6).expect("six of ten are free");
+        assert_eq!(budget.semaphore.available_permits(), 4);
+        assert!(budget.try_reserve(5).is_none());
+
+        assert!(held.try_grow(4), "a smaller share is already covered");
+        assert_eq!(budget.semaphore.available_permits(), 4);
+        assert!(held.try_grow(10));
+        assert_eq!(budget.semaphore.available_permits(), 0);
+        assert!(!held.try_grow(11));
+        assert_eq!(budget.semaphore.available_permits(), 0);
+
+        held.shrink_to(3);
+        assert_eq!(budget.semaphore.available_permits(), 7);
+        drop(held);
+        assert_eq!(budget.semaphore.available_permits(), 10);
+    }
+
+    #[test]
+    fn test_hold_releases_a_share_it_cannot_grow() {
+        let f = fetcher().with_encrypted_memory_budget(10 * MEMORY_BUDGET_UNIT_BYTES);
+        let other = f.memory_budget.try_reserve(5).unwrap();
+        let mut reservation = None;
+
+        let waits = f
+            .hold(&mut reservation, 4 * MEMORY_BUDGET_UNIT_BYTES, "u")
+            .unwrap();
+        assert_eq!(waits, None);
+        assert_eq!(f.memory_budget.semaphore.available_permits(), 1);
+
+        let waits = f
+            .hold(&mut reservation, 8 * MEMORY_BUDGET_UNIT_BYTES, "u")
+            .unwrap();
+        assert_eq!(waits, Some(8));
+        assert!(reservation.is_none(), "nothing is held while waiting");
+        assert_eq!(f.memory_budget.semaphore.available_permits(), 5);
+
+        let err = f
+            .hold(&mut reservation, 11 * MEMORY_BUDGET_UNIT_BYTES, "u")
+            .unwrap_err()
+            .to_string();
+        drop(other);
+        assert_eq!(f.memory_budget.semaphore.available_permits(), 10);
+        // Without trusted providers the detail stays in the log.
+        assert!(err.contains("the reason is in the server log"), "{err}");
+    }
+
+    #[test]
+    fn test_the_default_budget_follows_the_file_ceiling_until_one_is_set() {
+        let f = fetcher().with_body_limits(DEFAULT_MAX_MANIFEST_BYTES, MEMORY_BUDGET_UNIT_BYTES);
+        assert_eq!(f.memory_budget.total, ENCRYPTED_FILE_MEMORY_MULTIPLE as u32);
+        assert_eq!(f.encrypted_file_charge(None), 4 * MEMORY_BUDGET_UNIT_BYTES);
+        assert_eq!(f.encrypted_file_charge(Some(10)), 40);
+        assert_eq!(
+            f.encrypted_file_charge(Some(u64::MAX)),
+            4 * MEMORY_BUDGET_UNIT_BYTES
+        );
+
+        let f = fetcher()
+            .with_encrypted_memory_budget(7 * MEMORY_BUDGET_UNIT_BYTES)
+            .with_body_limits(DEFAULT_MAX_MANIFEST_BYTES, MEMORY_BUDGET_UNIT_BYTES);
+        assert_eq!(f.memory_budget.total, 7);
     }
 }

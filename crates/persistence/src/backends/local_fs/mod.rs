@@ -5,6 +5,10 @@
 //! token is set at construction (`true` when auth is enabled, `false` when it is
 //! not) rather than assumed, so the manifest's `requiresAccessToken` matches
 //! what the file endpoint actually enforces (#1269).
+//!
+//! On Unix, directories the store creates are `0700` and files `0600` (the
+//! output holds patient data); an existing root directory is left as the
+//! operator made it.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -92,15 +96,37 @@ fn io_err(message: String) -> StorageError {
     })
 }
 
+/// Creates `dir` and any missing parents owner-only (`0700`) on Unix.
+/// Elsewhere it behaves as `create_dir_all`. An existing directory is left
+/// untouched.
+async fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir).await
+}
+
+/// Opens `path` for writing, truncating it if it exists and creating it
+/// owner-only (`0600`) on Unix if it does not.
+async fn create_private_file(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).await
+}
+
 #[async_trait]
 impl ExportOutputStore for LocalFsOutputStore {
     async fn open_writer(&self, key: &ExportPartKey) -> StorageResult<ExportPartWriter> {
+        key.check_components()?;
         let dir = self.job_dir(&key.tenant_id, &key.job_id);
-        tokio::fs::create_dir_all(&dir)
+        create_private_dir_all(&dir)
             .await
             .map_err(|e| io_err(format!("create_dir_all {}: {e}", dir.display())))?;
         let tmp = self.tmp_path(key);
-        let file = tokio::fs::File::create(&tmp)
+        let file = create_private_file(&tmp)
             .await
             .map_err(|e| io_err(format!("create {}: {e}", tmp.display())))?;
         let boxed: std::pin::Pin<Box<dyn AsyncWrite + Send>> =
@@ -114,6 +140,7 @@ impl ExportOutputStore for LocalFsOutputStore {
         mut writer: ExportPartWriter,
     ) -> StorageResult<FinalizedPart> {
         use tokio::io::AsyncWriteExt;
+        key.check_components()?;
         writer
             .writer
             .flush()
@@ -151,6 +178,7 @@ impl ExportOutputStore for LocalFsOutputStore {
         key: &ExportPartKey,
         _ttl: Duration,
     ) -> StorageResult<DownloadUrl> {
+        key.check_components()?;
         // HFS-served URL — the download handler resolves {job_id}/{part}.
         let base = self.base_url.trim_end_matches('/');
         Ok(DownloadUrl {
@@ -166,6 +194,7 @@ impl ExportOutputStore for LocalFsOutputStore {
         &self,
         key: &ExportPartKey,
     ) -> StorageResult<std::pin::Pin<Box<dyn AsyncRead + Send>>> {
+        key.check_components()?;
         let path = self.part_path(key);
         let file = tokio::fs::File::open(&path)
             .await
@@ -272,6 +301,63 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]
+    async fn a_resource_type_that_is_not_one_component_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalFsOutputStore::new(tmp.path().join("exports"), "http://localhost:8080");
+        for bad in [
+            "a/b",
+            "..",
+            "../../escape",
+            "/abs",
+            "a\\b",
+            "C:evil",
+            "Patient.tmp",
+            "",
+            "</script><img src=x onerror=window.__xss=1>",
+        ] {
+            let key = ExportPartKey::output("t1", ExportJobId::new(), bad, 0, 1);
+            let refused = |result: StorageResult<()>| {
+                assert!(
+                    matches!(
+                        result,
+                        Err(StorageError::BulkExport(
+                            crate::error::BulkExportError::TypeNotExportable { .. }
+                        ))
+                    ),
+                    "{bad:?}"
+                );
+            };
+            refused(store.open_writer(&key).await.map(|_| ()));
+            refused(store.open_reader(&key).await.map(|_| ()));
+            refused(
+                store
+                    .download_url(&key, Duration::from_secs(60))
+                    .await
+                    .map(|_| ()),
+            );
+            let sink: Pin<Box<dyn AsyncWrite + Send>> = Box::pin(tokio::io::sink());
+            refused(
+                store
+                    .finalize_part(&key, ExportPartWriter::new(sink))
+                    .await
+                    .map(|_| ()),
+            );
+        }
+        assert!(!tmp.path().join("exports").exists());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_type_that_is_not_one_component_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalFsOutputStore::new(tmp.path().join("exports"), "http://localhost:8080");
+        let mut key = ExportPartKey::output("t1", ExportJobId::new(), "Patient", 0, 1);
+        key.file_type = "../output".to_string();
+        assert!(store.open_writer(&key).await.is_err());
+        assert!(!tmp.path().join("exports").exists());
+    }
+
+    #[tokio::test]
     async fn delete_tenant_outputs_removes_only_that_tenant() {
         let tmp = tempfile::tempdir().unwrap();
         let store = LocalFsOutputStore::new(tmp.path(), "http://localhost:8080");
@@ -368,6 +454,58 @@ mod tests {
         // Idempotent: deleting again is fine.
         store.delete_job_outputs(&tenant, &job).await.unwrap();
         assert!(store.open_reader(&key).await.is_err());
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A part, in flight and published, is owner-only, and so is every
+    /// directory the store creates for it, the missing root included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn written_parts_and_created_directories_are_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("export");
+        let store = LocalFsOutputStore::new(&root, "http://localhost:8080");
+        let job = ExportJobId::new();
+        let key = test_key(&job);
+
+        let mut writer = store.open_writer(&key).await.unwrap();
+        assert_eq!(mode_of(&store.tmp_path(&key)), 0o600);
+        writer.write_line("{}").await.unwrap();
+        store.finalize_part(&key, writer).await.unwrap();
+
+        assert_eq!(mode_of(&store.part_path(&key)), 0o600);
+        assert_eq!(mode_of(&store.job_dir("t1", &job)), 0o700);
+        assert_eq!(mode_of(&store.tenant_dir("t1")), 0o700);
+        assert_eq!(mode_of(&root), 0o700);
+    }
+
+    /// A root the operator created keeps its mode; what the store adds under
+    /// it is still owner-only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_existing_root_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("export");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let store = LocalFsOutputStore::new(&root, "http://localhost:8080");
+        let job = ExportJobId::new();
+        let key = test_key(&job);
+
+        let writer = store.open_writer(&key).await.unwrap();
+        store.finalize_part(&key, writer).await.unwrap();
+
+        assert_eq!(mode_of(&root), 0o750);
+        assert_eq!(mode_of(&store.tenant_dir("t1")), 0o700);
+        assert_eq!(mode_of(&store.job_dir("t1", &job)), 0o700);
+        assert_eq!(mode_of(&store.part_path(&key)), 0o600);
     }
 
     #[tokio::test]

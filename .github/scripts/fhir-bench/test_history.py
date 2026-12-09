@@ -238,13 +238,11 @@ class T(unittest.TestCase):
 
 
 import json
-import contextlib
-import io
 import os
 import tempfile
 import unittest.mock as mock
 
-TESTDATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "legacy_testdata")
+TESTDATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "history_testdata")
 
 
 def fixture(run_id):
@@ -261,7 +259,7 @@ class LegacyAliases(unittest.TestCase):
         t = history.parse_tables(fixture(run_id))["throughput"]
         return t["legs"], {l: v for l, v in t["rows"]}
 
-    @unittest.skipUnless(have_fixtures(), "legacy_testdata missing")
+    @unittest.skipUnless(have_fixtures(), "history_testdata missing")
     def test_38501925223_import_bulk_and_no_reindex(self):
         legs, rows = self.rows(38501925223)
         self.assertEqual(rows[history.NEW_BATCH][0], 1190.0)
@@ -270,7 +268,7 @@ class LegacyAliases(unittest.TestCase):
         self.assertIn("reindex, `$reindex` Encounter (resources/s)", rows)  # kept apart
         self.assertNotIn(history.NEW_INDEX, rows)
 
-    @unittest.skipUnless(have_fixtures(), "legacy_testdata missing")
+    @unittest.skipUnless(have_fixtures(), "history_testdata missing")
     def test_38751206249_deferred_index_values_kept_on_es(self):
         legs, rows = self.rows(38751206249)
         i = legs.index("sqlite")
@@ -282,14 +280,14 @@ class LegacyAliases(unittest.TestCase):
         # bulk end-to-end stays valid on ES legs
         self.assertEqual(rows[history.NEW_BULK][legs.index("sqlite+ES")], 1564.0)
 
-    @unittest.skipUnless(have_fixtures(), "legacy_testdata missing")
+    @unittest.skipUnless(have_fixtures(), "history_testdata missing")
     def test_39657850695_index_joins_new_label(self):
         legs, rows = self.rows(39657850695)
         self.assertEqual(rows[history.NEW_INDEX][legs.index("sqlite")], 1099.0)
         self.assertEqual(rows[history.NEW_INDEX][legs.index("mongodb+ES")], 350.0)
         self.assertEqual(rows[history.NEW_INGEST][legs.index("sqlite")], 4591.0)
 
-    @unittest.skipUnless(have_fixtures(), "legacy_testdata missing")
+    @unittest.skipUnless(have_fixtures(), "history_testdata missing")
     def test_37986575337_9_oct_bulk_row_aliased(self):
         legs, rows = self.rows(37986575337)
         self.assertEqual(rows[history.NEW_BULK][0], 1455.0)
@@ -459,7 +457,7 @@ class IndexingMode(unittest.TestCase):
         self.assertIn("(marked on Elasticsearch legs only; the other legs always defer)",
                       history.LEGEND_MODE)
 
-    @unittest.skipUnless(have_fixtures(), "legacy_testdata missing")
+    @unittest.skipUnless(have_fixtures(), "history_testdata missing")
     def test_real_fixtures(self):
         ids = (38501925223, 38751206249, 39657850695, 40547405940)
         runs = [run(i + 1, branch="main") for i in range(4)]  # main: suites not compared
@@ -575,66 +573,6 @@ class RunSelection(unittest.TestCase):
         fake = lambda a: types.SimpleNamespace(returncode=0, stdout=json.dumps(arts))
         with mock.patch.object(history, "_gh", fake):
             self.assertFalse(history.has_artifact("o/r", 1))
-
-
-class LegacyFetch(unittest.TestCase):
-    RUN = {"id": 77, "date": "2026-10-14", "branch": "main", "conclusion": "failure"}
-
-    def _gh_fail(self, a):
-        return types.SimpleNamespace(returncode=1, stdout="", stderr="")
-
-    def _fake_module(self, expires="2999-01-01"):
-        calls = []
-
-        def point_doc(text, run_id, date, branch, partial_run=False):
-            calls.append((run_id, date, branch, partial_run))
-            return {"source": "comparison.md", "run": run_id, "legs": {}}
-        return types.SimpleNamespace(point_doc=point_doc, EXPIRES=expires), calls
-
-    def test_writes_legacy_point_when_no_report_data(self):
-        mod, calls = self._fake_module()
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.dict("sys.modules", {"legacy_points": mod}), \
-                mock.patch.object(history, "_gh", self._gh_fail), \
-                mock.patch.object(history, "fetch_comparison", lambda *a: "md"):
-            history.fetch_data("o/r", self.RUN, d)
-            with open(os.path.join(d, "77", "legacy-point.json")) as f:
-                self.assertEqual(json.load(f)["run"], "77")
-        self.assertEqual(calls, [("77", "2026-10-14", "main", True)])
-
-    def test_not_called_when_report_data_downloaded(self):
-        mod, calls = self._fake_module()
-        ok = lambda a: types.SimpleNamespace(returncode=0, stdout="", stderr="")
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.dict("sys.modules", {"legacy_points": mod}), \
-                mock.patch.object(history, "_gh", ok):
-            history.fetch_data("o/r", self.RUN, d)
-            self.assertFalse(os.path.exists(os.path.join(d, "77", "legacy-point.json")))
-        self.assertEqual(calls, [])
-
-    def test_flag_off_and_expired_skip(self):
-        mod, calls = self._fake_module()
-        gone = self._fake_module(expires="2000-01-01")[0]
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(history, "_gh", self._gh_fail), \
-                mock.patch.object(history, "fetch_comparison", lambda *a: "md"):
-            with mock.patch.dict("sys.modules", {"legacy_points": mod}):
-                history.fetch_data("o/r", self.RUN, d, legacy=False)
-            history._EXPIRY_WARNED = False
-            out = io.StringIO()
-            with mock.patch.dict("sys.modules", {"legacy_points": gone}), \
-                    contextlib.redirect_stdout(out):
-                history.fetch_data("o/r", self.RUN, d)
-                history.fetch_data("o/r", dict(self.RUN, id=78), d)  # second run: no 2nd warning
-            self.assertEqual(out.getvalue().count("::warning::history: --legacy-trend expired on 2000-01-01"), 1)
-            self.assertFalse(os.path.exists(os.path.join(d, "77", "legacy-point.json")))
-        self.assertEqual(calls, [])
-
-    def test_missing_module_swallowed(self):
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.dict("sys.modules", {"legacy_points": None}), \
-                mock.patch.object(history, "_gh", self._gh_fail):
-            history.fetch_data("o/r", self.RUN, d)  # must not raise
 
 
 class YAxisUnit(unittest.TestCase):
