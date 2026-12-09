@@ -2015,7 +2015,7 @@ async fn init_auth_with_audit(
     Ok((auth_config, Some(auth_state)))
 }
 
-/// Sends every cross-site write the web UI refuses to the audit sink, unless
+/// Sends every cross-site request the web UI refuses to the audit sink, unless
 /// an audit exclusion rule covers its path and method.
 #[cfg(feature = "ui")]
 fn audit_ui_cross_site_refusals(sink: Arc<dyn AuditSink>) {

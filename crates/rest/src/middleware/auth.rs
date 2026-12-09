@@ -354,17 +354,21 @@ enum SessionBearer {
     /// cookie, or the session's access token has expired and could not be
     /// refreshed, which drops the session.
     NoSession,
-    /// The request carries a session cookie but is cross-site, or a write
-    /// from another origin, so the cookie was not looked at as a credential.
-    /// Holds the owner of the session the cookie names, when this node holds
-    /// such a session.
+    /// The request carries a session cookie but came from another origin, a
+    /// sibling subdomain included, so the cookie was not looked at as a
+    /// credential. Holds the owner of the session the cookie names, when
+    /// this node holds such a session.
     RefusedForOrigin(Option<helios_auth::SessionPrincipal>),
 }
 
 /// Resolves the session cookie of a request that sent no `Authorization`.
+///
+/// The cookie stands in for a bearer only when the request comes from this
+/// origin ([`helios_auth::is_cross_origin`]), whatever its method: a read
+/// from another origin runs searches as the user and keeps the session
+/// alive just as a write would.
 async fn session_bearer(
     auth_state: &AuthMiddlewareState,
-    method: &axum::http::Method,
     headers: &axum::http::HeaderMap,
 ) -> SessionBearer {
     let Some(sessions) = auth_state.sessions.as_ref() else {
@@ -374,9 +378,7 @@ async fn session_bearer(
     else {
         return SessionBearer::NoSession;
     };
-    if helios_auth::is_cross_site(headers)
-        || helios_auth::is_foreign_write(method, headers, &auth_state.public_base_url)
-    {
+    if helios_auth::is_cross_origin(headers, &auth_state.public_base_url) {
         return SessionBearer::RefusedForOrigin(
             sessions.get(&session_id).map(|session| session.principal),
         );
@@ -425,10 +427,11 @@ pub async fn auth_middleware(
     // bearer (#1449). Turn a valid session into the bearer it stands for and
     // let the normal validation below run on it. Only when the request sent no
     // `Authorization` of its own — an explicit bearer always wins — and never
-    // for a cross-site request, so another origin cannot ride the cookie.
+    // for a request from another origin, so no other origin can ride the
+    // cookie.
     let auth_header = match auth_header {
         Some(h) => Some(h),
-        None => match session_bearer(&auth_state, request.method(), request.headers()).await {
+        None => match session_bearer(&auth_state, request.headers()).await {
             SessionBearer::Bearer(bearer) => {
                 if let Ok(value) = bearer.parse() {
                     request.headers_mut().insert(header::AUTHORIZATION, value);
