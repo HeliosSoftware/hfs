@@ -17,6 +17,7 @@ WHERE res.tenant_id = $1
   AND res.is_deleted = false
   AND res.last_updated >= $3
   AND res.id = ANY($4::text[])
+  AND r.data->'name' IS NOT NULL AND r.data->'name' <> '[]'::jsonb
 ORDER BY 1
 
 /* Runner bindings and output metadata:

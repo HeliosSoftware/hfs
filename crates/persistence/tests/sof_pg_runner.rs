@@ -4626,4 +4626,185 @@ mod total_order_acceptance {
             "full reindex after SP churn must restore prefilter with candidate_ids=2"
         );
     }
+
+    /// Exactness test for PostgreSQL inner `forEach` pre-filtering across all
+    /// JSONB value shapes: missing key, empty array `[]`, JSON `null`,
+    /// non-array singleton object, non-array scalar, and multi-element array,
+    /// plus `forEachOrNull` preservation of missing/empty rows.
+    #[tokio::test]
+    async fn pg_foreach_prefilter_exact_for_null_empty_singleton_and_array() {
+        use futures::StreamExt;
+        use helios_fhir::FhirVersion;
+        use serde_json::Value;
+
+        let pg = MatrixPg::start().await;
+        let backend = PostgresBackend::new(PostgresConfig {
+            host: pg.host.clone(),
+            port: pg.port,
+            dbname: "postgres".into(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            max_connections: 5,
+            ..Default::default()
+        })
+        .await
+        .expect("create pg backend");
+        backend.init_schema().await.expect("init schema");
+
+        let tenant = TenantContext::new(
+            TenantId::new(format!("pg-fe-prefilter-{}", uuid::Uuid::new_v4())),
+            TenantPermissions::full_access(),
+        );
+        let runner = backend.sof_runner().expect("pg sof runner");
+
+        let fixtures = [
+            (
+                "obs-missing",
+                json!({"resourceType": "Observation", "id": "obs-missing", "status": "final"}),
+            ),
+            (
+                "obs-empty",
+                json!({"resourceType": "Observation", "id": "obs-empty", "status": "final", "component": []}),
+            ),
+            (
+                "obs-json-null",
+                json!({"resourceType": "Observation", "id": "obs-json-null", "status": "final", "component": null}),
+            ),
+            (
+                "obs-singleton-obj",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-singleton-obj",
+                    "status": "final",
+                    "component": {"code": {"text": "singleton-bp"}}
+                }),
+            ),
+            (
+                "obs-singleton-scalar",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-singleton-scalar",
+                    "status": "final",
+                    "component": "raw-scalar"
+                }),
+            ),
+            (
+                "obs-array",
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-array",
+                    "status": "final",
+                    "component": [
+                        {"code": {"text": "sys"}},
+                        {"code": {"text": "dia"}}
+                    ]
+                }),
+            ),
+        ];
+        for (_, doc) in &fixtures {
+            backend
+                .create(&tenant, "Observation", doc.clone(), FhirVersion::R4)
+                .await
+                .expect("seed observation");
+        }
+
+        let inner_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{
+                "column": [{"name": "id", "path": "id", "type": "id"}],
+                "select": [{
+                    "forEach": "component",
+                    "column": [
+                        {"name": "txt", "path": "code.text", "type": "string"},
+                        {"name": "raw", "path": "$this", "type": "string"}
+                    ]
+                }]
+            }]
+        });
+        let mut inner_rows = Vec::new();
+        let mut stream = runner
+            .run_view(&tenant, inner_view, ViewFilters::default())
+            .await
+            .expect("run inner forEach");
+        while let Some(row) = stream.next().await {
+            let row = row.expect("row");
+            inner_rows.push((
+                row["id"].as_str().unwrap().to_string(),
+                row["txt"].as_str().map(str::to_string),
+                row["raw"].clone(),
+            ));
+        }
+        inner_rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        assert_eq!(
+            inner_rows,
+            vec![
+                (
+                    "obs-array".to_string(),
+                    Some("dia".to_string()),
+                    json!("{\"code\": {\"text\": \"dia\"}}")
+                ),
+                (
+                    "obs-array".to_string(),
+                    Some("sys".to_string()),
+                    json!("{\"code\": {\"text\": \"sys\"}}")
+                ),
+                ("obs-json-null".to_string(), None, Value::Null),
+                (
+                    "obs-singleton-obj".to_string(),
+                    Some("singleton-bp".to_string()),
+                    json!("{\"code\": {\"text\": \"singleton-bp\"}}")
+                ),
+                (
+                    "obs-singleton-scalar".to_string(),
+                    None,
+                    json!("raw-scalar")
+                ),
+            ],
+            "inner forEach pre-filter must drop missing and [] while preserving JSON null, singletons, and arrays"
+        );
+
+        let outer_view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{
+                "column": [{"name": "id", "path": "id", "type": "id"}],
+                "select": [{
+                    "forEachOrNull": "component",
+                    "column": [{"name": "txt", "path": "code.text", "type": "string"}]
+                }]
+            }]
+        });
+        let mut outer_ids = Vec::new();
+        let mut stream = runner
+            .run_view(&tenant, outer_view, ViewFilters::default())
+            .await
+            .expect("run forEachOrNull");
+        while let Some(row) = stream.next().await {
+            let row = row.expect("row");
+            outer_ids.push((
+                row["id"].as_str().unwrap().to_string(),
+                row["txt"].as_str().map(str::to_string),
+            ));
+        }
+        outer_ids.sort();
+        assert_eq!(
+            outer_ids,
+            vec![
+                ("obs-array".to_string(), Some("dia".to_string())),
+                ("obs-array".to_string(), Some("sys".to_string())),
+                ("obs-empty".to_string(), None),
+                ("obs-json-null".to_string(), None),
+                ("obs-missing".to_string(), None),
+                (
+                    "obs-singleton-obj".to_string(),
+                    Some("singleton-bp".to_string())
+                ),
+                ("obs-singleton-scalar".to_string(), None),
+            ],
+            "forEachOrNull must still preserve missing and empty-array rows"
+        );
+    }
 }

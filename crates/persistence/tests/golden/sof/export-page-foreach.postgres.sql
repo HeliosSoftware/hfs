@@ -10,6 +10,7 @@ WHERE res.tenant_id = $1
   AND res.last_updated >= $3
   AND res.id COLLATE "C" > $4
   AND res.id COLLATE "C" <= $5
+  AND r.data->'name' IS NOT NULL AND r.data->'name' <> '[]'::jsonb
 ORDER BY res.id COLLATE "C", COALESCE(fe.ordinality, -1)
 
 /* Runner bindings and output metadata:

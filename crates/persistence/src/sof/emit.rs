@@ -1694,6 +1694,11 @@ fn walk_body(node: &PlanNode, dialect: &dyn Dialect, frame: &mut Frame) -> Resul
                     "({} IS NOT NULL OR {missed})",
                     miss_signal(out_alias, is_sqlite)
                 ));
+            } else if !*left_join
+                && dialect.name() == "postgres"
+                && let Some(prefilter) = pg_root_foreach_prefilter(source)
+            {
+                frame.predicates.push(prefilter);
             }
             Ok(())
         }
@@ -1707,6 +1712,49 @@ fn walk_body(node: &PlanNode, dialect: &dyn Dialect, frame: &mut Frame) -> Resul
             reason: "Recurse (repeat:) is not yet implemented in the emitter".to_string(),
         }),
     }
+}
+
+/// For a PostgreSQL inner `forEach` over a plain `JsonPath` rooted at `r.data`
+/// (e.g. `r.data->'component'`), returns a `WHERE` pre-filter that skips
+/// `jsonb_array_elements` when the field is absent (`IS NULL`) or an empty
+/// array (`'[]'::jsonb`).
+///
+/// Exact for every JSONB value shape handled by
+/// [`emit_pg_unnest_source_with_id_pin`]:
+/// - missing key (`NULL`): filtered out (0 rows, matches `ELSE '[]'::jsonb`);
+/// - empty array (`'[]'::jsonb`): filtered out (0 rows, matches
+///   `jsonb_array_elements('[]')`);
+/// - JSON `null` (`'null'::jsonb`): kept (`'null'::jsonb IS NOT NULL AND
+///   'null'::jsonb <> '[]'::jsonb`), preserving the 1-row `jsonb_build_array`
+///   behavior;
+/// - non-array singleton object or scalar: kept, preserving the 1-row
+///   `jsonb_build_array` behavior;
+/// - non-empty array: kept, producing all N elements.
+///
+/// Evaluated against `r.data` (after the `#2574` detoast-once lateral
+/// `jsonb_extract_path`), so wide/TOASTed resources are still detoasted once.
+fn pg_root_foreach_prefilter(source: &SqlExpr) -> Option<String> {
+    let SqlExpr::JsonPath { root, path, .. } = source else {
+        return None;
+    };
+    if root != "r.data" || path.0.is_empty() {
+        return None;
+    }
+    let mut segments: Vec<String> = Vec::with_capacity(path.0.len());
+    for step in &path.0 {
+        match step {
+            PathStep::Field(n) => segments.push(n.clone()),
+            PathStep::Index(n) => segments.push(n.to_string()),
+            _ => return None,
+        }
+    }
+    let raw = if segments.len() == 1 {
+        format!("{root}->{}", pg_key_literal(&segments[0]))
+    } else {
+        let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
+        format!("{root}#>{}", pg_path_array_literal(&segs))
+    };
+    Some(format!("{raw} IS NOT NULL AND {raw} <> '[]'::jsonb"))
 }
 
 /// Renders one `LateralUnnest` as a FROM-clause join and pushes it onto

@@ -8,6 +8,7 @@ JOIN LATERAL jsonb_array_elements((CASE WHEN res.id IS NOT DISTINCT FROM res.id 
 WHERE res.tenant_id = $1
   AND res.resource_type = $2
   AND res.is_deleted = false
+  AND r.data->'component' IS NOT NULL AND r.data->'component' <> '[]'::jsonb
 ORDER BY res.last_updated, res.id COLLATE "C", COALESCE(fe.ordinality, -1)
 
 /* Runner bindings and output metadata:

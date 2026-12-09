@@ -2165,4 +2165,44 @@ mod tests {
             "pinned R5 SQLite List forEach:subject may skip json_type wrapper:\n{sqlite_pinned_sql}"
         );
     }
+
+    #[test]
+    fn test_pg_inner_foreach_prefilters_null_and_empty_array_only() {
+        let inner = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{
+                "forEach": "component",
+                "column": [{"name": "txt", "path": "code.text", "type": "string"}]
+            }]
+        });
+        let inner_sql = compile_pg(inner).unwrap().sql;
+        assert!(
+            inner_sql
+                .contains("r.data->'component' IS NOT NULL AND r.data->'component' <> '[]'::jsonb"),
+            "inner PG forEach must pre-filter NULL and empty array:\n{inner_sql}"
+        );
+        // Must NOT filter out JSON `null` (`<> 'null'::jsonb`) or non-arrays,
+        // so behavior stays identical to `emit_pg_unnest_source_with_id_pin`.
+        assert!(
+            !inner_sql.contains("'null'::jsonb"),
+            "inner PG forEach pre-filter must keep JSON null consistent with unnest wrapper:\n{inner_sql}"
+        );
+
+        let outer = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "select": [{
+                "forEachOrNull": "component",
+                "column": [{"name": "txt", "path": "code.text", "type": "string"}]
+            }]
+        });
+        let outer_sql = compile_pg(outer).unwrap().sql;
+        assert!(
+            !outer_sql.contains("r.data->'component' IS NOT NULL"),
+            "forEachOrNull must not pre-filter missing/empty rows:\n{outer_sql}"
+        );
+    }
 }

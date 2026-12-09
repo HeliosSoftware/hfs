@@ -8,6 +8,7 @@ JOIN LATERAL jsonb_array_elements((CASE WHEN jsonb_typeof(fe.value->'telecom') =
 WHERE res.tenant_id = $1
   AND res.resource_type = $2
   AND res.is_deleted = false
+  AND r.data->'contact' IS NOT NULL AND r.data->'contact' <> '[]'::jsonb
 UNION ALL
 SELECT
   res.id AS "id",
@@ -18,6 +19,7 @@ JOIN LATERAL jsonb_array_elements((CASE WHEN res.id IS NOT DISTINCT FROM res.id 
 WHERE res.tenant_id = $1
   AND res.resource_type = $2
   AND res.is_deleted = false
+  AND r.data->'contact' IS NOT NULL AND r.data->'contact' <> '[]'::jsonb
 
 /* Runner bindings and output metadata:
 {
