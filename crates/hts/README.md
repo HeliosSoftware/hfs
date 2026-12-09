@@ -729,6 +729,13 @@ curl -X POST http://localhost:8090/import \
   -d @bundle.json
 ```
 
+The response is a JSON summary with the counts of what was imported. When a
+resource could not be imported, the status is `207` and the `errors` array has
+one entry for it, naming the resource. An entry for a refused or invalid
+resource says why. An entry for a server fault, such as a database error,
+says only that the server could not complete the request; the detail is in the
+server log. `hts import` prints the full text of every entry.
+
 A plain import rebuilds the `concept_closure` of every CodeSystem it writes
 before responding, so `$subsumes` and `is-a` filters see the new hierarchy
 immediately. For a large CodeSystem loaded as a series of chunked bundles that

@@ -1133,9 +1133,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     &cs.url,
                     cs.version.as_deref(),
                 ) {
-                    stats
-                        .errors
-                        .push(format!("CodeSystem '{}' import failed: {error}", cs.url));
+                    stats.record_failure("CodeSystem", &cs.url, &error);
                     stats.count_owner_refusal(
                         &error,
                         "CodeSystem",
@@ -1158,9 +1156,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
             )
             .await
             {
-                stats
-                    .errors
-                    .push(format!("CodeSystem '{}' import failed: {e}", cs.url));
+                stats.record_failure("CodeSystem", &cs.url, &e);
             }
         }
         for vs in &parsed.value_sets {
@@ -1171,9 +1167,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     &vs.url,
                     vs.version.as_deref(),
                 ) {
-                    stats
-                        .errors
-                        .push(format!("ValueSet '{}' import failed: {error}", vs.url));
+                    stats.record_failure("ValueSet", &vs.url, &error);
                     stats.count_owner_refusal(
                         &error,
                         "ValueSet",
@@ -1185,9 +1179,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                 }
             }
             if let Err(e) = write_value_set(&tx, vs, &mut identities, &mut stats).await {
-                stats
-                    .errors
-                    .push(format!("ValueSet '{}' import failed: {e}", vs.url));
+                stats.record_failure("ValueSet", &vs.url, &e);
             }
         }
         for cm in &parsed.concept_maps {
@@ -1198,9 +1190,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     &cm.url,
                     cm.version.as_deref(),
                 ) {
-                    stats
-                        .errors
-                        .push(format!("ConceptMap '{}' import failed: {error}", cm.url));
+                    stats.record_failure("ConceptMap", &cm.url, &error);
                     stats.count_owner_refusal(
                         &error,
                         "ConceptMap",
@@ -1212,9 +1202,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                 }
             }
             if let Err(e) = write_concept_map(&tx, cm, &mut stats).await {
-                stats
-                    .errors
-                    .push(format!("ConceptMap '{}' import failed: {e}", cm.url));
+                stats.record_failure("ConceptMap", &cm.url, &e);
             }
         }
 

@@ -156,7 +156,7 @@ Standard `HtsError` → HTTP mapping applies to most 4xx/5xx responses.
 | 200 | Success. Also: `$validate-code` / `$translate` "no match" with `result=false` |
 | 201 | Create returned resource + `Location` + ETag |
 | 204 | Delete success. Also: HFS-side `/ui/editor/expand` degrade path |
-| 207 | `/import` only: 200 = clean, 207 = partial success (non-fatal errors in `errors[]`), 400 = bad JSON / non-Bundle root, 500 = backend failure |
+| 207 | `/import` only: 200 = clean, 207 = partial success (non-fatal errors in `errors[]`; an entry for a server fault names the resource and carries a fixed sentence, the detail is in the HTS log), 400 = bad JSON / non-Bundle root, 500 = backend failure |
 | 400 | `InvalidRequest`, `VsInvalid` |
 | 404 | `NotFound` — unknown resource/concept/supplement |
 | 408 | Request timeout (30s middleware) |
