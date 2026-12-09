@@ -290,6 +290,9 @@ static POLL_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_K
 /// shared by all of a client's tokens and is checked before the lookup, so once
 /// it is spent the made-up tokens cost a `429` and no job-store work. Polls of
 /// a client's own submissions never charge it.
+///
+/// The cancel and file routes take the same token and spend the same budget:
+/// a token costs a client the same whichever route it is sent to.
 static POLL_MISS_LIMITER: RateLimiter = RateLimiter::with_max_keys(POLL_LIMITER_MAX_KEYS);
 
 /// The client a poll miss is billed to: the principal, else the peer address.
@@ -305,7 +308,7 @@ fn poll_client_key(principal: Option<&Principal>, peer: Option<IpAddr>) -> Optio
 fn poll_miss_rejection(cfg: &BulkSubmitConfig, retry_after_secs: u64) -> RestError {
     RestError::TooManyRequests {
         message: format!(
-            "too many status polls of unknown submissions (max {} per {}s); honour the \
+            "too many requests for unknown submissions (max {} per {}s); honour the \
              Retry-After header",
             cfg.poll_rate_limit, cfg.poll_rate_window_secs
         ),
@@ -313,8 +316,8 @@ fn poll_miss_rejection(cfg: &BulkSubmitConfig, retry_after_secs: u64) -> RestErr
     }
 }
 
-/// Refuses a poll from a client that has spent its budget of `404`s, before
-/// any per-token bucket or lookup. Spends nothing.
+/// Refuses a poll, cancel or file request from a client that has spent its
+/// budget of `404`s, before any per-token bucket or lookup. Spends nothing.
 fn check_poll_miss_ceiling(
     cfg: &BulkSubmitConfig,
     principal: Option<&Principal>,
@@ -335,6 +338,43 @@ fn check_poll_miss_ceiling(
         .map_err(|limited| poll_miss_rejection(cfg, limited.retry_after_secs))
 }
 
+/// Charges one miss to the client's budget. `true` when it was recorded;
+/// `false` when the limiter is off, the caller has no client identity, or the
+/// miss limiter refused the charge.
+fn charge_token_miss(
+    cfg: &BulkSubmitConfig,
+    principal: Option<&Principal>,
+    peer: Option<IpAddr>,
+) -> bool {
+    cfg.poll_rate_limit > 0
+        && poll_client_key(principal, peer).is_some_and(|client| {
+            POLL_MISS_LIMITER
+                .check_window(
+                    &client,
+                    cfg.poll_rate_limit,
+                    Duration::from_secs(cfg.poll_rate_window_secs),
+                )
+                .is_ok()
+        })
+}
+
+/// The `404` of a cancel or file request whose token names no submission the
+/// client may act on, charged to the same miss budget as a poll that misses.
+/// These routes open no per-token bucket, so there is none to give back.
+fn token_miss(
+    cfg: &BulkSubmitConfig,
+    principal: Option<&Principal>,
+    peer: Option<IpAddr>,
+    resource_type: &str,
+    id: String,
+) -> RestError {
+    charge_token_miss(cfg, principal, peer);
+    RestError::NotFound {
+        resource_type: resource_type.to_string(),
+        id,
+    }
+}
+
 /// The `404` of a poll that found no submission the client may see, charged to
 /// the client's miss budget.
 ///
@@ -353,16 +393,7 @@ fn poll_miss(
     peer: Option<IpAddr>,
     token: &str,
 ) -> RestError {
-    if cfg.poll_rate_limit > 0
-        && let Some(client) = poll_client_key(principal, peer)
-        && POLL_MISS_LIMITER
-            .check_window(
-                &client,
-                cfg.poll_rate_limit,
-                Duration::from_secs(cfg.poll_rate_window_secs),
-            )
-            .is_ok()
-    {
+    if charge_token_miss(cfg, principal, peer) {
         POLL_LIMITER.refund(&poll_rate_limit_key(token, principal, peer));
     }
     RestError::NotFound {
@@ -1570,6 +1601,7 @@ pub async fn bulk_submit_cancel_handler<S>(
     State(state): State<AppState<S>>,
     Path(token): Path<String>,
     tenant: TenantExtractor,
+    PeerIp(peer): PeerIp,
     request: Request,
 ) -> RestResult<Response>
 where
@@ -1590,29 +1622,36 @@ where
     let principal = request.extensions().get::<Principal>().cloned();
     check_submit_scope(principal.as_ref())?;
 
-    let target = jobs
+    let peer = peer
+        .map(|ip| crate::extractors::rate_limit_peer(ip, state.config().rate_limit_ipv6_prefix));
+    check_poll_miss_ceiling(cfg, principal.as_ref(), peer)?;
+
+    let Some(target) = jobs
         .resolve_poll_token(&token)
         .await
         .map_err(RestError::from)?
-        .ok_or_else(|| RestError::NotFound {
-            resource_type: "bulk-submit-status".to_string(),
-            id: token.clone(),
-        })?;
+    else {
+        return Err(token_miss(
+            cfg,
+            principal.as_ref(),
+            peer,
+            "bulk-submit-status",
+            token,
+        ));
+    };
     if !owns_submission(
         principal.as_ref(),
         target.owner_subject.as_deref(),
         SmartPermissions::DELETE,
-    ) {
-        return Err(RestError::NotFound {
-            resource_type: "bulk-submit-status".to_string(),
-            id: token.clone(),
-        });
-    }
-    if target.tenant.tenant_id().as_str() != tenant.tenant_id() {
-        return Err(RestError::NotFound {
-            resource_type: "bulk-submit-status".to_string(),
-            id: token.clone(),
-        });
+    ) || target.tenant.tenant_id().as_str() != tenant.tenant_id()
+    {
+        return Err(token_miss(
+            cfg,
+            principal.as_ref(),
+            peer,
+            "bulk-submit-status",
+            token,
+        ));
     }
     let ctx = &target.tenant;
     let sub_id = &target.submission_id;
@@ -1644,6 +1683,7 @@ pub async fn bulk_submit_file_handler<S>(
     State(state): State<AppState<S>>,
     Path((token, part)): Path<(String, String)>,
     tenant: TenantExtractor,
+    PeerIp(peer): PeerIp,
     request: Request,
 ) -> RestResult<Response>
 where
@@ -1664,29 +1704,36 @@ where
     let principal = request.extensions().get::<Principal>().cloned();
     check_submit_scope(principal.as_ref())?;
 
-    let target = jobs
+    let peer = peer
+        .map(|ip| crate::extractors::rate_limit_peer(ip, state.config().rate_limit_ipv6_prefix));
+    check_poll_miss_ceiling(cfg, principal.as_ref(), peer)?;
+
+    let Some(target) = jobs
         .resolve_poll_token(&token)
         .await
         .map_err(RestError::from)?
-        .ok_or_else(|| RestError::NotFound {
-            resource_type: "bulk-submit-file".to_string(),
-            id: format!("{token}/{part}"),
-        })?;
+    else {
+        return Err(token_miss(
+            cfg,
+            principal.as_ref(),
+            peer,
+            "bulk-submit-file",
+            format!("{token}/{part}"),
+        ));
+    };
     if !owns_submission(
         principal.as_ref(),
         target.owner_subject.as_deref(),
         SmartPermissions::READ,
-    ) {
-        return Err(RestError::NotFound {
-            resource_type: "bulk-submit-file".to_string(),
-            id: format!("{token}/{part}"),
-        });
-    }
-    if target.tenant.tenant_id().as_str() != tenant.tenant_id() {
-        return Err(RestError::NotFound {
-            resource_type: "bulk-submit-file".to_string(),
-            id: format!("{token}/{part}"),
-        });
+    ) || target.tenant.tenant_id().as_str() != tenant.tenant_id()
+    {
+        return Err(token_miss(
+            cfg,
+            principal.as_ref(),
+            peer,
+            "bulk-submit-file",
+            format!("{token}/{part}"),
+        ));
     }
     let ctx = &target.tenant;
     let sub_id = &target.submission_id;
@@ -2436,6 +2483,45 @@ mod tests {
             let _ = poll_miss(&cfg, None, None, &format!("anonymous-{i}"));
         }
         check_poll_miss_ceiling(&cfg, None, None).expect("no client identity, no shared bucket");
+    }
+
+    /// Misses on the cancel and file routes are charged to the budget a poll
+    /// miss spends, and keep the resource type and id of their own route.
+    #[test]
+    fn cancel_and_file_misses_spend_the_poll_miss_budget() {
+        let cfg = BulkSubmitConfig {
+            poll_rate_limit: 3,
+            poll_rate_window_secs: 60,
+            ..BulkSubmitConfig::default()
+        };
+        let peer: Option<IpAddr> = Some("198.51.100.81".parse().unwrap());
+
+        match token_miss(&cfg, None, peer, "bulk-submit-file", "t-1/part".to_string()) {
+            RestError::NotFound { resource_type, id } => {
+                assert_eq!(resource_type, "bulk-submit-file");
+                assert_eq!(id, "t-1/part");
+            }
+            other => panic!("expected a 404, got {other:?}"),
+        }
+        let _ = token_miss(&cfg, None, peer, "bulk-submit-status", "t-2".to_string());
+        check_poll_miss_ceiling(&cfg, None, peer).expect("one miss left");
+        let _ = poll_miss(&cfg, None, peer, "t-3");
+        assert!(matches!(
+            check_poll_miss_ceiling(&cfg, None, peer),
+            Err(RestError::TooManyRequests {
+                retry_after_secs: Some(1..=60),
+                ..
+            })
+        ));
+
+        let off = BulkSubmitConfig {
+            poll_rate_limit: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let unbilled: Option<IpAddr> = Some("198.51.100.83".parse().unwrap());
+        assert!(!charge_token_miss(&off, None, unbilled));
+        assert!(!charge_token_miss(&cfg, None, None));
+        assert!(charge_token_miss(&cfg, None, unbilled));
     }
 
     /// A poll that misses gives back the per-token bucket it opened, so

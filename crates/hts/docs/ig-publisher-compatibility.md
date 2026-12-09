@@ -216,6 +216,44 @@ to the core row, and `resource_json` stays byte-faithful to what the package shi
 
 - `validate_code_version_current_resolves_loaded_edition` (SQLite integration test)
 
+### HL7 v2 tables importer rows stay unknown (issue #3159)
+
+The native importers that load a publisher's own distribution rank their CodeSystems
+`0` (`NATIVE_OWNED_SYSTEMS` in `src/import/mod.rs`). The HL7 v2 tables importer
+(`hts import <file> --format hl7-v2-tables`) is left out on purpose: it writes
+`http://terminology.hl7.org/CodeSystem/v2-<table>` with version `current` through the
+plain bundle path, so its rows are `1` `AUTHORITY_UNKNOWN`, and the one-time backfill
+for native importers does not promote them. That canonical base belongs to the THO
+package (`hl7.terminology`, `hl7.terminology.r4`, `hl7.terminology.r5`), whose own
+copies of these CodeSystems are ranked `0`.
+
+**These rows are not protected.** They have the rank of any unattributed import, so:
+
+- an unattributed import (`POST /import`, a bundle file) of the same
+  `(url, version)` (`…/v2-<table>|current`) replaces their content;
+- an unattributed import of the same URL under another version adds a second rank-`1`
+  row, and an unversioned read then falls through to the version tier, so a version
+  string that sorts above `current` answers.
+
+**On a server that also loads THO, THO's rows win.** THO publishes these CodeSystems
+under its own version strings rather than `current`, so the two sources give two rows
+for one URL. (Were the versions equal, the sources would share one row, and THO would
+hold it: its import outranks the importer's, and the authority check refuses the
+importer's later writes.) An unversioned `$lookup` / `$validate-code`, and
+`version=current` (which takes the first row in precedence order rather than matching
+the string), order the rows by `cs_precedence_order_by`: when both rows are `complete` and have concepts, THO's rank
+`0` beats the importer's rank `1`. Only where THO's copy of a table is not `complete`
+or has no concepts does the importer's row answer, through the content and
+has-concepts tiers. A read pinned to another version still returns that version.
+
+**A default deployment has no importer rows.** The bundled seed
+(`crates/hts/scripts/download-bundled-terminologies.sh`, baked into the release archive
+and the Docker image, where `HTS_BOOTSTRAP_DIR=/app/terminology-data`) ships the three
+THO packages and no separate v2 tables file: the v2 tables come from THO, at rank `0`.
+Bootstrap sync also never selects this importer, because format auto-detection has no
+rule for `hl7-v2-tables`; the importer only runs on an explicit `--format
+hl7-v2-tables`. A server started without `HTS_BOOTSTRAP_DIR` loads neither.
+
 ---
 
 ## 3. LOINC import version labeling

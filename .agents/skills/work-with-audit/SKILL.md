@@ -15,6 +15,7 @@ Use this when working in `helios-audit`. The crate emits FHIR `AuditEvent` recor
 - `AuditEvent.source.observer` defaults to `Device/hfs` (`HFS_AUDIT_SOURCE_OBSERVER`).
 - In `hfs` every real sink is wrapped in `QueuedSink` (`sinks/queued.rs`): a bounded queue drained by `HFS_AUDIT_WRITERS` tasks. The middleware awaits `sink.record` inline (no per-request `tokio::spawn`, #2234), so under `HFS_AUDIT_OVERFLOW=block` a full queue is backpressure on the response. `flush()` drains the queue.
 - Lost events are counted, not just logged: `audit_events_dropped_total{sink,reason}`, `audit_write_retries_total{sink}`, `audit_queue_depth{sink}` (`metrics.rs`). `DatabaseSink` retries `AuditStorageError::transient` (hfs maps `StorageError::is_unavailable()`) up to `HFS_AUDIT_WRITE_RETRIES`.
+- Event size is bounded (`limits.rs`, constants, no env var): the builder caps `outcome_desc` and `detail` names/values at 4 KiB (`cap_value`), and the file/database/CloudWatch sinks reduce a serialized event over 64 KiB (`bound_event`) instead of dropping it; both count in `audit_events_truncated_total{stage}`. `CloudWatchLogsSink` retries a refused batch one event per call.
 
 ## Persistence-layer operation events
 
