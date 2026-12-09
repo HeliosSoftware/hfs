@@ -353,6 +353,19 @@ curl http://localhost:8080/health
 curl http://localhost:8080/metadata
 ```
 
+#### Network placement
+
+`sof-server` authenticates no caller. Any peer that can reach the listener can
+run ViewDefinitions and SQL, read everything under `SOF_SERVER_SOURCE_PREFIXES`
+with the server's own file permissions and cloud credentials, and use the
+configured terminology server. Run it on a private network or behind a proxy
+that authenticates callers, unless everything it can reach is meant to be open.
+
+- The default bind is `127.0.0.1`. The container image binds `0.0.0.0`.
+- On any address that is not loopback, `sof-server` logs a warning at startup.
+- `SOF_CORS_ORIGINS` limits which web pages may read answers in a browser. It is
+  not access control.
+
 #### Configuration
 
 The server can be configured using either command-line arguments or environment variables. Command-line arguments take precedence when both are provided.
@@ -369,7 +382,7 @@ compressed and returned as-is.
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `SOF_SERVER_PORT` | Server port | `8080` |
-| `SOF_SERVER_HOST` | Server host address | `127.0.0.1` |
+| `SOF_SERVER_HOST` | Server host address. Any other address than loopback is logged as a warning at startup: see [Network placement](#network-placement) | `127.0.0.1` |
 | `SOF_LOG_LEVEL` | Log level (error, warn, info, debug, trace) | `info` |
 | `SOF_MAX_BODY_SIZE` | Maximum request body size in bytes (applies to the decompressed body for compressed requests) | `10485760` (10MB) |
 | `SOF_REQUEST_TIMEOUT` | Request timeout in seconds | `30` |
@@ -778,6 +791,14 @@ directive, an empty `select`, invalid FHIRPath syntax, or an undeclared constant
 editor's `/ui/sql/view-definitions/lint` endpoint, and by `validate_view_definition` — so
 `sof-cli` and `pysof` report the same underlying messages (as plain text, not this
 `OperationOutcome` shape).
+
+A view that passes the lint is still refused with `422` before any rows are evaluated when
+its rows cross more than `MAX_CROSSED_ITERATIONS` (8) iterations: sibling `forEach`,
+`forEachOrNull` and `repeat` clauses, each of which multiplies the rows of the others. A
+clause with iterations nested in it counts as those iterations, and a `unionAll` as its
+widest branch. `sof-cli` and `pysof` report it as an invalid ViewDefinition. The HFS
+server's in-database runners apply the same limit; see the
+[view shape limits](../../book/src/ch06-sql-on-fhir.md#view-shape-limits).
 
 ##### Examples
 

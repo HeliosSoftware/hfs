@@ -235,6 +235,15 @@ impl FailedAuthThrottle {
 static FAILED_AUTH: LazyLock<Mutex<FailedAuthThrottle>> =
     LazyLock::new(|| Mutex::new(FailedAuthThrottle::new()));
 
+/// What a request refused for its origin adds to its failure report (#3183).
+struct OriginRefusal<'a> {
+    /// The `Origin` and `Sec-Fetch-Site` the request declared.
+    origin: &'a helios_auth::RequestOrigin,
+    /// The owner of the session the request's cookie names, when this node
+    /// holds such a session.
+    user: Option<&'a helios_auth::SessionPrincipal>,
+}
+
 /// Logs and audits one failed authentication, within the peer's budget.
 ///
 /// The first [`FAILED_AUTH_REPORTED_PER_WINDOW`] failures from a peer in a
@@ -243,12 +252,18 @@ static FAILED_AUTH: LazyLock<Mutex<FailedAuthThrottle>> =
 /// header, a `warn!` line. Later ones in the window are counted, logged at
 /// `debug!`, and reported as one summary line and one summary AuditEvent
 /// once the window has closed.
+///
+/// A session cookie refused for the request's origin (`refusal`) is a failure
+/// like any other and draws on the same budget: a request needs no credential
+/// to be refused that way. When it is reported, its line and its event carry
+/// the declared origin and the session's user.
 async fn report_auth_failure(
     auth_state: &AuthMiddlewareState,
     peer: Option<IpAddr>,
     path: &str,
     method: &str,
     err: &AuthError,
+    refusal: Option<&OriginRefusal<'_>>,
 ) {
     let report = FAILED_AUTH
         .lock()
@@ -277,6 +292,27 @@ async fn report_auth_failure(
             );
         }
         debug!(error = %err, path = %path, peer = %report.source, "Authentication failed");
+        return;
+    }
+
+    if let Some(refusal) = refusal {
+        warn!(
+            path = %path,
+            method = %method,
+            origin = refusal.origin.origin.as_deref().unwrap_or(""),
+            sec_fetch_site = refusal.origin.sec_fetch_site.as_deref().unwrap_or(""),
+            sub = refusal.user.map(|u| u.subject.as_str()).unwrap_or(""),
+            "Session cookie refused: cross-origin request"
+        );
+        if !auth_state.audit_exclusion_filter.is_excluded(path, method) {
+            crate::audit::record_cross_origin_refusal(
+                auth_state.audit_sink.as_ref(),
+                &auth_state.audit_source_observer,
+                refusal.origin,
+                refusal.user,
+            )
+            .await;
+        }
         return;
     }
 
@@ -311,25 +347,48 @@ async fn record_suppressed_failures(auth_state: &AuthMiddlewareState, count: u64
     auth_state.audit_sink.record(event).await;
 }
 
-/// The bearer a web-UI session stands for, when this request carries a valid
-/// session cookie, sessions are configured, and the request is not cross-site
-/// (issue #1449). `None` otherwise — including when the session's access
-/// token has expired and could not be refreshed, which drops the session.
+/// What a request's web-UI session cookie amounts to (issue #1449).
+enum SessionBearer {
+    /// The bearer the session stands for.
+    Bearer(String),
+    /// No usable session: none is configured, the request carries no session
+    /// cookie, or the session's access token has expired and could not be
+    /// refreshed, which drops the session.
+    NoSession,
+    /// The request carries a session cookie but came from another origin, a
+    /// sibling subdomain included, so the cookie was not looked at as a
+    /// credential. Holds the owner of the session the cookie names, when
+    /// this node holds such a session.
+    RefusedForOrigin(Option<helios_auth::SessionPrincipal>),
+}
+
+/// Resolves the session cookie of a request that sent no `Authorization`.
+///
+/// The cookie stands in for a bearer only when the request comes from this
+/// origin ([`helios_auth::is_cross_origin`]), whatever its method: a read
+/// from another origin runs searches as the user and keeps the session
+/// alive just as a write would.
 async fn session_bearer(
     auth_state: &AuthMiddlewareState,
-    method: &axum::http::Method,
     headers: &axum::http::HeaderMap,
-) -> Option<String> {
-    let sessions = auth_state.sessions.as_ref()?;
-    if helios_auth::is_cross_site(headers)
-        || helios_auth::is_foreign_write(method, headers, &auth_state.public_base_url)
-    {
-        return None;
+) -> SessionBearer {
+    let Some(sessions) = auth_state.sessions.as_ref() else {
+        return SessionBearer::NoSession;
+    };
+    let Some(session_id) = helios_auth::cookie_value(headers, sessions.config().session_cookie())
+    else {
+        return SessionBearer::NoSession;
+    };
+    if helios_auth::is_cross_origin(headers, &auth_state.public_base_url) {
+        return SessionBearer::RefusedForOrigin(
+            sessions.get(&session_id).map(|session| session.principal),
+        );
     }
-    let session_id = helios_auth::cookie_value(headers, helios_auth::SESSION_COOKIE)?;
     match sessions.access_token(&session_id).await {
-        helios_auth::AccessOutcome::Token(token) => Some(format!("Bearer {token}")),
-        helios_auth::AccessOutcome::NoSession => None,
+        helios_auth::AccessOutcome::Token(token) => {
+            SessionBearer::Bearer(format!("Bearer {token}"))
+        }
+        helios_auth::AccessOutcome::NoSession => SessionBearer::NoSession,
     }
 }
 
@@ -369,24 +428,49 @@ pub async fn auth_middleware(
     // bearer (#1449). Turn a valid session into the bearer it stands for and
     // let the normal validation below run on it. Only when the request sent no
     // `Authorization` of its own — an explicit bearer always wins — and never
-    // for a cross-site request, so another origin cannot ride the cookie.
+    // for a request from another origin, so no other origin can ride the
+    // cookie.
     let auth_header = match auth_header {
         Some(h) => Some(h),
-        None => match session_bearer(&auth_state, request.method(), request.headers()).await {
-            Some(bearer) => {
+        None => match session_bearer(&auth_state, request.headers()).await {
+            SessionBearer::Bearer(bearer) => {
                 if let Ok(value) = bearer.parse() {
                     request.headers_mut().insert(header::AUTHORIZATION, value);
                 }
                 Some(bearer)
             }
-            None => None,
+            SessionBearer::NoSession => None,
+            SessionBearer::RefusedForOrigin(user) => {
+                let origin = helios_auth::RequestOrigin::from_headers(request.headers());
+                report_auth_failure(
+                    &auth_state,
+                    peer,
+                    &path,
+                    &method,
+                    &AuthError::CrossOriginRefused,
+                    Some(&OriginRefusal {
+                        origin: &origin,
+                        user: user.as_ref(),
+                    }),
+                )
+                .await;
+                return unauthorized_response(&AuthError::CrossOriginRefused.to_string());
+            }
         },
     };
 
     let auth_header = match auth_header {
         Some(h) => h,
         None => {
-            report_auth_failure(&auth_state, peer, &path, &method, &AuthError::MissingToken).await;
+            report_auth_failure(
+                &auth_state,
+                peer,
+                &path,
+                &method,
+                &AuthError::MissingToken,
+                None,
+            )
+            .await;
             return unauthorized_response("Missing Authorization header");
         }
     };
@@ -417,7 +501,7 @@ pub async fn auth_middleware(
             next.run(request).await
         }
         Err(err) => {
-            report_auth_failure(&auth_state, peer, &path, &method, &err).await;
+            report_auth_failure(&auth_state, peer, &path, &method, &err, None).await;
             unauthorized_response(&err.to_string())
         }
     }
@@ -995,8 +1079,10 @@ fn extract_operation(path: &str, method: &str) -> Option<(String, FhirOperation)
 /// had before routes declared their requirement, kept so that they are
 /// refused or passed on exactly as before.
 ///
-/// Returns `None` for system-level operations (batch, history) where
-/// per-resource-type authorization doesn't apply.
+/// Returns `None` for system-level operations (batch, `$`-operations) where
+/// per-resource-type authorization doesn't apply. Type and system history are
+/// a `Search` (system history on the all-resource type `*`); instance history
+/// and vread are a `Read`.
 fn unrouted_operation(path: &str, method: &str) -> Option<(String, FhirOperation)> {
     // Split path segments, filtering empty
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -1019,12 +1105,13 @@ fn unrouted_operation(path: &str, method: &str) -> Option<(String, FhirOperation
         return None;
     }
 
-    // System history spans every resource type, so it is a Read on the
-    // all-resource type `*`: only a wildcard-type scope (`user/*.r`,
-    // `system/*.r`) grants it, and a `patient/` wildcard is refused by
+    // System history spans every resource type, so it is a Search on the
+    // all-resource type `*` (SMART App Launch 2.2 puts system and type history
+    // under `s`, #2980): only a wildcard-type scope (`user/*.s`, `system/*.s`)
+    // grants it, and a `patient/` wildcard is refused by
     // `patient_compartment_path_check` because the handler cannot confine it.
     if first == "_history" && segments.len() == 1 {
-        return Some(("*".to_string(), FhirOperation::Read));
+        return Some(("*".to_string(), FhirOperation::Search));
     }
 
     // Other system-level paths. The ones that read or change data authorize
@@ -1122,11 +1209,11 @@ fn unrouted_operation(path: &str, method: &str) -> Option<(String, FhirOperation
             if segments.len() == 1 {
                 // GET /Patient → search
                 FhirOperation::Search
-            } else if segments.len() >= 2 && segments.get(1).is_some_and(|s| s.starts_with('_')) {
-                // GET /Patient/_history → read (history)
-                FhirOperation::Read
+            } else if segments.len() == 2 && segments[1] == "_history" {
+                // GET /Patient/_history → type history, a search (#2980)
+                FhirOperation::Search
             } else {
-                // GET /Patient/123 → read
+                // GET /Patient/123, /Patient/123/_history[/vid] → read
                 FhirOperation::Read
             }
         }
@@ -1394,12 +1481,12 @@ mod tests {
     fn test_extract_operation_system_history() {
         assert_eq!(
             extract_operation("/_history", "GET"),
-            Some(("*".to_string(), FhirOperation::Read)),
-            "system history spans every type, so only an all-resource read grant may reach it"
+            Some(("*".to_string(), FhirOperation::Search)),
+            "system history spans every type, so only an all-resource search grant may reach it"
         );
         assert_eq!(
             extract_operation_for_routing("/acme/_history", "GET", true),
-            Some(("*".to_string(), FhirOperation::Read))
+            Some(("*".to_string(), FhirOperation::Search))
         );
     }
 
@@ -1730,20 +1817,24 @@ mod tests {
     fn test_url_routing_system_paths() {
         // `metadata` and `_history` are reserved first segments (never stripped as
         // tenants), so they fall through to raw classification: `metadata` is
-        // unclassified, system history is a Read on every resource type.
+        // unclassified, system history is a Search on every resource type.
         assert!(extract_operation_for_routing("/metadata", "GET", true).is_none());
         assert_eq!(
             extract_operation_for_routing("/_history", "GET", true),
-            Some(("*".to_string(), FhirOperation::Read))
+            Some(("*".to_string(), FhirOperation::Search))
         );
     }
 
     #[test]
     fn test_url_routing_tenant_system_history() {
-        // GET /{tenant}/_history strips to /_history → a Read on every resource type.
+        // GET /{tenant}/_history strips to /_history → a Search on every resource type.
         assert_eq!(
             extract_operation_for_routing("/acme/_history", "GET", true),
-            Some(("*".to_string(), FhirOperation::Read))
+            Some(("*".to_string(), FhirOperation::Search))
+        );
+        assert_eq!(
+            extract_operation_for_routing("/acme/Patient/_history", "GET", true),
+            Some(("Patient".to_string(), FhirOperation::Search))
         );
     }
 
@@ -2010,11 +2101,26 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_operation_type_history_is_read() {
-        // GET /Patient/_history — 2 segments, second starts with '_' → Read (history).
-        let (rt, op) = extract_operation("/Patient/_history", "GET").unwrap();
-        assert_eq!(rt, "Patient");
-        assert_eq!(op, FhirOperation::Read);
+    fn test_extract_operation_type_history_is_search() {
+        // SMART App Launch 2.2: type history is under `s`, instance history and
+        // vread under `r` (#2980).
+        for method in ["GET", "HEAD"] {
+            assert_eq!(
+                extract_operation("/Patient/_history", method),
+                Some(("Patient".to_string(), FhirOperation::Search)),
+                "{method}"
+            );
+            assert_eq!(
+                extract_operation("/Patient/p1/_history", method),
+                Some(("Patient".to_string(), FhirOperation::Read)),
+                "{method}"
+            );
+            assert_eq!(
+                extract_operation("/Patient/p1/_history/2", method),
+                Some(("Patient".to_string(), FhirOperation::Read)),
+                "{method}"
+            );
+        }
     }
 
     #[test]

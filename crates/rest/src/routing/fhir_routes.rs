@@ -519,19 +519,21 @@ where
             handlers::delete_version_handler::<S>,
         );
 
-    // Subscription operations (feature-gated, before compartment search)
+    // Subscription operations (feature-gated, before compartment search).
+    // They exist on `Subscription` only, so the type segment is static: the
+    // same operation name under another type is not routed to these handlers.
     #[cfg(feature = "subscriptions")]
     let routes = routes
         .get(
-            "/{resource_type}/{id}/$status",
+            "/Subscription/{id}/$status",
             handlers::subscriptions::subscription_status_handler::<S>,
         )
         .get(
-            "/{resource_type}/{id}/$events",
+            "/Subscription/{id}/$events",
             handlers::subscriptions::subscription_events_handler::<S>,
         )
         .get(
-            "/{resource_type}/{id}/$get-ws-binding-token",
+            "/Subscription/{id}/$get-ws-binding-token",
             handlers::subscriptions::get_ws_binding_token_handler::<S>,
         )
         .get("/ws/subscriptions/bind", handlers::ws::ws_bind_handler::<S>);

@@ -140,7 +140,7 @@ static FHIR_ROUTES: &[RouteDeclaration] = &[
     route("/_readiness", GET, Public),
     route("/.well-known/smart-configuration", GET, Public),
     route("/.well-known/bulk-submit-jwks.json", GET, Public),
-    route("/_history", GET, OnType("*", Read)),
+    route("/_history", GET, OnType("*", Search)),
     route("/_user/settings", GET, Handler),
     route("/_user/settings", PUT, Handler),
     route("/_user/settings", PATCH, Handler),
@@ -211,7 +211,7 @@ static FHIR_ROUTES: &[RouteDeclaration] = &[
     route("/{resource_type}", DELETE, OnPathType(Delete)),
     route("/{resource_type}", PATCH, OnPathType(Update)),
     route("/{resource_type}/_search", POST, OnPathType(Search)),
-    route("/{resource_type}/_history", GET, OnPathType(Read)),
+    route("/{resource_type}/_history", GET, OnPathType(Search)),
     // `$purge` / `$reindex`, type and instance level.
     route("/{resource_type}/$reindex", POST, Handler),
     route("/{resource_type}/$purge", POST, Handler),
@@ -261,12 +261,20 @@ static FHIR_ROUTES: &[RouteDeclaration] = &[
 /// which is what the path-shape rule it replaces produced (#3017).
 #[cfg(feature = "subscriptions")]
 static SUBSCRIPTION_ROUTES: &[RouteDeclaration] = &[
-    route("/{resource_type}/{id}/$status", GET, OnPathType(Read)),
-    route("/{resource_type}/{id}/$events", GET, OnPathType(Read)),
     route(
-        "/{resource_type}/{id}/$get-ws-binding-token",
+        "/Subscription/{id}/$status",
         GET,
-        OnPathType(Read),
+        OnType("Subscription", Read),
+    ),
+    route(
+        "/Subscription/{id}/$events",
+        GET,
+        OnType("Subscription", Read),
+    ),
+    route(
+        "/Subscription/{id}/$get-ws-binding-token",
+        GET,
+        OnType("Subscription", Read),
     ),
     route("/ws/subscriptions/bind", GET, OnType("bind", Search)),
 ];

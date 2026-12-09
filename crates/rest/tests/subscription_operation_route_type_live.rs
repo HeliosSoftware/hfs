@@ -175,9 +175,14 @@ async fn a_grant_on_another_type_reaches_no_registered_subscription() {
             .await;
         assert_eq!(
             other.status_code(),
-            StatusCode::NOT_FOUND,
+            StatusCode::FORBIDDEN,
             "{op} under another type: {}",
             other.text()
+        );
+        let outcome: Value = other.json();
+        assert_eq!(
+            outcome["resourceType"], "OperationOutcome",
+            "{op} under another type discloses nothing of the Subscription: {outcome}"
         );
 
         let refused = server
