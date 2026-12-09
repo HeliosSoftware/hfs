@@ -1187,6 +1187,7 @@ lib-tables-target-not-a-table = Not a table
 lib-tables-target-not-a-table-detail = Only a ViewDefinition, a SQL View, a ValueSet or a ConceptMap can be read.
 lib-tables-target-unresolved = Not looked up
 lib-tables-target-unresolved-detail = Only the first { $max } distinct dependencies are looked up.
+lib-tables-target-withheld-detail = { $resource } is not a stored ViewDefinition or SQL View. Checking it on the terminology server needs permission to search both ValueSet and ConceptMap, which this session does not have.
 lib-tables-add-table-label = Table
 # The always-visible add row's own search field placeholder (#1238).
 lib-tables-add-table-placeholder = Add a table…
