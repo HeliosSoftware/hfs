@@ -11,6 +11,9 @@
 
 #![cfg(all(feature = "postgres", feature = "elasticsearch"))]
 
+#[path = "common/elasticsearch_timeout.rs"]
+mod elasticsearch_timeout;
+
 #[path = "common/container_cleanup.rs"]
 mod container_cleanup;
 
@@ -154,6 +157,7 @@ async fn postgres_elasticsearch(terminology: Option<String>) -> Option<Harness> 
     let elastic = ElasticsearchBackend::with_shared_registry(
         ElasticsearchConfig {
             nodes: vec![es.url.clone()],
+            request_timeout_ms: crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS,
             index_prefix: format!("softerm_{}", uuid::Uuid::new_v4().simple()),
             number_of_replicas: 0,
             refresh_interval: "1ms".to_string(),
