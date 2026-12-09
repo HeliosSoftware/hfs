@@ -20,10 +20,12 @@
 //! With `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` set, the client hands a DNS
 //! name to the proxy and never resolves it, so rule 2 does not see it. While
 //! a proxy is set ([`ProxyHosts`]), a name is resolved here before the
-//! delivery and refused when it resolves only to such addresses
-//! ([`check_endpoint_resolution`]); the proxy resolves it again, so a name
-//! only the proxy can resolve, or one that answers differently the second
-//! time, is the proxy's to refuse. The proxy's own host is the operator's
+//! delivery and refused when any address it resolves to is such an address
+//! ([`check_endpoint_resolution`]): the proxy, not this check, picks the
+//! address it connects to, so a name carrying both a public and a private
+//! record is refused (#3509). The proxy resolves it again, so a name only
+//! the proxy can resolve, or one that answers differently the second time,
+//! is the proxy's to refuse. The proxy's own host is the operator's
 //! choice and is resolved without the filter.
 
 use std::error::Error as StdError;
@@ -191,7 +193,7 @@ pub(crate) fn check_endpoint_host(endpoint: &str) -> Option<String> {
 }
 
 /// With a proxy set, resolve the endpoint's name here and return a rejection
-/// reason if it resolves only to blocked addresses. Without a proxy this is
+/// reason if any address it resolves to is blocked. Without a proxy this is
 /// `None`: the client's own resolver refuses such a name when it connects.
 pub(crate) async fn check_endpoint_resolution(endpoint: &str) -> Option<String> {
     check_endpoint_resolution_when(proxy_is_set(), endpoint).await
@@ -213,13 +215,21 @@ async fn check_endpoint_resolution_when(proxied: bool, endpoint: &str) -> Option
         Ok(Ok(addrs)) => addrs.collect(),
         _ => return None,
     };
-    let inward = !resolved.is_empty() && resolved.iter().all(|addr| is_blocked_ip(addr.ip()));
-    inward.then(|| {
+    any_blocked(&resolved).then(|| {
         BlockedResolution {
             host: host.to_string(),
         }
         .to_string()
     })
+}
+
+/// Whether any of the addresses a name resolved to is blocked. This is the
+/// rule ahead of a proxied delivery, where the proxy picks the address it
+/// connects to. [`PublicOnlyResolver`] serves the direct path, where the
+/// connection goes to an address that passed, and refuses a name only when
+/// every address is blocked. No address at all is not a refusal.
+fn any_blocked(addrs: &[SocketAddr]) -> bool {
+    addrs.iter().any(|addr| is_blocked_ip(addr.ip()))
 }
 
 /// The reason a request failed because its endpoint's name resolved only to
@@ -481,6 +491,32 @@ mod tests {
                 "{endpoint}"
             );
         }
+    }
+
+    fn addrs(ips: &[&str]) -> Vec<SocketAddr> {
+        ips.iter()
+            .map(|ip| SocketAddr::new(ip.parse().unwrap(), 0))
+            .collect()
+    }
+
+    #[test]
+    fn ahead_of_a_proxied_delivery_one_blocked_address_refuses_the_name() {
+        for mixed in [
+            ["93.184.216.34", "10.0.0.5"],
+            ["10.0.0.5", "93.184.216.34"],
+            ["2606:4700::1", "::1"],
+            ["93.184.216.34", "169.254.169.254"],
+            ["93.184.216.34", "::ffff:127.0.0.1"],
+        ] {
+            assert!(any_blocked(&addrs(&mixed)), "{mixed:?}");
+        }
+        assert!(any_blocked(&addrs(&["127.0.0.1", "::1"])));
+        assert!(any_blocked(&addrs(&["192.168.1.1"])));
+
+        assert!(!any_blocked(&addrs(&["93.184.216.34", "2606:4700::1"])));
+        assert!(!any_blocked(&addrs(&["8.8.8.8"])));
+        // A name that resolved to nothing is left to the proxy.
+        assert!(!any_blocked(&addrs(&[])));
     }
 
     /// The proxy is reached although its name resolves to loopback, and it is

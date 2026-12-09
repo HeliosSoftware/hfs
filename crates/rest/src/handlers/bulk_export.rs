@@ -452,31 +452,28 @@ where
         }
         // A chained or `_has` `_typeFilter` also searches other types, and
         // the worker resolves those hops later without the token (#2668).
-        // Resolve them now through a guard that admits only types the token
-        // may search unconfined; the result is discarded, the worker
-        // resolves again. Any other resolution error is left for the worker
-        // to report, as before.
+        // Every hop type is read from the compiled filter and judged here,
+        // whether or not the tenant holds data the hops would match, so the
+        // answer depends only on the filter and the token (#3154). Only
+        // types the token may search unconfined are admitted.
+        let guard = crate::chain_access::UnconfinedHopAccess::new(p);
         for compiled in type_filters.iter().filter_map(|f| f.compiled.as_ref()) {
-            if !helios_persistence::search::query_has_chains(compiled) {
-                continue;
-            }
-            let guard = crate::chain_access::UnconfinedHopAccess::new(p);
-            let options = helios_persistence::search::ChainResolveOptions {
-                terminology: None,
-                hop_guard: Some(&guard),
-            };
-            let resolved = helios_persistence::search::resolve_chains_with(
+            for hop_type in helios_persistence::search::chain_hop_types(
                 state.storage(),
                 tenant.context(),
                 compiled,
-                options,
-            )
-            .await;
-            if let Some(message) = guard.refusal() {
-                return Err(RestError::Forbidden { message });
-            }
-            if let Err(StorageError::Search(SearchError::ChainHopRefused { message })) = resolved {
-                return Err(RestError::Forbidden { message });
+            ) {
+                let mut probe = helios_persistence::types::SearchQuery::new(hop_type);
+                if let Err(e) =
+                    helios_persistence::search::ChainHopGuard::confine_hop(&guard, &mut probe)
+                {
+                    return Err(match e {
+                        StorageError::Search(SearchError::ChainHopRefused { message }) => {
+                            RestError::Forbidden { message }
+                        }
+                        other => map_storage_err(other),
+                    });
+                }
             }
         }
     }
