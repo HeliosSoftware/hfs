@@ -14,12 +14,15 @@ use serde::ser::{self, Impossible, Serialize, SerializeMap, SerializeStruct, Ser
 /// It accepts what a flattened FHIR field serializes as:
 ///
 /// - a map or a struct, whose entries or fields become entries of `M`;
-/// - `None` and `()`, which add nothing;
+/// - `None`, `()` and a unit struct, which add nothing;
 /// - `Some(value)` and a newtype struct, which are flattened as their content;
-/// - a newtype variant, which becomes the entry `variant: value`.
+/// - a newtype variant, which becomes the entry `variant: value`, and a unit
+///   variant, which becomes the entry `variant: null`.
 ///
-/// Anything else (a scalar, a sequence, a tuple, a tuple or struct variant) has
-/// no entries to add and is an error.
+/// That is what serde's own serializer does with them. A scalar, a sequence
+/// and a tuple have no entries to add and are an error, as in serde. A tuple
+/// variant and a struct variant are an error too; serde buffers and flattens
+/// those, and nothing here needs it.
 pub struct FlatMapSerializer<'a, M: 'a>(pub &'a mut M);
 
 impl<M> FlatMapSerializer<'_, M>
@@ -75,7 +78,6 @@ where
         serialize_char(char) => "a char",
         serialize_str(&str) => "a string",
         serialize_bytes(&[u8]) => "a byte array",
-        serialize_unit_struct(&'static str) => "a unit struct",
     }
 
     fn serialize_none(self) -> Result<(), M::Error> {
@@ -93,13 +95,17 @@ where
         Ok(())
     }
 
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), M::Error> {
+        Ok(())
+    }
+
     fn serialize_unit_variant(
         self,
         _: &'static str,
         _: u32,
-        _: &'static str,
+        variant: &'static str,
     ) -> Result<(), M::Error> {
-        Err(Self::unsupported("a unit variant"))
+        self.0.serialize_entry(variant, &())
     }
 
     fn serialize_newtype_struct<T>(self, _: &'static str, value: &T) -> Result<(), M::Error>
@@ -258,6 +264,9 @@ mod tests {
     struct Wrapper(Fields);
 
     #[derive(serde::Serialize)]
+    struct Nothing;
+
+    #[derive(serde::Serialize)]
     enum Choice {
         #[serde(rename = "valueString")]
         String(&'static str),
@@ -296,6 +305,15 @@ mod tests {
         let expected = json!({"before": 1, "after": 2});
         assert_eq!(flat(None::<Fields>).unwrap(), expected);
         assert_eq!(flat(()).unwrap(), expected);
+        assert_eq!(flat(Nothing).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_unit_variant_is_one_null_entry() {
+        assert_eq!(
+            flat(Choice::Unit).unwrap(),
+            json!({"before": 1, "Unit": null, "after": 2})
+        );
     }
 
     #[test]
@@ -315,7 +333,6 @@ mod tests {
             (flat("text"), "a string"),
             (flat(vec![1, 2]), "a sequence"),
             (flat((1, 2)), "a tuple"),
-            (flat(Choice::Unit), "a unit variant"),
             (flat(Choice::Tuple(1, 2)), "a tuple variant"),
             (flat(Choice::Struct { x: 1 }), "a struct variant"),
         ] {
