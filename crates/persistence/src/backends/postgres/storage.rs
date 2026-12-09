@@ -7591,7 +7591,7 @@ impl PostgresBackend {
         &self,
         extractor: &SearchParameterExtractor,
         resource: &StoredResource,
-    ) -> Result<(Vec<IndexRow>, bool), StorageError> {
+    ) -> Result<PreparedReindexItem, StorageError> {
         let resource_type = resource.resource_type();
         let resource_id = resource.id();
         let content = resource.content();
@@ -7615,7 +7615,7 @@ impl PostgresBackend {
                 &contained.values,
             ));
         }
-        Ok((rows, incomplete))
+        Ok(PreparedReindexItem { rows, incomplete })
     }
 
     /// Prepares a whole current-snapshot page without touching the database,
@@ -7632,7 +7632,7 @@ impl PostgresBackend {
         extractor: &SearchParameterExtractor,
         resources: &[&StoredResource],
         live: &[bool],
-    ) -> Vec<Option<Result<(Vec<IndexRow>, bool), StorageError>>> {
+    ) -> Vec<Option<Result<PreparedReindexItem, StorageError>>> {
         let _span = crate::perf::span(crate::perf::Phase::ReindexExtract);
         let (mode, prepared) =
             prepare_reindex_items(&ReindexPrepareEnv::process(), resources.len(), |index| {
@@ -7641,6 +7641,11 @@ impl PostgresBackend {
         note_reindex_prepare_mode(resources.len(), mode);
         prepared
     }
+}
+
+struct PreparedReindexItem {
+    rows: Vec<IndexRow>,
+    incomplete: bool,
 }
 
 /// Resources a reindex group extracts at a time on the prepare pool.
@@ -7871,7 +7876,7 @@ impl PostgresBackend {
                         extraction_errors.push(None);
                         extraction_incomplete.push(false);
                     }
-                    Some(Ok((rows, incomplete))) => {
+                    Some(Ok(PreparedReindexItem { rows, incomplete })) => {
                         if !exclusive_lane && rows.len() > REINDEX_GROUP_ROW_CAP {
                             // Oversized on its own: it is rebuilt alone in the
                             // exclusive lane, after everything before it.
