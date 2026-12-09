@@ -157,7 +157,7 @@ impl SubscriptionEngine {
                 .with_max_queued_bytes_per_tenant(
                     config
                         .ws_max_queued_bytes_per_tenant
-                        .unwrap_or(config.ws_max_queued_bytes),
+                        .unwrap_or((config.ws_max_queued_bytes / 2).max(1)),
                 )
                 .with_max_clients(config.ws_max_clients)
                 .with_max_clients_per_tenant(config.ws_max_clients_per_tenant),

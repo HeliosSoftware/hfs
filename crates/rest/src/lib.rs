@@ -1477,13 +1477,14 @@ fn subscription_dispatch_config(
             fallback.max(1),
         ));
     }
-    // Unset keeps the engine's default, the whole WebSocket byte budget.
+    // Unset keeps the engine's default, half the WebSocket byte budget.
     const WS_TENANT_BYTES: &str = "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT";
     if let Some(raw) = lookup(WS_TENANT_BYTES) {
+        let fallback = config.ws_max_queued_bytes / 2;
         config.ws_max_queued_bytes_per_tenant = Some(subscription_dispatch_limit(
             WS_TENANT_BYTES,
             Some(&raw),
-            config.ws_max_queued_bytes,
+            fallback.max(1),
         ));
     }
     // Unset keeps the default, no limit; zero or garbage keeps it too.
@@ -1922,7 +1923,7 @@ mod subscription_dispatch_config_tests {
     }
 
     #[test]
-    fn websocket_tenant_share_env_is_read_and_garbage_keeps_the_whole_budget() {
+    fn websocket_tenant_share_env_is_read_and_garbage_keeps_half_the_budget() {
         let share = |raw: Option<&str>| {
             subscription_dispatch_config(
                 helios_subscriptions::SubscriptionConfig::default(),
@@ -1934,10 +1935,15 @@ mod subscription_dispatch_config_tests {
             )
             .ws_max_queued_bytes_per_tenant
         };
-        assert_eq!(share(None), None, "unset is the whole budget");
+        assert_eq!(share(None), None, "unset is left to the engine: half");
         assert_eq!(share(Some(" 2048 ")), Some(2048));
-        assert_eq!(share(Some("0")), Some(8192));
-        assert_eq!(share(Some("half")), Some(8192));
+        assert_eq!(
+            share(Some("8192")),
+            Some(8192),
+            "one tenant may be given it all"
+        );
+        assert_eq!(share(Some("0")), Some(4096));
+        assert_eq!(share(Some("half")), Some(4096));
     }
 
     #[test]

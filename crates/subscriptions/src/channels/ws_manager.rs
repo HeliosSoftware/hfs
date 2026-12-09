@@ -23,16 +23,20 @@
 //! notifications are released, and so are the clients of the subscription
 //! that missed it.
 //!
-//! Each tenant may hold at most its share of that budget (the whole budget
-//! unless configured). A notification that does not fit in its tenant's share
+//! Each tenant may hold at most its share of that budget (the engine sets it
+//! from the configuration, half the budget by default; a manager built
+//! without one gives a tenant the whole budget). A notification that does not fit in its tenant's share
 //! is not queued either, and the clients dropped to make room are that
 //! tenant's own, so a tenant whose clients stop reading cannot make another
 //! tenant's notifications miss the budget (#3444).
 //!
 //! The bound clients of one tenant, and of the whole process, can be capped
 //! too; a bind past either cap is refused with a [`WsBindRefused`] naming it.
+//! A client's place in those counts is held by its [`WsClientReceiver`], so a
+//! client the manager dropped still counts until its connection's handler ends.
 
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -91,8 +95,12 @@ impl Drop for QueuedPayload {
     }
 }
 
-/// A bound client's place in its tenant's and the process's client counts,
-/// given back when the client leaves the manager.
+/// A bound client's place in its tenant's and the process's client counts.
+/// It travels with the client's [`WsClientReceiver`], so it is given back
+/// when the connection's handler lets go of the receiver, not when the
+/// manager stops listing the client: a client dropped for not reading still
+/// holds its connection, and the frame being written to it, until its
+/// handler ends.
 struct ClientSlot {
     clients: Arc<AtomicUsize>,
     tenant: Arc<TenantUsage>,
@@ -107,6 +115,32 @@ impl Drop for ClientSlot {
 
 /// Sender half given to a connected WebSocket client.
 pub type WsClientSender = mpsc::Sender<WsPayload>;
+
+/// Receiver half given to the handler of a bound WebSocket connection.
+///
+/// It is the client's queue of notifications and also its place in the
+/// bound-client counts of its tenant and of the process: the place is given
+/// back when this is dropped. The handler keeps it until the connection is
+/// done, so a client the manager has dropped still counts while its
+/// connection is open.
+pub struct WsClientReceiver {
+    receiver: mpsc::Receiver<WsPayload>,
+    _slot: ClientSlot,
+}
+
+impl Deref for WsClientReceiver {
+    type Target = mpsc::Receiver<WsPayload>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.receiver
+    }
+}
+
+impl DerefMut for WsClientReceiver {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.receiver
+    }
+}
 
 /// Notifications waiting in a client's queue.
 fn backlog(sender: &WsClientSender) -> usize {
@@ -205,7 +239,6 @@ struct BoundClient {
     /// When the credential that authorized the bind expires, if it has an
     /// expiry. Nothing is delivered to the client from then on.
     deadline: Option<DateTime<Utc>>,
-    _slot: ClientSlot,
 }
 
 impl BoundClient {
@@ -289,8 +322,9 @@ impl WebSocketManager {
             .map_or(0, |usage| usage.queued_bytes.load(Ordering::Acquire))
     }
 
-    /// Clients bound in every tenant and subscription, including any whose
-    /// connection closed and that have not been pruned yet.
+    /// Bound connections in every tenant and subscription whose handler
+    /// still holds its [`WsClientReceiver`]. A client the manager dropped
+    /// counts until its handler ends.
     pub fn bound_clients(&self) -> usize {
         self.bound_clients.load(Ordering::Acquire)
     }
@@ -375,16 +409,6 @@ impl WebSocketManager {
         dropped
     }
 
-    /// Forgets the clients whose connection has closed or whose deadline has
-    /// passed, giving back their places in the client counts.
-    fn prune_closed_clients(&self) {
-        let now = Utc::now();
-        self.clients.retain(|_, clients| {
-            clients.retain(|client| !client.sender.is_closed() && !client.is_past_deadline(now));
-            !clients.is_empty()
-        });
-    }
-
     /// Takes a place in the tenant's and the process's client counts.
     fn take_client_slot(&self, tenant_id: &str) -> Result<ClientSlot, WsBindRefused> {
         let tenant = self.tenant(tenant_id);
@@ -424,7 +448,7 @@ impl WebSocketManager {
         &self,
         tenant_id: &str,
         subscription_id: &str,
-    ) -> Result<(String, mpsc::Receiver<WsPayload>), WsBindRefused> {
+    ) -> Result<(String, WsClientReceiver), WsBindRefused> {
         self.register_client_until(tenant_id, subscription_id, None)
     }
 
@@ -443,7 +467,7 @@ impl WebSocketManager {
         tenant_id: &str,
         subscription_id: &str,
         deadline: Option<DateTime<Utc>>,
-    ) -> Result<(String, mpsc::Receiver<WsPayload>), WsBindRefused> {
+    ) -> Result<(String, WsClientReceiver), WsBindRefused> {
         let now = Utc::now();
         if deadline.is_some_and(|deadline| deadline <= now) {
             return Err(refuse_bind(
@@ -452,11 +476,7 @@ impl WebSocketManager {
                 WsBindRefused::CredentialExpired,
             ));
         }
-        let slot = self.take_client_slot(tenant_id).or_else(|_| {
-            self.prune_closed_clients();
-            self.take_client_slot(tenant_id)
-        });
-        let slot = match slot {
+        let slot = match self.take_client_slot(tenant_id) {
             Ok(slot) => slot,
             Err(refused) => return Err(refuse_bind(tenant_id, subscription_id, refused)),
         };
@@ -478,7 +498,6 @@ impl WebSocketManager {
         entry.push(BoundClient {
             id: client_id.clone(),
             sender: tx,
-            _slot: slot,
             deadline,
         });
         drop(entry);
@@ -490,7 +509,13 @@ impl WebSocketManager {
             "WebSocket client registered"
         );
 
-        Ok((client_id, rx))
+        Ok((
+            client_id,
+            WsClientReceiver {
+                receiver: rx,
+                _slot: slot,
+            },
+        ))
     }
 
     /// Removes a specific client by ID (called on disconnect).
@@ -1106,15 +1131,14 @@ mod tests {
             .register_client("t1", "sub-3")
             .expect("a closed connection frees its place");
         assert_eq!(mgr.tenant_bound_clients("t1"), 2);
-        assert_eq!(mgr.client_count("t1", "sub-1"), 0);
     }
 
     /// The process binds at most its client limit across all tenants, and a
-    /// removed client frees its place (#3444).
+    /// connection that ended frees its place (#3444).
     #[test]
     fn a_bind_past_the_process_client_limit_is_refused() {
         let mgr = WebSocketManager::new().with_max_clients(Some(2));
-        let (a, _rx_a) = mgr.register_client("t1", "sub-1").unwrap();
+        let (a, rx_a) = mgr.register_client("t1", "sub-1").unwrap();
         let (_b, _rx_b) = mgr.register_client("t2", "sub-1").unwrap();
 
         let refused = mgr.register_client("t3", "sub-1").err();
@@ -1135,17 +1159,57 @@ mod tests {
         );
 
         mgr.remove_client("t1", "sub-1", &a);
+        assert_eq!(
+            mgr.bound_clients(),
+            2,
+            "a removed client counts while its handler holds the receiver"
+        );
+        drop(rx_a);
         assert_eq!(mgr.bound_clients(), 1);
         let (_c, _rx_c) = mgr
             .register_client("t3", "sub-1")
-            .expect("a removed client frees its place");
+            .expect("a connection that ended frees its place");
         assert_eq!(mgr.bound_clients(), 2);
     }
 
-    /// With nothing configured a tenant may use the whole byte budget and
-    /// bind any number of clients, as before the shares and limits (#3444).
+    /// A client the manager dropped for not reading keeps its place in the
+    /// client counts while its handler still holds the receiver: the
+    /// connection, and the frame being written to it, are still there. A
+    /// tenant cannot go past its limit by having its clients dropped and
+    /// binding again (#3444).
     #[test]
-    fn the_defaults_give_one_tenant_the_whole_budget_and_no_client_limit() {
+    fn a_dropped_client_counts_until_its_handler_lets_go_of_the_receiver() {
+        let mgr = WebSocketManager::new().with_max_clients_per_tenant(Some(1));
+        let notification = json!({"resourceType": "Bundle"});
+        let (_stalled, stalled_rx) = mgr.register_client("t1", "sub-1").unwrap();
+        for _ in 0..=CLIENT_QUEUE_CAPACITY {
+            mgr.send_to_subscription("t1", "sub-1", &notification);
+        }
+        assert_eq!(
+            mgr.client_count("t1", "sub-1"),
+            0,
+            "dropped for a full queue"
+        );
+        assert!(stalled_rx.is_closed());
+        assert_eq!(mgr.tenant_bound_clients("t1"), 1);
+        assert_eq!(
+            mgr.register_client("t1", "sub-2").err(),
+            Some(WsBindRefused::Tenant { limit: 1 }),
+            "the dropped client's connection is still open"
+        );
+
+        drop(stalled_rx);
+        assert_eq!(mgr.tenant_bound_clients("t1"), 0);
+        assert_eq!(mgr.bound_clients(), 0);
+        mgr.register_client("t1", "sub-2")
+            .expect("the handler ended, so its place is free");
+    }
+
+    /// A manager built without a share gives a tenant the whole byte budget
+    /// and binds any number of clients; the engine always sets the share
+    /// from `SubscriptionConfig`, whose default is half the budget (#3444).
+    #[test]
+    fn a_manager_without_a_share_gives_one_tenant_the_whole_budget_and_no_client_limit() {
         assert_eq!(
             WebSocketManager::new().tenant_byte_limit(),
             DEFAULT_MAX_QUEUED_BYTES
@@ -1177,7 +1241,6 @@ mod tests {
         assert_eq!(mgr.tenant_bound_clients("t1"), held.len());
 
         drop(held);
-        mgr.prune_closed_clients();
         assert_eq!(mgr.bound_clients(), 0);
         assert_eq!(mgr.tenant_bound_clients("t1"), 0);
     }
