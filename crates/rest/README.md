@@ -400,6 +400,16 @@ Bulk export is available on the `sqlite`, `postgres`, `sqlite-elasticsearch`, an
 A runnable multi-instance stack (HFS + PostgreSQL + MinIO + Keycloak) is provided
 as a compose example in [`docker/bulk-export/`](../../docker/bulk-export/README.md).
 
+On a MongoDB or S3 primary, export job state is not in the primary: it is in a
+SQLite file local to each HFS instance (`bulk_export.db` in
+`HFS_BULK_EXPORT_OUTPUT_DIR`, else in `HFS_DATA_DIR`, else in `./data/exports`).
+With more than one instance, an export job exists only on the instance that
+accepted the kick-off: a status poll or cancel that reaches another instance
+answers `404`, and a tenant purge removes the tenant's export jobs only on the
+instance that handles it (#3179). Run a single instance on these primaries, or
+use a PostgreSQL primary, where export job state is shared. With bulk export
+enabled, the server logs a warning about this at startup.
+
 Under a `patient/` scope (#1618) only `Patient/$export` is available, pinned to
 the token's launch patient: a `patient` parameter naming anyone else is `403`,
 as are system-level `/$export`, `Group/{id}/$export` and a `_type` outside the
