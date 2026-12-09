@@ -80,6 +80,10 @@ fn parse_exponent(text: &str) -> i32 {
 /// Returns the half-open implicit-precision range `[lo, hi)` for `value`, whose
 /// textual form is `num_str` (used to derive the precision).
 ///
+/// The range always contains `value`: when the precision is finer than the
+/// spacing of `f64` at `value` (`63.502931800000006`), `value + half` rounds
+/// back to `value`, and `hi` becomes the next `f64` up instead.
+///
 /// Neither bound is ever NaN: a NaN `value` yields the empty range `[∞, ∞)`,
 /// since nothing equals it.
 pub fn implicit_range(value: f64, num_str: &str) -> (f64, f64) {
@@ -87,7 +91,8 @@ pub fn implicit_range(value: f64, num_str: &str) -> (f64, f64) {
         return (f64::INFINITY, f64::INFINITY);
     }
     let half = implicit_precision(num_str) / 2.0;
-    (value - half, value + half)
+    let hi = value + half;
+    (value - half, if hi > value { hi } else { value.next_up() })
 }
 
 /// Returns the closed `ap` range `[v − m, v + m]` for `value`, whose textual
@@ -194,10 +199,31 @@ pub fn quantity_interval_predicate(
     value: f64,
     num_str: &str,
 ) -> QuantityIntervalPredicate {
+    mapped_quantity_interval_predicate(prefix, value, num_str, Some)
+        .expect("the identity mapping never fails")
+}
+
+/// [`quantity_interval_predicate`] with every bound passed through `map`, the
+/// UCUM conversion to the canonical unit. `None` when a bound does not map.
+///
+/// The `eq`/`ne` range `[s, e)` stays non-empty after mapping: an offset unit
+/// (`Cel` → `K` adds 273.15) can round `s` and `e` to the same value, and then
+/// `e` is the next `f64` above `s`.
+pub fn mapped_quantity_interval_predicate(
+    prefix: SearchPrefix,
+    value: f64,
+    num_str: &str,
+    map: impl Fn(f64) -> Option<f64>,
+) -> Option<QuantityIntervalPredicate> {
     use QuantityBound::{High, Low};
+    let range = || -> Option<(f64, f64)> {
+        let (s, e) = implicit_range(value, num_str);
+        let (s, e) = (map(s)?, map(e)?);
+        Some((s, if e > s { e } else { s.next_up() }))
+    };
     let any_of = match prefix {
         SearchPrefix::Eq => {
-            let (s, e) = implicit_range(value, num_str);
+            let (s, e) = range()?;
             // `s <= L` and `H < e` are the whole condition. `L < e` and
             // `H >= s` follow from them on every stored interval (`L <= H`),
             // so they never change the result; they give the low column a
@@ -212,17 +238,18 @@ pub fn quantity_interval_predicate(
             ]]
         }
         SearchPrefix::Ne => {
-            let (s, e) = implicit_range(value, num_str);
+            let (s, e) = range()?;
             vec![vec![Low(Cmp::Lt, s)], vec![High(Cmp::Ge, e)]]
         }
-        SearchPrefix::Gt => vec![vec![High(Cmp::Gt, value)]],
-        SearchPrefix::Ge => vec![vec![High(Cmp::Ge, value)]],
-        SearchPrefix::Lt => vec![vec![Low(Cmp::Lt, value)]],
-        SearchPrefix::Le => vec![vec![Low(Cmp::Le, value)]],
-        SearchPrefix::Sa => vec![vec![Low(Cmp::Gt, value)]],
-        SearchPrefix::Eb => vec![vec![High(Cmp::Lt, value)]],
+        SearchPrefix::Gt => vec![vec![High(Cmp::Gt, map(value)?)]],
+        SearchPrefix::Ge => vec![vec![High(Cmp::Ge, map(value)?)]],
+        SearchPrefix::Lt => vec![vec![Low(Cmp::Lt, map(value)?)]],
+        SearchPrefix::Le => vec![vec![Low(Cmp::Le, map(value)?)]],
+        SearchPrefix::Sa => vec![vec![Low(Cmp::Gt, map(value)?)]],
+        SearchPrefix::Eb => vec![vec![High(Cmp::Lt, map(value)?)]],
         SearchPrefix::Ap => {
             let (lo, hi) = approx_range(value, num_str);
+            let (lo, hi) = (map(lo)?, map(hi)?);
             vec![
                 vec![Low(Cmp::Ge, lo), Low(Cmp::Le, hi)],
                 vec![
@@ -233,7 +260,7 @@ pub fn quantity_interval_predicate(
             ]
         }
     };
-    QuantityIntervalPredicate { any_of }
+    Some(QuantityIntervalPredicate { any_of })
 }
 
 /// Maps both bounds of a stored interval through `canonicalize` (UCUM
@@ -394,6 +421,63 @@ mod tests {
                 "implicit_range({text:?}) = [{got_lo}, {got_hi}), expected [{lo}, {hi})"
             );
         }
+    }
+
+    /// More digits than an `f64` resolves at the value: the range still holds
+    /// the value itself, so `eq` finds it and `ne` excludes it.
+    #[test]
+    fn precision_finer_than_f64_keeps_the_value_in_range() {
+        for text in [
+            "63.502931800000006",
+            "0.30000000000000004",
+            "123456789012345678",
+            "-63.502931800000006",
+        ] {
+            let v: f64 = text.parse().unwrap();
+            let (lo, hi) = implicit_range(v, text);
+            assert!(lo <= v && v < hi, "implicit_range({text:?}) = [{lo}, {hi})");
+            assert_eq!(hi, v.next_up(), "{text}");
+            let eq = quantity_interval_predicate(SearchPrefix::Eq, v, text);
+            let ne = quantity_interval_predicate(SearchPrefix::Ne, v, text);
+            assert!(eq.matches(v, v), "eq {text}");
+            assert!(!ne.matches(v, v), "ne {text}");
+            assert!(!eq.matches(v.next_up(), v.next_up()), "eq {text} next");
+            assert!(ne.matches(v.next_up(), v.next_up()), "ne {text} next");
+        }
+    }
+
+    /// An offset conversion (`Cel` → `K`, + 273.15) can round both ends of
+    /// the range to one value; the mapped `eq` still holds the mapped value
+    /// and `ne` still excludes it.
+    #[test]
+    fn mapped_range_stays_non_empty_after_an_offset_conversion() {
+        let kelvin = |c: f64| Some(c + 273.15);
+        let text = "0.30000000000000004";
+        let v: f64 = text.parse().unwrap();
+        let k = kelvin(v).unwrap();
+        let (s, e) = implicit_range(v, text);
+        assert_eq!(
+            kelvin(s),
+            kelvin(e),
+            "the conversion collapses the raw range"
+        );
+        let eq = mapped_quantity_interval_predicate(SearchPrefix::Eq, v, text, kelvin).unwrap();
+        let ne = mapped_quantity_interval_predicate(SearchPrefix::Ne, v, text, kelvin).unwrap();
+        assert!(eq.matches(k, k));
+        assert!(!ne.matches(k, k));
+        assert!(ne.matches(k.next_up(), k.next_up()));
+        // Every prefix maps its bounds like the unmapped predicate.
+        for prefix in [
+            SearchPrefix::Gt,
+            SearchPrefix::Le,
+            SearchPrefix::Ap,
+            SearchPrefix::Eq,
+        ] {
+            let plain = quantity_interval_predicate(prefix, 60.0, "60");
+            let same = mapped_quantity_interval_predicate(prefix, 60.0, "60", Some).unwrap();
+            assert_eq!(plain, same, "{prefix:?}");
+        }
+        assert!(mapped_quantity_interval_predicate(SearchPrefix::Eq, v, text, |_| None).is_none());
     }
 
     /// Out-of-range and malformed text is rejected before it gets here, but

@@ -116,7 +116,7 @@ fn interval_condition(
     number: &FhirNumberValue,
     map: impl Fn(f64) -> Option<f64>,
 ) -> Option<Value> {
-    let predicate = number.interval_predicate(prefix);
+    let predicate = number.mapped_interval_predicate(prefix, map)?;
     let mut groups = Vec::with_capacity(predicate.any_of.len());
     let split = predicate
         .any_of
@@ -131,22 +131,21 @@ fn interval_condition(
         for bound in group {
             clauses.push(match *bound {
                 QuantityBound::Low(cmp, v) if split && !in_range_only_group => {
-                    value_range.insert(cmp_op(cmp).to_string(), json!(map(v)?));
+                    value_range.insert(cmp_op(cmp).to_string(), json!(v));
                     continue;
                 }
-                QuantityBound::Low(cmp, v) => range_on(low_field, cmp, map(v)?),
+                QuantityBound::Low(cmp, v) => range_on(low_field, cmp, v),
                 QuantityBound::High(cmp, v) if in_range_only_group => {
-                    range_on(range_high_field, cmp, map(v)?)
+                    range_on(range_high_field, cmp, v)
                 }
                 QuantityBound::RangeOnly => json!({ "exists": { "field": range_high_field } }),
                 QuantityBound::High(cmp, v) => {
-                    let bound = map(v)?;
                     json!({
                         "bool": {
                             "should": [
-                                range_on(high_field, cmp, bound),
+                                range_on(high_field, cmp, v),
                                 { "bool": {
-                                    "must": [ range_on(low_field, cmp, bound) ],
+                                    "must": [ range_on(low_field, cmp, v) ],
                                     "must_not": [ { "exists": { "field": high_field } } ]
                                 } }
                             ],
