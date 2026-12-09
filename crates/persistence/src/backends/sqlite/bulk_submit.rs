@@ -36,6 +36,7 @@ use crate::error::{
 use crate::tenant::{TenantContext, TenantId, TenantPermissions};
 
 use super::SqliteBackend;
+use super::backend::OnDrop;
 use super::storage::PreparedIndex;
 
 /// One ingested entry: its receipt, the rollback record its write warrants,
@@ -208,16 +209,17 @@ async fn retry_bookkeeping_on_busy<T>(
 /// heartbeat landed only after its lease had expired and a sibling worker had
 /// reclaimed the manifest, and the whole corpus was walked a second time.
 ///
-/// Here each attempt goes through [`SqliteBackend::run_blocking`], so the
-/// future stays pending while the statement waits, the caller's timeout works,
-/// and the runtime thread keeps serving the other tasks. The retry policy is
+/// Here each attempt goes through
+/// [`SqliteBackend::run_blocking_to_completion`], so the future stays pending
+/// while the statement waits, the caller's timeout works, and the runtime
+/// thread keeps serving the other tasks. The retry policy is
 /// the synchronous helper's: an elapsed-time budget, only busy/locked retried,
 /// the first attempt always issued. `attempt` builds a fresh `'static` closure
 /// for each try.
 ///
 /// Dropping the returned future does not cancel an attempt already running on
-/// its blocking thread (see `run_blocking`); it completes or fails busy on its
-/// own. Every write routed here is fenced by the lease, and each issued
+/// its blocking thread (see `run_blocking_to_completion`); it completes or
+/// fails busy on its own. Every write routed here is fenced by the lease, and each issued
 /// statement applies at most once, so a straggler cannot corrupt a manifest
 /// another worker now owns.
 ///
@@ -226,6 +228,35 @@ async fn retry_bookkeeping_on_busy<T>(
 /// at once with `SQLITE_LOCKED`, which `busy_timeout` never retries.
 pub(super) async fn retry_bookkeeping_on_busy_async<T, F>(
     backend: &SqliteBackend,
+    what: &str,
+    budget: StdDuration,
+    attempt: impl FnMut() -> F,
+) -> StorageResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+{
+    retry_on_busy_async(backend, OnDrop::Finish, what, budget, attempt).await
+}
+
+/// [`retry_bookkeeping_on_busy_async`] for attempts that only read: dropping
+/// the returned future interrupts the attempt in progress.
+pub(super) async fn retry_bookkeeping_read_on_busy_async<T, F>(
+    backend: &SqliteBackend,
+    what: &str,
+    budget: StdDuration,
+    attempt: impl FnMut() -> F,
+) -> StorageResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+{
+    retry_on_busy_async(backend, OnDrop::Interrupt, what, budget, attempt).await
+}
+
+async fn retry_on_busy_async<T, F>(
+    backend: &SqliteBackend,
+    on_drop: OnDrop,
     what: &str,
     budget: StdDuration,
     mut attempt: impl FnMut() -> F,
@@ -238,7 +269,7 @@ where
     let mut backoff = StdDuration::from_millis(50);
     let mut attempt_no = 1u32;
     loop {
-        match backend.run_blocking(attempt()).await {
+        match backend.run_blocking_with(on_drop, attempt()).await {
             Err(StorageError::Backend(BackendError::Unavailable { message, .. }))
                 if started.elapsed() + backoff < budget =>
             {
@@ -3025,7 +3056,7 @@ impl SubmitWorkerStorage for SqliteBackend {
             return;
         }
         let outcome = self
-            .run_blocking(|conn| {
+            .run_blocking_to_completion(|conn| {
                 checkpoint_wal(conn).map_err(|e| internal_error(format!("WAL checkpoint: {e}")))
             })
             .await;

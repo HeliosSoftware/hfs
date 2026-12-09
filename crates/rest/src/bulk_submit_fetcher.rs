@@ -487,10 +487,10 @@ impl HttpSubmitInputFetcher {
     }
 
     /// Refuses a URL outside the trusted providers, a literal private
-    /// address or, with a proxy set, a name that resolves only to private
-    /// addresses, before any request is sent. The first two refusals say why:
+    /// address or, with a proxy set, a name that resolves to any private
+    /// address, before any request is sent. The first two refusals say why:
     /// the submitter wrote the address or the origin. The last reads like any
-    /// other failed fetch, and which name resolved inward goes to the log at
+    /// other failed fetch, and which name was refused goes to the log at
     /// `warn` (#3649).
     async fn check_source(&self, url: &str) -> StorageResult<()> {
         let shown = redact_url(url);
@@ -501,7 +501,7 @@ impl HttpSubmitInputFetcher {
             None => Ok(()),
             Some(reason) => Err(self.failure(
                 &shown,
-                format!("{shown} {reason} (its host name resolves only to such addresses)"),
+                format!("{shown} {reason} (its host name resolves to such an address)"),
             )),
         }
     }

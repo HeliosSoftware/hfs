@@ -19,6 +19,9 @@ pub(crate) mod closure;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod hierarchy;
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod request_scope;
+
 pub(crate) mod resource_identity;
 
 #[cfg(feature = "sqlite")]
