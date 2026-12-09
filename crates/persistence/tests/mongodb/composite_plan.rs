@@ -413,7 +413,7 @@ pub(super) fn command_of(operation: &Document) -> &Document {
 }
 
 /// The pair-check reads: `search_index` finds that project `composite_group`.
-fn pair_checks(operations: &[Document]) -> Vec<&Document> {
+pub(super) fn pair_checks(operations: &[Document]) -> Vec<&Document> {
     operations
         .iter()
         .filter(|operation| {
