@@ -627,11 +627,35 @@ pub trait ReindexTarget: Send + Sync {
     /// Whether [`Self::write_search_entries_page`] replaces *all* of a
     /// resource's existing entries (including its contained entries). A
     /// `clearExisting` run no longer empties the index first (#2278), so for a
-    /// writer that answers `false` the driver deletes the page's entries before
-    /// writing it. Elasticsearch answers `false`: it upserts documents by `_id`
-    /// and would keep the document of a dropped `contained[]` entry.
+    /// writer that answers `false` the driver calls
+    /// [`Self::clear_stale_entries_for_live_resources`] before writing the page.
+    /// Elasticsearch answers `false`: it upserts documents by `_id` and would
+    /// keep the document of a dropped `contained[]` entry.
     fn page_write_replaces_all_entries(&self) -> bool {
         true
+    }
+
+    /// Removes stale entries belonging to live `resources` that
+    /// [`Self::write_search_entries_page`] would leave behind during a
+    /// `clearExisting` run (such as dropped `contained[]` documents), without
+    /// deleting the resources' own live documents when the page write upserts
+    /// them in place.
+    ///
+    /// The default delegates to [`Self::delete_search_entries_for_resources`]
+    /// when [`Self::page_write_replaces_all_entries`] is `false` and is a no-op
+    /// otherwise.
+    async fn clear_stale_entries_for_live_resources(
+        &self,
+        tenant: &TenantContext,
+        resource_type: &str,
+        resources: &[StoredResource],
+    ) -> StorageResult<u64> {
+        if self.page_write_replaces_all_entries() || resources.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = resources.iter().map(|r| r.id().to_string()).collect();
+        self.delete_search_entries_for_resources(tenant, resource_type, &ids)
+            .await
     }
 
     /// Enters bulk index rebuild mode for a run that asked for it
@@ -3355,26 +3379,44 @@ fn ids_missing_from(requested: &[String], found: &[StoredResource]) -> Vec<Strin
         .collect()
 }
 
-/// Deletes `ids` from the index of every writer in `writers` (all of them, or
-/// only those whose page write does not replace a resource's entries when
-/// `only_non_replacing`), returning how many entries went.
+/// Deletes `ids` (resources gone from the source) from the index of every
+/// writer in `writers`, returning how many entries went.
 async fn delete_ids_from_writers(
     writers: &[Arc<dyn ReindexTarget>],
     tenant: &TenantContext,
     resource_type: &str,
     ids: &[String],
-    only_non_replacing: bool,
 ) -> StorageResult<u64> {
     let mut removed = 0;
     if ids.is_empty() {
         return Ok(removed);
     }
     for writer in writers {
-        if only_non_replacing && writer.page_write_replaces_all_entries() {
+        removed += writer
+            .delete_search_entries_for_resources(tenant, resource_type, ids)
+            .await?;
+    }
+    Ok(removed)
+}
+
+/// Removes stale entries of live `resources` from writers whose page write does
+/// not replace all entries (e.g. Elasticsearch's dropped `contained[]` docs).
+async fn clear_stale_entries_from_writers(
+    writers: &[Arc<dyn ReindexTarget>],
+    tenant: &TenantContext,
+    resource_type: &str,
+    resources: &[StoredResource],
+) -> StorageResult<u64> {
+    let mut removed = 0;
+    if resources.is_empty() {
+        return Ok(removed);
+    }
+    for writer in writers {
+        if writer.page_write_replaces_all_entries() {
             continue;
         }
         removed += writer
-            .delete_search_entries_for_resources(tenant, resource_type, ids)
+            .clear_stale_entries_for_live_resources(tenant, resource_type, resources)
             .await?;
     }
     Ok(removed)
@@ -4189,10 +4231,13 @@ async fn run_page_stream(
         // (Elasticsearch's dropped `contained[]` documents) loses them
         // here, a page at a time, now that nothing cleared up front.
         if shared.clear_existing {
-            let ids: Vec<String> = page.resources.iter().map(|r| r.id().to_string()).collect();
-            if let Err(e) =
-                delete_ids_from_writers(&shared.writers, &shared.tenant, &resource_type, &ids, true)
-                    .await
+            if let Err(e) = clear_stale_entries_from_writers(
+                &shared.writers,
+                &shared.tenant,
+                &resource_type,
+                &page.resources,
+            )
+            .await
             {
                 return Err(RunExit::Failed(format!(
                     "Failed to clear search index entries: {e}"
@@ -4292,17 +4337,15 @@ async fn run_named_batches(
             // the entries of the ids it is about to rewrite.
             let gone = ids_missing_from(batch, &resources);
             let cleared = async {
-                delete_ids_from_writers(
+                delete_ids_from_writers(&shared.writers, &shared.tenant, resource_type, &gone)
+                    .await?;
+                clear_stale_entries_from_writers(
                     &shared.writers,
                     &shared.tenant,
                     resource_type,
-                    &gone,
-                    false,
+                    &resources,
                 )
-                .await?;
-                let live: Vec<String> = resources.iter().map(|r| r.id().to_string()).collect();
-                delete_ids_from_writers(&shared.writers, &shared.tenant, resource_type, &live, true)
-                    .await
+                .await
             }
             .await;
             if let Err(e) = cleared {
