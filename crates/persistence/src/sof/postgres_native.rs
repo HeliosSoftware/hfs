@@ -4,8 +4,10 @@
 //! `READ ONLY` transaction with `statement_timeout` set to the query's time
 //! limit, the layer below the SQL check of `helios_sof::sqlquery::native`:
 //! whatever the statement contains, PostgreSQL refuses a write and stops it
-//! at the limit. JIT compilation is disabled for the statement's transaction
-//! (`apply_jit_guard`): composed JSONB/view queries cross PostgreSQL's JIT
+//! at the limit. JIT thresholds are raised to `50_000_000` for the statement's
+//! transaction (`apply_jit_guard`): normal composed JSONB/view queries (cost
+//! ~10k–2M) avoid LLVM compilation overhead while genuinely massive
+//! nested-loop plans (cost >= 50M) still receive optimized+inlined JIT.
 //! cost thresholds on every supported version without benefitting from LLVM
 //! compilation of non-inlinable JSONB or regex expressions.
 //!
@@ -387,18 +389,35 @@ pub(crate) async fn explain_sql_query(
     result.map_err(|e| query_error(&e, secs))
 }
 
-/// Transaction-scoped JIT guard for composed SQL Query runs on all PostgreSQL
-/// versions.
-const JIT_GUARD: &str = "SET LOCAL jit = off";
-
-/// Disables JIT compilation for the statement's read-only transaction.
+/// Transaction-scoped JIT cost threshold for composed SQL Query runs on all
+/// PostgreSQL versions.
 ///
-/// Composed SQL Queries over JSONB views accumulate high estimated costs even
-/// with the narrow-projection barrier, crossing PostgreSQL's JIT thresholds on
-/// every supported major version (including PostgreSQL 18+). LLVM compilation
-/// of non-inlinable JSONB extraction and regex predicates adds 60–625 ms of
-/// latency without speeding up execution. `SET LOCAL` scopes the change to
-/// this transaction so pooled connections keep their own settings.
+/// Setting all three thresholds to `50_000_000`:
+/// - keeps normal composed JSONB/view queries (typical root cost 10k–2M, even
+///   on multi-million-row corpora) completely off JIT (0 ms LLVM compile);
+/// - lets genuinely massive CPU-bound nested-loop plans (cost >= 50M, e.g.
+///   correlated `EXISTS` over materialized CTEs at ~300M cost) keep full
+///   optimized+inlined LLVM JIT (~20% faster than interpreted execution);
+/// - avoids the unoptimized `O0` JIT cliff (where `jit_above_cost` triggers
+///   without `jit_inline_above_cost` / `jit_optimize_above_cost`, which
+///   measured ~30% slower than the interpreter on PostgreSQL 18.3).
+const JIT_GUARD: &str = "SET LOCAL jit_above_cost = 50000000; \
+                         SET LOCAL jit_inline_above_cost = 50000000; \
+                         SET LOCAL jit_optimize_above_cost = 50000000";
+
+/// Raises PostgreSQL's JIT cost thresholds for the statement's read-only
+/// transaction.
+///
+/// Composed SQL Queries over JSONB views accumulate estimated costs in the
+/// hundreds of thousands to low millions even with the narrow-projection
+/// barrier, crossing PostgreSQL's default 100k/500k JIT thresholds on every
+/// supported major version (including PostgreSQL 18+). LLVM compilation of
+/// non-inlinable JSONB extraction and regex predicates adds 60–625 ms of
+/// latency without speeding up execution, whereas raising the three thresholds
+/// together to 50M eliminates compile overhead on normal queries while
+/// preserving optimized JIT on truly massive nested-loop plans. `SET LOCAL`
+/// scopes the change to this transaction so pooled connections keep their own
+/// settings.
 ///
 /// `enable_nestloop` is intentionally left at PostgreSQL's default (`on`):
 /// the `generate_series(1, 1)` narrow-projection barrier in `native_query`

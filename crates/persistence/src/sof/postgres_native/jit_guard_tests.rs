@@ -1,7 +1,8 @@
-//! Transaction-scoped JIT and peek settings against real PostgreSQL:
-//! `jit = off` holds across PostgreSQL 16 and 18 and ends with the statement's
-//! transaction, `enable_nestloop` stays `on`, and peek statements keep
-//! `max_parallel_workers_per_gather = 0`.
+//! Transaction-scoped JIT threshold and peek settings against real PostgreSQL:
+//! `jit_above_cost`, `jit_inline_above_cost`, and `jit_optimize_above_cost` are
+//! raised to `50_000_000` across PostgreSQL 16 and 18 and end with the
+//! statement's transaction, `jit` and `enable_nestloop` stay `on`, and peek
+//! statements keep `max_parallel_workers_per_gather = 0`.
 
 use super::*;
 use testcontainers::ImageExt;
@@ -44,8 +45,9 @@ async fn show(client: &tokio_postgres::Client, setting: &str) -> String {
         .get(0)
 }
 
-/// `enable_nestloop`, `jit`, and `max_parallel_workers_per_gather` as the
-/// statement sees them, through `execute`.
+/// `enable_nestloop`, `jit`, `jit_*_above_cost`, and
+/// `max_parallel_workers_per_gather` as the statement sees them, through
+/// `execute`.
 async fn settings_seen_by_the_statement(
     client: &mut tokio_postgres::Client,
     with_deadline: bool,
@@ -64,6 +66,9 @@ async fn settings_seen_by_the_statement(
         &tx,
         "SELECT current_setting('enable_nestloop') AS nestloop, \
          current_setting('jit') AS jit, \
+         current_setting('jit_above_cost')::double precision::bigint::text AS jit_above, \
+         current_setting('jit_inline_above_cost')::double precision::bigint::text AS jit_inline, \
+         current_setting('jit_optimize_above_cost')::double precision::bigint::text AS jit_optimize, \
          current_setting('max_parallel_workers_per_gather') AS parallel",
         Vec::new(),
         10,
@@ -91,13 +96,24 @@ async fn assert_jit_guard_behavior(tag: &str) {
     let (_container, mut client) = start_pg(tag).await;
     assert_eq!(show(&client, "enable_nestloop").await, "on");
     assert_eq!(show(&client, "jit").await, "on");
+    let default_jit_above = show(&client, "jit_above_cost").await;
+    let default_jit_inline = show(&client, "jit_inline_above_cost").await;
+    let default_jit_optimize = show(&client, "jit_optimize_above_cost").await;
     let default_parallel = show(&client, "max_parallel_workers_per_gather").await;
 
-    // Non-peek without explicit deadline: jit goes off, enable_nestloop and parallel workers stay at defaults.
+    // Non-peek without explicit deadline: JIT thresholds rise to 50M together;
+    // jit, enable_nestloop, and parallel workers stay at defaults.
     let seen = settings_seen_by_the_statement(&mut client, false, false).await;
     assert_eq!(
         seen,
-        vec![text("on"), text("off"), text(&default_parallel)],
+        vec![
+            text("on"),
+            text("on"),
+            text("50000000"),
+            text("50000000"),
+            text("50000000"),
+            text(&default_parallel),
+        ],
         "PG {tag}: non-peek settings"
     );
 
@@ -105,21 +121,44 @@ async fn assert_jit_guard_behavior(tag: &str) {
     let seen_deadline = settings_seen_by_the_statement(&mut client, true, false).await;
     assert_eq!(
         seen_deadline,
-        vec![text("on"), text("off"), text(&default_parallel)],
+        vec![
+            text("on"),
+            text("on"),
+            text("50000000"),
+            text("50000000"),
+            text("50000000"),
+            text(&default_parallel),
+        ],
         "PG {tag}: non-peek monotonic-deadline settings"
     );
 
-    // Peek: jit goes off, max_parallel_workers_per_gather goes to 0, enable_nestloop stays on.
+    // Peek: JIT thresholds rise to 50M, max_parallel_workers_per_gather goes to 0, enable_nestloop stays on.
     let seen_peek = settings_seen_by_the_statement(&mut client, true, true).await;
     assert_eq!(
         seen_peek,
-        vec![text("on"), text("off"), text("0")],
+        vec![
+            text("on"),
+            text("on"),
+            text("50000000"),
+            text("50000000"),
+            text("50000000"),
+            text("0"),
+        ],
         "PG {tag}: peek settings"
     );
 
     // The connection keeps its own settings after the transaction ends.
     assert_eq!(show(&client, "enable_nestloop").await, "on");
     assert_eq!(show(&client, "jit").await, "on");
+    assert_eq!(show(&client, "jit_above_cost").await, default_jit_above);
+    assert_eq!(
+        show(&client, "jit_inline_above_cost").await,
+        default_jit_inline
+    );
+    assert_eq!(
+        show(&client, "jit_optimize_above_cost").await,
+        default_jit_optimize
+    );
     assert_eq!(
         show(&client, "max_parallel_workers_per_gather").await,
         default_parallel
