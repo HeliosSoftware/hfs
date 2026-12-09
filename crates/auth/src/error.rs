@@ -58,6 +58,13 @@ pub enum AuthError {
         operation: String,
     },
 
+    /// The request carried a web-UI session cookie but came from another
+    /// origin, so the session was not allowed to authorize it.
+    #[error(
+        "Cross-origin request refused: the session cookie does not authorize a request from another origin"
+    )]
+    CrossOriginRefused,
+
     /// Failed to fetch JWKS from the endpoint.
     #[error("JWKS fetch error: {0}")]
     JwksFetchError(String),

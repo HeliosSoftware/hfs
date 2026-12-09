@@ -107,7 +107,7 @@ async fn a_shared_authorization_server_does_not_open_another_tenants_data_origin
         spawn_idp("/.well-known/smart-configuration", "/token").await;
     let data = other_origin().await;
     let provider = provider(
-        &[&idp, &data],
+        &[&format!("{idp}=>{data}")],
         &[format!("{idp}=tx|ty"), format!("{data}=ty")],
     );
     let discovery = vec![format!("{idp}/.well-known/smart-configuration")];
@@ -172,7 +172,7 @@ async fn a_cached_token_is_not_attached_to_an_unmapped_destination() {
     let (idp, _, token_hits) = spawn_idp("/.well-known/smart-configuration", "/token").await;
     let data = other_origin().await;
     let provider = provider(
-        &[&idp, &data],
+        &[&format!("{idp}=>{data}")],
         &[format!("{idp}=tx|ty"), format!("{data}=ty")],
     );
     let discovery = vec![format!("{idp}/.well-known/smart-configuration")];

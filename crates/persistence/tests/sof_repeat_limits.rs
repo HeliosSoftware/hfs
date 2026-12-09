@@ -1,9 +1,14 @@
-//! Limits of a `select.repeat` traversal on the SQLite in-DB runner (#3124).
+//! Limits of a `select.repeat` traversal on the SQLite in-DB runner (#3124),
+//! and of the iterations one row crosses (#3130).
 //!
 //! The in-process engine refuses a traversal that collects more than
 //! `MAX_REPEAT_NODES` nodes or goes `MAX_REPEAT_DEPTH` levels deep. The
 //! recursive CTE the SQLite runner compiles a `repeat` to applies the same
 //! limits while it produces rows, and gives the same refusal.
+//!
+//! Sibling `forEach` clauses compile to a cross product. A view whose rows
+//! cross more than `MAX_CROSSED_ITERATIONS` of them is refused when it is
+//! compiled, before any statement runs.
 
 #![cfg(all(feature = "sqlite", feature = "R4"))]
 
@@ -13,7 +18,7 @@ use helios_persistence::backends::sqlite::SqliteBackend;
 use helios_persistence::core::ResourceStorage;
 use helios_persistence::core::sof_runner::{SofError, ViewFilters};
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
-use helios_sof::MAX_REPEAT_NODES;
+use helios_sof::{MAX_CROSSED_ITERATIONS, MAX_REPEAT_NODES};
 use serde_json::{Value, json};
 
 fn tenant() -> TenantContext {
@@ -193,4 +198,86 @@ async fn a_self_returning_repeat_path_is_refused() {
             other => panic!("{path}: expected a refusal, got {other:?}"),
         }
     }
+}
+
+/// A Patient with `entries` elements in each of `name`, `telecom`, `address`
+/// and `identifier`.
+async fn store_patient(backend: &SqliteBackend, id: &str, entries: usize) {
+    fn list(entries: usize, entry: impl Fn(usize) -> Value) -> Value {
+        Value::Array((0..entries).map(entry).collect())
+    }
+    backend
+        .create(
+            &tenant(),
+            "Patient",
+            json!({
+                "resourceType": "Patient",
+                "id": id,
+                "name": list(entries, |index| json!({"family": format!("family-{index}")})),
+                "telecom": list(entries, |index| json!({"system": "phone", "value": format!("555-{index}")})),
+                "address": list(entries, |index| json!({"city": format!("city-{index}")})),
+                "identifier": list(entries, |index| json!({"value": format!("id-{index}")})),
+            }),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("seed Patient");
+}
+
+/// `iterations` sibling `forEach` clauses over the Patient's `name`,
+/// `telecom`, `address` and `identifier`, in turn.
+fn crossed(iterations: usize) -> Value {
+    let paths = [
+        ("name", "family"),
+        ("telecom", "value"),
+        ("address", "city"),
+        ("identifier", "value"),
+    ];
+    let select: Vec<Value> = (0..iterations)
+        .map(|index| {
+            let (each, column) = paths[index % paths.len()];
+            json!({
+                "forEach": each,
+                "column": [{"path": column, "name": format!("c{index}"), "type": "string"}],
+            })
+        })
+        .collect();
+    json!({
+        "resourceType": "ViewDefinition",
+        "resource": "Patient",
+        "status": "active",
+        "select": select,
+    })
+}
+
+/// One Patient with 60 entries in each crossed element: a view one sibling
+/// `forEach` past the limit would be 60^9 rows. It is refused when it is
+/// compiled, with a message that names the limit.
+#[tokio::test]
+async fn crossed_foreach_clauses_past_the_limit_are_refused_before_running() {
+    let backend = backend();
+    store_patient(&backend, "wide", 60).await;
+    match row_count(&backend, crossed(MAX_CROSSED_ITERATIONS + 1)).await {
+        Err(SofError::InvalidViewDefinition(message)) => assert!(
+            message.contains(&format!(
+                "crosses {} iterations, more than the limit of {MAX_CROSSED_ITERATIONS}",
+                MAX_CROSSED_ITERATIONS + 1
+            )),
+            "{message}"
+        ),
+        other => panic!("expected the crossed-iterations refusal, got {other:?}"),
+    }
+}
+
+/// At the limit the view runs and returns the whole cross product.
+#[tokio::test]
+async fn crossed_foreach_clauses_at_the_limit_return_the_cross_product() {
+    let backend = backend();
+    store_patient(&backend, "narrow", 2).await;
+    assert_eq!(
+        row_count(&backend, crossed(MAX_CROSSED_ITERATIONS))
+            .await
+            .unwrap(),
+        1 << MAX_CROSSED_ITERATIONS
+    );
 }

@@ -313,6 +313,19 @@ CREATE TABLE IF NOT EXISTS bootstrap_imports (
     languages     TEXT NOT NULL DEFAULT '',
     imported_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Resources a bootstrap file's last import left out because a REST resource
+-- held their canonical or id. The file is skipped while every one of them is
+-- still held, and imported again once one is free. `version` is '' when the
+-- source states none.
+CREATE TABLE IF NOT EXISTS bootstrap_refusals (
+    path          TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    source_id     TEXT NOT NULL,
+    url           TEXT NOT NULL,
+    version       TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (path, resource_type, source_id, url, version)
+);
 ";
 
 /// Apply the HTS schema to the given database connection.
