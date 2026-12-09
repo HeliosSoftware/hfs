@@ -5002,13 +5002,80 @@ async fn migrating_from_v12_creates_the_ledger_collection_and_index() {
 // The backlog and the post-commit step as numbers (#2034, #2036)
 // ---------------------------------------------------------------------------
 
-/// Plants a ledger document created `age` ago and due now, naming a resource
-/// that does not exist (a repair that takes it finds nothing marked and clears
-/// it).
-async fn plant_aged_chunk(db: &mongodb::Database, tenant_id: &str, bundle_id: &str, age: Duration) {
+/// Verifies that every ledger document in `db` was stamped near `now` (within
+/// +/- 60 s, proving the transaction populated `created_at` and `not_before`)
+/// and shifts both timestamps earlier by `by`.
+///
+/// Tests that assert a non-zero `oldest_pending` age and immediately follow
+/// with a `Duration::ZERO` repair pass use this instead of a short wall-clock
+/// sleep: if `CLOCK_REALTIME` steps backwards (for example during an NTP or VM
+/// time-sync adjustment), a 250 ms-old `not_before` lands in the future,
+/// clamping `oldest_pending` to `0ns` and causing `Duration::ZERO` repair to
+/// skip the document.
+async fn backdate_ledger_documents(db: &mongodb::Database, by: Duration) {
+    let ledger = db.collection::<Document>("search_index_pending");
+    let now_ms = mongodb::bson::DateTime::now().timestamp_millis();
+    let shift_ms = i64::try_from(by.as_millis()).expect("backdate fits in i64 ms");
+    let docs: Vec<Document> = ledger
+        .find(doc! {})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        !docs.is_empty(),
+        "expected at least one ledger document to backdate"
+    );
+    for doc in docs {
+        let id = doc.get("_id").expect("ledger document has _id").clone();
+        let created_ms = doc
+            .get_datetime("created_at")
+            .expect("ledger document has created_at")
+            .timestamp_millis();
+        let not_before_ms = doc
+            .get_datetime("not_before")
+            .expect("ledger document has not_before")
+            .timestamp_millis();
+        assert!(
+            (now_ms - created_ms).abs() < 60_000,
+            "created_at should be stamped near now: created_ms={created_ms} now_ms={now_ms}"
+        );
+        assert!(
+            (now_ms - not_before_ms).abs() < 60_000,
+            "not_before should be stamped near now: not_before_ms={not_before_ms} now_ms={now_ms}"
+        );
+        ledger
+            .update_one(
+                doc! { "_id": id },
+                doc! {
+                    "$set": {
+                        "created_at": mongodb::bson::DateTime::from_millis(created_ms - shift_ms),
+                        "not_before": mongodb::bson::DateTime::from_millis(not_before_ms - shift_ms),
+                    }
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// Plants a ledger document created `age` ago and due `not_before_ago` ago,
+/// naming a resource that does not exist (a repair that takes it finds nothing
+/// marked and clears it).
+async fn plant_aged_chunk(
+    db: &mongodb::Database,
+    tenant_id: &str,
+    bundle_id: &str,
+    age: Duration,
+    not_before_ago: Duration,
+) {
     let now = mongodb::bson::DateTime::now();
     let created = mongodb::bson::DateTime::from_millis(
         now.timestamp_millis() - i64::try_from(age.as_millis()).unwrap(),
+    );
+    let not_before = mongodb::bson::DateTime::from_millis(
+        now.timestamp_millis() - i64::try_from(not_before_ago.as_millis()).unwrap(),
     );
     db.collection::<Document>("search_index_pending")
         .insert_one(doc! {
@@ -5019,7 +5086,7 @@ async fn plant_aged_chunk(db: &mongodb::Database, tenant_id: &str, bundle_id: &s
             "chunks": 1_i32,
             "entries": 1_i64,
             "created_at": created,
-            "not_before": now,
+            "not_before": not_before,
             "attempts": 0_i32,
             "refs": ["Patient/planted-aged"],
         })
@@ -5079,7 +5146,8 @@ async fn a_repair_pass_reports_the_backlog_and_the_age_of_its_oldest_document() 
     };
     let resources = located(&result);
     assert_eq!(ledger_count(&backend).await, 1);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let db = raw_db(&backend).await;
+    backdate_ledger_documents(&db, Duration::from_secs(30)).await;
     let report = backend
         .repair_deferred_search_index(one_hour, 10)
         .await
@@ -5091,15 +5159,22 @@ async fn a_repair_pass_reports_the_backlog_and_the_age_of_its_oldest_document() 
     );
     let age = report.oldest_pending.expect("one document is owed");
     assert!(
-        age >= Duration::from_millis(200) && age < Duration::from_secs(60),
-        "a document left a moment ago: {age:?}"
+        age >= Duration::from_secs(10) && age < Duration::from_secs(120),
+        "a document aged by 30 s: {age:?}"
     );
 
     // An older document makes the oldest the planted one, by `created_at`:
-    // its `not_before` is now, so the order of the repair's own query (by
-    // `not_before`) would have put it last.
-    let db = raw_db(&backend).await;
-    plant_aged_chunk(&db, tenant_id, "backlog-old", one_hour).await;
+    // its `not_before` is 15 s ago (newer than the Bundle document's 30 s), so
+    // the order of the repair's own query (by `not_before`) still puts it last
+    // while leaving room for backward wall-clock adjustments.
+    plant_aged_chunk(
+        &db,
+        tenant_id,
+        "backlog-old",
+        one_hour,
+        Duration::from_secs(15),
+    )
+    .await;
     let report = backend
         .repair_deferred_search_index(one_hour, 10)
         .await
@@ -5111,7 +5186,7 @@ async fn a_repair_pass_reports_the_backlog_and_the_age_of_its_oldest_document() 
     );
     let age = report.oldest_pending.expect("two documents are owed");
     assert!(
-        age >= one_hour && age < one_hour + Duration::from_secs(60),
+        age >= one_hour - Duration::from_secs(15) && age < one_hour + Duration::from_secs(60),
         "the planted document is the oldest: {age:?}"
     );
 
@@ -5355,8 +5430,12 @@ async fn the_step_and_the_repair_publish_the_deferred_index_metrics() {
         "{text}"
     );
 
-    // A pass that takes nothing publishes the backlog.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // A pass that takes nothing publishes the backlog. Backdating the ledger
+    // document by 30 s (after asserting the transaction stamped it near now)
+    // keeps both the oldest-age gauge and the subsequent `Duration::ZERO`
+    // repair pass immune to backward wall-clock steps.
+    let db = raw_db(&backend).await;
+    backdate_ledger_documents(&db, Duration::from_secs(30)).await;
     let report = backend
         .repair_deferred_search_index(Duration::from_secs(3600), 10)
         .await
@@ -5373,7 +5452,7 @@ async fn the_step_and_the_repair_publish_the_deferred_index_metrics() {
         "mongodb_deferred_search_index_oldest_pending_seconds",
     )
     .expect("the oldest age is published");
-    assert!((0.2..60.0).contains(&oldest), "{oldest}\n{text}");
+    assert!((10.0..120.0).contains(&oldest), "{oldest}\n{text}");
 
     // A pass that finishes it empties both gauges and counts no failure.
     let repair = same_db_backend(&backend, "def-metrics-repair")
