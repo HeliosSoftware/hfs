@@ -20,7 +20,7 @@ The `SubscriptionEngine` orchestrates all five concerns. HFS feeds committed cre
 
 - **Version-aware parsing**: R4 reads the backport extension set (`backport-topic-canonical`, `backport-payload-content`, `backport-channel-type`, `backport-filter-criteria`); R4B/R5/R6 read native `topic`, `channelType`, `filterBy` fields
 - **Topic lifecycle parity**: topic create/update/delete now updates the in-memory registry for both native `SubscriptionTopic` and R4 backport `Basic` topic resources
-- **Status state machine**: `Requested → Active → Error → Off` with validated transitions; subscriptions activate only after a successful handshake
+- **Status state machine**: `Requested → Active → Error → Off` with validated transitions; subscriptions activate only after a successful handshake, and a client-written `active` is stored as `requested` (see [Creating a Subscription](#creating-a-subscription))
 - **Exponential backoff retry**: configurable initial delay, max delay, backoff factor, and max attempts before transitioning to `error` or `off`
 - **Tenant isolation**: topics are keyed by `(tenant_id, canonical URL)` and subscriptions by `(tenant_id, subscription_id)`. Registration and event evaluation use only the owning tenant's topics; identical canonical URLs in different tenants remain independent, including after restart.
 - **TLS enforcement**: `full-resource` payload subscriptions over non-HTTPS endpoints are rejected at dispatch time
@@ -360,6 +360,8 @@ curl -X POST http://localhost:8080/Subscription \
 ```
 
 The server schedules an activation handshake notification to the endpoint. On a successful 2xx response the subscription transitions to `active`; retryable handshake failures can be retried according to the `HFS_SUBSCRIPTION_HANDSHAKE_*` settings.
+
+Only the server moves a Subscription to `active` (#3022). A client write that says `status: active` — create, update, patch, or a batch/transaction entry — is stored as `requested`, the response shows `requested`, and the handshake above runs; the Subscription reads `active` once it succeeds and `error` if it fails. This covers re-arming an `error` or `off` Subscription by writing `active`. The one exception is an update of a Subscription whose stored status is already `active` that leaves its handshake channel unchanged: channel type, endpoint, headers (`channel.header` / `parameter`, in any order), payload MIME type and payload content (`content`, or the backport payload-content extension). Such an update keeps `active` without a new handshake; editing the topic, filters, `reason`, heartbeat or other fields does not re-run it. The channel is compared both under the request's FHIR version and under the version startup rehydration infers from the document's shape. A conditional update cannot see the stored resource before the write, so an `active` one is always stored `requested`. The rule applies to writes through the REST API of a build with the `subscriptions` feature, whether or not `HFS_SUBSCRIPTIONS_ENABLED` is set, since rehydration treats a stored `active` as already handshaken; `$bulk-submit` imports are not covered. With `HFS_SUBSCRIPTION_PERSIST_STATUS=false` the stored status never reads `active`, so every client write that says `active` runs the handshake again.
 
 ### Creating a WebSocket Subscription
 
