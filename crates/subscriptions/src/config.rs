@@ -44,8 +44,17 @@ pub struct SubscriptionConfig {
     pub dispatch_concurrency_per_tenant: Option<usize>,
 
     /// Maximum activation flows running simultaneously, shared by live writes
-    /// and startup rehydration.
+    /// and startup rehydration. Tenants with pending activations take turns.
     pub handshake_concurrency: usize,
+
+    /// Share of [`Self::handshake_concurrency`] one tenant's activation flows
+    /// may run at once, so that one tenant's unanswering endpoints cannot
+    /// occupy every activation slot. `None` is half of
+    /// [`Self::handshake_concurrency`]. The effective share is kept between
+    /// one and [`Self::handshake_concurrency`]; with a concurrency of one it
+    /// is that single slot. Set it equal to the concurrency to let one
+    /// tenant use every slot (single-tenant deployments).
+    pub handshake_concurrency_per_tenant: Option<usize>,
 
     /// Maximum number of retry attempts for failed deliveries.
     pub max_retries: u32,
@@ -209,6 +218,7 @@ impl Default for SubscriptionConfig {
             dispatch_concurrency: 64,
             dispatch_concurrency_per_tenant: None,
             handshake_concurrency: 8,
+            handshake_concurrency_per_tenant: None,
             max_retries: 10,
             retry_initial_delay: Duration::from_secs(1),
             retry_max_delay: Duration::from_secs(60),
@@ -394,6 +404,29 @@ impl SubscriptionConfig {
             None => half,
         };
         self.dispatch_concurrency_per_tenant = Some(attempt_share);
+        let half = (self.handshake_concurrency / 2).max(1);
+        let activation_share = match self.handshake_concurrency_per_tenant {
+            Some(share) if share == 0 || share > tokio::sync::Semaphore::MAX_PERMITS => {
+                tracing::warn!(
+                    setting = "handshake_concurrency_per_tenant",
+                    configured = share,
+                    effective = half,
+                    "Invalid subscription dispatch limit; using half the handshake concurrency"
+                );
+                half
+            }
+            Some(share) if share > self.handshake_concurrency => {
+                tracing::warn!(
+                    configured = share,
+                    effective = self.handshake_concurrency,
+                    "Subscription tenant activation share exceeds handshake concurrency; clamping"
+                );
+                self.handshake_concurrency
+            }
+            Some(share) => share,
+            None => half,
+        };
+        self.handshake_concurrency_per_tenant = Some(activation_share);
         let ingress_share = match self.event_queue_capacity_per_tenant {
             Some(share) if share == 0 || share > tokio::sync::Semaphore::MAX_PERMITS => {
                 tracing::warn!(
@@ -701,6 +734,34 @@ mod tests {
         assert_eq!(share(8, Some(0)), Some(4));
         assert_eq!(share(8, Some(usize::MAX)), Some(4));
         assert_eq!(share(0, None), Some(32));
+    }
+
+    #[test]
+    fn tenant_activation_share_defaults_to_half_and_stays_within_the_concurrency() {
+        let share = |handshake_concurrency, handshake_concurrency_per_tenant| {
+            SubscriptionConfig {
+                handshake_concurrency,
+                handshake_concurrency_per_tenant,
+                ..SubscriptionConfig::default()
+            }
+            .normalize_dispatch_limits()
+            .handshake_concurrency_per_tenant
+        };
+        assert_eq!(
+            SubscriptionConfig::default()
+                .normalize_dispatch_limits()
+                .handshake_concurrency_per_tenant,
+            Some(4)
+        );
+        assert_eq!(share(8, None), Some(4));
+        assert_eq!(share(3, None), Some(1));
+        assert_eq!(share(1, None), Some(1));
+        assert_eq!(share(8, Some(3)), Some(3));
+        assert_eq!(share(8, Some(8)), Some(8));
+        assert_eq!(share(8, Some(9)), Some(8));
+        assert_eq!(share(8, Some(0)), Some(4));
+        assert_eq!(share(8, Some(usize::MAX)), Some(4));
+        assert_eq!(share(0, None), Some(4));
     }
 
     #[test]
