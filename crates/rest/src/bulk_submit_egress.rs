@@ -19,10 +19,12 @@
 //! a proxy is set ([`ProxyHosts`]):
 //!
 //! - a name is resolved here before the request is sent and before a redirect
-//!   to another host is followed, and refused when it resolves only to such
-//!   addresses ([`name_resolves_inward`]). The proxy resolves the name again,
-//!   so a name only the proxy can resolve, or one that answers differently
-//!   the second time, is the proxy's to refuse;
+//!   to another host is followed, and refused when any address it resolves
+//!   to is such an address ([`name_resolves_inward`]): the proxy, not this
+//!   check, picks the address it connects to, so a name carrying both a
+//!   public and a private record is refused (#3509). The proxy resolves the
+//!   name again, so a name only the proxy can resolve, or one that answers
+//!   differently the second time, is the proxy's to refuse;
 //! - the proxy's own host is the operator's choice and is resolved without
 //!   the filter.
 //!
@@ -115,24 +117,21 @@ pub(crate) fn dns_name(url: &Url) -> Option<&str> {
     }
 }
 
-/// Whether there is at least one address and every one is blocked.
-fn only_blocked(addrs: impl Iterator<Item = SocketAddr>) -> bool {
-    let mut any = false;
-    for addr in addrs {
-        if !is_blocked_ip(addr.ip()) {
-            return false;
-        }
-        any = true;
-    }
-    any
+/// Whether any of the addresses a name resolved to is blocked. This is the
+/// rule ahead of a proxied request, where the proxy picks the address it
+/// connects to. [`PublicOnlyResolver`] serves the direct path, where the
+/// connection goes to an address that passed, and refuses a name only when
+/// every address is blocked. No address at all is not a refusal.
+fn any_blocked(addrs: impl IntoIterator<Item = SocketAddr>) -> bool {
+    addrs.into_iter().any(|addr| is_blocked_ip(addr.ip()))
 }
 
-/// Whether `host` resolves here, and only to blocked addresses. A name that
+/// Whether `host` resolves here to at least one blocked address. A name that
 /// does not resolve, or not within [`NAME_CHECK_TIMEOUT`], is not refused: a
 /// proxy may be the only resolver that knows it.
 pub(crate) async fn name_resolves_inward(host: &str) -> bool {
     match tokio::time::timeout(NAME_CHECK_TIMEOUT, tokio::net::lookup_host((host, 0))).await {
-        Ok(Ok(addrs)) => only_blocked(addrs),
+        Ok(Ok(addrs)) => any_blocked(addrs),
         _ => false,
     }
 }
@@ -150,7 +149,7 @@ pub(crate) fn name_resolves_inward_blocking(host: &str) -> bool {
         let _ = sender.send(resolved);
     });
     match receiver.recv_timeout(NAME_CHECK_TIMEOUT) {
-        Ok(Ok(addrs)) => only_blocked(addrs.into_iter()),
+        Ok(Ok(addrs)) => any_blocked(addrs),
         _ => false,
     }
 }
@@ -406,6 +405,32 @@ mod tests {
             None
         );
         assert_eq!(dns_name(&Url::parse("http://[::1]/x").unwrap()), None);
+    }
+
+    fn addrs(ips: &[&str]) -> Vec<SocketAddr> {
+        ips.iter()
+            .map(|ip| SocketAddr::new(ip.parse().unwrap(), 0))
+            .collect()
+    }
+
+    #[test]
+    fn ahead_of_a_proxied_request_one_blocked_address_refuses_the_name() {
+        for mixed in [
+            ["93.184.216.34", "10.0.0.5"],
+            ["10.0.0.5", "93.184.216.34"],
+            ["2606:4700::1", "::1"],
+            ["93.184.216.34", "169.254.169.254"],
+            ["93.184.216.34", "::ffff:127.0.0.1"],
+        ] {
+            assert!(any_blocked(addrs(&mixed)), "{mixed:?}");
+        }
+        assert!(any_blocked(addrs(&["127.0.0.1", "::1"])));
+        assert!(any_blocked(addrs(&["192.168.1.1"])));
+
+        assert!(!any_blocked(addrs(&["93.184.216.34", "2606:4700::1"])));
+        assert!(!any_blocked(addrs(&["8.8.8.8"])));
+        // A name that resolved to nothing is left to the proxy.
+        assert!(!any_blocked(addrs(&[])));
     }
 
     /// The proxy is reached although its name resolves to loopback, and it is
