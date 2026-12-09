@@ -55,8 +55,9 @@
 //!   has no `ROLLUP`/`CUBE`/`GROUPING SETS`/`ALL` modifiers, and references only
 //!   plain hash-safe (`text`/`bigint`/`boolean`) columns of one side (`G`);
 //! - the other side (`M`) is referenced nowhere outside the `ON` join keys;
-//! - `WHERE`, if present, contains no subqueries or volatile functions and
-//!   references only `G` columns unambiguously;
+//! - `WHERE`, if present, uses only total non-throwing predicates over `G`
+//!   columns (boolean/comparison/`IN`/`BETWEEN`/`LIKE` without casts,
+//!   division/modulo, functions, field/array/json accesses, or subqueries);
 //! - every `SELECT` item is either one of the `GROUP BY` columns or plain
 //!   `COUNT(*)` (no `DISTINCT`, `FILTER`, `OVER`, or `COUNT(expr)`), with at
 //!   least one `COUNT(*)`, preserving exact output column aliases and `bigint`
@@ -68,13 +69,12 @@
 //!   semantics while still grouping `NULL` values of `GROUP BY` columns).
 
 use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     BinaryOperator, CastKind, Cte, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint,
     JoinOperator, ObjectName, OrderBy, OrderByExpr, Query, Select, SelectItem, SetExpr, TableAlias,
-    TableFactor, TableWithJoins, Value, Visit, Visitor, With,
+    TableFactor, TableWithJoins, UnaryOperator, Value, With,
 };
 
 use super::engine::{ColumnFhirType, TableSchema};
@@ -291,9 +291,17 @@ fn is_plain_count_star(expr: &Expr) -> bool {
     }
 }
 
+fn unwrap_nested(mut expr: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+/// Only a bare, unparenthesized positive integer literal is a 1-based ordinal
+/// in PostgreSQL `GROUP BY` / `ORDER BY`; `(1)` is a constant integer expression.
 fn parse_positive_ordinal(expr: &Expr) -> Option<usize> {
     match expr {
-        Expr::Nested(inner) => parse_positive_ordinal(inner),
         Expr::Value(Value::Number(s, false)) => s.parse::<usize>().ok().filter(|&n| n >= 1),
         _ => None,
     }
@@ -335,49 +343,90 @@ fn extract_equi_join_pairs(
     }
 }
 
+/// Strictly allowlists total, non-throwing predicates referencing only
+/// `g_side` columns. Rejecting casts, arithmetic division/modulo, functions,
+/// field/array/JSON accesses, and subqueries ensures pushing `WHERE` ahead of
+/// `JOIN B` cannot raise an error on rows that would not have joined (or when
+/// `B` is empty).
 fn where_only_touches_side(where_expr: &Expr, g_side: usize, sides: &[SideInfo; 2]) -> bool {
-    struct WhereChecker<'a> {
-        g_side: usize,
-        sides: &'a [SideInfo; 2],
-    }
-
-    impl Visitor for WhereChecker<'_> {
-        type Break = ();
-
-        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-            // No subqueries inside WHERE.
-            ControlFlow::Break(())
+    match where_expr {
+        Expr::Nested(inner) => where_only_touches_side(inner, g_side, sides),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            resolve_column_ref(where_expr, sides).is_some_and(|r| r.side == g_side)
         }
-
-        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-            match expr {
-                Expr::Wildcard(_) | Expr::QualifiedWildcard(_, _) => return ControlFlow::Break(()),
-                Expr::Function(func) => {
-                    if let Some(ident) = single_part_ident(&func.name)
-                        && matches!(
-                            ident.value.to_lowercase().as_str(),
-                            "random" | "clock_timestamp"
-                        )
-                    {
-                        return ControlFlow::Break(());
-                    }
-                }
-                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-                    let Some(resolved) = resolve_column_ref(expr, self.sides) else {
-                        return ControlFlow::Break(());
-                    };
-                    if resolved.side != self.g_side {
-                        return ControlFlow::Break(());
-                    }
-                }
-                _ => {}
-            }
-            ControlFlow::Continue(())
+        Expr::Value(
+            Value::SingleQuotedString(_)
+            | Value::Number(_, _)
+            | Value::Boolean(_)
+            | Value::Null
+            | Value::Placeholder(_)
+            | Value::EscapedStringLiteral(_)
+            | Value::NationalStringLiteral(_),
+        ) => true,
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => where_only_touches_side(expr, g_side, sides),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus | UnaryOperator::Minus,
+            expr,
+        } => matches!(unwrap_nested(expr), Expr::Value(Value::Number(_, _))),
+        Expr::BinaryOp { left, op, right }
+            if matches!(
+                op,
+                BinaryOperator::And
+                    | BinaryOperator::Or
+                    | BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq
+            ) =>
+        {
+            where_only_touches_side(left, g_side, sides)
+                && where_only_touches_side(right, g_side, sides)
         }
+        Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsNotFalse(inner) => where_only_touches_side(inner, g_side, sides),
+        Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+            where_only_touches_side(left, g_side, sides)
+                && where_only_touches_side(right, g_side, sides)
+        }
+        Expr::InList { expr, list, .. } => {
+            where_only_touches_side(expr, g_side, sides)
+                && list
+                    .iter()
+                    .all(|item| where_only_touches_side(item, g_side, sides))
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            where_only_touches_side(expr, g_side, sides)
+                && where_only_touches_side(low, g_side, sides)
+                && where_only_touches_side(high, g_side, sides)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape_char: None,
+            ..
+        }
+        | Expr::ILike {
+            expr,
+            pattern,
+            escape_char: None,
+            ..
+        } => {
+            where_only_touches_side(expr, g_side, sides)
+                && where_only_touches_side(pattern, g_side, sides)
+        }
+        _ => false,
     }
-
-    let mut checker = WhereChecker { g_side, sides };
-    where_expr.visit(&mut checker).is_continue()
 }
 
 enum OutputProjection {
@@ -578,11 +627,14 @@ fn try_rewrite(query: &Query, relation_schemas: &HashMap<String, TableSchema>) -
                 ob_expr.expr.clone()
             } else if is_plain_count_star(&ob_expr.expr) {
                 sum_count_expr()
-            } else if let Expr::Identifier(ident) = &ob_expr.expr {
+            } else if let Expr::Identifier(ident) = unwrap_nested(&ob_expr.expr) {
                 let key = pg_key(ident);
                 match output_alias_counts.get(&key).copied() {
                     Some(1) => {
-                        // Unambiguous output column alias: keep as-is.
+                        // Unambiguous output column alias (bare or parenthesized,
+                        // e.g. `ORDER BY n` or `ORDER BY (n)`): keep as-is so
+                        // PostgreSQL preserves output-alias precedence over an
+                        // input column of the same name.
                         ob_expr.expr.clone()
                     }
                     Some(_) => {
@@ -1067,6 +1119,15 @@ mod tests {
             "WITH x AS (SELECT subject_id FROM procedures) SELECT o.category_code, COUNT(*) FROM observations o JOIN x p ON p.subject_id = o.subject_id GROUP BY o.category_code",
             // Ambiguous unqualified column in WHERE
             "SELECT o.category_code, COUNT(*) FROM observations o JOIN procedures p ON p.subject_id = o.subject_id WHERE id = '1' GROUP BY o.category_code",
+            // Parenthesized integer literal in GROUP BY / ORDER BY is a constant, not an ordinal
+            "SELECT o.category_code, COUNT(*) FROM observations o JOIN procedures p ON p.subject_id = o.subject_id GROUP BY (1)",
+            "SELECT o.status, o.category_code, COUNT(*) FROM observations o JOIN procedures p ON p.subject_id = o.subject_id GROUP BY o.status, (2)",
+            "SELECT o.category_code, COUNT(*) AS n FROM observations o JOIN procedures p ON p.subject_id = o.subject_id GROUP BY o.category_code ORDER BY (1)",
+            // Fallible WHERE expressions (cast, division, functions) must not be pushed ahead of JOIN
+            "SELECT o.category_code, COUNT(*) FROM observations o JOIN procedures p ON p.subject_id = o.subject_id WHERE o.status::bigint > 0 GROUP BY o.category_code",
+            "SELECT o.category_code, COUNT(*) FROM observations o JOIN procedures p ON p.subject_id = o.subject_id WHERE 1 / o.val_int > 0 GROUP BY o.category_code",
+            // CompoundFieldAccess / subscript in WHERE
+            "SELECT o.category_code, COUNT(*) FROM observations o JOIN procedures p ON p.subject_id = o.subject_id WHERE o.status[1] = 'x' GROUP BY o.category_code",
         ];
         for sql in cases {
             let out = rewrite(sql);
@@ -1075,5 +1136,20 @@ mod tests {
                 "unsafe query must NOT be rewritten:\ninput: {sql}\noutput: {out}"
             );
         }
+    }
+
+    #[test]
+    fn order_by_parenthesized_output_alias_keeps_output_alias_precedence() {
+        let sql = "\
+            SELECT o.val_int AS grp, COUNT(*) AS val_int \
+            FROM observations o JOIN procedures p ON p.subject_id = o.subject_id \
+            GROUP BY o.val_int \
+            ORDER BY (val_int) ASC, grp ASC LIMIT 1";
+        let out = rewrite(sql);
+        assert!(out.contains("\"__sof_ea_g\""), "{out}");
+        assert!(
+            out.contains("ORDER BY (val_int) ASC, grp ASC LIMIT 1"),
+            "parenthesized output alias `(val_int)` must NOT be rebound to input column `o.val_int`:\n{out}"
+        );
     }
 }

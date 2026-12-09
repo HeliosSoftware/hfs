@@ -4940,6 +4940,15 @@ mod total_order_acceptance {
                  ORDER BY COUNT(*) DESC, o.category_code ASC NULLS LAST",
                 true,
             ),
+            (
+                // Parenthesized output alias matching an input column name must
+                // keep PostgreSQL output-alias precedence (`ORDER BY (val_int)`).
+                "SELECT o.val_int AS grp, COUNT(*) AS val_int \
+                 FROM obs o JOIN proc p ON p.subject_id = o.subject_id \
+                 GROUP BY o.val_int \
+                 ORDER BY (val_int) ASC, grp ASC NULLS LAST LIMIT 2",
+                true,
+            ),
         ];
 
         for round in 0..12usize {
