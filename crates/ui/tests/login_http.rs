@@ -7,11 +7,14 @@
 //! in `login_absent_http.rs` (its own process).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use helios_auth::{
     AuthError, AuthProvider, LoginConfig, Principal, ScopeSet, Session, SessionPrincipal,
     SessionStore,
@@ -1059,4 +1062,194 @@ async fn a_session_with_an_unparseable_tenant_claim_is_bound_to_no_tenant() {
 async fn a_system_scope_does_not_rescue_a_refused_tenant_claim() {
     let _serial = SERIAL.lock().await;
     assert_bound_to_no_tenant("system/*.r", "__system__").await;
+}
+
+// ── Terminology lookups follow the gate's verdict on the token (#3677) ───────
+
+/// A loopback terminology server that expands only
+/// `http://example.org/ValueSet/cardio` and holds only
+/// `http://example.org/ConceptMap/ids-to-icd`. Returns its base URL and the
+/// counts of `ValueSet/$expand` and `ConceptMap` requests it answered.
+async fn counting_terminology() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let expands = Arc::new(AtomicUsize::new(0));
+    let concept_maps = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expand_hits = Arc::clone(&expands);
+    let concept_map_hits = Arc::clone(&concept_maps);
+    let stub = Router::new()
+        .route(
+            "/ValueSet/$expand",
+            axum::routing::post(move |body: String| {
+                let hits = Arc::clone(&expand_hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let params: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                    let url = params["parameter"][0]["valueUri"].as_str().unwrap_or("");
+                    if url == "http://example.org/ValueSet/cardio" {
+                        (
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "resourceType": "ValueSet", "url": url,
+                                "name": "Cardio", "title": "Cardiology codes",
+                                "expansion": {"total": 2}
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (StatusCode::NOT_FOUND, String::new())
+                    }
+                }
+            }),
+        )
+        .route(
+            "/ConceptMap",
+            axum::routing::get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let hits = Arc::clone(&concept_map_hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let url = query.get("url").map(String::as_str).unwrap_or("");
+                        let entry = if url == "http://example.org/ConceptMap/ids-to-icd" {
+                            serde_json::json!([{"resource": {
+                                "resourceType": "ConceptMap", "url": url, "name": "IdsToIcd"
+                            }}])
+                        } else {
+                            serde_json::json!([])
+                        };
+                        serde_json::json!({"resourceType": "Bundle", "entry": entry}).to_string()
+                    }
+                },
+            ),
+        );
+    tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+    (format!("http://{addr}"), expands, concept_maps)
+}
+
+/// Renders the page of a SQL Query that depends on a stored ViewDefinition,
+/// a value set and a concept map the terminology server holds, and a
+/// canonical nothing answers to, for the seeded session with `scopes` and
+/// tenant claim `tenant`. `accepted` is whether the provider accepts the
+/// session's token. Returns the page and the `ValueSet/$expand` and
+/// `ConceptMap` requests the terminology server received.
+async fn sql_query_page_lookups(
+    scopes: &str,
+    tenant: Option<&str>,
+    accepted: bool,
+) -> (String, usize, usize) {
+    let (terminology, expands, concept_maps) = counting_terminology().await;
+    let sessions = Arc::new(SessionStore::new(login_config()));
+    helios_ui::set_interactive_login(runtime_for(&sessions, scopes, tenant));
+    let mut session = seeded_session(&sessions);
+    if !accepted {
+        session.access_token = "a-token-the-provider-refuses".to_string();
+        sessions.insert(session);
+    }
+
+    let view_definition = serde_json::json!({
+        "resourceType": "ViewDefinition", "id": "vd1", "name": "patients_flat",
+        "status": "active", "resource": "Patient",
+        "url": "http://example.org/ViewDefinition/patients_flat",
+        "select": [{"column": [{"name": "id", "path": "getResourceKey()"}]}],
+    });
+    let library = serde_json::json!({
+        "resourceType": "Library", "id": "q1", "name": "cardio_patients", "status": "active",
+        "type": {"coding": [{
+            "system": "http://hl7.org/fhir/uv/sql-on-fhir/CodeSystem/LibraryTypesCodes",
+            "code": "sql-query"
+        }]},
+        "content": [{"contentType": "application/sql", "data": BASE64.encode("SELECT * FROM v")}],
+        "relatedArtifact": [
+            {"type": "depends-on", "label": "v", "resource": "http://example.org/ViewDefinition/patients_flat"},
+            {"type": "depends-on", "label": "cardio", "resource": "http://example.org/ValueSet/cardio"},
+            {"type": "depends-on", "label": "icd", "resource": "http://example.org/ConceptMap/ids-to-icd"},
+            {"type": "depends-on", "label": "missing", "resource": "http://example.org/ValueSet/nope"},
+        ],
+    });
+    let source = helios_ui::StaticConformanceSource::empty()
+        .with(
+            "ViewDefinition",
+            helios_fhir::FhirVersion::R4,
+            vec![view_definition],
+        )
+        .with("Library", helios_fhir::FhirVersion::R4, vec![library]);
+    let router = helios_ui::mount_with_conformance_source(
+        Router::new(),
+        "9.9.9",
+        Some(std::path::PathBuf::from("../../data")),
+        helios_ui::NlSearch::default(),
+        None,
+        None,
+        "default".to_string(),
+        Arc::new(source),
+        helios_fhir::FhirVersion::R4,
+        Some(terminology),
+        "http://localhost:8080".to_string(),
+        None,
+    );
+
+    let (status, html) = signed_in_body(&router, "GET", "/ui/sql/queries?lib=q1", "").await;
+    assert_eq!(status, StatusCode::OK, "{scopes} {tenant:?}");
+    (
+        html,
+        expands.load(Ordering::SeqCst),
+        concept_maps.load(Ordering::SeqCst),
+    )
+}
+
+/// A session whose token the FHIR API accepts and that may search both
+/// terminology kinds has each dependency storage does not hold looked up.
+#[tokio::test]
+async fn an_accepted_session_with_the_search_grant_has_terminology_looked_up() {
+    let _serial = SERIAL.lock().await;
+    for tenant in [None, Some("acme")] {
+        let (html, expands, concept_maps) = sql_query_page_lookups("user/*.rs", tenant, true).await;
+        assert_eq!(expands, 3, "{tenant:?}: one $expand per canonical");
+        assert_eq!(
+            concept_maps, 2,
+            "{tenant:?}: one ConceptMap search per canonical that did not expand"
+        );
+        assert!(html.contains("Cardiology codes"), "{tenant:?}");
+        assert!(html.contains("IdsToIcd"), "{tenant:?}");
+    }
+}
+
+/// A verified token whose tenant claim the FHIR API refuses is refused there
+/// whatever its scopes, so its search grant asks nothing of the terminology
+/// server either.
+#[tokio::test]
+async fn a_session_with_a_refused_tenant_claim_causes_no_terminology_lookup() {
+    let _serial = SERIAL.lock().await;
+    for (scopes, claim) in [
+        ("user/*.rs", "__system__"),
+        ("user/*.rs", "bad tenant"),
+        ("system/*.rs", "__system__"),
+        ("user/ValueSet.rs user/ConceptMap.rs", "__system__"),
+    ] {
+        let (html, expands, concept_maps) = sql_query_page_lookups(scopes, Some(claim), true).await;
+        assert_eq!(expands, 0, "{scopes} {claim:?}");
+        assert_eq!(concept_maps, 0, "{scopes} {claim:?}");
+        assert!(html.contains("Not looked up"), "{scopes} {claim:?}");
+        assert!(!html.contains("Cardiology codes"), "{scopes} {claim:?}");
+        assert!(!html.contains("IdsToIcd"), "{scopes} {claim:?}");
+        assert!(
+            html.contains("patients_flat"),
+            "{scopes} {claim:?}: the stored ViewDefinition still resolves"
+        );
+    }
+}
+
+/// A session whose token the provider does not accept asks nothing of the
+/// terminology server, whatever scopes the provider would grant.
+#[tokio::test]
+async fn a_session_with_an_unverified_token_causes_no_terminology_lookup() {
+    let _serial = SERIAL.lock().await;
+    let (html, expands, concept_maps) = sql_query_page_lookups("user/*.rs", None, false).await;
+    assert_eq!(expands, 0);
+    assert_eq!(concept_maps, 0);
+    assert!(html.contains("Not looked up"), "{html}");
+    assert!(!html.contains("Cardiology codes"));
+    assert!(!html.contains("IdsToIcd"));
 }
