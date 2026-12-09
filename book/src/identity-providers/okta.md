@@ -399,7 +399,7 @@ refuses to start without them. The browser login is off unless
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_AUTH_ENABLED` | `false` | Enables JWT bearer validation when `true`, `1`, `yes` or `on`. |
-| `HFS_AUTH_JWKS_URL` | *(unset)* | JWKS endpoint used to verify token signatures. Required when auth is enabled. |
+| `HFS_AUTH_JWKS_URL` | *(unset)* | JWKS endpoint used to verify token signatures. Required when auth is enabled. HFS follows no redirect from it: a `3xx` answer fails the key fetch. |
 | `HFS_AUTH_ISSUER` | *(unset)* | Expected `iss` claim, compared exactly. Required when auth is enabled. |
 | `HFS_AUTH_AUDIENCE` | *(unset)* | Expected `aud` claim. If unset, any audience is accepted and a warning is logged at startup. |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | Claim read as the tenant id. Okta tokens need not carry it. |
@@ -408,7 +408,7 @@ refuses to start without them. The browser login is off unless
 | `HFS_AUTH_FHIR_USER_CLAIM` | `fhirUser` | Claim read as the SMART `fhirUser`. Okta tokens need not carry it. |
 | `HFS_AUTH_ALGORITHMS` | `RS256,RS384,ES256,ES384` | Comma-separated signing algorithms HFS accepts. |
 | `HFS_AUTH_JWKS_MIN_REFRESH_INTERVAL` | `10` | Minimum seconds (at least 1) between JWKS fetches triggered by a token with an unknown `kid`, counted from the attempt whether it succeeded or failed. Also the floor of the background refresh's retry backoff when Okta's JWKS endpoint fails. |
-| `HFS_SMART_TOKEN_ENDPOINT` | *(unset)* | Token endpoint advertised in the SMART discovery document, which omits `token_endpoint` when this is unset. The login discovers it from the issuer when unset. |
+| `HFS_SMART_TOKEN_ENDPOINT` | *(unset)* | Token endpoint advertised in the SMART discovery document, which omits `token_endpoint` when this is unset. The login discovers it from the issuer when unset. HFS follows no redirect from the token endpoint or the issuer's discovery document: a `3xx` answer fails the login or the discovery. |
 | `HFS_SMART_AUTHORIZE_ENDPOINT` | *(unset)* | Authorization endpoint. When set, the SMART discovery document advertises it plus `code` and `authorization_code`. The login discovers it from the issuer when unset. |
 | `HFS_SMART_JWKS_URL` | *(unset)* | JWKS URI advertised in the SMART discovery document. Falls back to `HFS_AUTH_JWKS_URL`. |
 | `HFS_SMART_INTROSPECTION_ENDPOINT` | *(unset)* | Introspection endpoint advertised in the SMART discovery document. |

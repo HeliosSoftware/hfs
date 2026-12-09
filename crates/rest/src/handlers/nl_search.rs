@@ -317,7 +317,10 @@ async fn call_llm(
         "tool_choice": {"type": "tool", "name": "emit_fhir_search"}
     });
 
+    // The request carries the provider key in `x-api-key`, so it goes to the
+    // configured host only.
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| RestError::InternalError {
@@ -336,6 +339,12 @@ async fn call_llm(
         })?;
 
     let status = response.status();
+    if status.is_redirection() {
+        warn!(status = %status, "nl-search LLM answered with a redirect, which is not followed");
+        return Err(RestError::InternalError {
+            message: format!("LLM returned {status}: redirects are not followed"),
+        });
+    }
     // Pass the provider's own back-off through when it gave one; inventing a
     // number here would just be a guess about someone else's limiter.
     let upstream_retry_after = response
@@ -849,5 +858,53 @@ mod tests {
         assert!(!message.contains("SECRET"), "secret leaked: {message}");
         // reqwest names the URL; it is still there, redacted.
         assert!(message.contains("127.0.0.1:1"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn llm_redirect_is_not_followed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for status in [302u16, 307, 308] {
+            let other = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"content": []})))
+                .mount(&other)
+                .await;
+            // Same origin and another origin alike: no hop is followed.
+            let server = MockServer::start().await;
+            for location in [
+                format!("{}/v1/messages", other.uri()),
+                format!("{}/v2/messages", server.uri()),
+            ] {
+                server.reset().await;
+                Mock::given(wiremock::matchers::any())
+                    .respond_with(
+                        ResponseTemplate::new(status).insert_header("Location", location.as_str()),
+                    )
+                    .mount(&server)
+                    .await;
+
+                let err = call_llm(
+                    &server.uri(),
+                    "sk-API-KEY-SECRET",
+                    "model",
+                    "system",
+                    "text",
+                )
+                .await
+                .expect_err("the redirect is not followed");
+
+                let RestError::InternalError { message } = err else {
+                    panic!("expected InternalError, got {err:?}");
+                };
+                assert!(message.contains(&status.to_string()), "{message}");
+                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            }
+            assert_eq!(
+                other.received_requests().await.unwrap().len(),
+                0,
+                "a {status} reached the redirect target"
+            );
+        }
     }
 }

@@ -119,7 +119,7 @@ export HFS_SMART_JWKS_URL=https://login.microsoftonline.com/{tenant-id}/discover
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_AUTH_ENABLED` | `false` | Require a bearer token on the FHIR API. |
-| `HFS_AUTH_JWKS_URL` | *(unset)* | Entra ID's signing keys, `.../discovery/v2.0/keys`. |
+| `HFS_AUTH_JWKS_URL` | *(unset)* | Entra ID's signing keys, `.../discovery/v2.0/keys`. HFS follows no redirect from this URL: a `3xx` answer fails the key fetch. |
 | `HFS_AUTH_ISSUER` | *(unset)* | Expected `iss`, compared exactly: `https://login.microsoftonline.com/{tenant-id}/v2.0`. |
 | `HFS_AUTH_AUDIENCE` | *(unset)* | Expected `aud`. A v2 token carries the client id, `{client-id}`. |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | Claim read as the HFS tenant. Leave it: Entra ID's `tid` is the Entra tenant, not an HFS tenant. |

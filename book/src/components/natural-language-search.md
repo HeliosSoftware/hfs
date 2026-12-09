@@ -52,7 +52,7 @@ be reviewed and changed like any other code.
 | `HFS_NL_SEARCH_ENABLED` | `true` | Master switch. `false` removes the feature: no endpoint, no page, no mention of it anywhere in the UI. |
 | `HFS_NL_SEARCH_API_KEY` | *(unset)* | LLM provider API key. Without it the feature is advertised but not functional. |
 | `HFS_NL_SEARCH_MODEL` | `claude-opus-4-8` | Model used for translation. |
-| `HFS_NL_SEARCH_BASE_URL` | `https://api.anthropic.com` | Provider endpoint. Point it at a proxy or a self-hosted, Anthropic-compatible endpoint. |
+| `HFS_NL_SEARCH_BASE_URL` | `https://api.anthropic.com` | Provider endpoint. Point it at a proxy or a self-hosted, Anthropic-compatible endpoint. HFS follows no redirect from it: a `3xx` answer fails the translation, so the API key is sent to this host only. |
 | `HFS_NL_SEARCH_RATE_LIMIT` | `10` | Requests allowed per window, per caller. |
 | `HFS_NL_SEARCH_RATE_WINDOW_SECS` | `60` | Window size, in seconds. |
 | `HFS_NL_SEARCH_DAILY_LIMIT` | `200` | Requests per caller per UTC day. |

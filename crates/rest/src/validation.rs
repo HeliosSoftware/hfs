@@ -930,10 +930,14 @@ const CACHE_TTL: Duration = Duration::from_secs(300);
 
 impl RemoteTerminologyProvider {
     /// `base_url` is the terminology server root (e.g. `http://hts:8090`).
+    ///
+    /// A redirect is followed only within the origin of the request (same
+    /// scheme, host and port); any other 3xx fails the call with that status.
     pub fn new(base_url: String, timeout: Duration) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client: reqwest::Client::builder()
+                .redirect(crate::terminology::same_origin_redirects())
                 .timeout(timeout)
                 .build()
                 .expect("reqwest client builds"),
@@ -1230,6 +1234,41 @@ mod remote_terminology_redaction_tests {
             .expect_err("the server answers 503");
         assert_redacted(&err.0, &addr.to_string());
         assert!(err.0.contains("503"), "{}", err.0);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_is_not_followed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resourceType": "Parameters",
+                "parameter": [{"name": "result", "valueBoolean": true}]
+            })))
+            .mount(&other)
+            .await;
+        let location = format!("{}/elsewhere", other.uri());
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", location.as_str()))
+            .mount(&server)
+            .await;
+
+        let provider = RemoteTerminologyProvider::new(server.uri(), Duration::from_secs(5));
+        let coded = CodedValue::Code("male".to_string());
+        let value_set = "http://hl7.org/fhir/ValueSet/administrative-gender";
+        for _ in 0..2 {
+            let err = provider
+                .validate_code(value_set, &coded)
+                .await
+                .expect_err("the redirect is not followed");
+            assert!(err.0.contains("307"), "{}", err.0);
+        }
+
+        assert_eq!(other.received_requests().await.unwrap().len(), 0);
+        // The refusal is not cached as a verdict.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 }
 
