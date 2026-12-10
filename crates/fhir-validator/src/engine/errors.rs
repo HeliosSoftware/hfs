@@ -308,7 +308,8 @@ pub(crate) fn msg_constraints_not_run(detail: &str) -> String {
 }
 
 /// [helios] the evaluator ran out of its time budget for the resource
-/// before reaching `count` of its `total` FHIRPath constraints.
+/// before reaching, or while evaluating, `count` of its `total` FHIRPath
+/// constraints.
 pub(crate) fn msg_constraints_not_reached(count: usize, total: usize, detail: &str) -> String {
     format!("{count} of {total} FHIRPath constraints were not evaluated: {detail}")
 }
