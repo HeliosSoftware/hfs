@@ -52,7 +52,8 @@ FHIRPATH_SERVER_PORT=8080 FHIRPATH_SERVER_HOST=0.0.0.0 cargo run --bin fhirpath-
 | Variable | Default | Description |
 |---|---|---|
 | `FHIRPATH_SERVER_PORT` | `3000` | Server port |
-| `FHIRPATH_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `FHIRPATH_SERVER_HOST` | `127.0.0.1` | Host to bind. A non-loopback bind logs a startup warning unless `FHIRPATH_SERVER_API_TOKEN` is set |
+| `FHIRPATH_SERVER_API_TOKEN` | none | Shared bearer token (`--api-token`). When set, every `fhirpath-server` route but `/health` and `/metrics` needs `Authorization: Bearer <token>`, else `401` with `WWW-Authenticate: Bearer` and an OperationOutcome; CORS preflights still answered. Unset or empty: every route open. Compared in constant time, never logged (`helios_observability::api_token`) |
 | `FHIRPATH_LOG_LEVEL` | `info` | Log level |
 | `FHIRPATH_ENABLE_CORS` | `true` | Enable CORS |
 | `FHIRPATH_CORS_ORIGINS` | `*` | Allowed origins |
