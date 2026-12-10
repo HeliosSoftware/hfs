@@ -76,7 +76,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use helios_persistence::core::bulk_submit_input::{
-    error_chain, is_refused_outbound_header, redact_url,
+    OpenedFile, error_chain, is_refused_outbound_header, redact_url,
 };
 use helios_persistence::core::{
     FileTokenError, FileTokenProvider, RemoteManifest, SubmitInputFetcher,
@@ -1005,11 +1005,13 @@ impl HttpSubmitInputFetcher {
     /// nothing, and is requested again once it holds the charge. The waits
     /// of one file together are bounded by
     /// `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT`, past which the file
-    /// fails (#3541).
+    /// fails (#3541). Every wait is added to `waited`, whatever the outcome,
+    /// so the caller can tell it from the time spent fetching (#3796).
     async fn fetch_decrypted(
         &self,
         request: &FileRequest,
         keys: &DecryptionKeys,
+        waited: &mut Duration,
     ) -> StorageResult<ReservedBytes> {
         let shown = &request.shown_url;
         let mut reservation = None;
@@ -1069,25 +1071,111 @@ impl HttpSubmitInputFetcher {
                  (HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES)"
             );
             let waiting_since = tokio::time::Instant::now();
-            let held = tokio::time::timeout(wait_left, self.memory_budget.reserve(units))
-                .await
-                .map_err(|_| {
-                    let waited = self.encrypted_memory_wait_timeout;
-                    tracing::warn!(
-                        url = %shown,
-                        ?waited,
-                        "bulk-submit encrypted file gave up waiting for the encrypted-file \
-                         memory budget (HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT)"
-                    );
-                    Self::err(format!(
-                        "encrypted file {shown} waited {waited:?} for memory that other \
+            let held = tokio::time::timeout(wait_left, self.memory_budget.reserve(units)).await;
+            let this_wait = waiting_since.elapsed();
+            *waited = waited.saturating_add(this_wait);
+            let held = held.map_err(|_| {
+                let waited = self.encrypted_memory_wait_timeout;
+                tracing::warn!(
+                    url = %shown,
+                    ?waited,
+                    "bulk-submit encrypted file gave up waiting for the encrypted-file \
+                     memory budget (HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT)"
+                );
+                Self::err(format!(
+                    "encrypted file {shown} waited {waited:?} for memory that other \
                          encrypted files hold (HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT); \
                          the files in flight share HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES"
-                    ))
-                })?;
-            wait_left = wait_left.saturating_sub(waiting_since.elapsed());
+                ))
+            })?;
+            wait_left = wait_left.saturating_sub(this_wait);
             reservation = Some(held);
         }
+    }
+
+    /// Opens one input file for [`SubmitInputFetcher::open_file_stream`],
+    /// adding to `waited` the time spent waiting for the encrypted-file
+    /// memory budget.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_file(
+        &self,
+        tenant: &TenantId,
+        url: &str,
+        request_headers: &[(String, String)],
+        requires_access_token: bool,
+        oauth_metadata_urls: &[String],
+        encryption_key: Option<&Value>,
+        waited: &mut Duration,
+    ) -> StorageResult<OpenedFile> {
+        self.check_source(url).await?;
+        // Resolve the key before the fetch so a misconfigured submission fails
+        // without pulling the file body.
+        let keys = self.resolve_keys_off_runtime(encryption_key).await?;
+        if let Some(keys) = &keys {
+            // A JWE is a single AEAD ciphertext whose authentication tag is the
+            // final segment: no plaintext may be released before the whole body
+            // has been read and the tag verified. Encrypted files are therefore
+            // necessarily buffered; unencrypted ones stream.
+            let request = self.file_request(
+                &self.client,
+                tenant,
+                url,
+                request_headers,
+                requires_access_token,
+                oauth_metadata_urls,
+            );
+            let plaintext = self.fetch_decrypted(&request, keys, waited).await?;
+            let len = plaintext.bytes.len() as u64;
+            return Ok((
+                Box::new(tokio::io::BufReader::new(std::io::Cursor::new(plaintext))),
+                Some(len),
+            ));
+        }
+
+        let request = self.file_request(
+            &self.stream_client,
+            tenant,
+            url,
+            request_headers,
+            requires_access_token,
+            oauth_metadata_urls,
+        );
+        let shown = request.shown_url.clone();
+        let resp = request.send(ACCEPT_GZIP, &[]).await.map_err(|e| match e {
+            Retry::Transient(message) => self.failure(&shown, message),
+            Retry::Fatal(message) => Self::err(message),
+        })?;
+        if !resp.status().is_success() {
+            return Err(self.failure(
+                &shown,
+                format!("file GET {shown} returned HTTP {}", resp.status()),
+            ));
+        }
+        let encoding = body_encoding(resp.headers())
+            .map_err(|e| self.failure(&shown, format!("file GET {shown}: {e}")))?;
+        // The advertised size, when trustworthy: for a gzip body Content-Length
+        // is the compressed size and a byte-based percentage would overshoot.
+        let content_length = match encoding {
+            BodyEncoding::Identity => resp.content_length(),
+            BodyEncoding::Gzip => None,
+        };
+        // Stream the body straight through to the ingestion engine, so peak
+        // memory stays bounded by the buffer size rather than by the file size.
+        let wire = Box::pin(
+            ResumableBody::new(request, resp, encoding, self.retry, self.min_stream_rate)
+                .into_stream(),
+        );
+        let reader = StreamReader::new(wire);
+        let reader: Box<dyn AsyncBufRead + Send + Unpin> = match encoding {
+            BodyEncoding::Identity => Box::new(tokio::io::BufReader::new(reader)),
+            BodyEncoding::Gzip => {
+                let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(reader);
+                // Concatenated gzip members are one valid file, as reqwest reads them.
+                decoder.multiple_members(true);
+                Box::new(tokio::io::BufReader::new(decoder))
+            }
+        };
+        Ok((reader, content_length))
     }
 }
 
@@ -1868,76 +1956,45 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         requires_access_token: bool,
         oauth_metadata_urls: &[String],
         encryption_key: Option<&Value>,
-    ) -> StorageResult<(Box<dyn AsyncBufRead + Send + Unpin>, Option<u64>)> {
-        self.check_source(url).await?;
-        // Resolve the key before the fetch so a misconfigured submission fails
-        // without pulling the file body.
-        let keys = self.resolve_keys_off_runtime(encryption_key).await?;
-        if let Some(keys) = &keys {
-            // A JWE is a single AEAD ciphertext whose authentication tag is the
-            // final segment: no plaintext may be released before the whole body
-            // has been read and the tag verified. Encrypted files are therefore
-            // necessarily buffered; unencrypted ones stream.
-            let request = self.file_request(
-                &self.client,
-                tenant,
-                url,
-                request_headers,
-                requires_access_token,
-                oauth_metadata_urls,
-            );
-            let plaintext = self.fetch_decrypted(&request, keys).await?;
-            let len = plaintext.bytes.len() as u64;
-            return Ok((
-                Box::new(tokio::io::BufReader::new(std::io::Cursor::new(plaintext))),
-                Some(len),
-            ));
-        }
-
-        let request = self.file_request(
-            &self.stream_client,
+    ) -> StorageResult<OpenedFile> {
+        let mut waited = Duration::ZERO;
+        self.open_file(
             tenant,
             url,
             request_headers,
             requires_access_token,
             oauth_metadata_urls,
-        );
-        let shown = request.shown_url.clone();
-        let resp = request.send(ACCEPT_GZIP, &[]).await.map_err(|e| match e {
-            Retry::Transient(message) => self.failure(&shown, message),
-            Retry::Fatal(message) => Self::err(message),
-        })?;
-        if !resp.status().is_success() {
-            return Err(self.failure(
-                &shown,
-                format!("file GET {shown} returned HTTP {}", resp.status()),
-            ));
-        }
-        let encoding = body_encoding(resp.headers())
-            .map_err(|e| self.failure(&shown, format!("file GET {shown}: {e}")))?;
-        // The advertised size, when trustworthy: for a gzip body Content-Length
-        // is the compressed size and a byte-based percentage would overshoot.
-        let content_length = match encoding {
-            BodyEncoding::Identity => resp.content_length(),
-            BodyEncoding::Gzip => None,
-        };
-        // Stream the body straight through to the ingestion engine, so peak
-        // memory stays bounded by the buffer size rather than by the file size.
-        let wire = Box::pin(
-            ResumableBody::new(request, resp, encoding, self.retry, self.min_stream_rate)
-                .into_stream(),
-        );
-        let reader = StreamReader::new(wire);
-        let reader: Box<dyn AsyncBufRead + Send + Unpin> = match encoding {
-            BodyEncoding::Identity => Box::new(tokio::io::BufReader::new(reader)),
-            BodyEncoding::Gzip => {
-                let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(reader);
-                // Concatenated gzip members are one valid file, as reqwest reads them.
-                decoder.multiple_members(true);
-                Box::new(tokio::io::BufReader::new(decoder))
-            }
-        };
-        Ok((reader, content_length))
+            encryption_key,
+            &mut waited,
+        )
+        .await
+    }
+
+    /// Reports the time a JWE-encrypted file waited for the encrypted-file
+    /// memory budget, so that a wait behind other files is not counted as
+    /// time spent fetching this one (#3796).
+    async fn open_file_stream_timed(
+        &self,
+        tenant: &TenantId,
+        url: &str,
+        request_headers: &[(String, String)],
+        requires_access_token: bool,
+        oauth_metadata_urls: &[String],
+        encryption_key: Option<&Value>,
+    ) -> (StorageResult<OpenedFile>, Duration) {
+        let mut waited = Duration::ZERO;
+        let opened = self
+            .open_file(
+                tenant,
+                url,
+                request_headers,
+                requires_access_token,
+                oauth_metadata_urls,
+                encryption_key,
+                &mut waited,
+            )
+            .await;
+        (opened, waited)
     }
 
     async fn file_size(
@@ -4105,6 +4162,70 @@ mod tests {
         assert_eq!(
             f.memory_budget.semaphore.available_permits(),
             total as usize
+        );
+    }
+
+    /// #3796: the time a file waited for the memory budget is reported apart
+    /// from the open, whether the open then fails or succeeds, and a file
+    /// that did not wait reports none.
+    #[tokio::test]
+    async fn test_the_wait_for_memory_is_reported_apart_from_the_fetch() {
+        let key = [7u8; 32];
+        let plaintext = ndjson_patients(200);
+        let compact = seal(&key, &plaintext).into_bytes();
+        let enc_key = json!({"coding": {"code": "jwe"}, "value": B64URL.encode(key)});
+        let (base, _requests) = scripted_server(vec![
+            Scripted::ok(&compact),
+            Scripted::ok(&compact),
+            Scripted::ok(&compact),
+            Scripted::ok(&compact),
+        ])
+        .await;
+        let url = format!("{base}/f.ndjson.jwe");
+
+        let f = quick_fetcher()
+            .with_body_limits(DEFAULT_MAX_MANIFEST_BYTES, 1024 * 1024)
+            .with_encrypted_memory_wait_timeout(Duration::from_millis(400));
+        let total = f.memory_budget.total;
+
+        let (opened, waited) = f
+            .open_file_stream_timed(&tenant(), &url, &[], false, &[], Some(&enc_key))
+            .await;
+        assert!(opened.is_ok(), "the budget is free");
+        assert_eq!(waited, Duration::ZERO, "a file that did not wait");
+        drop(opened);
+
+        let other = f
+            .memory_budget
+            .try_reserve(total)
+            .expect("the budget is free");
+        let (opened, waited) = f
+            .open_file_stream_timed(&tenant(), &url, &[], false, &[], Some(&enc_key))
+            .await;
+        match opened {
+            Err(e) => assert!(
+                e.to_string()
+                    .contains("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT"),
+                "{e}"
+            ),
+            Ok(_) => panic!("a file that never gets its charge opens no stream"),
+        }
+        assert!(
+            waited >= Duration::from_millis(350),
+            "a wait that timed out is reported whole: {waited:?}"
+        );
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(other);
+        });
+        let (opened, waited) = f
+            .open_file_stream_timed(&tenant(), &url, &[], false, &[], Some(&enc_key))
+            .await;
+        assert!(opened.is_ok(), "the file opens once the memory is released");
+        assert!(
+            waited >= Duration::from_millis(100) && waited < Duration::from_millis(400),
+            "the wait before a successful open is reported: {waited:?}"
         );
     }
 }
