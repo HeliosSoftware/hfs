@@ -5432,7 +5432,7 @@ impl MongoBackend {
                     })
                     .collect::<Vec<_>>();
                 // The quantity row of a token+quantity composite group carries
-                // its group's codes (`idx_search_composite_tuple_qty`). Only
+                // its group's codes (`idx_search_composite_tuple_qty_v2`). Only
                 // two-component composites: no longer one is read that way.
                 let pairs: HashSet<&str> = extraction
                     .values

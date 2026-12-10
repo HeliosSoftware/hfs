@@ -432,8 +432,8 @@ async fn off_and_log_store_the_body_without_empty_elements() {
 async fn enforce_mode_validates_the_body_before_dropping_empty_elements() {
     let server = create_test_server("enforce").await;
     for body in [
-        json!({"resourceType": "Patient", "active": true, "name": [{}]}),
-        json!({"resourceType": "Patient", "active": true, "gender": ""}),
+        json!({"resourceType": "Patient", "id": "strict-2554", "active": true, "name": [{}]}),
+        json!({"resourceType": "Patient", "id": "strict-2554", "active": true, "gender": ""}),
     ] {
         let response = server.put("/Patient/strict-2554").json(&body).await;
         assert_eq!(response.status_code(), 422, "{body}: {}", response.text());
