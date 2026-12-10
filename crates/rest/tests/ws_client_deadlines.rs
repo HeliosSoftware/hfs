@@ -302,3 +302,72 @@ async fn a_deleted_subscription_does_not_call_its_client_too_slow() {
 
     assert_eq!(read_to_end(&mut socket).await, (0, None));
 }
+
+/// When the byte budget is full, the client with the longest backlog is told
+/// it was too slow; a client of the subscription whose notification did not
+/// fit is dropped without being called slow.
+#[tokio::test]
+async fn a_client_dropped_for_the_byte_budget_is_told_it_was_too_slow() {
+    const OTHER_SUBSCRIPTION_ID: &str = "sub-ws-2";
+    let notification = json!({"resourceType": "Bundle", "padding": "x".repeat(1024)});
+    let size = serde_json::to_vec(&notification).expect("serialize").len();
+    let (addr, engine) = serve(SubscriptionConfig {
+        ws_max_queued_bytes: size * 2,
+        ..Default::default()
+    })
+    .await;
+    let mut lagging = bound_client(addr, &engine).await;
+
+    engine
+        .on_resource_event(event(
+            "Subscription",
+            OTHER_SUBSCRIPTION_ID,
+            ResourceEventType::Create,
+            Some(json!({
+                "resourceType": "Subscription",
+                "id": OTHER_SUBSCRIPTION_ID,
+                "status": "requested",
+                "criteria": TOPIC_URL,
+                "channel": {
+                    "type": "websocket",
+                    "payload": "application/fhir+json"
+                }
+            })),
+        ))
+        .await;
+    let token = engine
+        .ws_token_manager()
+        .generate_token(TENANT_ID, OTHER_SUBSCRIPTION_ID)
+        .expect("a binding token is issued")
+        .0;
+    let mut reader = connect(addr).await;
+    reader
+        .send(Message::Text(format!("bind-with-token {token}").into()))
+        .await
+        .expect("send bind message");
+    let handshake = tokio::time::timeout(Duration::from_secs(5), reader.next())
+        .await
+        .expect("handshake arrives");
+    assert!(matches!(handshake, Some(Ok(Message::Text(_)))));
+
+    // No await between these sends, so neither handler runs: two
+    // notifications fill the budget in the first client's queue, and the
+    // third, for the other subscription, does not fit.
+    let manager = engine.ws_manager();
+    for _ in 0..2 {
+        assert_eq!(
+            manager.send_to_subscription(TENANT_ID, SUBSCRIPTION_ID, &notification),
+            1
+        );
+    }
+    assert_eq!(
+        manager.send_to_subscription(TENANT_ID, OTHER_SUBSCRIPTION_ID, &notification),
+        0
+    );
+
+    assert_eq!(
+        read_to_end(&mut lagging).await,
+        (0, policy_violation("client-too-slow"))
+    );
+    assert_eq!(read_to_end(&mut reader).await, (0, None));
+}

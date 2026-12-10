@@ -189,7 +189,8 @@ impl WebSocketManager {
 
     /// Drops the clients with the longest backlog, in every tenant and
     /// subscription, so the notifications queued for them are released when
-    /// their connections close. Returns how many were dropped; none when no
+    /// their connections close. They are marked too slow, like a client whose
+    /// own queue overflowed. Returns how many were dropped; none when no
     /// client has anything queued.
     fn drop_slowest_clients(&self) -> usize {
         let mut longest = 0;
@@ -204,7 +205,13 @@ impl WebSocketManager {
         let mut dropped = 0;
         self.clients.retain(|_, clients| {
             let before = clients.len();
-            clients.retain(|client| backlog(&client.sender) < longest);
+            clients.retain(|client| {
+                if backlog(&client.sender) < longest {
+                    return true;
+                }
+                client.too_slow.store(true, Ordering::Release);
+                false
+            });
             dropped += before - clients.len();
             !clients.is_empty()
         });
@@ -746,7 +753,12 @@ mod tests {
 
         assert_eq!(mgr.send_to_subscription("t2", "target", &notification), 0);
         assert!(stalled_rx.is_closed(), "the longest backlog is dropped");
+        assert!(stalled_rx.was_too_slow(), "and is told it was too slow");
         assert!(target_rx.is_closed(), "its clients missed a notification");
+        assert!(
+            !target_rx.was_too_slow(),
+            "a client that only missed a notification is not called too slow"
+        );
         assert!(!idle_rx.is_closed(), "an idle client elsewhere is kept");
         assert_eq!(mgr.client_count("t2", "idle"), 1);
         assert_eq!(mgr.queued_bytes(), size * 3, "nothing more was queued");
