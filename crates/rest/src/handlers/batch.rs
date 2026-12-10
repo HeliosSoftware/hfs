@@ -849,18 +849,25 @@ where
         ) {
             continue;
         }
-        let (resource_type, _) =
+        let (resource_type, entry_id) =
             parse_request_url(&entry.url).map_err(|error| RestError::BadRequest {
                 message: format!("Entry {index}: {error}"),
             })?;
         admit_bundle_mutation(
             &entry.method,
             &resource_type,
+            (!entry_id.is_empty()).then_some(entry_id.as_str()),
             entry.resource.as_ref(),
             fhir_version,
         )
         .map_err(|error| match error {
             RestError::BadRequest { message } => RestError::BadRequest {
+                message: format!("Entry {index}: {message}"),
+            },
+            RestError::MissingElement { message } => RestError::MissingElement {
+                message: format!("Entry {index}: {message}"),
+            },
+            RestError::InvalidElementValue { message } => RestError::InvalidElementValue {
                 message: format!("Entry {index}: {message}"),
             },
             other => other,
@@ -1750,7 +1757,7 @@ where
             }
 
             if let Err(error) =
-                admit_bundle_mutation(&method, &resource_type, Some(&resource), fhir_version)
+                admit_bundle_mutation(&method, &resource_type, None, Some(&resource), fhir_version)
             {
                 return entry_failure(error);
             }
@@ -1899,9 +1906,13 @@ where
                 }
             };
 
-            if let Err(error) =
-                admit_bundle_mutation(&method, &resource_type, Some(&resource), fhir_version)
-            {
+            if let Err(error) = admit_bundle_mutation(
+                &method,
+                &resource_type,
+                (!id.is_empty()).then_some(id.as_str()),
+                Some(&resource),
+                fhir_version,
+            ) {
                 return entry_failure(error);
             }
             if let Err(error) = super::subscription_authority::admit_write(
@@ -2146,7 +2157,9 @@ where
             }
         }
         BundleMethod::Delete => {
-            if let Err(error) = admit_bundle_mutation(&method, &resource_type, None, fhir_version) {
+            if let Err(error) =
+                admit_bundle_mutation(&method, &resource_type, None, None, fhir_version)
+            {
                 return entry_failure(error);
             }
 
@@ -2312,6 +2325,7 @@ where
     if let Err(error) = admit_bundle_mutation(
         &BundleMethod::Patch,
         resource_type,
+        None,
         entry.get("resource"),
         fhir_version,
     ) {
@@ -2645,6 +2659,7 @@ where
 fn admit_bundle_mutation(
     method: &BundleMethod,
     resource_type: &str,
+    url_id: Option<&str>,
     resource: Option<&Value>,
     fhir_version: FhirVersion,
 ) -> RestResult<()> {
@@ -2654,6 +2669,37 @@ fn admit_bundle_mutation(
         })?;
 
         admit_resource_type(resource_type, resource, fhir_version)?;
+
+        if matches!(method, BundleMethod::Put)
+            && let Some(url_id) = url_id
+        {
+            match resource.get("id") {
+                None => {
+                    return Err(RestError::MissingElement {
+                        message: format!(
+                            "PUT {resource_type}/{url_id} requires the resource to carry an id matching the URL; it has none"
+                        ),
+                    });
+                }
+                Some(body_id) => match body_id.as_str() {
+                    None => {
+                        return Err(RestError::InvalidElementValue {
+                            message: format!(
+                                "PUT {resource_type}/{url_id} requires the resource id to be a string matching the URL"
+                            ),
+                        });
+                    }
+                    Some(body_id) if body_id != url_id => {
+                        return Err(RestError::BadRequest {
+                            message: format!(
+                                "Resource ID in body ({body_id}) does not match URL ({resource_type}/{url_id})"
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
     }
 
     // A DELETE entry has no payload to admit the type through, and a URL
@@ -7001,13 +7047,74 @@ mod tests {
     #[test]
     fn a_delete_entry_needs_a_resource_type_of_the_version() {
         let version = FhirVersion::default_enabled();
-        let refused = admit_bundle_mutation(&BundleMethod::Delete, "p1", None, version)
+        let refused = admit_bundle_mutation(&BundleMethod::Delete, "p1", None, None, version)
             .expect_err("p1 is not a resource type");
         assert!(
             matches!(refused, RestError::UnknownResourceType { .. }),
             "{refused:?}"
         );
-        assert!(admit_bundle_mutation(&BundleMethod::Delete, "Patient", None, version).is_ok());
+        assert!(
+            admit_bundle_mutation(&BundleMethod::Delete, "Patient", None, None, version).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_put_entry_body_id_is_judged_against_the_url_id() {
+        let version = FhirVersion::default_enabled();
+        let admit = |url_id: Option<&str>, resource: &Value| {
+            admit_bundle_mutation(
+                &BundleMethod::Put,
+                "Patient",
+                url_id,
+                Some(resource),
+                version,
+            )
+        };
+
+        let matching = serde_json::json!({"resourceType": "Patient", "id": "p1"});
+        assert!(admit(Some("p1"), &matching).is_ok());
+
+        let absent = serde_json::json!({"resourceType": "Patient"});
+        let refused = admit(Some("p1"), &absent).expect_err("body has no id");
+        assert!(
+            matches!(refused, RestError::MissingElement { .. }),
+            "{refused:?}"
+        );
+
+        let non_string = serde_json::json!({"resourceType": "Patient", "id": 7});
+        let refused = admit(Some("p1"), &non_string).expect_err("body id is not a string");
+        assert!(
+            matches!(refused, RestError::InvalidElementValue { .. }),
+            "{refused:?}"
+        );
+
+        let mismatched = serde_json::json!({"resourceType": "Patient", "id": "other"});
+        let refused = admit(Some("p1"), &mismatched).expect_err("body id names another instance");
+        match refused {
+            RestError::BadRequest { message } => {
+                assert!(
+                    message.contains("other") && message.contains("Patient/p1"),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+
+        assert!(
+            admit(None, &absent).is_ok(),
+            "a conditional PUT may omit the body id"
+        );
+        assert!(
+            admit_bundle_mutation(
+                &BundleMethod::Post,
+                "Patient",
+                Some("p1"),
+                Some(&absent),
+                version
+            )
+            .is_ok(),
+            "only PUT compares the body id"
+        );
     }
 
     /// The transaction arm's parser is the choke point for every method: a
