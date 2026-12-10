@@ -4,6 +4,10 @@
 //! a successful request from the flooding peer is still audited. The first
 //! failure past the budget writes one more event, saying that counting has
 //! started (#3501).
+//!
+//! Behind a reverse proxy listed in `HFS_TRUSTED_PROXIES` the budget belongs
+//! to the client address the proxy reports in `X-Forwarded-For`, not to the
+//! proxy (#3774).
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -16,6 +20,7 @@ use helios_audit::{AuditSink, ExclusionFilter};
 use helios_auth::{AuthConfig, AuthError, AuthProvider, Principal, ScopeSet};
 use helios_fhir::r4::AuditEvent;
 use helios_persistence::backends::sqlite::SqliteBackend;
+use helios_rest::extractors::TrustedProxies;
 use helios_rest::{AuthMiddlewareState, ServerConfig};
 
 const GOOD_TOKEN: &str = "good-token";
@@ -29,6 +34,7 @@ const REPORTED_PER_WINDOW: usize = 10;
 const FLOOD_EVENTS: usize = REPORTED_PER_WINDOW + 1;
 
 const AUTHORIZATION: HeaderName = HeaderName::from_static("authorization");
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
 #[derive(Clone, Default)]
 struct CollectorSink {
@@ -60,17 +66,20 @@ impl CollectorSink {
 
     /// How many recorded events say that further failures are counted.
     fn counting_notices(&self) -> usize {
+        self.counting_notice_descriptions().len()
+    }
+
+    /// The description of every recorded event that says further failures
+    /// are counted.
+    fn counting_notice_descriptions(&self) -> Vec<String> {
         self.events
             .lock()
             .unwrap()
             .iter()
             .map(|e| serde_json::to_value(e).unwrap())
-            .filter(|e| {
-                e["outcomeDesc"]
-                    .as_str()
-                    .is_some_and(|desc| desc.contains("are counted, not recorded individually"))
-            })
-            .count()
+            .filter_map(|e| e["outcomeDesc"].as_str().map(str::to_string))
+            .filter(|desc| desc.contains("are counted, not recorded individually"))
+            .collect()
     }
 }
 
@@ -99,6 +108,13 @@ impl AuthProvider for StubProvider {
 
 /// A server whose every request arrives from `peer`, and its collecting sink.
 fn server(peer: &str) -> (TestServer, CollectorSink) {
+    server_trusting(peer, "")
+}
+
+/// A server whose every request arrives from `peer` and which trusts the
+/// proxies in `trusted_proxies`, and its collecting sink.
+fn server_trusting(peer: &str, trusted_proxies: &str) -> (TestServer, CollectorSink) {
+    let trusted_proxies: TrustedProxies = trusted_proxies.parse().expect("proxy list");
     let backend = SqliteBackend::in_memory().expect("in-memory sqlite");
     backend.init_schema().expect("init schema");
     let sink = CollectorSink::default();
@@ -111,11 +127,15 @@ fn server(peer: &str) -> (TestServer, CollectorSink) {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: trusted_proxies.clone(),
     });
     let peer: SocketAddr = peer.parse().expect("peer address");
     let app = helios_rest::create_app_with_auth(
         backend,
-        ServerConfig::for_testing(),
+        ServerConfig {
+            trusted_proxies,
+            ..ServerConfig::for_testing()
+        },
         AuthConfig::default(),
         Some(auth),
         None,
@@ -268,4 +288,74 @@ async fn a_valid_bearer_from_a_flooding_peer_is_still_admitted_and_audited() {
     );
     assert!(sink.with_outcome("0") >= 1);
     assert_eq!(sink.with_outcome("8"), FLOOD_EVENTS);
+}
+
+#[tokio::test]
+async fn behind_a_trusted_proxy_each_forwarded_client_keeps_its_own_budget() {
+    let (server, sink) = server_trusting("10.40.0.1:40000", "10.40.0.0/24");
+
+    for _ in 0..100 {
+        let response = server
+            .get("/Patient")
+            .add_header(AUTHORIZATION, bearer("garbage"))
+            .add_header(X_FORWARDED_FOR, HeaderValue::from_static("198.51.100.21"))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(sink.with_outcome("8"), FLOOD_EVENTS);
+
+    for _ in 0..3 {
+        let response = server
+            .get("/Patient")
+            .add_header(AUTHORIZATION, bearer("garbage"))
+            .add_header(X_FORWARDED_FOR, HeaderValue::from_static("198.51.100.22"))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(sink.with_outcome("8"), FLOOD_EVENTS + 3);
+
+    let notices = sink.counting_notice_descriptions();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("198.51.100.21"), "{notices:?}");
+    assert!(!notices[0].contains("10.40.0.1"), "{notices:?}");
+}
+
+#[tokio::test]
+async fn a_forwarded_address_from_an_untrusted_peer_is_ignored() {
+    let (server, sink) = server_trusting("203.0.113.18:40000", "10.40.1.0/24");
+
+    for i in 0..100 {
+        let forwarded = HeaderValue::from_str(&format!("192.0.2.{i}")).unwrap();
+        let response = server
+            .get("/Patient")
+            .add_header(AUTHORIZATION, bearer("garbage"))
+            .add_header(X_FORWARDED_FOR, forwarded)
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    assert_eq!(sink.with_outcome("8"), FLOOD_EVENTS);
+    let notices = sink.counting_notice_descriptions();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("203.0.113.18"), "{notices:?}");
+}
+
+#[tokio::test]
+async fn a_forwarded_address_is_ignored_when_no_proxy_is_trusted() {
+    let (server, sink) = server("203.0.113.19:40000");
+
+    for i in 0..100 {
+        let forwarded = HeaderValue::from_str(&format!("192.0.2.{}", 100 + i)).unwrap();
+        let response = server
+            .get("/Patient")
+            .add_header(AUTHORIZATION, bearer("garbage"))
+            .add_header(X_FORWARDED_FOR, forwarded)
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    assert_eq!(sink.with_outcome("8"), FLOOD_EVENTS);
+    let notices = sink.counting_notice_descriptions();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("203.0.113.19"), "{notices:?}");
 }

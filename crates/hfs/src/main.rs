@@ -1926,6 +1926,7 @@ async fn init_auth_with_audit(
     audit_sink: Arc<dyn AuditSink>,
     tenant_url_routing: bool,
     public_base_url: &str,
+    trusted_proxies: &helios_rest::extractors::TrustedProxies,
 ) -> anyhow::Result<(AuthConfig, Option<Arc<AuthMiddlewareState>>)> {
     let value_errors = AuthConfig::env_value_errors();
     if !value_errors.is_empty() {
@@ -2011,6 +2012,7 @@ async fn init_auth_with_audit(
         tenant_url_routing,
         sessions,
         public_base_url: public_base_url.to_string(),
+        trusted_proxies: trusted_proxies.clone(),
     });
 
     if audit_config.backend != AuditBackend::None {
@@ -2333,6 +2335,7 @@ async fn main() -> anyhow::Result<()> {
         audit_sink,
         config.multitenancy.routing_mode.supports_url_path(),
         &config.base_url,
+        &config.trusted_proxies,
     )
     .await?;
 

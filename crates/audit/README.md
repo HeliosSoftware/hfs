@@ -269,7 +269,13 @@ When the crate tries to attach patient context, it checks in this order:
 `AuditBridge` records:
 
 - **Authentication success** as action `E`, outcome `0`
-- **Authentication failure** (invalid/missing token) as action `E`, outcome `8`
+- **Authentication failure** (invalid/missing token) as action `E`, outcome `8`.
+  The server records the first 10 failures from one client address per minute in
+  full. It counts the rest and records one notice when counting starts and one
+  summary with the count. Both name the address. Behind a reverse proxy listed in
+  `HFS_TRUSTED_PROXIES` the address is the client the proxy reports in
+  `X-Forwarded-For`; without that setting it is the proxy, and all clients behind
+  it share one allowance
 - **Authorization grant** (scope check passed) as action `E`, outcome `0`, with resource type and operation
 - **Authorization denial** (insufficient scopes) as action `E`, outcome `8`, with resource type and operation
 
