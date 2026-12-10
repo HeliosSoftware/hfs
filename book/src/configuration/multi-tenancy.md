@@ -37,7 +37,7 @@ curl http://localhost:8080/clinic-b/Patient
 | `HFS_TENANT_ROUTING_MODE` | `header_only` | How tenant is resolved from the request |
 | `HFS_TENANT_STRICT_VALIDATION` | `false` | Return an error if URL and header tenant disagree |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim carrying the tenant id when authentication is enabled |
-| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt |
+| `HFS_AUTH_REQUIRE_TENANT_CLAIM` | `false` | Never serve a token without the tenant claim from the default tenant: a user token is refused `401`; a token whose scopes are all `system/` scopes keeps the cross-tenant admin API and is refused `403` on tenant-scoped routes |
 
 With authentication enabled, a token that carries the tenant claim is bound to
 that tenant. It is refused `403` on the cross-tenant admin API
@@ -48,10 +48,15 @@ A token that carries no tenant claim is served from `HFS_DEFAULT_TENANT`, and
 refused `403` when the request names another tenant. Each request served that
 way is logged at `debug` and counted in `auth_tenant_claim_fallback_total` on
 `/metrics`. In a multi-tenant deployment where every user must belong to a
-tenant, set `HFS_AUTH_REQUIRE_TENANT_CLAIM=true`: a token without the claim is
-then refused `401`. A token whose scopes are all `system/` scopes (no `user/`
-or `patient/` scope) stays exempt, so the web UI's service token and the
-cross-tenant admin API keep working.
+tenant, set `HFS_AUTH_REQUIRE_TENANT_CLAIM=true`: a user token without the
+claim is then refused `401`. A token whose scopes are all `system/` scopes (no
+`user/` or `patient/` scope) is still accepted without the claim, for the
+cross-tenant admin API only. On every tenant-scoped route it is refused `403`
+instead of being served from the default tenant, whether or not the request
+names a tenant. The one exception is the web UI's conformance self-call: a
+`GET` of `/metadata`, `/SearchParameter` or `/CompartmentDefinition` made with
+the configured `HFS_OUTBOUND_BEARER_TOKEN` is still served from the default
+tenant, and is the only request the counter then counts.
 
 ## Implementation Notes
 
