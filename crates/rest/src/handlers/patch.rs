@@ -50,6 +50,12 @@ use crate::state::AppState;
 /// the type, confined to the launch patient's compartment when that grant
 /// rests on a `patient/` scope. Without a principal (authentication disabled)
 /// nothing is withheld.
+///
+/// A third is the text of a validation failure: the patched resource is
+/// mostly stored content, and an issue can quote any of it, whatever the
+/// patch did (#3743). Without `read` the `422` keeps each issue's `severity`,
+/// `code` and `expression` and carries [`WITHHELD_ISSUE_TEXT`] in place of
+/// its text.
 pub(crate) struct StoredContentGrant(Option<PatientCompartment>);
 
 impl StoredContentGrant {
@@ -129,6 +135,36 @@ impl StoredContentGrant {
         })
     }
 
+    /// `error`, a refusal to store the patched form of `existing`, as it is
+    /// answered: a validation failure loses its issue text (see
+    /// [`without_issue_text`]) unless the grant covers reading `existing`.
+    pub(crate) fn validation_refusal(
+        &self,
+        registry: impl FnOnce() -> Arc<RwLock<SearchParameterRegistry>>,
+        existing: &StoredResource,
+        error: RestError,
+    ) -> RestError {
+        let may_read = self.0.as_ref().is_some_and(|compartment| {
+            compartment.is_member(registry, existing.fhir_version(), existing.content())
+        });
+        if may_read {
+            error
+        } else {
+            without_issue_text(error)
+        }
+    }
+
+    /// [`Self::validation_refusal`] for a conditional patch and a Bundle
+    /// entry. As for the patched resource in their answers, only a grant that
+    /// covers every resource of the type keeps the issue text.
+    pub(crate) fn unseen_validation_refusal(&self, error: RestError) -> RestError {
+        if self.is_unconfined() {
+            error
+        } else {
+            without_issue_text(error)
+        }
+    }
+
     /// Whether the patched resource may be returned: the grant must cover the
     /// resource as it was before the patch and as it is stored now.
     pub(crate) fn discloses(
@@ -170,6 +206,37 @@ fn use_needs_read(resource_type: &str, entry: Option<&str>, usage: StoredContent
     }
 }
 
+/// The text of every issue of a validation failure answered to a caller that
+/// may not read the patched resource.
+pub(crate) const WITHHELD_ISSUE_TEXT: &str = "The patched resource is not valid. The text of this \
+     issue is withheld: it can quote stored content, and the request carries no read grant that \
+     covers the resource";
+
+/// `error` without the text of its issues, when it is a validation failure
+/// ([`RestError::ValidationFailed`]): each issue keeps its `severity`, `code`,
+/// `expression` and `location`, loses `diagnostics`, and has
+/// [`WITHHELD_ISSUE_TEXT`] as its `details`. Any other error is returned as
+/// it is.
+fn without_issue_text(error: RestError) -> RestError {
+    let mut outcome = match error {
+        RestError::ValidationFailed { outcome } => outcome,
+        other => return other,
+    };
+    if let Some(outcome) = outcome.as_object_mut() {
+        outcome.remove("text");
+    }
+    if let Some(issues) = outcome.get_mut("issue").and_then(Value::as_array_mut) {
+        for issue in issues.iter_mut().filter_map(Value::as_object_mut) {
+            issue.remove("diagnostics");
+            issue.insert(
+                "details".to_string(),
+                serde_json::json!({"text": WITHHELD_ISSUE_TEXT}),
+            );
+        }
+    }
+    RestError::ValidationFailed { outcome }
+}
+
 /// Handler for the patch interaction.
 ///
 /// Applies a partial update to a resource.
@@ -179,6 +246,8 @@ fn use_needs_read(resource_type: &str, entry: Option<&str>, usage: StoredContent
 /// `Prefer: return=minimal` (or with the OperationOutcome it asked for), and
 /// a patch that tests or relocates stored content (a JSON Patch `test`,
 /// `copy` or `move`, a FHIRPath `where()` predicate) is refused with `403`.
+/// A `422` for a patched resource that fails validation keeps the `severity`,
+/// `code` and `expression` of its issues for that caller, and not their text.
 /// See `StoredContentGrant`.
 ///
 /// # HTTP Request
@@ -329,6 +398,13 @@ where
         principal.as_ref().map(|p| &p.0),
     )?;
 
+    let invalid = |error: RestError| {
+        read.validation_refusal(
+            || state.storage().search_param_registry(tenant.context()),
+            &existing,
+            error,
+        )
+    };
     state
         .validation()
         .check_write(
@@ -337,8 +413,10 @@ where
             &resource_type,
             &patched_content,
         )
-        .await?;
-    super::sof::reject_unknown_view_definition_resource(&resource_type, &patched_content)?;
+        .await
+        .map_err(invalid)?;
+    super::sof::reject_unknown_view_definition_resource(&resource_type, &patched_content)
+        .map_err(invalid)?;
 
     // Update the resource
     let stored = state
@@ -543,7 +621,8 @@ where
                     &resource_type,
                     &patched,
                 )
-                .await?;
+                .await
+                .map_err(|error| read.unseen_validation_refusal(error))?;
             super::subscription_authority::admit_write(
                 &state,
                 &tenant,
@@ -552,7 +631,8 @@ where
                 &patched,
                 principal.as_ref().map(|p| &p.0),
             )?;
-            super::sof::reject_unknown_view_definition_resource(&resource_type, &patched)?;
+            super::sof::reject_unknown_view_definition_resource(&resource_type, &patched)
+                .map_err(|error| read.unseen_validation_refusal(error))?;
             let stored = state
                 .storage()
                 .update(tenant.context(), &current, patched)

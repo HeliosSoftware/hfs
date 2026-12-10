@@ -112,6 +112,9 @@ struct RestPatchValidator<'a> {
     validation: &'a crate::validation::ValidationService,
     default_fhir_version: FhirVersion,
     authority: &'a (dyn Fn(&str, &Value) -> RestResult<()> + Send + Sync),
+    /// The caller, whose `read` grant on the patched type decides whether a
+    /// validation failure keeps its issue text (see `StoredContentGrant`).
+    principal: Option<&'a Principal>,
     /// The authority refusal of the entry that failed the transaction, kept
     /// so the bundle answers with it rather than with the `422` a rejected
     /// candidate is given.
@@ -152,6 +155,8 @@ impl PatchCandidateValidator for RestPatchValidator<'_> {
         resource_type: &str,
         candidate: &Value,
     ) -> Result<(), Value> {
+        let read = StoredContentGrant::of(self.principal, resource_type);
+        let invalid = |error: RestError| read.unseen_validation_refusal(error).client_outcome().1;
         self.validation
             .check_write(
                 tenant.tenant_id().as_str(),
@@ -160,9 +165,9 @@ impl PatchCandidateValidator for RestPatchValidator<'_> {
                 candidate,
             )
             .await
-            .map_err(|error| error.client_outcome().1)?;
+            .map_err(invalid)?;
         super::sof::reject_unknown_view_definition_resource(resource_type, candidate)
-            .map_err(|error| error.client_outcome().1)?;
+            .map_err(invalid)?;
         if super::subscription_authority::is_judged(resource_type)
             && let Err(refusal) = (self.authority)(resource_type, candidate)
         {
@@ -1065,6 +1070,7 @@ where
         validation: state.validation(),
         default_fhir_version: state.config().default_fhir_version,
         authority: &patch_authority,
+        principal,
         authority_refusal: std::sync::Mutex::new(None),
     };
     let result = state
@@ -2370,6 +2376,7 @@ where
         validation: state.validation(),
         default_fhir_version: state.config().default_fhir_version,
         authority: &judged_above,
+        principal,
         authority_refusal: std::sync::Mutex::new(None),
     };
     let mut candidate = candidate;
@@ -8696,6 +8703,7 @@ mod tests {
             validation: &validation,
             default_fhir_version: FhirVersion::default(),
             authority: &refuse,
+            principal: None,
             authority_refusal: std::sync::Mutex::new(None),
         };
         let tenant = helios_persistence::tenant::TenantContext::system();
@@ -8739,6 +8747,7 @@ mod tests {
             validation: &validation,
             default_fhir_version: FhirVersion::default(),
             authority: &admit,
+            principal: None,
             authority_refusal: std::sync::Mutex::new(None),
         };
         validator
@@ -8761,6 +8770,7 @@ mod tests {
             validation: &validation,
             default_fhir_version: FhirVersion::default(),
             authority: &refuse,
+            principal: None,
             authority_refusal: std::sync::Mutex::new(None),
         };
         validator
