@@ -141,7 +141,7 @@ use helios_persistence::core::{
     BulkExportJobStore, BulkSubmitJobStore, CountBasis, ExportStatus, ResourceCountDelta,
     ResourceStorage, WriteMarker, bucket_floor,
 };
-use helios_persistence::error::StorageResult;
+use helios_persistence::error::{BackendError, StorageError, StorageResult};
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
@@ -1028,6 +1028,16 @@ async fn timed_probe<T>(
         Ok(Ok(value)) => {
             dashboard_metrics::record_storage_query(query, elapsed, true);
             Some(value)
+        }
+        // A busy connection pool: the next refresh asks again.
+        Ok(Err(StorageError::Backend(BackendError::PoolExhausted { .. }))) => {
+            dashboard_metrics::record_storage_query(query, elapsed, false);
+            debug!(
+                tenant = %tenant,
+                probe = what,
+                "dashboard reconcile: connection pool busy; keeping the previous value"
+            );
+            None
         }
         Ok(Err(error)) => {
             dashboard_metrics::record_storage_query(query, elapsed, false);
