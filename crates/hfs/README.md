@@ -235,6 +235,8 @@ cargo build -p helios-hfs --features sqlite
 ./target/release/hfs --database-url :memory:
 ```
 
+On Unix, a SQLite database file the server creates is owner-only (`0600`), and SQLite gives its `-wal` and `-shm` files the same mode; a directory the server creates to hold a database is `0700`. An existing database file or directory keeps its mode, so when upgrading an existing deployment run `chmod 600` on the database and its `-wal` and `-shm` files yourself.
+
 ### PostgreSQL
 
 ```bash
