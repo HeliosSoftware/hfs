@@ -796,7 +796,10 @@ A view that passes the lint is still refused with `422` before any rows are eval
 its rows cross more than `MAX_CROSSED_ITERATIONS` (8) iterations: sibling `forEach`,
 `forEachOrNull` and `repeat` clauses, each of which multiplies the rows of the others. A
 clause with iterations nested in it counts as those iterations, and a `unionAll` as its
-widest branch. `sof-cli` and `pysof` report it as an invalid ViewDefinition. The HFS
+widest branch. A nested clause counts in addition to its parent when its path does not
+navigate from the parent element, for example `%resource.name` or `(1 | 2)`: only member
+steps, `$this`, indexers, `as`/`is` and the functions `where`, `ofType`, `extension`,
+`first`, `last`, `tail`, `skip`, `take`, `single` and `distinct` are taken to navigate. `sof-cli` and `pysof` report it as an invalid ViewDefinition. The HFS
 server's in-database runners apply the same limit; see the
 [view shape limits](../../book/src/ch06-sql-on-fhir.md#view-shape-limits).
 

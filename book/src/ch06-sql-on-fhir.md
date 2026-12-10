@@ -433,7 +433,7 @@ OperationOutcome whose message names the limit.
 
 | Limit | Value | Runners | What is counted |
 |-------|-------|---------|-----------------|
-| Crossed iterations | 8 | All: SQLite, PostgreSQL, MongoDB, the in-process engine (S3, `sof-cli`, `sof-server`, `pysof`) | The `forEach`, `forEachOrNull` and `repeat` clauses each row takes one element from. Sibling clauses add up, because each multiplies the rows of the others. A clause with iterations nested in it counts as those iterations, and a `unionAll` counts as its widest branch. |
+| Crossed iterations | 8 | All: SQLite, PostgreSQL, MongoDB, the in-process engine (S3, `sof-cli`, `sof-server`, `pysof`) | The `forEach`, `forEachOrNull` and `repeat` clauses each row takes one element from. Sibling clauses add up, because each multiplies the rows of the others. A clause with iterations nested in it counts as those iterations, unless a nested path does not navigate from its parent element (see below); then it counts in addition to its parent. A `unionAll` counts as its widest branch. |
 | `unionAll` alternatives | 64 | SQLite, PostgreSQL, MongoDB | The `unionAll` branches after every nested `unionAll` is distributed to the top of the view; sibling unions multiply. |
 
 For example, a view with one `forEach` each over a Patient's `name`,
@@ -441,6 +441,16 @@ For example, a view with one `forEach` each over a Patient's `name`,
 SQL-on-FHIR specification's `ConditionFlat` example; a `forEach: "contact"`
 with a nested `forEach: "telecom"` crosses one. The count does not see the
 data: a few crossed iterations over large arrays are still expensive.
+
+A nested iteration counts as one with its parent only when its path navigates
+from the parent element. Paths made of member steps, `$this`, indexers,
+`as`/`is` and the functions `where`, `ofType`, `extension`, `first`, `last`,
+`tail`, `skip`, `take`, `single` and `distinct` do. Any other nested path
+counts as one more crossed iteration, because it can return the same elements
+for every parent element: a path that starts from `%resource`,
+`%rootResource`, `%context` or a constant, a literal collection such as
+`(1 | 2)`, a union, or another function. A `forEach: "contact"` with a nested
+`forEach: "%resource.telecom"` crosses two.
 
 ---
 
