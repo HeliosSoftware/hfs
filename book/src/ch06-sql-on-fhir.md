@@ -162,15 +162,21 @@ Security model (default-deny):
   pinned to the validated addresses (this defeats DNS rebinding). By default a name
   that resolves to a private, loopback, link-local, or otherwise non-public address
   is **blocked**. Non-public includes the IPv6 documentation, benchmarking,
-  discard-only, ORCHID / DRIP identifier and SRv6 SID ranges. An IPv6 address
+  discard-only, ORCHID / DRIP identifier and SRv6 SID ranges, and every other
+  IPv6 address outside global unicast `2000::/3` (unallocated or reserved
+  space). An IPv6 address
   that carries an IPv4 address (IPv4-mapped, IPv4-compatible, IPv4-translated,
-  NAT64, 6to4, Teredo, ISATAP) is judged by that IPv4 address.
+  NAT64, 6to4, Teredo, ISATAP) is judged by that IPv4 address. Outside
+  `2000::/3` only the IPv4-mapped, IPv4-compatible, IPv4-translated and NAT64
+  `64:ff9b::/96` forms can pass, so a NAT64 address that carries a public IPv4
+  address stays reachable.
 - **Internal servers and load balancers** (e.g. Traefik) addressed by hostname are
   supported via `SOF_RESOLVE_ALLOW_PRIVATE_ADDRESSES=true` /
   `--resolve-allow-private-addresses`, which permits allowlisted hosts to resolve
   to RFC1918 / IPv6-ULA addresses (and the deprecated IPv6 site-local
   `fec0::/10`). Even then, **loopback and link-local (including
-  the `169.254.169.254` cloud-metadata endpoint) remain blocked**. Allowlisting a
+  the `169.254.169.254` cloud-metadata endpoint) remain blocked**, and so does
+  the unallocated IPv6 space outside `2000::/3`. Allowlisting a
   literal IP (e.g. `https://10.0.0.5/r4`) is also accepted as an explicit operator
   decision.
 - `http://` is permitted only where an `http://` base is explicitly allowlisted;
