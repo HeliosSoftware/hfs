@@ -29,6 +29,9 @@
 
 #![cfg(feature = "elasticsearch")]
 
+#[path = "common/elasticsearch_timeout.rs"]
+mod elasticsearch_timeout;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -1530,6 +1533,8 @@ mod es_integration {
             ElasticsearchBackend::with_shared_registry(
                 ElasticsearchConfig {
                     nodes: vec![node.url.clone()],
+                    request_timeout_ms:
+                        crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS,
                     index_prefix: format!("hfs_{}", Uuid::new_v4().simple()),
                     number_of_replicas: 0,
                     ..Default::default()
@@ -1866,6 +1871,8 @@ mod es_integration {
             ElasticsearchBackend::with_shared_registry(
                 ElasticsearchConfig {
                     nodes: vec![node.url.clone()],
+                    request_timeout_ms:
+                        crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS,
                     index_prefix: format!("hfs_{}", Uuid::new_v4().simple()),
                     number_of_replicas: 0,
                     ..Default::default()
@@ -2033,6 +2040,8 @@ mod es_integration {
             ElasticsearchBackend::with_shared_registry(
                 ElasticsearchConfig {
                     nodes: vec![node.url.clone()],
+                    request_timeout_ms:
+                        crate::elasticsearch_timeout::SHARED_NODE_REQUEST_TIMEOUT_MS,
                     index_prefix: format!("hfs_{}", Uuid::new_v4().simple()),
                     number_of_replicas: 0,
                     ..Default::default()

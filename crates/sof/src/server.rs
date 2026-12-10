@@ -165,6 +165,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create the server address
     let addr = SocketAddr::from((host, config.port));
     info!("Server listening on {}", addr);
+    helios_observability::exposure::warn_if_exposed(
+        "sof-server",
+        addr.ip(),
+        "run views, read what SOF_SERVER_SOURCE_PREFIXES allows, and use the terminology server",
+    );
 
     // Create the server
     let listener = tokio::net::TcpListener::bind(addr).await?;

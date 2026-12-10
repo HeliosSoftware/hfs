@@ -467,7 +467,9 @@ other than the common ones.
   OR list on any backend. Token hierarchy therefore requires `HFS_TERMINOLOGY_SERVER`.
 - **`:in` / `:not-in`** — handled at the REST layer: `:in` is expanded against a terminology
   server before the query reaches the backend; `:not-in` returns `501 Not Implemented`. No
-  backend resolves these natively.
+  backend resolves these natively. When an `:in` or token `:above`/`:below` expansion fails,
+  `Prefer: handling=strict` fails the search (`400`/`422`/`501`/`503`) and lenient handling drops
+  the parameter with a searchset warning (#3466; see [`crates/rest/README.md`](../rest/README.md)).
 - **Chained / `_has`** — chained and reverse-chained parameters are resolved by the persistence
   layer's backend-agnostic resolver (`search::resolve_chains`): each hop is one plain `search()`
   against the backend, and the result is folded into an `_id` filter
@@ -698,6 +700,8 @@ cargo build --bin hfs --release
 ```
 
 SQLite handles all CRUD operations, versioning, history, and search using its built-in FTS5 full-text search engine. Data is stored in `fhir.db` by default.
+
+**File permissions.** On Unix, a SQLite database file the server creates is owner-only (`0600`), and SQLite gives its `-wal` and `-shm` files the same mode; a directory the server creates to hold a database is `0700`. An existing database file or directory keeps its mode, so when upgrading an existing deployment run `chmod 600` on the database and its `-wal` and `-shm` files yourself.
 
 **Schema version.** Startup records the SQLite schema version in the `schema_version` table. A build refuses to start on a database file that records a newer schema version than its own, one a newer HFS release has already upgraded: startup fails before any migration or startup index step runs, the recorded version and the indexes stay as they were, and the error names the database file and both versions and says the database was written by a newer HFS. The recorded version is never lowered, and a crash while it is written no longer leaves the table empty. There is no override. HFS releases from before this check (#2365) still start on such a database and run their own startup index steps on it.
 
