@@ -53,7 +53,8 @@
 //! - `FHIRPATH_ALLOWED_HOSTS` / `--allowed-hosts`: Host names requests may be
 //!   addressed to, comma-separated, `*` for any; a request whose `Host` names
 //!   another host gets 421. Empty (default): only the loopback names on a
-//!   loopback bind, no check on any other bind
+//!   loopback bind, no check on any other bind. More than one `Host` header
+//!   gets 400, whatever this is set to
 //! - `FHIRPATH_LOG_LEVEL` / `--log-level`: Log level (default: info)
 //! - `FHIRPATH_ENABLE_CORS` / `--enable-cors`: Enable CORS (default: true)
 //! - `FHIRPATH_CORS_ORIGINS` / `--cors-origins`: Allowed origins (default: *)
@@ -100,7 +101,7 @@ use axum::{
     routing::{get, post},
 };
 use clap::Parser;
-use helios_observability::allowed_hosts::AllowedHosts;
+use helios_observability::allowed_hosts::{AllowedHosts, Refusal};
 use helios_observability::redact::redact_url;
 use http::{HeaderValue, Method};
 use std::net::SocketAddr;
@@ -447,9 +448,9 @@ pub fn create_app(config: &ServerConfig) -> Router {
     app = app.merge(helios_observability::metrics::router());
 
     // Refuse a request addressed to a host this server does not answer to,
-    // on every route, `/health` and `/metrics` included.
-    app =
-        helios_observability::allowed_hosts::guard(app, allowed_hosts(config), misdirected_request);
+    // or with more than one `Host` header, on every route, `/health` and
+    // `/metrics` included.
+    app = helios_observability::allowed_hosts::guard(app, allowed_hosts(config), host_refusal);
 
     // Per-request metrics and trace span, around the check so that a refused
     // request is counted too.
@@ -470,23 +471,27 @@ pub fn allowed_hosts(config: &ServerConfig) -> AllowedHosts {
     AllowedHosts::new(bind_host, &config.allowed_hosts, None)
 }
 
-/// The `421` answered to a request addressed to a host outside the allow-list.
-fn misdirected_request() -> axum::response::Response {
+/// The `400` answered to a request with more than one `Host` header, or the
+/// `421` answered to one addressed to a host outside the allow-list.
+fn host_refusal(reason: Refusal) -> axum::response::Response {
     use axum::response::IntoResponse;
 
+    let (code, diagnostics) = match reason {
+        Refusal::DuplicateHost => ("invalid", "the request carries more than one Host header"),
+        Refusal::UnknownHost => (
+            "forbidden",
+            "the request names a host this server does not answer to; list the host in FHIRPATH_ALLOWED_HOSTS to allow it",
+        ),
+    };
     let operation_outcome = serde_json::json!({
         "resourceType": "OperationOutcome",
         "issue": [{
             "severity": "error",
-            "code": "forbidden",
-            "diagnostics": "the request names a host this server does not answer to; list the host in FHIRPATH_ALLOWED_HOSTS to allow it"
+            "code": code,
+            "diagnostics": diagnostics
         }]
     });
-    (
-        http::StatusCode::MISDIRECTED_REQUEST,
-        axum::Json(operation_outcome),
-    )
-        .into_response()
+    (reason.status(), axum::Json(operation_outcome)).into_response()
 }
 
 /// Build CORS layer from configuration

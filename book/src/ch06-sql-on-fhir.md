@@ -355,7 +355,7 @@ curl -X POST http://localhost:8080/\$sql-run \
 |----------|---------|-------------|
 | `SOF_SERVER_PORT` | `8080` | Server port |
 | `SOF_SERVER_HOST` | `127.0.0.1` | Host to bind |
-| `SOF_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `SOF_CORS_ORIGINS` is `*` |
+| `SOF_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `SOF_CORS_ORIGINS` is `*` |
 | `SOF_LOG_LEVEL` | `info` | Log level |
 | `SOF_MAX_BODY_SIZE` | `10485760` | Max request body (bytes; applies to the decompressed body for compressed requests) |
 | `SOF_REQUEST_TIMEOUT` | `30` | Request timeout (seconds) |

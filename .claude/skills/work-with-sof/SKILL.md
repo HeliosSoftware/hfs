@@ -13,7 +13,7 @@ Use this when working in `helios-sof`, `sof-cli`, `sof-server`, or ViewDefinitio
 |---|---|---|
 | `SOF_SERVER_PORT` | `8080` | Server port |
 | `SOF_SERVER_HOST` | `127.0.0.1` | Host to bind |
-| `SOF_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `SOF_CORS_ORIGINS` is `*` |
+| `SOF_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `SOF_CORS_ORIGINS` is `*` |
 | `SOF_LOG_LEVEL` | `info` | Log level |
 | `SOF_MAX_BODY_SIZE` | `10485760` | Max request body size in bytes, applied after decompression |
 | `SOF_REQUEST_TIMEOUT` | `30` | Request timeout in seconds |

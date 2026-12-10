@@ -368,6 +368,8 @@ that authenticates callers, unless everything it can reach is meant to be open.
   page from reaching the server through DNS rebinding. `SOF_ALLOWED_HOSTS`
   lists further names, and `*` turns the check off. Any other bind is not
   checked until names are listed.
+- A request with more than one `Host` header is refused with `400`, on any
+  bind and whatever `SOF_ALLOWED_HOSTS` is set to.
 - The `Host` check alone does not stop cross-origin reads. `SOF_CORS_ORIGINS`
   defaults to `*`, so a page on any origin can call the server and read the
   answer without a rebind. Set `SOF_CORS_ORIGINS` to the origins that need
@@ -392,7 +394,7 @@ compressed and returned as-is.
 |----------|-------------|---------|
 | `SOF_SERVER_PORT` | Server port | `8080` |
 | `SOF_SERVER_HOST` | Server host address. Any other address than loopback is logged as a warning at startup: see [Network placement](#network-placement) | `127.0.0.1` |
-| `SOF_ALLOWED_HOSTS` | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. Empty: checked only when `SOF_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included) or is not an IP address, in which case `sof-server` binds `127.0.0.1`; then only `localhost` and loopback addresses are allowed. Any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound `sof-server`, list the public name here. The check alone does not stop a page on another origin from reading answers while `SOF_CORS_ORIGINS` is `*`: see [Network placement](#network-placement) | (empty) |
+| `SOF_ALLOWED_HOSTS` | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. A request with more than one `Host` header is refused with `400`, whatever this is set to. Empty: checked only when `SOF_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included) or is not an IP address, in which case `sof-server` binds `127.0.0.1`; then only `localhost` and loopback addresses are allowed. Any other bind is not checked. Loopback names stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound `sof-server`, list the public name here. The check alone does not stop a page on another origin from reading answers while `SOF_CORS_ORIGINS` is `*`: see [Network placement](#network-placement) | (empty) |
 | `SOF_LOG_LEVEL` | Log level (error, warn, info, debug, trace) | `info` |
 | `SOF_MAX_BODY_SIZE` | Maximum request body size in bytes (applies to the decompressed body for compressed requests) | `10485760` (10MB) |
 | `SOF_REQUEST_TIMEOUT` | Request timeout in seconds | `30` |

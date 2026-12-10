@@ -70,7 +70,8 @@
 //! - `SOF_SERVER_HOST` / `--host`: Server host (default: 127.0.0.1)
 //! - `SOF_ALLOWED_HOSTS` / `--allowed-hosts`: Host names requests may be addressed to,
 //!   comma-separated, `*` for any; a request whose `Host` names another host gets 421.
-//!   Empty (default): only the loopback names on a loopback bind, no check on any other bind
+//!   Empty (default): only the loopback names on a loopback bind, no check on any other bind.
+//!   More than one `Host` header gets 400, whatever this is set to
 //! - `SOF_LOG_LEVEL` / `--log-level`: Log level (default: info)
 //! - `SOF_MAX_BODY_SIZE` / `--max-body-size`: Max request size in bytes (default: 10MB).
 //!   Applies to the decompressed body for compressed requests.

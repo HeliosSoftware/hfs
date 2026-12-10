@@ -144,3 +144,47 @@ async fn listed_hosts_are_answered_and_a_star_turns_the_check_off() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn more_than_one_host_header_is_refused_whatever_the_allow_list_is() {
+    let configs = || {
+        [
+            HtsConfig::default(),
+            HtsConfig {
+                host: "0.0.0.0".to_string(),
+                ..HtsConfig::default()
+            },
+            HtsConfig {
+                allowed_hosts: "*".to_string(),
+                ..HtsConfig::default()
+            },
+        ]
+    };
+    for (first, second) in [
+        ("localhost:8090", REBOUND),
+        (REBOUND, "localhost:8090"),
+        ("localhost:8090", "localhost:8090"),
+    ] {
+        for config in configs() {
+            let response = app(config)
+                .oneshot(
+                    Request::get("/health")
+                        .header("host", first)
+                        .header("host", second)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{first} {second}"
+            );
+            assert_eq!(
+                response.headers().get("content-type").unwrap(),
+                "application/fhir+json"
+            );
+        }
+    }
+}
