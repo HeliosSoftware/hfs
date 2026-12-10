@@ -405,6 +405,35 @@ impl ImportIdentities {
     }
 }
 
+/// Whether `check_import_owner` refuses this one resource against the current
+/// store. The REST resource table must exist.
+pub(crate) async fn import_owner_refuses(
+    client: &impl GenericClient,
+    kind: ResourceKind,
+    source_id: &str,
+    url: &str,
+    version: Option<&str>,
+) -> Result<bool, HtsError> {
+    let version = if matches!(kind, ResourceKind::ConceptMap) {
+        None
+    } else {
+        version
+    };
+    let mut identities = ImportIdentities {
+        has_resources: true,
+        code_systems: KindIdentities::default(),
+        value_sets: KindIdentities::default(),
+        concept_maps: KindIdentities::default(),
+    };
+    let loaded = KindIdentities::load(client, kind, &[(source_id, url, version)], true).await?;
+    *identities.kind(kind) = loaded;
+    match identities.check_import_owner(kind, source_id, url, version) {
+        Err(HtsError::Conflict(_)) => Ok(true),
+        Ok(()) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 impl KindIdentities {
     /// `resources` holds `(source id, url, version)` for every resource of this
     /// kind in the write.
@@ -660,6 +689,27 @@ pub(crate) async fn read(
             .into_resource(kind, id)
         })
         .transpose()
+}
+
+/// The `authority_rank` of the normalized row with this public id; `None` when
+/// there is no such row or no source has ranked it.
+pub(crate) async fn authority_rank(
+    client: &impl GenericClient,
+    kind: ResourceKind,
+    id: &str,
+) -> Result<Option<i32>, HtsError> {
+    client
+        .query_opt(
+            &format!(
+                "SELECT authority_rank FROM {} WHERE {} = $1",
+                kind.table(),
+                kind.postgres_identity_expression()
+            ),
+            &[&id],
+        )
+        .await
+        .map_err(storage_error)
+        .map(|row| row.and_then(|row| row.get(0)))
 }
 
 /// Instance operations that only need a URL must not hydrate large CodeSystems.

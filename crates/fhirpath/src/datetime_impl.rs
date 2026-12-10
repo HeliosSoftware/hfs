@@ -34,6 +34,28 @@ pub fn parse_date(date_str: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(&normalized, "%Y-%m-%d").ok()
 }
 
+/// Whether `s` is a FHIRPath date string, as `String.toDate()` accepts it:
+/// `YYYY`, `YYYY-MM` or `YYYY-MM-DD`, naming a real calendar date from year 1
+/// to 9999. A string with a time part is a dateTime, not a date (#3448).
+pub fn is_date_string(s: &str) -> bool {
+    let b = s.as_bytes();
+    let digits = |from: usize, to: usize| b[from..to].iter().all(u8::is_ascii_digit);
+    let well_formed = match b.len() {
+        4 => digits(0, 4),
+        7 => digits(0, 4) && b[4] == b'-' && digits(5, 7),
+        10 => digits(0, 4) && b[4] == b'-' && digits(5, 7) && b[7] == b'-' && digits(8, 10),
+        _ => false,
+    };
+    if !well_formed {
+        return false;
+    }
+    let field = |from: usize, to: usize| s[from..to].parse::<u32>().unwrap_or(0);
+    let year = field(0, 4);
+    let month = if b.len() >= 7 { field(5, 7) } else { 1 };
+    let day = if b.len() == 10 { field(8, 10) } else { 1 };
+    year >= 1 && NaiveDate::from_ymd_opt(year as i32, month, day).is_some()
+}
+
 /// Parses a time string to a NaiveTime
 /// Handles various time formats: HH, HH:mm, HH:mm:ss, HH:mm:ss.sss
 pub fn parse_time(time_str: &str) -> Option<NaiveTime> {
@@ -361,21 +383,7 @@ pub fn to_date(value: &EvaluationResult) -> Option<String> {
                 None
             }
         }
-        EvaluationResult::String(s, _, _) => {
-            // Try to interpret as a date
-            if parse_date(s).is_some() {
-                Some(s.clone())
-            } else if let Some(parts) = s.split_once('T') {
-                // Try to extract date part from a datetime string
-                if parse_date(parts.0).is_some() {
-                    Some(parts.0.to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
+        EvaluationResult::String(s, _, _) if is_date_string(s) => Some(s.clone()),
         _ => None,
     }
 }
@@ -493,6 +501,50 @@ mod tests {
             to_date(&EvaluationResult::string("2015-01-01".to_string())),
             Some("2015-01-01".to_string())
         );
+        // A string with a time part, or one naming no real date, is not a date (#3448).
+        for s in ["2015-02-04T14:34", "2015-02-30", "not-a-date"] {
+            assert_eq!(
+                to_date(&EvaluationResult::string(s.to_string())),
+                None,
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_date_string() {
+        for s in [
+            "2015",
+            "2015-02",
+            "2015-02-04",
+            "2016-02-29",
+            "0001-01-01",
+            "9999-12-31",
+        ] {
+            assert!(is_date_string(s), "{s} is a date");
+        }
+        for s in [
+            "2015-02-04T14:34",
+            "2015-02-04T",
+            "2015-02-30",
+            "2015-02-29",
+            "2015-13",
+            "2015-00",
+            "2015-01-00",
+            "0000",
+            "not-a-date",
+            "",
+            "201",
+            "20150",
+            "2015-2-4",
+            "+2015",
+            "2015/02/04",
+            "2015-02-04Z",
+            "2015-02-04 ",
+            "\u{FF12}\u{FF10}\u{FF11}\u{FF15}",
+        ] {
+            assert!(!is_date_string(s), "{s:?} is not a date");
+        }
     }
 
     #[test]

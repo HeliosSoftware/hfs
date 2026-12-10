@@ -91,7 +91,7 @@ jobs:
           # variable name (FHIRPATH_/SOF_/HFS_TERMINOLOGY_SERVER); sof and hfs propagate
           # theirs into the embedded FHIRPath engine. Since #217 there is no built-in
           # default, so an unset value is not a fallback -- %terminologies, memberOf,
-          # subsumes and the :in/:not-in search modifiers all fail outright.
+          # subsumes and the :in and token :below/:above search modifiers all fail outright.
           # HTS serves operations at the root of its base URL: no /r4 or /r5 segment.
           TERMINOLOGY_SERVER_URL: https://hts.heliossoftware.com
           # LLM provider key for hfs natural-language search. Only the hfs leg receives
@@ -171,17 +171,29 @@ jobs:
           elif [ "$SERVER_NAME" = "hfs" ]; then
             SERVICE_DESCRIPTION="Helios FHIR Server"
             SERVICE_EXEC_START="/opt/$SERVER_NAME/$SERVER_NAME --host 0.0.0.0"
+            # Authentication is off by design (#2742). This instance is a public
+            # demo with no real data: its database is wiped on every deploy and
+            # reseeded with the test corpus below. HFS enforces no access control
+            # here; any restriction belongs to the reverse proxy in front of
+            # HFS_PUBLIC_URL. Do not copy this unit for a deployment that holds
+            # real data. To turn auth on here, add
+            # HFS_AUTH_ENABLED=true and the other HFS_AUTH_* settings to
+            # /etc/hfs/hfs.env (kept across deploys, see below) and give the seed
+            # step a bearer token, or its unauthenticated $bulk-submit gets 401.
             # HFS_SUBSCRIPTIONS_ENABLED is off by default; the release binary is built
             # with --all-features, so the `subscriptions` feature is already compiled in.
             SERVICE_ENV="Environment=\"HFS_SERVER_HOST=0.0.0.0\"\nEnvironment=\"HFS_BASE_URL=${HFS_PUBLIC_URL}\"\nEnvironment=\"HFS_TERMINOLOGY_SERVER=${TERMINOLOGY_SERVER_URL}\"\nEnvironment=\"HFS_SUBSCRIPTIONS_ENABLED=true\"\nEnvironment=\"HFS_NL_SEARCH_MODEL=claude-opus-4-8\"\nEnvironmentFile=-/etc/hfs/hfs.env"
 
             # Secrets live in a root-only EnvironmentFile, fed over stdin so the key
-            # never appears in a command line, the unit file, or the repo. With the
-            # secret unset the file is left alone, so a hand-managed key on the server
-            # survives deploys; the leading "-" above makes a missing file non-fatal.
+            # never appears in a command line, the unit file, or the repo. Only the
+            # HFS_NL_SEARCH_API_KEY line is replaced: other lines, such as HFS_AUTH_*
+            # set by the operator, are kept. The new file is renamed over the old one,
+            # so a failed write leaves the old file in place. With the secret unset the
+            # file is left alone, so a hand-managed key on the server survives deploys;
+            # the leading "-" above makes a missing file non-fatal.
             if [ -n "$HFS_NL_SEARCH_API_KEY" ]; then
               printf 'HFS_NL_SEARCH_API_KEY=%s\n' "$HFS_NL_SEARCH_API_KEY" | \
-                $SSH_CMD "sudo sh -c 'umask 077; mkdir -p /etc/hfs; cat > /etc/hfs/hfs.env'"
+                $SSH_CMD "sudo sh -c 'set -e; umask 077; mkdir -p /etc/hfs; cd /etc/hfs; touch hfs.env; { cat; sed /^HFS_NL_SEARCH_API_KEY=/d hfs.env; } > hfs.env.new; mv hfs.env.new hfs.env'"
             fi
           elif [ "$SERVER_NAME" = "hts" ]; then
             SERVICE_DESCRIPTION="Helios Terminology Server"
@@ -238,7 +250,9 @@ jobs:
       # Consumer: it fetches the manifest and its NDJSON files from S3 itself,
       # so this only kicks the submission off. The corpus is ~19M resources and
       # ingests for hours, so the job does not wait for it to finish; follow it
-      # with POST /$bulk-submit-status or on the UI's Import page.
+      # with POST /$bulk-submit-status or on the UI's Import page. The POST
+      # carries no credential because the public demo runs with auth off by
+      # design (see the hfs unit above).
       - name: Seed hfs via $bulk-submit
         if: inputs.server == 'hfs'
         env:

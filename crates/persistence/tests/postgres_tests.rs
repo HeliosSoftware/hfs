@@ -2389,6 +2389,20 @@ mod postgres_integration {
         .await;
     }
 
+    /// See `index_pending_contract::finished_rebuild_clears_the_marker` (#3271).
+    #[tokio::test]
+    async fn postgres_bulk_submit_finished_rebuild_clears_the_marker() {
+        let _guard = BULK_SUBMIT_TEST_LOCK.lock().await;
+        let backend = Arc::new(create_backend().await);
+        let registries = backend.tenant_registries().clone();
+        index_pending_contract::finished_rebuild_clears_the_marker(
+            backend,
+            registries,
+            &create_tenant("submit-index-pending-ledger"),
+        )
+        .await;
+    }
+
     mod claim_contract {
         use helios_persistence as persistence;
         include!(concat!(
@@ -26602,11 +26616,9 @@ mod postgres_integration {
         assert_eq!(first_outcome["resourceType"], "OperationOutcome");
         assert_eq!(first_outcome["issue"][0]["severity"], "error");
         assert_eq!(first_outcome["issue"][0]["code"], "exception");
-        assert!(
-            first_outcome["issue"][0]["diagnostics"]
-                .as_str()
-                .unwrap()
-                .contains("forced first resource update index failure")
+        assert_eq!(
+            first_outcome["issue"][0]["diagnostics"],
+            helios_persistence::error::INTERNAL_STORAGE_TEXT
         );
         assert!(results[1].is_success() && results[1].created);
         assert_eq!(
@@ -28825,11 +28837,9 @@ mod postgres_integration {
         assert_eq!(results.len(), 3);
         assert!(results[0].is_success() && results[0].created);
         assert_eq!(results[1].outcome, BulkEntryOutcome::ProcessingError);
-        assert!(
-            results[1].operation_outcome.as_ref().unwrap()["issue"][0]["diagnostics"]
-                .as_str()
-                .unwrap()
-                .contains("Failed to update resource")
+        assert_eq!(
+            results[1].operation_outcome.as_ref().unwrap()["issue"][0]["diagnostics"],
+            helios_persistence::error::INTERNAL_STORAGE_TEXT
         );
         assert!(results[2].is_success() && results[2].created);
         assert_eq!(observer.0.lock().unwrap().len(), 1);

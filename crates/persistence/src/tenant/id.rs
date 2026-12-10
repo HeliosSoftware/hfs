@@ -319,6 +319,36 @@ impl TenantId {
         Ok(Self(id.to_string()))
     }
 
+    /// The tenant a verified token's tenant claim binds its bearer to.
+    ///
+    /// `Ok(None)` for an absent or empty claim: the token names no tenant and
+    /// the caller applies its own default. `Ok(Some(_))` for a claim that
+    /// satisfies [`parse`](Self::parse). `Err(_)` for anything else, which
+    /// includes every [reserved](Self::is_reserved) id: such a token is bound
+    /// to no tenant at all, and must not be served from the default one.
+    ///
+    /// Every surface that acts on a token's tenant claim derives the tenant
+    /// here, so they cannot disagree about the same token.
+    ///
+    /// ```
+    /// use helios_persistence::tenant::TenantId;
+    ///
+    /// assert_eq!(TenantId::from_claim(None), Ok(None));
+    /// assert_eq!(TenantId::from_claim(Some("")), Ok(None));
+    /// assert_eq!(
+    ///     TenantId::from_claim(Some("acme")),
+    ///     Ok(Some(TenantId::new("acme")))
+    /// );
+    /// assert!(TenantId::from_claim(Some("__system__")).is_err());
+    /// assert!(TenantId::from_claim(Some("acme corp")).is_err());
+    /// ```
+    pub fn from_claim(claim: Option<&str>) -> Result<Option<Self>, TenantIdError> {
+        match claim {
+            None | Some("") => Ok(None),
+            Some(claim) => Self::parse(claim).map(Some),
+        }
+    }
+
     /// Returns `true` if this id satisfies [`parse`](Self::parse)'s rules.
     ///
     /// For auditing ids that entered through [`new`](Self::new) — a value read
@@ -703,6 +733,33 @@ mod tests {
         let lower = TenantId::parse("acme").expect("lowercase is valid");
         assert_eq!(upper.as_str(), "ACME");
         assert_ne!(upper, lower);
+    }
+
+    #[test]
+    fn from_claim_treats_an_absent_or_empty_claim_as_no_claim() {
+        assert_eq!(TenantId::from_claim(None), Ok(None));
+        assert_eq!(TenantId::from_claim(Some("")), Ok(None));
+    }
+
+    #[test]
+    fn from_claim_accepts_what_parse_accepts() {
+        for id in ["acme", "Acme", "acme/research", "tenant-1.eu_west"] {
+            assert_eq!(
+                TenantId::from_claim(Some(id)),
+                Ok(Some(TenantId::new(id))),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_claim_refuses_reserved_and_malformed_claims() {
+        for &id in RESERVED_TENANT_IDS {
+            assert!(TenantId::from_claim(Some(id)).is_err(), "{id}");
+        }
+        for id in ["acme corp", " ", "/acme", "acme//x", "acme/__system__"] {
+            assert!(TenantId::from_claim(Some(id)).is_err(), "{id:?}");
+        }
     }
 
     #[test]

@@ -8,6 +8,8 @@
 //!
 //! Synchronous `rusqlite` calls are dispatched through
 //! [`tokio::task::spawn_blocking`] to avoid stalling the async runtime.
+//! Work done for a request goes through [`request_blocking`], which stops it
+//! when the request is dropped; startup and import work is not interrupted.
 //!
 //! [`TerminologyBackend`]: crate::traits::TerminologyBackend
 
@@ -16,10 +18,12 @@ pub mod schema;
 mod code_system;
 pub(crate) mod concept_index_cache;
 mod concept_map;
+mod request_scope;
 pub(crate) mod resource_identity;
 mod value_set;
 
 pub(crate) use code_system::invalidate_cs_language_cache;
+pub(crate) use request_scope::request_blocking;
 pub(crate) use value_set::invalidate_cs_id_cache;
 
 use std::collections::{HashMap, HashSet};
@@ -245,7 +249,7 @@ impl SqliteTerminologyBackend {
         query: ResourceSearchQuery,
     ) -> Result<u64, HtsError> {
         let pool = self.pool().clone();
-        tokio::task::spawn_blocking(move || {
+        request_blocking(move || {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -273,16 +277,23 @@ impl SqliteTerminologyBackend {
 /// useless for any working set larger than `max` (e.g. diverse-code `$lookup`
 /// traffic against a 600 K-concept SNOMED system). Random replacement keeps the
 /// same memory ceiling while letting hot keys re-enter the cache.
+///
+/// A key above [`super::BACKEND_CACHE_MAX_KEY_BYTES`] is not stored: the keys
+/// are built from request parameters, so their size is the caller's choice.
+///
+/// Nothing is stored on behalf of a request that has been dropped: its
+/// statements may have been interrupted, and `value` may come from one that
+/// was (see [`request_scope`]).
 pub(crate) fn bounded_cache_insert<K, V, S>(
     map: &mut HashMap<K, V, S>,
     key: K,
     value: V,
     max: usize,
 ) where
-    K: std::hash::Hash + Eq + Clone,
+    K: std::hash::Hash + Eq + Clone + super::CacheKeyBytes,
     S: std::hash::BuildHasher,
 {
-    if max == 0 {
+    if max == 0 || !super::cache_key_fits(&key) || request_scope::cancelled() {
         return;
     }
     // Only evict when inserting a genuinely new key would exceed the bound;
@@ -506,7 +517,8 @@ impl SqliteTerminologyBackend {
                  PRAGMA synchronous=NORMAL;
                  PRAGMA mmap_size=2147483648;
                  PRAGMA wal_autocheckpoint=5000;",
-            )
+            )?;
+            request_scope::install(conn)
         });
 
         // Create and WAL-initialize the database file with a single connection
@@ -515,6 +527,10 @@ impl SqliteTerminologyBackend {
         // concurrent-create race which logs spurious SQLITE_IOERR ("disk I/O
         // error") from r2d2's connection-retry path. Once the file exists in
         // WAL mode, the concurrent opens below are safe.
+        helios_persistence::backends::sqlite::create_private_db_file(std::path::Path::new(db_path))
+            .map_err(|e| {
+                HtsError::StorageError(format!("Failed to create SQLite database file: {e}"))
+            })?;
         rusqlite::Connection::open(db_path)
             .and_then(|c| c.execute_batch("PRAGMA journal_mode=WAL;"))
             .map_err(|e| {
@@ -591,6 +607,11 @@ impl SqliteTerminologyBackend {
                     "Failed to apply native authority_rank backfill: {e}"
                 ))
             })?;
+            schema::migrate_native_concept_map_authority_rank(&conn).map_err(|e| {
+                HtsError::StorageError(format!(
+                    "Failed to apply native ConceptMap authority_rank backfill: {e}"
+                ))
+            })?;
 
             // FTS prebuild + index pre-warm. Skipped when `prebuild_fts` is
             // false (server startup path): bootstrap re-imports run first and
@@ -663,6 +684,17 @@ impl SqliteTerminologyBackend {
         })
     }
 
+    /// Report the CodeSystem, ValueSet and ConceptMap rows that still have no
+    /// `authority_rank` (see [`crate::backends::UnrankedContent`]).
+    pub fn unranked_content(&self) -> Result<crate::backends::UnrankedContent, HtsError> {
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| HtsError::StorageError(format!("Failed to acquire connection: {e}")))?;
+        schema::unranked_content(&conn)
+            .map_err(|e| HtsError::StorageError(format!("Failed to count unranked content: {e}")))
+    }
+
     /// Perform the post-bootstrap preparation that [`Self::new`] would normally
     /// do inline, but on the final post-import data.
     ///
@@ -731,7 +763,7 @@ impl SqliteTerminologyBackend {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let uri = format!("file:hts_mem_{id}?mode=memory&cache=shared");
 
-        let manager = SqliteConnectionManager::file(&uri);
+        let manager = SqliteConnectionManager::file(&uri).with_init(request_scope::install);
         let pool = Pool::builder()
             .max_size(4)
             .build(manager)
@@ -777,6 +809,11 @@ impl SqliteTerminologyBackend {
                     "Failed to apply native authority_rank backfill: {e}"
                 ))
             })?;
+            schema::migrate_native_concept_map_authority_rank(&conn).map_err(|e| {
+                HtsError::StorageError(format!(
+                    "Failed to apply native ConceptMap authority_rank backfill: {e}"
+                ))
+            })?;
         }
 
         Ok(Self {
@@ -805,6 +842,47 @@ impl SqliteTerminologyBackend {
     /// Borrow the underlying r2d2 connection pool.
     pub fn pool(&self) -> &Pool<SqliteConnectionManager> {
         &self.pool
+    }
+
+    /// Whether every resource in `refused` is still held by a REST resource,
+    /// so that importing its file again would leave the same resources out.
+    pub fn import_refusals_stand(
+        &self,
+        refused: &[crate::import::RefusedResource],
+    ) -> Result<bool, HtsError> {
+        let conn = self
+            .pool
+            .get()
+            .map_err(|error| HtsError::StorageError(error.to_string()))?;
+        let has_resources: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'                  AND name = 'resources')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| HtsError::StorageError(error.to_string()))?;
+        if !has_resources {
+            return Ok(refused.is_empty());
+        }
+        for resource in refused {
+            let Some(kind) = crate::backends::resource_identity::ResourceKind::from_resource_type(
+                &resource.resource_type,
+            ) else {
+                return Ok(false);
+            };
+            match resource_identity::check_import_owner(
+                &conn,
+                kind,
+                &resource.id,
+                &resource.url,
+                resource.version.as_deref(),
+            ) {
+                Err(HtsError::Conflict(_)) => {}
+                Ok(()) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1113,7 +1191,7 @@ impl BundleImportBackend for SqliteTerminologyBackend {
     ) -> Result<bool, HtsError> {
         let pool = self.pool.clone();
         let url = url.to_string();
-        tokio::task::spawn_blocking(move || -> Result<bool, HtsError> {
+        request_blocking(move || -> Result<bool, HtsError> {
             let conn = pool
                 .get()
                 .map_err(|e| HtsError::StorageError(format!("Pool error: {e}")))?;
@@ -1235,6 +1313,37 @@ mod tests {
     }
 
     #[test]
+    fn bounded_cache_insert_refuses_an_oversized_key() {
+        let limit = crate::backends::BACKEND_CACHE_MAX_KEY_BYTES;
+        let mut map: HashMap<String, i32> = HashMap::new();
+        bounded_cache_insert(&mut map, "k".repeat(limit), 1, 8);
+        assert_eq!(map.len(), 1, "a key at the limit is stored");
+        bounded_cache_insert(&mut map, "k".repeat(limit + 1), 2, 8);
+        assert_eq!(map.len(), 1, "a key above the limit is not stored");
+
+        let mut pairs: HashMap<(String, String), bool> = HashMap::new();
+        bounded_cache_insert(
+            &mut pairs,
+            ("s".repeat(limit / 2), "c".repeat(limit / 2 + 1)),
+            true,
+            8,
+        );
+        assert!(pairs.is_empty(), "a pair is measured as a whole");
+    }
+
+    #[test]
+    fn bounded_cache_insert_stores_nothing_for_an_abandoned_request() {
+        let mut map: HashMap<i32, i32> = HashMap::new();
+        {
+            let _abandoned = request_scope::abandoned_for_test();
+            bounded_cache_insert(&mut map, 1, 1, 8);
+            assert!(map.is_empty(), "an abandoned request must not fill a cache");
+        }
+        bounded_cache_insert(&mut map, 1, 1, 8);
+        assert_eq!(map.get(&1), Some(&1));
+    }
+
+    #[test]
     fn bounded_cache_insert_zero_max_is_noop() {
         let mut map: HashMap<i32, i32> = HashMap::new();
         bounded_cache_insert(&mut map, 1, 1, 0);
@@ -1249,5 +1358,25 @@ mod tests {
             .expect("file-based backend should initialise");
         assert_eq!(b.backend_name(), "sqlite");
         assert!(b.supported_systems().is_empty());
+    }
+
+    /// #3526: a database file the backend creates is owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_created_database_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hts_private.db");
+        let _backend = SqliteTerminologyBackend::new(db_path.to_str().unwrap())
+            .expect("file-based backend should initialise");
+
+        let mode_of =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_of(&db_path), 0o600);
+        let wal = dir.path().join("hts_private.db-wal");
+        if wal.exists() {
+            assert_eq!(mode_of(&wal), 0o600);
+        }
     }
 }
