@@ -22,7 +22,8 @@
 //! Match types: `pattern` (partial deep equality), `type` (the type a choice
 //! key names, `valueQuantity`, else a type inferred from the JSON shape),
 //! `profile` (meta.profile claim, or a value of the profile's type that
-//! validates against the profile with no error), `binding` (coded value
+//! validates against the profile with no error; a profile the resolver does
+//! not know leaves the slice undecided, as below), `binding` (coded value
 //! equals the match payload when it is an inline code; a ValueSet canonical
 //! is expanded against `slice_terminology`, or the embedded core pack when
 //! only `slice_binding_version` is set; a value set that source cannot
@@ -709,6 +710,9 @@ fn profile_matches(ctx: Option<&WalkCtx<'_>>, item: &Value, profile: &str) -> bo
         return false;
     };
     let Some(schema) = ctx.resolver.resolve(profile) else {
+        // A profile that is not loaded says nothing about the item: it is
+        // neither in the slice nor known to be outside it.
+        ctx.slice_undecided.set(true);
         return false;
     };
     let resource_type = item.get("resourceType").and_then(Value::as_str);

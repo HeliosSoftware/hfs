@@ -1650,8 +1650,15 @@ fn a_resolved_profile_slice_follows_the_resolved_resource() {
         observation_error_kinds_resolving(&sd, &resource, vec![claims]),
         Vec::<String>::new()
     );
+    // The profile is not loaded, so a target that does not claim it may still
+    // fit it: the slice is undecided and its `min` is not enforced.
     assert_eq!(
         observation_error_kinds_resolving(&sd, &resource, vec![plain]),
+        Vec::<String>::new()
+    );
+    // A Reference that does not resolve is in no slice.
+    assert_eq!(
+        observation_error_kinds(&sd, &resource),
         vec!["slice-cardinality".to_string()]
     );
 }

@@ -277,6 +277,18 @@ fn bundle_of_two_profiles() -> Value {
 }
 
 fn bundle_issues(codes: &[&str]) -> Vec<(ErrorKind, String)> {
+    bundle_issues_with(
+        codes,
+        &[
+            bundle_of_two_profiles(),
+            observation_coded("obs-a", "a"),
+            observation_coded("obs-b", "b"),
+        ],
+    )
+}
+
+/// The same Bundle, validated with only `sds` loaded.
+fn bundle_issues_with(codes: &[&str], sds: &[Value]) -> Vec<(ErrorKind, String)> {
     let entries: Vec<Value> = codes
         .iter()
         .enumerate()
@@ -291,11 +303,7 @@ fn bundle_issues(codes: &[&str]) -> Vec<(ErrorKind, String)> {
         })
         .collect();
     issues(
-        &[
-            bundle_of_two_profiles(),
-            observation_coded("obs-a", "a"),
-            observation_coded("obs-b", "b"),
-        ],
+        sds,
         ConvertOptions::default(),
         "two-obs-bundle",
         &json!({ "resourceType": "Bundle", "type": "collection", "entry": entries }),
@@ -331,4 +339,22 @@ fn a_profile_slice_does_not_take_another_profile_of_the_same_type() {
     let found = bundle_issues(&["a"]);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].1.contains("min cardinality"), "{found:?}");
+}
+
+/// The profile of slice b is not loaded, so nothing can say which entries
+/// fit it: its `min` is not enforced. Slice a, whose profile is loaded, is.
+#[test]
+fn a_profile_slice_on_a_profile_that_is_not_loaded_is_not_enforced() {
+    let loaded = [bundle_of_two_profiles(), observation_coded("obs-a", "a")];
+    assert_eq!(bundle_issues_with(&["a"], &loaded), vec![]);
+    assert_eq!(bundle_issues_with(&["a", "b"], &loaded), vec![]);
+
+    let found = bundle_issues_with(&["b"], &loaded);
+    let cardinality: Vec<&String> = found
+        .iter()
+        .filter(|(kind, _)| *kind == ErrorKind::SliceCardinality)
+        .map(|(_, message)| message)
+        .collect();
+    assert_eq!(cardinality.len(), 1, "{found:?}");
+    assert!(cardinality[0].contains("min cardinality"), "{found:?}");
 }
