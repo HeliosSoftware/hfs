@@ -1,6 +1,7 @@
 -- Database objects installed by HFS 0.2.12's PostgreSQL stored ViewDefinition
 -- tables feature (commits 8c5df5919 and ace3b7ce7). Applied on top of an
--- initialized v57 schema to test forward cleanup on startup.
+-- schema initialized at the current SCHEMA_VERSION to test forward cleanup
+-- on startup.
 
 CREATE SCHEMA IF NOT EXISTS hfs_sof_views;
 

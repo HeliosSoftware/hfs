@@ -40007,7 +40007,9 @@ mod postgres_integration {
         use std::time::Duration;
 
         use helios_fhir::FhirVersion;
-        use helios_persistence::backends::postgres::{PostgresBackend, PostgresConfig};
+        use helios_persistence::backends::postgres::{
+            PostgresBackend, PostgresConfig, SCHEMA_VERSION,
+        };
         use helios_persistence::core::{
             BulkProcessingOptions, BulkSubmitProvider, NdjsonEntry, ResourceStorage, SubmissionId,
         };
@@ -40064,7 +40066,7 @@ mod postgres_integration {
             fn exit(&self, _: &tracing::span::Id) {}
         }
 
-        async fn create_isolated_v57_database(prefix: &str) -> (PostgresConfig, String) {
+        async fn create_isolated_current_database(prefix: &str) -> (PostgresConfig, String) {
             let pg = shared_pg().await;
             let dbname = format!("{prefix}_{}", uuid::Uuid::new_v4().simple());
             reindex_test_client()
@@ -40089,7 +40091,7 @@ mod postgres_integration {
             setup
                 .init_schema()
                 .await
-                .expect("initialize isolated v57 database");
+                .expect("initialize isolated database at SCHEMA_VERSION");
             drop(setup);
             (config, dbname)
         }
@@ -40175,7 +40177,7 @@ mod postgres_integration {
 
         #[tokio::test]
         async fn postgres_legacy_stored_views_full_0_2_12_state_cleaned_on_startup() {
-            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_full").await;
+            let (config, dbname) = create_isolated_current_database("hfs_legacy_sof_full").await;
             let raw = reindex_test_client_for(&dbname).await;
 
             // Keep a ViewDefinition and a Library row in `resources` to confirm
@@ -40239,8 +40241,8 @@ mod postgres_integration {
             );
             assert_eq!(
                 schema_version(&raw).await,
-                57,
-                "schema_version must remain 57"
+                SCHEMA_VERSION,
+                "schema_version must remain SCHEMA_VERSION"
             );
 
             // Generated view table and function inside hfs_sof_views are gone too.
@@ -40311,7 +40313,7 @@ mod postgres_integration {
             // and the sof_stored_views catalog table remain.
             {
                 let (config, dbname) =
-                    create_isolated_v57_database("hfs_legacy_sof_partial_schema").await;
+                    create_isolated_current_database("hfs_legacy_sof_partial_schema").await;
                 let raw = reindex_test_client_for(&dbname).await;
                 raw.batch_execute(
                     "CREATE SCHEMA hfs_sof_views;
@@ -40330,13 +40332,13 @@ mod postgres_integration {
                 let backend = PostgresBackend::new(config).await.unwrap();
                 backend.init_schema().await.unwrap();
                 assert!(remaining_legacy_objects(&raw).await.is_empty());
-                assert_eq!(schema_version(&raw).await, 57);
+                assert_eq!(schema_version(&raw).await, SCHEMA_VERSION);
             }
 
             // Case 2: only one trigger and its trigger function remain.
             {
                 let (config, dbname) =
-                    create_isolated_v57_database("hfs_legacy_sof_partial_trigger").await;
+                    create_isolated_current_database("hfs_legacy_sof_partial_trigger").await;
                 let raw = reindex_test_client_for(&dbname).await;
                 raw.batch_execute(
                     "CREATE FUNCTION hfs_sof_views_maintain() RETURNS trigger
@@ -40358,13 +40360,13 @@ mod postgres_integration {
                 let backend = PostgresBackend::new(config).await.unwrap();
                 backend.init_schema().await.unwrap();
                 assert!(remaining_legacy_objects(&raw).await.is_empty());
-                assert_eq!(schema_version(&raw).await, 57);
+                assert_eq!(schema_version(&raw).await, SCHEMA_VERSION);
             }
 
             // Case 3: only pending and stale catalog tables remain.
             {
                 let (config, dbname) =
-                    create_isolated_v57_database("hfs_legacy_sof_partial_tables").await;
+                    create_isolated_current_database("hfs_legacy_sof_partial_tables").await;
                 let raw = reindex_test_client_for(&dbname).await;
                 raw.batch_execute(
                     "CREATE TABLE sof_stored_view_pending (view_key BIGINT NOT NULL, rid TEXT NOT NULL);
@@ -40388,7 +40390,7 @@ mod postgres_integration {
 
         #[tokio::test]
         async fn postgres_legacy_stored_views_crud_and_bulk_submit_succeed_after_cleanup() {
-            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_writes").await;
+            let (config, dbname) = create_isolated_current_database("hfs_legacy_sof_writes").await;
             let raw = reindex_test_client_for(&dbname).await;
             raw.batch_execute(LEGACY_FIXTURE_SQL)
                 .await
@@ -40478,7 +40480,7 @@ mod postgres_integration {
 
         #[tokio::test]
         async fn postgres_legacy_stored_views_lock_timeout_retries_in_background() {
-            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_retry").await;
+            let (config, dbname) = create_isolated_current_database("hfs_legacy_sof_retry").await;
             let raw = reindex_test_client_for(&dbname).await;
             raw.batch_execute(LEGACY_FIXTURE_SQL)
                 .await
@@ -40555,12 +40557,13 @@ mod postgres_integration {
 
             drop(guard);
 
-            assert_eq!(schema_version(&raw).await, 57);
+            assert_eq!(schema_version(&raw).await, SCHEMA_VERSION);
         }
 
         #[tokio::test]
         async fn postgres_legacy_stored_views_retry_stops_when_schema_version_raised() {
-            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_retry_newer").await;
+            let (config, dbname) =
+                create_isolated_current_database("hfs_legacy_sof_retry_newer").await;
             let raw = reindex_test_client_for(&dbname).await;
             raw.batch_execute(LEGACY_FIXTURE_SQL)
                 .await
@@ -40588,7 +40591,8 @@ mod postgres_integration {
                 .expect("startup succeeds and schedules retry");
 
             // Another node upgrades the database before the retry runs.
-            raw.execute("UPDATE schema_version SET version = 58", &[])
+            let newer = SCHEMA_VERSION + 1;
+            raw.execute("UPDATE schema_version SET version = $1", &[&newer])
                 .await
                 .unwrap();
             blocker.batch_execute("COMMIT").await.unwrap();
@@ -40600,7 +40604,7 @@ mod postgres_integration {
                             && msg.contains(
                                 "Stopping background cleanup of legacy 0.2.12 stored ViewDefinition objects",
                             )
-                            && msg.contains("schema_version 58")
+                            && msg.contains(&format!("schema_version {newer}"))
                     });
                     if stopped {
                         break;
@@ -40653,7 +40657,7 @@ mod postgres_integration {
         #[tokio::test]
         async fn postgres_legacy_stored_views_install_lock_contention_retries_cleanly() {
             let (config, dbname) =
-                create_isolated_v57_database("hfs_legacy_sof_install_lock").await;
+                create_isolated_current_database("hfs_legacy_sof_install_lock").await;
             let raw = reindex_test_client_for(&dbname).await;
             raw.batch_execute(LEGACY_FIXTURE_SQL)
                 .await
@@ -40721,12 +40725,12 @@ mod postgres_integration {
             .expect("background retry did not remove objects after install lock release");
 
             drop(guard);
-            assert_eq!(schema_version(&raw).await, 57);
+            assert_eq!(schema_version(&raw).await, SCHEMA_VERSION);
         }
 
         #[tokio::test]
         async fn postgres_legacy_stored_views_clean_database_is_silent_and_lock_free() {
-            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_clean").await;
+            let (config, dbname) = create_isolated_current_database("hfs_legacy_sof_clean").await;
             let blocker = reindex_test_client_for(&dbname).await;
 
             let events = Arc::new(Mutex::new(Vec::new()));
@@ -40778,7 +40782,7 @@ mod postgres_integration {
 
         #[tokio::test]
         async fn postgres_legacy_stored_views_skipped_on_audit_only_init() {
-            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_audit").await;
+            let (config, dbname) = create_isolated_current_database("hfs_legacy_sof_audit").await;
             let raw = reindex_test_client_for(&dbname).await;
             raw.batch_execute(LEGACY_FIXTURE_SQL)
                 .await
@@ -40799,12 +40803,13 @@ mod postgres_integration {
 
         #[tokio::test]
         async fn postgres_legacy_stored_views_skipped_on_newer_schema_version() {
-            let (config, dbname) = create_isolated_v57_database("hfs_legacy_sof_newer").await;
+            let (config, dbname) = create_isolated_current_database("hfs_legacy_sof_newer").await;
             let raw = reindex_test_client_for(&dbname).await;
             raw.batch_execute(LEGACY_FIXTURE_SQL)
                 .await
                 .expect("install 0.2.12 stored-view fixture");
-            raw.execute("UPDATE schema_version SET version = 58", &[])
+            let newer = SCHEMA_VERSION + 1;
+            raw.execute("UPDATE schema_version SET version = $1", &[&newer])
                 .await
                 .unwrap();
 
@@ -40814,7 +40819,7 @@ mod postgres_integration {
                 .await
                 .expect_err("newer schema_version must be refused");
             assert!(
-                err.to_string().contains("schema_version 58"),
+                err.to_string().contains(&format!("schema_version {newer}")),
                 "unexpected error: {err}"
             );
             assert_eq!(
