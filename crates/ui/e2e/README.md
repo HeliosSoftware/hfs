@@ -46,6 +46,7 @@ actually depends on should ever fail it.
 | `tests/editor-controls.spec.ts` | fold/expand, add-node (+filter), remove, `value[x]` choice, ad-hoc extension, standalone `/ui/editor` |
 | `tests/history.spec.ts` | version rail, from/to selects, the **show-metadata diff checkbox**, deep-link, not-found |
 | `tests/compartments.spec.ts` | rail + tabs, the membership tester's four outcomes (member/self/not-member/fan-out), the stored `last` restore through the nav, standalone-editor deletion with refreshed definitions and seed restoration, and one Delete confirmation/request after repeated boosted navigation, including cancel/Escape/backdrop and the native fallback (#1771) |
+| `tests/back-navigation.spec.ts` | Back shows current data (#3765): after a delete the result list has the server's current rows, and after a tenant switch it has the selected tenant's rows (the second test provisions a tenant and skips if there is no tenant store) |
 | `tests/search-builder.spec.ts` | Shared builder in Search mode: run → results, pagination, conditions, per-type parameter catalog, existing Saved/Recent loading in Search and Resources, and settings-unavailable behavior |
 | `tests/nl-search.spec.ts` | NL mode toggle; translation lands a query and never runs it; refusal; example chips (stubbed `/$nl-search`) |
 | `tests/search-parameters.spec.ts` | registry table, htmx rail filter (list and recents), facet narrowing, row → detail |

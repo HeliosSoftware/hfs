@@ -348,6 +348,11 @@ across every storage backend.
 - Assets are served with `Cache-Control: no-cache` plus a content ETag: unchanged
   assets 304, rebuilt ones always re-fetch. Don't "fix" a stale asset with a
   cache-busting query string.
+- Every `fetch` in `assets/*.js` that reads (no `method`, or `method: "GET"`)
+  must pass `cache: "no-store"` (#3765): the tenant is a request header, so the
+  browser's cache key has neither the tenant nor the session, and Back could
+  show another tenant's rows. `script_reads_skip_the_http_cache` in
+  `tests/router_http.rs` enforces it.
 - `AutoVaryLayer` emits `Vary: HX-Request` so a cache never serves a fragment for
   a hard navigation. A new handler that reads `HX-Request` gets this for free by
   being on this router — don't hand-roll the header.
