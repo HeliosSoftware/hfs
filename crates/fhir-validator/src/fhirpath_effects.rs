@@ -1259,7 +1259,7 @@ mod evaluation_tests {
         };
 
         let stopped =
-            helios_fhirpath::with_evaluation_deadline(Some(std::time::Instant::now()), &evaluate);
+            helios_fhirpath::with_evaluation_deadline(Some(std::time::Instant::now()), evaluate);
         assert!(
             matches!(&stopped, ConstraintOutcome::BudgetExhausted(detail) if detail.contains("deadline")),
             "got {stopped:?}"
