@@ -1,7 +1,9 @@
 //! A run under `RunLimits` shares one `repeat` node budget across all of its
 //! resources and stops when it is cancelled. `MAX_REPEAT_NODES` bounds one
 //! traversal only, so without the shared budget the work of a request grew
-//! with the number of resources it carried.
+//! with the number of resources it carried. Each resource also has a budget
+//! of row combinations, so sibling iterations over large arrays end the run
+//! instead of filling memory.
 
 use std::sync::Arc;
 
@@ -159,7 +161,7 @@ fn a_run_cancelled_inside_one_select_expansion_stops() {
     });
     let bundle = bundle(&[questionnaire]);
 
-    let limits = Arc::new(RunLimits::default());
+    let limits = Arc::new(RunLimits::default().with_max_row_combinations(usize::MAX));
     let canceller = {
         let limits = Arc::clone(&limits);
         std::thread::spawn(move || {
@@ -184,4 +186,133 @@ fn a_run_cancelled_inside_one_select_expansion_stops() {
         elapsed < std::time::Duration::from_secs(10),
         "the run took {elapsed:?} to notice the cancellation"
     );
+}
+
+/// A Questionnaire with `items` top-level items.
+fn wide_questionnaire(id: usize, items: usize) -> Value {
+    json!({
+        "resourceType": "Questionnaire",
+        "id": format!("wide-{id}"),
+        "status": "active",
+        "item": (0..items)
+            .map(|i| json!({"linkId": format!("i{i}"), "type": "display"}))
+            .collect::<Vec<_>>()
+    })
+}
+
+/// `siblings` sibling `forEach` selects over the items of a Questionnaire:
+/// each resource expands to `items ^ siblings` rows.
+fn sibling_view(siblings: usize) -> SofViewDefinition {
+    let selects: Vec<Value> = (0..siblings)
+        .map(
+            |i| json!({"forEach": "item", "column": [{"name": format!("c{i}"), "path": "linkId"}]}),
+        )
+        .collect();
+    let view = json!({
+        "resourceType": "ViewDefinition",
+        "status": "active",
+        "resource": "Questionnaire",
+        "select": selects
+    });
+    SofViewDefinition::R4(serde_json::from_value(view).expect("view"))
+}
+
+fn refused_row_budget(result: Result<Vec<u8>, SofError>, budget: usize) {
+    match result {
+        Err(SofError::InvalidViewDefinition(message)) => assert!(
+            message.contains(&format!("more than {budget} row combinations")),
+            "{message}"
+        ),
+        Ok(_) => panic!("expected the run to be refused, it finished"),
+        Err(other) => panic!("expected the run to be refused, got {other:?}"),
+    }
+}
+
+/// Five sibling `forEach` clauses pass the crossed-iteration limit, and over
+/// 30 items they expand one resource to 24,300,000 rows. The row budget ends
+/// the run long before that (#3776).
+#[test]
+fn sibling_iterations_over_large_arrays_are_refused_by_the_row_budget() {
+    let budget = 10_000;
+    let limits = Arc::new(RunLimits::default().with_max_row_combinations(budget));
+    let started = std::time::Instant::now();
+    let result = with_run_limits(limits, || {
+        run_view_definition(
+            sibling_view(5),
+            bundle(&[wide_questionnaire(0, 30)]),
+            ContentType::Json,
+        )
+    });
+    refused_row_budget(result, budget);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "the run took {:?} to reach its row budget",
+        started.elapsed()
+    );
+}
+
+/// The row budget is counted per resource: two siblings over 5 items build
+/// 5 + 25 combinations for each resource, and many such resources fit a
+/// budget of 30 that one more combination in any of them would not.
+#[test]
+fn the_row_budget_is_counted_per_resource() {
+    let resources: Vec<Value> = (0..RESOURCES).map(|id| wide_questionnaire(id, 5)).collect();
+
+    let limits = Arc::new(RunLimits::default().with_max_row_combinations(30));
+    let out = with_run_limits(limits, || {
+        run_view_definition(sibling_view(2), bundle(&resources), ContentType::Json)
+    })
+    .expect("rows");
+    assert_eq!(row_count(&out), RESOURCES * 25);
+
+    let limits = Arc::new(RunLimits::default().with_max_row_combinations(29));
+    let result = with_run_limits(limits, || {
+        run_view_definition(sibling_view(2), bundle(&resources), ContentType::Json)
+    });
+    refused_row_budget(result, 29);
+}
+
+/// A nested `forEach` that restarts from the resource multiplies its parent's
+/// rows like a sibling, and is charged the same way (#3776, #3777).
+#[test]
+fn nested_iterations_that_ignore_their_parent_are_charged() {
+    let view = json!({
+        "resourceType": "ViewDefinition",
+        "status": "active",
+        "resource": "Questionnaire",
+        "select": [{
+            "forEach": "item",
+            "column": [{"name": "a", "path": "linkId"}],
+            "select": [{
+                "forEach": "%resource.item",
+                "column": [{"name": "b", "path": "linkId"}]
+            }]
+        }]
+    });
+    let run = |budget: usize| {
+        let view = SofViewDefinition::R4(serde_json::from_value(view.clone()).expect("view"));
+        let limits = Arc::new(RunLimits::default().with_max_row_combinations(budget));
+        with_run_limits(limits, || {
+            run_view_definition(
+                view,
+                bundle(&[wide_questionnaire(0, 20)]),
+                ContentType::Json,
+            )
+        })
+    };
+    refused_row_budget(run(100), 100);
+    let out = run(10_000).expect("rows");
+    assert_eq!(row_count(&out), 400);
+}
+
+/// Without limits installed the row budget does not apply.
+#[test]
+fn without_limits_the_row_budget_does_not_apply() {
+    let out = run_view_definition(
+        sibling_view(2),
+        bundle(&[wide_questionnaire(0, 40)]),
+        ContentType::Json,
+    )
+    .expect("rows");
+    assert_eq!(row_count(&out), 1_600);
 }

@@ -803,6 +803,14 @@ steps, `$this`, indexers, `as`/`is` and the functions `where`, `ofType`, `extens
 server's in-database runners apply the same limit; see the
 [view shape limits](../../book/src/ch06-sql-on-fhir.md#view-shape-limits).
 
+The crossed-iteration limit does not see the data, so the servers also bound the rows one
+resource can expand to. A run under `RunLimits` (`sof-server`, and the HFS server wherever it
+runs this engine) builds at most `MAX_ROW_COMBINATIONS_PER_RESOURCE` (1,000,000) row
+combinations for one resource, counting the intermediate ones, and fails with an invalid
+ViewDefinition error that names the limit when a resource passes it.
+`RunLimits::with_max_row_combinations` sets another budget. `sof-cli`, `pysof` and library
+callers that install no `RunLimits` are not limited.
+
 ##### Examples
 
 ```bash
