@@ -96,9 +96,11 @@ pub const AUTHORITY_UNKNOWN: i32 = 1;
 /// it, rather than reading as an authoritative 0 and pinning a stale copy.
 ///
 /// It must stay strictly greater than every real rank. Note the deliberate
-/// asymmetry: on WRITE, NULL is the *weakest* value (this sentinel); on READ it
-/// coalesces to 0, the *strongest*, so that a database which has not yet
-/// re-imported behaves exactly as it did before the column existed.
+/// asymmetry: on WRITE, NULL is the *weakest* value (this sentinel); on a
+/// CodeSystem or ValueSet READ it coalesces to 0, the *strongest*, so that a
+/// database which has not yet re-imported behaves exactly as it did before the
+/// column existed. ConceptMaps are read differently: [`claims_id`] and
+/// `$translate` without a `url` read a NULL rank as [`AUTHORITY_UNKNOWN`].
 pub const AUTHORITY_UNCLAIMED: i32 = 9;
 
 /// Classify a resource against the canonical base declared by the package that
@@ -317,6 +319,16 @@ pub fn parse_bundle_from_package(
             continue;
         }
         let rid = resource["id"].as_str().unwrap_or("<no-id>");
+        if let Some(rt @ ("CodeSystem" | "ValueSet" | "ConceptMap")) =
+            resource["resourceType"].as_str()
+            && let Some(key) = first_invalid_element_name(resource)
+        {
+            let shown: String = key.chars().take(MAX_REPORTED_KEY_CHARS).collect();
+            bundle.parse_errors.push(format!(
+                "{rt} '{rid}' skipped: key {shown:?} is not a valid FHIR element name"
+            ));
+            continue;
+        }
         match resource["resourceType"].as_str() {
             Some("CodeSystem") => match parse_code_system(resource) {
                 Some(mut cs) => {
@@ -356,6 +368,27 @@ pub fn parse_bundle_from_package(
     }
 
     Ok(bundle)
+}
+
+/// How many characters of an offending key an error message quotes.
+const MAX_REPORTED_KEY_CHARS: usize = 64;
+
+/// The first object key anywhere inside `value` that cannot be a FHIR element
+/// name, by the rule the XML rendering applies
+/// ([`crate::operations::format::is_xml_element_name`]). A resource that
+/// passes has the same elements in its JSON and XML forms.
+pub(crate) fn first_invalid_element_name(value: &Value) -> Option<&str> {
+    match value {
+        Value::Object(map) => map.iter().find_map(|(key, child)| {
+            if crate::operations::format::is_xml_element_name(key) {
+                first_invalid_element_name(child)
+            } else {
+                Some(key.as_str())
+            }
+        }),
+        Value::Array(items) => items.iter().find_map(first_invalid_element_name),
+        _ => None,
+    }
 }
 
 // ── CodeSystem parsing ────────────────────────────────────────────────────────
@@ -652,6 +685,85 @@ fn parse_concept_map(cm: &Value) -> Option<ParsedConceptMap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_invalid_element_name_finds_nested_keys() {
+        let valid = serde_json::json!({
+            "resourceType": "CodeSystem",
+            "_status": {"extension": [{"url": "http://example.org/e", "valueString": "x"}]},
+            "concept": [{"code": "a", "property": [{"code": "p", "valueCode": "v"}]}]
+        });
+        assert_eq!(first_invalid_element_name(&valid), None);
+
+        let top = serde_json::json!({"resourceType": "CodeSystem", "not a name": "x"});
+        assert_eq!(first_invalid_element_name(&top), Some("not a name"));
+
+        let nested = serde_json::json!({
+            "resourceType": "CodeSystem",
+            "concept": [{"code": "a"}, {"code": "b", "designation": [{"a/><b": 1}]}]
+        });
+        assert_eq!(first_invalid_element_name(&nested), Some("a/><b"));
+
+        let empty = serde_json::json!({"resourceType": "ValueSet", "compose": {"": true}});
+        assert_eq!(first_invalid_element_name(&empty), Some(""));
+    }
+
+    #[test]
+    fn parse_bundle_skips_a_resource_with_a_key_that_is_not_an_element_name() {
+        let data = serde_json::to_vec(&serde_json::json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [
+                {"resource": {
+                    "resourceType": "CodeSystem",
+                    "id": "bad",
+                    "url": "http://example.org/bad",
+                    "a/><injected": {"c": 1}
+                }},
+                {"resource": {
+                    "resourceType": "ValueSet",
+                    "id": "bad-vs",
+                    "url": "http://example.org/bad-vs",
+                    "compose": {"include": [{"system": "http://example.org/bad", "1st": true}]}
+                }},
+                {"resource": {
+                    "resourceType": "CodeSystem",
+                    "id": "good",
+                    "url": "http://example.org/good"
+                }},
+                {"resource": {"resourceType": "Patient", "id": "p", "not a name": 1}}
+            ]
+        }))
+        .unwrap();
+        let parsed = parse_bundle(&data).unwrap();
+        assert_eq!(parsed.code_systems.len(), 1);
+        assert_eq!(parsed.code_systems[0].id, "good");
+        assert!(parsed.value_sets.is_empty());
+        assert_eq!(parsed.parse_errors.len(), 2, "{:?}", parsed.parse_errors);
+        assert!(parsed.parse_errors[0].contains("CodeSystem 'bad' skipped"));
+        assert!(parsed.parse_errors[0].contains("a/><injected"));
+        assert!(parsed.parse_errors[1].contains("ValueSet 'bad-vs' skipped"));
+        assert!(parsed.parse_errors[1].contains("\"1st\""));
+    }
+
+    #[test]
+    fn an_overlong_invalid_key_is_quoted_truncated() {
+        let key = "x ".repeat(500);
+        let mut resource = serde_json::json!({
+            "resourceType": "CodeSystem",
+            "id": "long",
+            "url": "http://example.org/long"
+        });
+        resource[key.as_str()] = Value::Bool(true);
+        let data = serde_json::to_vec(&serde_json::json!({
+            "resourceType": "Bundle",
+            "entry": [{"resource": resource}]
+        }))
+        .unwrap();
+        let parsed = parse_bundle(&data).unwrap();
+        assert_eq!(parsed.parse_errors.len(), 1);
+        assert!(parsed.parse_errors[0].len() < 200);
+    }
 
     fn minimal_bundle() -> &'static [u8] {
         br#"{

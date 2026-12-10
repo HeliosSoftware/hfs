@@ -89,6 +89,20 @@ impl WriteApp {
         import(self.importer.clone(), resources.to_vec()).await
     }
 
+    /// Import as a package whose `canonical` covers the resources, so they are
+    /// ranked as owned.
+    async fn import_package(&self, resources: &[Value]) -> ImportStats {
+        let parsed = helios_hts::import::bundle_parser::parse_bundle_from_package(
+            &bundle(resources.to_vec()),
+            Some(PACKAGE_BASE),
+        )
+        .unwrap();
+        self.importer
+            .import_parsed(&TenantContext::system(), parsed)
+            .await
+            .unwrap()
+    }
+
     async fn request(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         request(self.router.clone(), method, path, body).await
     }
@@ -138,20 +152,21 @@ async fn request(
     )
 }
 
-async fn import(importer: Arc<dyn BundleImportBackend>, resources: Vec<Value>) -> ImportStats {
-    let bundle = json!({
+fn bundle(resources: Vec<Value>) -> Vec<u8> {
+    serde_json::to_vec(&json!({
         "resourceType": "Bundle",
         "type": "collection",
         "entry": resources
             .into_iter()
             .map(|resource| json!({"resource": resource}))
             .collect::<Vec<_>>()
-    });
+    }))
+    .unwrap()
+}
+
+async fn import(importer: Arc<dyn BundleImportBackend>, resources: Vec<Value>) -> ImportStats {
     importer
-        .import_bundle(
-            &TenantContext::system(),
-            &serde_json::to_vec(&bundle).unwrap(),
-        )
+        .import_bundle(&TenantContext::system(), &bundle(resources))
         .await
         .unwrap()
 }
@@ -292,6 +307,168 @@ async fn sqlite_reimport_preserves_rest_edits_and_imports_unrelated_resources() 
 #[tokio::test(flavor = "multi_thread")]
 async fn postgres_reimport_preserves_rest_edits_and_imports_unrelated_resources() {
     rest_ownership_contract(WriteApp::postgres().await).await;
+}
+
+const PACKAGE_BASE: &str = "http://package.example/fhir";
+
+/// A resource at a canonical under [`PACKAGE_BASE`].
+fn package_resource(kind: &str, label: &str) -> Value {
+    let mut value = resource(kind, &format!("package-{}", kind.to_lowercase()), label);
+    value["url"] = json!(format!("{PACKAGE_BASE}/{kind}/owned"));
+    value
+}
+
+/// The stored rows are still ranked as owned: an unattributed import of the
+/// same canonicals is refused.
+async fn assert_owned(app: &WriteApp, kinds: &[&str]) {
+    let copies: Vec<Value> = kinds
+        .iter()
+        .map(|kind| package_resource(kind, "copy"))
+        .collect();
+    let stats = app.import(&copies).await;
+    assert_eq!(stats.errors.len(), kinds.len(), "{stats:?}");
+    assert!(
+        stats
+            .errors
+            .iter()
+            .all(|error| error.contains("authoritative source")),
+        "{stats:?}"
+    );
+}
+
+/// Each canonical has one row, with the package's content. Returns its id.
+async fn assert_package_content(app: &WriteApp, original: &Value) -> String {
+    let kind = original["resourceType"].as_str().unwrap();
+    let rows = app.search(kind, original["url"].as_str().unwrap()).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["name"], "package", "{kind} was not restored");
+    rows[0]["id"].as_str().unwrap().to_owned()
+}
+
+/// REST writes cannot replace content an owning package imported; DELETE is
+/// allowed and a re-import of the package restores it (#2898).
+async fn package_content_contract(app: WriteApp) {
+    let kinds = ["CodeSystem", "ValueSet", "ConceptMap"];
+    let package: Vec<Value> = kinds
+        .iter()
+        .map(|kind| package_resource(kind, "package"))
+        .collect();
+    let stats = app.import_package(&package).await;
+    assert!(stats.errors.is_empty(), "{stats:?}");
+
+    for original in &package {
+        let kind = original["resourceType"].as_str().unwrap();
+        let path = format!("/{kind}/{}", original["id"].as_str().unwrap());
+        let (status, before) = app.request("GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{before}");
+
+        let (status, outcome) = app
+            .request("PUT", &path, Some(package_resource(kind, "rest")))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{outcome}");
+        assert_eq!(outcome["resourceType"], "OperationOutcome");
+        assert!(
+            outcome["issue"][0]["diagnostics"]
+                .as_str()
+                .is_some_and(|text| text.contains("package content")),
+            "{outcome}"
+        );
+
+        let mut copy = package_resource(kind, "rest");
+        copy.as_object_mut().unwrap().remove("id");
+        let (status, outcome) = app.request("POST", &format!("/{kind}"), Some(copy)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{outcome}");
+
+        assert_eq!(
+            app.request("GET", &path, None).await.1,
+            before,
+            "a refused write changed {kind}"
+        );
+    }
+    assert_owned(&app, &kinds).await;
+
+    for original in &package {
+        let kind = original["resourceType"].as_str().unwrap();
+        let path = format!("/{kind}/{}", original["id"].as_str().unwrap());
+        assert_eq!(
+            app.request("DELETE", &path, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            app.request("GET", &path, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    // A deleted ConceptMap's id stays reserved and a ConceptMap import does not
+    // allocate another, so only the versioned kinds are reimported here.
+    let restorable = &package[..2];
+    let stats = app.import_package(restorable).await;
+    assert!(stats.errors.is_empty(), "{stats:?}");
+    for original in restorable {
+        assert_package_content(&app, original).await;
+    }
+    assert_owned(&app, &kinds[..2]).await;
+
+    // DELETE, PUT (a REST row), DELETE: the package still gets back in.
+    for original in restorable {
+        let kind = original["resourceType"].as_str().unwrap();
+        let id = assert_package_content(&app, original).await;
+        let path = format!("/{kind}/{id}");
+        assert_eq!(
+            app.request("DELETE", &path, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let mut rest = package_resource(kind, "rest");
+        rest["id"] = json!(id);
+        let (status, created) = app.request("PUT", &path, Some(rest)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(
+            app.request("DELETE", &path, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    let stats = app.import_package(restorable).await;
+    assert!(stats.errors.is_empty(), "{stats:?}");
+    for original in restorable {
+        assert_package_content(&app, original).await;
+    }
+    assert_owned(&app, &kinds[..2]).await;
+
+    // Resources created through REST stay writable through REST.
+    for kind in kinds {
+        let (status, created) = app
+            .request(
+                "POST",
+                &format!("/{kind}"),
+                Some(resource(kind, "ignored", "rest")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().unwrap();
+        let path = format!("/{kind}/{id}");
+        let (status, updated) = app
+            .request("PUT", &path, Some(resource(kind, id, "edited")))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["name"], "edited");
+        assert_eq!(
+            app.request("DELETE", &path, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_rest_writes_cannot_replace_package_content() {
+    package_content_contract(WriteApp::sqlite()).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_rest_writes_cannot_replace_package_content() {
+    package_content_contract(WriteApp::postgres().await).await;
 }
 
 #[cfg(feature = "postgres")]

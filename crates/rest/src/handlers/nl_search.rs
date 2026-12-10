@@ -18,8 +18,9 @@
 //!   returned; unknown resource types or parameters fail closed.
 //!
 //! A per-key sliding-window rate limiter plus a daily ceiling and an input
-//! length cap protect the operator's LLM credentials; limits are
-//! `HFS_NL_SEARCH_*`-configurable.
+//! length cap protect the operator's LLM credentials; a server-wide daily
+//! ceiling on provider calls bounds the total whatever the number of keys.
+//! Limits are `HFS_NL_SEARCH_*`-configurable.
 
 use axum::{
     Json,
@@ -30,14 +31,15 @@ use helios_persistence::core::bulk_submit_input::redact_urls_in;
 use helios_persistence::core::{ResourceStorage, SearchProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::net::IpAddr;
 use std::time::Duration;
 use tracing::{debug, warn};
 
 use crate::error::{RestError, RestResult};
-use crate::extractors::{PeerIp, SearchParams, TenantExtractor, UserKey, unknown_search_params};
+use crate::extractors::{
+    PeerIp, RateLimitPeer, SearchParams, TenantExtractor, UserKey, unknown_search_params,
+};
 use crate::fhir_types::get_resource_type_names_for_version;
-use crate::rate_limit::{LimitKind, RateLimiter};
+use crate::rate_limit::{LimitKind, RateKey, RateKeys, RateLimiter};
 use crate::state::AppState;
 
 /// The reviewable system prompt. The live prompt appends the server's real
@@ -133,7 +135,7 @@ where
         });
     }
 
-    let peer = peer.map(|ip| crate::extractors::rate_limit_peer(ip, config.rate_limit_ipv6_prefix));
+    let peer = peer.map(|ip| crate::extractors::rate_limit_peer(ip, config));
     check_rate_limit(
         &rate_limit_key(tenant.tenant_id(), &user, peer),
         config.nl_search_rate_limit,
@@ -158,6 +160,10 @@ where
     // user sees an error. Two calls, hard maximum.
     let mut attempt = 0;
     let response = loop {
+        charge_global_llm_call(
+            &NL_SEARCH_GLOBAL_LIMITER,
+            config.nl_search_global_daily_limit,
+        )?;
         let raw = call_llm(
             &config.nl_search_base_url,
             &api_key,
@@ -486,13 +492,13 @@ pub fn validate_output(
 /// out a fresh budget per invented tenant. A deployment with neither auth nor
 /// a recorded peer shares one bucket — deliberately the most restrictive
 /// reading, since the operator's LLM credentials are what is being spent.
-fn rate_limit_key(tenant: &str, user: &UserKey, peer: Option<IpAddr>) -> String {
+fn rate_limit_key(tenant: &str, user: &UserKey, peer: Option<RateLimitPeer>) -> RateKeys {
     if !user.is_local() {
-        return format!("{tenant}|{}", user.as_str());
+        return RateKeys::single(format!("{tenant}|{}", user.as_str()));
     }
     match peer {
-        Some(ip) => format!("ip:{ip}"),
-        None => user.as_str().to_string(),
+        Some(peer) => peer.rate_keys(""),
+        None => RateKeys::single(user.as_str().to_string()),
     }
 }
 
@@ -500,7 +506,12 @@ fn rate_limit_key(tenant: &str, user: &UserKey, peer: Option<IpAddr>) -> String 
 /// with any other rate-limited endpoint.
 static NL_SEARCH_LIMITER: RateLimiter = RateLimiter::new();
 
-fn check_rate_limit(key: &str, limit: u32, window: Duration, daily_limit: u32) -> RestResult<()> {
+fn check_rate_limit(
+    key: &(impl RateKey + ?Sized),
+    limit: u32,
+    window: Duration,
+    daily_limit: u32,
+) -> RestResult<()> {
     NL_SEARCH_LIMITER
         .check(key, limit, window, daily_limit)
         .map_err(|limited| RestError::TooManyRequests {
@@ -510,6 +521,27 @@ fn check_rate_limit(key: &str, limit: u32, window: Duration, daily_limit: u32) -
                     "Too many natural-language searches; slow down and retry".to_string()
                 }
             },
+            retry_after_secs: Some(limited.retry_after_secs),
+        })
+}
+
+/// One bucket for the whole server: every LLM call this surface makes is
+/// counted here, whichever key the request was admitted under.
+static NL_SEARCH_GLOBAL_LIMITER: RateLimiter = RateLimiter::new();
+
+const GLOBAL_LIMIT_KEY: &str = "global";
+
+/// Counts one LLM call against the server-wide daily ceiling, refusing it
+/// once `daily_limit` calls have been made this UTC day. `0` disables the
+/// ceiling and counts nothing.
+fn charge_global_llm_call(limiter: &RateLimiter, daily_limit: u32) -> RestResult<()> {
+    if daily_limit == 0 {
+        return Ok(());
+    }
+    limiter
+        .check(GLOBAL_LIMIT_KEY, u32::MAX, Duration::ZERO, daily_limit)
+        .map_err(|limited| RestError::TooManyRequests {
+            message: "Server-wide daily natural-language search limit reached".to_string(),
             retry_after_secs: Some(limited.retry_after_secs),
         })
 }
@@ -689,7 +721,10 @@ mod tests {
         use helios_auth::Principal;
         use helios_auth::scope::ScopeSet;
 
-        let addr: IpAddr = "203.0.113.7".parse().unwrap();
+        let addr = crate::extractors::rate_limit_peer(
+            "203.0.113.7".parse().unwrap(),
+            &crate::config::ServerConfig::for_testing(),
+        );
         let authenticated = UserKey::from_principal(&Principal {
             subject: "user-123".to_string(),
             issuer: "https://idp.example.com".to_string(),
@@ -704,12 +739,12 @@ mod tests {
 
         assert_eq!(
             rate_limit_key("acme", &authenticated, Some(addr)),
-            "acme|u2:23:https://idp.example.com:user-123",
+            RateKeys::single("acme|u2:23:https://idp.example.com:user-123".to_string()),
             "an authenticated principal outranks the peer address"
         );
         assert_eq!(
             rate_limit_key("acme", &anonymous, Some(addr)),
-            "ip:203.0.113.7",
+            RateKeys::single("ip:203.0.113.7".to_string()),
             "without auth, callers are separated by peer address"
         );
         // Two authenticated tenants never share a bucket: the tenant is the
@@ -745,6 +780,32 @@ mod tests {
         }
         let err = check_rate_limit(key2, 100, Duration::from_secs(60), 2).unwrap_err();
         assert!(matches!(err, RestError::TooManyRequests { .. }));
+    }
+
+    #[test]
+    fn global_ceiling_refuses_the_call_after_the_last_one_allowed() {
+        let limiter = RateLimiter::new();
+        for _ in 0..3 {
+            charge_global_llm_call(&limiter, 3).unwrap();
+        }
+        match charge_global_llm_call(&limiter, 3).unwrap_err() {
+            RestError::TooManyRequests {
+                retry_after_secs: Some(secs),
+                ..
+            } => assert!((1..=86_400).contains(&secs), "retry after {secs}"),
+            other => panic!("expected TooManyRequests, got {other:?}"),
+        }
+        assert!(charge_global_llm_call(&limiter, 3).is_err());
+    }
+
+    #[test]
+    fn global_ceiling_of_zero_is_disabled_and_counts_nothing() {
+        let limiter = RateLimiter::new();
+        for _ in 0..50 {
+            charge_global_llm_call(&limiter, 0).unwrap();
+        }
+        charge_global_llm_call(&limiter, 1).unwrap();
+        assert!(charge_global_llm_call(&limiter, 1).is_err());
     }
 
     /// The checked-in prompt carries the abuse-prevention instructions and

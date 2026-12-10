@@ -332,8 +332,10 @@ impl PostgresBackend {
     /// when the connection fails or ends; call it again then.
     pub async fn listen_stored_views(&self) -> StorageResult<()> {
         let (config, tls) = Self::connection_config(self.config())?;
-        let mut config = config
-            .get_pg_config()
+        let mut config = self
+            .config()
+            .tls_settings()
+            .driver_config(&config)
             .map_err(|e| pg_error(format!("stored views: listener configuration: {e}")))?;
         // Nothing is ever sent on this connection, so only keepalives notice
         // that its peer is gone.
