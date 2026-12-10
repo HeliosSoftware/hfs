@@ -35,8 +35,12 @@ jobs:
         uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
-          plugins: 'code-review@claude-code-plugins'
+          # The marketplace is a directory of this repository, and its one
+          # entry names the plugin's commit. To take a newer plugin, change
+          # `sha` in .github/claude-review-marketplace/.claude-plugin/marketplace.json
+          # to a commit of anthropics/claude-plugins-official (#3835).
+          plugin_marketplaces: './.github/claude-review-marketplace'
+          plugins: 'code-review@hfs-ci'
           prompt: '/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number || github.event.inputs.pr_number }}'
           # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
           # or https://code.claude.com/docs/en/cli-reference for available options
