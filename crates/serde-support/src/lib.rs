@@ -9,6 +9,9 @@
 /// dependency in this crate instead of every crate that uses the derive.
 pub use erased_serde;
 
+mod flat_map;
+pub use flat_map::{FlatMapEntries, FlatMapSerializer};
+
 /// Helper that accepts either a single value or an array when deserializing.
 ///
 /// FHIR allows most repeatable elements to appear either once or multiple times
