@@ -555,7 +555,7 @@ where
     S: ResourceStorage + SystemHistoryProvider + SearchProvider + Send + Sync,
 {
     // A type or system history cannot be confined to a compartment. The authz
-    // middleware (`patient_compartment_path_check`) refuses both before a
+    // middleware (`patient_compartment_check`) refuses both before a
     // direct handler runs; a Bundle entry reaches here without it, so the
     // refusal is made here, before the query is parsed, with the middleware's
     // wording.

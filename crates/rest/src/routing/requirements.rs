@@ -8,6 +8,10 @@
 //! the requirement of the route a request matched instead of working out the
 //! interaction from the shape of the path.
 //!
+//! A route that is scope-checked also states what a grant confined to the
+//! launch patient's compartment may do with it ([`PatientAccess`], #3788), so
+//! a route cannot be added without that decision.
+//!
 //! The table is compiled into the same matcher axum routes with (`matchit`),
 //! so a request can be resolved to its route ahead of the router as well:
 //! under URL-path tenant routing the authorization layer runs before the
@@ -20,6 +24,7 @@ use axum::routing::MethodFilter;
 use helios_auth::FhirOperation;
 use helios_auth::FhirOperation::{Create, Delete, Read, Search, Update};
 
+use PatientAccess::{Confined, ConfinedInstance, LaunchPatient, LaunchPatientCompartment, Refused};
 use RouteRequirement::{
     Handler, HandlerAdmitsPatientScope, OnCompartmentTarget, OnPathType, OnType, Public,
 };
@@ -29,6 +34,17 @@ pub const RESOURCE_TYPE_PARAMETER: &str = "{resource_type}";
 
 /// The path parameter that binds the type a compartment search returns.
 pub const TARGET_TYPE_PARAMETER: &str = "{target_type}";
+
+/// The path parameter that binds a resource id.
+pub const ID_PARAMETER: &str = "{id}";
+
+/// The path parameter that binds the type of the compartment a compartment
+/// search runs in.
+pub const COMPARTMENT_TYPE_PARAMETER: &str = "{compartment_type}";
+
+/// The path parameter that binds the id of the compartment a compartment
+/// search runs in.
+pub const COMPARTMENT_ID_PARAMETER: &str = "{compartment_id}";
 
 /// An HTTP method a route is registered for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,7 +89,38 @@ impl RouteMethod {
     }
 }
 
+/// What a grant confined to the launch patient's compartment — one that rests
+/// on a `patient/` scope — may do with a scope-checked route (#3788).
+///
+/// A refusal names what is refused; the text is the start of the `403`
+/// message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatientAccess {
+    /// Admitted: the handler confines the request to the compartment.
+    Confined,
+    /// As [`Confined`](Self::Confined), for a route that ends in
+    /// [`ID_PARAMETER`]. A segment bound there that begins with `$` or `_` is
+    /// not a resource id but the name of an operation or control path no
+    /// route serves, and is refused.
+    ConfinedInstance,
+    /// Admitted when the segment bound as [`ID_PARAMETER`] is the launch
+    /// patient. For any other id the named thing is refused.
+    LaunchPatient(&'static str),
+    /// A compartment search, admitted in the launch patient's own compartment
+    /// only: [`COMPARTMENT_TYPE_PARAMETER`] must bind `Patient` and
+    /// [`COMPARTMENT_ID_PARAMETER`] the launch patient. A segment bound as
+    /// [`TARGET_TYPE_PARAMETER`] that begins with `$` or `_` is refused as in
+    /// [`ConfinedInstance`](Self::ConfinedInstance).
+    LaunchPatientCompartment,
+    /// Refused: the handler cannot confine the request. Names what is
+    /// refused.
+    Refused(&'static str),
+}
+
 /// What a route requires of an authenticated caller.
+///
+/// A scope-checked route also carries its [`PatientAccess`]. For the others
+/// the variant itself says what a token holding only `patient/` scopes may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteRequirement {
     /// Served without authentication. The authorization layer runs no scope
@@ -89,14 +136,27 @@ pub enum RouteRequirement {
     HandlerAdmitsPatientScope,
     /// The interaction, on the resource type the route binds as
     /// [`RESOURCE_TYPE_PARAMETER`].
-    OnPathType(FhirOperation),
+    OnPathType(FhirOperation, PatientAccess),
     /// The interaction, on the type the route binds as
     /// [`TARGET_TYPE_PARAMETER`]: a compartment search reads the target type,
     /// not the compartment's.
-    OnCompartmentTarget(FhirOperation),
+    OnCompartmentTarget(FhirOperation, PatientAccess),
     /// The interaction, on a type the route itself names; `*` is every
     /// resource type.
-    OnType(&'static str, FhirOperation),
+    OnType(&'static str, FhirOperation, PatientAccess),
+}
+
+impl RouteRequirement {
+    /// What a compartment-confined grant may do with the route. `None` for a
+    /// route that runs no scope check, where no such grant is made.
+    pub fn patient_access(self) -> Option<PatientAccess> {
+        match self {
+            Public | Handler | HandlerAdmitsPatientScope => None,
+            OnPathType(_, access) | OnCompartmentTarget(_, access) | OnType(_, _, access) => {
+                Some(access)
+            }
+        }
+    }
 }
 
 /// One route of the FHIR router: its path template, one method it serves and
@@ -130,6 +190,10 @@ const fn route(
     }
 }
 
+/// The refusal of a type-level `PUT`, `PATCH` or `DELETE`, which resolves its
+/// target by criteria the handler cannot vouch for.
+const CONDITIONAL_WRITE: &str = "a conditional update, patch or delete";
+
 /// The routes every build of the FHIR router serves.
 static FHIR_ROUTES: &[RouteDeclaration] = &[
     // System level.
@@ -140,7 +204,11 @@ static FHIR_ROUTES: &[RouteDeclaration] = &[
     route("/_readiness", GET, Public),
     route("/.well-known/smart-configuration", GET, Public),
     route("/.well-known/bulk-submit-jwks.json", GET, Public),
-    route("/_history", GET, OnType("*", Search)),
+    route(
+        "/_history",
+        GET,
+        OnType("*", Search, Refused("system-level history")),
+    ),
     route("/_user/settings", GET, Handler),
     route("/_user/settings", PUT, Handler),
     route("/_user/settings", PATCH, Handler),
@@ -152,14 +220,38 @@ static FHIR_ROUTES: &[RouteDeclaration] = &[
     // Bulk Data Export.
     route("/$export", GET, Handler),
     route("/$export", POST, Handler),
-    route("/Patient/$export", GET, OnType("Patient", Read)),
-    route("/Patient/$export", POST, OnType("Patient", Read)),
-    route("/Patient/$everything", GET, OnType("Patient", Read)),
-    route("/Patient/$everything", POST, OnType("Patient", Read)),
-    route("/Patient/{id}/$everything", GET, OnType("Patient", Read)),
-    route("/Patient/{id}/$everything", POST, OnType("Patient", Read)),
-    route("/Group/{id}/$export", GET, OnType("Group", Read)),
-    route("/Group/{id}/$export", POST, OnType("Group", Read)),
+    route("/Patient/$export", GET, OnType("Patient", Read, Confined)),
+    route("/Patient/$export", POST, OnType("Patient", Read, Confined)),
+    route(
+        "/Patient/$everything",
+        GET,
+        OnType("Patient", Read, Confined),
+    ),
+    route(
+        "/Patient/$everything",
+        POST,
+        OnType("Patient", Read, Confined),
+    ),
+    route(
+        "/Patient/{id}/$everything",
+        GET,
+        OnType("Patient", Read, LaunchPatient("the $everything operation")),
+    ),
+    route(
+        "/Patient/{id}/$everything",
+        POST,
+        OnType("Patient", Read, LaunchPatient("the $everything operation")),
+    ),
+    route(
+        "/Group/{id}/$export",
+        GET,
+        OnType("Group", Read, Refused("the $export operation")),
+    ),
+    route(
+        "/Group/{id}/$export",
+        POST,
+        OnType("Group", Read, Refused("the $export operation")),
+    ),
     route("/export-status/{job_id}", GET, HandlerAdmitsPatientScope),
     route("/export-status/{job_id}", DELETE, HandlerAdmitsPatientScope),
     route(
@@ -178,73 +270,157 @@ static FHIR_ROUTES: &[RouteDeclaration] = &[
     route("/$reindex-status/{job_id}", GET, Handler),
     route("/$reindex-status/{job_id}", DELETE, Handler),
     // `$validate`.
-    route("/{resource_type}/$validate", POST, OnPathType(Create)),
-    route("/{resource_type}/{id}/$validate", GET, OnPathType(Read)),
-    route("/{resource_type}/{id}/$validate", POST, OnPathType(Create)),
+    route(
+        "/{resource_type}/$validate",
+        POST,
+        OnPathType(Create, Refused("the $validate operation")),
+    ),
+    route(
+        "/{resource_type}/{id}/$validate",
+        GET,
+        OnPathType(Read, Refused("the $validate operation")),
+    ),
+    route(
+        "/{resource_type}/{id}/$validate",
+        POST,
+        OnPathType(Create, Refused("the $validate operation")),
+    ),
     // `$meta`, `$meta-add`, `$meta-delete`.
     route("/$meta", GET, Handler),
     route("/$meta", POST, Handler),
-    route("/{resource_type}/$meta", GET, OnPathType(Read)),
-    route("/{resource_type}/$meta", POST, OnPathType(Read)),
-    route("/{resource_type}/{id}/$meta", GET, OnPathType(Read)),
-    route("/{resource_type}/{id}/$meta", POST, OnPathType(Read)),
+    route(
+        "/{resource_type}/$meta",
+        GET,
+        OnPathType(Read, Refused("the $meta operation")),
+    ),
+    route(
+        "/{resource_type}/$meta",
+        POST,
+        OnPathType(Read, Refused("the $meta operation")),
+    ),
+    route(
+        "/{resource_type}/{id}/$meta",
+        GET,
+        OnPathType(Read, Refused("the $meta operation")),
+    ),
+    route(
+        "/{resource_type}/{id}/$meta",
+        POST,
+        OnPathType(Read, Refused("the $meta operation")),
+    ),
     route(
         "/{resource_type}/{id}/_history/{version_id}/$meta",
         GET,
-        OnPathType(Read),
+        OnPathType(Read, Refused("the $meta operation")),
     ),
     route(
         "/{resource_type}/{id}/_history/{version_id}/$meta",
         POST,
-        OnPathType(Read),
+        OnPathType(Read, Refused("the $meta operation")),
     ),
-    route("/{resource_type}/{id}/$meta-add", POST, OnPathType(Update)),
+    route(
+        "/{resource_type}/{id}/$meta-add",
+        POST,
+        OnPathType(Update, Refused("the $meta-add operation")),
+    ),
     route(
         "/{resource_type}/{id}/$meta-delete",
         POST,
-        OnPathType(Update),
+        OnPathType(Update, Refused("the $meta-delete operation")),
     ),
-    // Type level.
-    route("/{resource_type}", GET, OnPathType(Search)),
-    route("/{resource_type}", POST, OnPathType(Create)),
-    route("/{resource_type}", PUT, OnPathType(Update)),
-    route("/{resource_type}", DELETE, OnPathType(Delete)),
-    route("/{resource_type}", PATCH, OnPathType(Update)),
-    route("/{resource_type}/_search", POST, OnPathType(Search)),
-    route("/{resource_type}/_history", GET, OnPathType(Search)),
+    // Type level. Search and create confine themselves to the launch
+    // patient's compartment.
+    route("/{resource_type}", GET, OnPathType(Search, Confined)),
+    route("/{resource_type}", POST, OnPathType(Create, Confined)),
+    route(
+        "/{resource_type}",
+        PUT,
+        OnPathType(Update, Refused(CONDITIONAL_WRITE)),
+    ),
+    route(
+        "/{resource_type}",
+        DELETE,
+        OnPathType(Delete, Refused(CONDITIONAL_WRITE)),
+    ),
+    route(
+        "/{resource_type}",
+        PATCH,
+        OnPathType(Update, Refused(CONDITIONAL_WRITE)),
+    ),
+    route(
+        "/{resource_type}/_search",
+        POST,
+        OnPathType(Search, Confined),
+    ),
+    route(
+        "/{resource_type}/_history",
+        GET,
+        OnPathType(Search, Refused("type-level history")),
+    ),
     // `$purge` / `$reindex`, type and instance level.
     route("/{resource_type}/$reindex", POST, Handler),
     route("/{resource_type}/$purge", POST, Handler),
     route("/{resource_type}/{id}/$purge", DELETE, Handler),
-    // Instance level.
-    route("/{resource_type}/{id}", GET, OnPathType(Read)),
-    route("/{resource_type}/{id}", HEAD, OnPathType(Read)),
-    route("/{resource_type}/{id}", PUT, OnPathType(Update)),
-    route("/{resource_type}/{id}", PATCH, OnPathType(Update)),
-    route("/{resource_type}/{id}", DELETE, OnPathType(Delete)),
-    route("/{resource_type}/{id}/_history", GET, OnPathType(Read)),
-    route("/{resource_type}/{id}/_history", DELETE, OnPathType(Delete)),
+    // Instance level: the handler checks the stored payload. Instance
+    // history is read through a per-version filter. The history deletes
+    // would erase versions from before the resource joined the compartment,
+    // which the same token may not read.
+    route(
+        "/{resource_type}/{id}",
+        GET,
+        OnPathType(Read, ConfinedInstance),
+    ),
+    route(
+        "/{resource_type}/{id}",
+        HEAD,
+        OnPathType(Read, ConfinedInstance),
+    ),
+    route(
+        "/{resource_type}/{id}",
+        PUT,
+        OnPathType(Update, ConfinedInstance),
+    ),
+    route(
+        "/{resource_type}/{id}",
+        PATCH,
+        OnPathType(Update, ConfinedInstance),
+    ),
+    route(
+        "/{resource_type}/{id}",
+        DELETE,
+        OnPathType(Delete, ConfinedInstance),
+    ),
+    route(
+        "/{resource_type}/{id}/_history",
+        GET,
+        OnPathType(Read, Confined),
+    ),
+    route(
+        "/{resource_type}/{id}/_history",
+        DELETE,
+        OnPathType(Delete, Refused("deleting a resource's history")),
+    ),
     route(
         "/{resource_type}/{id}/_history/{version_id}",
         GET,
-        OnPathType(Read),
+        OnPathType(Read, Confined),
     ),
     route(
         "/{resource_type}/{id}/_history/{version_id}",
         DELETE,
-        OnPathType(Delete),
+        OnPathType(Delete, Refused("deleting a version of a resource")),
     ),
-    // Compartment search.
+    // Compartment search: the launch patient's own compartment only.
     route(
         "/{compartment_type}/{compartment_id}/{target_type}",
         GET,
-        OnCompartmentTarget(Search),
+        OnCompartmentTarget(Search, LaunchPatientCompartment),
     ),
     // SQL-on-FHIR.
     route(
         "/OperationDefinition/{id}",
         GET,
-        OnType("OperationDefinition", Read),
+        OnType("OperationDefinition", Read, ConfinedInstance),
     ),
     route("/$sql-run", POST, Handler),
     route("/$sql-run", GET, Handler),
@@ -264,19 +440,31 @@ static SUBSCRIPTION_ROUTES: &[RouteDeclaration] = &[
     route(
         "/Subscription/{id}/$status",
         GET,
-        OnType("Subscription", Read),
+        OnType("Subscription", Read, Refused("the $status operation")),
     ),
     route(
         "/Subscription/{id}/$events",
         GET,
-        OnType("Subscription", Read),
+        OnType("Subscription", Read, Refused("the $events operation")),
     ),
     route(
         "/Subscription/{id}/$get-ws-binding-token",
         GET,
-        OnType("Subscription", Read),
+        OnType(
+            "Subscription",
+            Read,
+            Refused("the $get-ws-binding-token operation"),
+        ),
     ),
-    route("/ws/subscriptions/bind", GET, OnType("bind", Search)),
+    route(
+        "/ws/subscriptions/bind",
+        GET,
+        OnType(
+            "bind",
+            Search,
+            Refused("the subscription WebSocket endpoint"),
+        ),
+    ),
 ];
 
 /// Every route the FHIR router serves in this build.
@@ -400,17 +588,48 @@ mod tests {
                     .any(|segment| segment == parameter)
             };
             match declaration.requirement {
-                OnPathType(_) => assert!(
+                OnPathType(..) => assert!(
                     binds(RESOURCE_TYPE_PARAMETER),
                     "{} binds no resource type",
                     declaration.pattern
                 ),
-                OnCompartmentTarget(_) => assert!(
+                OnCompartmentTarget(..) => assert!(
                     binds(TARGET_TYPE_PARAMETER),
                     "{} binds no target type",
                     declaration.pattern
                 ),
                 Public | Handler | HandlerAdmitsPatientScope | OnType(..) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_patient_access_names_parameters_its_route_binds() {
+        for declaration in declarations() {
+            let pattern = declaration.pattern;
+            let binds = |parameter: &str| pattern.split('/').any(|segment| segment == parameter);
+            match declaration.requirement.patient_access() {
+                Some(ConfinedInstance) => assert!(
+                    pattern.ends_with(ID_PARAMETER),
+                    "{pattern} does not end in an id"
+                ),
+                Some(LaunchPatient(_)) => {
+                    assert!(binds(ID_PARAMETER), "{pattern} binds no id");
+                    assert!(
+                        pattern.starts_with("/Patient/"),
+                        "{pattern} is not a Patient route"
+                    );
+                }
+                Some(LaunchPatientCompartment) => {
+                    for parameter in [
+                        COMPARTMENT_TYPE_PARAMETER,
+                        COMPARTMENT_ID_PARAMETER,
+                        TARGET_TYPE_PARAMETER,
+                    ] {
+                        assert!(binds(parameter), "{pattern} binds no {parameter}");
+                    }
+                }
+                Some(Confined | Refused(_)) | None => {}
             }
         }
     }
@@ -489,11 +708,11 @@ mod tests {
     fn head_is_served_by_get_and_an_unserved_method_has_no_requirement() {
         assert_eq!(
             requirement("/{resource_type}", "HEAD"),
-            Some(OnPathType(Search))
+            Some(OnPathType(Search, Confined))
         );
         assert_eq!(
             requirement("/{resource_type}/{id}", "HEAD"),
-            Some(OnPathType(Read))
+            Some(OnPathType(Read, ConfinedInstance))
         );
         assert_eq!(requirement("/{resource_type}/$meta", "PUT"), None);
         assert_eq!(requirement("/{resource_type}/{id}", "POST"), None);

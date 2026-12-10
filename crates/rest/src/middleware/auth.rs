@@ -32,7 +32,7 @@ use helios_fhir::FhirVersion;
 use tracing::{debug, warn};
 
 use crate::middleware::tenant_prefix::extract_tenant_from_path;
-use crate::routing::requirements::{self, RouteRequirement};
+use crate::routing::requirements::{self, PatientAccess, RouteRequirement};
 
 /// Shared state for the auth middleware layers.
 pub struct AuthMiddlewareState {
@@ -517,8 +517,8 @@ pub async fn auth_middleware(
 /// The grant's [`AccessScope`] is stored in the request extensions for the
 /// handlers. When it is [`AccessScope::PatientCompartment`] — the operation is
 /// granted only by a `patient/` scope — the request is confined to the launch
-/// patient's compartment (#1618): the path must be one the handlers know how to
-/// confine ([`patient_compartment_path_check`]), and the handlers then filter
+/// patient's compartment (#1618): the route must be one declared as confined
+/// ([`patient_compartment_check`]), and the handlers then filter
 /// searches and check instance payloads through
 /// [`crate::patient_compartment::PatientCompartment`]. A token whose resource
 /// scopes are all `patient/` scopes is also refused every endpoint this layer
@@ -551,23 +551,24 @@ pub async fn authz_middleware(
     // tenant routing the tenant prefix has not been stripped yet (that
     // happens downstream, inside the FHIR router), so strip it here first.
     let routed = routed_path(&path, auth_state.tenant_url_routing);
-    let classified = classify(
-        request
-            .extensions()
-            .get::<MatchedPath>()
-            .map(MatchedPath::as_str),
-        &path,
-        &routed,
-        method.as_str(),
-    );
+    let matched_route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|matched| matched.as_str().to_string());
+    let classified = classify(matched_route.as_deref(), &path, &routed, method.as_str());
     let mut granted = None;
     match classified {
         Classified::Operation(resource_type, operation) => {
             match SmartScopePolicy::check(&principal, &resource_type, operation) {
                 Ok(scope) => {
                     if let AccessScope::PatientCompartment { patient_id } = &scope
-                        && let Err(reason) =
-                            patient_compartment_path_check(&routed, method.as_str(), patient_id)
+                        && let Err(reason) = patient_compartment_check(
+                            matched_route.as_deref(),
+                            &path,
+                            &routed,
+                            method.as_str(),
+                            patient_id,
+                        )
                     {
                         warn!(
                             sub = %principal.subject(),
@@ -738,9 +739,21 @@ fn is_handler_authorized_job_route(segments: &[&str]) -> bool {
         )
 }
 
-/// The request shapes a compartment-confined grant may proceed with — those
-/// whose handlers confine themselves to the launch patient's compartment
-/// (#1618). Anything else is refused with the reason returned.
+/// The `403` text for something a compartment-confined grant may not do.
+fn patient_scope_refusal(what: &str) -> String {
+    format!(
+        "{what} is not available under a patient/ scope: it cannot be confined to the launch patient's compartment"
+    )
+}
+
+/// Whether a compartment-confined grant may proceed with a request (#1618):
+/// only where the handler confines itself to the launch patient's
+/// compartment. Anything else is refused with the reason returned.
+///
+/// The decision is the [`PatientAccess`] the request's route declares
+/// (#3788), read with the segments that route binds. The route is resolved as
+/// in [`classify`]. A request no declared route serves keeps the decision of
+/// [`unrouted_patient_compartment_check`].
 ///
 /// Allowed:
 /// - `GET|HEAD /{type}` and `POST /{type}/_search` (the search is filtered to
@@ -752,26 +765,108 @@ fn is_handler_authorized_job_route(segments: &[&str]) -> bool {
 /// - type-level `Patient/$everything` and `Patient/$export`, which narrow to the
 ///   launch patient themselves.
 ///
-/// Refused: type and system history, conditional (type-level) update, patch
-/// and delete, another patient's or another compartment's searches and
-/// `$everything`, `Group/{id}/$export`, and every other `$`-operation.
+/// Refused: type and system history, the history deletes, conditional
+/// (type-level) update, patch and delete, another patient's or another
+/// compartment's searches and `$everything`, `Group/{id}/$export`, and every
+/// other `$`-operation.
+fn patient_compartment_check(
+    matched_route: Option<&str>,
+    path: &str,
+    routed: &str,
+    method: &str,
+    patient_id: &str,
+) -> Result<(), String> {
+    let (route, dispatched) = dispatched_route(matched_route, path, routed);
+    if let Some(pattern) = route
+        && let Some(requirement) = requirements::requirement(pattern, method)
+        && let Some(access) = requirement.patient_access()
+    {
+        return declared_patient_access(pattern, access, dispatched, routed, patient_id);
+    }
+    unrouted_patient_compartment_check(routed, method, patient_id)
+}
+
+/// [`patient_compartment_check`] for a path handed to the FHIR router.
+#[cfg(test)]
 fn patient_compartment_path_check(
     routed_path: &str,
     method: &str,
     patient_id: &str,
 ) -> Result<(), String> {
-    let segments: Vec<&str> = routed_path.split('/').filter(|s| !s.is_empty()).collect();
-    let refuse = |what: &str| {
-        Err(format!(
-            "{what} is not available under a patient/ scope: it cannot be confined to the launch patient's compartment"
-        ))
+    patient_compartment_check(None, routed_path, routed_path, method, patient_id)
+}
+
+/// The decision a declared route states for a compartment-confined grant.
+///
+/// `dispatched` is the path `pattern` matched; `routed` is the path named in
+/// a refusal. A parameter the access names but the route does not bind is
+/// refused.
+fn declared_patient_access(
+    pattern: &str,
+    access: PatientAccess,
+    dispatched: &str,
+    routed: &str,
+    patient_id: &str,
+) -> Result<(), String> {
+    let refuse = |what: &str| -> Result<(), String> { Err(patient_scope_refusal(what)) };
+    let bound = |parameter: &str| requirements::bound_segment(pattern, dispatched, parameter);
+    // A `$` or `_` name where a route binds an id or a type is an operation
+    // or a control path that no route serves.
+    let admit = |segment: &str| {
+        if segment.starts_with('$') {
+            refuse(&format!("the {segment} operation"))
+        } else if segment.starts_with('_') {
+            refuse(routed)
+        } else {
+            Ok(())
+        }
     };
+    match access {
+        PatientAccess::Confined => Ok(()),
+        PatientAccess::Refused(what) => refuse(what),
+        PatientAccess::ConfinedInstance => match bound(requirements::ID_PARAMETER) {
+            Some(id) => admit(id),
+            None => refuse(routed),
+        },
+        PatientAccess::LaunchPatient(otherwise) => {
+            if bound(requirements::ID_PARAMETER) == Some(patient_id) {
+                Ok(())
+            } else {
+                refuse(otherwise)
+            }
+        }
+        PatientAccess::LaunchPatientCompartment => {
+            let Some(target) = bound(requirements::TARGET_TYPE_PARAMETER) else {
+                return refuse(routed);
+            };
+            admit(target)?;
+            if bound(requirements::COMPARTMENT_TYPE_PARAMETER) == Some("Patient")
+                && bound(requirements::COMPARTMENT_ID_PARAMETER) == Some(patient_id)
+            {
+                Ok(())
+            } else {
+                refuse("a search in another compartment")
+            }
+        }
+    }
+}
+
+/// The compartment-confined decision for a request that no declared route
+/// serves: a path the router answers `404`, a method it answers `405`, or a
+/// route outside the FHIR router. Nothing here decides a request that reaches
+/// a FHIR handler; this is the decision by path shape those requests had
+/// before routes declared their [`PatientAccess`], kept so that they are
+/// refused or passed on exactly as before.
+fn unrouted_patient_compartment_check(
+    routed_path: &str,
+    method: &str,
+    patient_id: &str,
+) -> Result<(), String> {
+    let segments: Vec<&str> = routed_path.split('/').filter(|s| !s.is_empty()).collect();
+    let refuse = |what: &str| Err(patient_scope_refusal(what));
     let is_control = |s: &str| s.starts_with('_') || s.starts_with('$');
     match segments.as_slice() {
         ["_history"] => refuse("system-level history"),
-        // Type-level: search and create confine themselves; conditional
-        // update/patch/delete resolve their target by criteria the handler
-        // cannot vouch for.
         [_type] => match method {
             "GET" | "HEAD" | "POST" => Ok(()),
             _ => refuse("a conditional update, patch or delete"),
@@ -781,12 +876,7 @@ fn patient_compartment_path_check(
         ["Patient", "$everything"] | ["Patient", "$export"] => Ok(()),
         [_type, op] if op.starts_with('$') => refuse(&format!("the {op} operation")),
         [_type, second] if is_control(second) => refuse(routed_path),
-        // Instance level: the handler checks the stored payload.
         [_type, _id] => Ok(()),
-        // Instance history is read through a per-version filter; the
-        // trial-use history deletes would erase versions from before the
-        // resource joined the compartment, which the same token may not read,
-        // so a patient/ scope keeps the reads only.
         [_type, _id, "_history"] => match method {
             "GET" | "HEAD" => Ok(()),
             _ => refuse("deleting a resource's history"),
@@ -794,7 +884,6 @@ fn patient_compartment_path_check(
         ["Patient", id, "$everything"] if *id == patient_id => Ok(()),
         [_type, _id, op] if op.starts_with('$') => refuse(&format!("the {op} operation")),
         [_type, _id, third] if third.starts_with('_') => refuse(routed_path),
-        // Compartment search: the launch patient's own compartment only.
         ["Patient", id, _target] if *id == patient_id => Ok(()),
         [_compartment, _id, _target] => refuse("a search in another compartment"),
         [_type, _id, "_history", _vid] => match method {
@@ -1019,10 +1108,7 @@ enum Classified {
 /// does not serve the method (`405`) and a path no route matches (`404`) keep
 /// the classification of [`unrouted_operation`].
 fn classify(matched_route: Option<&str>, path: &str, routed: &str, method: &str) -> Classified {
-    let (route, dispatched) = match matched_route {
-        Some(template) => (requirements::declared_route(template), path),
-        None => (requirements::route_for_path(routed), routed),
-    };
+    let (route, dispatched) = dispatched_route(matched_route, path, routed);
     if let Some(pattern) = route
         && let Some(requirement) = requirements::requirement(pattern, method)
         && let Some(classified) = declared(pattern, requirement, dispatched)
@@ -1034,6 +1120,20 @@ fn classify(matched_route: Option<&str>, path: &str, routed: &str, method: &str)
         None => Classified::Unclassified {
             admits_patient_scope: patient_only_unclassified_path_allowed(routed),
         },
+    }
+}
+
+/// The declared route a request is dispatched to, with the path that route
+/// matched: the matched template and the request path behind the router, the
+/// resolved route and the tenant-stripped path ahead of it.
+fn dispatched_route<'p>(
+    matched_route: Option<&str>,
+    path: &'p str,
+    routed: &'p str,
+) -> (Option<&'static str>, &'p str) {
+    match matched_route {
+        Some(template) => (requirements::declared_route(template), path),
+        None => (requirements::route_for_path(routed), routed),
     }
 }
 
@@ -1052,13 +1152,13 @@ fn declared(pattern: &str, requirement: RouteRequirement, dispatched: &str) -> O
                 admits_patient_scope: true,
             }
         }
-        RouteRequirement::OnType(resource_type, operation) => {
+        RouteRequirement::OnType(resource_type, operation, _) => {
             Classified::Operation(resource_type.to_string(), operation)
         }
-        RouteRequirement::OnPathType(operation) => {
+        RouteRequirement::OnPathType(operation, _) => {
             Classified::Operation(bound(requirements::RESOURCE_TYPE_PARAMETER)?, operation)
         }
-        RouteRequirement::OnCompartmentTarget(operation) => {
+        RouteRequirement::OnCompartmentTarget(operation, _) => {
             Classified::Operation(bound(requirements::TARGET_TYPE_PARAMETER)?, operation)
         }
     })
@@ -1111,7 +1211,7 @@ fn unrouted_operation(path: &str, method: &str) -> Option<(String, FhirOperation
     // all-resource type `*` (SMART App Launch 2.2 puts system and type history
     // under `s`, #2980): only a wildcard-type scope (`user/*.s`, `system/*.s`)
     // grants it, and a `patient/` wildcard is refused by
-    // `patient_compartment_path_check` because the handler cannot confine it.
+    // `patient_compartment_check` because the handler cannot confine it.
     if first == "_history" && segments.len() == 1 {
         return Some(("*".to_string(), FhirOperation::Search));
     }
@@ -2089,6 +2189,222 @@ mod tests {
                     "{method} {prefixed} ahead of the router"
                 );
             }
+        }
+    }
+
+    /// Paths the route `pattern` matches, with the launch patient `p1` and
+    /// another id where the route binds an id, in the Patient compartment and
+    /// in another.
+    fn patient_sample_paths(pattern: &str) -> Vec<String> {
+        let mut paths = Vec::new();
+        for compartment_type in ["Patient", "Encounter"] {
+            for id in ["p1", "x1"] {
+                let path = pattern
+                    .split('/')
+                    .map(|segment| match segment {
+                        "{resource_type}" | "{target_type}" => "Observation",
+                        "{compartment_type}" => compartment_type,
+                        "{id}" | "{compartment_id}" => id,
+                        parameter if parameter.starts_with('{') => "x1",
+                        fixed => fixed,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
+    }
+
+    /// Every scope-checked route admits or refuses a compartment-confined
+    /// grant as the path-shape rules did for a request with ordinary ids, so
+    /// declaring the decision changed none (#3788).
+    #[test]
+    fn a_declared_route_admits_a_patient_scope_as_its_path_shape_did() {
+        let mut checked = 0;
+        for declaration in requirements::declarations() {
+            if declaration.requirement.patient_access().is_none() {
+                continue;
+            }
+            let mut methods = vec![declaration.method.as_str()];
+            if declaration.method.as_str() == "GET" {
+                methods.push("HEAD");
+            }
+            for path in patient_sample_paths(declaration.pattern) {
+                for method in &methods {
+                    let declared = patient_compartment_check(
+                        Some(declaration.pattern),
+                        &path,
+                        &path,
+                        method,
+                        "p1",
+                    );
+                    assert_eq!(
+                        declared.is_ok(),
+                        unrouted_patient_compartment_check(&path, method, "p1").is_ok(),
+                        "{method} {path}: {declared:?}"
+                    );
+                    if let Err(reason) = declared {
+                        assert!(reason.contains("patient/ scope"), "{method} {path}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    /// The decision reads the segments the route binds. A `$` or `_` name
+    /// is refused where a route binds a resource id or a compartment search
+    /// its target type, and nowhere else.
+    #[test]
+    fn a_patient_scope_is_judged_by_the_segments_its_route_binds() {
+        for (path, method, refused_as) in [
+            ("/ValueSet/$expand", "GET", "the $expand operation"),
+            ("/Observation/$export", "PUT", "the $export operation"),
+            ("/Observation/_x", "GET", "/Observation/_x"),
+            ("/OperationDefinition/$x", "GET", "the $x operation"),
+            ("/Patient/p1/$unknown", "GET", "the $unknown operation"),
+            ("/Patient/p1/_tags", "GET", "/Patient/p1/_tags"),
+            (
+                "/Patient/p2/$everything",
+                "GET",
+                "the $everything operation",
+            ),
+            (
+                "/Patient/p2/Observation",
+                "GET",
+                "a search in another compartment",
+            ),
+            (
+                "/Encounter/p1/Observation",
+                "GET",
+                "a search in another compartment",
+            ),
+            (
+                "/Observation/o1/_history/3/$meta",
+                "GET",
+                "the $meta operation",
+            ),
+            ("/Observation/p1/$meta", "GET", "the $meta operation"),
+            ("/Group/p1/$export", "GET", "the $export operation"),
+        ] {
+            let outcome = patient_compartment_path_check(path, method, "p1");
+            assert_eq!(
+                outcome,
+                Err(patient_scope_refusal(refused_as)),
+                "{method} {path}"
+            );
+        }
+        for (path, method) in [
+            ("/$x", "GET"),
+            ("/Observation/$x/_history", "GET"),
+            ("/Observation/o1/_history/$meta", "GET"),
+            ("/OperationDefinition/x", "GET"),
+            ("/Patient/p1/Patient", "GET"),
+        ] {
+            assert!(allowed(path, method), "{method} {path}");
+        }
+    }
+
+    /// Behind the router the matched route decides; ahead of it — under
+    /// URL-path tenant routing — the tenant-stripped path resolves to the
+    /// same route and the same decision.
+    #[test]
+    fn a_patient_scope_is_judged_the_same_behind_a_tenant_prefix() {
+        for (path, method, template, admitted) in [
+            ("/Observation", "GET", "/{resource_type}", true),
+            ("/Observation", "PUT", "/{resource_type}", false),
+            ("/Observation/o1", "DELETE", "/{resource_type}/{id}", true),
+            (
+                "/Observation/$everything",
+                "PUT",
+                "/{resource_type}/{id}",
+                false,
+            ),
+            (
+                "/Observation/_history",
+                "GET",
+                "/{resource_type}/_history",
+                false,
+            ),
+            (
+                "/Observation/o1/_history",
+                "DELETE",
+                "/{resource_type}/{id}/_history",
+                false,
+            ),
+            (
+                "/Patient/p1/Observation",
+                "GET",
+                "/{compartment_type}/{compartment_id}/{target_type}",
+                true,
+            ),
+            (
+                "/Patient/p2/Observation",
+                "GET",
+                "/{compartment_type}/{compartment_id}/{target_type}",
+                false,
+            ),
+            (
+                "/Patient/p1/$everything",
+                "POST",
+                "/Patient/{id}/$everything",
+                true,
+            ),
+            (
+                "/Patient/p2/$everything",
+                "POST",
+                "/Patient/{id}/$everything",
+                false,
+            ),
+            ("/Patient/$export", "POST", "/Patient/$export", true),
+            ("/_history", "GET", "/_history", false),
+        ] {
+            assert_eq!(
+                patient_compartment_check(Some(template), path, path, method, "p1").is_ok(),
+                admitted,
+                "{method} {path} behind the router"
+            );
+            for tenant in ["acme", "_x", "__system__"] {
+                let prefixed = format!("/{tenant}{path}");
+                let routed = routed_path(&prefixed, true);
+                assert_eq!(routed, path, "{prefixed}");
+                assert_eq!(
+                    patient_compartment_check(None, &prefixed, &routed, method, "p1").is_ok(),
+                    admitted,
+                    "{method} {prefixed} ahead of the router"
+                );
+            }
+        }
+    }
+
+    /// A request no declared route serves keeps the decision its path shape
+    /// gave it: a `404` or `405` is refused or passed on as before.
+    #[test]
+    fn a_patient_scope_on_a_request_no_route_serves_keeps_its_path_shape_decision() {
+        for (path, method, admitted) in [
+            ("/Observation/o1", "POST", true),
+            ("/Observation/_search", "GET", true),
+            ("/Patient/$everything", "PUT", true),
+            ("/Observation/$validate", "GET", false),
+            ("/Observation/o1/sub/4/5", "GET", false),
+            ("/Observation/o1/_history/3/x", "GET", false),
+        ] {
+            assert_eq!(
+                requirements::route_for_path(path)
+                    .and_then(|pattern| { requirements::requirement(pattern, method) }),
+                None,
+                "{method} {path} is served by no declared route"
+            );
+            assert_eq!(allowed(path, method), admitted, "{method} {path}");
+            assert_eq!(
+                unrouted_patient_compartment_check(path, method, "p1").is_ok(),
+                admitted,
+                "{method} {path}"
+            );
         }
     }
 

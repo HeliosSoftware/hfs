@@ -88,7 +88,12 @@ handler-authorized in `crates/rest/src/routing/requirements.rs`, so the auth
 middleware runs no scope check for them and their handlers enforce the above —
 `POST /Patient/$purge` would otherwise be checked as a *Create* on Patient.
 That table declares what every FHIR route requires, and the router refuses to
-register a route it does not declare. Handler-authorized is a **per-route
+register a route it does not declare. A scope-checked route also declares its
+`PatientAccess`: what a grant resting on a `patient/` scope may do with it
+(confined by the handler, the launch patient only, or refused). The auth
+middleware reads that declaration and the segments the route binds
+(`patient_compartment_check`), so adding such a route without the decision
+does not compile (#3788). Handler-authorized is a **per-route
 declaration**, not a blanket rule for `$`-paths:
 SQL-on-FHIR operations have no handler-level scope check, so exempting every
 `$`-path from middleware classification would leave them entirely unauthorized.
