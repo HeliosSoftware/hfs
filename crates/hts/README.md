@@ -391,7 +391,7 @@ hts run --storage-backend postgres \
 
 If `hts import` has not been run first, HTS creates the SQLite file (or `./data/hts.db` by default) and applies the schema automatically on startup. No migrations or init scripts are required. The PostgreSQL backend behaves the same way - the schema is created on first connection if it does not already exist. See [Storage Backends](#storage-backends) for backend details.
 
-On Unix, a SQLite database file HTS creates is owner-only (`0600`), and SQLite gives its `-wal` and `-shm` files the same mode. An existing database file keeps its mode, so when upgrading an existing deployment run `chmod 600` on the database and its `-wal` and `-shm` files yourself.
+On Unix, a SQLite database file HTS creates is owner-only (`0600`), and SQLite gives its `-wal` and `-shm` files the same mode. An existing database file keeps its mode, so when upgrading an existing deployment run `chmod 600` on the database and its `-wal` and `-shm` files yourself. When one of those files is readable or writable by group or others, HTS logs one warning at startup with the path and the mode, and leaves the mode as it is; if another account reads the file on purpose, ignore the warning.
 
 ```
 Usage: hts run [OPTIONS]

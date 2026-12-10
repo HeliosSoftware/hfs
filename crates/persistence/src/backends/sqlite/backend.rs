@@ -366,6 +366,7 @@ impl SqliteBackend {
                     &format_args!("create database file {}: {e}", path.as_ref().display()),
                 ))
             })?;
+            super::private_fs::warn_wide_db_files(path.as_ref());
             SqliteConnectionManager::file(path.as_ref())
         };
         // Per-connection initialiser. `busy_timeout` and `foreign_keys` are

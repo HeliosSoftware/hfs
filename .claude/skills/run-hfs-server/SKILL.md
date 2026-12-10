@@ -81,7 +81,7 @@ a startup warning.
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_STORAGE_BACKEND` | `sqlite` | Storage mode |
-| `HFS_DATABASE_URL` | none | Database connection string. On Unix a SQLite database file the server creates is `0600` (its `-wal`/`-shm` files follow) and a directory it creates to hold a database is `0700`; an existing database keeps its mode, so `chmod 600` it and its `-wal`/`-shm` files yourself when upgrading. |
+| `HFS_DATABASE_URL` | none | Database connection string. On Unix a SQLite database file the server creates is `0600` (its `-wal`/`-shm` files follow) and a directory it creates to hold a database is `0700`; an existing database keeps its mode, so `chmod 600` it and its `-wal`/`-shm` files yourself when upgrading. When one of them is readable or writable by group or others the server logs one warning at startup and does not change the mode. |
 | `HFS_ELASTICSEARCH_NODES` | `http://localhost:9200` | Comma-separated Elasticsearch node URLs |
 | `HFS_ELASTICSEARCH_INDEX_PREFIX` | `hfs` | Elasticsearch index prefix |
 | `HFS_ELASTICSEARCH_USERNAME` | none | Elasticsearch basic auth username |
