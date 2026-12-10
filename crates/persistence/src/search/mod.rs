@@ -98,7 +98,7 @@ pub mod writer;
 
 // Re-export main types
 pub use chain_resolver::{
-    ChainHopGuard, ChainResolveOptions, TerminologyExpander, TerminologyExpansion,
+    ChainHopGuard, ChainResolveOptions, TerminologyExpander, TerminologyExpansion, chain_hop_types,
     query_has_chains, resolve_chains, resolve_chains_with,
 };
 pub use composite_value::validate_composite_values;
@@ -134,7 +134,8 @@ pub use numeric_value::{
 };
 pub use range::{
     Cmp, QUANTITY_OPEN_HIGH, QUANTITY_OPEN_LOW, QuantityBound, QuantityIntervalPredicate,
-    approx_range, canonical_range, implicit_precision, implicit_range, quantity_interval_predicate,
+    approx_range, canonical_range, implicit_precision, implicit_range,
+    mapped_quantity_interval_predicate, quantity_interval_predicate,
 };
 pub use registry::{
     RegistryUpdate, SearchParameterDefinition, SearchParameterRegistry, SearchParameterSource,

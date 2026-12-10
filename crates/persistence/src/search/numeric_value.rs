@@ -142,6 +142,16 @@ impl FhirNumberValue {
     ) -> super::range::QuantityIntervalPredicate {
         super::range::quantity_interval_predicate(prefix, self.value, &self.text)
     }
+
+    /// [`Self::interval_predicate`] in the canonical unit — see
+    /// [`super::range::mapped_quantity_interval_predicate`].
+    pub fn mapped_interval_predicate(
+        &self,
+        prefix: crate::types::SearchPrefix,
+        map: impl Fn(f64) -> Option<f64>,
+    ) -> Option<super::range::QuantityIntervalPredicate> {
+        super::range::mapped_quantity_interval_predicate(prefix, self.value, &self.text, map)
+    }
 }
 
 /// A parsed quantity search value.

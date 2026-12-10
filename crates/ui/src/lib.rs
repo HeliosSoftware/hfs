@@ -44,6 +44,7 @@ mod capability;
 mod compartments;
 mod conformance;
 mod editor;
+mod framing;
 mod history;
 mod i18n;
 mod limits;
@@ -65,6 +66,7 @@ pub(crate) use helios_ui_chrome::json_view;
 mod sql_libraries;
 mod sql_views;
 mod subscriptions;
+mod terminology_access;
 // Public but hidden: the coordinator's counters and view are what #1849's
 // integration tests and evidence harnesses observe.
 mod cross_site;
@@ -74,8 +76,14 @@ mod tenants;
 mod vd_complete;
 
 pub use bulk_import::set_bulk_submit_trusted_providers;
+pub use cross_site::{CrossSiteRefusal, set_cross_site_refusal_recorder};
+pub use framing::set_frame_ancestors;
+pub use helios_ui_chrome::framing::{FrameAncestors, InvalidFrameAncestor};
 pub use login::{LoginRuntime, SignedIn, set_interactive_login};
-pub use tenants::{register_tenant_purge_export_jobs, register_tenant_purge_output};
+pub use tenants::{
+    TenantPurgeHook, register_tenant_purge_export_jobs, register_tenant_purge_hook,
+    register_tenant_purge_output,
+};
 
 #[doc(hidden)]
 pub use conformance::{
@@ -371,23 +379,37 @@ where
     }
 }
 
-/// The tenant a signed-in principal is bound to: its token's tenant claim,
-/// else the server default. Without a login installed there is no principal
-/// to bind, and the default applies.
-fn claimed_tenant(state: &WebState, principal: Option<&helios_auth::Principal>) -> String {
-    match principal {
-        Some(principal) if state.login.is_some() => principal
-            .tenant_id
-            .clone()
-            .unwrap_or_else(|| state.default_tenant.clone()),
-        _ => state.default_tenant.clone(),
+/// The tenant a signed-in principal is bound to, derived from its token's
+/// tenant claim by the rule the FHIR API applies
+/// ([`TenantId::from_claim`](helios_persistence::tenant::TenantId::from_claim)):
+/// the claimed tenant, the server default for an absent or empty claim, and
+/// `None` for a claim that is malformed or names a reserved tenant. Without a
+/// login installed there is no principal to bind, and the default applies.
+fn bound_tenant(state: &WebState, principal: Option<&helios_auth::Principal>) -> Option<String> {
+    let Some(principal) = principal.filter(|_| state.login.is_some()) else {
+        return Some(state.default_tenant.clone());
+    };
+    match helios_persistence::tenant::TenantId::from_claim(principal.tenant_id()) {
+        Ok(Some(tenant)) => Some(tenant.as_str().to_string()),
+        Ok(None) => Some(state.default_tenant.clone()),
+        Err(_) => None,
     }
+}
+
+/// The tenant id a request renders under before any stored choice applies:
+/// the one its principal is [bound to](bound_tenant). A principal bound to no
+/// tenant renders under the server default's id, and the session gate has
+/// marked the request so that nothing is read for that id from process state
+/// ([`login::refuse_unverified_tenant_reads`], [`RequestTenant::live_counts`]).
+fn claimed_tenant(state: &WebState, principal: Option<&helios_auth::Principal>) -> String {
+    bound_tenant(state, principal).unwrap_or_else(|| state.default_tenant.clone())
 }
 
 /// Whether this request may act in `choice`. With a login installed the
 /// answer comes from the verified token the session gate stamped: a
 /// `system/*.r` scope spans every registered tenant, as it does for the
 /// `/admin/tenants` roster; anything else is confined to the claimed tenant.
+/// A principal whose claim binds it to no tenant may act in none.
 /// Without a login installed every registered tenant stays selectable, as the
 /// bearer-only posture refuses the selector outright and the open posture has
 /// no principal to confine.
@@ -399,14 +421,14 @@ fn tenant_allowed(
     if state.login.is_none() {
         return true;
     }
-    match principal {
-        Some(principal) => {
+    match (principal, bound_tenant(state, principal)) {
+        (Some(principal), Some(bound)) => {
             principal
                 .scopes
                 .has_system_scope(helios_auth::SmartPermissions::READ)
-                || claimed_tenant(state, Some(principal)) == choice
+                || bound == choice
         }
-        None => false,
+        _ => false,
     }
 }
 
@@ -1765,6 +1787,7 @@ pub fn mount_with_conformance_source_and_runtime(
     write_observer: Option<Arc<dyn helios_persistence::core::WriteObserver>>,
 ) -> Router {
     let nl_enabled = nl.enabled;
+    let framing_headers = framing::FramingHeaders::new(&framing::installed());
     let mut parsed_self_base = reqwest::Url::parse(&self_base_url)
         .expect("UI mount requires a valid HTTP(S) self base URL");
     let trimmed_path = parsed_self_base.path().trim_end_matches('/').to_string();
@@ -2130,10 +2153,12 @@ pub fn mount_with_conformance_source_and_runtime(
         .layer(middleware::from_fn(limits::enforce_request_timeout))
         // Outside the session gate: a form posted by a page on another site
         // is refused before it can ride the browser's session or, with
-        // authentication off, act for anyone who can reach the UI.
+        // authentication off, act for anyone who can reach the UI. So is a
+        // read that another origin's page sends with the session cookie,
+        // unless it is a navigation.
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            cross_site::refuse_cross_site_writes,
+            cross_site::refuse_cross_site_requests,
         ))
         // Outermost, so the session gate's redirects and every refusal above
         // are covered along with the pages and fragments: none of them is
@@ -2141,6 +2166,13 @@ pub fn mount_with_conformance_source_and_runtime(
         // The embedded assets and the handlers that choose their own policy
         // keep it.
         .layer(middleware::from_fn(no_store_pages))
+        // Outermost, so the refusals and redirects of the layers above carry
+        // the framing policy like every page, fragment and asset does.
+        .layer(middleware::from_fn(
+            move |request: axum::extract::Request, next: middleware::Next| {
+                framing::restrict_framing(framing_headers.clone(), request, next)
+            },
+        ))
         .with_state(state)
         // Registered after the UI layers so neither arm of `/` picks them up:
         // the redirect needs none, and `POST /` (FHIR batch) must reach the
@@ -2206,6 +2238,10 @@ fn lowercase_ui_prefix(uri: &axum::http::Uri) -> Option<String> {
 /// the conformance reads fall back to that token; every other self-call goes
 /// out with no credential (#2692). Assets make no self-calls and skip the
 /// session lookup.
+///
+/// The terminology server is the one upstream a page asks with the server's
+/// own credentials, so the request also runs with the kinds its caller may
+/// search there in scope ([`terminology_access::TerminologyAccess`]).
 async fn scope_request_authorization(
     State(state): State<WebState>,
     request: axum::extract::Request,
@@ -2217,7 +2253,15 @@ async fn scope_request_authorization(
     let authorization = login::caller_for(&state, request.headers(), "")
         .await
         .authorization;
-    conformance::with_request_authorization(authorization, next.run(request)).await
+    let access = terminology_access::TerminologyAccess::for_request(
+        request.extensions().get::<helios_auth::Principal>(),
+        state.login.is_none() && !bearer_only_auth(),
+    );
+    conformance::with_request_authorization(
+        authorization,
+        terminology_access::scope(access, next.run(request)),
+    )
+    .await
 }
 
 /// The UI routes refused outright to an anonymous caller in the bearer-only
@@ -5241,10 +5285,16 @@ async fn resolve_table_reference(
                     let target = sql_libraries::classify_table_artifact("Library", lib);
                     (target, Some(lib.clone()))
                 }
-                None => match resolve_terminology_reference(state, reference).await {
-                    Some((target, artifact)) => (target, Some(artifact)),
-                    None => (TableTarget::NotFound, None),
-                },
+                None => {
+                    let access = terminology_access::current();
+                    match resolve_terminology_reference(state, reference, access).await {
+                        Some((target, artifact)) => (target, Some(artifact)),
+                        None if state.terminology.is_some() && !access.is_complete() => {
+                            (TableTarget::Withheld, None)
+                        }
+                        None => (TableTarget::NotFound, None),
+                    }
+                }
             }
         }
     }
@@ -5259,11 +5309,20 @@ async fn resolve_table_reference(
 /// configured, it knows neither, or it cannot be reached within the same
 /// 2500ms budget the editor's own `$expand` picker uses — the row then shows
 /// as not found, which is what `$sql-run` would report too.
+///
+/// The lookup goes out with the server's own credentials, so `access` decides
+/// which of the two requests is made at all: neither for a session that may
+/// search neither kind, and never the one for a kind it may not search. Such
+/// a kind also answers `None`.
 async fn resolve_terminology_reference(
     state: &WebState,
     reference: &str,
+    access: terminology_access::TerminologyAccess,
 ) -> Option<(sql_libraries::TableTarget, serde_json::Value)> {
     use helios_sof::sqlquery::TerminologyKind;
+    if access.is_empty() {
+        return None;
+    }
     let base = state.terminology.as_deref()?.trim_end_matches('/');
     let client = editor::terminology_client();
     let timeout = std::time::Duration::from_millis(2500);
@@ -5275,14 +5334,15 @@ async fn resolve_terminology_reference(
             {"name": "count", "valueInteger": 0}
         ]
     });
-    if let Ok(response) = client
-        .post(format!("{base}/ValueSet/$expand"))
-        .header("Content-Type", "application/fhir+json")
-        .header("Accept", "application/fhir+json")
-        .json(&expand)
-        .timeout(timeout)
-        .send()
-        .await
+    if access.value_set
+        && let Ok(response) = client
+            .post(format!("{base}/ValueSet/$expand"))
+            .header("Content-Type", "application/fhir+json")
+            .header("Accept", "application/fhir+json")
+            .json(&expand)
+            .timeout(timeout)
+            .send()
+            .await
         && response.status().is_success()
         && let Ok(value_set) = response.json::<serde_json::Value>().await
         && value_set.get("resourceType").and_then(|t| t.as_str()) == Some("ValueSet")
@@ -5295,6 +5355,9 @@ async fn resolve_terminology_reference(
         return Some((target, value_set));
     }
 
+    if !access.concept_map {
+        return None;
+    }
     let (canonical, version) = sql_libraries::split_canonical_version(reference);
     let mut query = vec![("url", canonical)];
     if let Some(version) = version {
@@ -5601,6 +5664,18 @@ fn table_row_view(i18n: &I18n, row: sql_libraries::TableRow, origin: &str) -> Ta
                 "lib-tables-target-unresolved-detail",
                 "max",
                 MAX_RESOLVED_DEPENDENCIES as i64,
+            )),
+            label: row.label,
+        },
+        sql_libraries::TableTarget::Withheld => TableRowView {
+            chip: i18n.t("lib-tables-target-unresolved"),
+            chip_class: "failed",
+            link_href: None,
+            link_label: None,
+            detail: Some(i18n.t_arg(
+                "lib-tables-target-withheld-detail",
+                "resource",
+                row.resource,
             )),
             label: row.label,
         },
@@ -11441,9 +11516,7 @@ mod tests {
             page.refresh_secs = refresh.secs(moving);
             let html = page.render().expect("index renders");
             assert!(
-                html.contains(&format!(
-                    r#"hx-trigger="every {secs}s [hfsDashCanRefresh()]""#
-                )),
+                html.contains(&format!(r#"hx-trigger="every {secs}s""#)),
                 "moving={moving}"
             );
             assert!(
