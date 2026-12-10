@@ -3112,7 +3112,7 @@ fn prepare_embedded_job_store_file(job_db: &std::path::Path) -> anyhow::Result<(
     if let Some(parent) = job_db.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|e| {
+        helios_persistence::backends::sqlite::create_private_dir_all(parent).map_err(|e| {
             anyhow::anyhow!(
                 "create bulk export job DB directory {}: {e}; set \
                  HFS_BULK_EXPORT_OUTPUT_DIR or HFS_DATA_DIR to a directory the server can write",
@@ -7721,6 +7721,28 @@ mod tests {
             prepare_embedded_job_store_file(&job_db).unwrap();
 
             assert!(job_db.parent().unwrap().is_dir());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        /// #3526: directories the sidecar creates are owner-only; an existing
+        /// one keeps its mode.
+        #[cfg(unix)]
+        #[test]
+        fn prepare_creates_missing_parent_directories_owner_only() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = scratch_dir("parent_mode");
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let nested = root.join("nested");
+            let job_db = nested.join("exports").join("bulk_export.db");
+
+            prepare_embedded_job_store_file(&job_db).unwrap();
+
+            let mode_of =
+                |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode_of(&root), 0o755);
+            assert_eq!(mode_of(&nested), 0o700);
+            assert_eq!(mode_of(&nested.join("exports")), 0o700);
             let _ = std::fs::remove_dir_all(&root);
         }
 
