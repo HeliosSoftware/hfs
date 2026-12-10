@@ -114,7 +114,7 @@ const UNKNOWN_PEER: &str = "unknown peer";
 /// IPv6 one as its network of `ipv6_prefix` bits.
 fn unbound_slot_peer(peer: Option<IpAddr>, ipv6_prefix: u8) -> String {
     match peer {
-        Some(ip) => crate::extractors::rate_limit_peer(ip, ipv6_prefix).to_string(),
+        Some(ip) => crate::extractors::rate_limit_network(ip, ipv6_prefix).to_string(),
         None => UNKNOWN_PEER.to_string(),
     }
 }
