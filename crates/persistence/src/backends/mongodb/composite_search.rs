@@ -18,7 +18,7 @@ use crate::types::{CompositeSearchComponent, SearchParamType, SearchParameter, S
 
 /// The field the quantity row of a token+quantity composite group carries:
 /// every code form of the group's token rows (see [`bare_code_form`] and
-/// [`system_code_form`]), so `idx_search_composite_tuple_qty` pairs the code
+/// [`system_code_form`]), so `idx_search_composite_tuple_qty_v2` pairs the code
 /// with the value without a second row.
 pub(super) const TUPLE_CODE_FIELD: &str = "tuple_code";
 

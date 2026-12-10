@@ -112,17 +112,17 @@ async fn poll(server: &TestServer, peer: &'static str, token: &str) -> TestRespo
         .await
 }
 
-async fn cancel(server: &TestServer, peer: &'static str, token: &str) -> TestResponse {
+async fn cancel(server: &TestServer, peer: &str, token: &str) -> TestResponse {
     server
         .delete(&format!("/bulk-submit-status/{token}"))
-        .add_header(PEER, HeaderValue::from_static(peer))
+        .add_header(PEER, HeaderValue::from_str(peer).unwrap())
         .await
 }
 
-async fn file(server: &TestServer, peer: &'static str, token: &str, part: &str) -> TestResponse {
+async fn file(server: &TestServer, peer: &str, token: &str, part: &str) -> TestResponse {
     server
         .get(&format!("/bulk-submit-file/{token}/{part}"))
-        .add_header(PEER, HeaderValue::from_static(peer))
+        .add_header(PEER, HeaderValue::from_str(peer).unwrap())
         .await
 }
 
@@ -246,6 +246,37 @@ async fn each_token_route_stops_at_the_limit_on_its_own() {
         );
     }
     assert_throttled(&file(&server, downloader, "file-next", "x").await, "file");
+}
+
+/// A cancel or file miss of an IPv6 client is charged to its /64 and to the
+/// /48 around it: the /64 stops at the limit, and the /48 at 16 times the
+/// limit however many /64s the misses came from.
+#[tokio::test]
+async fn an_ipv6_miss_is_charged_to_the_network_and_the_wider_one() {
+    let (server, _tmp) = server(1);
+    for subnet in 0..16 {
+        let client = format!("2001:db8:3081:{subnet:x}::1");
+        let missed = if subnet % 2 == 0 {
+            cancel(&server, &client, &format!("v6-{subnet}")).await
+        } else {
+            file(&server, &client, &format!("v6-{subnet}"), "x").await
+        };
+        assert_eq!(missed.status_code(), StatusCode::NOT_FOUND, "{client}");
+        if subnet == 0 {
+            assert_throttled(&cancel(&server, &client, "v6-again").await, "same /64");
+        }
+    }
+
+    let fresh = "2001:db8:3081:ff::1";
+    assert_throttled(&cancel(&server, fresh, "v6-fresh").await, "cancel");
+    assert_throttled(&file(&server, fresh, "v6-fresh", "x").await, "file");
+    assert_eq!(
+        cancel(&server, "2001:db8:3082:1::1", "v6-other")
+            .await
+            .status_code(),
+        StatusCode::NOT_FOUND,
+        "another /48 has its own budget"
+    );
 }
 
 /// The budget is checked ahead of the token: a client that has spent it is

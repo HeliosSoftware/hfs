@@ -1487,6 +1487,16 @@ fn subscription_dispatch_config(
             fallback.max(1),
         ));
     }
+    // Unset keeps the engine's default, half the handshake concurrency.
+    const TENANT_ACTIVATIONS: &str = "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY_PER_TENANT";
+    if let Some(raw) = lookup(TENANT_ACTIVATIONS) {
+        let fallback = config.handshake_concurrency / 2;
+        config.handshake_concurrency_per_tenant = Some(subscription_dispatch_limit(
+            TENANT_ACTIVATIONS,
+            Some(&raw),
+            fallback.max(1),
+        ));
+    }
     // Unset keeps the engine's default, half the event queue.
     const TENANT_INGRESS_SHARE: &str = "HFS_SUBSCRIPTION_EVENT_QUEUE_CAPACITY_PER_TENANT";
     if let Some(raw) = lookup(TENANT_INGRESS_SHARE) {
@@ -1892,6 +1902,32 @@ mod subscription_dispatch_config_tests {
             defaults.dispatch_concurrency / 2
         );
         assert_eq!(actual.handshake_concurrency, defaults.handshake_concurrency);
+        assert_eq!(
+            actual.handshake_concurrency_per_tenant,
+            defaults.handshake_concurrency / 2
+        );
+    }
+
+    #[test]
+    fn tenant_activation_share_env_is_wired_and_kept_within_the_concurrency() {
+        let share = |raw: &str| {
+            let config = subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| match name {
+                    "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY" => Some("6".to_string()),
+                    "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY_PER_TENANT" => Some(raw.to_string()),
+                    _ => None,
+                },
+            );
+            helios_subscriptions::SubscriptionEngine::new(config, "https://example.org/fhir".into())
+                .dispatch_snapshot()
+                .handshake_concurrency_per_tenant
+        };
+        assert_eq!(share(" 2 "), 2);
+        assert_eq!(share("6"), 6, "one tenant may be given every slot");
+        assert_eq!(share("7"), 6);
+        assert_eq!(share("0"), 3);
+        assert_eq!(share("many"), 3);
     }
 
     #[test]
@@ -2061,6 +2097,7 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY" => "2",
                         "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY" => "1",
+                        "HFS_SUBSCRIPTION_HANDSHAKE_CONCURRENCY_PER_TENANT" => "1",
                         "HFS_SUBSCRIPTION_WS_MAX_UNBOUND_CONNECTIONS" => "4",
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE" => "0",
@@ -2101,6 +2138,7 @@ mod subscription_dispatch_config_tests {
         assert_eq!(actual.dispatch_concurrency, 2);
         assert_eq!(actual.dispatch_concurrency_per_tenant, 2);
         assert_eq!(actual.handshake_concurrency, 1);
+        assert_eq!(actual.handshake_concurrency_per_tenant, 1);
         assert_eq!(engine.manager().max_subscriptions_per_tenant(), 5);
     }
 
