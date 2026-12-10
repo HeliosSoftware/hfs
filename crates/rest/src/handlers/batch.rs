@@ -8866,6 +8866,7 @@ mod tests {
             default_fhir_version: FhirVersion::default(),
             authority: &refuse,
             authority_refusal: std::sync::Mutex::new(None),
+            references: None,
         };
         let tenant = helios_persistence::tenant::TenantContext::system();
         let candidate = serde_json::json!({"resourceType": "Subscription", "id": "s1"});
@@ -8909,6 +8910,7 @@ mod tests {
             default_fhir_version: FhirVersion::default(),
             authority: &admit,
             authority_refusal: std::sync::Mutex::new(None),
+            references: None,
         };
         validator
             .validate_patch_candidate(
@@ -8931,6 +8933,7 @@ mod tests {
             default_fhir_version: FhirVersion::default(),
             authority: &refuse,
             authority_refusal: std::sync::Mutex::new(None),
+            references: None,
         };
         validator
             .validate_patch_candidate(
