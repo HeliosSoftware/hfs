@@ -527,6 +527,10 @@ impl SqliteTerminologyBackend {
         // concurrent-create race which logs spurious SQLITE_IOERR ("disk I/O
         // error") from r2d2's connection-retry path. Once the file exists in
         // WAL mode, the concurrent opens below are safe.
+        helios_persistence::backends::sqlite::create_private_db_file(std::path::Path::new(db_path))
+            .map_err(|e| {
+                HtsError::StorageError(format!("Failed to create SQLite database file: {e}"))
+            })?;
         rusqlite::Connection::open(db_path)
             .and_then(|c| c.execute_batch("PRAGMA journal_mode=WAL;"))
             .map_err(|e| {
@@ -1354,5 +1358,25 @@ mod tests {
             .expect("file-based backend should initialise");
         assert_eq!(b.backend_name(), "sqlite");
         assert!(b.supported_systems().is_empty());
+    }
+
+    /// #3526: a database file the backend creates is owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_created_database_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hts_private.db");
+        let _backend = SqliteTerminologyBackend::new(db_path.to_str().unwrap())
+            .expect("file-based backend should initialise");
+
+        let mode_of =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_of(&db_path), 0o600);
+        let wal = dir.path().join("hts_private.db-wal");
+        if wal.exists() {
+            assert_eq!(mode_of(&wal), 0o600);
+        }
     }
 }
