@@ -34,7 +34,7 @@ const RUNNING_TRUNCATE_WAIT: Duration = Duration::from_secs(1);
 /// drained, so only stragglers can be in the way.
 const SHUTDOWN_TRUNCATE_WAIT: Duration = Duration::from_secs(10);
 
-/// How long the checkpoint after a tenant purge waits for readers and writers.
+/// How long the checkpoint after a purge waits for readers and writers.
 const PURGE_TRUNCATE_WAIT: Duration = Duration::from_secs(5);
 
 /// Turns `secure_delete` on for a connection and restores the previous
@@ -74,9 +74,9 @@ impl Drop for SecureDeleteGuard<'_> {
     }
 }
 
-/// Folds the WAL back into the database and truncates it once a tenant purge
-/// has committed, so the frames that still hold the purged rows do not stay
-/// readable in the `-wal` file.
+/// Folds the WAL back into the database and truncates it once a purge (of a
+/// tenant, a type or one resource) has committed, so the frames that still
+/// hold the purged rows do not stay readable in the `-wal` file.
 ///
 /// Never fails the purge, which is already committed: a checkpoint that a
 /// reader or writer held up, or that errored, is logged, and the next
@@ -87,14 +87,14 @@ pub(super) fn checkpoint_after_purge(conn: &rusqlite::Connection, tenant: &str) 
             tenant = %tenant,
             wal_frames_left = report.truncate_frames,
             truncate_wait_ms = PURGE_TRUNCATE_WAIT.as_millis() as u64,
-            "sqlite WAL not truncated after a tenant purge: a reader or writer was in the way; \
+            "sqlite WAL not truncated after a purge: a reader or writer was in the way; \
              purged rows stay readable in the -wal file until the next checkpoint"
         ),
         Ok(_) => {}
         Err(error) => tracing::warn!(
             tenant = %tenant,
             %error,
-            "sqlite WAL checkpoint after a tenant purge failed; \
+            "sqlite WAL checkpoint after a purge failed; \
              purged rows stay readable in the -wal file until the next checkpoint"
         ),
     }
@@ -184,7 +184,9 @@ fn file_bytes(path: &std::path::Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{BulkExportStorage, ExportRequest, ResourceStorage, StartExportInput};
+    use crate::core::{
+        BulkExportStorage, ExportRequest, PurgableStorage, ResourceStorage, StartExportInput,
+    };
     use crate::tenant::{TenantContext, TenantId, TenantPermissions};
     use helios_fhir::FhirVersion;
     use serde_json::json;
@@ -207,13 +209,23 @@ mod tests {
     }
 
     async fn create_patient(backend: &SqliteBackend, tenant: &TenantContext, family: &str) {
+        create_named(backend, tenant, "Patient", "p1", family).await;
+    }
+
+    async fn create_named(
+        backend: &SqliteBackend,
+        tenant: &TenantContext,
+        resource_type: &str,
+        id: &str,
+        family: &str,
+    ) {
         backend
             .create(
                 tenant,
-                "Patient",
+                resource_type,
                 json!({
-                    "resourceType": "Patient",
-                    "id": "p1",
+                    "resourceType": resource_type,
+                    "id": id,
                     "name": [{ "family": family }]
                 }),
                 FhirVersion::default(),
@@ -408,6 +420,96 @@ mod tests {
         assert!(!file_contains_ignoring_case(&db, "SecretAcme42"));
         assert!(file_contains(&db, "KeptOther77"));
         assert!(file_contains(&db, "keptother77"));
+    }
+
+    /// An instance purge erases to the same standard as a tenant purge (#3821).
+    #[tokio::test]
+    async fn an_instance_purge_leaves_the_resource_in_neither_the_wal_nor_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hfs.db");
+        let wal = dir.path().join("hfs.db-wal");
+        let backend = SqliteBackend::open(&db).unwrap();
+        backend.init_schema().unwrap();
+        let tenant = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        create_named(&backend, &tenant, "Patient", "gone", "SecretAcme42").await;
+        create_named(&backend, &tenant, "Patient", "kept", "KeptOther77").await;
+        assert!(
+            file_contains_ignoring_case(&wal, "SecretAcme42")
+                || file_contains_ignoring_case(&db, "SecretAcme42"),
+            "the resource must be on disk before the purge for the test to mean anything"
+        );
+
+        backend.purge(&tenant, "Patient", "gone").await.unwrap();
+
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert!(!file_contains_ignoring_case(&wal, "SecretAcme42"));
+        assert!(!file_contains_ignoring_case(&db, "SecretAcme42"));
+        assert_fts_secure_delete_is_off(&backend);
+        assert!(file_contains(&db, "KeptOther77"));
+        assert!(
+            backend
+                .read(&tenant, "Patient", "gone")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .read(&tenant, "Patient", "kept")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A type-level purge erases to the same standard as a tenant purge
+    /// (#3821), and leaves the tenant's other types alone.
+    #[tokio::test]
+    async fn a_type_purge_leaves_the_resources_in_neither_the_wal_nor_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hfs.db");
+        let wal = dir.path().join("hfs.db-wal");
+        let backend = SqliteBackend::open(&db).unwrap();
+        backend.init_schema().unwrap();
+        let tenant = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        create_named(&backend, &tenant, "Patient", "gone", "SecretAcme42").await;
+        create_named(&backend, &tenant, "Practitioner", "kept", "KeptOther77").await;
+        assert!(
+            file_contains_ignoring_case(&wal, "SecretAcme42")
+                || file_contains_ignoring_case(&db, "SecretAcme42"),
+            "the resource must be on disk before the purge for the test to mean anything"
+        );
+
+        assert_eq!(backend.purge_all(&tenant, "Patient").await.unwrap(), 1);
+
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert!(!file_contains_ignoring_case(&wal, "SecretAcme42"));
+        assert!(!file_contains_ignoring_case(&db, "SecretAcme42"));
+        assert_fts_secure_delete_is_off(&backend);
+        assert!(file_contains(&db, "KeptOther77"));
+        assert!(
+            backend
+                .read(&tenant, "Practitioner", "kept")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// The purge turned the FTS5 `secure-delete` option back off in every
+    /// full-text table.
+    fn assert_fts_secure_delete_is_off(backend: &SqliteBackend) {
+        let conn = backend.get_connection().unwrap();
+        for table in ["resource_fts", "search_index_fts"] {
+            let secure_delete: i64 = conn
+                .query_row(
+                    &format!("SELECT v FROM {table}_config WHERE k = 'secure-delete'"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(secure_delete, 0, "{table}");
+        }
     }
 
     /// The FTS5 `secure-delete` option is on only inside the purge's

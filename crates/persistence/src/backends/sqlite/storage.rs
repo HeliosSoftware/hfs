@@ -483,10 +483,10 @@ fn purge_fts_rows(
     Ok(())
 }
 
-/// Turns the FTS5 `secure-delete` option on for the full-text tables a tenant
-/// purge deletes from, `resource_fts` directly and `search_index_fts` through
-/// the `search_index` triggers, and returns the tables it changed for
-/// [`restore_fts_secure_delete`] (#3666).
+/// Turns the FTS5 `secure-delete` option on for the full-text tables a purge
+/// (of a tenant, a type or one resource) deletes from, `resource_fts` directly
+/// and `search_index_fts` through the `search_index` triggers, and returns the
+/// tables it changed for [`restore_fts_secure_delete`] (#3666).
 ///
 /// Without the option an FTS5 delete only adds a delete marker, and the term
 /// stays in its segment until a merge rewrites that segment. With it, the
@@ -3788,8 +3788,12 @@ impl PurgableStorage for SqliteBackend {
         resource_type: &str,
         id: &str,
     ) -> StorageResult<()> {
-        let mut conn = self.get_connection()?;
+        let conn = self.get_connection()?;
         let tenant_id = tenant.tenant_id().as_str();
+        // Same erasure steps as `purge_tenant_data`: zero what the deletes
+        // free, here and in the FTS5 segments, then fold the WAL back (#3821).
+        let _secure_delete =
+            super::wal::SecureDeleteGuard::enable(&conn).or_query_error("purge secure delete")?;
 
         // One transaction for the whole purge. Previously these were four
         // independent autocommit statements, so a failure (or a crash) partway
@@ -3799,9 +3803,9 @@ impl PurgableStorage for SqliteBackend {
         // one, because a retry hits the not-found guard below and reports
         // `NotFound` while the residue remains. IMMEDIATE for the same
         // read-then-write / WAL reason as `purge_tenant_data`.
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| internal_error(format!("purge begin: {e}")))?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| internal_error(format!("purge begin: {e}")))?;
 
         // Check if resource exists (in any state)
         let exists: bool = tx
@@ -3829,6 +3833,8 @@ impl PurgableStorage for SqliteBackend {
                 }));
             }
         }
+
+        let fts_secure_delete = enable_fts_secure_delete(&tx)?;
 
         // Delete from resources table
         tx.execute(
@@ -3881,20 +3887,27 @@ impl PurgableStorage for SqliteBackend {
         )
         .or_query_error("purge sync failures")?;
 
+        restore_fts_secure_delete(&tx, &fts_secure_delete)?;
         tx.commit()
             .map_err(|e| internal_error(format!("purge commit: {e}")))?;
+        if self.wal_path().is_some() {
+            super::wal::checkpoint_after_purge(&conn, tenant_id);
+        }
 
         Ok(())
     }
 
     async fn purge_all(&self, tenant: &TenantContext, resource_type: &str) -> StorageResult<u64> {
-        let mut conn = self.get_connection()?;
+        let conn = self.get_connection()?;
         let tenant_id = tenant.tenant_id().as_str();
+        let _secure_delete = super::wal::SecureDeleteGuard::enable(&conn)
+            .or_query_error("purge_all secure delete")?;
 
         // Single transaction — see `purge` for the rationale.
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| internal_error(format!("purge_all begin: {e}")))?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| internal_error(format!("purge_all begin: {e}")))?;
+        let fts_secure_delete = enable_fts_secure_delete(&tx)?;
 
         // Count how many we're about to delete
         let count: i64 = tx
@@ -3953,8 +3966,12 @@ impl PurgableStorage for SqliteBackend {
         )
         .or_query_error("purge sync failures")?;
 
+        restore_fts_secure_delete(&tx, &fts_secure_delete)?;
         tx.commit()
             .map_err(|e| internal_error(format!("purge_all commit: {e}")))?;
+        if self.wal_path().is_some() {
+            super::wal::checkpoint_after_purge(&conn, tenant_id);
+        }
 
         Ok(count as u64)
     }

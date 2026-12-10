@@ -137,6 +137,14 @@ with `410 Gone`. `$purge` removes the bytes, which is what erasure requirements
   reports `500` with a failure `AuditEvent` (outcome `8`) naming the backend, so
   the purge stays retryable rather than destroying the system of record while
   leaving a searchable copy behind.
+- On a SQLite primary, an instance `$purge` and a type `$purge` erase to the
+  same standard as a tenant purge (`DELETE /admin/tenants/{id}?purge=true`):
+  SQLite's `secure_delete` and the FTS5 `secure-delete` option are on for the
+  purge, so the deleted rows and full-text entries are overwritten with zeros,
+  and the write-ahead log is folded back and truncated after the commit
+  (#3821). The checkpoint waits up to 5 seconds for other readers and writers.
+  If it cannot finish, the purge still answers `200`, a `warn` is logged, and
+  the purged rows stay in the `-wal` file until the next checkpoint.
 
 **`$reindex`** rebuilds the search index from the stored resources, which is
 needed after a `SearchParameter` is added or changed — existing resources were
