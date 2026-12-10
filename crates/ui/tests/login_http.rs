@@ -1253,3 +1253,112 @@ async fn a_session_with_an_unverified_token_causes_no_terminology_lookup() {
     assert!(!html.contains("Cardiology codes"));
     assert!(!html.contains("IdsToIcd"));
 }
+
+// ── The editor's $expand proxy follows the same verdict (#3773) ──────────────
+
+/// `GET /ui/editor/expand` for the seeded session with `scopes` and tenant
+/// claim `tenant`, against a terminology server that answers every
+/// `GET ValueSet/$expand` with one code. `accepted` is whether the provider
+/// accepts the session's token. Returns the status, the body, and how many
+/// requests the terminology server received.
+async fn editor_expand(
+    scopes: &str,
+    tenant: Option<&str>,
+    accepted: bool,
+) -> (StatusCode, String, usize) {
+    let expands = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::clone(&expands);
+    let stub = Router::new().route(
+        "/ValueSet/$expand",
+        axum::routing::get(move || {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                serde_json::json!({
+                    "resourceType": "ValueSet",
+                    "expansion": {"contains": [
+                        {"system": "http://loinc.org", "code": "8302-2", "display": "Body height"}
+                    ]}
+                })
+                .to_string()
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+
+    let sessions = Arc::new(SessionStore::new(login_config()));
+    helios_ui::set_interactive_login(runtime_for(&sessions, scopes, tenant));
+    let mut session = seeded_session(&sessions);
+    if !accepted {
+        session.access_token = "a-token-the-provider-refuses".to_string();
+        sessions.insert(session);
+    }
+    let router = helios_ui::mount_with_conformance_source(
+        Router::new(),
+        "9.9.9",
+        Some(std::path::PathBuf::from("../../data")),
+        helios_ui::NlSearch::default(),
+        None,
+        None,
+        "default".to_string(),
+        Arc::new(helios_ui::StaticConformanceSource::empty()),
+        helios_fhir::FhirVersion::R4,
+        Some(format!("http://{addr}")),
+        "http://localhost:8080".to_string(),
+        None,
+    );
+
+    let (status, body) = signed_in_body(
+        &router,
+        "GET",
+        "/ui/editor/expand?url=http%3A%2F%2Floinc.org%2Fvs&filter=he",
+        "",
+    )
+    .await;
+    (status, body, expands.load(Ordering::SeqCst))
+}
+
+/// A session that may search `ValueSet` gets the expansion.
+#[tokio::test]
+async fn a_session_with_the_value_set_search_grant_gets_the_expansion() {
+    let _serial = SERIAL.lock().await;
+    for scopes in ["user/ValueSet.rs", "user/*.rs"] {
+        let (status, body, expands) = editor_expand(scopes, None, true).await;
+        assert_eq!(status, StatusCode::OK, "{scopes}: {body}");
+        assert!(body.contains("8302-2"), "{scopes}: {body}");
+        assert_eq!(expands, 1, "{scopes}");
+    }
+}
+
+/// A session without that grant gets the answer of a server with no
+/// terminology server, and the terminology server is not asked.
+#[tokio::test]
+async fn a_session_without_the_value_set_search_grant_gets_no_expansion() {
+    let _serial = SERIAL.lock().await;
+    for scopes in [
+        "",
+        "openid profile",
+        "user/Patient.cruds",
+        "user/ConceptMap.rs",
+        "patient/*.rs",
+    ] {
+        let (status, body, expands) = editor_expand(scopes, None, true).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{scopes}: {body}");
+        assert!(body.is_empty(), "{scopes}: {body}");
+        assert_eq!(expands, 0, "{scopes}");
+    }
+}
+
+/// A session the FHIR API refuses — an unverified token, or a tenant claim it
+/// rejects — gets no expansion whatever its scopes.
+#[tokio::test]
+async fn a_session_the_api_refuses_gets_no_expansion() {
+    let _serial = SERIAL.lock().await;
+    for (tenant, accepted) in [(None, false), (Some("__system__"), true)] {
+        let (status, body, expands) = editor_expand("user/*.rs", tenant, accepted).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{tenant:?}: {body}");
+        assert_eq!(expands, 0, "{tenant:?}");
+    }
+}
