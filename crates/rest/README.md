@@ -743,7 +743,11 @@ host, and refuses it when any address it resolves to is such an address: the
 proxy, not HFS, picks the address it connects to, so a Data Provider whose
 name carries both a public and a private record is refused behind a proxy. The
 submitter reads the same error for that name as for any other failed fetch;
-which name was refused is in the server log at `warn`. HFS cannot check what
+which name was refused is in the server log at `warn`. The name is checked
+last, after the `fileEncryptionKey` is resolved and the access token is
+obtained, so a request refused for its key or its token reads the same
+whatever its host resolves to. A token may therefore be requested for a file
+whose host is then refused; that token is not sent. HFS cannot check what
 the proxy resolves: a name only the proxy can resolve, or one that answers
 differently the second time, is the proxy's to refuse, and startup logs a
 `warn` saying so. The proxy's own host may be on a private address.
