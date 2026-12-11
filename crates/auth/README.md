@@ -117,7 +117,7 @@ All configuration is via environment variables. Auth is a runtime toggle — no 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_AUTH_ENABLED` | `false` | Master switch for authentication. Accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; the server refuses to start on any other value |
-| `HFS_AUTH_JWKS_URL` | *(required)* | JWKS endpoint URL |
+| `HFS_AUTH_JWKS_URL` | *(required)* | JWKS endpoint URL. HFS follows no redirect from it: a `3xx` answer fails the key fetch |
 | `HFS_AUTH_ISSUER` | *(none)* | Expected JWT `iss` claim |
 | `HFS_AUTH_AUDIENCE` | *(none)* | Expected JWT `aud` claim (**recommended for production** — prevents accepting tokens intended for other services) |
 | `HFS_AUTH_TENANT_CLAIM` | `tenant_id` | JWT claim name for tenant ID |
@@ -216,7 +216,9 @@ before.
 
 The authorize and token endpoints come from `HFS_SMART_AUTHORIZE_ENDPOINT` /
 `HFS_SMART_TOKEN_ENDPOINT` when set, otherwise from the issuer's
-`.well-known/openid-configuration` at startup.
+`.well-known/openid-configuration` at startup. HFS follows no redirect from
+the discovery document or the token endpoint: a `3xx` answer fails the
+discovery or the login.
 
 **Where sessions live.** The session store keeps sessions in process and, on
 a storage backend that implements `SessionPersistence`, also in the primary

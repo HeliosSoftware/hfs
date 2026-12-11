@@ -293,7 +293,7 @@ compressed when the client sends `Accept-Encoding`.
 
 | Variable | Default | Description |
 |---|---|---|
-| `HFS_TERMINOLOGY_SERVER` | *(none)* | HTS base URL for the `:in` and token `:below`/`:above` search modifiers (`:not-in` is not implemented) and FHIRPath terminology functions (`memberOf`, `subsumes`) |
+| `HFS_TERMINOLOGY_SERVER` | *(none)* | HTS base URL for the `:in` and token `:below`/`:above` search modifiers (`:not-in` is not implemented) and FHIRPath terminology functions (`memberOf`, `subsumes`). A redirect from the terminology server is followed only on the same scheme, host and port; any other redirect is not followed and the call fails with its `3xx` status |
 
 **Elasticsearch**
 
