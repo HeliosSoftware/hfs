@@ -214,6 +214,13 @@ fn write_value(out: &mut String, name: &str, value: &Value) {
 /// U+FFFF) cannot appear in a document in any form and are written as U+FFFD.
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    push_xml_escaped(&mut out, s);
+    out
+}
+
+/// Append `s` to `out` with the characters that are not valid in an XML
+/// attribute value escaped.
+pub(crate) fn push_xml_escaped(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -228,7 +235,6 @@ fn xml_escape(s: &str) -> String {
             other => out.push(other),
         }
     }
-    out
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────

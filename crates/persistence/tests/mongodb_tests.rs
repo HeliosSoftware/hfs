@@ -14558,6 +14558,20 @@ mod bulk_submit {
         (id, manifest.manifest_id)
     }
 
+    /// [`seed`], then has a worker claim and finish the manifest: a submission
+    /// whose manifest is still `pending` / `processing` is live work, which the
+    /// expiry sweep never lists or purges.
+    async fn seed_finished(backend: &MongoBackend, tenant: &TenantContext) -> SubmissionId {
+        let (id, _manifest_id) = seed(backend, tenant).await;
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("seed-worker"), lease_duration())
+            .await
+            .unwrap()
+            .expect("the seeded manifest is claimable");
+        backend.finish_manifest(&lease).await.unwrap();
+        id
+    }
+
     /// Serves a fixed manifest and its NDJSON files from memory.
     struct MockFetcher {
         manifest: RemoteManifest,
@@ -16956,11 +16970,32 @@ mod bulk_submit {
             1,
             "a completed submission keeps its slot while its manifest is still queued"
         );
+        // Closed to further manifests, but the one it has is still pending:
+        // live work, however old.
+        let after_write = chrono::Utc::now() + chrono::Duration::seconds(1);
+        let expired = backend
+            .list_expired_submissions(after_write, Duration::from_secs(0), 10)
+            .await
+            .unwrap();
+        assert!(!expired.iter().any(|e| e.id == id));
+        assert!(
+            !backend
+                .purge_submission(&tenant, &id, after_write)
+                .await
+                .unwrap()
+        );
         let lease = backend
             .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
             .await
             .unwrap()
             .expect("the seeded manifest is claimable");
+        assert!(
+            !backend
+                .purge_submission(&tenant, &id, after_write)
+                .await
+                .unwrap(),
+            "a manifest being processed keeps its submission from being purged"
+        );
         backend
             .fail_manifest(&lease, "worker gave up")
             .await
@@ -17000,7 +17035,7 @@ mod bulk_submit {
         let tenant = create_tenant("submit-purge");
         let mut ids = Vec::new();
         for _ in 0..250 {
-            let (id, _m) = seed(&backend, &tenant).await;
+            let id = seed_finished(&backend, &tenant).await;
             backend.complete_submission(&tenant, &id).await.unwrap();
             ids.push(id);
         }
@@ -17132,7 +17167,7 @@ mod bulk_submit {
             return;
         };
         let tenant = create_tenant("submit-purge-resume");
-        let (id, _m) = seed(&backend, &tenant).await;
+        let id = seed_finished(&backend, &tenant).await;
         backend.complete_submission(&tenant, &id).await.unwrap();
         let now = chrono::Utc::now() + chrono::Duration::seconds(1);
         // Simulate the interruption: only the artifacts are gone.

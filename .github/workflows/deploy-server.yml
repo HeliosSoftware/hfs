@@ -98,6 +98,10 @@ jobs:
           # it. It is never written into the unit file (world-readable, and echoed by
           # `systemctl show`); see the EnvironmentFile step below.
           HFS_NL_SEARCH_API_KEY: ${{ inputs.server == 'hfs' && secrets.HFS_NL_SEARCH_API_KEY || '' }}
+          # Shared bearer token for the hts routes that change terminology content
+          # (#3708). Only the hts leg receives it, and like the key above it goes
+          # to a root-only EnvironmentFile, never into the unit file.
+          HTS_API_TOKEN: ${{ inputs.server == 'hts' && secrets.HTS_API_TOKEN || '' }}
         run: |
           # Define SSH command with proper options (runner's own key is trusted by targets)
           SSH_CMD="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p $DEPLOY_PORT $DEPLOY_USER@$DEPLOY_HOST"
@@ -159,6 +163,16 @@ jobs:
           # Ensure the directory is owned by deploy user so the service can write data files (e.g. fhir.db)
           $SSH_CMD "sudo chown $DEPLOY_USER:$DEPLOY_USER /opt/$SERVER_NAME"
 
+          # Replace one NAME=value line of /etc/<dir>/<dir>.env, a root-only
+          # EnvironmentFile. The value goes over stdin, so it is in no command
+          # line; the other lines of the file are kept, and the new file is
+          # renamed over the old one so a failed write leaves the old file.
+          # usage: write_env_secret <dir> <NAME> <value>
+          write_env_secret() {
+            printf '%s=%s\n' "$2" "$3" | \
+              $SSH_CMD "sudo sh -c 'set -e; umask 077; mkdir -p /etc/$1; cd /etc/$1; touch $1.env; { cat; sed /^$2=/d $1.env; } > $1.env.new; mv $1.env.new $1.env'"
+          }
+
           # Build the systemd unit definition for this server
           if [ "$SERVER_NAME" = "fhirpath-server" ]; then
             SERVICE_DESCRIPTION="FHIRPath Server"
@@ -205,7 +219,17 @@ jobs:
             # HTS_BOOTSTRAP_DIR points at the bundled terminology distributions so
             # the server auto-imports them on startup (idempotent via the
             # bootstrap_imports ledger, which the DB reset above clears each deploy).
-            SERVICE_ENV="Environment=\"HTS_SERVER_HOST=0.0.0.0\"\nEnvironment=\"HTS_STORAGE_BACKEND=sqlite\"\nEnvironment=\"HTS_DATABASE_URL=/opt/$SERVER_NAME/data/hts.db\"\nEnvironment=\"HTS_BOOTSTRAP_DIR=/opt/$SERVER_NAME/terminology-data\""
+            SERVICE_ENV="Environment=\"HTS_SERVER_HOST=0.0.0.0\"\nEnvironment=\"HTS_STORAGE_BACKEND=sqlite\"\nEnvironment=\"HTS_DATABASE_URL=/opt/$SERVER_NAME/data/hts.db\"\nEnvironment=\"HTS_BOOTSTRAP_DIR=/opt/$SERVER_NAME/terminology-data\"\nEnvironmentFile=-/etc/hts/hts.env"
+
+            # With the HTS_API_TOKEN secret set, resource writes and POST /import
+            # need the token; reads stay open. With it unset the file is left
+            # alone, so a token set by hand on the server survives deploys, and
+            # with no token at all every route stays open (hts logs a warning at
+            # startup). The bootstrap import below reads local files and needs
+            # no token.
+            if [ -n "$HTS_API_TOKEN" ]; then
+              write_env_secret hts HTS_API_TOKEN "$HTS_API_TOKEN"
+            fi
           fi
 
           # Always (re)write the unit so env changes (e.g. HTS_BOOTSTRAP_DIR)
