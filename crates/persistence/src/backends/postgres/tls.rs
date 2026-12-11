@@ -37,17 +37,42 @@
 //! With `require`, a server (or something in the path posing as one) that
 //! does not prove knowledge of the password over this very TLS session is
 //! refused, so `sslmode=require` resists interception without a CA file.
+//!
+//! The other libpq TLS parameters:
+//!
+//! | Parameter                  | Here                                          |
+//! |----------------------------|-----------------------------------------------|
+//! | `sslcrl`                   | a PEM file of revocation lists; needs a mode that verifies the certificate |
+//! | `sslnegotiation`           | `postgres` or `direct`                        |
+//! | `ssl_min_protocol_version` | `TLSv1` to `TLSv1.3`; never below TLS 1.2     |
+//! | `ssl_max_protocol_version` | `TLSv1.2` or `TLSv1.3`                        |
+//! | any other `ssl*` parameter | refused (`sslpassword`, `sslcrldir`, ...)     |
+//!
+//! With `sslcrl`, every certificate of the chain except the trusted root needs
+//! a current list from its issuer, as in libpq: a certificate that is revoked,
+//! or that no list covers, or a list past its next update, fails the
+//! connection. The file is read when the connector is built.
+//!
+//! On Unix a `sslkey` file that its group or others can use is refused, by
+//! libpq's rule. libpq's `~/.postgresql/*` default files and `PG*` environment
+//! variables are not read.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::pem::{Error as PemError, PemObject};
+use rustls::pki_types::{
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
+};
 use rustls::server::ParsedCertificate;
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    SupportedProtocolVersion,
+};
 use serde::{Deserialize, Serialize};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -189,6 +214,99 @@ impl PostgresChannelBinding {
     }
 }
 
+/// How the TLS handshake starts (`sslnegotiation`), named as libpq names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PostgresSslNegotiation {
+    /// Ask the server for TLS over the PostgreSQL protocol first.
+    #[default]
+    Postgres,
+    /// Start with the TLS handshake (PostgreSQL 17 and later).
+    Direct,
+}
+
+impl PostgresSslNegotiation {
+    /// Every value; the spelling list in error messages.
+    pub const ALL: [Self; 2] = [Self::Postgres, Self::Direct];
+
+    /// Parses a libpq `sslnegotiation` value (case-insensitive); `None` for
+    /// anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Self::ALL
+            .into_iter()
+            .find(|negotiation| negotiation.as_str().eq_ignore_ascii_case(value))
+    }
+
+    /// The libpq spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Direct => "direct",
+        }
+    }
+
+    /// The driver's value.
+    pub fn driver_negotiation(self) -> tokio_postgres::config::SslNegotiation {
+        match self {
+            Self::Postgres => tokio_postgres::config::SslNegotiation::Postgres,
+            Self::Direct => tokio_postgres::config::SslNegotiation::Direct,
+        }
+    }
+
+    /// `"postgres, direct"`.
+    pub fn spellings() -> String {
+        Self::ALL.map(Self::as_str).join(", ")
+    }
+}
+
+/// A TLS version, as `ssl_min_protocol_version` and `ssl_max_protocol_version`
+/// name it. Declared from oldest to newest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PostgresTlsVersion {
+    /// TLS 1.0.
+    #[serde(rename = "TLSv1")]
+    Tls10,
+    /// TLS 1.1.
+    #[serde(rename = "TLSv1.1")]
+    Tls11,
+    /// TLS 1.2.
+    #[serde(rename = "TLSv1.2")]
+    Tls12,
+    /// TLS 1.3.
+    #[serde(rename = "TLSv1.3")]
+    Tls13,
+}
+
+impl PostgresTlsVersion {
+    /// Every version, oldest first; the spelling list in error messages.
+    pub const ALL: [Self; 4] = [Self::Tls10, Self::Tls11, Self::Tls12, Self::Tls13];
+
+    /// Parses a libpq protocol version (case-insensitive); `None` for anything
+    /// else.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Self::ALL
+            .into_iter()
+            .find(|version| version.as_str().eq_ignore_ascii_case(value))
+    }
+
+    /// The libpq spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tls10 => "TLSv1",
+            Self::Tls11 => "TLSv1.1",
+            Self::Tls12 => "TLSv1.2",
+            Self::Tls13 => "TLSv1.3",
+        }
+    }
+
+    /// `"TLSv1, TLSv1.1, TLSv1.2, TLSv1.3"`.
+    pub fn spellings() -> String {
+        Self::ALL.map(Self::as_str).join(", ")
+    }
+}
+
 /// How much of the server's certificate is checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CertVerification {
@@ -232,22 +350,36 @@ pub struct PostgresTlsSettings {
     /// `channel_binding`.
     #[serde(default)]
     pub channel_binding: PostgresChannelBinding,
+    /// `sslcrl`: a PEM file of certificate revocation lists.
+    #[serde(default)]
+    pub crl: Option<PathBuf>,
+    /// `sslnegotiation`.
+    #[serde(default)]
+    pub negotiation: PostgresSslNegotiation,
+    /// `ssl_min_protocol_version`.
+    #[serde(default)]
+    pub min_protocol_version: Option<PostgresTlsVersion>,
+    /// `ssl_max_protocol_version`.
+    #[serde(default)]
+    pub max_protocol_version: Option<PostgresTlsVersion>,
 }
 
 /// The driver's message when `channel_binding=require` was not met.
 const NO_CHANNEL_BINDING: &str = "server did not use channel binding";
 
 impl PostgresTlsSettings {
-    /// The driver configuration of `config`, with this `channel_binding`.
-    /// `deadpool_postgres::Config::get_pg_config` alone leaves the driver's
-    /// default (`prefer`): it does not pass its own `channel_binding` field
-    /// on. Every connection, pooled or not, is opened from this.
+    /// The driver configuration of `config`, with this `channel_binding` and
+    /// `sslnegotiation`. `deadpool_postgres::Config::get_pg_config` alone leaves
+    /// the driver's default `channel_binding` (`prefer`), since it does not pass
+    /// its own field on, and it has no field for `sslnegotiation`. Every
+    /// connection, pooled or not, is opened from this.
     pub fn driver_config(
         &self,
         config: &deadpool_postgres::Config,
     ) -> Result<tokio_postgres::Config, deadpool_postgres::ConfigError> {
         let mut pg_config = config.get_pg_config()?;
         pg_config.channel_binding(self.channel_binding.driver_mode());
+        pg_config.ssl_negotiation(self.negotiation.driver_negotiation());
         Ok(pg_config)
     }
 
@@ -318,23 +450,29 @@ impl PostgresTlsSettings {
                 "channel_binding=require needs TLS, and sslmode=disable never encrypts".to_string(),
             );
         }
+        if self.negotiation == PostgresSslNegotiation::Direct && !self.mode.wants_tls() {
+            return Err(format!(
+                "sslnegotiation=direct needs sslmode=require, verify-ca or verify-full, not \
+                 sslmode={}",
+                self.mode.as_str()
+            ));
+        }
+        if self.crl.is_some() && self.verification() == CertVerification::None {
+            return Err(format!(
+                "sslcrl is set, but sslmode={} does not verify the server certificate; use \
+                 verify-ca or verify-full, or require with sslrootcert",
+                self.mode.as_str()
+            ));
+        }
+        let protocol_versions = self.protocol_versions()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let verification = self.verification();
-        let roots = match verification {
-            CertVerification::None => None,
-            CertVerification::Ca | CertVerification::Full => Some(Arc::new(self.load_roots()?)),
-        };
-        let verifier = Arc::new(PostgresServerVerifier {
-            roots,
-            check_name: verification == CertVerification::Full,
-            provider: Arc::clone(&provider),
-        });
+        let verifier = Arc::new(self.verifier(Arc::clone(&provider))?);
         let builder = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&protocol_versions)
             .map_err(|e| format!("TLS configuration: {e}"))?
             .dangerous()
             .with_custom_certificate_verifier(verifier);
-        let config = match (&self.cert, &self.key) {
+        let mut config = match (&self.cert, &self.key) {
             (Some(cert), Some(key)) => {
                 let chain = CertificateDer::pem_file_iter(cert)
                     .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
@@ -345,8 +483,16 @@ impl PostgresTlsSettings {
                         cert.display()
                     ));
                 }
-                let key_der = PrivateKeyDer::from_pem_file(key)
-                    .map_err(|e| format!("sslkey {}: {e}", key.display()))?;
+                #[cfg(unix)]
+                check_key_permissions(key)?;
+                let key_der = PrivateKeyDer::from_pem_file(key).map_err(|e| match e {
+                    PemError::NoItemsFound => format!(
+                        "sslkey {}: no PEM private key in the file (an encrypted key is not \
+                         supported)",
+                        key.display()
+                    ),
+                    e => format!("sslkey {}: {e}", key.display()),
+                })?;
                 builder
                     .with_client_auth_cert(chain, key_der)
                     .map_err(|e| format!("sslcert/sslkey: {e}"))?
@@ -355,7 +501,73 @@ impl PostgresTlsSettings {
             (Some(_), None) => return Err("sslcert is set without sslkey".to_string()),
             (None, Some(_)) => return Err("sslkey is set without sslcert".to_string()),
         };
+        if self.negotiation == PostgresSslNegotiation::Direct {
+            // The server refuses a direct handshake that does not offer it.
+            config.alpn_protocols = vec![b"postgresql".to_vec()];
+        }
         Ok(MakeRustlsConnect::new(config))
+    }
+
+    /// The server certificate verifier these settings ask for.
+    fn verifier(&self, provider: Arc<CryptoProvider>) -> Result<PostgresServerVerifier, String> {
+        let verification = self.verification();
+        let roots = match verification {
+            CertVerification::None => None,
+            CertVerification::Ca | CertVerification::Full => Some(Arc::new(self.load_roots()?)),
+        };
+        let revocation = match (&roots, &self.crl) {
+            (Some(roots), Some(path)) => Some(
+                WebPkiServerVerifier::builder_with_provider(
+                    Arc::clone(roots),
+                    Arc::clone(&provider),
+                )
+                .with_crls(load_crls(path)?)
+                .enforce_revocation_expiration()
+                .build()
+                .map_err(|e| format!("sslcrl {}: {e}", path.display()))?,
+            ),
+            _ => None,
+        };
+        Ok(PostgresServerVerifier {
+            roots,
+            revocation,
+            check_name: verification == CertVerification::Full,
+            provider,
+        })
+    }
+
+    /// The TLS versions between `ssl_min_protocol_version` and
+    /// `ssl_max_protocol_version`; TLS 1.2 and 1.3 when neither is set.
+    fn protocol_versions(&self) -> Result<Vec<&'static SupportedProtocolVersion>, String> {
+        let supported: [(PostgresTlsVersion, &'static SupportedProtocolVersion); 2] = [
+            (PostgresTlsVersion::Tls12, &rustls::version::TLS12),
+            (PostgresTlsVersion::Tls13, &rustls::version::TLS13),
+        ];
+        let (min, max) = (self.min_protocol_version, self.max_protocol_version);
+        if let (Some(min), Some(max)) = (min, max)
+            && min > max
+        {
+            return Err(format!(
+                "ssl_min_protocol_version={} is newer than ssl_max_protocol_version={}",
+                min.as_str(),
+                max.as_str()
+            ));
+        }
+        if let Some(max) = max
+            && max < PostgresTlsVersion::Tls12
+        {
+            return Err(format!(
+                "ssl_max_protocol_version={}: the oldest supported version is TLSv1.2",
+                max.as_str()
+            ));
+        }
+        Ok(supported
+            .into_iter()
+            .filter(|(version, _)| {
+                min.is_none_or(|min| *version >= min) && max.is_none_or(|max| *version <= max)
+            })
+            .map(|(_, version)| version)
+            .collect())
     }
 
     fn load_roots(&self) -> Result<RootCertStore, String> {
@@ -395,6 +607,46 @@ impl PostgresTlsSettings {
     }
 }
 
+/// Reads the revocation lists of a `sslcrl` file.
+fn load_crls(path: &Path) -> Result<Vec<CertificateRevocationListDer<'static>>, String> {
+    let crls = CertificateRevocationListDer::pem_file_iter(path)
+        .and_then(|crls| crls.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| format!("sslcrl {}: {e}", path.display()))?;
+    if crls.is_empty() {
+        return Err(format!(
+            "sslcrl {}: no PEM certificate revocation list in the file",
+            path.display()
+        ));
+    }
+    Ok(crls)
+}
+
+/// Whether a private key file with this owner and mode is open to others, by
+/// libpq's rule: `0600` or less, or `0640` or less when root owns the file.
+#[cfg(any(unix, test))]
+fn key_file_is_exposed(owner: u32, mode: u32) -> bool {
+    let forbidden = if owner == 0 { 0o037 } else { 0o077 };
+    mode & forbidden != 0
+}
+
+/// Refuses a `sslkey` file that its group or others can use.
+#[cfg(unix)]
+fn check_key_permissions(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("sslkey {}: {e}", path.display()))?;
+    if key_file_is_exposed(metadata.uid(), metadata.mode()) {
+        return Err(format!(
+            "sslkey {}: the file has group or world access ({:04o}); its permissions must be \
+             u=rw (0600) or less, or u=rw,g=r (0640) or less if root owns it",
+            path.display(),
+            metadata.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
 /// Checks the server certificate as far as the `sslmode` asks, and always
 /// checks the handshake signatures, so the session (and the channel binding
 /// SCRAM derives from it) belongs to the key in the presented certificate.
@@ -402,6 +654,9 @@ impl PostgresTlsSettings {
 struct PostgresServerVerifier {
     /// `None`: the chain is not checked (`prefer`, `require`).
     roots: Option<Arc<RootCertStore>>,
+    /// Set with `sslcrl`: checks the chain against the roots, revocation, and
+    /// then the host name.
+    revocation: Option<Arc<WebPkiServerVerifier>>,
     check_name: bool,
     provider: Arc<CryptoProvider>,
 }
@@ -412,9 +667,27 @@ impl ServerCertVerifier for PostgresServerVerifier {
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
         server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
+        ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        if let Some(revocation) = &self.revocation {
+            let verified = revocation.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            );
+            return match verified {
+                // The name is checked last: the chain and its revocation
+                // status have passed.
+                Err(rustls::Error::InvalidCertificate(
+                    CertificateError::NotValidForName
+                    | CertificateError::NotValidForNameContext { .. },
+                )) if !self.check_name => Ok(ServerCertVerified::assertion()),
+                verified => verified,
+            };
+        }
         if let Some(roots) = &self.roots {
             let cert = ParsedCertificate::try_from(end_entity)?;
             rustls::client::verify_server_cert_signed_by_trust_anchor(
@@ -480,24 +753,36 @@ pub struct UrlTlsParams {
     pub key: Option<PathBuf>,
     /// `channel_binding`.
     pub channel_binding: Option<PostgresChannelBinding>,
+    /// `sslcrl`.
+    pub crl: Option<PathBuf>,
+    /// `sslnegotiation`.
+    pub negotiation: Option<PostgresSslNegotiation>,
+    /// `ssl_min_protocol_version`.
+    pub min_protocol_version: Option<PostgresTlsVersion>,
+    /// `ssl_max_protocol_version`.
+    pub max_protocol_version: Option<PostgresTlsVersion>,
 }
 
 /// The query parameters [`take_tls_params`] reads.
-const TLS_PARAMS: [&str; 5] = [
+const TLS_PARAMS: [&str; 9] = [
     "sslmode",
     "sslrootcert",
     "sslcert",
     "sslkey",
     "channel_binding",
+    "sslcrl",
+    "sslnegotiation",
+    "ssl_min_protocol_version",
+    "ssl_max_protocol_version",
 ];
 
-/// Reads `sslmode`, `sslrootcert`, `sslcert`, `sslkey` and `channel_binding`
-/// from a URL query string (without the `?`), percent-decoded. When a
-/// parameter repeats, the last one wins, as in libpq. Returns the other
-/// `key=value` pairs verbatim.
+/// Reads the TLS parameters (see the module documentation) from a URL query
+/// string (without the `?`), percent-decoded. When a parameter repeats, the
+/// last one wins, as in libpq. Returns the other `key=value` pairs verbatim.
 ///
-/// `source` names the setting the URL came from (`HFS_DATABASE_URL`, ...) in
-/// the error for an unknown `sslmode` or `channel_binding`.
+/// An unknown value, and any other parameter whose name starts with `ssl` (in
+/// any case), is an error. `source` names the setting the URL came from
+/// (`HFS_DATABASE_URL`, ...) in it.
 pub fn take_tls_params<'q>(
     query: &'q str,
     source: &str,
@@ -507,6 +792,12 @@ pub fn take_tls_params<'q>(
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         if !TLS_PARAMS.contains(&key) {
+            if key
+                .get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ssl"))
+            {
+                return Err(unsupported_ssl_param_message(source, key));
+            }
             rest.push(pair);
             continue;
         }
@@ -526,10 +817,54 @@ pub fn take_tls_params<'q>(
                         .ok_or_else(|| unknown_channel_binding_message(source, &value))?,
                 );
             }
+            "sslcrl" => params.crl = Some(PathBuf::from(value)),
+            "sslnegotiation" => {
+                params.negotiation =
+                    Some(PostgresSslNegotiation::parse(&value).ok_or_else(|| {
+                        format!(
+                            "{source}: sslnegotiation {value:?} is not one of {}",
+                            PostgresSslNegotiation::spellings()
+                        )
+                    })?);
+            }
+            "ssl_min_protocol_version" => {
+                params.min_protocol_version = Some(parse_tls_version(source, key, &value)?);
+            }
+            "ssl_max_protocol_version" => {
+                params.max_protocol_version = Some(parse_tls_version(source, key, &value)?);
+            }
             _ => params.key = Some(PathBuf::from(value)),
         }
     }
     Ok((params, rest))
+}
+
+fn parse_tls_version(source: &str, key: &str, value: &str) -> Result<PostgresTlsVersion, String> {
+    PostgresTlsVersion::parse(value).ok_or_else(|| {
+        format!(
+            "{source}: {key} {value:?} is not one of {}",
+            PostgresTlsVersion::spellings()
+        )
+    })
+}
+
+/// `<source>: ...` for an `ssl*` parameter that is not one of [`TLS_PARAMS`].
+/// Never carries the parameter's value, which can be a password.
+fn unsupported_ssl_param_message(source: &str, key: &str) -> String {
+    match key {
+        "sslpassword" => format!(
+            "{source}: sslpassword is not supported; use a client key without a password, in a \
+             file only its owner can read"
+        ),
+        "sslcrldir" => format!(
+            "{source}: sslcrldir is not supported; use sslcrl with one PEM file of revocation \
+             lists"
+        ),
+        _ => format!(
+            "{source}: TLS parameter {key:?} is not supported; the TLS parameters are {}",
+            TLS_PARAMS.join(", ")
+        ),
+    }
 }
 
 /// `<source>: channel_binding "<value>" is not one of ...`.
@@ -694,6 +1029,7 @@ mod tests {
         };
         PostgresServerVerifier {
             roots: Some(Arc::new(settings.load_roots().unwrap())),
+            revocation: None,
             check_name,
             provider: Arc::new(rustls::crypto::ring::default_provider()),
         }
@@ -796,20 +1132,30 @@ mod tests {
     fn no_verification_accepts_any_chain() {
         let none = PostgresServerVerifier {
             roots: None,
+            revocation: None,
             check_name: false,
             provider: Arc::new(rustls::crypto::ring::default_provider()),
         };
         check(&none, "db.example.internal").unwrap();
     }
 
+    /// The client key fixture in a file only its owner can read: a checkout
+    /// leaves the fixture itself open to group and others.
+    fn private_key() -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), std::fs::read(fixture("client.key")).unwrap()).unwrap();
+        file
+    }
+
     #[test]
     fn connector_builds_for_every_mode_and_reads_the_files() {
+        let key = private_key();
         for mode in PostgresSslMode::ALL {
             let settings = PostgresTlsSettings {
                 mode,
                 root_cert: Some(fixture("ca.pem").display().to_string()),
                 cert: Some(fixture("client.pem")),
-                key: Some(fixture("client.key")),
+                key: Some(key.path().to_path_buf()),
                 ..Default::default()
             };
             settings.connector().unwrap();
@@ -1025,6 +1371,374 @@ mod tests {
                 .runtime(deadpool_postgres::Runtime::Tokio1)
                 .build();
             assert!(pool.is_ok(), "{}", channel_binding.as_str());
+        }
+    }
+
+    /// A moment inside the validity of the `crl-*` fixtures and `crl.pem`.
+    const CRL_CURRENT: u64 = 1_800_000_000;
+    /// A moment after `crl.pem`'s next update, inside the certificates' validity.
+    const CRL_EXPIRED: u64 = 4_950_000_000;
+
+    fn check_revocation(
+        mode: PostgresSslMode,
+        root: &str,
+        server: &str,
+        host: &str,
+        now: u64,
+    ) -> Result<(), rustls::Error> {
+        let verifier = PostgresTlsSettings {
+            mode,
+            root_cert: Some(fixture(root).display().to_string()),
+            crl: Some(fixture("crl.pem")),
+            ..Default::default()
+        }
+        .verifier(Arc::new(rustls::crypto::ring::default_provider()))
+        .unwrap();
+        let cert = CertificateDer::from_pem_file(fixture(server)).unwrap();
+        verifier
+            .verify_server_cert(
+                &cert,
+                &[],
+                &ServerName::try_from(host.to_string()).unwrap(),
+                &[],
+                UnixTime::since_unix_epoch(std::time::Duration::from_secs(now)),
+            )
+            .map(|_| ())
+    }
+
+    #[test]
+    fn a_revoked_certificate_is_refused_in_every_verifying_mode() {
+        for mode in [
+            PostgresSslMode::Require,
+            PostgresSslMode::VerifyCa,
+            PostgresSslMode::VerifyFull,
+        ] {
+            check_revocation(
+                mode,
+                "crl-ca.pem",
+                "crl-server.pem",
+                "localhost",
+                CRL_CURRENT,
+            )
+            .unwrap();
+            for host in ["localhost", "db.example.internal"] {
+                let err =
+                    check_revocation(mode, "crl-ca.pem", "crl-revoked.pem", host, CRL_CURRENT)
+                        .unwrap_err();
+                assert_eq!(
+                    err,
+                    rustls::Error::InvalidCertificate(CertificateError::Revoked),
+                    "sslmode={} host={host}",
+                    mode.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn with_a_crl_only_verify_full_checks_the_host_name() {
+        let other_host = |mode| {
+            check_revocation(
+                mode,
+                "crl-ca.pem",
+                "crl-server.pem",
+                "db.example.internal",
+                CRL_CURRENT,
+            )
+        };
+        other_host(PostgresSslMode::Require).unwrap();
+        other_host(PostgresSslMode::VerifyCa).unwrap();
+        let err = other_host(PostgresSslMode::VerifyFull).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                rustls::Error::InvalidCertificate(
+                    CertificateError::NotValidForName
+                        | CertificateError::NotValidForNameContext { .. }
+                )
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_crl_that_is_expired_or_from_another_ca_is_refused() {
+        let expired = check_revocation(
+            PostgresSslMode::VerifyCa,
+            "crl-ca.pem",
+            "crl-server.pem",
+            "localhost",
+            CRL_EXPIRED,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                expired,
+                rustls::Error::InvalidCertificate(
+                    CertificateError::ExpiredRevocationList
+                        | CertificateError::ExpiredRevocationListContext { .. }
+                )
+            ),
+            "{expired:?}"
+        );
+        let unknown = check_revocation(
+            PostgresSslMode::VerifyCa,
+            "ca.pem",
+            "server.pem",
+            "localhost",
+            CRL_CURRENT,
+        )
+        .unwrap_err();
+        assert_eq!(
+            unknown,
+            rustls::Error::InvalidCertificate(CertificateError::UnknownRevocationStatus)
+        );
+        let untrusted = check_revocation(
+            PostgresSslMode::VerifyCa,
+            "other-ca.pem",
+            "crl-server.pem",
+            "localhost",
+            CRL_CURRENT,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(untrusted, rustls::Error::InvalidCertificate(_)),
+            "{untrusted:?}"
+        );
+    }
+
+    #[test]
+    fn connector_reads_the_crl_and_refuses_one_it_cannot_use() {
+        let connector = |mode, root: Option<&str>, crl: &str| {
+            PostgresTlsSettings {
+                mode,
+                root_cert: root.map(|root| fixture(root).display().to_string()),
+                crl: Some(fixture(crl)),
+                ..Default::default()
+            }
+            .connector()
+        };
+        for mode in [
+            PostgresSslMode::Require,
+            PostgresSslMode::VerifyCa,
+            PostgresSslMode::VerifyFull,
+        ] {
+            connector(mode, Some("crl-ca.pem"), "crl.pem").unwrap();
+        }
+        for (mode, root) in [
+            (PostgresSslMode::Disable, None),
+            (PostgresSslMode::Prefer, Some("crl-ca.pem")),
+            (PostgresSslMode::Require, None),
+        ] {
+            let err = connector(mode, root, "crl.pem").err().unwrap();
+            assert!(
+                err.contains(&format!(
+                    "sslcrl is set, but sslmode={} does not verify",
+                    mode.as_str()
+                )),
+                "{err}"
+            );
+        }
+        let refused = |crl| {
+            connector(PostgresSslMode::VerifyCa, Some("crl-ca.pem"), crl)
+                .err()
+                .unwrap()
+        };
+        let missing = refused("missing-crl.pem");
+        assert!(
+            missing.starts_with("sslcrl ") && missing.contains("missing-crl.pem"),
+            "{missing}"
+        );
+        let not_a_crl = refused("crl-server.pem");
+        assert!(
+            not_a_crl.contains("no PEM certificate revocation list"),
+            "{not_a_crl}"
+        );
+    }
+
+    #[test]
+    fn a_key_open_to_group_or_others_is_exposed() {
+        let root = 0;
+        let user = 1000;
+        for mode in [0o100400, 0o100600, 0o100700] {
+            assert!(!key_file_is_exposed(user, mode), "{mode:o}");
+            assert!(!key_file_is_exposed(root, mode), "{mode:o}");
+        }
+        assert!(!key_file_is_exposed(root, 0o100640));
+        assert!(key_file_is_exposed(user, 0o100640));
+        for mode in [0o100660, 0o100650, 0o100604, 0o100644, 0o100666] {
+            assert!(key_file_is_exposed(user, mode), "{mode:o}");
+            assert!(key_file_is_exposed(root, mode), "{mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connector_refuses_a_key_file_others_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let key = private_key();
+        let settings = PostgresTlsSettings {
+            mode: PostgresSslMode::Require,
+            cert: Some(fixture("client.pem")),
+            key: Some(key.path().to_path_buf()),
+            ..Default::default()
+        };
+        settings.connector().unwrap();
+        std::fs::set_permissions(key.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = settings.connector().err().unwrap();
+        assert!(
+            err.starts_with("sslkey ") && err.contains("has group or world access (0644)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_encrypted_client_key_is_refused_with_the_reason() {
+        let key = private_key();
+        std::fs::write(
+            key.path(),
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let err = PostgresTlsSettings {
+            mode: PostgresSslMode::Require,
+            cert: Some(fixture("client.pem")),
+            key: Some(key.path().to_path_buf()),
+            ..Default::default()
+        }
+        .connector()
+        .err()
+        .unwrap();
+        assert!(err.contains("an encrypted key is not supported"), "{err}");
+    }
+
+    #[test]
+    fn protocol_versions_bound_what_the_connector_offers() {
+        use PostgresTlsVersion::*;
+        let versions = |min_protocol_version, max_protocol_version| {
+            PostgresTlsSettings {
+                min_protocol_version,
+                max_protocol_version,
+                ..Default::default()
+            }
+            .protocol_versions()
+            .map(|versions| versions.iter().map(|v| v.version).collect::<Vec<_>>())
+        };
+        let tls12 = rustls::ProtocolVersion::TLSv1_2;
+        let tls13 = rustls::ProtocolVersion::TLSv1_3;
+        for min in [None, Some(Tls10), Some(Tls11), Some(Tls12)] {
+            assert_eq!(versions(min, None).unwrap(), [tls12, tls13]);
+        }
+        assert_eq!(versions(Some(Tls13), None).unwrap(), [tls13]);
+        assert_eq!(versions(None, Some(Tls12)).unwrap(), [tls12]);
+        assert_eq!(versions(Some(Tls13), Some(Tls13)).unwrap(), [tls13]);
+
+        let err = versions(Some(Tls13), Some(Tls12)).unwrap_err();
+        assert!(
+            err.contains("ssl_min_protocol_version=TLSv1.3 is newer than"),
+            "{err}"
+        );
+        let err = versions(None, Some(Tls11)).unwrap_err();
+        assert!(
+            err.contains("ssl_max_protocol_version=TLSv1.1: the oldest supported"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn direct_negotiation_needs_a_mode_that_always_encrypts() {
+        for mode in PostgresSslMode::ALL {
+            let built = PostgresTlsSettings {
+                mode,
+                root_cert: Some(fixture("ca.pem").display().to_string()),
+                negotiation: PostgresSslNegotiation::Direct,
+                ..Default::default()
+            }
+            .connector();
+            assert_eq!(built.is_ok(), mode.wants_tls(), "{}", mode.as_str());
+            if let Err(err) = built {
+                assert!(err.contains("sslnegotiation=direct needs"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_other_tls_parameters_are_read_from_the_query_string() {
+        let (params, rest) = take_tls_params(
+            "sslcrl=%2Fetc%2Fcrl.pem&sslnegotiation=Direct&application_name=x\
+             &ssl_min_protocol_version=TLSv1.2&ssl_max_protocol_version=tlsv1.3",
+            "HFS_DATABASE_URL",
+        )
+        .unwrap();
+        assert_eq!(params.crl, Some(PathBuf::from("/etc/crl.pem")));
+        assert_eq!(params.negotiation, Some(PostgresSslNegotiation::Direct));
+        assert_eq!(params.min_protocol_version, Some(PostgresTlsVersion::Tls12));
+        assert_eq!(params.max_protocol_version, Some(PostgresTlsVersion::Tls13));
+        assert_eq!(rest, vec!["application_name=x"]);
+
+        for (query, message) in [
+            (
+                "sslnegotiation=later",
+                "HTS_DATABASE_URL: sslnegotiation \"later\" is not one of postgres, direct",
+            ),
+            (
+                "ssl_min_protocol_version=SSLv3",
+                "HTS_DATABASE_URL: ssl_min_protocol_version \"SSLv3\" is not one of TLSv1, ",
+            ),
+            (
+                "ssl_max_protocol_version=1.3",
+                "HTS_DATABASE_URL: ssl_max_protocol_version \"1.3\" is not one of TLSv1, ",
+            ),
+        ] {
+            let err = take_tls_params(query, "HTS_DATABASE_URL").unwrap_err();
+            assert!(err.starts_with(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_unsupported_ssl_parameter_is_refused_without_its_value() {
+        for (key, reason) in [
+            ("sslpassword", "sslpassword is not supported"),
+            ("sslcrldir", "use sslcrl"),
+            ("sslcompression", "\"sslcompression\" is not supported"),
+            ("ssl", "\"ssl\" is not supported"),
+            ("SSLMODE", "\"SSLMODE\" is not supported"),
+        ] {
+            let err = take_tls_params(
+                &format!("application_name=x&{key}=s3cret"),
+                "HFS_DATABASE_URL",
+            )
+            .unwrap_err();
+            assert!(err.starts_with("HFS_DATABASE_URL: "), "{err}");
+            assert!(err.contains(reason), "{err}");
+            assert!(!err.contains("s3cret"), "{err}");
+        }
+        let (params, rest) =
+            take_tls_params("options=ssl&connect_timeout=3", "HFS_DATABASE_URL").unwrap();
+        assert_eq!(params, UrlTlsParams::default());
+        assert_eq!(rest, vec!["options=ssl", "connect_timeout=3"]);
+    }
+
+    #[test]
+    fn the_driver_config_carries_the_negotiation() {
+        let mut config = deadpool_postgres::Config::new();
+        config.host = Some("localhost".to_string());
+        config.dbname = Some("postgres".to_string());
+        config.user = Some("postgres".to_string());
+        for negotiation in PostgresSslNegotiation::ALL {
+            let settings = PostgresTlsSettings {
+                mode: PostgresSslMode::Require,
+                negotiation,
+                ..Default::default()
+            };
+            assert_eq!(
+                settings
+                    .driver_config(&config)
+                    .unwrap()
+                    .get_ssl_negotiation(),
+                negotiation.driver_negotiation()
+            );
         }
     }
 
