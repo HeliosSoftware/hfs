@@ -363,6 +363,37 @@ StructureDefinitions (per tenant) become validatable profiles on write.
 Note: tenant profile registries are in-memory and populated by
 StructureDefinition writes since process start (no startup warm-load yet).
 
+## Referential Integrity
+
+Off by default: a literal reference is stored as it was sent, also when it
+names a resource that does not exist.
+
+| Variable | Default | Description |
+|---|---|---|
+| `HFS_REFERENCE_POLICY` | `off` | Comma-separated list of `enforced` and `local`, or `off` |
+
+- `enforced`: a literal reference to a resource of this server (`Type/id`,
+  with or without `_history/vid` or this server's base URL) must resolve to
+  an existing, not deleted resource **in the request's tenant**, or the write
+  answers `422` with one issue per broken reference naming its element
+  (`Encounter.serviceProvider`). An id that exists only in another tenant is
+  a missing resource.
+- `local`: a reference to another server (an absolute URL outside this
+  server's base) is refused with `422`.
+- Checked: create, update, patch, and batch and transaction write entries. A
+  transaction is checked before anything executes; references between its
+  entries (`urn:uuid:` fullUrls, the `Type/id` of a `PUT` entry) resolve. A
+  patch is checked for the references its patch document introduces.
+- Not checked: `$bulk-submit` ingestion, and deletes (a delete can still
+  leave a stored reference dangling). Contained (`#id`) and logical
+  (`identifier`-only) references are left alone.
+- With authentication on, the check is judged as the token's read of the
+  referenced type: no read or search grant on it is a `403`, and under a
+  `patient/` grant a resource outside the compartment counts as missing.
+- `/metadata` lists the active codes in `rest.resource.referencePolicy`.
+
+Code: `crates/rest/src/reference_integrity.rs`.
+
 ## API Endpoints
 
 | Interaction | Method | URL |
