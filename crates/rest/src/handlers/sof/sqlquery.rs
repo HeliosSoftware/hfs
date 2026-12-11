@@ -187,30 +187,42 @@ where
         }
     }
 
-    // S7: Run cheap request validation and known-type scope checks before
-    // `build_plan` so a bad request gets the same 400/403/422 whether graph
-    // resolution is fast or times out under peek.
-    let bindings = bind_supplied_params(&library.parameters, params.parameters.as_ref())
-        .map_err(sqlquery_err_to_rest)?;
-
-    // Format output. `header` precedence mirrors `_format`: body > query.
-    let include_header = params
-        .header
-        .or_else(|| parse_header_str(query.header.as_deref()))
-        .unwrap_or(true);
-    if !matches!(format.as_str(), "fhir" | "application/fhir+json")
-        && parse_content_type(&format, include_header).is_none()
-    {
-        return Err(RestError::BadRequest {
-            message: format!(
-                "unsupported _format value '{format}'; supported: csv, json, ndjson, parquet, arrow, fhir"
-            ),
-        });
-    }
-    let validated_peek_limit = if peek_result.as_ref().is_ok_and(Option::is_some) {
-        let raw_limit =
-            super::peek::extract_raw_body_limit(&body)?.or_else(|| query.limit.map(|n| n as i128));
-        Some(super::peek::validate_peek_limit_raw(raw_limit)?)
+    // The request's own values (parameter bindings, `_format`, a peek
+    // `_limit`). Without peek they are checked only once the caller is
+    // authorized, as they were before peek: a caller without the scopes gets
+    // `403` and an AuditEvent whatever else is wrong with the request. A peek
+    // checks them here, before `build_plan`, because its graph resolution is
+    // bounded by the wait: a bad request must get the same `400` at once
+    // whether resolution is fast or runs out of time.
+    let is_peek = peek_result.as_ref().is_ok_and(Option::is_some);
+    let validate_request = || -> Result<(_, bool, Option<usize>), RestError> {
+        let bindings = bind_supplied_params(&library.parameters, params.parameters.as_ref())
+            .map_err(sqlquery_err_to_rest)?;
+        // `header` precedence mirrors `_format`: body > query.
+        let include_header = params
+            .header
+            .or_else(|| parse_header_str(query.header.as_deref()))
+            .unwrap_or(true);
+        if !matches!(format.as_str(), "fhir" | "application/fhir+json")
+            && parse_content_type(&format, include_header).is_none()
+        {
+            return Err(RestError::BadRequest {
+                message: format!(
+                    "unsupported _format value '{format}'; supported: csv, json, ndjson, parquet, arrow, fhir"
+                ),
+            });
+        }
+        let validated_peek_limit = if is_peek {
+            let raw_limit = super::peek::extract_raw_body_limit(&body)?
+                .or_else(|| query.limit.map(|n| n as i128));
+            Some(super::peek::validate_peek_limit_raw(raw_limit)?)
+        } else {
+            None
+        };
+        Ok((bindings, include_header, validated_peek_limit))
+    };
+    let validated_for_peek = if is_peek {
+        Some(validate_request()?)
     } else {
         None
     };
@@ -227,6 +239,10 @@ where
     );
     let subject_url = library_json.get("url").and_then(|v| v.as_str());
     let max_vds = state.config().sof_sqlquery_max_vds;
+    // The first check `build_plan` makes, made here as well so that a peek
+    // with no time left for `build_plan` still refuses an over-long
+    // `depends-on` list. It reads nothing, and comes before authorization as
+    // it does inside `build_plan`.
     super::graph::check_direct_depends_on_limits(subject_url, &library.depends_on, max_vds)?;
 
     let fetcher = super::graph::StorageArtifactFetcher::new(&state, tenant.context())
@@ -294,6 +310,8 @@ where
             Some(&peek_audit),
         )
         .await?;
+        let (_, include_header, _) =
+            validated_for_peek.expect("a peek is validated before build_plan");
         let caller_has_cohort_filter = !filters.patient.is_empty() || !filters.group.is_empty();
         let patient_grant_ok = caller_has_cohort_filter
             || super::authz::check_read_scopes(principal, "$sql-run", std::iter::once("Patient"))
@@ -425,8 +443,13 @@ where
     .await?;
 
     // Raise malformed `Prefer: peek` 400 only after `authorize_reads` so the
-    // request is audited just like ViewDefinition subjects.
+    // request is audited just like ViewDefinition subjects. Without peek the
+    // same holds for the request's other values.
     let peek_request = peek_result?;
+    let (bindings, include_header, validated_peek_limit) = match validated_for_peek {
+        Some(validated) => validated,
+        None => validate_request()?,
+    };
 
     let materialized = std::sync::atomic::AtomicUsize::new(0);
     let executed: Result<

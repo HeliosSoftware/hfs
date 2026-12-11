@@ -202,8 +202,11 @@ where
     // Parse `Prefer: peek` before resolving any stored subject so stored
     // `subjectReference` / `subjectCanonical` lookups share the same
     // request-entry deadline (S6). Malformed peek preferences still pass
-    // through `authorize_reads` before returning 400. Inline `resource` runs
-    // ignore peek.
+    // through `authorize_reads` before returning 400, and so do the other
+    // values of a request without peek. Only a well-formed peek on a Library
+    // has its parameter bindings and `_format` checked before authorization,
+    // because its graph resolution is bounded by the wait (see
+    // `run_library_subject`). Inline `resource` runs ignore peek.
     let peek_enabled = state.config().sof_peek_enabled;
     let peek_settings = super::peek::PeekSettings::from_config(state.config());
     let peek_result = if body_params.inline_resources.is_empty()
