@@ -108,6 +108,7 @@ fn patient_with_observations(n: usize) -> Vec<BundleEntry> {
         if_none_exist: None,
         criteria: None,
         full_url: Some(full_url),
+        update_only: false,
     };
     let mut entries = vec![post(
         "Patient",

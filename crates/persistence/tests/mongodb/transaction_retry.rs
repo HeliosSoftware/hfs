@@ -49,6 +49,7 @@ fn patient_and_observation() -> Vec<BundleEntry> {
             if_none_exist: None,
             criteria: None,
             full_url: Some(PATIENT_URN.to_string()),
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -64,6 +65,7 @@ fn patient_and_observation() -> Vec<BundleEntry> {
             if_none_exist: None,
             criteria: None,
             full_url: Some("urn:uuid:txn-retry-observation".to_string()),
+            update_only: false,
         },
     ]
 }

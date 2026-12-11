@@ -67,6 +67,7 @@ pub fn put_entry(id: &str, family: &str, if_match: Option<&str>) -> BundleEntry 
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }
 }
 
@@ -81,6 +82,7 @@ pub fn delete_entry(id: &str, if_match: Option<&str>) -> BundleEntry {
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }
 }
 

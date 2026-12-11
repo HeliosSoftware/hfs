@@ -1570,6 +1570,21 @@ fn subscription_dispatch_config(
         lookup(TENANT_SUBSCRIPTIONS).as_deref(),
         config.max_subscriptions_per_tenant,
     );
+    // Unset keeps the default; zero or garbage keeps it too.
+    const WS_STREAM_LIFETIME: &str = "HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS";
+    if let Some(raw) = lookup(WS_STREAM_LIFETIME) {
+        match raw.trim().parse::<u64>() {
+            Ok(secs) if secs > 0 => {
+                config.ws_max_stream_lifetime = std::time::Duration::from_secs(secs);
+            }
+            _ => warn!(
+                setting = WS_STREAM_LIFETIME,
+                configured = raw.as_str(),
+                effective_secs = config.ws_max_stream_lifetime.as_secs(),
+                "Invalid WebSocket stream lifetime; using default"
+            ),
+        }
+    }
     // Unlike the limits above, 0 is valid here: it disables the `$events` history.
     if let Some(raw) = lookup("HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE") {
         match raw.trim().parse::<usize>() {
@@ -2027,6 +2042,31 @@ mod subscription_dispatch_config_tests {
     }
 
     #[test]
+    fn websocket_stream_lifetime_env_is_read_and_garbage_keeps_the_default() {
+        let lifetime = |raw: Option<&str>| {
+            subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| {
+                    (name == "HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS")
+                        .then(|| raw.map(str::to_string))
+                        .flatten()
+                },
+            )
+            .ws_max_stream_lifetime
+        };
+        let default = std::time::Duration::from_secs(86_400);
+        assert_eq!(lifetime(None), default);
+        assert_eq!(
+            lifetime(Some(" 3600 ")),
+            std::time::Duration::from_secs(3600)
+        );
+        assert_eq!(lifetime(Some("0")), default);
+        assert_eq!(lifetime(Some("-1")), default);
+        assert_eq!(lifetime(Some("1.5")), default);
+        assert_eq!(lifetime(Some("a day")), default);
+    }
+
+    #[test]
     fn event_history_size_env_accepts_zero_and_ignores_garbage() {
         let size = |raw: Option<&str>| {
             subscription_dispatch_config(
@@ -2091,6 +2131,7 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT" => "1024",
                         "HFS_SUBSCRIPTION_WS_MAX_CLIENTS" => "500",
                         "HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT" => "50",
+                        "HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS" => "900",
                         "HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT" => "5",
                         _ => panic!("unknown dispatch setting: {name}"),
                     }
@@ -2102,6 +2143,10 @@ mod subscription_dispatch_config_tests {
         assert_eq!(config.ws_max_queued_bytes_per_tenant, Some(1024));
         assert_eq!(config.ws_max_clients, Some(500));
         assert_eq!(config.ws_max_clients_per_tenant, Some(50));
+        assert_eq!(
+            config.ws_max_stream_lifetime,
+            std::time::Duration::from_secs(900)
+        );
         assert_eq!(config.ws_max_unbound_connections, 4);
         let engine = helios_subscriptions::SubscriptionEngine::new(
             config,

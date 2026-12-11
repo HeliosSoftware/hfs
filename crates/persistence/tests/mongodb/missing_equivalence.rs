@@ -910,6 +910,7 @@ fn bundle_post(id: &str, criteria: &str) -> BundleEntry {
         if_none_exist: Some(criteria.into()),
         full_url: None,
         criteria: None,
+        update_only: false,
     }
 }
 

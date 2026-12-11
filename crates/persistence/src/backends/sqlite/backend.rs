@@ -145,6 +145,11 @@ fn abandoned_error() -> crate::error::StorageError {
     })
 }
 
+/// How long a background loop waits for a pooled connection before it skips
+/// its tick (#3775). See [`SqliteBackend::run_background`].
+pub(super) const BACKGROUND_ACQUIRE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(1);
+
 /// What happens to blocking SQLite work when the future awaiting it is
 /// dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -796,6 +801,76 @@ impl SqliteBackend {
         // shutting down. Neither is a SQLite failure, so it maps to `Internal`
         // rather than to `ConnectionFailed`, matching how the other
         // "should not happen" paths in this file are reported.
+        join.map_err(|e| {
+            crate::error::StorageError::Backend(BackendError::Internal {
+                backend_name: "sqlite".to_string(),
+                message: format!("Blocking SQLite task failed to complete: {}", e),
+                source: None,
+            })
+        })?
+    }
+
+    /// Runs a background loop's closure on a blocking thread and gives up the
+    /// tick when the pool stays busy: `Ok(None)` when every pooled connection
+    /// is still checked out after [`BACKGROUND_ACQUIRE_TIMEOUT`] (#3775).
+    ///
+    /// A loop that polls on a timer has nothing to gain from the pool's full
+    /// connection timeout: its next tick asks again. The skipped tick is
+    /// logged at `debug`. A pool that cannot open a connection is still an
+    /// error, in the shape of [`Self::get_connection`]'s.
+    ///
+    /// `on_drop` is as in [`Self::run_blocking`] and
+    /// [`Self::run_blocking_to_completion`]. The in-memory database stays on
+    /// the calling thread with the pool's own timeout, as in
+    /// [`Self::run_read`].
+    pub(super) async fn run_background<T, F>(
+        &self,
+        on_drop: OnDrop,
+        f: F,
+    ) -> StorageResult<Option<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> StorageResult<T> + Send + 'static,
+    {
+        if self.is_memory {
+            let conn = self.get_connection()?;
+            return f(&conn).map(Some);
+        }
+
+        let (watch, _caller) = tokio::sync::oneshot::channel::<()>();
+        let abandoned = move || on_drop == OnDrop::Interrupt && watch.is_closed();
+        let pool = self.pool();
+
+        let join = tokio::task::spawn_blocking(move || {
+            if abandoned() {
+                return Err(abandoned_error());
+            }
+            let conn = match pool.get_timeout(BACKGROUND_ACQUIRE_TIMEOUT) {
+                Ok(conn) => conn,
+                // A full pool with nothing idle is busy. One below its size
+                // failed to open a connection.
+                Err(e) if pool.state().connections >= pool.max_size() => {
+                    tracing::debug!(
+                        error = %e,
+                        waited_ms = BACKGROUND_ACQUIRE_TIMEOUT.as_millis() as u64,
+                        "sqlite pool busy; background work skips this tick"
+                    );
+                    return Ok(None);
+                }
+                Err(e) => {
+                    return Err(crate::error::StorageError::Backend(
+                        crate::error::connection_failed("sqlite", &e),
+                    ));
+                }
+            };
+            if abandoned() {
+                return Err(abandoned_error());
+            }
+            let conn = WatchedConnection::new(conn, abandoned, None);
+            f(&conn).map(Some)
+        })
+        .await;
+
         join.map_err(|e| {
             crate::error::StorageError::Backend(BackendError::Internal {
                 backend_name: "sqlite".to_string(),
