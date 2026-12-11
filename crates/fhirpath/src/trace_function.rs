@@ -127,7 +127,10 @@ pub fn trace_function(
                     has_undefined_order,
                     ..
                 } => {
-                    // Destructure
+                    crate::evaluator::refuse_oversized_collection(
+                        "trace",
+                        projected_items.len().saturating_add(inner.len()),
+                    )?;
                     projected_items.extend(inner);
                     if has_undefined_order {
                         projected_is_unordered = true;

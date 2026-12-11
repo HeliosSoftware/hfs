@@ -15,6 +15,7 @@ use axum::{
 use helios_persistence::tenant::TenantContext;
 use serde::Serialize;
 
+use crate::error::SERVER_FAULT_MESSAGE;
 use crate::import::BundleImportBackend;
 use crate::operations::params::parse_query_string;
 use crate::state::AppState;
@@ -52,8 +53,9 @@ pub struct ImportResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closures_rebuild: Option<&'static str>,
     /// Non-fatal errors encountered during import (malformed resources, missing
-    /// required fields).  An HTTP 200 is still returned even when this is
-    /// non-empty; the caller should inspect this field to detect partial failures.
+    /// required fields, refused or failed writes). The status is 207 when this
+    /// is non-empty. An entry for a server fault names the resource and
+    /// carries [`SERVER_FAULT_MESSAGE`]; the detail is in the server log.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
 }
@@ -68,7 +70,8 @@ enum FinalizeOutcome {
     Done(usize),
     /// Still running in the background.
     Pending,
-    /// The rebuild returned an error (or its task panicked).
+    /// The rebuild returned an error (or its task panicked). Carries the text
+    /// for the response; the detail of a server fault is in the log.
     Failed(String),
 }
 
@@ -105,8 +108,15 @@ where
 
     match tokio::time::timeout(state.import_finalize_wait, task).await {
         Ok(Ok(Ok(n))) => FinalizeOutcome::Done(n),
+        // The task logged the error above.
+        Ok(Ok(Err(e))) if e.is_server_fault() => {
+            FinalizeOutcome::Failed(SERVER_FAULT_MESSAGE.to_string())
+        }
         Ok(Ok(Err(e))) => FinalizeOutcome::Failed(e.to_string()),
-        Ok(Err(join)) => FinalizeOutcome::Failed(format!("rebuild task failed: {join}")),
+        Ok(Err(join)) => {
+            tracing::error!(error = %join, "concept closure rebuild task failed");
+            FinalizeOutcome::Failed(SERVER_FAULT_MESSAGE.to_string())
+        }
         Err(_) => {
             tracing::info!(
                 wait_secs = state.import_finalize_wait.as_secs_f64(),
@@ -164,7 +174,7 @@ where
             // change which codes belong to a ValueSet.
             state.clear_expand_cache();
 
-            let mut errors = stats.errors;
+            let mut errors = stats.client_errors();
             let mut closures_rebuilt = 0usize;
             let mut closures_rebuild = None;
             if finalize {
@@ -213,11 +223,14 @@ mod tests {
         body::Body,
         http::{Request, StatusCode},
     };
+    use helios_persistence::tenant::TenantContext;
     use std::time::Duration;
     use tower::ServiceExt;
 
     use crate::backends::sqlite::SqliteTerminologyBackend;
     use crate::config::HtsConfig;
+    use crate::error::SERVER_FAULT_MESSAGE;
+    use crate::import::BundleImportBackend;
     use crate::server::create_app;
     use crate::state::AppState;
 
@@ -505,6 +518,122 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(subsumes(&app, "A", "A.0").await, "subsumes");
+    }
+
+    /// Text the broken store puts in its driver errors.
+    const DRIVER_TEXT: &str = "driver detail 3646";
+
+    /// An in-memory backend and the app serving it.
+    fn backend_and_app() -> (SqliteTerminologyBackend, axum::Router) {
+        let backend =
+            SqliteTerminologyBackend::in_memory().expect("in-memory backend should initialise");
+        let app = create_app(&HtsConfig::default(), AppState::new(backend.clone()));
+        (backend, app)
+    }
+
+    /// Make every concept insert fail with [`DRIVER_TEXT`].
+    fn break_concept_writes(backend: &SqliteTerminologyBackend) {
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_concept_insert BEFORE INSERT ON concepts
+                 BEGIN SELECT RAISE(ABORT, '{DRIVER_TEXT}'); END;"
+            ))
+            .unwrap();
+    }
+
+    /// A storage fault on one resource is listed with the fixed sentence, not
+    /// with the driver's text (#3646).
+    #[tokio::test]
+    async fn storage_fault_entry_names_the_resource_without_driver_text() {
+        let (backend, app) = backend_and_app();
+        break_concept_writes(&backend);
+
+        let (status, json) = post(&app, "/import", minimal_bundle().into()).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS, "{json}");
+        assert_eq!(
+            json["errors"],
+            serde_json::json!([format!(
+                "CodeSystem 'http://example.org/handler-cs' import failed: {SERVER_FAULT_MESSAGE}"
+            )])
+        );
+        let text = json.to_string();
+        assert!(!text.contains(DRIVER_TEXT), "{text}");
+        assert!(!text.contains("Storage error"), "{text}");
+    }
+
+    /// The importers behind `hts import` read `ImportStats::errors`, which
+    /// keeps the full text.
+    #[tokio::test]
+    async fn storage_fault_keeps_its_text_in_the_import_stats() {
+        let (backend, _app) = backend_and_app();
+        break_concept_writes(&backend);
+
+        let stats = backend
+            .import_bundle(&TenantContext::system(), minimal_bundle().as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            stats.errors,
+            [format!(
+                "CodeSystem 'http://example.org/handler-cs' import failed: \
+                 Storage error: {DRIVER_TEXT}"
+            )]
+        );
+        assert_eq!(
+            stats.client_errors(),
+            [format!(
+                "CodeSystem 'http://example.org/handler-cs' import failed: {SERVER_FAULT_MESSAGE}"
+            )]
+        );
+    }
+
+    /// A refusal the caller can act on keeps its own text.
+    #[tokio::test]
+    async fn client_caused_failure_keeps_its_text() {
+        let (backend, app) = backend_and_app();
+        // Stored as owned by its publisher, so an unattributed import of the
+        // same canonical is refused.
+        let stats = backend
+            .import_native_bundle(&TenantContext::system(), minimal_bundle().as_bytes(), false)
+            .await
+            .unwrap();
+        assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+
+        let (status, json) = post(&app, "/import", minimal_bundle().into()).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS, "{json}");
+        assert_eq!(
+            json["errors"],
+            serde_json::json!([
+                "CodeSystem 'http://example.org/handler-cs' import failed: Resource conflict: \
+                 CodeSystem http://example.org/handler-cs|1.0 is owned by an authoritative \
+                 source; an unattributed import cannot replace it"
+            ])
+        );
+    }
+
+    /// A failed closure rebuild is listed without the driver's text (#3646).
+    #[tokio::test]
+    async fn failed_closure_rebuild_is_listed_without_driver_text() {
+        let (backend, app) = backend_and_app();
+        backend
+            .pool()
+            .get()
+            .unwrap()
+            .execute_batch("DROP TABLE concept_closure_stale;")
+            .unwrap();
+
+        let (status, json) = post(&app, "/import?finalize=true", EMPTY_BUNDLE.into()).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS, "{json}");
+        assert_eq!(
+            json["errors"],
+            serde_json::json!([format!("Closure rebuild failed: {SERVER_FAULT_MESSAGE}")])
+        );
+        let text = json.to_string();
+        assert!(!text.contains("concept_closure_stale"), "{text}");
+        assert!(!text.contains("no such table"), "{text}");
     }
 
     #[tokio::test]
