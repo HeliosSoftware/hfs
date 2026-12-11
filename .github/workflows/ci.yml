@@ -663,6 +663,11 @@ jobs:
           cache-on-failure: true
 
       - name: Run clippy
+        env:
+          # TRIAL: at the default 4 jobs the hosted runner (16 GB) was shut
+          # down two minutes into helios-fhir's all-versions lib and lib-test
+          # checks, which overlap. One job at a time keeps them apart.
+          CARGO_BUILD_JOBS: ${{ runner.environment == 'github-hosted' && '1' || 'default' }}
         run: |
           cargo clippy --all-targets --all-features -- -D warnings -A clippy::items_after_test_module -A clippy::large_enum_variant -A clippy::question_mark -A clippy::collapsible_match -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::doc-overindented-list-items -A clippy::doc-lazy-continuation
 
