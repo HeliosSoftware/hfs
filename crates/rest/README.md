@@ -122,6 +122,12 @@ to rebuild the whole tenant's search index. As with `system/bulk-submit`, a
 bit the operation implies: `d` for `$purge`, `u` for `$reindex`, `c` for
 `$bulk-submit`. A read-only `system/*.rs` grants none of them.
 
+Polling and cancelling a reindex job need the same scope as starting one:
+`GET` and `DELETE` on `/$reindex-status/[job_id]` answer `403` to a token
+without `system/reindex` (or a `system/*` wildcard carrying `u`), a read-only
+`system/*.rs` included. A client that polls must hold the scope that started
+the job.
+
 **`$purge`** permanently deletes a resource and all of its versions. This is not
 the FHIR `delete` interaction: an ordinary `DELETE` is a *soft* delete that
 writes a tombstone version, keeps the resource in `_history`, and answers reads
