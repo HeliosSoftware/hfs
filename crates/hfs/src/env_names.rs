@@ -240,6 +240,7 @@ const KNOWN: &[&str] = &[
     "HFS_PG_PORT",
     "HFS_PG_SP_FINGERPRINT_TTL_MS",
     "HFS_PG_SSL_CERT",
+    "HFS_PG_SSL_CRL",
     "HFS_PG_SSL_KEY",
     "HFS_PG_SSL_MODE",
     "HFS_PG_SSL_ROOT_CERT",
