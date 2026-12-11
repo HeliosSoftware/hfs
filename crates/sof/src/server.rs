@@ -83,6 +83,7 @@
 //! - `SOF_TERMINOLOGY_SERVER` / `--terminology-server`: Terminology server URL for FHIRPath functions
 //! - `SOF_SERVER_SOURCE_PREFIXES` / `--source-prefixes`: URL prefixes a `$sql-run` `source` may name, comma-separated; unset, `source` is refused (501)
 //! - `SOF_SERVER_SOURCE_MAX_BYTES` / `--source-max-bytes`: Largest `source` loaded, in bytes (default: 104857600; `0` is no limit)
+//! - `SOF_SERVER_API_TOKEN` / `--api-token`: Bearer token every route but `/health` and `/metrics` requires; a request without it gets 401 (default: none, every route open)
 //! - `FHIRPATH_TERMINOLOGY_MAX_CALLS`: Max remote terminology calls per ViewDefinition run: each
 //!   distinct lookup, plus each identical lookup re-sent after a transient failure; a
 //!   rate-limited answer (429, or 503 with `Retry-After`) is held, after the client's own
@@ -169,11 +170,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create the server address
     let addr = SocketAddr::from((host, config.port));
     info!("Server listening on {}", addr);
-    helios_observability::exposure::warn_if_exposed(
-        "sof-server",
-        addr.ip(),
-        "run views, read what SOF_SERVER_SOURCE_PREFIXES allows, and use the terminology server",
-    );
+    if helios_observability::api_token::ApiToken::from_config(config.api_token.as_deref()).is_none()
+    {
+        helios_observability::exposure::warn_if_exposed(
+            "sof-server",
+            addr.ip(),
+            "run views, read what SOF_SERVER_SOURCE_PREFIXES allows, and use the terminology server",
+        );
+    }
     if !helios_sof::app::allowed_hosts(&config).is_enforced()
         && config.allowed_hosts.trim().is_empty()
     {
@@ -218,6 +222,7 @@ fn config_for_log(config: &ServerConfig) -> String {
         terminology_server,
         source_prefixes,
         allowed_hosts,
+        api_token,
     } = config;
     format!(
         "ServerConfig {{ port: {port}, host: {host:?}, log_level: {log_level:?}, \
@@ -225,8 +230,9 @@ fn config_for_log(config: &ServerConfig) -> String {
          enable_cors: {enable_cors}, cors_origins: {cors_origins:?}, \
          cors_methods: {cors_methods:?}, cors_headers: {cors_headers:?}, \
          terminology_server: {:?}, source_prefixes: {source_prefixes:?}, \
-         allowed_hosts: {allowed_hosts:?} }}",
-        terminology_server.as_deref().map(redact_url)
+         allowed_hosts: {allowed_hosts:?}, api_token: {:?} }}",
+        terminology_server.as_deref().map(redact_url),
+        api_token.as_ref().map(|_| "<redacted>")
     )
 }
 
@@ -239,7 +245,7 @@ fn parse_args() -> ServerConfig {
         author,
         version,
         about = "SQL-on-FHIR HTTP server",
-        long_about = "HTTP server providing SQL-on-FHIR ViewDefinition transformation capabilities\n\nEnvironment variables:\n  SOF_SERVER_PORT - Server port (default: 8080)\n  SOF_SERVER_HOST - Server host (default: 127.0.0.1)\n  SOF_ALLOWED_HOSTS - Host names requests may be addressed to (comma-separated, * for any); empty checks only a loopback bind (default: empty)\n  SOF_LOG_LEVEL - Log level: error, warn, info, debug, trace (default: info)\n  SOF_MAX_BODY_SIZE - Maximum request body size in bytes (default: 10485760)\n  SOF_REQUEST_TIMEOUT - Request timeout in seconds (default: 30)\n  SOF_ENABLE_CORS - Enable CORS: true/false (default: true)\n  SOF_CORS_ORIGINS - Allowed origins (comma-separated, * for any) (default: *)\n  SOF_CORS_METHODS - Allowed methods (comma-separated, * for any) (default: GET,POST,PUT,DELETE,OPTIONS)\n  SOF_CORS_HEADERS - Allowed headers (comma-separated, * for any) (default: common headers)\n\nNote: When using wildcard (*) origins, credentials are disabled for security."
+        long_about = "HTTP server providing SQL-on-FHIR ViewDefinition transformation capabilities\n\nEnvironment variables:\n  SOF_SERVER_PORT - Server port (default: 8080)\n  SOF_SERVER_HOST - Server host (default: 127.0.0.1)\n  SOF_ALLOWED_HOSTS - Host names requests may be addressed to (comma-separated, * for any); empty checks only a loopback bind (default: empty)\n  SOF_LOG_LEVEL - Log level: error, warn, info, debug, trace (default: info)\n  SOF_MAX_BODY_SIZE - Maximum request body size in bytes (default: 10485760)\n  SOF_REQUEST_TIMEOUT - Request timeout in seconds (default: 30)\n  SOF_ENABLE_CORS - Enable CORS: true/false (default: true)\n  SOF_CORS_ORIGINS - Allowed origins (comma-separated, * for any) (default: *)\n  SOF_CORS_METHODS - Allowed methods (comma-separated, * for any) (default: GET,POST,PUT,DELETE,OPTIONS)\n  SOF_CORS_HEADERS - Allowed headers (comma-separated, * for any) (default: common headers)\n  SOF_SERVER_API_TOKEN - Bearer token every route but /health and /metrics requires (default: none, every route open)\n\nNote: When using wildcard (*) origins, credentials are disabled for security."
     )]
     struct Args {
         /// Port to bind the server to
@@ -332,6 +338,11 @@ fn parse_args() -> ServerConfig {
             default_value_t = helios_sof::data_source::DEFAULT_SOURCE_MAX_BYTES
         )]
         source_max_bytes: u64,
+
+        /// Shared bearer token every route but `/health` and `/metrics`
+        /// requires. Unset or empty, every route is open.
+        #[arg(long, env = "SOF_SERVER_API_TOKEN", hide_env_values = true)]
+        api_token: Option<String>,
     }
 
     let args = Args::parse();
@@ -349,6 +360,7 @@ fn parse_args() -> ServerConfig {
         terminology_server: args.terminology_server,
         source_prefixes: args.source_prefixes.with_max_bytes(args.source_max_bytes),
         allowed_hosts: args.allowed_hosts,
+        api_token: args.api_token,
     }
 }
 
@@ -362,9 +374,11 @@ mod tests {
             terminology_server: Some(
                 "https://user:PASSWORD@tx.example.org/r4?api_key=QUERYSECRET".to_string(),
             ),
+            api_token: Some("TOKENSECRET".to_string()),
             ..ServerConfig::default()
         };
         let line = config_for_log(&config);
+        assert!(!line.contains("TOKENSECRET"), "{line}");
         assert!(!line.contains("PASSWORD"), "{line}");
         assert!(!line.contains("QUERYSECRET"), "{line}");
         assert!(line.contains("tx.example.org/r4"), "{line}");

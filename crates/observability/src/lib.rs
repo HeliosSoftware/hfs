@@ -38,6 +38,8 @@
 //!   request with more than one `Host` header (#3819).
 //! - [`exposure`] — startup warning for a server that authenticates no caller
 //!   and is bound to an address other hosts can reach.
+//! - [`api_token`] — optional shared bearer token a standalone server can
+//!   require of every caller (#3144).
 //! - [`background`] — panic containment for periodic background loops: a
 //!   panicking iteration is logged and counted in
 //!   `hfs_background_task_panics_total{task}` and the loop continues (#3065).
@@ -81,6 +83,7 @@
 //!   scraping `/metrics`; the app itself only pushes OTLP *traces*.
 
 pub mod allowed_hosts;
+pub mod api_token;
 pub mod auth_metrics;
 pub mod background;
 pub mod bootstrap_metrics;

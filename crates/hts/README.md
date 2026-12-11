@@ -29,7 +29,7 @@ All six standard [FHIR Terminology Service](http://hl7.org/fhir/terminology-serv
 | `$subsumes` | [CodeSystem/$subsumes](https://hl7.org/fhir/codesystem-operation-subsumes.html) | Test concept hierarchy (subsumes / subsumed-by / equivalent / not-subsumed) via recursive CTE - no runtime graph traversal |
 | `$expand` | [ValueSet/$expand](https://hl7.org/fhir/valueset-operation-expand.html) | Expand a ValueSet with lazy evaluation and materialized cache (computed once, cached across requests) |
 | `$translate` | [ConceptMap/$translate](https://hl7.org/fhir/conceptmap-operation-translate.html) | Translate a code using a ConceptMap |
-| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Compute transitive closure over a concept hierarchy and ConceptMap mappings; at most 1000 `concept` parameters per request and at most 50,000 `target` entries in the answer (more of either is 422 `too-costly`) |
+| `$closure` | [ConceptMap/$closure](https://hl7.org/fhir/conceptmap-operation-closure.html) | Compute transitive closure over a concept hierarchy and ConceptMap mappings; at most 1000 `concept` parameters per request and at most 50,000 `target` entries in the answer (more of either is 422 `too-costly`); at most 8 answers are built at once (see [`$closure` limits](#closure-limits)) |
 
 - [CRUD and search](https://hl7.org/fhir/http.html) for CodeSystem, ValueSet, and ConceptMap resources
 - [Batch](https://hl7.org/fhir/http.html#transaction) endpoint supporting `$validate-code` and `$translate` in a single request
@@ -431,7 +431,7 @@ Options:
 | `HTS_STORAGE_BACKEND` | sqlite | Storage backend (`sqlite` or `postgres`) |
 | `HTS_ENABLE_CORS` | true | Enable CORS |
 | `HTS_CORS_ORIGINS` | * | Allowed CORS origins. A write (`POST /import`, resource create, update or delete, `$closure`) sent by a page on another origin is refused with `403` unless its origin is listed here explicitly; `*` lists none. Reads and non-browser clients are not affected. |
-| `HTS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the HTS web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui/hts` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. |
+| `HTS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the HTS web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui/hts` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. Whatever the list, every `/ui/hts` response also carries `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`. |
 | `HTS_MAX_BODY_SIZE` | 10485760 | Max request body size (bytes; applies to the decompressed body for compressed requests) |
 | `HTS_MAX_SEARCH_PAGE_BYTES` | 10485760 | Max size in bytes of the entries on one search page (`GET /CodeSystem`, `/ValueSet`, `/ConceptMap`). A page that would exceed it ends early, with fewer entries than `_count`, and carries a `next` link for the rest. A page always holds at least one entry, so a single resource larger than the limit is still returned, alone. |
 | `HTS_MAX_EXPANSION_SIZE` | 3500 | Maximum codes in a single ValueSet `$expand` response. Requests exceeding this limit return HTTP 422 with issue code `too-costly`. A request that sets `count` is served a page instead: the total is not checked, and a `count` above the limit in force for the request is lowered to it (`expansion.parameter` reports the page size served). A tree (`hierarchical=true`) expansion ignores `count` and is always checked. A tree lists a concept under each of its parents, so it can hold more entries than `expansion.total` reports; the limit applies to the entries of the tree as well as to the total. |
@@ -448,6 +448,10 @@ strings inside a `valueCoding` or `valueCodeableConcept`. Inline resources
 (`valueSet`, `tx-resource`) are bounded by `HTS_MAX_BODY_SIZE` instead, and a
 VCL implicit ValueSet `url` has its own limit (see
 [Expand a VCL expression](#expand-a-vcl-expression)).
+
+<a id="closure-limits"></a>A `ConceptMap/$closure` request may carry at most 1000 `concept` parameters, and its answer may hold at most 50,000 `target` entries over all code systems; more of either is refused with `422` and an OperationOutcome with code `too-costly`. The answer is kept as positions among the input codes and written once into the response buffer, rather than built as a JSON tree first.
+
+At most 8 answers are built at once, on either backend. A request waits up to 5 s for a slot, before it takes a database connection, and is then refused with `503`, a `Retry-After: 5` header and an OperationOutcome with code `throttled`. A request refused for its size or for a malformed body does not take a slot. These limits are fixed.
 
 Request bodies sent with `Content-Encoding: gzip` (also `deflate`, `br`,
 `zstd`) are decompressed transparently; unsupported encodings are rejected
@@ -529,6 +533,8 @@ hts run --storage-backend postgres \
 The connection URL takes libpq's TLS parameters: `sslmode` (`disable`, `allow`, `prefer` (the default), `require`, `verify-ca`, `verify-full`), `sslrootcert` (a PEM file of trusted roots, or `system` with `verify-full`; the platform trust store when unset), and `sslcert` / `sslkey` for a client certificate. `prefer` encrypts when the server offers TLS without checking its certificate; use `verify-full` with the database's CA to check both chain and host name. Startup logs whether the link is encrypted.
 
 The URL also takes libpq's `channel_binding` (`disable`, `prefer` (the default), `require`). `prefer` binds the SCRAM password exchange to the TLS session when the server offers it. `require` refuses a connection that was not authenticated with SCRAM-SHA-256-PLUS over TLS, so `sslmode=require&channel_binding=require` resists a man-in-the-middle without a CA file; it needs a server that authenticates the user with a SCRAM password (not `trust`, `cert` or an MD5 password). An unknown value, or `channel_binding=require` with `sslmode=disable`, refuses to start.
+
+The other libpq TLS parameters of the URL are `sslcrl` (one PEM file of certificate revocation lists, read at startup; it needs a mode that verifies the server certificate, and every certificate of the chain except the trusted root needs a current list from its issuer), `sslnegotiation` (`postgres` (the default), or `direct` for PostgreSQL 17 and later with `sslmode=require` or stronger), and `ssl_min_protocol_version` / `ssl_max_protocol_version` (`TLSv1` to `TLSv1.3`; TLS 1.2 is the oldest version ever used). Any other `ssl*` parameter (`sslpassword`, `sslcrldir`, ...) refuses to start, and so does, on Unix, an `sslkey` file that its group or others can use (`0600` or less, or `0640` or less when root owns it). libpq's `~/.postgresql/*` default files and `PG*` environment variables (`PGSSLMODE`, ...) are not read.
 
 ```bash
 hts run --storage-backend postgres \
@@ -756,6 +762,13 @@ curl -X POST http://localhost:8090/import \
   -H "Content-Type: application/fhir+json" \
   -d @bundle.json
 ```
+
+The response is a JSON summary with the counts of what was imported. When a
+resource could not be imported, the status is `207` and the `errors` array has
+one entry for it, naming the resource. An entry for a refused or invalid
+resource says why. An entry for a server fault, such as a database error,
+says only that the server could not complete the request; the detail is in the
+server log. `hts import` prints the full text of every entry.
 
 A plain import rebuilds the `concept_closure` of every CodeSystem it writes
 before responding, so `$subsumes` and `is-a` filters see the new hierarchy

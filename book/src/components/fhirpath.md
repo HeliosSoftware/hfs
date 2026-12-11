@@ -54,6 +54,7 @@ FHIRPATH_SERVER_PORT=8080 FHIRPATH_SERVER_HOST=0.0.0.0 cargo run --bin fhirpath-
 | `FHIRPATH_SERVER_PORT` | 3000 | Server port |
 | `FHIRPATH_SERVER_HOST` | 127.0.0.1 | Host to bind |
 | `FHIRPATH_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. More than one `Host` header gets 400, whatever this is set to. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `FHIRPATH_CORS_ORIGINS` is `*` |
+| `FHIRPATH_SERVER_API_TOKEN` | *(none)* | Shared bearer token. When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>` and answers 401 without it. Unset or empty, every route is open. |
 | `FHIRPATH_LOG_LEVEL` | info | Log level |
 | `FHIRPATH_ENABLE_CORS` | true | Enable CORS |
 | `FHIRPATH_CORS_ORIGINS` | `*` | Allowed origins |

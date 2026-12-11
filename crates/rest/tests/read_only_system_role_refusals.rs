@@ -94,8 +94,10 @@ fn server() -> (TestServer, tempfile::TempDir) {
     ));
     let bulk_submit = BulkSubmitBundle {
         jobs: backend.clone() as Arc<dyn BulkSubmitJobStore>,
-        fetcher: Arc::new(HttpSubmitInputFetcher::new(None, "system/*.rs".to_string()))
-            as Arc<dyn SubmitInputFetcher>,
+        fetcher: Some(
+            Arc::new(HttpSubmitInputFetcher::new(None, "system/*.rs".to_string()))
+                as Arc<dyn SubmitInputFetcher>,
+        ),
         output: Arc::new(LocalFsOutputStore::new(
             output_dir.path(),
             "http://localhost:8080",
