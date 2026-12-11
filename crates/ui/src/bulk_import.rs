@@ -1076,8 +1076,10 @@ fn client_assertion_claims(client_id: &str, token_url: &str, now: i64) -> serde_
 static TRUSTED_PROVIDERS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
 
 /// Record the Data Provider origins (`scheme://host[:port]`) the Import page
-/// may present the server's bulk-submit client assertion to
-/// (`HFS_BULK_SUBMIT_TRUSTED_PROVIDERS`). Called once from the server's
+/// may present the server's bulk-submit client assertion to: the provider
+/// origins of `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` (bare entries and the left
+/// of `=>`), not the origins it names only as a destination of a provider's
+/// tokens. Called once from the server's
 /// startup; the most recent call wins. With none recorded no token endpoint
 /// is contacted: the assertion carries the server's signing identity, so its
 /// destinations are the operator's choice, never the page's.
