@@ -122,6 +122,12 @@ to rebuild the whole tenant's search index. As with `system/bulk-submit`, a
 bit the operation implies: `d` for `$purge`, `u` for `$reindex`, `c` for
 `$bulk-submit`. A read-only `system/*.rs` grants none of them.
 
+Polling and cancelling a reindex job need the same scope as starting one:
+`GET` and `DELETE` on `/$reindex-status/[job_id]` answer `403` to a token
+without `system/reindex` (or a `system/*` wildcard carrying `u`), a read-only
+`system/*.rs` included. A client that polls must hold the scope that started
+the job.
+
 **`$purge`** permanently deletes a resource and all of its versions. This is not
 the FHIR `delete` interaction: an ordinary `DELETE` is a *soft* delete that
 writes a tombstone version, keeps the resource in `_history`, and answers reads
@@ -400,6 +406,16 @@ Bulk export is available on the `sqlite`, `postgres`, `sqlite-elasticsearch`, an
 A runnable multi-instance stack (HFS + PostgreSQL + MinIO + Keycloak) is provided
 as a compose example in [`docker/bulk-export/`](../../docker/bulk-export/README.md).
 
+On a MongoDB or S3 primary, export job state is not in the primary: it is in a
+SQLite file local to each HFS instance (`bulk_export.db` in
+`HFS_BULK_EXPORT_OUTPUT_DIR`, else in `HFS_DATA_DIR`, else in `./data/exports`).
+With more than one instance, an export job exists only on the instance that
+accepted the kick-off: a status poll or cancel that reaches another instance
+answers `404`, and a tenant purge removes the tenant's export jobs only on the
+instance that handles it (#3179). Run a single instance on these primaries, or
+use a PostgreSQL primary, where export job state is shared. With bulk export
+enabled, the server logs a warning about this at startup.
+
 Under a `patient/` scope (#1618) only `Patient/$export` is available, pinned to
 the token's launch patient: a `patient` parameter naming anyone else is `403`,
 as are system-level `/$export`, `Group/{id}/$export` and a `_type` outside the
@@ -509,7 +525,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_S3_REGION` | *(falls back to `HFS_S3_REGION`, then AWS chain)* | AWS region override for submit artifacts. |
 | `HFS_BULK_SUBMIT_REQUIRES_ACCESS_TOKEN` | `auto` | Manifest posture: `auto` / `true` / `false`. **`false` is invalid with `local-fs`.** |
 | `HFS_BULK_SUBMIT_FILE_URL_TTL` | `3600` | Pre-signed artifact-URL lifetime, seconds. |
-| `HFS_BULK_SUBMIT_OUTPUT_TTL` | `86400` | Retention, seconds after a submission's last activity. A completed or aborted submission older than this is purged whole (output files, manifests, receipts, change records); an idle `in-progress` one with no pending work is aborted first and purged one TTL later; one with pending or processing manifests is never purged. A purged `submissionId` can be reused by a new kickoff. |
+| `HFS_BULK_SUBMIT_OUTPUT_TTL` | `86400` | Retention, seconds after a submission's last activity. An aborted submission older than this, or a completed one with no pending or processing manifest, is purged whole (output files, manifests, receipts, change records); an idle `in-progress` one with no pending work is aborted first and purged one TTL later; any submission with pending or processing manifests is never purged, so an import may run longer than the TTL. A purged `submissionId` can be reused by a new kickoff. |
 | `HFS_BULK_SUBMIT_RETRY_AFTER` | `120` | `Retry-After` (seconds) advertised on an in-progress status poll once ingestion has started. |
 | `HFS_BULK_SUBMIT_PRE_INGEST_RETRY_AFTER` | `10` | `Retry-After` (seconds) advertised while the submission is pre-ingest (queued / reading manifest / sizing / downloading). Never above `RETRY_AFTER`, never below `POLL_RATE_WINDOW / POLL_RATE_LIMIT`. |
 | `HFS_BULK_SUBMIT_MANIFEST_PAGE_SIZE` | `1000` | Max `output` + `outcome` + `deleted` entries per status-manifest page; further pages are chained by `link[]` `next`. `0` disables pagination. |
@@ -534,7 +550,8 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_MAX_ATTEMPTS` | `3` | Claims one manifest may use in a row without making progress. A run that crashes the worker, hangs, or loses its lease leaves the manifest to be claimed again; the claim past this cap fails it, with an error artifact saying it was abandoned after N attempts when the output store accepts that write, instead of running it again. A graceful-shutdown release gives its claim back, so rolling restarts do not count. A run that walks an input file to its end, or commits entries beyond the lines an earlier run of that file reached, clears the count, so only consecutive runs that advance nothing reach the cap (on the S3 backend only a finished file counts as progress). Must be at least 1. |
 | `HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES` | `67108864` (64 MiB) | Ceiling, in decoded bytes, on a Bulk Export manifest the worker fetches; the manifest is read whole, and a body that passes the ceiling fails the manifest as soon as it does. |
 | `HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES` | `1073741824` (1 GiB) | Ceiling, in decoded bytes, on a JWE-encrypted input file, which is buffered whole (the authentication tag trails the ciphertext). Unencrypted NDJSON streams and has no ceiling. Memory per file is about 3.6 times its size; the budget below bounds the total. |
-| `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES` | `0` (four times the ceiling above: 4 GiB) | Memory, in bytes, that the JWE-encrypted input files in flight may hold together across every worker of the process; size the pod from this. A file is held in memory about 3.6 times over while it is downloaded and decrypted (the compact body, the decoded ciphertext and the plaintext at once), so it is charged four times its declared length before its body is read, or four times the ceiling above when the size is not known beforehand (a `gzip` transfer, a `zip` JWE, the JSON serialization). Once decrypted it keeps the size of its plaintext until it has been read. A file whose charge is not free waits for the others, whatever `HFS_BULK_SUBMIT_WORKER_CONCURRENCY` and `HFS_BULK_SUBMIT_FILE_CONCURRENCY` say. Must be `0` or at least four times the ceiling above, so that one file at the ceiling fits; lower the ceiling to lower the budget. |
+| `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES` | `0` (four times the ceiling above: 4 GiB) | Memory, in bytes, that the JWE-encrypted input files in flight may hold together across every worker of the process; size the pod from this. A file is held in memory about 3.6 times over while it is downloaded and decrypted (the compact body, the decoded ciphertext and the plaintext at once), so it is charged four times its declared length before its body is read. A body of undeclared length (a `gzip` or chunked transfer) is charged four times what has arrived, 64 KiB of body at a time as it is read, so a slow body holds what it has received and not the budget (#3541); a payload that may inflate (a `zip` JWE, the JSON serialization) is charged four times the ceiling above once it is downloaded. Once decrypted a file keeps the size of its plaintext until it has been read. A file whose charge is not free drops its response, waits for the others holding nothing, whatever `HFS_BULK_SUBMIT_WORKER_CONCURRENCY` and `HFS_BULK_SUBMIT_FILE_CONCURRENCY` say, and is requested again once it holds the charge; a body of undeclared length that cannot grow by a step gives back what it holds, drops what it has read, and waits for the charge of a file at the ceiling. Under contention a file is therefore requested twice, or three times when both waits fall on one file, which a Data Provider serving single-use file URLs would refuse. Must be `0` or at least four times the ceiling above, so that one file at the ceiling fits; lower the ceiling to lower the budget. |
+| `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT` | `600` | Seconds one JWE-encrypted input file may wait for the budget above, all its waits together. Past it the file fails with an error naming this setting and is not fetched again, so its worker is not held for as long as other files keep the budget. The default is the download budget of one file (`HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`), so a file queued behind one download is not failed by it. Must be `> 0`. |
 | `HFS_BULK_SUBMIT_SKIP_UNCHANGED` | `false` | SQLite and PostgreSQL: leave a stored resource untouched when the submitted one is identical apart from `meta.versionId`/`meta.lastUpdated`, so replaying a manifest writes no new versions. |
 | `HFS_BULK_SUBMIT_INDEX_QUEUE` | `16` | Committed batches each index-during-ingest writer may hold queued. |
 | `HFS_BULK_SUBMIT_INDEX_CONCURRENCY` | `4` | Index-during-ingest writer tasks; a resource always goes to the same writer, so its versions are indexed in order. |
@@ -741,11 +758,12 @@ through that proxy and the proxy resolves the host name. HFS then resolves the
 name itself before each request, and before following a redirect to another
 host, and refuses it when any address it resolves to is such an address: the
 proxy, not HFS, picks the address it connects to, so a Data Provider whose
-name carries both a public and a private record is refused behind a proxy. It
-cannot check what the proxy resolves: a name only the proxy can resolve, or
-one that answers differently the second time, is the proxy's to refuse, and
-startup logs a `warn` saying so. The proxy's own host may be on a private
-address.
+name carries both a public and a private record is refused behind a proxy. The
+submitter reads the same error for that name as for any other failed fetch;
+which name was refused is in the server log at `warn`. HFS cannot check what
+the proxy resolves: a name only the proxy can resolve, or one that answers
+differently the second time, is the proxy's to refuse, and startup logs a
+`warn` saying so. The proxy's own host may be on a private address.
 
 HFS publishes the public half of that key at
 `GET /.well-known/bulk-submit-jwks.json`, which needs no authentication. A

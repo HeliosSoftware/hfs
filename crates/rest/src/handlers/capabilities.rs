@@ -192,7 +192,17 @@ where
     // S3 serves only an identifier-scoped create on its own, and a composite's
     // answer depends on how it is composed (#1384). The conditional handlers
     // refuse with `501` from this same source.
-    let conditionals = super::conditional_support::advertised(state.storage(), version);
+    let mut conditionals = super::conditional_support::advertised(state.storage(), version);
+
+    // `HFS_REFERENCE_POLICY` (#3609): what a write's references are held to,
+    // on every type a client can write. Nothing is declared while it is off.
+    let reference_policy = state.config().reference_policy.codes();
+    if !reference_policy.is_empty() {
+        conditionals.insert(
+            "referencePolicy".to_string(),
+            serde_json::json!(reference_policy),
+        );
+    }
 
     // Bulk Data export, at every level, is listed only where a kick-off can be
     // served: the handlers answer `501` when it is disabled by config and when
