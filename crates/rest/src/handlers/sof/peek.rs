@@ -274,8 +274,9 @@ impl PeekRequest {
 }
 
 /// Returns `true` when any `Prefer` header line carries a `peek` preference
-/// (case-insensitive). Used by `$sql-export` to refuse peek requests with 400
-/// when peek is enabled.
+/// (case-insensitive), with a valid value or not. Used by `$sql-export` to
+/// refuse peek requests with 400 when peek is enabled, and by `$sql-run` to
+/// mark every response to such a request `Cache-Control: no-store`.
 pub fn has_peek_preference(headers: &HeaderMap) -> bool {
     parse_prefer_headers(headers)
         .iter()

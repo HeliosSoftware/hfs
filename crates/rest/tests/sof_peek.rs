@@ -491,7 +491,54 @@ mod sof_peek_tests {
                 .json(&patient_view())
                 .await;
             bad.assert_status(StatusCode::BAD_REQUEST);
+            // A refused peek is as uncacheable as one that ran, and varies
+            // on `Prefer` like every other response of the operation.
+            assert_eq!(
+                bad.header("cache-control").to_str().unwrap(),
+                "no-store",
+                "{prefer} {query}"
+            );
+            assert!(
+                bad.header("vary")
+                    .to_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains("prefer"),
+                "{prefer} {query}"
+            );
         }
+        assert_eq!(strict.header("cache-control").to_str().unwrap(), "no-store");
+        assert!(
+            strict
+                .header("vary")
+                .to_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("prefer")
+        );
+
+        // An error without `Prefer: peek` varies on `Prefer` too, and keeps
+        // the cache policy of an ordinary run.
+        let plain_error = server
+            .post("/$sql-run?_format=no-such-format")
+            .add_header(X_TENANT_ID, HeaderValue::from_static("test-tenant"))
+            .json(&patient_view())
+            .await;
+        plain_error.assert_status(StatusCode::BAD_REQUEST);
+        assert!(
+            plain_error
+                .header("vary")
+                .to_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("prefer")
+        );
+        assert_ne!(
+            plain_error
+                .maybe_header("cache-control")
+                .map(|v| v.to_str().unwrap().to_string()),
+            Some("no-store".to_string())
+        );
 
         // `wait=0` without `peek` is ignored -> 200 non-peek.
         let no_peek = server

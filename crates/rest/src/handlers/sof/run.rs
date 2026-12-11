@@ -159,8 +159,43 @@ pub struct RunQueryParams {
 /// shorthand, a bare `ViewDefinition` — the latter being equivalent to a
 /// `Parameters` body whose only entry is `subjectResource`. Body parameters
 /// take precedence over the corresponding query-string values.
+///
+/// While peek is enabled every response of this handler, an error included,
+/// carries `Vary: Prefer`: the same URL answers differently with and without
+/// `Prefer: peek`. The response to a request that names the `peek` preference
+/// is also `Cache-Control: no-store`, whether the peek ran, was refused
+/// (`400`, `403`, `422`) or was ignored, because what it returns depends on
+/// the time the server had.
 pub async fn sql_run_handler<S>(
     State(state): State<AppState<S>>,
+    query_params: Query<RunQueryParams>,
+    tenant: TenantExtractor,
+    headers: HeaderMap,
+    principal: Option<axum::Extension<Principal>>,
+    body: Option<axum::extract::Json<Value>>,
+) -> Response
+where
+    S: SearchProvider + Send + Sync + 'static,
+{
+    let peek_enabled = state.config().sof_peek_enabled;
+    let names_peek = peek_enabled && super::peek::has_peek_preference(&headers);
+    let mut response = sql_run(state, query_params, tenant, headers, principal, body)
+        .await
+        .unwrap_or_else(IntoResponse::into_response);
+    if peek_enabled {
+        append_vary_prefer(response.headers_mut());
+    }
+    if names_peek {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+/// The body of [`sql_run_handler`], before the headers every response gets.
+async fn sql_run<S>(
+    state: AppState<S>,
     Query(query_params): Query<RunQueryParams>,
     tenant: TenantExtractor,
     headers: HeaderMap,
@@ -207,7 +242,6 @@ where
     // has its parameter bindings and `_format` checked before authorization,
     // because its graph resolution is bounded by the wait (see
     // `run_library_subject`). Inline `resource` runs ignore peek.
-    let peek_enabled = state.config().sof_peek_enabled;
     let peek_settings = super::peek::PeekSettings::from_config(state.config());
     let peek_result = if body_params.inline_resources.is_empty()
         && state.sof_runner().is_some_and(|r| r.supports_slices())
@@ -407,9 +441,6 @@ where
             }
         };
         receipt.apply_headers(response.headers_mut());
-        if peek_enabled {
-            append_vary_prefer(response.headers_mut());
-        }
         return Ok(response);
     };
 
@@ -493,7 +524,7 @@ where
     let requested_version =
         get_content_type_fhir_version(&headers).or_else(|| get_accept_fhir_version(&headers));
 
-    let mut response = match subject.kind {
+    let response = match subject.kind {
         SubjectKind::ViewDefinition => {
             let peek_request = peek_result?;
             let is_peek = peek_request.is_some();
@@ -558,14 +589,11 @@ where
             .await?
         }
     };
-    if peek_enabled {
-        append_vary_prefer(response.headers_mut());
-    }
     Ok(response)
 }
 
-/// Ensures `Vary` includes `Prefer` on every `$sql-run` response while peek is
-/// enabled, without duplicating an existing `Prefer` entry.
+/// Adds `Prefer` to `Vary` without duplicating an existing `Prefer` entry.
+/// [`sql_run_handler`] calls it on every response while peek is enabled.
 fn append_vary_prefer(headers: &mut HeaderMap) {
     if let Some(existing) = headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
         if existing
