@@ -373,11 +373,16 @@ pub struct OperationsBundle {
 
 /// The bulk-submit job store, input fetcher, output store, and download
 /// authorizer, wired into [`AppState`] by [`create_app_with_auth_and_bulk_export`].
+///
+/// A bundle without a fetcher is the one a server with bulk submit disabled
+/// builds: only its output store is wired, so a tenant purge deletes the
+/// status files left from when bulk submit was enabled (#3673).
 pub struct BulkSubmitBundle {
     /// Job-state store (claim + worker storage + ingestion engine + lifecycle).
     pub jobs: Arc<dyn helios_persistence::core::BulkSubmitJobStore>,
-    /// Remote input fetcher (manifest + NDJSON retrieval).
-    pub fetcher: Arc<dyn helios_persistence::core::SubmitInputFetcher>,
+    /// Remote input fetcher (manifest + NDJSON retrieval). `None` when bulk
+    /// submit is disabled.
+    pub fetcher: Option<Arc<dyn helios_persistence::core::SubmitInputFetcher>>,
     /// Output store for status-manifest artifacts.
     pub output: Arc<dyn helios_persistence::core::ExportOutputStore>,
     /// Download authorizer (reuses the export file-auth trait).
@@ -676,7 +681,10 @@ where
                     .as_ref()
                     .filter(|_| config.bulk_export.enabled)
                     .map(|b| Arc::clone(&b.jobs)),
-                bulk_submit.as_ref().map(|b| Arc::clone(&b.jobs)),
+                bulk_submit
+                    .as_ref()
+                    .filter(|b| b.fetcher.is_some())
+                    .map(|b| Arc::clone(&b.jobs)),
             )
             .with_reindex(ops_reindex.clone()),
     );
@@ -889,7 +897,13 @@ where
 
     // Wire the bulk-submit subsystem if provided.
     let state = match bulk_submit {
-        Some(b) => state.with_bulk_submit(b.jobs, b.fetcher, b.output, b.file_auth),
+        Some(BulkSubmitBundle {
+            jobs,
+            fetcher: Some(fetcher),
+            output,
+            file_auth,
+        }) => state.with_bulk_submit(jobs, fetcher, output, file_auth),
+        Some(b) => state.with_bulk_submit_purge_output(b.output),
         None => state,
     };
 

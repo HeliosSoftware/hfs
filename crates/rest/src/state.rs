@@ -157,6 +157,8 @@ pub struct AppState<S> {
     bulk_submit_fetcher: Option<Arc<dyn SubmitInputFetcher>>,
 
     /// Bulk submit output store (status-manifest output/error/deleted artifacts).
+    /// Wired without the job store on a server with bulk submit disabled, so
+    /// its presence does not mean bulk submit is served.
     bulk_submit_output: Option<Arc<dyn ExportOutputStore>>,
 
     /// Bulk submit download authorizer (reuses the export file-auth trait).
@@ -462,6 +464,15 @@ impl<S: ResourceStorage> AppState<S> {
         self.bulk_submit_fetcher = Some(fetcher);
         self.bulk_submit_output = Some(output);
         self.bulk_submit_file_auth = Some(file_auth);
+        self
+    }
+
+    /// Wires the bulk-submit output store alone, for a server with bulk
+    /// submit disabled: a tenant purge still deletes the tenant's status
+    /// files (#3673). No job store is wired, so the `$bulk-submit` endpoints
+    /// and `/metadata` are unchanged.
+    pub fn with_bulk_submit_purge_output(mut self, output: Arc<dyn ExportOutputStore>) -> Self {
+        self.bulk_submit_output = Some(output);
         self
     }
 
