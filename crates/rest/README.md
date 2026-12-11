@@ -788,11 +788,16 @@ unspecified address, nor to the reserved and special-purpose ranges
 multicast, `240.0.0.0/4`, NAT64 `64:ff9b:1::/48`, IPv6 discard-only
 `100::/64`, benchmarking `2001:2::/48`, the non-routable identifier ranges
 `2001:10::/28`, `2001:20::/28` and `2001:30::/28`, the IPv6 documentation
-ranges `2001:db8::/32` and `3fff::/20`, SRv6 SIDs `5f00::/16`). An IPv6
+ranges `2001:db8::/32` and `3fff::/20`, SRv6 SIDs `5f00::/16`, and every
+other IPv6 address outside global unicast `2000::/3`, which is unallocated or
+reserved space). An IPv6
 address that carries an IPv4 address (IPv4-mapped, IPv4-compatible,
 IPv4-translated `::ffff:0:0:0/96`, NAT64 `64:ff9b::/96`, 6to4, Teredo, or an
 ISATAP interface identifier `0:5efe:a.b.c.d` / `200:5efe:a.b.c.d` under any
-prefix) is judged by that IPv4 address. A URL whose host is such an address is refused before any
+prefix) is judged by that IPv4 address. Outside `2000::/3` only the
+IPv4-mapped, IPv4-compatible, IPv4-translated and NAT64 `64:ff9b::/96` forms
+can pass, so a NAT64 address that carries a public IPv4 address stays
+reachable. A URL whose host is such an address is refused before any
 request, a kick-off naming one is `400`, and a host name is resolved through a
 resolver that drops those addresses, so a name that points inward, or rebinds
 to an inward address, has nothing to connect to. The submitter reads the same
