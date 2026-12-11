@@ -118,6 +118,17 @@ On an ES-backed composite the primary is the system of record: a write succeeds 
 
 To list what is owed: `SELECT * FROM secondary_sync_failures ORDER BY last_failed_at;` on the primary.
 
+### Startup check for stored non-FHIR resource types (#3106)
+
+After the backend is up, a background task checks each tenant for resources stored under a type that is not a FHIR resource type. Releases before the `$bulk-submit` type check could store them. The FHIR API refuses the type, so they cannot be read, searched or deleted through it.
+
+- **Log**: one `WARN` "Resources are stored under a type that is not a FHIR resource type" per tenant and type, with fields `tenant`, `resource_type` (quoted, escaped, cut to 64 characters) and `count`. At most 20 such lines, then one closing `WARN` with `tenant_and_type_pairs`, `not_listed` and `resources`, which says the resources are not reachable through the FHIR API. Nothing is logged when none are found.
+- **Scope**: tenants in the tenant registry plus the default tenant; current, non-deleted resources only (no history or search-index rows). One grouped count per tenant, no resource body is read.
+- **Rule**: exact, case-sensitive match against the resource types of every FHIR version in the build, the rule `$bulk-submit` refuses an output file by.
+- **Backends**: SQLite, PostgreSQL and MongoDB, alone or with Elasticsearch. S3 with Elasticsearch counts from the search index. Standalone S3 has no per-type counts and is not checked.
+- **Failure**: the check never delays or fails startup. A count that fails or takes longer than 60 seconds leaves the tenant unchecked: one `WARN` with the number of unchecked tenants, detail at `debug`.
+- **Removal**: the check only reports. HFS has no command that removes these resources; they stay until they are removed in the database.
+
 ## Storage Backends
 
 | Mode | Value |
@@ -355,13 +366,44 @@ StructureDefinitions (per tenant) become validatable profiles on write.
 | `HFS_VALIDATION_CONSTRAINTS` | `true` | Evaluate FHIRPath invariants |
 | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | `10000` | Time one resource's FHIRPath invariants may take; the ones not reached are reported as one error (`0` = no limit) |
 | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | `dom-6` | Comma-separated constraint ids to skip |
-| `HFS_VALIDATION_TERMINOLOGY` | `off` | Required-binding checks: `off` or `remote` (`ValueSet/$validate-code` against `HFS_TERMINOLOGY_SERVER`; an answer over 1 MiB, or over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is smaller, fails the check) |
+| `HFS_VALIDATION_TERMINOLOGY` | `off` | Required-binding checks: `off` or `remote` (`ValueSet/$validate-code` against `HFS_TERMINOLOGY_SERVER`; an answer over 1 MiB, or over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is smaller, fails the check). A redirect to another scheme, host or port is not followed: the check fails with the `3xx` status, like any other failed call (#3639) |
 | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | `3000` | Per-check terminology timeout |
 | `HFS_VALIDATION_TERMINOLOGY_FAIL` | `open` | Terminology outage posture: `open` (warn) or `closed` (error) |
 | `HFS_VALIDATION_STORED_PROFILES` | `true` | Maintain per-tenant profile registries from stored StructureDefinitions |
 
 Note: tenant profile registries are in-memory and populated by
 StructureDefinition writes since process start (no startup warm-load yet).
+
+## Referential Integrity
+
+Off by default: a literal reference is stored as it was sent, also when it
+names a resource that does not exist.
+
+| Variable | Default | Description |
+|---|---|---|
+| `HFS_REFERENCE_POLICY` | `off` | Comma-separated list of `enforced` and `local`, or `off` |
+
+- `enforced`: a literal reference to a resource of this server (`Type/id`,
+  with or without `_history/vid` or this server's base URL) must resolve to
+  an existing, not deleted resource **in the request's tenant**, or the write
+  answers `422` with one issue per broken reference naming its element
+  (`Encounter.serviceProvider`). An id that exists only in another tenant is
+  a missing resource.
+- `local`: a reference to another server (an absolute URL outside this
+  server's base) is refused with `422`.
+- Checked: create, update, patch, and batch and transaction write entries. A
+  transaction is checked before anything executes; references between its
+  entries (`urn:uuid:` fullUrls, the `Type/id` of a `PUT` entry) resolve. A
+  patch is checked for the references its patch document introduces.
+- Not checked: `$bulk-submit` ingestion, and deletes (a delete can still
+  leave a stored reference dangling). Contained (`#id`) and logical
+  (`identifier`-only) references are left alone.
+- With authentication on, the check is judged as the token's read of the
+  referenced type: no read or search grant on it is a `403`, and under a
+  `patient/` grant a resource outside the compartment counts as missing.
+- `/metadata` lists the active codes in `rest.resource.referencePolicy`.
+
+Code: `crates/rest/src/reference_integrity.rs`.
 
 ## API Endpoints
 

@@ -163,6 +163,18 @@ where
     // #1014: an unknown ViewDefinition.resource is rejected on every write.
     super::sof::reject_unknown_view_definition_resource(&resource_type, &resource)?;
 
+    // #3609: under `HFS_REFERENCE_POLICY`, every literal reference resolves
+    // in this tenant. A create has no id of its own to refer to.
+    crate::reference_integrity::check_write(
+        &state,
+        &tenant,
+        principal.as_ref().map(|p| &p.0),
+        &resource_type,
+        None,
+        &resource,
+    )
+    .await?;
+
     // #1824: a SQLQuery/SQLView Library's ValueSet/ConceptMap dependencies
     // are expanded by the terminology server before anything is stored.
     let terminology = super::sof::terminology::prepare_library_write(
