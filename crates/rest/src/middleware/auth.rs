@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -20,7 +20,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use helios_audit::{AuditAction, AuditEventBuilder, AuditSink, ExclusionFilter};
+use helios_audit::{AuditAction, AuditEventBuilder, AuditSink, DenialRecorded, ExclusionFilter};
 
 use crate::audit::AttributeToPrincipal;
 use crate::error::ForbiddenReason;
@@ -29,7 +29,7 @@ use helios_auth::{
     SmartScopePolicy,
 };
 use helios_fhir::FhirVersion;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::middleware::tenant_prefix::extract_tenant_from_path;
 use crate::routing::requirements::{self, RouteRequirement};
@@ -108,12 +108,21 @@ const FAILED_AUTH_IPV6_PREFIX: u8 = 64;
 /// How often a full map is scanned for peers whose window has closed.
 const FAILED_AUTH_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How often the counts of closed windows are written out when their source
+/// has not failed again. A count is written at most this long after its
+/// window closes.
+const FAILED_AUTH_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
+
 /// The source a failure is counted under when the map is full.
 const FAILED_AUTH_OVERFLOW_SOURCE: &str = "other peers";
 
 /// The source a failure is counted under when the server records no peer
 /// address for the request.
 const FAILED_AUTH_UNKNOWN_SOURCE: &str = "unknown peer";
+
+/// What the summary names as the source of counts whose own sources were
+/// dropped from a full map.
+const FAILED_AUTH_EVICTED_SOURCE: &str = "peers that are no longer tracked";
 
 /// One source's failed authentications in its current window.
 struct PeerFailures {
@@ -138,13 +147,23 @@ struct FailureReport {
     suppressed_evicted: u64,
 }
 
+/// Failed authentications from one source that were counted, not reported
+/// one by one, and are due one summary.
+#[derive(Debug, PartialEq, Eq)]
+struct SuppressedFailures {
+    source: String,
+    count: u64,
+}
+
 /// Bounds the log lines and audit records failed authentication produces.
 ///
 /// Each source gets [`FAILED_AUTH_REPORTED_PER_WINDOW`] full reports per
 /// [`FAILED_AUTH_WINDOW`]; further failures are only counted. The count is
-/// handed back with the source's first failure after the window closes, or,
-/// when the source was dropped from a full map first, with the next reported
-/// failure from any source.
+/// handed out once, by whichever comes first: the source's first failure
+/// after the window closes, [`take_closed`](Self::take_closed) at a time
+/// past the window, or [`take_all`](Self::take_all). The count of a source
+/// dropped from a full map goes to the next reported failure from any source
+/// or to either of the two methods.
 struct FailedAuthThrottle {
     peers: HashMap<String, PeerFailures>,
     evicted_suppressed: u64,
@@ -230,12 +249,72 @@ impl FailedAuthThrottle {
         self.evicted_suppressed = self.evicted_suppressed.saturating_add(evicted);
         self.last_prune = Some(now);
     }
+
+    /// Takes the counts left unreported by the windows that have closed at
+    /// `now`, one per source and ordered by source, then the count of the
+    /// sources that are no longer tracked.
+    ///
+    /// The sources whose window has closed are dropped, so their next failure
+    /// opens a new window and carries no earlier count.
+    fn take_closed(&mut self, now: Instant) -> Vec<SuppressedFailures> {
+        let mut pending = Vec::new();
+        self.peers.retain(|source, failures| {
+            let open = now.duration_since(failures.window_start) < FAILED_AUTH_WINDOW;
+            if !open && failures.suppressed > 0 {
+                pending.push(SuppressedFailures {
+                    source: source.clone(),
+                    count: failures.suppressed,
+                });
+            }
+            open
+        });
+        pending.sort_by(|a, b| a.source.cmp(&b.source));
+        self.push_evicted(&mut pending);
+        pending
+    }
+
+    /// Takes every count left unreported so far, whether or not its window
+    /// has closed, in the order of [`take_closed`](Self::take_closed).
+    ///
+    /// A source whose window is still open stays tracked with its budget
+    /// spent and its count at zero.
+    fn take_all(&mut self) -> Vec<SuppressedFailures> {
+        let mut pending = Vec::new();
+        for (source, failures) in &mut self.peers {
+            let count = std::mem::take(&mut failures.suppressed);
+            if count > 0 {
+                pending.push(SuppressedFailures {
+                    source: source.clone(),
+                    count,
+                });
+            }
+        }
+        pending.sort_by(|a, b| a.source.cmp(&b.source));
+        self.push_evicted(&mut pending);
+        pending
+    }
+
+    fn push_evicted(&mut self, pending: &mut Vec<SuppressedFailures>) {
+        let count = std::mem::take(&mut self.evicted_suppressed);
+        if count > 0 {
+            pending.push(SuppressedFailures {
+                source: FAILED_AUTH_EVICTED_SOURCE.to_string(),
+                count,
+            });
+        }
+    }
 }
 
 /// The failed-authentication counts, shared by every route the auth
 /// middleware guards.
 static FAILED_AUTH: LazyLock<Mutex<FailedAuthThrottle>> =
     LazyLock::new(|| Mutex::new(FailedAuthThrottle::new()));
+
+/// The time the failed-authentication windows are measured on: the runtime's
+/// clock, so a test can drive the windows with paused time.
+fn failed_auth_now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
 
 /// What a request refused for its origin adds to its failure report (#3183).
 struct OriginRefusal<'a> {
@@ -251,9 +330,16 @@ struct OriginRefusal<'a> {
 /// The first [`FAILED_AUTH_REPORTED_PER_WINDOW`] failures from a peer in a
 /// [`FAILED_AUTH_WINDOW`] each write an AuditEvent with outcome `8` (unless
 /// the path is excluded from auditing) and, for anything but a missing
-/// header, a `warn!` line. Later ones in the window are counted, logged at
-/// `debug!`, and reported as one summary line and one summary AuditEvent
-/// once the window has closed.
+/// header, a `warn!` line. Later ones in the window are counted and logged
+/// at `debug!`; the first of them also writes one `warn!` line and one
+/// AuditEvent saying that counting has started (#3501). The count is reported
+/// as one summary line and one summary AuditEvent once the window has closed:
+/// with the peer's next failure, by the task
+/// [`spawn_failed_auth_summary_flush`] starts, or at shutdown by
+/// [`flush_failed_auth_summaries`], whichever comes first.
+///
+/// Neither the notice nor the summary is about one request, so both are
+/// written whatever path the counted failures were for.
 ///
 /// A session cookie refused for the request's origin (`refusal`) is a failure
 /// like any other and draws on the same budget: a request needs no credential
@@ -270,16 +356,19 @@ async fn report_auth_failure(
     let report = FAILED_AUTH
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .note(peer, Instant::now());
+        .note(peer, failed_auth_now());
 
+    let sink: &dyn AuditSink = &*auth_state.audit_sink;
+    let observer = auth_state.audit_source_observer.as_str();
     if report.suppressed_earlier > 0 {
-        record_suppressed_failures(auth_state, report.suppressed_earlier, &report.source).await;
+        record_suppressed_failures(sink, observer, report.suppressed_earlier, &report.source).await;
     }
     if report.suppressed_evicted > 0 {
         record_suppressed_failures(
-            auth_state,
+            sink,
+            observer,
             report.suppressed_evicted,
-            "peers that are no longer tracked",
+            FAILED_AUTH_EVICTED_SOURCE,
         )
         .await;
     }
@@ -292,6 +381,18 @@ async fn report_auth_failure(
                 "Repeated authentication failures: further ones from this peer are counted, \
                  not logged or audited one by one, until the window closes"
             );
+            let event = AuditEventBuilder::new(observer)
+                .action(AuditAction::Execute)
+                .outcome("8")
+                .outcome_desc(format!(
+                    "More than {FAILED_AUTH_REPORTED_PER_WINDOW} failed authentications from {} \
+                     within {} seconds: further ones in this window are counted, not recorded \
+                     individually",
+                    report.source,
+                    FAILED_AUTH_WINDOW.as_secs()
+                ))
+                .build();
+            sink.record(event).await;
         }
         debug!(error = %err, path = %path, peer = %report.source, "Authentication failed");
         return;
@@ -333,20 +434,140 @@ async fn report_auth_failure(
 
 /// Writes the one log line and the one AuditEvent that stand for `count`
 /// failed authentications from `source` that were not reported one by one.
-async fn record_suppressed_failures(auth_state: &AuthMiddlewareState, count: u64, source: &str) {
+async fn record_suppressed_failures(
+    sink: &dyn AuditSink,
+    source_observer: &str,
+    count: u64,
+    source: &str,
+) {
     warn!(
         count,
         peer = %source,
         "Authentication failures that were not logged or audited one by one"
     );
-    let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
+    let event = AuditEventBuilder::new(source_observer)
         .action(AuditAction::Execute)
         .outcome("8")
         .outcome_desc(format!(
             "{count} further failed authentications from {source} were not recorded individually"
         ))
         .build();
-    auth_state.audit_sink.record(event).await;
+    sink.record(event).await;
+}
+
+/// Writes the summary of every count in `throttle` whose window has closed
+/// at `now`.
+async fn flush_closed_failed_auth_windows(
+    throttle: &Mutex<FailedAuthThrottle>,
+    sink: &dyn AuditSink,
+    source_observer: &str,
+    now: Instant,
+) {
+    let pending = throttle
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take_closed(now);
+    for SuppressedFailures { source, count } in pending {
+        record_suppressed_failures(sink, source_observer, count, &source).await;
+    }
+}
+
+/// Writes the summary of every failed authentication counted so far and not
+/// yet reported, whether or not its window has closed (#3501).
+///
+/// For graceful shutdown, before the audit sink's final flush: the counts
+/// live in this process only. Does nothing when no failure is pending.
+pub async fn flush_failed_auth_summaries(sink: &dyn AuditSink, source_observer: &str) {
+    let pending = FAILED_AUTH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take_all();
+    for SuppressedFailures { source, count } in pending {
+        record_suppressed_failures(sink, source_observer, count, &source).await;
+    }
+}
+
+/// Starts the task that writes the summary of a peer's counted failed
+/// authentications once its window has closed, when the peer has not failed
+/// again by then (#3501). A summary is written within 10 seconds of its
+/// window closing, to `auth_state`'s audit sink, once per source per window.
+///
+/// The task holds `auth_state` weakly and ends once it is dropped; it ends
+/// with the runtime otherwise. A panic in it is logged and the task
+/// restarted. Call it once per process, and only when the audit sink keeps
+/// what it is given. Does nothing outside a Tokio runtime.
+pub fn spawn_failed_auth_summary_flush(auth_state: &Arc<AuthMiddlewareState>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        warn!(
+            "No Tokio runtime available; counted authentication failures are summarised only \
+             with the same peer's next failure"
+        );
+        return;
+    }
+    drop(tokio::spawn(supervise_failed_auth_flush(
+        LazyLock::force(&FAILED_AUTH),
+        Arc::downgrade(auth_state),
+        FAILED_AUTH_FLUSH_INTERVAL,
+    )));
+}
+
+/// Runs [`run_failed_auth_flush`] as a worker task and restarts it, after
+/// `interval`, when it panics. Stops when the worker returns or is cancelled,
+/// or when `auth_state` is gone by restart time.
+async fn supervise_failed_auth_flush(
+    throttle: &'static Mutex<FailedAuthThrottle>,
+    auth_state: Weak<AuthMiddlewareState>,
+    interval: Duration,
+) {
+    loop {
+        let mut worker = crate::dashboard::AbortOnDrop(tokio::spawn(run_failed_auth_flush(
+            throttle,
+            auth_state.clone(),
+            interval,
+        )));
+        let error = match (&mut worker.0).await {
+            Ok(()) => return,
+            Err(error) if error.is_cancelled() => return,
+            Err(error) => error,
+        };
+        let message = match error.try_into_panic() {
+            Ok(payload) => crate::dashboard::panic_message(payload.as_ref()),
+            Err(error) => error.to_string(),
+        };
+        error!(
+            panic = %message,
+            restart_in_ms = interval.as_millis() as u64,
+            "Failed-authentication summary flush panicked; restarting it"
+        );
+        tokio::time::sleep(interval).await;
+        if auth_state.strong_count() == 0 {
+            return;
+        }
+    }
+}
+
+/// The loop body: every `interval`, writes the summaries of the windows that
+/// have closed. Returns once `auth_state` is gone.
+async fn run_failed_auth_flush(
+    throttle: &'static Mutex<FailedAuthThrottle>,
+    auth_state: Weak<AuthMiddlewareState>,
+    interval: Duration,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let Some(auth_state) = auth_state.upgrade() else {
+            return;
+        };
+        flush_closed_failed_auth_windows(
+            throttle,
+            &*auth_state.audit_sink,
+            &auth_state.audit_source_observer,
+            failed_auth_now(),
+        )
+        .await;
+    }
 }
 
 /// What a request's web-UI session cookie amounts to (issue #1449).
@@ -531,6 +752,16 @@ pub async fn auth_middleware(
 /// is a `403`, a denial event (outcome `8`) is recorded after the grant, with
 /// the handler's reason, so the trail does not end on "Granted".
 ///
+/// An operation this layer does not classify is authorized by its handler
+/// alone (`$reindex`, `$bulk-submit`, system `$export`, `$purge`, the job
+/// routes), and no grant is recorded for it. When such a handler answers
+/// `403` with a reason, one denial event (outcome `8`) is recorded here,
+/// naming the caller, the method and path, and the reason (#3500) — unless
+/// the refusal was already recorded: by the audit middleware, which marks the
+/// response [`DenialRecorded`], or by the handler itself (the SQL-on-FHIR
+/// operations audit their own scope decision). A path excluded from auditing
+/// records nothing.
+///
 /// If no [`Principal`] is present in extensions (exempt path or auth disabled),
 /// the request passes through.
 pub async fn authz_middleware(
@@ -650,18 +881,17 @@ pub async fn authz_middleware(
         Classified::Unclassified { .. } => {}
     }
 
-    let response = next.run(request).await;
-    if let Some((resource_type, operation)) = granted
-        && response.status() == StatusCode::FORBIDDEN
-    {
-        let outcome_desc = handler_denial_desc(
-            operation,
-            &resource_type,
-            response
-                .extensions()
-                .get::<ForbiddenReason>()
-                .map(|reason| reason.0.as_str()),
-        );
+    let (response, recorded_by_handler) =
+        crate::audit::tracking_handler_denials(next.run(request)).await;
+    if response.status() != StatusCode::FORBIDDEN {
+        return response;
+    }
+    let reason = response
+        .extensions()
+        .get::<ForbiddenReason>()
+        .map(ForbiddenReason::capped);
+    if let Some((resource_type, operation)) = granted {
+        let outcome_desc = handler_denial_desc(operation, &resource_type, reason.as_deref());
         warn!(
             sub = %principal.subject(),
             resource_type = %resource_type,
@@ -676,13 +906,36 @@ pub async fn authz_middleware(
             .resource(&resource_type, "")
             .build();
         auth_state.audit_sink.record(event).await;
+    } else if let Some(reason) = reason
+        && !recorded_by_handler
+        && response.extensions().get::<DenialRecorded>().is_none()
+        && !auth_state
+            .audit_exclusion_filter
+            .is_excluded(&path, method.as_str())
+    {
+        warn!(
+            sub = %principal.subject(),
+            method = %method,
+            path = %path,
+            "Authorization denied by the handler"
+        );
+        let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
+            .action(AuditAction::Execute)
+            .outcome("8")
+            .outcome_desc(unclassified_denial_desc(method.as_str(), &path, &reason))
+            .principal(&principal)
+            .build();
+        auth_state.audit_sink.record(event).await;
     }
     response
 }
 
-/// The most characters of a handler's refusal an audit event records. The
-/// text can quote values the request supplied.
-const HANDLER_DENIAL_REASON_MAX_CHARS: usize = 512;
+/// The outcome description of the denial recorded when a handler answers
+/// `403` to a request this layer did not classify: the method and path, as
+/// there is no resource type to name, then the handler's reason.
+fn unclassified_denial_desc(method: &str, path: &str, reason: &str) -> String {
+    format!("Forbidden: {method} {path}: {reason}")
+}
 
 /// The outcome description of the denial recorded when a handler answers
 /// `403` to a request this layer granted: the operation and type the grant
@@ -693,13 +946,7 @@ fn handler_denial_desc(
     reason: Option<&str>,
 ) -> String {
     match reason {
-        Some(reason) => {
-            let reason: String = reason
-                .chars()
-                .take(HANDLER_DENIAL_REASON_MAX_CHARS)
-                .collect();
-            format!("Forbidden: {operation} on {resource_type}: {reason}")
-        }
+        Some(reason) => format!("Forbidden: {operation} on {resource_type}: {reason}"),
         None => format!("Forbidden: {operation} on {resource_type}"),
     }
 }
@@ -2403,5 +2650,219 @@ mod tests {
 
         let report = throttle.note(peer("198.51.100.2"), later);
         assert_eq!(report.suppressed_evicted, 0);
+    }
+
+    /// A closed window's count is handed out once by the flush; the source's
+    /// next failure then opens a new window with nothing earlier to report.
+    #[test]
+    fn failed_auth_flush_takes_a_closed_window_once() {
+        let mut throttle = FailedAuthThrottle::new();
+        let start = Instant::now();
+        for _ in 0..300 {
+            throttle.note(peer("203.0.113.7"), start);
+        }
+        throttle.note(peer("203.0.113.8"), start);
+
+        let closed = start + FAILED_AUTH_WINDOW;
+        assert_eq!(
+            throttle.take_closed(closed),
+            vec![SuppressedFailures {
+                source: "203.0.113.7".to_string(),
+                count: 290,
+            }]
+        );
+        assert!(throttle.take_closed(closed).is_empty());
+        assert!(throttle.peers.is_empty());
+
+        let report = throttle.note(peer("203.0.113.7"), closed);
+        assert!(report.report);
+        assert_eq!(report.suppressed_earlier, 0);
+        assert_eq!(report.suppressed_evicted, 0);
+    }
+
+    /// A window that is still open keeps its count, and its source stays
+    /// throttled, until it closes.
+    #[test]
+    fn failed_auth_flush_leaves_an_open_window() {
+        let mut throttle = FailedAuthThrottle::new();
+        let start = Instant::now();
+        for _ in 0..(FAILED_AUTH_REPORTED_PER_WINDOW + 5) {
+            throttle.note(peer("203.0.113.7"), start);
+        }
+
+        let still_open = start + FAILED_AUTH_WINDOW - Duration::from_secs(1);
+        assert!(throttle.take_closed(still_open).is_empty());
+        assert!(!throttle.note(peer("203.0.113.7"), still_open).report);
+
+        assert_eq!(
+            throttle.take_closed(start + FAILED_AUTH_WINDOW),
+            vec![SuppressedFailures {
+                source: "203.0.113.7".to_string(),
+                count: 6,
+            }]
+        );
+    }
+
+    /// The count of sources dropped from a full map is flushed once, and the
+    /// next reported failure no longer carries it.
+    #[test]
+    fn failed_auth_flush_takes_the_evicted_count_once() {
+        let mut throttle = FailedAuthThrottle::new();
+        let start = Instant::now();
+        for i in 0..FAILED_AUTH_MAX_PEERS as u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            throttle.note(Some(ip), start);
+        }
+        for _ in 0..(FAILED_AUTH_REPORTED_PER_WINDOW + 4) {
+            throttle.note(peer("10.0.0.0"), start);
+        }
+        let later = start + FAILED_AUTH_WINDOW;
+        throttle.prune(later);
+        assert!(throttle.peers.is_empty());
+
+        assert_eq!(
+            throttle.take_closed(later),
+            vec![SuppressedFailures {
+                source: FAILED_AUTH_EVICTED_SOURCE.to_string(),
+                count: 5,
+            }]
+        );
+        assert!(throttle.take_closed(later).is_empty());
+        assert_eq!(
+            throttle
+                .note(peer("198.51.100.1"), later)
+                .suppressed_evicted,
+            0
+        );
+    }
+
+    /// Taking everything includes the windows that are still open, once, and
+    /// leaves their sources throttled.
+    #[test]
+    fn failed_auth_take_all_includes_open_windows() {
+        let mut throttle = FailedAuthThrottle::new();
+        let now = Instant::now();
+        for _ in 0..(FAILED_AUTH_REPORTED_PER_WINDOW + 7) {
+            throttle.note(peer("203.0.113.7"), now);
+        }
+        throttle.note(peer("203.0.113.8"), now);
+
+        assert_eq!(
+            throttle.take_all(),
+            vec![SuppressedFailures {
+                source: "203.0.113.7".to_string(),
+                count: 7,
+            }]
+        );
+        assert!(throttle.take_all().is_empty());
+        assert!(!throttle.note(peer("203.0.113.7"), now).report);
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingSink {
+        events: Arc<Mutex<Vec<helios_fhir::r4::AuditEvent>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AuditSink for RecordingSink {
+        async fn record(&self, event: helios_fhir::r4::AuditEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+        async fn flush(&self) {}
+        fn name(&self) -> &str {
+            "recording"
+        }
+    }
+
+    impl RecordingSink {
+        fn outcome_descriptions(&self) -> Vec<String> {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| serde_json::to_value(event).unwrap())
+                .map(|event| {
+                    event["outcomeDesc"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect()
+        }
+    }
+
+    struct RefusingProvider;
+
+    #[async_trait::async_trait]
+    impl AuthProvider for RefusingProvider {
+        async fn authenticate(&self, _authorization_header: &str) -> Result<Principal, AuthError> {
+            Err(AuthError::MissingToken)
+        }
+
+        fn name(&self) -> &str {
+            "refusing"
+        }
+    }
+
+    fn state_recording_to(sink: &RecordingSink) -> Arc<AuthMiddlewareState> {
+        Arc::new(AuthMiddlewareState {
+            provider: Arc::new(RefusingProvider),
+            config: Arc::new(AuthConfig::default()),
+            audit_sink: Arc::new(sink.clone()),
+            audit_source_observer: "Device/test".to_string(),
+            audit_exclusion_filter: ExclusionFilter::new(vec![]),
+            tenant_url_routing: false,
+            sessions: None,
+            public_base_url: "http://localhost:8080".to_string(),
+        })
+    }
+
+    /// A peer that fails 300 times and then goes silent has its count
+    /// written by the flush task once its window has closed, and only once;
+    /// the task ends when the middleware state is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn failed_auth_flush_task_writes_the_summary_of_a_silent_peer_once() {
+        let throttle: &'static Mutex<FailedAuthThrottle> =
+            Box::leak(Box::new(Mutex::new(FailedAuthThrottle::new())));
+        let sink = RecordingSink::default();
+        let state = state_recording_to(&sink);
+        let task = tokio::spawn(supervise_failed_auth_flush(
+            throttle,
+            Arc::downgrade(&state),
+            FAILED_AUTH_FLUSH_INTERVAL,
+        ));
+
+        for _ in 0..300 {
+            throttle
+                .lock()
+                .unwrap()
+                .note(peer("203.0.113.7"), failed_auth_now());
+        }
+
+        tokio::time::sleep(FAILED_AUTH_WINDOW - Duration::from_secs(1)).await;
+        assert!(sink.outcome_descriptions().is_empty());
+
+        tokio::time::sleep(FAILED_AUTH_FLUSH_INTERVAL * 2).await;
+        assert_eq!(
+            sink.outcome_descriptions(),
+            vec![
+                "290 further failed authentications from 203.0.113.7 were not recorded \
+                 individually"
+                    .to_string()
+            ]
+        );
+
+        tokio::time::sleep(FAILED_AUTH_WINDOW * 2).await;
+        assert_eq!(sink.outcome_descriptions().len(), 1);
+        let report = throttle
+            .lock()
+            .unwrap()
+            .note(peer("203.0.113.7"), failed_auth_now());
+        assert!(report.report);
+        assert_eq!(report.suppressed_earlier, 0);
+
+        drop(state);
+        tokio::time::sleep(FAILED_AUTH_FLUSH_INTERVAL * 2).await;
+        assert!(task.is_finished());
     }
 }

@@ -577,13 +577,219 @@ pub struct ClosureRequest {
 }
 
 /// Response from `ConceptMap/$closure`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ClosureResponse {
     /// Name of the closure table.
     pub name: String,
     pub version: Option<String>,
-    /// A ConceptMap resource (as JSON) representing the computed closure.
-    pub concept_map: Option<serde_json::Value>,
+    /// The ConceptMap representing the computed closure. It serializes as the
+    /// FHIR ConceptMap resource.
+    pub concept_map: Option<ClosureConceptMap>,
+}
+
+/// The ConceptMap answering a `ConceptMap/$closure` request.
+///
+/// Serializes as the FHIR resource: `resourceType`, `name`, `status`
+/// (`active`) and one `group` per code system that has related input codes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureConceptMap {
+    /// The closure table's name, as sent in the request.
+    pub name: String,
+    pub group: Vec<ClosureGroup>,
+}
+
+impl ClosureConceptMap {
+    /// A ConceptMap named `name` with the given groups.
+    pub fn new(name: impl Into<String>, group: Vec<ClosureGroup>) -> Self {
+        Self {
+            name: name.into(),
+            group,
+        }
+    }
+
+    /// How many `target` entries the ConceptMap holds.
+    pub fn target_count(&self) -> usize {
+        self.group.iter().map(ClosureGroup::target_count).sum()
+    }
+
+    /// An estimate of the serialized size in bytes, for sizing the buffer the
+    /// ConceptMap is written to. `per_group`, `per_element` and `per_target`
+    /// are the bytes of markup the format spends on each, not counting the
+    /// codes and system URLs themselves.
+    pub fn encoded_len_hint(
+        &self,
+        per_group: usize,
+        per_element: usize,
+        per_target: usize,
+    ) -> usize {
+        self.group.iter().fold(self.name.len(), |total, group| {
+            let mut bytes = per_group + 2 * group.system.len();
+            for element in group.elements() {
+                bytes += per_element + element.code().len();
+                for target in element.targets() {
+                    bytes += per_target + target.len();
+                }
+            }
+            total.saturating_add(bytes)
+        })
+    }
+}
+
+impl Serialize for ClosureConceptMap {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Resource<'a> {
+            #[serde(rename = "resourceType")]
+            resource_type: &'static str,
+            name: &'a str,
+            status: &'static str,
+            group: &'a [ClosureGroup],
+        }
+        Resource {
+            resource_type: "ConceptMap",
+            name: &self.name,
+            status: "active",
+            group: &self.group,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// One `group` of a `$closure` ConceptMap: the subsumption pairs among the
+/// input codes of one code system.
+///
+/// Each pair is held as two positions into the group's codes rather than as
+/// a copy of both codes. Serializes as the FHIR `ConceptMap.group`, with the
+/// system as both `source` and `target` and one `element` per code that
+/// subsumes another input code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureGroup {
+    system: String,
+    codes: Vec<String>,
+    descendants: Vec<Vec<u32>>,
+}
+
+impl ClosureGroup {
+    /// A group over `codes` of code system `system`, in which `codes[i]`
+    /// subsumes the codes at the positions listed in `descendants[i]`.
+    ///
+    /// Positions outside `codes` are dropped, and codes past the end of
+    /// `descendants` subsume nothing.
+    pub fn new(system: String, codes: Vec<String>, mut descendants: Vec<Vec<u32>>) -> Self {
+        descendants.truncate(codes.len());
+        for below in &mut descendants {
+            below.retain(|position| (*position as usize) < codes.len());
+        }
+        Self {
+            system,
+            codes,
+            descendants,
+        }
+    }
+
+    /// The code system URL, both `source` and `target` of the group.
+    pub fn system(&self) -> &str {
+        &self.system
+    }
+
+    /// The codes that subsume another input code, in input order.
+    pub fn elements(&self) -> impl Iterator<Item = ClosureElement<'_>> {
+        self.codes
+            .iter()
+            .zip(&self.descendants)
+            .filter(|(_, below)| !below.is_empty())
+            .map(move |(code, below)| ClosureElement {
+                group: self,
+                code,
+                below,
+            })
+    }
+
+    /// How many `target` entries the group holds.
+    pub fn target_count(&self) -> usize {
+        self.descendants.iter().map(Vec::len).sum()
+    }
+}
+
+impl Serialize for ClosureGroup {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Elements<'a>(&'a ClosureGroup);
+
+        impl Serialize for Elements<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.elements())
+            }
+        }
+
+        #[derive(Serialize)]
+        struct Group<'a> {
+            source: &'a str,
+            target: &'a str,
+            element: Elements<'a>,
+        }
+        Group {
+            source: &self.system,
+            target: &self.system,
+            element: Elements(self),
+        }
+        .serialize(serializer)
+    }
+}
+
+/// One `element` of a [`ClosureGroup`]: a code and the input codes it
+/// subsumes.
+#[derive(Debug, Clone, Copy)]
+pub struct ClosureElement<'a> {
+    group: &'a ClosureGroup,
+    code: &'a str,
+    below: &'a [u32],
+}
+
+impl<'a> ClosureElement<'a> {
+    /// The subsuming code.
+    pub fn code(&self) -> &'a str {
+        self.code
+    }
+
+    /// The codes it subsumes, in input order.
+    pub fn targets(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let codes = &self.group.codes;
+        self.below
+            .iter()
+            .filter_map(move |position| codes.get(*position as usize).map(String::as_str))
+    }
+}
+
+impl Serialize for ClosureElement<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Target<'a> {
+            code: &'a str,
+            equivalence: &'static str,
+        }
+
+        struct Targets<'a>(ClosureElement<'a>);
+
+        impl Serialize for Targets<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.targets().map(|code| Target {
+                    code,
+                    equivalence: "subsumes",
+                }))
+            }
+        }
+
+        #[derive(Serialize)]
+        struct Element<'a> {
+            code: &'a str,
+            target: Targets<'a>,
+        }
+        Element {
+            code: self.code,
+            target: Targets(*self),
+        }
+        .serialize(serializer)
+    }
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────

@@ -17,7 +17,7 @@ use helios_fhir::search::{
 };
 use serde_json::Value;
 
-use crate::conformance::ConformanceSource;
+use crate::conformance::{CatalogTenant, ConformanceSource};
 use crate::rail_state;
 
 /// Rows per page. The issue calls for pagination rather than a render cap.
@@ -59,12 +59,21 @@ impl SpCatalog {
     }
 
     /// Returns the snapshot for a tenant + version, fetching it on first use.
-    pub async fn snapshot(&self, tenant: &str, version: FhirVersion) -> Arc<VersionSnapshot> {
-        let key = (tenant.to_string(), version);
+    /// A read that is not [keyed](CatalogTenant) to the tenant is fetched
+    /// every time and never touches the cache (#2801).
+    pub async fn snapshot(
+        &self,
+        tenant: CatalogTenant<'_>,
+        version: FhirVersion,
+    ) -> Arc<VersionSnapshot> {
+        if !tenant.keyed {
+            return Arc::new(fetch_snapshot(&*self.source, version, tenant.id).await);
+        }
+        let key = (tenant.id.to_string(), version);
         if let Some(cached) = self.versions.lock().expect("catalog lock").get(&key) {
             return cached.clone();
         }
-        let built = Arc::new(fetch_snapshot(&*self.source, version, tenant).await);
+        let built = Arc::new(fetch_snapshot(&*self.source, version, tenant.id).await);
         // A failed fetch (`spec_loaded == false`) is served degraded for this
         // request only — caching it would pin the page to the failure until
         // restart. An *empty success* gets the same treatment (#462): storage
@@ -85,12 +94,16 @@ impl SpCatalog {
 
     /// Drops the cached snapshot for a tenant + version so the next request
     /// re-fetches. The page calls this on `?refresh=1`, which the CRUD flows
-    /// append after a write lands through the FHIR API (#238).
-    pub fn invalidate(&self, tenant: &str, version: FhirVersion) {
+    /// append after a write lands through the FHIR API (#238). A read that is
+    /// not [keyed](CatalogTenant) to the tenant drops nothing (#2801).
+    pub fn invalidate(&self, tenant: CatalogTenant<'_>, version: FhirVersion) {
+        if !tenant.keyed {
+            return;
+        }
         self.versions
             .lock()
             .expect("catalog lock")
-            .remove(&(tenant.to_string(), version));
+            .remove(&(tenant.id.to_string(), version));
     }
 }
 
@@ -849,9 +862,13 @@ mod tests {
     #[tokio::test]
     async fn an_empty_snapshot_is_not_pinned() {
         let catalog = SpCatalog::new(Arc::new(WarmingSource(0.into())));
-        let cold = catalog.snapshot("t", FhirVersion::default()).await;
+        let cold = catalog
+            .snapshot(CatalogTenant::keyed("t"), FhirVersion::default())
+            .await;
         assert!(cold.params.is_empty(), "first fetch is empty");
-        let warm = catalog.snapshot("t", FhirVersion::default()).await;
+        let warm = catalog
+            .snapshot(CatalogTenant::keyed("t"), FhirVersion::default())
+            .await;
         assert_eq!(warm.params.len(), 1, "second request re-fetched");
     }
 
@@ -899,14 +916,79 @@ mod tests {
             })],
         );
         let catalog = SpCatalog::new(Arc::new(source));
-        let first = catalog.snapshot("t1", FhirVersion::default()).await;
-        let cached = catalog.snapshot("t1", FhirVersion::default()).await;
+        let first = catalog
+            .snapshot(CatalogTenant::keyed("t1"), FhirVersion::default())
+            .await;
+        let cached = catalog
+            .snapshot(CatalogTenant::keyed("t1"), FhirVersion::default())
+            .await;
         assert!(Arc::ptr_eq(&first, &cached), "second read serves the cache");
 
-        catalog.invalidate("t1", FhirVersion::default());
-        let fresh = catalog.snapshot("t1", FhirVersion::default()).await;
+        catalog.invalidate(CatalogTenant::keyed("t1"), FhirVersion::default());
+        let fresh = catalog
+            .snapshot(CatalogTenant::keyed("t1"), FhirVersion::default())
+            .await;
         assert!(!Arc::ptr_eq(&first, &fresh), "invalidate forces a re-fetch");
         assert_eq!(fresh.params.len(), 1);
+    }
+
+    fn color_source() -> crate::conformance::StaticConformanceSource {
+        crate::conformance::StaticConformanceSource::empty().with(
+            "SearchParameter",
+            FhirVersion::default(),
+            vec![serde_json::json!({
+                "resourceType": "SearchParameter",
+                "id": "sp-1",
+                "url": "http://example.org/SearchParameter/color",
+                "name": "color",
+                "code": "color",
+                "status": "active",
+                "type": "token",
+                "base": ["Patient"],
+                "expression": "Patient.extension.value"
+            })],
+        )
+    }
+
+    /// #2801: a read the API may have answered for another tenant is served
+    /// to its own request only. It is not stored under the tenant it was
+    /// asked for, and it is not served from that tenant's entry.
+    #[tokio::test]
+    async fn an_unkeyed_read_neither_fills_nor_reads_the_cache() {
+        let catalog = SpCatalog::new(Arc::new(color_source()));
+        let version = FhirVersion::default();
+
+        let stray = catalog
+            .snapshot(CatalogTenant::unkeyed("t1"), version)
+            .await;
+        assert_eq!(stray.params.len(), 1, "the read itself is still answered");
+        assert!(
+            catalog.versions.lock().unwrap().is_empty(),
+            "an unkeyed read stores nothing"
+        );
+
+        let cached = catalog.snapshot(CatalogTenant::keyed("t1"), version).await;
+        assert!(!Arc::ptr_eq(&stray, &cached));
+        let again = catalog
+            .snapshot(CatalogTenant::unkeyed("t1"), version)
+            .await;
+        assert!(
+            !Arc::ptr_eq(&cached, &again),
+            "an unkeyed read is fetched, not served from the cache"
+        );
+    }
+
+    /// #2801: `?refresh=1` from a read that is not keyed to the tenant leaves
+    /// that tenant's entry in place.
+    #[tokio::test]
+    async fn an_unkeyed_invalidate_keeps_the_cached_snapshot() {
+        let catalog = SpCatalog::new(Arc::new(color_source()));
+        let version = FhirVersion::default();
+        let first = catalog.snapshot(CatalogTenant::keyed("t1"), version).await;
+
+        catalog.invalidate(CatalogTenant::unkeyed("t1"), version);
+        let cached = catalog.snapshot(CatalogTenant::keyed("t1"), version).await;
+        assert!(Arc::ptr_eq(&first, &cached), "the entry survives");
     }
 
     #[test]
@@ -1092,7 +1174,7 @@ mod tests {
         let unsupported = SpCatalog::new(Arc::new(FailingSource(
             "http://127.0.0.1:8080/SearchParameter?_count=10000 returned 501 Not Implemented",
         )))
-        .snapshot("t", FhirVersion::default())
+        .snapshot(CatalogTenant::keyed("t"), FhirVersion::default())
         .await;
         assert!(!unsupported.spec_loaded);
         assert!(unsupported.listing_unsupported);
@@ -1100,7 +1182,7 @@ mod tests {
         let unauthorized = SpCatalog::new(Arc::new(FailingSource(
             "http://127.0.0.1:8080/SearchParameter?_count=10000 returned 401 Unauthorized",
         )))
-        .snapshot("t", FhirVersion::default())
+        .snapshot(CatalogTenant::keyed("t"), FhirVersion::default())
         .await;
         assert!(!unauthorized.spec_loaded);
         assert!(!unauthorized.listing_unsupported);

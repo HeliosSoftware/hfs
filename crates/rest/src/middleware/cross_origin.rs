@@ -17,6 +17,16 @@
 //! without `Sec-Fetch-Site` and `Origin` did not come from a browser page
 //! and is not affected, nor is any read, the read operations sent by `POST`
 //! included.
+//!
+//! FHIR defines two operations for `GET` that are not reads: the Bulk Data
+//! kick-off (`$export`) creates a job, and `$get-ws-binding-token` issues a
+//! token against a per-subscription limit. The `Prefer` header the kick-off
+//! needs forces a preflight, but the default CORS configuration answers that
+//! preflight for any origin. Both are refused like a write (#3663).
+//!
+//! A refusal is logged at `warn` and, when audit is on and the path is not
+//! excluded from it, recorded as an AuditEvent with outcome `8` that carries
+//! the request's `Origin` and `Sec-Fetch-Site` (#3476).
 
 use std::sync::Arc;
 
@@ -26,6 +36,8 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+
+use tracing::warn;
 
 use crate::config::ServerConfig;
 
@@ -40,11 +52,17 @@ const READ_POST_SEGMENTS: &[&str] = &[
     "$validate",
 ];
 
+/// The final path segments of the `GET` routes that change state: the Bulk
+/// Data kick-off and the WebSocket binding-token operation. A `GET` route
+/// that stores, deletes or starts something belongs here.
+const STATE_CHANGING_GET_SEGMENTS: &[&str] = &["$export", "$get-ws-binding-token"];
+
 /// What the cross-origin write check needs from the server configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CrossOriginState {
     allowed_origins: Arc<Vec<String>>,
     public_base_url: Arc<str>,
+    audit: Option<Arc<helios_audit::AuditMiddlewareState>>,
 }
 
 impl CrossOriginState {
@@ -65,7 +83,14 @@ impl CrossOriginState {
         Self {
             allowed_origins: Arc::new(allowed_origins),
             public_base_url: Arc::from(config.base_url.as_str()),
+            audit: None,
         }
+    }
+
+    /// Records each refusal through `audit`, when audit is on.
+    pub fn with_audit(mut self, audit: Option<Arc<helios_audit::AuditMiddlewareState>>) -> Self {
+        self.audit = audit;
+        self
     }
 
     fn lists(&self, origin: &str) -> bool {
@@ -79,16 +104,20 @@ fn normalise_origin(origin: &str) -> String {
 }
 
 /// Whether `method` on `path` can change what the server stores. Every
-/// method that is not safe, except a `POST` to a search or read operation.
-/// The path may carry a tenant prefix: only its last segment is read.
+/// method that is not safe, except a `POST` to a search or read operation,
+/// and a `GET` or `HEAD` to one of [`STATE_CHANGING_GET_SEGMENTS`]. The path
+/// may carry a tenant prefix: only its last segment is read.
 pub(crate) fn is_state_changing(method: &Method, path: &str) -> bool {
+    let last_segment = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if *method == Method::GET || *method == Method::HEAD {
+        return STATE_CHANGING_GET_SEGMENTS.contains(&last_segment);
+    }
     if method.is_safe() {
         return false;
     }
     if *method != Method::POST {
         return true;
     }
-    let last_segment = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     !READ_POST_SEGMENTS.contains(&last_segment)
 }
 
@@ -112,6 +141,27 @@ pub async fn refuse_foreign_writes(
     if is_state_changing(request.method(), request.uri().path())
         && is_foreign(request.headers(), &state)
     {
+        let origin = helios_auth::RequestOrigin::from_headers(request.headers());
+        let path = request.uri().path();
+        let method = request.method().as_str();
+        warn!(
+            path = %path,
+            method = %method,
+            origin = origin.origin.as_deref().unwrap_or(""),
+            sec_fetch_site = origin.sec_fetch_site.as_deref().unwrap_or(""),
+            "Write refused: cross-origin request while authentication is off"
+        );
+        if let Some(audit) = &state.audit
+            && !audit.exclusion_filter.is_excluded(path, method)
+        {
+            crate::audit::record_cross_origin_refusal(
+                audit.sink.as_ref(),
+                &audit.config.source_observer,
+                &origin,
+                None,
+            )
+            .await;
+        }
         let body = serde_json::json!({
             "resourceType": "OperationOutcome",
             "issue": [{
@@ -171,6 +221,14 @@ mod tests {
             (Method::PATCH, "/Patient/1"),
             (Method::DELETE, "/Patient/1"),
             (Method::DELETE, "/Patient/1/$purge"),
+            (Method::GET, "/$export"),
+            (Method::GET, "/Patient/$export"),
+            (Method::GET, "/Group/1/$export"),
+            (Method::GET, "/acme/$export"),
+            (Method::GET, "/acme/Group/1/$export/"),
+            (Method::HEAD, "/$export"),
+            (Method::GET, "/Subscription/1/$get-ws-binding-token"),
+            (Method::HEAD, "/acme/Subscription/1/$get-ws-binding-token"),
         ] {
             assert!(is_state_changing(&method, path), "{method} {path}");
         }
@@ -188,6 +246,15 @@ mod tests {
             (Method::GET, "/Patient"),
             (Method::HEAD, "/Patient/1"),
             (Method::OPTIONS, "/Patient/1"),
+            (Method::OPTIONS, "/$export"),
+            (Method::GET, "/export-status/1"),
+            (Method::GET, "/export-file/1/0"),
+            (Method::GET, "/Subscription/1/$status"),
+            (Method::GET, "/Subscription/1/$events"),
+            (Method::GET, "/$sql-run"),
+            (Method::GET, "/Patient/1/$everything"),
+            (Method::GET, "/Patient/1/$validate"),
+            (Method::GET, "/Patient/1/$meta"),
         ] {
             assert!(!is_state_changing(&method, path), "{method} {path}");
         }
