@@ -3955,6 +3955,9 @@ async fn build_bulk_submit(
         .with_decryption_keys(decryption_keys)
         .with_body_limits(cfg.max_manifest_bytes, cfg.max_encrypted_file_bytes)
         .with_encrypted_memory_budget(cfg.effective_encrypted_memory_budget_bytes())
+        .with_encrypted_memory_wait_timeout(std::time::Duration::from_secs(
+            cfg.encrypted_memory_wait_timeout_secs,
+        ))
         .with_encrypted_file_fetch_timeout(std::time::Duration::from_secs(
             cfg.encrypted_file_fetch_timeout_secs,
         ))
