@@ -6508,6 +6508,16 @@ async fn migrate_v52_to_v53(client: &mut deadpool_postgres::Client) -> StorageRe
 /// offloaded writes, `SearchParameter` overlay mutations, or extraction
 /// failures/timeouts) inserts a row inside the same transaction; only a clean,
 /// zero-error `$reindex` clears the marker IDs captured before its scan began.
+///
+/// An empty ledger reads as "the index is complete", which is only known for
+/// writes made while the ledger existed. A database that held resources
+/// before the table did may carry an index left incomplete by an earlier
+/// build (a `clearOnly` `$reindex`, writes while search was offloaded, a
+/// failed extraction, a `SearchParameter` change without `$reindex`), and
+/// nothing recorded it. So the transaction that creates the table also
+/// writes one `'*'` marker for every tenant that already has resources:
+/// those tenants read as incomplete until a clean tenant-wide `$reindex`
+/// clears the marker. A new database has no resources and gets no marker.
 pub(super) async fn ensure_search_index_dirty_table(
     client: &mut deadpool_postgres::Client,
 ) -> StorageResult<()> {
@@ -6522,6 +6532,11 @@ pub(super) async fn ensure_search_index_dirty_table(
                 "disable statement timeout for search_index_dirty table: {e}"
             ))
         })?;
+    let existed: bool = tx
+        .query_one("SELECT to_regclass('search_index_dirty') IS NOT NULL", &[])
+        .await
+        .map_err(|e| pg_error(format!("look up search_index_dirty table: {e}")))?
+        .get(0);
     tx.batch_execute(
         "CREATE TABLE IF NOT EXISTS search_index_dirty (
             id BIGSERIAL PRIMARY KEY,
@@ -6534,11 +6549,44 @@ pub(super) async fn ensure_search_index_dirty_table(
     )
     .await
     .map_err(|e| pg_error(format!("ensure search_index_dirty table: {e}")))?;
+    if !existed {
+        let seeded = tx
+            .execute(SEED_SEARCH_INDEX_DIRTY_SQL, &[])
+            .await
+            .map_err(|e| pg_error(format!("seed search_index_dirty table: {e}")))?;
+        if seeded > 0 {
+            tracing::warn!(
+                tenants = seeded,
+                "search_index_dirty was created on a database that already holds resources; \
+                 every existing tenant is marked as possibly incompletely indexed, so \
+                 SQL-on-FHIR runs scan instead of using the search index until a full \
+                 $reindex of the tenant completes without errors"
+            );
+        }
+    }
     tx.commit()
         .await
         .map_err(|e| pg_error(format!("commit search_index_dirty table: {e}")))?;
     Ok(())
 }
+
+/// Writes one `'*'` (whole tenant, no lower time bound) marker into
+/// `search_index_dirty` for every tenant that has a row in `resources`.
+///
+/// The tenants are read with one primary-key probe each (the key starts with
+/// `tenant_id`), not with a scan of the table, so the cost follows the number
+/// of tenants and not the number of resources.
+const SEED_SEARCH_INDEX_DIRTY_SQL: &str = "WITH RECURSIVE existing(tenant_id) AS (
+        (SELECT tenant_id FROM resources ORDER BY tenant_id LIMIT 1)
+        UNION ALL
+        SELECT (SELECT r.tenant_id FROM resources r
+                WHERE r.tenant_id > existing.tenant_id
+                ORDER BY r.tenant_id LIMIT 1)
+        FROM existing
+        WHERE existing.tenant_id IS NOT NULL
+    )
+    INSERT INTO search_index_dirty (tenant_id, resource_type, min_affected_at)
+    SELECT tenant_id, '*', NULL FROM existing WHERE tenant_id IS NOT NULL";
 
 /// Fresh denormalized databases do not create ordinary legacy probes. Legacy
 /// writers populate slots; its nullable rows may be folded during a transition,

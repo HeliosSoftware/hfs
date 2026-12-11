@@ -354,20 +354,86 @@ fn ensure_tenants_table(conn: &Connection) -> StorageResult<()> {
 /// offloaded writes, `SearchParameter` overlay mutations, or extraction
 /// failures/timeouts) inserts a row inside the same transaction; only a clean,
 /// zero-error `$reindex` clears the marker IDs captured before its scan began.
+///
+/// An empty ledger reads as "the index is complete", which is only known for
+/// writes made while the ledger existed. A database that held resources
+/// before the table did may carry an index left incomplete by an earlier
+/// build (a `clearOnly` `$reindex`, writes while search was offloaded, a
+/// failed extraction, a `SearchParameter` change without `$reindex`), and
+/// nothing recorded it. So the statement that creates the table also writes
+/// one `'*'` marker for every tenant that already has resources, in the same
+/// savepoint: those tenants read as incomplete until a clean tenant-wide
+/// `$reindex` clears the marker. A new database has no resources and gets no
+/// marker.
 fn ensure_search_index_dirty_table(conn: &Connection) -> StorageResult<()> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                            WHERE type = 'table' AND name = 'search_index_dirty')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| migration_err(format!("look up search_index_dirty table: {e}")))?;
+    if !exists {
+        // A savepoint, not BEGIN: it also works inside a caller's transaction.
+        conn.execute_batch("SAVEPOINT ensure_search_index_dirty")
+            .map_err(|e| migration_err(format!("begin search_index_dirty table: {e}")))?;
+        let created = conn
+            .execute_batch(
+                "CREATE TABLE search_index_dirty (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id TEXT NOT NULL,
+                    resource_type TEXT NOT NULL,
+                    min_affected_at TEXT
+                );",
+            )
+            .and_then(|()| conn.execute(SEED_SEARCH_INDEX_DIRTY_SQL, []))
+            .and_then(|seeded| {
+                conn.execute_batch("RELEASE ensure_search_index_dirty")
+                    .map(|()| seeded)
+            });
+        match created {
+            Ok(0) => {}
+            Ok(seeded) => tracing::warn!(
+                tenants = seeded,
+                "search_index_dirty was created on a database that already holds resources; \
+                 every existing tenant is marked as possibly incompletely indexed, so \
+                 SQL-on-FHIR runs scan instead of using the search index until a full \
+                 $reindex of the tenant completes without errors"
+            ),
+            Err(e) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO ensure_search_index_dirty; RELEASE ensure_search_index_dirty;",
+                );
+                return Err(migration_err(format!(
+                    "create and seed search_index_dirty table: {e}"
+                )));
+            }
+        }
+    }
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS search_index_dirty (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            tenant_id TEXT NOT NULL,
-            resource_type TEXT NOT NULL,
-            min_affected_at TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_search_index_dirty_lookup
+        "CREATE INDEX IF NOT EXISTS idx_search_index_dirty_lookup
             ON search_index_dirty (tenant_id, resource_type);",
     )
-    .map_err(|e| migration_err(format!("ensure search_index_dirty table: {e}")))?;
+    .map_err(|e| migration_err(format!("ensure search_index_dirty index: {e}")))?;
     Ok(())
 }
+
+/// Writes one `'*'` (whole tenant, no lower time bound) marker into
+/// `search_index_dirty` for every tenant that has a row in `resources`.
+///
+/// The tenants are read with one primary-key probe each (the key starts with
+/// `tenant_id`), not with a scan of the table, so the cost follows the number
+/// of tenants and not the number of resources.
+const SEED_SEARCH_INDEX_DIRTY_SQL: &str = "WITH RECURSIVE existing(tenant_id) AS (
+        SELECT min(tenant_id) FROM resources
+        UNION ALL
+        SELECT (SELECT min(r.tenant_id) FROM resources r WHERE r.tenant_id > existing.tenant_id)
+        FROM existing
+        WHERE existing.tenant_id IS NOT NULL
+    )
+    INSERT INTO search_index_dirty (tenant_id, resource_type, min_affected_at)
+    SELECT tenant_id, '*', NULL FROM existing WHERE tenant_id IS NOT NULL";
 
 /// Get the current schema version.
 ///

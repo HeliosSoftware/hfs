@@ -29,7 +29,14 @@
 //!   4. No bulk index rebuild is active or incomplete
 //!      (`search_index_deferred_indexes` on PostgreSQL; missing
 //!      `idx_search_token` on SQLite).
-//!   5. The bounded `search_index` probe (`LIMIT PREFILTER_MAX_IDS + 1`)
+//!   5. `search_index_dirty` holds no row for the tenant that covers the
+//!      resource type. Writers add a row whenever they leave the index
+//!      incomplete, and only a clean `$reindex` covering it removes the row.
+//!      The table says nothing about what happened before it existed, so
+//!      creating it on a database that already holds resources adds a
+//!      tenant-wide row for every existing tenant
+//!      (`ensure_search_index_dirty_table`).
+//!   6. The bounded `search_index` probe (`LIMIT PREFILTER_MAX_IDS + 1`)
 //!      returns at most [`PREFILTER_MAX_IDS`] rows; larger candidate sets fall
 //!      back to the full scan so common codes keep full parallel scan speed.
 //!

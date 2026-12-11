@@ -644,6 +644,32 @@ extensions (`http://helios.software/fhir/StructureDefinition/sof-peek`) on the
 backend, plus `cohort` when the backend supports cohort peeks (SQLite,
 PostgreSQL, and standalone MongoDB without offloaded search).
 
+### Code filters and the search index
+
+On SQLite and PostgreSQL, a view whose `where` tests a clinical code for
+equality, such as
+`code.coding.where(system = 'http://loinc.org' and code = '8462-4').exists()`,
+is narrowed through the search index before the resources are read. The view's
+own `where` is still applied to every candidate, so the rows are the same as
+without the index. Only the time differs.
+
+The index is used only while the server knows it is complete for the tenant
+and resource type. Otherwise the run reads every resource of the type and logs
+`full_scan_fallback` with a reason. The server records an incomplete index in
+the `search_index_dirty` table: after a `$reindex` with `clearOnly`, while
+indexing is deferred or offloaded to a secondary, after a change to a
+SearchParameter, and for a resource whose index entries could not all be
+extracted. A `$reindex` that covers the affected resources and finishes
+without errors removes the record.
+
+A database written by a release that did not keep this record cannot tell the
+server what happened to its index before the upgrade. The first start of a
+release that has the table therefore marks every tenant that already has
+resources as incomplete, and logs how many it marked. Those tenants scan until
+one `$reindex` of the whole tenant finishes without errors: `POST /$reindex`,
+not `POST /{type}/$reindex`, and without `updatedSince`. A new database, and a
+tenant first written after the upgrade, use the index at once.
+
 ---
 
 ## View shape limits

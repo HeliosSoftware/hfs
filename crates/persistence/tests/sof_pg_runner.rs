@@ -5576,6 +5576,246 @@ mod total_order_acceptance {
         );
     }
 
+    /// A database written before the `search_index_dirty` ledger existed has
+    /// no record of what left its search index incomplete. Opened by this
+    /// build, every tenant it already holds must read as incomplete (a full
+    /// scan, every row) until a clean tenant-wide `$reindex`; a new database
+    /// and a tenant created afterwards use the prefilter at once.
+    #[tokio::test]
+    async fn pg_prefilter_on_a_database_older_than_the_ledger_scans_until_a_clean_reindex() {
+        use futures::StreamExt;
+        use helios_fhir::FhirVersion;
+        use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+        use serde_json::Value;
+        use std::sync::{Arc, Once};
+        use std::time::Duration;
+
+        static LOG_INIT: Once = Once::new();
+        LOG_INIT.call_once(|| {
+            let writer =
+                tracing_test::internal::MockWriter::new(tracing_test::internal::global_buf());
+            let dispatch = tracing_test::internal::get_subscriber(
+                writer,
+                "helios_persistence::sof::prefilter=debug",
+            );
+            let _ = tracing::dispatcher::set_global_default(dispatch);
+        });
+        let logged = |tenant: &str, needle: &str| -> bool {
+            let buf = tracing_test::internal::global_buf().lock().unwrap();
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .any(|l| l.contains(tenant) && l.contains(needle))
+        };
+
+        let pg = MatrixPg::start().await;
+        let (admin, _admin_connection) = pg.admin().await;
+        let open = || async {
+            let backend = PostgresBackend::new(PostgresConfig {
+                host: pg.host.clone(),
+                port: pg.port,
+                dbname: "postgres".into(),
+                user: "postgres".into(),
+                password: Some("postgres".into()),
+                max_connections: 5,
+                data_dir: Some(
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+                ),
+                ..Default::default()
+            })
+            .await
+            .expect("create pg backend");
+            backend.init_schema().await.expect("init schema");
+            backend
+        };
+        let ledger = |tenant: String| {
+            let admin = &admin;
+            async move {
+                admin
+                    .query(
+                        "SELECT resource_type FROM search_index_dirty \
+                         WHERE tenant_id = $1 ORDER BY 1",
+                        &[&tenant],
+                    )
+                    .await
+                    .expect("read ledger")
+                    .into_iter()
+                    .map(|row| row.get::<_, String>(0))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let observation = |id: &str, code: &str| {
+            json!({
+                "resourceType": "Observation",
+                "id": id,
+                "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": code}]}
+            })
+        };
+        let view = json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "code.coding.where(system = 'http://loinc.org' and code = '8462-4').exists()"}],
+            "select": [{"column": [{"name": "id", "path": "id", "type": "id"}]}]
+        });
+        let run_ids = |runner: Arc<dyn SofRunner>, tenant: TenantContext, view: Value| async move {
+            let mut stream = runner
+                .run_view(&tenant, view, ViewFilters::default())
+                .await
+                .expect("run_view");
+            let mut ids = Vec::new();
+            while let Some(row) = stream.next().await {
+                ids.push(row.expect("row")["id"].as_str().unwrap().to_string());
+            }
+            ids.sort();
+            ids
+        };
+        let matching: Vec<String> = (0..10).map(|i| format!("bp-{i:02}")).collect();
+
+        let old_name = format!("pg-older-{}", uuid::Uuid::new_v4());
+        let old_tenant =
+            TenantContext::new(TenantId::new(&old_name), TenantPermissions::full_access());
+
+        // 1. A new database: no marker, and the prefilter is used at once.
+        {
+            let backend = open().await;
+            for id in &matching {
+                backend
+                    .create(
+                        &old_tenant,
+                        "Observation",
+                        observation(id, "8462-4"),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .expect("seed matching observation");
+            }
+            for i in 0..30 {
+                backend
+                    .create(
+                        &old_tenant,
+                        "Observation",
+                        observation(&format!("other-{i:02}"), "718-7"),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .expect("seed other observation");
+            }
+            assert!(
+                ledger(old_name.clone()).await.is_empty(),
+                "a new database has no marker"
+            );
+            let runner = backend.sof_runner().expect("pg sof runner");
+            assert_eq!(
+                run_ids(runner, old_tenant.clone(), view.clone()).await,
+                matching
+            );
+            assert!(
+                logged(&old_name, "candidate_ids=10"),
+                "a new database must use the prefilter"
+            );
+        }
+
+        // 2. Put the database in the state an earlier build leaves after a
+        //    `clearOnly` `$reindex`: the tenant's index rows are gone, and
+        //    there is no ledger table to say so.
+        let cleared = admin
+            .execute(
+                "DELETE FROM search_index WHERE tenant_id = $1",
+                &[&old_name],
+            )
+            .await
+            .expect("clear the tenant's index");
+        assert!(cleared > 0, "the tenant had index rows to clear");
+        admin
+            .batch_execute("DROP TABLE search_index_dirty")
+            .await
+            .expect("drop the ledger");
+
+        // 3. This build opens it: the tenant is marked, the run scans, and
+        //    every row comes back.
+        let backend = open().await;
+        let runner = backend.sof_runner().expect("pg sof runner");
+        assert_eq!(ledger(old_name.clone()).await, vec!["*"]);
+        assert_eq!(
+            run_ids(runner.clone(), old_tenant.clone(), view.clone()).await,
+            matching,
+            "an index left incomplete before the ledger existed must not hide rows"
+        );
+        assert!(logged(&old_name, "reason=\"index_incomplete\""));
+
+        // Opening it again adds nothing: the table is there now.
+        drop(runner);
+        drop(backend);
+        let backend = open().await;
+        let runner = backend.sof_runner().expect("pg sof runner");
+        assert_eq!(ledger(old_name.clone()).await, vec!["*"]);
+
+        // A tenant first written after the upgrade is not held back.
+        let new_name = format!("pg-newer-{}", uuid::Uuid::new_v4());
+        let new_tenant =
+            TenantContext::new(TenantId::new(&new_name), TenantPermissions::full_access());
+        backend
+            .create(
+                &new_tenant,
+                "Observation",
+                observation("bp-new", "8462-4"),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("seed the new tenant");
+        assert!(ledger(new_name.clone()).await.is_empty());
+        assert_eq!(
+            run_ids(runner.clone(), new_tenant.clone(), view.clone()).await,
+            vec!["bp-new"]
+        );
+        assert!(logged(&new_name, "candidate_ids=1"));
+
+        // 4. A clean tenant-wide `$reindex` clears the marker and the
+        //    prefilter is used again. One more matching resource makes the
+        //    candidate count differ from step 1.
+        backend
+            .create(
+                &old_tenant,
+                "Observation",
+                observation("bp-10", "8462-4"),
+                FhirVersion::R4,
+            )
+            .await
+            .expect("write while marked");
+        let reindex = ReindexOperation::new(
+            Arc::new(backend.clone()),
+            backend.tenant_registries().clone(),
+        );
+        let job_id = reindex
+            .start(old_tenant.clone(), ReindexRequest::all(), None)
+            .await
+            .expect("start reindex");
+        let mut completed = false;
+        for _ in 0..400 {
+            let progress = reindex.get_progress(&job_id).await.expect("progress");
+            if progress.status == ReindexStatus::Completed {
+                assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
+                completed = true;
+                break;
+            }
+            assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(completed, "reindex did not complete in time");
+        assert!(
+            ledger(old_name.clone()).await.is_empty(),
+            "a clean tenant-wide reindex clears the marker"
+        );
+        let mut expected = matching.clone();
+        expected.push("bp-10".to_string());
+        assert_eq!(run_ids(runner, old_tenant.clone(), view).await, expected);
+        assert!(
+            logged(&old_name, "candidate_ids=11"),
+            "the prefilter must be used again after a clean reindex"
+        );
+    }
+
     /// Exactness test for PostgreSQL inner `forEach` pre-filtering across all
     /// JSONB value shapes: missing key, empty array `[]`, JSON `null`,
     /// non-array singleton object, non-array scalar, and multi-element array,
