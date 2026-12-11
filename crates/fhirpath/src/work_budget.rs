@@ -38,12 +38,22 @@
 //! [`reserve`].
 //!
 //! The input resources and the variables of the context are not counted.
+//!
+//! # Deadline
+//!
+//! A caller may also bound its evaluations by time:
+//! [`with_evaluation_deadline`] sets a deadline for the evaluations a closure
+//! runs on the calling thread. The clock is read where steps are charged, once
+//! every [`DEADLINE_CHECK_STEPS`] steps, and an evaluation that finds the
+//! deadline passed ends with [`EvaluationError::DeadlineExceeded`]. Without a
+//! deadline no clock is read.
 
 use helios_fhirpath_support::{
     EvaluationError, EvaluationResult, PrimitiveElement, TypeInfoResult,
 };
 use std::cell::Cell;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 /// Steps one top-level evaluation may take when
 /// `FHIRPATH_MAX_EVALUATION_STEPS` is unset or not a number.
@@ -59,10 +69,21 @@ pub const DEFAULT_MAX_EVALUATION_BYTES: u64 = 512 * 1024 * 1024;
 /// Environment variable overriding [`DEFAULT_MAX_EVALUATION_BYTES`].
 const MAX_BYTES_ENV: &str = "FHIRPATH_MAX_EVALUATION_BYTES";
 
+/// Steps charged between two readings of the clock while a deadline is set.
+const DEADLINE_CHECK_STEPS: u64 = 256;
+
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     static USED: Cell<u64> = const { Cell::new(0) };
     static HELD: Cell<u64> = const { Cell::new(0) };
+    /// See [`with_evaluation_deadline`].
+    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The step count at which the clock is read next.
+    static CLOCK_DUE: Cell<u64> = const { Cell::new(0) };
+    /// Whether the running evaluation found the deadline passed. Kept so the
+    /// evaluation still ends with the error when an inner expression's error
+    /// was turned into a result on the way up.
+    static EXPIRED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -255,6 +276,58 @@ fn limit_error(limit: u64) -> EvaluationError {
     ))
 }
 
+fn deadline_error() -> EvaluationError {
+    EvaluationError::DeadlineExceeded(
+        "FHIRPath evaluation stopped: the deadline set for it has passed".to_string(),
+    )
+}
+
+/// Runs `body` with `deadline` as the deadline of the FHIRPath evaluations
+/// it runs on this thread: one that is still running when the deadline has
+/// passed ends with [`EvaluationError::DeadlineExceeded`], and one started
+/// after it ends at its first step. `None` sets no deadline.
+///
+/// The deadline holds for the calling thread and until `body` returns. Inside
+/// another call of this function the earlier of the two deadlines applies.
+/// How late an evaluation ends depends on how long its steps are: the clock
+/// is read as steps are charged, not while one step runs.
+pub fn with_evaluation_deadline<T>(deadline: Option<Instant>, body: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEADLINE.with(|cell| cell.set(self.0));
+            CLOCK_DUE.with(|due| due.set(0));
+            EXPIRED.with(|expired| expired.set(false));
+        }
+    }
+    let outer = DEADLINE.with(Cell::get);
+    let inner = match (outer, deadline) {
+        (Some(outer), Some(deadline)) => Some(outer.min(deadline)),
+        (outer, deadline) => outer.or(deadline),
+    };
+    DEADLINE.with(|cell| cell.set(inner));
+    CLOCK_DUE.with(|due| due.set(0));
+    let _restore = Restore(outer);
+    body()
+}
+
+/// Reads the clock when `total` steps make a reading due, and fails once the
+/// deadline has passed.
+fn check_deadline(total: u64, deadline: Instant) -> Result<(), EvaluationError> {
+    if EXPIRED.with(Cell::get) {
+        return Err(deadline_error());
+    }
+    if total < CLOCK_DUE.with(Cell::get) {
+        return Ok(());
+    }
+    if Instant::now() >= deadline {
+        EXPIRED.with(|expired| expired.set(true));
+        return Err(deadline_error());
+    }
+    CLOCK_DUE.with(|due| due.set(total.saturating_add(DEADLINE_CHECK_STEPS)));
+    Ok(())
+}
+
 /// Marks one call of `evaluate` as running on this thread until dropped.
 pub(crate) struct Step(());
 
@@ -271,6 +344,8 @@ pub(crate) fn enter() -> Result<Step, EvaluationError> {
     if depth == 0 {
         USED.with(|used| used.set(0));
         HELD.with(|held| held.set(0));
+        CLOCK_DUE.with(|due| due.set(0));
+        EXPIRED.with(|expired| expired.set(false));
     }
     charge(1)?;
     DEPTH.with(|running| running.set(depth + 1));
@@ -279,27 +354,35 @@ pub(crate) fn enter() -> Result<Step, EvaluationError> {
 
 /// Charges `steps` to the evaluation running on this thread.
 pub(crate) fn charge(steps: u64) -> Result<(), EvaluationError> {
-    let Some(limit) = max_steps() else {
+    let limit = max_steps();
+    let deadline = DEADLINE.with(Cell::get);
+    if limit.is_none() && deadline.is_none() {
         return Ok(());
-    };
+    }
     let total = USED.with(|used| {
         let total = used.get().saturating_add(steps);
         used.set(total);
         total
     });
-    if total > limit {
-        Err(limit_error(limit))
-    } else {
-        Ok(())
+    if let Some(limit) = limit
+        && total > limit
+    {
+        return Err(limit_error(limit));
+    }
+    match deadline {
+        Some(deadline) => check_deadline(total, deadline),
+        None => Ok(()),
     }
 }
 
 /// Charges one step per item of a collection result; other results are free.
+/// No result leaves an evaluation that found its deadline passed.
 pub(crate) fn charge_result(result: &EvaluationResult) -> Result<(), EvaluationError> {
     match result {
         EvaluationResult::Collection { items, .. } => {
             charge(u64::try_from(items.len()).unwrap_or(u64::MAX))
         }
+        _ if EXPIRED.with(Cell::get) => Err(deadline_error()),
         _ => Ok(()),
     }
 }
@@ -309,6 +392,7 @@ mod tests {
     use super::*;
     use crate::evaluate_expression;
     use crate::evaluator::EvaluationContext;
+    use std::time::Duration;
 
     /// A 99-item collection built without input data.
     const HUNDRED: &str = "1.repeat(iif($this < 100, $this + 1, {}))";
@@ -618,6 +702,75 @@ mod tests {
         });
         let single = single.expect("evaluates");
         assert!(single.contains("99"), "{single}");
+    }
+
+    /// About 99 * 99 * 99 inner iterations: seconds of work.
+    fn long_running() -> String {
+        format!("{HUNDRED}.select({HUNDRED}.select({HUNDRED}.count()).count()).count()")
+    }
+
+    #[test]
+    fn an_evaluation_past_its_deadline_ends_with_the_deadline_error() {
+        let context = EvaluationContext::new_empty_with_default_version();
+        let ast = crate::parse_expression(&long_running()).expect("parses");
+        for ahead in [Duration::ZERO, Duration::from_millis(5)] {
+            let started = Instant::now();
+            let result = with_limit(None, || {
+                with_evaluation_deadline(Some(started + ahead), || {
+                    crate::evaluator::evaluate(&ast, &context, None)
+                })
+            });
+            let took = started.elapsed();
+            assert!(
+                matches!(&result, Err(error) if error.is_deadline_exceeded()),
+                "{ahead:?}: {result:?}"
+            );
+            assert!(
+                took < Duration::from_secs(30),
+                "{ahead:?}: ended after {took:?}"
+            );
+        }
+        assert_eq!(DEPTH.with(Cell::get), 0);
+    }
+
+    #[test]
+    fn the_deadline_ends_with_its_scope() {
+        let expression = format!("{HUNDRED}.count()");
+        with_evaluation_deadline(Some(Instant::now()), || {
+            let error = run(&expression).expect_err("past the deadline");
+            assert!(error.contains("deadline"), "{error}");
+            // A later deadline set inside does not extend the one in force.
+            let far = Instant::now() + Duration::from_secs(3600);
+            with_evaluation_deadline(Some(far), || run(&expression)).expect_err("still past");
+        });
+        assert_eq!(DEADLINE.with(Cell::get), None);
+        let result = run(&expression).expect("evaluates");
+        assert!(result.contains("99"), "{result}");
+    }
+
+    #[test]
+    fn a_deadline_not_reached_changes_nothing() {
+        let expression = format!("{HUNDRED}.select({HUNDRED}.count()).count()");
+        let far = Instant::now() + Duration::from_secs(3600);
+        for limit in [None, Some(50_000)] {
+            let plain = with_limit(limit, || run(&expression));
+            let bounded = with_limit(limit, || {
+                with_evaluation_deadline(Some(far), || run(&expression))
+            });
+            assert_eq!(bounded, plain);
+        }
+        let unset = with_evaluation_deadline(None, || run(&expression));
+        assert!(unset.expect("evaluates").contains("99"));
+    }
+
+    #[test]
+    fn the_step_limit_still_applies_under_a_deadline() {
+        let far = Instant::now() + Duration::from_secs(3600);
+        let error = with_limit(Some(50_000), || {
+            with_evaluation_deadline(Some(far), || run(&long_running()))
+        })
+        .expect_err("refused");
+        assert!(error.contains("FHIRPATH_MAX_EVALUATION_STEPS"), "{error}");
     }
 
     #[test]

@@ -470,7 +470,9 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner, so it does not take a
+    # self-hosted one from the test jobs. It compiles pysof from nothing there.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     # No `needs: [test-rust]`: this job builds pysof itself and uses nothing
     # `test-rust` produces. Waiting for it only meant queueing for an agent a
     # second time, after the ~50 minutes of `test-rust`, for a one-minute job
@@ -486,6 +488,7 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Install Rust toolchain
@@ -531,6 +534,14 @@ jobs:
           # The main-thread stack already defaults to 8 MB on macOS, matching
           # the Linux `-zstack-size=8388608`, so no override is needed.
 
+      # A hosted runner has neither uv nor, on some images, lld, which the
+      # linker config above names.
+      - name: Prepare the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          pipx install uv
+          command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
+
       - name: Build pysof wheel
         working-directory: crates/pysof
         run: uv run maturin develop
@@ -551,7 +562,7 @@ jobs:
       # maturin compiles pysof into the same shared workspace target dir, so
       # this job accumulates like the Rust ones. See the note in `test-rust`.
       - name: Cap target dir size
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
   # Linting is split into five jobs that run in parallel: fmt (seconds, the
@@ -621,7 +632,11 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner, so it does not take a
+    # self-hosted one from the test jobs. It is slower there (about 25
+    # minutes, measured on #3871), which costs nothing while `Test Rust` is the
+    # longest job of the run.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
       # test jobs' parallel compiles and links from exhausting memory. Clippy
@@ -638,12 +653,29 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Set up Rust
         uses: ./.github/actions/rust-lint-setup
 
+      # A hosted runner's toolchain has no clippy, and may lack lld, which
+      # rust-lint-setup's linker config names.
+      - name: Prepare the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          rustup component add clippy
+          command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
+
       - name: Run clippy
+        env:
+          # One job at a time on a hosted runner (16 GB). helios-fhir's
+          # all-versions lib and lib-test checks each need most of that, and at
+          # the default job count they overlap and the runner is shut down
+          # ("The runner has received a shutdown signal", no compiler output).
+          # With one job the lowest free memory measured on #3871 was 1.1 GB,
+          # so if this job starts dying that way, memory is the first suspect.
+          CARGO_BUILD_JOBS: ${{ runner.environment == 'github-hosted' && '1' || 'default' }}
         run: |
           cargo clippy --all-targets --all-features -- -D warnings -A clippy::items_after_test_module -A clippy::large_enum_variant -A clippy::question_mark -A clippy::collapsible_match -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::doc-overindented-list-items -A clippy::doc-lazy-continuation
 
@@ -666,7 +698,7 @@ jobs:
 
       # See the note in `test-rust`.
       - name: Cap target dir size
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
   lint-backends:
@@ -680,7 +712,10 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner, so it does not wait for a
+    # self-hosted one behind the test jobs. Measured on #3871: this job stays
+    # well inside the hosted runner's 16 GB at the default job count.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
       # test jobs' parallel compiles and links from exhausting memory. Clippy
@@ -697,10 +732,19 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Set up Rust
         uses: ./.github/actions/rust-lint-setup
+
+      # A hosted runner's toolchain has no clippy, and may lack lld, which
+      # rust-lint-setup's linker config names.
+      - name: Prepare the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          rustup component add clippy
+          command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
 
       # The `lint-clippy` run uses `--all-features`, and every workflow that
       # builds `hfs` on a PR enables most backends at once, so an item gated on
@@ -721,7 +765,7 @@ jobs:
 
       # See the note in `test-rust`.
       - name: Cap target dir size
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
   lint-fhir-versions:
@@ -735,7 +779,10 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner, so it does not wait for a
+    # self-hosted one behind the test jobs. Measured on #3871: this job stays
+    # well inside the hosted runner's 16 GB at the default job count.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
       # test jobs' parallel compiles and links from exhausting memory. Clippy
@@ -752,10 +799,19 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Set up Rust
         uses: ./.github/actions/rust-lint-setup
+
+      # A hosted runner's toolchain has no clippy, and may lack lld, which
+      # rust-lint-setup's linker config names.
+      - name: Prepare the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          rustup component add clippy
+          command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
 
       # FHIR version features are the other axis a default build never
       # exercises. `helios-audit`'s R5/R6 features deliberately enable
@@ -803,7 +859,7 @@ jobs:
 
       # See the note in `test-rust`.
       - name: Cap target dir size
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
   lint-pysof:
@@ -817,7 +873,9 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner: ruff and mypy build no
+    # Rust, so a self-hosted runner's warm target directory is no use to them.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -828,12 +886,17 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       # `uv run` would install pysof itself into the venv, which is a maturin
       # build of the Rust extension (once 12 minutes in this job). ruff and
       # mypy need only the dev tools: mypy reads `_pysof.pyi`, not the
       # compiled module. So sync without the project and run with --no-sync.
+      - name: Install uv on the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: pipx install uv
+
       - name: Install pysof dev tools
         working-directory: crates/pysof
         run: uv sync --frozen --no-install-project
@@ -1191,7 +1254,11 @@ jobs:
     # Linux always. The HL7 FHIRPath validator
     # (HeliosSoftware/Hl7.Fhir.FhirPath.Validator) ships no macOS build, and
     # the FHIRPath crate's own tests run on Windows in windows-nightly.yml.
-    runs-on: [self-hosted, Linux]
+    # On a GitHub-hosted runner, so it does not take a self-hosted one from the
+    # test jobs. The validator and the test cases are downloaded on every run
+    # and the terminology server is a public address, so nothing here needs
+    # the self-hosted network or a warm target directory.
+    runs-on: ubuntu-latest
     # No `needs: [test-rust]`, for the reason given on `test-python`: it builds
     # `fhirpath-server` itself.
     # This job had no ceiling at all, so a hang held a scarce self-hosted
@@ -1764,7 +1831,7 @@ jobs:
       # NEXT run died in "Set up job", before any step could run. Must come
       # after the cleanup above so a sweep can never race the running server.
       - name: Cap target dir size
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
   # Release-only conformance gate: run the HTS suites as reusable

@@ -58,6 +58,7 @@ fn bundle(observations: usize) -> Vec<BundleEntry> {
             if_none_exist: None,
             full_url,
             criteria: None,
+            update_only: false,
         };
     let mut entries = vec![entry(
         BundleMethod::Post,

@@ -209,6 +209,7 @@ fn to_bundle_entry(mut entry: Value, identities: Identities) -> BundleEntry {
         if_none_exist: None,
         criteria: None,
         full_url,
+        update_only: false,
     }
 }
 

@@ -221,6 +221,51 @@ fn reject_reserved_tenant(id: &str, source: TenantSource) -> Result<(), RestErro
     })
 }
 
+/// First path segments of the conformance reads the web UI makes on the
+/// loopback address with the outbound service token.
+const UI_CONFORMANCE_SELF_CALL_SEGMENTS: [&str; 3] =
+    ["metadata", "SearchParameter", "CompartmentDefinition"];
+
+/// Whether the request is one of the web UI's conformance self-calls: a `GET`
+/// of `/metadata`, `/SearchParameter` or `/CompartmentDefinition` whose bearer
+/// is the configured `HFS_OUTBOUND_BEARER_TOKEN`.
+///
+/// The token is the operator's own setting and the auth layer has already
+/// validated it, so nothing the caller can choose is trusted here.
+fn is_ui_conformance_self_call(parts: &Parts, auth_config: &helios_auth::AuthConfig) -> bool {
+    let Some(outbound_token) = auth_config
+        .outbound_bearer_token
+        .as_deref()
+        .filter(|token| !token.trim().is_empty())
+    else {
+        return false;
+    };
+    if parts.method != axum::http::Method::GET {
+        return false;
+    }
+    let first_segment = parts
+        .uri
+        .path()
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if !UI_CONFORMANCE_SELF_CALL_SEGMENTS.contains(&first_segment) {
+        return false;
+    }
+    parts
+        .headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|presented| constant_time_eq(presented.as_bytes(), outbound_token.as_bytes()))
+}
+
+/// Compares two byte strings without stopping at the first difference.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 impl TenantExtractor {
     /// Resolves the tenant for a request from JWT claim / header / URL / default,
     /// applying strict-validation consistency checks. Provisioned-tenant
@@ -313,6 +358,23 @@ impl TenantExtractor {
             if !resolved.tenant_id_str().is_empty()
                 && resolved.tenant_id_str() != config.default_tenant
             {
+                return Err(RestError::Forbidden {
+                    message: "Authenticated token is missing the required tenant claim".to_string(),
+                });
+            }
+            // With `HFS_AUTH_REQUIRE_TENANT_CLAIM` on, a claimless token is not
+            // bound to the default tenant (#3560). The provider only lets a
+            // system-only token through without the claim, for the routes that
+            // resolve no tenant. The web UI's conformance self-call is the one
+            // claimless request still served here.
+            let auth_config = state.auth_config();
+            if auth_config.require_tenant_claim && !is_ui_conformance_self_call(parts, auth_config)
+            {
+                tracing::debug!(
+                    sub = %principal.subject(),
+                    iss = %principal.issuer(),
+                    "Authenticated token carries no tenant claim; refused on a tenant-scoped route"
+                );
                 return Err(RestError::Forbidden {
                     message: "Authenticated token is missing the required tenant claim".to_string(),
                 });
@@ -633,6 +695,206 @@ mod tests {
                 .await
                 .expect_err("empty default tenant should fail closed");
             assert_eq!(status(&err), StatusCode::BAD_REQUEST);
+        }
+
+        // ── `HFS_AUTH_REQUIRE_TENANT_CLAIM` on tenant-scoped routes (#3560) ──
+
+        const OUTBOUND_TOKEN: &str = "outbound-service-token";
+        const MISSING_CLAIM: &str = "Authenticated token is missing the required tenant claim";
+
+        /// As [`make_state`] (non-strict, default tenant `test-tenant`), with
+        /// the tenant claim required and the given outbound service token.
+        fn make_requiring_state(outbound_token: Option<&str>) -> AppState<SqliteBackend> {
+            let backend = Arc::new(SqliteBackend::in_memory().expect("in-memory sqlite backend"));
+            let config = ServerConfig {
+                multitenancy: MultitenancyConfig {
+                    routing_mode: TenantRoutingMode::HeaderOnly,
+                    ..Default::default()
+                },
+                default_tenant: "test-tenant".to_string(),
+                ..ServerConfig::for_testing()
+            };
+            let auth_config = helios_auth::AuthConfig {
+                require_tenant_claim: true,
+                outbound_bearer_token: outbound_token.map(str::to_string),
+                ..Default::default()
+            };
+            AppState::with_auth(backend, config, auth_config, None)
+        }
+
+        /// Request `Parts` for `method uri` from a claimless principal,
+        /// optionally carrying a bearer.
+        fn make_claimless_parts(
+            method: axum::http::Method,
+            uri: &str,
+            bearer: Option<&str>,
+        ) -> Parts {
+            let mut builder = Request::builder().method(method).uri(uri);
+            if let Some(token) = bearer {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            let mut parts = builder.body(()).unwrap().into_parts().0;
+            parts.extensions.insert(make_principal(None));
+            parts
+        }
+
+        #[tokio::test]
+        async fn required_claim_refuses_a_claimless_token_instead_of_the_default_tenant() {
+            let state = make_requiring_state(None);
+            let mut parts = make_parts(None, Some(make_principal(None)));
+
+            let err = TenantExtractor::from_request_parts(&mut parts, &state)
+                .await
+                .expect_err("a claimless token must not be bound to the default tenant");
+            assert_eq!(
+                err.client_response(),
+                (
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    MISSING_CLAIM.to_string()
+                )
+            );
+        }
+
+        #[tokio::test]
+        async fn required_claim_refuses_a_claimless_token_naming_any_tenant() {
+            // Naming the default tenant does not bind the token to it, and a
+            // non-default tenant keeps the refusal it has with the setting off.
+            for tenant in ["test-tenant", "other-tenant"] {
+                let state = make_requiring_state(None);
+                let mut parts = make_parts(Some(tenant), Some(make_principal(None)));
+
+                let err = TenantExtractor::from_request_parts(&mut parts, &state)
+                    .await
+                    .expect_err("a claimless token must be refused");
+                assert_eq!(
+                    err.client_response(),
+                    (
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        MISSING_CLAIM.to_string()
+                    ),
+                    "X-Tenant-ID: {tenant}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn required_claim_leaves_a_token_with_the_claim_alone() {
+            let state = make_requiring_state(None);
+            let mut parts = make_parts(None, Some(make_principal(Some("acme"))));
+
+            let extractor = TenantExtractor::from_request_parts(&mut parts, &state)
+                .await
+                .expect("a token with the claim resolves to its tenant");
+            assert_eq!(extractor.tenant_id(), "acme");
+            assert_eq!(extractor.source(), TenantSource::JwtClaim);
+        }
+
+        #[tokio::test]
+        async fn required_claim_still_serves_the_ui_conformance_self_call() {
+            for uri in [
+                "/metadata",
+                "/SearchParameter?_count=10000",
+                "/SearchParameter?_count=1000&_offset=1000",
+                "/CompartmentDefinition?_count=10000",
+            ] {
+                let state = make_requiring_state(Some(OUTBOUND_TOKEN));
+                let mut parts =
+                    make_claimless_parts(axum::http::Method::GET, uri, Some(OUTBOUND_TOKEN));
+
+                let extractor = TenantExtractor::from_request_parts(&mut parts, &state)
+                    .await
+                    .unwrap_or_else(|e| panic!("{uri} should be served: {e:?}"));
+                assert_eq!(extractor.tenant_id(), "test-tenant", "{uri}");
+                assert_eq!(extractor.source(), TenantSource::Default, "{uri}");
+            }
+        }
+
+        #[tokio::test]
+        async fn required_claim_exempts_nothing_but_the_ui_conformance_self_call() {
+            use axum::http::Method;
+
+            // (configured outbound token, method, uri, presented bearer)
+            let cases = [
+                // The service token outside the conformance reads.
+                (
+                    Some(OUTBOUND_TOKEN),
+                    Method::GET,
+                    "/Patient",
+                    Some(OUTBOUND_TOKEN),
+                ),
+                (
+                    Some(OUTBOUND_TOKEN),
+                    Method::GET,
+                    "/SearchParameters",
+                    Some(OUTBOUND_TOKEN),
+                ),
+                (
+                    Some(OUTBOUND_TOKEN),
+                    Method::POST,
+                    "/SearchParameter",
+                    Some(OUTBOUND_TOKEN),
+                ),
+                (
+                    Some(OUTBOUND_TOKEN),
+                    Method::DELETE,
+                    "/SearchParameter/abc",
+                    Some(OUTBOUND_TOKEN),
+                ),
+                // Another token, or none, on a conformance read.
+                (
+                    Some(OUTBOUND_TOKEN),
+                    Method::GET,
+                    "/SearchParameter",
+                    Some("outbound-service-tokem"),
+                ),
+                (
+                    Some(OUTBOUND_TOKEN),
+                    Method::GET,
+                    "/SearchParameter",
+                    Some("outbound-service-token-and-more"),
+                ),
+                (Some(OUTBOUND_TOKEN), Method::GET, "/SearchParameter", None),
+                // No service token configured: an empty bearer matches nothing.
+                (None, Method::GET, "/SearchParameter", Some(OUTBOUND_TOKEN)),
+                (Some(" "), Method::GET, "/SearchParameter", Some(" ")),
+            ];
+            for (configured, method, uri, presented) in cases {
+                let state = make_requiring_state(configured);
+                let mut parts = make_claimless_parts(method.clone(), uri, presented);
+
+                let err = TenantExtractor::from_request_parts(&mut parts, &state)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("{method} {uri} with bearer {presented:?} must be refused")
+                    });
+                assert_eq!(status(&err), StatusCode::FORBIDDEN, "{method} {uri}");
+            }
+        }
+
+        #[tokio::test]
+        async fn without_the_setting_the_service_token_changes_nothing() {
+            // Setting off: a claimless token is served from the default tenant
+            // on any route, whatever the outbound token is.
+            let backend = Arc::new(SqliteBackend::in_memory().expect("in-memory sqlite backend"));
+            let config = ServerConfig {
+                default_tenant: "test-tenant".to_string(),
+                ..ServerConfig::for_testing()
+            };
+            let auth_config = helios_auth::AuthConfig {
+                outbound_bearer_token: Some(OUTBOUND_TOKEN.to_string()),
+                ..Default::default()
+            };
+            let state = AppState::with_auth(backend, config, auth_config, None);
+            let mut parts = make_claimless_parts(axum::http::Method::GET, "/Patient", None);
+
+            let extractor = TenantExtractor::from_request_parts(&mut parts, &state)
+                .await
+                .expect("the default-tenant fallback stays with the setting off");
+            assert_eq!(extractor.tenant_id(), "test-tenant");
+            assert_eq!(extractor.source(), TenantSource::Default);
         }
 
         #[tokio::test]
