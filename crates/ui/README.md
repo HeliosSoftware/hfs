@@ -99,6 +99,12 @@ Pages and htmx fragments are served with `Cache-Control: no-store` unless the
 handler sets its own policy, so the browser never redisplays one from its cache
 (for example on Back after sign-out) without asking the server.
 
+Every response of the UI router, assets included, carries
+`X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin` unless the
+handler sets its own value. The browser sends the full `Referer` to `/ui`
+itself, which the version and tenant switchers read to return to the submitting
+page, and none to another origin.
+
 To update htmx, replace `assets/htmx.min.js` with the new pinned release and
 note the version bump in the commit.
 
@@ -1074,6 +1080,17 @@ falls through to the normal REST surface.
   the loopback address — storage is the source of truth, seeded per provisioned
   tenant. `ConformanceSource` is the seam; `StaticConformanceSource` stands in
   for it in tests.
+- **The two registries are cached per tenant and FHIR version, and only for
+  the tenant the answer was produced for** (#2801). The FHIR API answers a
+  self-call for the tenant in the token's claim and ignores a differing
+  `X-Tenant-ID` unless `HFS_TENANT_STRICT_VALIDATION` is on. So a read is
+  cached under the selected tenant only when that tenant is the one the
+  session's verified token is bound to and the request sent no
+  `Authorization` header of its own (the self-call would forward it). Any
+  other read is fetched for that request and not kept, and its `?refresh=1`
+  drops nothing. With authentication off every read is cached. Handlers pass
+  `RequestTenant::catalog()` to `SpCatalog` and `CompartmentCatalog`,
+  never the bare tenant id.
 - **Dashboard counts and the chart** come from the storage backend through
   `helios_observability::dashboard`, a provider the server registers at startup.
   That keeps this crate free of any persistence dependency for the read path;
@@ -1117,7 +1134,10 @@ falls through to the normal REST surface.
   still applies it
   without JavaScript. With no settings
   store configured, there
-  is nothing to render and every rail opens on its page default instead. The
+  is nothing to render and every rail opens on its page default instead. A
+  page opened by a request from another site shows the selection its URL names
+  and records nothing, neither the rail's `last`/`recent` nor the Home chart
+  selection (#3663). The
   async export workspaces' job lists live there too —
   `byTenant.<tenant>.bulkExport.jobs` and `byTenant.<tenant>.sqlExport.jobs` —
   one member per job, keyed by a locally-generated id, written with the same
