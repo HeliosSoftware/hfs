@@ -174,7 +174,8 @@ an `Origin` that names neither the request's `Host` nor `HFS_BASE_URL`), is
 answered `401` on every method, reads included, and audited as a cross-origin
 refusal (#3182). Under `/ui` such a read is answered `403` unless it is a
 navigation (`Sec-Fetch-Mode: navigate`), so a link from another site to a UI
-page still opens it.
+page still opens it. The page shows the selection the link names and does not
+record it in the user's settings (#3663).
 
 Off unless `HFS_UI_LOGIN_CLIENT_ID` is set (auth must be enabled). With
 authentication enabled and no client id, the UI still renders but every
