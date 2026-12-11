@@ -95,6 +95,13 @@ pub struct PostgresTransaction {
     index_layout: super::schema::IndexLayout,
     /// The FHIR version writes in this transaction are stamped with.
     fhir_version: FhirVersion,
+    /// Resource types whose resources were updated in this transaction while
+    /// indexing is deferred, each with the earliest `last_updated` among them.
+    /// Written to `search_index_dirty` as one row per type at commit, not one
+    /// per updated resource. A rollback to a savepoint leaves an entry in
+    /// place: a marker for a type that ends up unchanged is cleared by the
+    /// same rebuild and costs one row.
+    deferred_dirty: HashMap<String, DateTime<Utc>>,
     /// Creates whose rows have been built but not yet sent.
     ///
     /// See [`PostgresTransaction::flush`] for why they are held back.
@@ -532,6 +539,7 @@ impl PostgresTransaction {
                 .fhir_version
                 .unwrap_or(backend.config().fhir_version),
             index_layout: backend.index_layout(),
+            deferred_dirty: HashMap::new(),
             pending: Vec::new(),
             pending_index_rows: 0,
             creates_seen: 0,
@@ -551,6 +559,22 @@ impl PostgresTransaction {
         self.client
             .as_ref()
             .ok_or_else(|| StorageError::Transaction(TransactionError::InvalidTransaction))
+    }
+
+    /// Writes the `search_index_dirty` rows of the updates this transaction
+    /// made with indexing deferred: one per resource type, carrying the
+    /// earliest `last_updated`, in the same transaction as the updates.
+    async fn flush_deferred_dirty(&mut self) -> StorageResult<()> {
+        if self.deferred_dirty.is_empty() {
+            return Ok(());
+        }
+        let dirty = std::mem::take(&mut self.deferred_dirty);
+        let client = self.client()?;
+        let tenant_id = self.tenant.tenant_id().as_str();
+        for (resource_type, earliest) in &dirty {
+            mark_search_index_dirty_pg(client, tenant_id, resource_type, Some(*earliest)).await?;
+        }
+        Ok(())
     }
 
     /// The transaction's client, for sibling modules that batch their own
@@ -638,7 +662,7 @@ impl PostgresTransaction {
 
     /// Index a resource for search within the transaction.
     async fn index_resource(
-        &self,
+        &mut self,
         tenant_id: &str,
         resource_type: &str,
         resource_id: &str,
@@ -671,8 +695,13 @@ impl PostgresTransaction {
                 .await
                 .map_err(|e| internal_error(format!("Failed to clear FTS index: {e}")))?;
             }
-            mark_search_index_dirty_pg(client, tenant_id, resource_type, Some(last_updated))
-                .await?;
+            // One ledger row per type at commit, not one per resource: a
+            // bulk batch of updates would otherwise add a statement and a
+            // row for each of them.
+            self.deferred_dirty
+                .entry(resource_type.to_string())
+                .and_modify(|earliest| *earliest = (*earliest).min(last_updated))
+                .or_insert(last_updated);
             return Ok(());
         }
 
@@ -1613,6 +1642,7 @@ impl Transaction for PostgresTransaction {
         // Anything still buffered is part of this commit. A failure here leaves
         // `active` set, so `Drop` still rolls the transaction back.
         self.flush().await?;
+        self.flush_deferred_dirty().await?;
 
         if let Some(client) = self.client.as_ref() {
             client.batch_execute("COMMIT").await.map_err(|e| {

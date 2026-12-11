@@ -5816,6 +5816,161 @@ mod total_order_acceptance {
         );
     }
 
+    /// A transaction that updates resources with indexing deferred (the
+    /// bulk-submit batch) records them in `search_index_dirty` as one row per
+    /// resource type, carrying the earliest update time, not one row per
+    /// updated resource.
+    #[tokio::test]
+    async fn pg_deferred_updates_write_one_ledger_row_per_type_per_transaction() {
+        use helios_fhir::FhirVersion;
+        use helios_persistence::core::transaction::{
+            Transaction, TransactionOptions, TransactionProvider,
+        };
+
+        let pg = MatrixPg::start().await;
+        let (admin, _admin_connection) = pg.admin().await;
+        let backend = PostgresBackend::new(PostgresConfig {
+            host: pg.host.clone(),
+            port: pg.port,
+            dbname: "postgres".into(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            max_connections: 5,
+            data_dir: Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")),
+            ..Default::default()
+        })
+        .await
+        .expect("create pg backend");
+        backend.init_schema().await.expect("init schema");
+        let name = format!("pg-deferred-{}", uuid::Uuid::new_v4());
+        let tenant = TenantContext::new(TenantId::new(&name), TenantPermissions::full_access());
+        let observation = |i: usize, status: &str| {
+            json!({
+                "resourceType": "Observation",
+                "id": format!("o{i}"),
+                "status": status,
+                "code": {"coding": [{"system": "http://loinc.org", "code": "8462-4"}]}
+            })
+        };
+        let patient = |i: usize, gender: &str| json!({"resourceType": "Patient", "id": format!("p{i}"), "gender": gender});
+        for i in 0..30 {
+            backend
+                .create(
+                    &tenant,
+                    "Observation",
+                    observation(i, "preliminary"),
+                    FhirVersion::R4,
+                )
+                .await
+                .expect("seed observation");
+        }
+        for i in 0..5 {
+            backend
+                .create(&tenant, "Patient", patient(i, "female"), FhirVersion::R4)
+                .await
+                .expect("seed patient");
+        }
+        let ledger = || {
+            let admin = &admin;
+            let name = name.clone();
+            async move {
+                admin
+                    .query(
+                        "SELECT resource_type, COUNT(*), \
+                                bool_and(min_affected_at IS NOT NULL AND min_affected_at <= ( \
+                                    SELECT min(r.last_updated) FROM resources r \
+                                    WHERE r.tenant_id = d.tenant_id \
+                                      AND r.resource_type = d.resource_type)) \
+                         FROM search_index_dirty d WHERE tenant_id = $1 GROUP BY 1 ORDER BY 1",
+                        &[&name],
+                    )
+                    .await
+                    .expect("read ledger")
+                    .into_iter()
+                    .map(|row| {
+                        (
+                            row.get::<_, String>(0),
+                            row.get::<_, i64>(1),
+                            row.get::<_, bool>(2),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert!(ledger().await.is_empty(), "indexed writes leave no row");
+
+        // One transaction with indexing deferred updates all 35 resources.
+        let mut tx = backend
+            .begin_transaction(
+                &tenant,
+                TransactionOptions::new().defer_search_indexing(true),
+            )
+            .await
+            .expect("begin deferred tx");
+        for i in 0..30 {
+            let current = backend
+                .read(&tenant, "Observation", &format!("o{i}"))
+                .await
+                .expect("read observation")
+                .expect("observation exists");
+            tx.update(&current, observation(i, "final"))
+                .await
+                .expect("deferred update");
+        }
+        for i in 0..5 {
+            let current = backend
+                .read(&tenant, "Patient", &format!("p{i}"))
+                .await
+                .expect("read patient")
+                .expect("patient exists");
+            tx.update(&current, patient(i, "male"))
+                .await
+                .expect("deferred update");
+        }
+        Box::new(tx).commit().await.expect("commit deferred tx");
+        assert_eq!(
+            ledger().await,
+            vec![
+                ("Observation".to_string(), 1, true),
+                ("Patient".to_string(), 1, true)
+            ],
+            "35 deferred updates must leave one row per resource type, no later than the \
+             earliest update"
+        );
+        let stale_index_rows: i64 = admin
+            .query_one(
+                "SELECT COUNT(*) FROM search_index WHERE tenant_id = $1",
+                &[&name],
+            )
+            .await
+            .expect("count index rows")
+            .get(0);
+        assert_eq!(
+            stale_index_rows, 0,
+            "a deferred update removes the resource's stale index rows"
+        );
+
+        // A transaction that is rolled back records nothing.
+        let mut tx = backend
+            .begin_transaction(
+                &tenant,
+                TransactionOptions::new().defer_search_indexing(true),
+            )
+            .await
+            .expect("begin deferred tx");
+        let current = backend
+            .read(&tenant, "Patient", "p0")
+            .await
+            .expect("read patient")
+            .expect("patient exists");
+        tx.update(&current, patient(0, "other"))
+            .await
+            .expect("deferred update");
+        Box::new(tx).rollback().await.expect("rollback");
+        assert_eq!(ledger().await.len(), 2);
+        assert!(ledger().await.iter().all(|(_, rows, _)| *rows == 1));
+    }
+
     /// A search-offloaded write skips the local index and says so in
     /// `search_index_dirty`. That record stays one row per tenant and resource
     /// type however many resources are written, and a clean tenant-wide
