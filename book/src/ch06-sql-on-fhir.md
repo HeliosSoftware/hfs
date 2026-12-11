@@ -98,8 +98,12 @@ What `resolve()` can dereference:
 
 - **Bundle-level references** — `Type/id` (e.g. `Patient/pat-1`) matched against
   any resource in the input bundle, regardless of its type.
-- **Absolute URLs** — the trailing `Type/id` of a URL such as
-  `http://example.org/fhir/Patient/pat-1`.
+- **Absolute references** — a URL or URN (such as
+  `https://example.org/fhir/Patient/pat-1` or `urn:uuid:…`) that equals the
+  `fullUrl` of a bundle entry resolves to that entry. When HFS runs a view over
+  its own storage, a URL under the server's base URL (`<base>/Patient/pat-1`,
+  with the tenant segment when the tenant is in the URL) resolves as
+  `Patient/pat-1`.
 - **Contained resources** — `#fragment` (and bare-id) references resolved against
   the `contained` array of the resource being processed.
 
@@ -112,6 +116,16 @@ Behavior and limits:
   URL, or a canonical URL such as `http://loinc.org/vs/abc`) does not resolve:
   `resolve()` returns empty. Its last path segment is not matched against
   resource ids.
+- An absolute reference that matches no entry's `fullUrl` and is not under the
+  server's own base URL names a resource on another server: `resolve()`
+  returns only the data-free typed stub, never a resource of the input with the
+  same `Type/id`
+  ([#3214](https://github.com/HeliosSoftware/hfs/issues/3214)). `sof-cli`,
+  `sof-server`, `pysof` and inline `resource` runs on HFS have no base URL, so
+  for them only `fullUrl` matches apply. Views that relied on
+  `http://other.example/fhir/Patient/1` resolving to a local `Patient/1` now
+  see null columns; use relative references, entry `fullUrl`s, or remote
+  resolution below.
 - In **streaming NDJSON mode** (`sof-cli` on large `.ndjson` inputs), the scope
   is limited to the current chunk; a reference that points at a resource in a
   different chunk will not resolve. Use a single Bundle for full cross-resource
@@ -123,7 +137,8 @@ By default `resolve()` only searches resources present in the input. You can
 optionally let it fetch references that point at **explicitly trusted** FHIR
 servers, so a reference like `https://fhir.example.org/r4/Patient/pat-1` is
 retrieved over the network and folded into the resolution pool before rows are
-generated.
+generated. A fetched resource is matched by the URL it was fetched from, so a
+resource in the input with the same `Type/id` does not stand in for it.
 
 This is **off by default** and gated by a strict allowlist. Enable it with the
 `SOF_RESOLVE_*` environment variables (or the `sof-cli` flags):

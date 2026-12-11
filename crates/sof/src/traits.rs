@@ -312,6 +312,13 @@ pub trait BundleTrait {
 
     /// Returns references to all resources contained in this bundle's entries
     fn entries(&self) -> Vec<&Self::Resource>;
+
+    /// The `fullUrl` of each entry [`Self::entries`] returns, in the same
+    /// order. `resolve()` treats an absolute reference equal to an entry's
+    /// `fullUrl` as a reference to that entry's resource.
+    fn entry_full_urls(&self) -> Vec<Option<String>> {
+        self.entries().iter().map(|_| None).collect()
+    }
 }
 
 /// Trait for abstracting Resource across FHIR versions.
@@ -524,6 +531,19 @@ mod r4_impl {
                 .map(|entries| entries.iter().filter_map(|e| e.resource.as_ref()).collect())
                 .unwrap_or_default()
         }
+
+        fn entry_full_urls(&self) -> Vec<Option<std::string::String>> {
+            self.entry
+                .as_ref()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|e| e.resource.is_some())
+                        .map(|e| e.full_url.as_ref().and_then(|url| url.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
     }
 
     impl ResourceTrait for Resource {
@@ -707,6 +727,19 @@ mod r4b_impl {
             self.entry
                 .as_ref()
                 .map(|entries| entries.iter().filter_map(|e| e.resource.as_ref()).collect())
+                .unwrap_or_default()
+        }
+
+        fn entry_full_urls(&self) -> Vec<Option<std::string::String>> {
+            self.entry
+                .as_ref()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|e| e.resource.is_some())
+                        .map(|e| e.full_url.as_ref().and_then(|url| url.value.clone()))
+                        .collect()
+                })
                 .unwrap_or_default()
         }
     }
@@ -903,6 +936,19 @@ mod r5_impl {
                 })
                 .unwrap_or_default()
         }
+
+        fn entry_full_urls(&self) -> Vec<Option<std::string::String>> {
+            self.entry
+                .as_ref()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|e| e.resource.is_some())
+                        .map(|e| e.full_url.as_ref().and_then(|url| url.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
     }
 
     impl ResourceTrait for Resource {
@@ -1093,6 +1139,19 @@ mod r6_impl {
                     entries
                         .iter()
                         .filter_map(|e| e.resource.as_deref()) // Note: R6 uses Box<Resource>
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        fn entry_full_urls(&self) -> Vec<Option<std::string::String>> {
+            self.entry
+                .as_ref()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|e| e.resource.is_some())
+                        .map(|e| e.full_url.as_ref().and_then(|url| url.value.clone()))
                         .collect()
                 })
                 .unwrap_or_default()

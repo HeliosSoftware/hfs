@@ -56,6 +56,14 @@ limits, read the
 
 Parameter precedence is request body, then query params, then Accept header.
 
+## `resolve()` in views
+
+The pool is the input bundle (or the NDJSON chunk / scanned batch) plus external resources (`ExternalResource`: remote prefetch, storage prefetch), held by `ResolutionScope` in `crates/sof/src/lib.rs` and installed on each context. Absolute references (#3214):
+
+- An absolute URL or `urn:` resolves to the bundle entry whose `fullUrl` equals it (`BundleTrait::entry_full_urls`), or to the remote resource fetched from that exact URL (`ExternalResource::full_url`); its trailing `Type/id` never matches a local resource.
+- `<base>/Type/id` reads as `Type/id` only when the run knows the server's base URL: `PreparedViewDefinition::with_local_base_url`. HFS passes it for storage runs through `ViewFilters::local_base_url` (`AppState::public_base_url_for_request`, tenant segment included); the in-process runner also storage-prefetches such references (`collect_missing_references_under`). `sof-cli`, `sof-server`, `pysof` and HFS inline `resource` runs have no base, so only `fullUrl` matches apply there.
+- `resolves_in_bundle` (remote prefetch skip) follows the same rule, so a local same-`Type/id` resource no longer stops a trusted remote fetch.
+
 ## Structural Validation (Lint) — the Single Source of Truth (#821)
 
 `helios_sof::lint::lint_view_definition` is the one engine that answers "is
