@@ -116,6 +116,11 @@ struct RestPatchValidator<'a> {
     /// so the bundle answers with it rather than with the `422` a rejected
     /// candidate is given.
     authority_refusal: std::sync::Mutex<Option<RestError>>,
+    /// The references the bundle's patch documents can introduce, looked up
+    /// before the transaction opened (#3609). `None` with
+    /// `HFS_REFERENCE_POLICY` off, and outside a transaction, where the
+    /// caller checks the candidate itself.
+    references: Option<&'a crate::reference_integrity::IntroducedReferences>,
 }
 
 impl RestPatchValidator<'_> {
@@ -173,7 +178,12 @@ impl PatchCandidateValidator for RestPatchValidator<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refusal);
             return Err(outcome);
         }
-        Ok(())
+        match self.references {
+            Some(references) => references
+                .check(resource_type, candidate)
+                .map_err(|error| error.client_outcome().1),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1037,6 +1047,13 @@ where
         }
     }
 
+    // #3609: referential integrity. Runs on the cleaned documents with their
+    // conditional references already resolved, and before anything executes,
+    // so one broken reference stores nothing.
+    let introduced_references =
+        check_transaction_references(state, &tenant, fhir_version, principal, &indexed_entries)
+            .await?;
+
     // Sort by processing order: DELETE -> POST -> PUT/PATCH -> GET
     indexed_entries.sort_by_key(|(_, entry, _)| method_processing_order(&entry.method));
 
@@ -1066,6 +1083,7 @@ where
         default_fhir_version: state.config().default_fhir_version,
         authority: &patch_authority,
         authority_refusal: std::sync::Mutex::new(None),
+        references: introduced_references.as_ref(),
     };
     let result = state
         .storage()
@@ -1799,6 +1817,20 @@ where
                 None,
             );
 
+            // #3609: referential integrity, per entry in batch semantics.
+            if let Err(e) = crate::reference_integrity::check_write(
+                state,
+                tenant,
+                principal,
+                &resource_type,
+                None,
+                &resource,
+            )
+            .await
+            {
+                return entry_failure(e);
+            }
+
             // Conditional create. The criteria are passed verbatim, as the
             // resource endpoint passes its `If-None-Exist` header and as the
             // transaction executors pass the same field: it is a form-urlencoded
@@ -1962,6 +1994,20 @@ where
                     None,
                 );
 
+                // #3609: referential integrity, per entry in batch semantics.
+                if let Err(e) = crate::reference_integrity::check_write(
+                    state,
+                    tenant,
+                    principal,
+                    &resource_type,
+                    resource.get("id").and_then(Value::as_str),
+                    &resource,
+                )
+                .await
+                {
+                    return entry_failure(e);
+                }
+
                 return match state
                     .storage()
                     .conditional_update(
@@ -2090,6 +2136,20 @@ where
                 &mut resource,
             )
             .await;
+
+            // #3609: referential integrity, per entry in batch semantics.
+            if let Err(e) = crate::reference_integrity::check_write(
+                state,
+                tenant,
+                principal,
+                &resource_type,
+                Some(&id),
+                &resource,
+            )
+            .await
+            {
+                return entry_failure(e);
+            }
 
             // With a held `ifMatch` the write is a compare-and-swap against the
             // row the precondition was evaluated on, as `handlers::update`
@@ -2320,7 +2380,7 @@ async fn process_batch_patch<S>(
     audit_target: &mut Option<AuditTarget>,
 ) -> BundleEntryResult
 where
-    S: ResourceStorage + ConditionalStorage + Send + Sync,
+    S: ResourceStorage + SearchProvider + ConditionalStorage + Send + Sync,
 {
     if let Err(error) = admit_bundle_mutation(
         &BundleMethod::Patch,
@@ -2426,6 +2486,7 @@ where
         default_fhir_version: state.config().default_fhir_version,
         authority: &judged_above,
         authority_refusal: std::sync::Mutex::new(None),
+        references: None,
     };
     let mut candidate = candidate;
     validator.prepare_patch_candidate(
@@ -2444,6 +2505,19 @@ where
         .await
     {
         return BundleEntryResult::error(422, outcome);
+    }
+    // #3609: the references this patch introduces resolve in this tenant.
+    if let Err(error) = crate::reference_integrity::check_patch(
+        state,
+        tenant,
+        principal,
+        &patch,
+        resource_type,
+        &candidate,
+    )
+    .await
+    {
+        return entry_failure(error);
     }
     let stored = match state
         .storage()
@@ -4181,6 +4255,101 @@ where
         }
     }
     Ok(())
+}
+
+/// Holds a transaction's write entries to `HFS_REFERENCE_POLICY` (#3609).
+///
+/// POST and PUT entries are checked whole, here. A PATCH entry's result only
+/// exists inside the storage transaction, where nothing can be looked up, so
+/// what its patch document can introduce is resolved here and returned for
+/// [`RestPatchValidator`] to judge the patched candidate with.
+async fn check_transaction_references<S>(
+    state: &AppState<S>,
+    tenant: &TenantExtractor,
+    fhir_version: FhirVersion,
+    principal: Option<&Principal>,
+    indexed_entries: &[(usize, BundleEntry, Option<String>)],
+) -> RestResult<Option<crate::reference_integrity::IntroducedReferences>>
+where
+    S: ResourceStorage + SearchProvider + Send + Sync,
+{
+    use crate::reference_integrity::{BundleScope, ReferenceGuard, Write};
+
+    let Some(guard) = ReferenceGuard::for_request(state, tenant, principal) else {
+        return Ok(None);
+    };
+
+    // What the bundle itself settles: the entries a reference may name, and
+    // the resources it removes. Built twice, since the PATCH entries' share
+    // outlives this function.
+    let scope = || {
+        let mut scope = BundleScope::default();
+        for (_, entry, full_url) in indexed_entries {
+            let instance = parse_bundle_request_url(&entry.method, &entry.url)
+                .ok()
+                .filter(|(_, id)| !id.is_empty());
+            match entry.method {
+                BundleMethod::Post | BundleMethod::Put => {
+                    if let Some(full_url) = full_url {
+                        scope.writes_full_url(full_url);
+                    }
+                    if let (BundleMethod::Put, Some((resource_type, id))) =
+                        (&entry.method, &instance)
+                    {
+                        scope.writes(resource_type, id);
+                    }
+                }
+                BundleMethod::Delete => {
+                    if let Some((resource_type, id)) = &instance {
+                        scope.deletes(resource_type, id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        scope
+    };
+
+    let mut targets = Vec::new();
+    let mut patches = Vec::new();
+    for (index, entry, _) in indexed_entries {
+        let Some(resource) = &entry.resource else {
+            continue;
+        };
+        match entry.method {
+            BundleMethod::Post | BundleMethod::Put => {
+                // An entry whose URL does not parse is refused by its own arm.
+                if let Ok(target) = parse_bundle_request_url(&entry.method, &entry.url) {
+                    targets.push((*index, target, resource));
+                }
+            }
+            BundleMethod::Patch => {
+                // Likewise a patch document that does not decode.
+                if let Ok(patch) = decode_bundle_patch_resource(resource, fhir_version) {
+                    patches.push(patch);
+                }
+            }
+            _ => {}
+        }
+    }
+    let writes: Vec<Write<'_>> = targets
+        .iter()
+        .map(|(index, (resource_type, id), resource)| Write {
+            resource_type,
+            id: (!id.is_empty()).then_some(id.as_str()),
+            content: resource,
+            label: Some(format!("Entry {index}")),
+        })
+        .collect();
+    guard.check(&writes, Some(&scope())).await?;
+
+    if patches.is_empty() {
+        return Ok(None);
+    }
+    guard
+        .introduced_by(patches.iter(), Some(scope()))
+        .await
+        .map(Some)
 }
 
 /// Whether a reference literal is a conditional reference (`Type?query`).
@@ -8760,6 +8929,7 @@ mod tests {
             default_fhir_version: FhirVersion::default(),
             authority: &refuse,
             authority_refusal: std::sync::Mutex::new(None),
+            references: None,
         };
         let tenant = helios_persistence::tenant::TenantContext::system();
         let candidate = serde_json::json!({"resourceType": "Subscription", "id": "s1"});
@@ -8803,6 +8973,7 @@ mod tests {
             default_fhir_version: FhirVersion::default(),
             authority: &admit,
             authority_refusal: std::sync::Mutex::new(None),
+            references: None,
         };
         validator
             .validate_patch_candidate(
@@ -8825,6 +8996,7 @@ mod tests {
             default_fhir_version: FhirVersion::default(),
             authority: &refuse,
             authority_refusal: std::sync::Mutex::new(None),
+            references: None,
         };
         validator
             .validate_patch_candidate(

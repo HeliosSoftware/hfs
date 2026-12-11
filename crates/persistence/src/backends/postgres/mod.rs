@@ -102,6 +102,9 @@ pub use backend::{PostgresBackend, PostgresConfig};
 /// deadpool dependency.
 pub use deadpool_postgres::Status as PoolStatus;
 pub use sof_views::StoredViewsReport;
-pub use tls::{PostgresChannelBinding, PostgresSslMode, PostgresTlsSettings};
+pub use tls::{
+    PostgresChannelBinding, PostgresSslMode, PostgresSslNegotiation, PostgresTlsSettings,
+    PostgresTlsVersion,
+};
 
 pub use transaction::PostgresTransaction;

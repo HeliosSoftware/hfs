@@ -483,6 +483,81 @@ fn purge_fts_rows(
     Ok(())
 }
 
+/// Turns the FTS5 `secure-delete` option on for the full-text tables a tenant
+/// purge deletes from, `resource_fts` directly and `search_index_fts` through
+/// the `search_index` triggers, and returns the tables it changed for
+/// [`restore_fts_secure_delete`] (#3666).
+///
+/// Without the option an FTS5 delete only adds a delete marker, and the term
+/// stays in its segment until a merge rewrites that segment. With it, the
+/// delete removes the entries from the segments, and the connection's
+/// `secure_delete` zeroes the bytes that frees.
+///
+/// This covers only the entries the purge itself deletes. A document that an
+/// ordinary update or delete removed before the purge, with the option off,
+/// left its entries in an older segment behind a delete marker; those stay in
+/// live segment pages until FTS5 merges the segment (#3666 stays open for
+/// that). It also makes the purge slower: measured at 10,000 resources, 15 to
+/// 40 times the time without it, all under the write lock.
+///
+/// The option is stored in the table's `_config` shadow table, so it applies
+/// to every connection. Call this inside the purge's transaction: a rollback
+/// then undoes it, and no other writer runs while it is on.
+///
+/// A table that does not exist is skipped (see [`fts_table_exists`]), and so
+/// is one that already has the option on, which then stays on.
+fn enable_fts_secure_delete(conn: &rusqlite::Connection) -> StorageResult<Vec<&'static str>> {
+    use rusqlite::OptionalExtension;
+
+    let mut enabled = Vec::new();
+    for (table, exists) in [
+        ("resource_fts", fts_table_exists(conn)?),
+        ("search_index_fts", search_index_fts_exists(conn)?),
+    ] {
+        if !exists {
+            continue;
+        }
+        let already_on = conn
+            .query_row(
+                &format!("SELECT CAST(v AS INTEGER) FROM {table}_config WHERE k = 'secure-delete'"),
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .or_query_error("purge fts secure-delete probe")?
+            .flatten()
+            .is_some_and(|v| v != 0);
+        if already_on {
+            continue;
+        }
+        conn.execute(
+            &format!("INSERT INTO {table}({table}, rank) VALUES('secure-delete', 1)"),
+            [],
+        )
+        .or_query_error("purge fts secure-delete on")?;
+        enabled.push(table);
+    }
+    Ok(enabled)
+}
+
+/// Turns the FTS5 `secure-delete` option back off for `tables`, so ordinary
+/// deletes and updates keep their cost.
+///
+/// FTS5 holds a transaction's deletes in memory and applies them to the
+/// segments when it flushes, reading the option at that moment. Setting an
+/// option flushes first, so the purge's deletes are applied while the option is
+/// still on. Call this after the last delete and before the commit.
+fn restore_fts_secure_delete(conn: &rusqlite::Connection, tables: &[&str]) -> StorageResult<()> {
+    for table in tables {
+        conn.execute(
+            &format!("INSERT INTO {table}({table}, rank) VALUES('secure-delete', 0)"),
+            [],
+        )
+        .or_query_error("purge fts secure-delete off")?;
+    }
+    Ok(())
+}
+
 /// One page of the ids `search_index` holds entries for, walked by
 /// `resource_key` after `after_key`. Returns the ids and the last key seen.
 fn list_index_ids_by_key(
@@ -1546,6 +1621,7 @@ impl ResourceStorage for SqliteBackend {
                         rusqlite::TransactionBehavior::Immediate,
                     )
                     .or_query_error("purge begin")?;
+                    let fts_secure_delete = enable_fts_secure_delete(&tx)?;
                     // Count current-version rows first so we can report what was removed.
                     let removed: i64 = tx
                         .query_row(
@@ -1613,6 +1689,7 @@ impl ResourceStorage for SqliteBackend {
                     // must not outlive the purge.
                     purge_tenant_bulk_state(&tx, id)?;
                     let settings = SqliteBackend::purge_tenant_settings_in_txn(&tx, id)?;
+                    restore_fts_secure_delete(&tx, &fts_secure_delete)?;
                     tx.commit().or_query_error("purge commit")?;
                     if has_wal {
                         super::wal::checkpoint_after_purge(conn, id);
@@ -9617,9 +9694,9 @@ mod tests {
     }
 
     /// Opens a read transaction on `table` from another pooled connection of
-    /// a shared-cache in-memory backend and keeps it, with its table read
-    /// lock, until the returned sender fires (or is dropped).
-    fn hold_shared_cache_read_lock(
+    /// an in-memory backend and keeps it, with its read lock, until the
+    /// returned sender fires (or is dropped).
+    fn hold_read_lock(
         backend: &SqliteBackend,
         table: &'static str,
     ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
@@ -9642,15 +9719,11 @@ mod tests {
         (release_tx, holder)
     }
 
-    /// #1827: on the shared-cache in-memory database a reader on another
-    /// connection makes a write fail at once with `SQLITE_LOCKED`, which
-    /// `busy_timeout` does not retry. With the tenant reads on blocking
-    /// threads an inventory refresh can overlap a tenant delete that way, so
-    /// the registry writes retry it. The precondition check below shows the
-    /// conflict is real on this build; the deregister and the purge must then
-    /// wait it out instead of failing.
+    /// #1827, #3516: a reader on another connection of the in-memory database
+    /// must not fail a tenant registry write or a purge. Both wait for the
+    /// reader to finish.
     #[tokio::test(flavor = "current_thread")]
-    async fn tenant_writes_wait_out_a_shared_cache_reader() {
+    async fn tenant_writes_wait_out_an_in_memory_reader() {
         let backend = create_test_backend();
         let acme = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
         backend.register_tenant("acme", None).await.unwrap();
@@ -9661,16 +9734,7 @@ mod tests {
             .unwrap();
 
         // Registry write against a registry reader.
-        let (release, holder) = hold_shared_cache_read_lock(&backend, "tenants");
-        let raw = backend
-            .get_connection()
-            .unwrap()
-            .execute("DELETE FROM tenants WHERE id = 'nobody'", []);
-        assert_eq!(
-            raw.as_ref().err().and_then(|e| e.sqlite_error_code()),
-            Some(rusqlite::ErrorCode::DatabaseLocked),
-            "precondition: a shared-cache reader locks writers out: {raw:?}"
-        );
+        let (release, holder) = hold_read_lock(&backend, "tenants");
         let (deregistered, ()) = tokio::join!(backend.deregister_tenant("beta"), async {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             release.send(()).unwrap();
@@ -9687,7 +9751,7 @@ mod tests {
         assert_eq!(ids, vec!["acme".to_string()]);
 
         // Purge against a reader of the resources table (a count).
-        let (release, holder) = hold_shared_cache_read_lock(&backend, "resources");
+        let (release, holder) = hold_read_lock(&backend, "resources");
         let (removed, ()) = tokio::join!(backend.purge_tenant_data("acme"), async {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             release.send(()).unwrap();
@@ -9695,6 +9759,56 @@ mod tests {
         holder.join().unwrap();
         assert_eq!(removed.unwrap(), 1);
         assert!(backend.count_by_tenant().await.unwrap().is_empty());
+    }
+
+    /// #3516, #3224: a reader on another connection of the in-memory database
+    /// must not fail a resource write with `table is locked`. The create and
+    /// the update wait for the reader to finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resource_writes_wait_out_an_in_memory_reader() {
+        let backend = create_test_backend();
+        let tenant = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({"id": "p1"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        for table in ["resource_history", "resources"] {
+            let (release, holder) = hold_read_lock(&backend, table);
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                release.send(()).unwrap();
+            });
+            let created = backend
+                .create(&tenant, "Patient", json!({}), FhirVersion::default())
+                .await;
+            releaser.join().unwrap();
+            holder.join().unwrap();
+            created.unwrap_or_else(|e| panic!("create against a reader of {table}: {e}"));
+
+            let (release, holder) = hold_read_lock(&backend, table);
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                release.send(()).unwrap();
+            });
+            let updated = backend
+                .create_or_update(
+                    &tenant,
+                    "Patient",
+                    "p1",
+                    json!({"id": "p1", "active": true}),
+                    FhirVersion::default(),
+                )
+                .await;
+            releaser.join().unwrap();
+            holder.join().unwrap();
+            updated.unwrap_or_else(|e| panic!("update against a reader of {table}: {e}"));
+        }
     }
 
     #[tokio::test]

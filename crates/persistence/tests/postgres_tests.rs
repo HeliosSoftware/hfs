@@ -1857,6 +1857,23 @@ mod postgres_integration {
                 .await
                 .unwrap();
             if i % 2 == 0 {
+                // The worker finished the manifest: an unfinished one would
+                // make the complete submission live work.
+                backend
+                    .get_client()
+                    .await
+                    .unwrap()
+                    .execute(
+                        "UPDATE bulk_manifests SET status = 'completed'
+                         WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3",
+                        &[
+                            &tenant.tenant_id().as_str(),
+                            &id.submitter.as_str(),
+                            &id.submission_id.as_str(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
                 backend.complete_submission(&tenant, &id).await.unwrap();
             } else {
                 backend
@@ -1876,6 +1893,21 @@ mod postgres_integration {
             .add_manifest(&tenant, &live, Some("https://provider/live.json"), None)
             .await
             .unwrap();
+        // Also live work: closed to further manifests (`complete`) while the
+        // one it has is still to be ingested.
+        let running = SubmissionId::generate("expired-sweep-running");
+        backend
+            .create_submission(&tenant, &running, None)
+            .await
+            .unwrap();
+        backend
+            .add_manifest(&tenant, &running, Some("https://provider/run.json"), None)
+            .await
+            .unwrap();
+        backend
+            .complete_submission(&tenant, &running)
+            .await
+            .unwrap();
         // Abandoned: in-progress, no manifests.
         let abandoned = SubmissionId::generate("expired-sweep-abandoned");
         backend
@@ -1890,6 +1922,13 @@ mod postgres_integration {
             .await
             .unwrap();
         assert!(!listed.iter().any(|e| e.id == live));
+        assert!(!listed.iter().any(|e| e.id == running));
+        assert!(
+            !backend
+                .purge_submission(&tenant, &running, soon())
+                .await
+                .unwrap()
+        );
         assert!(listed.iter().any(|e| e.id == abandoned
             && e.status == helios_persistence::core::SubmissionStatus::InProgress));
 
@@ -1919,6 +1958,13 @@ mod postgres_integration {
         assert!(
             backend
                 .get_submission_status(&tenant, &live)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            backend
+                .get_submission_status(&tenant, &running)
                 .await
                 .unwrap()
                 .is_some()
