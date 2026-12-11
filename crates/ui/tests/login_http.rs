@@ -974,6 +974,125 @@ async fn a_session_with_an_unverified_token_reads_no_tenant_state() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+// ── A conformance read is cached only for the tenant it was answered for (#2801) ──
+
+/// A conformance source that counts its SearchParameter fetches and answers
+/// each with one parameter.
+struct CountingSource(Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl helios_ui::ConformanceSource for CountingSource {
+    async fn fetch(
+        &self,
+        resource_type: &str,
+        _version: helios_fhir::FhirVersion,
+        _tenant: &str,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        if resource_type != "SearchParameter" {
+            return Ok(Vec::new());
+        }
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(vec![serde_json::json!({
+            "resourceType": "SearchParameter",
+            "id": "sp-1",
+            "url": "http://example.org/SearchParameter/color",
+            "name": "color",
+            "code": "color",
+            "status": "active",
+            "type": "token",
+            "base": ["Patient"],
+            "expression": "Patient.extension.value"
+        })])
+    }
+}
+
+/// A `system/*.r` session whose token is bound to `acme` may select `beta`,
+/// but the API answers its self-calls for `acme`. The SearchParameter registry
+/// it reads while `beta` is selected is fetched for every request and is not
+/// kept under `beta`. Back on `acme`, the registry is cached as before.
+#[tokio::test]
+async fn a_registry_read_for_another_tenant_than_the_claim_is_not_cached() {
+    let _serial = SERIAL.lock().await;
+    let sessions = Arc::new(SessionStore::new(login_config()));
+    helios_ui::set_interactive_login(runtime_for(&sessions, "system/*.r", Some("acme")));
+    let backend = Arc::new(SqliteBackend::in_memory().expect("in-memory sqlite"));
+    backend.init_schema().expect("init schema");
+    let store: Arc<dyn ResourceStorage> = backend.clone();
+    store.register_tenant("acme", Some("Acme")).await.unwrap();
+    store.register_tenant("beta", Some("Beta")).await.unwrap();
+    let settings: Arc<dyn helios_persistence::core::SettingsStore> = backend.clone();
+    let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let router = helios_ui::mount_with_conformance_source(
+        Router::new(),
+        "9.9.9",
+        None,
+        helios_ui::NlSearch::default(),
+        Some(store),
+        Some(settings),
+        "default".to_string(),
+        Arc::new(CountingSource(Arc::clone(&fetches))),
+        helios_fhir::FhirVersion::R4,
+        None,
+        "http://localhost:8080".to_string(),
+        None,
+    );
+    seeded_session(&sessions);
+    let count = || fetches.load(std::sync::atomic::Ordering::SeqCst);
+
+    let (status, _) = signed_in_body(&router, "POST", "/ui/tenant", "tenant=beta").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    for uri in [
+        "/ui/search-parameters",
+        "/ui/search-parameters",
+        "/ui/search-parameters?refresh=1",
+    ] {
+        let before = count();
+        let (status, body) = signed_in_body(&router, "GET", uri, "").await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert!(body.contains("color"), "{uri}: the page still renders");
+        assert_eq!(
+            count(),
+            before + 1,
+            "{uri}: read for beta with a token bound to acme, so fetched again"
+        );
+    }
+
+    let (status, _) = signed_in_body(&router, "POST", "/ui/tenant", "tenant=acme").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let before = count();
+    for _ in 0..2 {
+        let (status, _) = signed_in_body(&router, "GET", "/ui/search-parameters", "").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(
+        count(),
+        before + 1,
+        "the claimed tenant's registry is cached"
+    );
+
+    // A forwarded `Authorization` header replaces the session's bearer on the
+    // self-call, so its answer is not kept either, and the cached entry is
+    // not dropped by its `?refresh=1`.
+    let before = count();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/search-parameters?refresh=1")
+                .header(header::COOKIE, "__Host-hfs_session=sess-test-1")
+                .header(header::AUTHORIZATION, "Bearer some-other-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(count(), before + 1, "fetched for this request");
+    let (status, _) = signed_in_body(&router, "GET", "/ui/search-parameters", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(count(), before + 1, "acme's cached entry was left in place");
+}
+
 // ── The tenant claim is read as the FHIR API reads it (#2934) ────────────────
 
 /// An empty tenant claim is no claim: the session is bound to the default

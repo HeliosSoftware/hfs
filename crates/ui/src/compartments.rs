@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use helios_fhir::FhirVersion;
 use serde::Deserialize;
 
-use crate::conformance::ConformanceSource;
+use crate::conformance::{CatalogTenant, ConformanceSource};
 
 /// One CompartmentDefinition, trimmed to the fields the screen shows. Fetched
 /// from the server's `GET /CompartmentDefinition` endpoint (storage is the
@@ -63,11 +63,20 @@ type TenantVersion = (String, FhirVersion);
 pub(crate) struct CompartmentCatalog {
     source: Arc<dyn ConformanceSource>,
     cache: Mutex<HashMap<TenantVersion, Arc<Vec<CompartmentDef>>>>,
-    /// Tenant/version pairs whose last fetch answered `501` (#1821).
-    unsupported: Mutex<std::collections::HashSet<TenantVersion>>,
-    /// Tenant/version pairs whose last fetch succeeded with no definitions
-    /// (#1838).
-    empty: Mutex<std::collections::HashSet<TenantVersion>>,
+}
+
+/// What one [`CompartmentCatalog::listing`] read found.
+pub(crate) struct Listing {
+    /// The definitions, sorted by compartment code. Empty when the fetch
+    /// failed or found none.
+    pub defs: Arc<Vec<CompartmentDef>>,
+    /// The fetch failed because the server cannot list CompartmentDefinition
+    /// at all (`501`), so the degraded page names that instead of the
+    /// credential (#1821).
+    pub unsupported: bool,
+    /// The fetch succeeded but found no CompartmentDefinition at all, so the
+    /// page says nothing is stored rather than that the fetch failed (#1838).
+    pub empty: bool,
 }
 
 impl CompartmentCatalog {
@@ -75,56 +84,39 @@ impl CompartmentCatalog {
         CompartmentCatalog {
             source,
             cache: Mutex::new(HashMap::new()),
-            unsupported: Mutex::new(std::collections::HashSet::new()),
-            empty: Mutex::new(std::collections::HashSet::new()),
         }
-    }
-
-    /// Whether the last fetch for this tenant and version succeeded but found
-    /// no CompartmentDefinition at all, so the page says nothing is stored
-    /// rather than that the fetch failed (#1838).
-    pub fn listing_empty(&self, tenant: &str, version: FhirVersion) -> bool {
-        self.empty
-            .lock()
-            .expect("compartment lock")
-            .contains(&(tenant.to_string(), version))
-    }
-
-    /// Whether the last fetch for this tenant and version failed because the
-    /// server cannot list CompartmentDefinition at all (`501`), so the
-    /// degraded page names that instead of the credential (#1821).
-    pub fn listing_unsupported(&self, tenant: &str, version: FhirVersion) -> bool {
-        self.unsupported
-            .lock()
-            .expect("compartment lock")
-            .contains(&(tenant.to_string(), version))
     }
 
     /// The definitions for a version, fetching on first use. A failed fetch
     /// yields an empty set (the page degrades to a warning).
     pub async fn definitions(
         &self,
-        tenant: &str,
+        tenant: CatalogTenant<'_>,
         version: FhirVersion,
     ) -> Arc<Vec<CompartmentDef>> {
-        let key = (tenant.to_string(), version);
-        if let Some(cached) = self.cache.lock().expect("compartment lock").get(&key) {
-            return cached.clone();
+        self.listing(tenant, version).await.defs
+    }
+
+    /// The definitions for a version with what the read found, fetching on
+    /// first use. A read that is not [keyed](CatalogTenant) to the tenant is
+    /// fetched every time and never touches the cache (#2801).
+    pub async fn listing(&self, tenant: CatalogTenant<'_>, version: FhirVersion) -> Listing {
+        let key = (tenant.id.to_string(), version);
+        if tenant.keyed
+            && let Some(cached) = self.cache.lock().expect("compartment lock").get(&key)
+        {
+            return Listing {
+                defs: cached.clone(),
+                unsupported: false,
+                empty: false,
+            };
         }
         let fetched = self
             .source
-            .fetch("CompartmentDefinition", version, tenant)
+            .fetch("CompartmentDefinition", version, tenant.id)
             .await;
         let fetch_ok = fetched.is_ok();
         let unsupported = matches!(&fetched, Err(e) if crate::conformance::is_not_implemented(e));
-        {
-            let mut marks = self.unsupported.lock().expect("compartment lock");
-            if unsupported {
-                marks.insert(key.clone());
-            } else {
-                marks.remove(&key);
-            }
-        }
         let mut defs: Vec<CompartmentDef> = match fetched {
             Ok(resources) => resources
                 .into_iter()
@@ -133,14 +125,7 @@ impl CompartmentCatalog {
             Err(_) => Vec::new(),
         };
         defs.sort_by(|a, b| a.code.cmp(&b.code));
-        {
-            let mut marks = self.empty.lock().expect("compartment lock");
-            if fetch_ok && defs.is_empty() {
-                marks.insert(key.clone());
-            } else {
-                marks.remove(&key);
-            }
-        }
+        let empty = fetch_ok && defs.is_empty();
         let built = Arc::new(defs);
         // A failed fetch is served empty for this request only — caching it
         // would pin the page to the failure until restart. An *empty success*
@@ -148,25 +133,39 @@ impl CompartmentCatalog {
         // at startup, so emptiness means the search path hasn't caught up
         // (a composite backend's index still syncing), and caching it would
         // keep the page broken long after the sync lands.
-        if !fetch_ok || built.is_empty() {
-            return built;
+        if !tenant.keyed || !fetch_ok || built.is_empty() {
+            return Listing {
+                defs: built,
+                unsupported,
+                empty,
+            };
         }
-        self.cache
+        let defs = self
+            .cache
             .lock()
             .expect("compartment lock")
             .entry(key)
             .or_insert_with(|| built.clone())
-            .clone()
+            .clone();
+        Listing {
+            defs,
+            unsupported,
+            empty,
+        }
     }
 
     /// Drops the cached definitions for a tenant + version so the next request
     /// re-fetches. The page calls this on `?refresh=1`, which the CRUD flows
-    /// append after a write lands through the FHIR API (#237).
-    pub fn invalidate(&self, tenant: &str, version: FhirVersion) {
+    /// append after a write lands through the FHIR API (#237). A read that is
+    /// not [keyed](CatalogTenant) to the tenant drops nothing (#2801).
+    pub fn invalidate(&self, tenant: CatalogTenant<'_>, version: FhirVersion) {
+        if !tenant.keyed {
+            return;
+        }
         self.cache
             .lock()
             .expect("compartment lock")
-            .remove(&(tenant.to_string(), version));
+            .remove(&(tenant.id.to_string(), version));
     }
 
     /// Every resource type of the version. Used by the resource pickers on
@@ -180,7 +179,11 @@ impl CompartmentCatalog {
     /// fetch failing (degraded page) still leaves the enum's full list. For
     /// versions other than the server's seeded default the definitions come
     /// from the shipped spec bundles, not storage — see [`crate::conformance`].
-    pub async fn resource_type_names(&self, tenant: &str, version: FhirVersion) -> Vec<String> {
+    pub async fn resource_type_names(
+        &self,
+        tenant: CatalogTenant<'_>,
+        version: FhirVersion,
+    ) -> Vec<String> {
         let mut names: Vec<String> = self
             .definitions(tenant, version)
             .await
@@ -689,58 +692,51 @@ mod tests {
         }
     }
 
-    /// #1838: an empty successful fetch is remembered as an empty listing,
-    /// not as a failure or an unsupported one.
+    /// #1838: an empty successful fetch is reported as an empty listing, not
+    /// as a failure or an unsupported one. A read that is not keyed to the
+    /// tenant reports the same (#2801).
     #[tokio::test]
-    async fn an_empty_successful_fetch_is_remembered_as_empty() {
+    async fn an_empty_successful_fetch_is_reported_as_empty() {
         let catalog = CompartmentCatalog::new(Arc::new(EmptySource));
-        assert!(
-            catalog
-                .definitions("t", FhirVersion::default())
-                .await
-                .is_empty()
-        );
-        assert!(catalog.listing_empty("t", FhirVersion::default()));
-        assert!(!catalog.listing_unsupported("t", FhirVersion::default()));
+        for tenant in [CatalogTenant::keyed("t"), CatalogTenant::unkeyed("t")] {
+            let listing = catalog.listing(tenant, FhirVersion::default()).await;
+            assert!(listing.defs.is_empty());
+            assert!(listing.empty);
+            assert!(!listing.unsupported);
+        }
 
         let failing = CompartmentCatalog::new(Arc::new(FailingSource(
             "http://127.0.0.1:8080/CompartmentDefinition?_count=10000 returned 401 Unauthorized",
         )));
-        assert!(
-            failing
-                .definitions("t", FhirVersion::default())
-                .await
-                .is_empty()
-        );
-        assert!(!failing.listing_empty("t", FhirVersion::default()));
+        let listing = failing
+            .listing(CatalogTenant::keyed("t"), FhirVersion::default())
+            .await;
+        assert!(listing.defs.is_empty());
+        assert!(!listing.empty);
     }
 
-    /// #1821: the catalog remembers that the last fetch for a tenant and
-    /// version answered `501`, and forgets it once a fetch fails otherwise.
+    /// #1821: a fetch answered `501` is reported as an unsupported listing;
+    /// any other failure is not. A read that is not keyed to the tenant
+    /// reports the same (#2801).
     #[tokio::test]
-    async fn a_501_fetch_is_remembered_as_an_unsupported_listing() {
+    async fn a_501_fetch_is_reported_as_an_unsupported_listing() {
         let unsupported = CompartmentCatalog::new(Arc::new(FailingSource(
             "http://127.0.0.1:8080/CompartmentDefinition?_count=10000 returned 501 Not Implemented",
         )));
-        assert!(
-            unsupported
-                .definitions("t", FhirVersion::default())
-                .await
-                .is_empty()
-        );
-        assert!(unsupported.listing_unsupported("t", FhirVersion::default()));
-        assert!(!unsupported.listing_unsupported("other", FhirVersion::default()));
+        for tenant in [CatalogTenant::keyed("t"), CatalogTenant::unkeyed("t")] {
+            let listing = unsupported.listing(tenant, FhirVersion::default()).await;
+            assert!(listing.defs.is_empty());
+            assert!(listing.unsupported);
+        }
 
         let unauthorized = CompartmentCatalog::new(Arc::new(FailingSource(
             "http://127.0.0.1:8080/CompartmentDefinition?_count=10000 returned 401 Unauthorized",
         )));
-        assert!(
-            unauthorized
-                .definitions("t", FhirVersion::default())
-                .await
-                .is_empty()
-        );
-        assert!(!unauthorized.listing_unsupported("t", FhirVersion::default()));
+        let listing = unauthorized
+            .listing(CatalogTenant::keyed("t"), FhirVersion::default())
+            .await;
+        assert!(listing.defs.is_empty());
+        assert!(!listing.unsupported);
     }
 
     /// #462: an empty success must not be cached — the next request retries
@@ -748,9 +744,13 @@ mod tests {
     #[tokio::test]
     async fn empty_definitions_are_not_pinned() {
         let catalog = CompartmentCatalog::new(Arc::new(WarmingSource(0.into())));
-        let cold = catalog.definitions("t", FhirVersion::default()).await;
+        let cold = catalog
+            .definitions(CatalogTenant::keyed("t"), FhirVersion::default())
+            .await;
         assert!(cold.is_empty(), "first fetch is empty");
-        let warm = catalog.definitions("t", FhirVersion::default()).await;
+        let warm = catalog
+            .definitions(CatalogTenant::keyed("t"), FhirVersion::default())
+            .await;
         assert_eq!(warm.len(), 1, "second request re-fetched");
     }
 
@@ -807,20 +807,98 @@ mod tests {
             })],
         );
         let catalog = CompartmentCatalog::new(std::sync::Arc::new(source));
-        let first = catalog.definitions("t1", FhirVersion::default()).await;
-        let cached = catalog.definitions("t1", FhirVersion::default()).await;
+        let first = catalog
+            .definitions(CatalogTenant::keyed("t1"), FhirVersion::default())
+            .await;
+        let cached = catalog
+            .definitions(CatalogTenant::keyed("t1"), FhirVersion::default())
+            .await;
         assert!(
             std::sync::Arc::ptr_eq(&first, &cached),
             "second read serves the cache"
         );
 
-        catalog.invalidate("t1", FhirVersion::default());
-        let fresh = catalog.definitions("t1", FhirVersion::default()).await;
+        catalog.invalidate(CatalogTenant::keyed("t1"), FhirVersion::default());
+        let fresh = catalog
+            .definitions(CatalogTenant::keyed("t1"), FhirVersion::default())
+            .await;
         assert!(
             !std::sync::Arc::ptr_eq(&first, &fresh),
             "invalidate forces a re-fetch"
         );
         assert_eq!(fresh[0].id, "cd-1");
+    }
+
+    fn patient_source() -> crate::conformance::StaticConformanceSource {
+        crate::conformance::StaticConformanceSource::empty().with(
+            "CompartmentDefinition",
+            FhirVersion::default(),
+            vec![serde_json::json!({
+                "resourceType": "CompartmentDefinition",
+                "id": "cd-1",
+                "url": "http://example.org/CompartmentDefinition/patient",
+                "status": "active",
+                "code": "Patient",
+                "search": true,
+                "resource": []
+            })],
+        )
+    }
+
+    /// #2801: a read the API may have answered for another tenant is served
+    /// to its own request only. It is not stored under the tenant it was
+    /// asked for, and it is not served from that tenant's entry.
+    #[tokio::test]
+    async fn an_unkeyed_read_neither_fills_nor_reads_the_cache() {
+        let catalog = CompartmentCatalog::new(Arc::new(patient_source()));
+        let version = FhirVersion::default();
+
+        let stray = catalog
+            .definitions(CatalogTenant::unkeyed("t1"), version)
+            .await;
+        assert_eq!(stray.len(), 1, "the read itself is still answered");
+        assert!(
+            catalog.cache.lock().unwrap().is_empty(),
+            "an unkeyed read stores nothing"
+        );
+        assert!(
+            !catalog
+                .resource_type_names(CatalogTenant::unkeyed("t1"), version)
+                .await
+                .is_empty()
+        );
+        assert!(
+            catalog.cache.lock().unwrap().is_empty(),
+            "the type list of an unkeyed read stores nothing either"
+        );
+
+        let cached = catalog
+            .definitions(CatalogTenant::keyed("t1"), version)
+            .await;
+        let again = catalog
+            .definitions(CatalogTenant::unkeyed("t1"), version)
+            .await;
+        assert!(
+            !Arc::ptr_eq(&cached, &again),
+            "an unkeyed read is fetched, not served from the cache"
+        );
+    }
+
+    /// #2801: `?refresh=1` from a read that is not keyed to the tenant leaves
+    /// that tenant's entry in place.
+    #[tokio::test]
+    async fn an_unkeyed_invalidate_keeps_the_cached_definitions() {
+        let catalog = CompartmentCatalog::new(Arc::new(patient_source()));
+        let version = FhirVersion::default();
+        let first = catalog
+            .definitions(CatalogTenant::keyed("t1"), version)
+            .await;
+
+        catalog.invalidate(CatalogTenant::unkeyed("t1"), version);
+        let cached = catalog
+            .definitions(CatalogTenant::keyed("t1"), version)
+            .await;
+        assert!(Arc::ptr_eq(&first, &cached), "the entry survives");
     }
 
     #[cfg(feature = "R4")]

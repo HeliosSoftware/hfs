@@ -331,9 +331,22 @@ pub(crate) struct RequestTenant {
     /// nothing may be read for it from process state: see
     /// [`RequestTenant::live_counts`].
     pub(crate) unverified: bool,
+    /// Whether the FHIR API answers this request's self-calls for `id`
+    /// ([`self_calls_answer_for`]). Only then may a conformance read be
+    /// cached under `id`: see [`RequestTenant::catalog`].
+    pub(crate) catalog_keyed: bool,
 }
 
 impl RequestTenant {
+    /// This tenant as the conformance catalogs read it (#2801): cached under
+    /// its id only when the API answers the request's self-calls for it.
+    pub(crate) fn catalog(&self) -> conformance::CatalogTenant<'_> {
+        conformance::CatalogTenant {
+            id: &self.id,
+            keyed: self.catalog_keyed,
+        }
+    }
+
     /// Whether the tenant's figures held in process state are withheld from
     /// this request: its session carries no verified tenant claim, or the
     /// server runs in the bearer-only posture, where no principal ever
@@ -375,6 +388,7 @@ where
                 multi: false,
                 signed_in: None,
                 unverified: false,
+                catalog_keyed: false,
             }))
     }
 }
@@ -432,6 +446,31 @@ fn tenant_allowed(
     }
 }
 
+/// Whether the FHIR API answers a self-call made for this request for
+/// `tenant`, the tenant the request renders under (#2801). The API takes the
+/// tenant from the credential's claim and ignores a differing `X-Tenant-ID`
+/// unless strict validation is on, so the answer is known to be `tenant`'s
+/// only when the credential is.
+///
+/// `own_authorization`: the request sent an `Authorization` header, which
+/// its self-calls forward in place of the session's bearer. The UI has not
+/// verified that token, so its tenant is unknown. `bound`: the tenant the
+/// session's verified token is [bound to](bound_tenant), `None` without one.
+/// With authentication off the API has no claim to prefer and follows the
+/// header the self-call sends.
+fn self_calls_answer_for(
+    login_installed: bool,
+    bearer_only: bool,
+    own_authorization: bool,
+    bound: Option<&str>,
+    tenant: &str,
+) -> bool {
+    if !login_installed {
+        return !(bearer_only && own_authorization);
+    }
+    !own_authorization && bound == Some(tenant)
+}
+
 /// Middleware: stamps [`RequestVersion`] and [`RequestTenant`] from the user's
 /// stored settings â€” one settings read per page load, the documented cost model
 /// of that store â€” falling back to the server defaults. A stored tenant that is
@@ -461,6 +500,9 @@ async fn resolve_prefs(
         .get::<login::SignedIn>()
         .map(|s| s.0.clone());
     let unverified = request.extensions().get::<login::Unverified>().is_some();
+    let own_authorization = request
+        .headers()
+        .contains_key(axum::http::header::AUTHORIZATION);
     let mut version = state.fhir_version;
     let mut tenant = RequestTenant {
         id: claimed_tenant(&state, principal.as_ref()),
@@ -468,6 +510,7 @@ async fn resolve_prefs(
         multi: false,
         signed_in: signed_in.clone(),
         unverified,
+        catalog_keyed: false,
     };
     // The single settings read every rail page's state (`rail_state::RequestSettings`,
     // stamped below) is built from too — reading it again per page would break
@@ -499,9 +542,21 @@ async fn resolve_prefs(
                 multi: false,
                 signed_in: signed_in.clone(),
                 unverified,
+                catalog_keyed: false,
             };
         }
     }
+    let bound = principal
+        .as_ref()
+        .filter(|_| !unverified)
+        .and_then(|principal| bound_tenant(&state, Some(principal)));
+    tenant.catalog_keyed = self_calls_answer_for(
+        state.login.is_some(),
+        bearer_only_auth(),
+        own_authorization,
+        bound.as_deref(),
+        &tenant.id,
+    );
     // The picker is pointless on a single-tenant install: show it only when
     // the effective tenant already differs from the default, or the registry
     // knows a second tenant. One indexed registry read per page load, the
@@ -2689,7 +2744,10 @@ async fn index(
     // The full type list is only fetched when offered â€” the common,
     // flag-off case pays nothing extra for it.
     let spec_types = if all_types {
-        state.compartments.resource_type_names(&rt.id, rv.0).await
+        state
+            .compartments
+            .resource_type_names(rt.catalog(), rv.0)
+            .await
     } else {
         Vec::new()
     };
@@ -3058,7 +3116,10 @@ async fn search(
     Query(query): Query<SearchQuery>,
     settings: rail_state::RequestSettings,
 ) -> Response {
-    let resource_types = state.compartments.resource_type_names(&rt.id, rv.0).await;
+    let resource_types = state
+        .compartments
+        .resource_type_names(rt.catalog(), rv.0)
+        .await;
     let explicit_type = query.resource_type.as_deref().filter(|t| !t.is_empty());
     let rail = record_type_selection(
         &state,
@@ -3121,7 +3182,10 @@ async fn resources(
     Query(query): Query<ResourcesQuery>,
     settings: rail_state::RequestSettings,
 ) -> Response {
-    let resource_types = state.compartments.resource_type_names(&rt.id, rv.0).await;
+    let resource_types = state
+        .compartments
+        .resource_type_names(rt.catalog(), rv.0)
+        .await;
     // `url` is the builder's actual query, so it wins over the convenience
     // `type` bookmark. Parse it here too: Create must be safe before the
     // deferred client script hydrates the page. `explicit_type` is `None`
@@ -3331,7 +3395,7 @@ async fn resources_params_catalog(
     rv: RequestVersion,
     Query(raw): Query<ParamsCatalogQuery>,
 ) -> Response {
-    let snapshot = state.sp_catalog.snapshot(&rt.id, rv.0).await;
+    let snapshot = state.sp_catalog.snapshot(rt.catalog(), rv.0).await;
     let resource_type = raw.resource_type.unwrap_or_default();
     let mut params: Vec<ParamOption> = snapshot
         .params
@@ -3493,9 +3557,9 @@ async fn search_parameters(
         .and_then(search_params::version_from_str)
         .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
     if raw.refresh.is_some() {
-        state.sp_catalog.invalidate(&rt.id, fhir_version);
+        state.sp_catalog.invalidate(rt.catalog(), fhir_version);
     }
-    let snapshot = state.sp_catalog.snapshot(&rt.id, fhir_version).await;
+    let snapshot = state.sp_catalog.snapshot(rt.catalog(), fhir_version).await;
     let bases: std::collections::HashSet<&str> = snapshot
         .params
         .iter()
@@ -8966,9 +9030,10 @@ async fn compartments_page(
         .and_then(search_params::version_from_str)
         .unwrap_or_else(helios_fhir::FhirVersion::default_enabled);
     if raw.refresh.is_some() {
-        state.compartments.invalidate(&rt.id, fhir_version);
+        state.compartments.invalidate(rt.catalog(), fhir_version);
     }
-    let defs = state.compartments.definitions(&rt.id, fhir_version).await;
+    let listing = state.compartments.listing(rt.catalog(), fhir_version).await;
+    let defs = listing.defs;
     let codes: Vec<String> = defs.iter().map(|d| d.code.clone()).collect();
 
     let explicit_def = raw.def.as_deref().filter(|d| !d.is_empty());
@@ -9016,8 +9081,8 @@ async fn compartments_page(
             status: current_status(&state, rv.0, &rt),
             i18n: I18n::new(locale),
             active_page: "compartments",
-            unsupported: state.compartments.listing_unsupported(&rt.id, fhir_version),
-            empty: state.compartments.listing_empty(&rt.id, fhir_version),
+            unsupported: listing.unsupported,
+            empty: listing.empty,
         }),
     }
 }
@@ -10320,6 +10385,39 @@ mod tests {
 
     fn i18n(tag: &str) -> I18n {
         I18n::from_tag(tag).expect("supported locale")
+    }
+
+    /// #2801: a conformance read is cached under the selected tenant only
+    /// when the API answers the request's self-calls for that tenant.
+    #[test]
+    fn self_calls_answer_for_the_tenant_only_when_the_credential_is_known_to() {
+        // Signed in: the session's verified token decides.
+        assert!(self_calls_answer_for(
+            true,
+            false,
+            false,
+            Some("acme"),
+            "acme"
+        ));
+        assert!(
+            !self_calls_answer_for(true, false, false, Some("acme"), "beta"),
+            "a system scope selects beta, the API still answers for the claim"
+        );
+        assert!(
+            !self_calls_answer_for(true, false, false, None, "default"),
+            "no verified token, no known tenant"
+        );
+        assert!(
+            !self_calls_answer_for(true, false, true, Some("acme"), "acme"),
+            "a forwarded Authorization header replaces the session's bearer"
+        );
+
+        // No login installed. Authentication off: the header decides.
+        assert!(self_calls_answer_for(false, false, false, None, "beta"));
+        assert!(self_calls_answer_for(false, false, true, None, "beta"));
+        // Bearer-only: a forwarded token's tenant is unknown.
+        assert!(self_calls_answer_for(false, true, false, None, "default"));
+        assert!(!self_calls_answer_for(false, true, true, None, "default"));
     }
 
     #[test]

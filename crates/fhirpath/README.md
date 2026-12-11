@@ -535,7 +535,7 @@ These functions extend the base FHIRPath specification with FHIR-specific capabi
     *   [extension()](https://build.fhir.org/fhirpath.html#functions): ✅ (Full support with variable URL resolution)
     *   [hasValue()](https://build.fhir.org/fhirpath.html#functions): ✅ (Tests if primitive has actual value beyond extensions)
     *   [getValue()](https://build.fhir.org/fhirpath.html#functions): ❌ Not Implemented
-    *   [resolve()](https://build.fhir.org/fhirpath.html#functions): ✅ (In-scope resolution: contained resources and resources in the evaluation context; returns a typed stub for unresolved `Type/id` references. The engine itself does no I/O. When HFS runs a SQL-on-FHIR view in process, references to stored resources are resolved too: `helios-persistence` reads them from the tenant's storage before evaluation and adds them to the evaluation context ([#167](https://github.com/HeliosSoftware/hfs/issues/167)). `fhirpath-cli` and `fhirpath-server` resolve in scope only.)
+    *   [resolve()](https://build.fhir.org/fhirpath.html#functions): ✅ (In-scope resolution: contained resources and resources in the evaluation context; returns a typed stub for unresolved `Type/id` references. An absolute reference resolves only when it equals a full URL the context knows (a Bundle entry's `fullUrl`, set with `EvaluationContext::set_resolution_full_urls`) or lies under the server's own base URL (`EvaluationContext::set_local_base_url`); an absolute reference to another server never picks a local resource and gets only the typed stub ([#3214](https://github.com/HeliosSoftware/hfs/issues/3214)). The engine itself does no I/O. When HFS runs a SQL-on-FHIR view in process, references to stored resources are resolved too: `helios-persistence` reads them from the tenant's storage before evaluation and adds them to the evaluation context ([#167](https://github.com/HeliosSoftware/hfs/issues/167)). `fhirpath-cli` and `fhirpath-server` resolve in scope only.)
     *   [ofType()](https://build.fhir.org/fhirpath.html#functions): ✅ (Full FHIR type support)
     *   [elementDefinition()](https://build.fhir.org/fhirpath.html#functions): ❌ Not Implemented
     *   [slice()](https://build.fhir.org/fhirpath.html#functions): ❌ Not Implemented
@@ -859,7 +859,8 @@ The server can be configured via command-line arguments or environment variables
 | Environment Variable | CLI Argument | Description | Default |
 |---------------------|--------------|-------------|---------|
 | `FHIRPATH_SERVER_PORT` | `--port` | Server port | `3000` |
-| `FHIRPATH_SERVER_HOST` | `--host` | Server host. Any other address than loopback is logged as a warning at startup: see [Network placement](#network-placement) | `127.0.0.1` |
+| `FHIRPATH_SERVER_HOST` | `--host` | Server host. Any other address than loopback is logged as a warning at startup when `FHIRPATH_SERVER_API_TOKEN` is not set: see [Network placement](#network-placement) | `127.0.0.1` |
+| `FHIRPATH_SERVER_API_TOKEN` | `--api-token` | Shared bearer token. When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>` and answers `401` without it. Unset or empty leaves every route open. See [Network placement](#network-placement) | none |
 | `FHIRPATH_LOG_LEVEL` | `--log-level` | Log level (error/warn/info/debug/trace) | `info` |
 | `FHIRPATH_ENABLE_CORS` | `--enable-cors` | Enable CORS | `true` |
 | `FHIRPATH_CORS_ORIGINS` | `--cors-origins` | Allowed origins (comma-separated) | `*` |
@@ -868,7 +869,7 @@ The server can be configured via command-line arguments or environment variables
 | `FHIRPATH_MAX_BODY_SIZE` | `--max-body-size` | Max request body size in bytes, measured after decompression | `10485760` |
 | `FHIRPATH_DEBUG_TRACE` | — | Enable step-by-step debug trace output | `false` |
 | `FHIRPATH_TERMINOLOGY_SERVER` | `--terminology-server` | Terminology server base URL (required for `%terminologies` and `memberOf`) | none |
-| `FHIRPATH_SERVER_ALLOWED_TERMINOLOGY_SERVERS` | `--allowed-terminology-servers` | Further terminology servers a request's `terminologyServer` parameter may name, comma-separated. The server does not authenticate callers, so a request naming any other server is refused (400) rather than letting callers point it at hosts it can reach | none |
+| `FHIRPATH_SERVER_ALLOWED_TERMINOLOGY_SERVERS` | `--allowed-terminology-servers` | Further terminology servers a request's `terminologyServer` parameter may name, comma-separated. Unless `FHIRPATH_SERVER_API_TOKEN` is set the server does not authenticate callers, so a request naming any other server is refused (400) rather than letting callers point it at hosts it can reach | none |
 | `FHIRPATH_TERMINOLOGY_TIMEOUT` | — | Terminology request timeout in seconds (`0` disables) | `30` |
 | `FHIRPATH_TERMINOLOGY_MAX_RESPONSE_BYTES` | — | Largest terminology response body read, in bytes after decompression; a larger one fails the lookup (`0` disables) | `67108864` |
 | `FHIRPATH_TERMINOLOGY_MAX_CALLS` | — | Max remote terminology server calls per evaluation: each distinct lookup, plus each identical lookup re-sent after a transient failure; a rate-limited answer (429, or 503 with `Retry-After`) is held, after the client's own back-off, until the server's retry time (default 1 s, at most 60 s); cache hits do not count (`0` disables) | `1000` |
@@ -878,14 +879,25 @@ Two limits are fixed and not configurable: an expression cannot build a string l
 
 #### Network placement
 
-`fhirpath-server` authenticates no caller. Any peer that can reach the listener
-can evaluate expressions and use the configured terminology server. Run it on a
-private network or behind a proxy that authenticates callers, unless it is meant
-to be open.
+Unless `FHIRPATH_SERVER_API_TOKEN` is set, `fhirpath-server` authenticates no
+caller. Any peer that can reach the listener can evaluate expressions and use
+the configured terminology server. Run it on a private network, behind a proxy
+that authenticates callers, or with `FHIRPATH_SERVER_API_TOKEN`, unless it is
+meant to be open.
 
 - The default bind is `127.0.0.1`. The container image binds `0.0.0.0`.
 - On any address that is not loopback, `fhirpath-server` logs a warning at
-  startup.
+  startup, unless `FHIRPATH_SERVER_API_TOKEN` is set.
+
+`FHIRPATH_SERVER_API_TOKEN` (or `--api-token`) sets one shared secret. When it
+is set, every route but `/health` and `/metrics` needs
+`Authorization: Bearer <token>`; without it, or with a wrong one, the answer is
+`401` with `WWW-Authenticate: Bearer` and an OperationOutcome (issue code
+`login`). CORS preflights are still answered. `/metrics` stays open for
+Prometheus scrapers, as on the other Helios servers; it reports only
+process-level counters. Unset or empty, every route is open as before. The
+token is compared in constant time and never logged. A client such as
+fhirpath-lab has to send the header itself.
 
 #### HTTP Compression
 
