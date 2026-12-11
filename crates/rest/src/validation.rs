@@ -420,6 +420,10 @@ impl ValidationService {
             profiles,
             use_meta_profiles: self.use_meta_profiles,
             unknown_profile: self.unknown_profile,
+            // A slice told apart by a required binding is sorted by the core
+            // value sets embedded for this version. They cover core bindings
+            // only: `upsert_stored_profile` emits the matchers that read them.
+            slice_binding_version: Some(version),
             ..Default::default()
         };
         let handlers = EffectHandlers {
@@ -836,7 +840,17 @@ impl ValidationService {
         sd: &Value,
     ) {
         let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            helios_fhir_validator::converter::convert(sd)
+            // Required-binding slices are matched against the core value
+            // sets `validate_resource` hands the engine. `resolve()` slices
+            // stay dormant: nothing here prefetches the resources a
+            // reference names.
+            helios_fhir_validator::converter::convert_with(
+                sd,
+                &helios_fhir_validator::converter::ConvertOptions {
+                    binding_matchers: true,
+                    ..Default::default()
+                },
+            )
         }));
         let converted = match converted {
             Ok(converted) => converted,
@@ -930,10 +944,14 @@ const CACHE_TTL: Duration = Duration::from_secs(300);
 
 impl RemoteTerminologyProvider {
     /// `base_url` is the terminology server root (e.g. `http://hts:8090`).
+    ///
+    /// A redirect is followed only within the origin of the request (same
+    /// scheme, host and port); any other 3xx fails the call with that status.
     pub fn new(base_url: String, timeout: Duration) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client: reqwest::Client::builder()
+                .redirect(crate::terminology::same_origin_redirects())
                 .timeout(timeout)
                 .build()
                 .expect("reqwest client builds"),
@@ -1036,6 +1054,9 @@ pub fn to_outcome_issue(error: &ValidationError) -> Issue {
         // A known extension outside its declared context (#615): invalid
         // content by placement, not a structural malformation.
         ErrorKind::ExtensionContext => IssueType::Invalid,
+        // A reference to a resource type the element does not allow
+        // (#3612): well-formed content that breaks a rule of the element.
+        ErrorKind::ReferenceTarget => IssueType::Invalid,
         ErrorKind::TerminologyBinding => IssueType::CodeInvalid,
         ErrorKind::UnknownSchema | ErrorKind::UnknownProfile => IssueType::NotSupported,
         // Everything structural: unknown-element, shape, cardinality,
@@ -1230,6 +1251,114 @@ mod remote_terminology_redaction_tests {
             .expect_err("the server answers 503");
         assert_redacted(&err.0, &addr.to_string());
         assert!(err.0.contains("503"), "{}", err.0);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_is_not_followed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resourceType": "Parameters",
+                "parameter": [{"name": "result", "valueBoolean": true}]
+            })))
+            .mount(&other)
+            .await;
+        let location = format!("{}/elsewhere", other.uri());
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", location.as_str()))
+            .mount(&server)
+            .await;
+
+        let provider = RemoteTerminologyProvider::new(server.uri(), Duration::from_secs(5));
+        let coded = CodedValue::Code("male".to_string());
+        let value_set = "http://hl7.org/fhir/ValueSet/administrative-gender";
+        for _ in 0..2 {
+            let err = provider
+                .validate_code(value_set, &coded)
+                .await
+                .expect_err("the redirect is not followed");
+            assert!(err.0.contains("307"), "{}", err.0);
+        }
+
+        assert_eq!(other.received_requests().await.unwrap().len(), 0);
+        // The refusal is not cached as a verdict.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod slice_binding_tests {
+    use super::*;
+
+    const PROFILE: &str = "http://example.org/StructureDefinition/lab-observation";
+
+    /// An Observation profile whose `category` slice `lab` (1..*) is told
+    /// apart only by the required `observation-category` binding.
+    fn lab_observation_profile() -> Value {
+        json!({
+            "resourceType": "StructureDefinition",
+            "id": "lab-observation",
+            "url": PROFILE,
+            "name": "LabObservation",
+            "status": "active",
+            "kind": "resource",
+            "abstract": false,
+            "type": "Observation",
+            "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Observation",
+            "derivation": "constraint",
+            "differential": { "element": [
+                { "id": "Observation", "path": "Observation" },
+                { "id": "Observation.category", "path": "Observation.category",
+                  "slicing": { "discriminator": [{ "type": "value", "path": "$this" }],
+                               "rules": "open" } },
+                { "id": "Observation.category:lab", "path": "Observation.category",
+                  "sliceName": "lab", "min": 1,
+                  "type": [{ "code": "CodeableConcept" }],
+                  "binding": { "strength": "required",
+                               "valueSet": "http://hl7.org/fhir/ValueSet/observation-category" } }
+            ] }
+        })
+    }
+
+    fn observation(category_code: &str) -> Value {
+        json!({
+            "resourceType": "Observation",
+            "status": "final",
+            "code": { "text": "probe" },
+            "category": [{ "coding": [{
+                "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                "code": category_code
+            }] }]
+        })
+    }
+
+    async fn slice_issues(code: &str) -> Vec<ValidationError> {
+        let service = ValidationService::new();
+        service.upsert_stored_profile("t", FhirVersion::R4, &lab_observation_profile());
+        service
+            .validate_resource(
+                FhirVersion::R4,
+                &observation(code),
+                vec![PROFILE.to_string()],
+                Some("t"),
+            )
+            .await
+            .into_iter()
+            .filter(|issue| issue.kind == helios_fhir_validator::ErrorKind::SliceCardinality)
+            .collect()
+    }
+
+    /// A stored profile that slices by a required binding sorts items with the
+    /// core value set for the request's version: a code in the set fills the
+    /// slice, a code outside it leaves the slice short of its minimum.
+    #[tokio::test]
+    async fn a_stored_required_binding_slice_uses_the_core_value_set() {
+        assert_eq!(slice_issues("laboratory").await, vec![]);
+        let short = slice_issues("not-in-the-value-set").await;
+        assert_eq!(short.len(), 1, "{short:?}");
     }
 }
 

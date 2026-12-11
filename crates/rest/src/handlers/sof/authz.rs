@@ -330,6 +330,9 @@ where
         event = event.principal(principal);
     }
     sink.record(event.build()).await;
+    if decision.is_err() {
+        crate::audit::note_handler_denial_recorded();
+    }
     decision
 }
 

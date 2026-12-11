@@ -182,6 +182,7 @@ fn cases() -> Vec<Case> {
             patient: vec!["Patient/explicit".into()],
             limit: Some(50),
             fhir_version: None,
+            local_base_url: None,
             resolve_grant: None,
         },
         paged: false,

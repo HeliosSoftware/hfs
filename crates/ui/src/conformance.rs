@@ -115,6 +115,35 @@ impl Caller {
     }
 }
 
+/// The tenant a conformance catalog is read for, and whether the answer may
+/// be kept under that tenant's cache key (#2801).
+///
+/// The FHIR API picks the tenant it answers a self-call for from the
+/// credential when the token carries a tenant claim, and ignores a differing
+/// `X-Tenant-ID` unless strict validation is on. A read is `keyed` only when
+/// the API is known to answer it for `id`. Any other read is fetched and
+/// served for its own request: it neither reads nor fills nor drops the
+/// entry cached for `id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CatalogTenant<'a> {
+    pub id: &'a str,
+    pub keyed: bool,
+}
+
+impl<'a> CatalogTenant<'a> {
+    /// A read the API answers for `id`.
+    #[cfg(test)]
+    pub(crate) fn keyed(id: &'a str) -> Self {
+        Self { id, keyed: true }
+    }
+
+    /// A read whose answer may belong to another tenant than `id`.
+    #[cfg(test)]
+    pub(crate) fn unkeyed(id: &'a str) -> Self {
+        Self { id, keyed: false }
+    }
+}
+
 /// A `$sql-export` request, as the UI builds it, before it becomes the
 /// operation's `Parameters` body (#836/#837): every checked subject, the
 /// output format, the job-wide filters (patients, groups, since, the CSV
