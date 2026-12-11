@@ -33,7 +33,7 @@ HTS_DATABASE_URL=./my-terminology.db HTS_SERVER_PORT=9090 cargo run --bin hts
 | `HTS_MAX_SEARCH_PAGE_BYTES` | `10485760` | Max size in bytes of the entries on one search page; a page that would exceed it ends early with a `next` link, and always holds at least one entry |
 | `HTS_ENABLE_CORS` | `true` | Enable CORS |
 | `HTS_CORS_ORIGINS` | `*` | Allowed CORS origins. A write (`POST /import`, resource create, update or delete, `$closure`) sent by a page on another origin is refused with `403` unless its origin is listed here explicitly; `*` lists none. Reads and non-browser clients are not affected |
-| `HTS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the HTS web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui/hts` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. |
+| `HTS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the HTS web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui/hts` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. Whatever the list, every `/ui/hts` response also carries `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`. |
 
 ## Bootstrap Directory Sync
 
@@ -59,6 +59,8 @@ When `HTS_BOOTSTRAP_DIR` points at a directory, HTS synchronizes recognized file
 | closure | POST | `/ConceptMap/$closure` |
 | import bundle | POST | `/import` |
 | CRUD | GET/POST/PUT/DELETE | `/CodeSystem/:id`, `/ValueSet/:id`, `/ConceptMap/:id` |
+
+`ConceptMap/$closure` limits (fixed, no env var): at most 1000 `concept` parameters per request and 50,000 `target` entries per answer, otherwise 422 `too-costly`; at most 8 answers are built at once on either backend, a request waiting up to 5 s for a slot and then getting 503 with `Retry-After: 5` and an OperationOutcome `throttled` (`ClosureSlots` in `crates/hts/src/operations/closure.rs`, `AppState::with_closure_slots`). The answer is a typed `ClosureConceptMap` (`crates/hts/src/types.rs`) serialized straight into the response buffer, not a `serde_json::Value` tree.
 
 `$translate` without `url` answers only from the matching ConceptMaps of the strongest authority rank (#3225): when a map owned by its package or written by a native importer (`authority_rank` 0; the SNOMED CT association-refset maps are ranked this way) matches, maps of unknown provenance (`/import`, CRUD, CLI bundles; a `NULL` rank counts as unknown) add no targets. That hides a local map from the same code to another code system too: pass `targetSystem` or `url` to reach it. With `url`, only that map answers. See `crates/hts/docs/ig-publisher-compatibility.md` §2a.
 

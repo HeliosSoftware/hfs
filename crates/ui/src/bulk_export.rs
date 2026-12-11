@@ -963,7 +963,7 @@ async fn bulk_export_page(
     let status = current_status(state, version, rt);
     let resource_types = state
         .compartments
-        .resource_type_names(&rt.id, version)
+        .resource_type_names(rt.catalog(), version)
         .await;
     form.normalize_for_view(&resource_types);
     let patient_value = form.patients.join("\n");

@@ -1638,6 +1638,103 @@ async fn hanging_receivers_of_one_tenant_leave_attempt_slots_for_another_tenant(
     assert_eq!(noisy_events(), 2);
 }
 
+#[tokio::test]
+async fn hanging_receivers_of_two_tenants_leave_an_attempt_slot_for_a_third_tenant() {
+    let fixture = Fixture::new(SubscriptionConfig {
+        per_subscription_queue_capacity: 1,
+        dispatch_concurrency: 4,
+        dispatch_concurrency_per_tenant: None,
+        ..limits()
+    })
+    .await;
+    assert_eq!(fixture.snapshot().dispatch_concurrency_per_tenant, 2);
+    let second = format!("{}-second", fixture.tenant);
+    let quiet = format!("{}-quiet", fixture.tenant);
+    for tenant in [&second, &quiet] {
+        fixture
+            .engine
+            .on_resource_event(event(tenant, topic_resource("topic", TOPIC)))
+            .await;
+    }
+    let mut noisy = Vec::new();
+    for index in 0..2 {
+        let receiver = GatedReceiver::new().await;
+        fixture.add(&format!("noisy-{index}"), &receiver).await;
+        noisy.push(receiver);
+    }
+    for index in 0..2 {
+        let receiver = GatedReceiver::new().await;
+        fixture
+            .engine
+            .on_resource_event(event(
+                &second,
+                subscription_resource(&format!("noisy-{index}"), &receiver.endpoint, "requested"),
+            ))
+            .await;
+        noisy.push(receiver);
+    }
+    let healthy = GatedReceiver::new().await;
+    healthy.auto_events();
+    fixture
+        .engine
+        .on_resource_event(event(
+            &quiet,
+            subscription_resource("quiet-sub", &healthy.endpoint, "requested"),
+        ))
+        .await;
+
+    let encounter = |tenant: &str, id: &str| {
+        event(
+            tenant,
+            json!({"resourceType":"Encounter","id":id,"status":"in-progress"}),
+        )
+    };
+    let noisy_events = || noisy.iter().map(|r| r.events().len()).sum::<usize>();
+    let first_flood = fixture.spawn(fixture.encounter("flood"));
+    wait_until(|| noisy_events() == 2).await;
+    let second_flood = {
+        let engine = Arc::clone(&fixture.engine);
+        let flood = encounter(&second, "flood");
+        tokio::spawn(async move {
+            engine.on_resource_event(flood).await;
+        })
+    };
+    wait_until(|| fixture.snapshot().active_notifications == 4 && noisy_events() >= 3).await;
+
+    tokio::time::timeout(
+        WAIT,
+        fixture
+            .engine
+            .on_resource_event(encounter(&quiet, "quiet-1")),
+    )
+    .await
+    .expect("the third tenant is delivered while the receivers of two tenants hang");
+    assert_eq!(healthy.events().len(), 1);
+    assert_eq!(
+        noisy_events(),
+        3,
+        "a tenant that holds a slot leaves the last free one"
+    );
+    let snapshot = fixture.snapshot();
+    assert_eq!(snapshot.active_attempts, 3);
+    assert_eq!(snapshot.resident_notifications, 4);
+    assert_eq!(snapshot.dropped_tenant_full, 0);
+
+    for receiver in &noisy[..2] {
+        receiver.next().await.reply(200);
+    }
+    let first = 2 + noisy[2..]
+        .iter()
+        .position(|r| !r.events().is_empty())
+        .expect("one receiver of the second tenant holds a request");
+    noisy[first].next().await.reply(200);
+    noisy[5 - first].next().await.reply(200);
+    done(first_flood).await;
+    done(second_flood).await;
+    fixture.idle().await;
+    assert_eq!(noisy_events(), 4);
+}
+
 #[test]
 fn invalid_constructor_limits_normalize_without_a_runtime() {
     let defaults = SubscriptionConfig::default();

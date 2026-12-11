@@ -90,7 +90,7 @@ variable records it in a debug build.
 | `HFS_BASE_URL` | http://localhost:8080 | Public HTTP(S) base for response links and `Location` headers |
 | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HFS_UI_ENABLED` | true | Serve the web UI at `/ui`; `false` for headless deployments (`/ui` then returns 404 + OperationOutcome) |
-| `HFS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. |
+| `HFS_UI_FRAME_ANCESTORS` | (unset) | Origins allowed to show the web UI inside a frame, separated by commas or spaces: `self` and exact origins such as `https://portal.example.org`. Unset, nobody may: every `/ui` response carries `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`. A list with an invalid entry (a wildcard, a path) is ignored with a warning. Whatever the list, every `/ui` response also carries `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`. |
 | `DATABASE_URL` | fhir.db | Database connection string |
 | `HFS_DATA_DIR` | ./data | Path to FHIR data directory (search parameters) |
 | `HFS_SEARCH_PARAM_CACHE_TTL` | 3600 | Seconds between refreshes of the in-memory SearchParameter registry from storage; a param POSTed to one cluster node becomes visible to others within this interval. `0` disables the refresh. |
@@ -100,7 +100,7 @@ variable records it in a debug build.
 | `HFS_DASHBOARD_REFRESH_SECS` | 5 | Seconds between refreshes of a Home dashboard whose figures are moving (approximate, or an import running) (CLI `--dashboard-refresh-secs`). Re-reads in-memory counters only, never storage. Whole seconds, must be `> 0` and `<=` `HFS_DASHBOARD_IDLE_REFRESH_SECS`; otherwise a startup error. |
 | `HFS_DASHBOARD_IDLE_REFRESH_SECS` | 10 | Seconds between watch ticks of a Home dashboard whose figures are settled (exact, no import running), so an open tab notices an import starting (CLI `--dashboard-idle-refresh-secs`). Whole seconds, must be `> 0` and `>=` `HFS_DASHBOARD_REFRESH_SECS`; otherwise a startup error. |
 | `HFS_ENABLE_CORS` | true | Enable CORS |
-| `HFS_CORS_ORIGINS` | * | Allowed CORS origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
+| `HFS_CORS_ORIGINS` | * | Allowed CORS origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none). A `$export` kick-off and `$get-ws-binding-token` sent by `GET` count as writes |
 | `HFS_CORS_METHODS` | GET,POST,PUT,DELETE,OPTIONS | Allowed HTTP methods |
 | `HFS_CORS_HEADERS` | Content-Type,Authorization,X-Requested-With | Allowed headers |
 | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
@@ -235,6 +235,8 @@ cargo build -p helios-hfs --features sqlite
 ./target/release/hfs --database-url :memory:
 ```
 
+The in-memory database is meant for tests and short-lived local runs. It holds at most 1 GiB, after which writes fail with `database or disk is full`; set `HFS_SQLITE_MEMORY_MAX_MB` (in MiB, for example `4096`) to raise the limit.
+
 On Unix, a SQLite database file the server creates is owner-only (`0600`), and SQLite gives its `-wal` and `-shm` files the same mode; a directory the server creates to hold a database is `0700`. An existing database file or directory keeps its mode, so when upgrading an existing deployment run `chmod 600` on the database and its `-wal` and `-shm` files yourself.
 
 ### PostgreSQL
@@ -252,6 +254,45 @@ cargo build -p helios-hfs --no-default-features --features R4,mongodb
 
 ./target/release/hfs --database-url "mongodb://localhost:27017/fhir"
 ```
+
+### Startup check for stored non-FHIR resource types
+
+After the storage backend is up, HFS checks each tenant for resources stored
+under a type that is not a FHIR resource type (#3106). Releases before the
+`$bulk-submit` type check could store such resources. The FHIR API refuses the
+type, so they cannot be read, searched or deleted through it.
+
+For each tenant and type found, the server logs one `WARN`:
+
+```text
+WARN Resources are stored under a type that is not a FHIR resource type tenant=acme resource_type="Bogus" count=12
+```
+
+`resource_type` is quoted and escaped, and cut to 64 characters. At most 20
+such lines are logged. A closing `WARN` gives the totals
+(`tenant_and_type_pairs`, `not_listed`, `resources`) and says that the
+resources are not reachable through the FHIR API. A store with no such
+resources logs nothing.
+
+What the check covers:
+
+- The tenants in the tenant registry, plus the default tenant.
+- Current, non-deleted resources. It runs one grouped count per tenant and reads
+  no resource body. History and search-index rows are not counted.
+- A type is judged exactly and case-sensitively against the resource types of
+  every FHIR version in the build. This is the rule `$bulk-submit` refuses an
+  output file by.
+- SQLite, PostgreSQL and MongoDB, alone or with Elasticsearch. With an S3
+  primary and Elasticsearch, the counts come from the search index. Standalone
+  S3 has no per-type counts and is not checked.
+
+The check runs in the background and never delays or fails startup. A count
+that fails, or takes longer than 60 seconds, leaves that tenant unchecked; one
+`WARN` then gives the number of unchecked tenants, and the detail is logged at
+`debug`.
+
+The check only reports. HFS has no command that removes these resources; they
+stay until they are removed in the database.
 
 ## API Endpoints
 
