@@ -552,7 +552,9 @@ where
 ///
 /// A `None` store (no settings backend configured) is a silent no-op: there is
 /// nothing to write to, and every caller already renders correctly without a
-/// stored rail state.
+/// stored rail state. So is a read that a page on another origin sent
+/// ([`crate::cross_site::is_foreign_read`]): the request renders its
+/// selection and the stored record keeps what the user chose (#3663).
 ///
 /// No `if_match_version` precondition is sent: the store performs the
 /// read-modify-write atomically, and a page's rail record is a single small
@@ -575,7 +577,7 @@ pub(crate) async fn persist(
     let Some(store) = settings else {
         return;
     };
-    if crate::settings_withheld(user_key) {
+    if crate::settings_withheld(user_key) || crate::cross_site::is_foreign_read() {
         return;
     }
 
@@ -599,8 +601,9 @@ pub(crate) async fn persist(
 
 /// Writes the Home chart's `selection` to the settings document's `dashboard`
 /// key, scoped to `tenant` (#1358). Same best-effort, last-write-wins,
-/// no-precondition contract as [`persist`]: a `None` store is a silent no-op, a
-/// store error is logged and swallowed, and the tenant scoping is applied by
+/// no-precondition contract as [`persist`]: a `None` store and a read from
+/// another origin are silent no-ops, a store error is logged and swallowed,
+/// and the tenant scoping is applied by
 /// [`scope_merge_patch`] so the value lands under `byTenant.<tenant>.dashboard`.
 pub(crate) async fn persist_dashboard(
     settings: &Option<Arc<dyn SettingsStore>>,
@@ -611,7 +614,7 @@ pub(crate) async fn persist_dashboard(
     let Some(store) = settings else {
         return;
     };
-    if crate::settings_withheld(user_key) {
+    if crate::settings_withheld(user_key) || crate::cross_site::is_foreign_read() {
         return;
     }
 
@@ -772,6 +775,23 @@ mod tests {
             "another tenant's dashboard must be untouched"
         );
         assert_eq!(document["theme"], "dark");
+    }
+
+    #[tokio::test]
+    async fn persist_dashboard_records_nothing_for_a_read_from_another_origin() {
+        let store = Arc::new(mock_store::MockSettingsStore::default());
+        let settings: Option<Arc<dyn SettingsStore>> = Some(store.clone());
+        let selection = DashboardSelection {
+            types: vec!["Patient".to_string()],
+            window: Some("30d".to_string()),
+        };
+
+        crate::cross_site::as_foreign_read(persist_dashboard(&settings, "l2:", "acme", &selection))
+            .await;
+        assert!(store.get_settings("l2:").await.unwrap().is_none());
+
+        persist_dashboard(&settings, "l2:", "acme", &selection).await;
+        assert!(store.get_settings("l2:").await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -1207,6 +1227,29 @@ mod tests {
             document["byTenant"]["beta"]["rails"]["search"]["last"], "X",
             "another page/tenant's record must be untouched"
         );
+    }
+
+    #[tokio::test]
+    async fn persist_records_nothing_for_a_read_from_another_origin() {
+        let store = Arc::new(mock_store::MockSettingsStore::default());
+        let settings: Option<Arc<dyn SettingsStore>> = Some(store.clone());
+        let state = RailState {
+            last: Some("Patient".to_string()),
+            recent: vec![RailEntry::id_only("Patient")],
+        };
+
+        crate::cross_site::as_foreign_read(persist(
+            &settings,
+            "l2:",
+            "acme",
+            RailPage::Resources,
+            &state,
+        ))
+        .await;
+        assert!(store.get_settings("l2:").await.unwrap().is_none());
+
+        persist(&settings, "l2:", "acme", RailPage::Resources, &state).await;
+        assert!(store.get_settings("l2:").await.unwrap().is_some());
     }
 
     #[tokio::test]

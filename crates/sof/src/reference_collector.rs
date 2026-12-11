@@ -57,8 +57,9 @@ pub fn collect_resource_keys_from_resources(resources: &[Value]) -> BTreeSet<Str
     keys
 }
 
-/// Collects the `"ResourceType/id"` keys of every resource already in the bundle,
-/// so the prefetch can skip references that resolve locally.
+/// Collects the `"ResourceType/id"` keys and the entry `fullUrl`s of every
+/// resource already in the bundle, so the prefetch can skip references that
+/// resolve locally.
 pub fn collect_resource_keys(bundle: &SofBundle) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     let Some(json) = bundle_to_json(bundle) else {
@@ -68,6 +69,11 @@ pub fn collect_resource_keys(bundle: &SofBundle) -> BTreeSet<String> {
         return keys;
     };
     for entry in entries {
+        if let Some(full_url) = entry.get("fullUrl").and_then(Value::as_str)
+            && entry.get("resource").is_some()
+        {
+            keys.insert(full_url.to_string());
+        }
         let resource = entry.get("resource").unwrap_or(entry);
         if let (Some(rt), Some(id)) = (
             resource.get("resourceType").and_then(Value::as_str),
@@ -107,11 +113,25 @@ pub fn reference_type_id(reference: &str) -> Option<String> {
 }
 
 /// Whether `reference` already resolves against a resource present in the bundle.
+///
+/// A relative reference resolves through its `Type/id` key. An absolute
+/// reference resolves only when it equals an entry's `fullUrl`: its trailing
+/// `Type/id` may name a resource on another server (#3214).
 pub fn resolves_in_bundle(reference: &str, bundle_keys: &BTreeSet<String>) -> bool {
+    if reference.contains("://") || reference.starts_with("urn:") {
+        return bundle_keys.contains(unversioned(reference));
+    }
     match reference_type_id(reference) {
         Some(key) => bundle_keys.contains(&key),
         None => false,
     }
+}
+
+/// `reference` without a trailing `/_history/<version>`.
+pub(crate) fn unversioned(reference: &str) -> &str {
+    reference
+        .split_once("/_history/")
+        .map_or(reference, |(unversioned, _version)| unversioned)
 }
 
 fn collect_into(value: &Value, out: &mut BTreeSet<String>) {
@@ -166,6 +186,29 @@ mod tests {
         );
         assert_eq!(reference_type_id("#contained"), None);
         assert_eq!(reference_type_id("urn:uuid:abc"), None);
+    }
+
+    #[test]
+    fn an_absolute_reference_resolves_in_the_bundle_only_by_full_url() {
+        let keys: BTreeSet<String> = [
+            "Patient/123".to_string(),
+            "https://trusted.example/fhir/Patient/9".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert!(resolves_in_bundle("Patient/123", &keys));
+        assert!(!resolves_in_bundle(
+            "https://trusted.example/fhir/Patient/123",
+            &keys
+        ));
+        assert!(resolves_in_bundle(
+            "https://trusted.example/fhir/Patient/9",
+            &keys
+        ));
+        assert!(resolves_in_bundle(
+            "https://trusted.example/fhir/Patient/9/_history/2",
+            &keys
+        ));
     }
 
     #[test]

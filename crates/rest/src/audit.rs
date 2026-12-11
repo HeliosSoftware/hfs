@@ -3,8 +3,39 @@
 //! `helios-audit` does not depend on `helios-auth`, so the mapping from a
 //! [`Principal`] to the recorded agent lives here.
 
+use std::cell::Cell;
+
 use helios_audit::{AuditAction, AuditAgent, AuditEventBuilder, AuditSink};
 use helios_auth::{AuthError, Principal, RequestOrigin, SessionPrincipal};
+
+tokio::task_local! {
+    /// Whether the handler serving the current request recorded its own
+    /// denial `AuditEvent`.
+    static HANDLER_DENIAL_RECORDED: Cell<bool>;
+}
+
+/// Notes that the handler serving the current request recorded a denial
+/// `AuditEvent` for the refusal it is about to return, so that the
+/// authorization layer does not record the same refusal again (#3500).
+///
+/// Does nothing outside [`tracking_handler_denials`].
+pub(crate) fn note_handler_denial_recorded() {
+    let _ = HANDLER_DENIAL_RECORDED.try_with(|recorded| recorded.set(true));
+}
+
+/// Runs `serve`, and returns its output with whether
+/// [`note_handler_denial_recorded`] was called while it ran.
+pub(crate) async fn tracking_handler_denials<F>(serve: F) -> (F::Output, bool)
+where
+    F: Future,
+{
+    HANDLER_DENIAL_RECORDED
+        .scope(Cell::new(false), async move {
+            let output = serve.await;
+            (output, HANDLER_DENIAL_RECORDED.with(Cell::get))
+        })
+        .await
+}
 
 /// Claims tried, in order, for `AuditEvent.agent.who.display`. Email is left
 /// out on purpose: the display only has to let a reader recognise the user,
@@ -193,6 +224,22 @@ mod tests {
             audit_agent(&p).reference.as_deref(),
             Some("Practitioner/123")
         );
+    }
+
+    #[tokio::test]
+    async fn a_handler_denial_is_seen_by_the_scope_that_tracks_it() {
+        let ((), recorded) = tracking_handler_denials(async {}).await;
+        assert!(!recorded);
+
+        let ((), recorded) = tracking_handler_denials(async {
+            note_handler_denial_recorded();
+        })
+        .await;
+        assert!(recorded);
+
+        note_handler_denial_recorded();
+        let ((), recorded) = tracking_handler_denials(async {}).await;
+        assert!(!recorded);
     }
 
     #[test]

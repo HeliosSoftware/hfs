@@ -12,9 +12,9 @@
 //!    `base` chain is added before the schema itself (pinned by fixture
 //!    `4_required.json`: the base's `required` errors precede the profile's).
 //! 2. Within one schema, keyword validators run in the canonical order
-//!    `fixed, pattern, constraints, required, excluded, binding, elements,
-//!    choices` (the reference validator follows JSON key declaration order;
-//!    no fixture distinguishes).
+//!    `fixed, pattern, constraints, required, excluded, binding, refers,
+//!    elements, choices` (the reference validator follows JSON key
+//!    declaration order; no fixture distinguishes).
 //! 3. Data keys are walked in document order (`serde_json`'s
 //!    `preserve_order`), array items in index order.
 //! 4. Node-level keyword errors precede per-key errors; choice-conflict
@@ -27,6 +27,8 @@
 //! - `excluded` is enforced (the reference implementation crashes on it).
 //! - Dynamic `Resource` schemas are resolved per array item; the reference
 //!   validator leaks them into the shared element set across siblings.
+//! - `refers` is enforced where the reference names its target type (see
+//!   [`super::references`]); the reference validator does not read it.
 //! - A choice branch declared by several layers is counted once per node in
 //!   the multiple-choices-present check (the reference validator counts it
 //!   once per layer, which would false-positive on real profiles).
@@ -40,8 +42,10 @@ use super::{SyncOutcome, UnknownProfilePolicy, ValidationOptions};
 use crate::effects::Deferred;
 use crate::resolver::SchemaResolver;
 use crate::schema::FhirSchema;
+use crate::terminology::SliceTerminology;
 use indexmap::IndexMap;
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -86,12 +90,27 @@ impl SchemaSet {
 }
 
 pub(super) struct WalkCtx<'a> {
-    resolver: &'a dyn SchemaResolver,
+    pub(super) resolver: &'a dyn SchemaResolver,
+    /// The resource (or Bundle) the walk started at. In-scope `resolve()`
+    /// discriminators search its `contained` resources and, when it is a
+    /// Bundle, `entry.resource`.
+    pub(super) root: &'a Value,
+    /// Caller-prefetched resources for `resolve-ref` (`Type/id`).
+    pub(super) resolution_resources: &'a [Value],
     errors: Vec<ValidationError>,
     deferred: Vec<Deferred>,
     pub(super) path: PathTracker,
     /// Opt-in extension-context warnings (#615).
     check_extension_context: bool,
+    /// Binding discriminators. Package or other caller terminology wins;
+    /// otherwise the embedded core pack for `slice_binding_version`.
+    pub(super) terminology: Option<Arc<dyn SliceTerminology>>,
+    /// Set by a `binding` slice matcher that could not judge an item (its
+    /// value set is unknown to `terminology`). The slicing pass clears it
+    /// before each item/slice test and reads it after.
+    pub(super) slice_undecided: Cell<bool>,
+    /// This walk is a [`conforms_to`] side walk.
+    side_walk: bool,
 }
 
 impl WalkCtx<'_> {
@@ -120,12 +139,26 @@ pub(super) fn validate(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
+    let terminology = opts
+        .slice_terminology
+        .as_ref()
+        .map(crate::terminology::SliceTerminologySource::arc)
+        .or_else(|| {
+            opts.slice_binding_version.map(|version| {
+                crate::terminology::core_terminology(version) as Arc<dyn SliceTerminology>
+            })
+        });
     let mut ctx = WalkCtx {
         resolver,
+        root: resource,
+        resolution_resources: &opts.resolution_resources,
         errors: Vec::new(),
         deferred: Vec::new(),
         path: PathTracker::new(resource_type),
         check_extension_context: opts.check_extension_context,
+        terminology,
+        slice_undecided: Cell::new(false),
+        side_walk: false,
     };
 
     // Root schema-set: resourceType, then meta.profile claims, then
@@ -155,6 +188,51 @@ pub(super) fn validate(
         errors: ctx.errors,
         deferred: ctx.deferred,
     }
+}
+
+/// Does `data` validate against the profile `schema` (canonical `profile`)
+/// with no error? Used by `profile` slice matchers.
+///
+/// A side walk over `data`: its findings are discarded, and so are its
+/// deferred effects, so invariants and terminology bindings do not count.
+/// Inside a side walk the answer is `true` without a further walk (the type
+/// was checked by the caller): otherwise a profile that slices by a profile
+/// of its own type would walk a nested value once per enclosing level, twice
+/// over.
+pub(super) fn conforms_to(
+    ctx: &WalkCtx<'_>,
+    schema: Arc<FhirSchema>,
+    profile: &str,
+    data: &Value,
+) -> bool {
+    if ctx.side_walk {
+        return true;
+    }
+    let resource_type = data.get("resourceType").and_then(Value::as_str);
+    let mut side = WalkCtx {
+        resolver: ctx.resolver,
+        root: ctx.root,
+        resolution_resources: ctx.resolution_resources,
+        errors: Vec::new(),
+        deferred: Vec::new(),
+        path: PathTracker::new(resource_type.unwrap_or_default()),
+        check_extension_context: false,
+        terminology: ctx.terminology.clone(),
+        slice_undecided: Cell::new(false),
+        side_walk: true,
+    };
+    let mut set = SchemaSet::new();
+    if let Some(resource_type) = resource_type
+        && let Some(base) = side.resolver.resolve(resource_type)
+    {
+        add_schemas_to_set(&mut side, &mut set, base, resource_type);
+    }
+    add_schemas_to_set(&mut side, &mut set, schema, profile);
+    validate_node(&mut side, &set, data);
+    !side
+        .errors
+        .iter()
+        .any(|error| error.severity == Severity::Error)
 }
 
 /// `meta.profile` entries, in document order.
@@ -419,6 +497,7 @@ fn eval_validators(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value) {
                 type_hint: schema.type_.clone(),
             });
         }
+        super::references::validate_reference_target(ctx, schema, data);
         if schema.elements.is_some() && !data.is_object() {
             ctx.error(
                 ErrorKind::Type,

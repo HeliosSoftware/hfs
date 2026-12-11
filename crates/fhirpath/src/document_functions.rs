@@ -74,7 +74,7 @@
 //! compares them by value. The results agree unless two Compositions in one
 //! document carry identical sections.
 
-use crate::evaluator::EvaluationContext;
+use crate::evaluator::{EvaluationContext, refuse_oversized_collection};
 use crate::terminology_functions::TerminologyFunctions;
 use helios_fhir::FhirVersion;
 use helios_fhirpath_support::{EvaluationError, EvaluationResult, IntoEvaluationResult};
@@ -115,7 +115,7 @@ pub fn call_document_function(
                 string_param(&args[0]).as_deref(),
                 string_param(&args[1]).as_deref(),
                 bounds,
-            )))
+            )?))
         }
         "entry" => {
             let bounds = Bounds::parse(name, args.get(2), args.get(3), Bounds::ANY)?;
@@ -431,7 +431,7 @@ fn section(
     system: Option<&str>,
     code: Option<&str>,
     bounds: Bounds,
-) -> Vec<EvaluationResult> {
+) -> Result<Vec<EvaluationResult>, EvaluationError> {
     let mut result = Vec::new();
     for item in items(base) {
         let Some(composition) = composition_of(item) else {
@@ -444,10 +444,11 @@ fn section(
             .filter(|s| concept_has_coding(first_child(s, "code"), system, code))
             .collect();
         if bounds.within(found.len()) {
+            refuse_oversized_collection("section", result.len().saturating_add(found.len()))?;
             result.extend(found.into_iter().cloned());
         }
     }
-    result
+    Ok(result)
 }
 
 fn entry(
@@ -469,6 +470,7 @@ fn entry(
             }
         }
         if bounds.within(found.len()) {
+            refuse_oversized_collection("entry", result.len().saturating_add(found.len()))?;
             result.extend(found);
         }
     }

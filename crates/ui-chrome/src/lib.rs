@@ -102,6 +102,10 @@ pub mod framing;
 /// UI's own origin, never inline.
 pub mod scripting;
 
+/// The `X-Content-Type-Options` and `Referrer-Policy` values both products
+/// answer with.
+pub mod response_headers;
+
 /// Locale number formatting (`70,048` / `70.048`) shared by both products:
 /// the plain [`number::integer`]/[`number::decimal`] helpers and the
 /// [`number::fluent_formatter`] each host installs on its Fluent bundles, so

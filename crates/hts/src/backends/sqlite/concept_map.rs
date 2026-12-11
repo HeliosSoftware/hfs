@@ -9,19 +9,18 @@
 //! **`$closure`** takes a set of `CodingConcept` inputs, groups them by code
 //! system, and uses a recursive CTE over `concept_hierarchy` to find all
 //! ancestor-descendant pairs within the input set. Returns a FHIR ConceptMap
-//! (as `serde_json::Value`) representing those subsumption relationships.
+//! (as [`ClosureConceptMap`]) representing those subsumption relationships.
 
 use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
 use rusqlite::{Connection, OptionalExtension};
-use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::error::HtsError;
 use crate::traits::ConceptMapOperations;
 use crate::types::{
-    ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest, TranslateResponse,
-    TranslationMatch,
+    ClosureConceptMap, ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest,
+    TranslateResponse, TranslationMatch,
 };
 
 use super::SqliteTerminologyBackend;
@@ -406,31 +405,19 @@ fn query_translate_elements(
 // ── $closure ───────────────────────────────────────────────────────────────────
 
 fn closure_sync(conn: &Connection, req: &ClosureRequest) -> Result<ClosureResponse, HtsError> {
-    // Empty input → empty closure.
-    if req.concept.is_empty() {
-        return Ok(ClosureResponse {
-            name: req.name.clone(),
-            version: req.version.clone(),
-            concept_map: Some(json!({
-                "resourceType": "ConceptMap",
-                "name": req.name,
-                "status": "active",
-                "group": []
-            })),
-        });
-    }
+    use crate::backends::closure::{GroupPairs, InputCodes, TargetBudget};
 
     // Group codes by code system URL.
-    let mut by_system: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_system: HashMap<&str, Vec<&str>> = HashMap::new();
     for concept in &req.concept {
         by_system
-            .entry(concept.system.clone())
+            .entry(concept.system.as_str())
             .or_default()
-            .push(concept.code.clone());
+            .push(concept.code.as_str());
     }
 
-    let mut groups: Vec<serde_json::Value> = Vec::new();
-    let mut budget = crate::backends::closure::TargetBudget::default();
+    let mut groups = Vec::new();
+    let mut budget = TargetBudget::default();
 
     for (system_url, codes) in &by_system {
         // Look up the internal code_system.id, picking the latest version when
@@ -449,38 +436,23 @@ fn closure_sync(conn: &Connection, req: &ClosureRequest) -> Result<ClosureRespon
             None => continue, // Unknown system; skip silently.
         };
 
-        // One ancestor walk per distinct input code, then pair them in memory.
-        let codes = crate::backends::closure::distinct_codes(codes);
-        let wanted: HashSet<&str> = codes.iter().copied().collect();
-        let mut ancestors = Vec::with_capacity(codes.len());
-        for code in &codes {
+        // One ancestor walk per distinct input code, each pair kept as two
+        // positions among the input codes.
+        let input = InputCodes::new(codes);
+        let mut pairs = GroupPairs::new(&input);
+        let mut above = Vec::new();
+        for (position, code) in input.codes().iter().enumerate() {
             super::request_scope::check()?;
-            let above = input_ancestors(conn, &system_id, code, &wanted)?;
-            budget.charge(code, &above)?;
-            ancestors.push(above);
+            input_ancestors(conn, &system_id, code, &input, &mut above)?;
+            budget.charge(pairs.record(position as u32, &above))?;
         }
-        let elements = crate::backends::closure::closure_elements(&codes, &ancestors);
-
-        if !elements.is_empty() {
-            groups.push(json!({
-                "source": system_url,
-                "target": system_url,
-                "element": elements
-            }));
-        }
+        groups.extend(pairs.into_group(system_url, &input));
     }
-
-    let concept_map = json!({
-        "resourceType": "ConceptMap",
-        "name": req.name,
-        "status": "active",
-        "group": groups
-    });
 
     Ok(ClosureResponse {
         name: req.name.clone(),
         version: req.version.clone(),
-        concept_map: Some(concept_map),
+        concept_map: Some(ClosureConceptMap::new(req.name.clone(), groups)),
     })
 }
 
@@ -506,16 +478,18 @@ const INPUT_ANCESTORS_SQL: &str = "
     SELECT code FROM ancestors
 ";
 
-/// The (possibly transitive) ancestors of `code` in the given code system
-/// that are among `wanted`.
+/// Fills `found` with the positions in `input` of the (possibly transitive)
+/// ancestors of `code` in the given code system, replacing what it held.
 ///
-/// One recursive CTE walks *up* from `code`; `UNION` stops it at a cycle.
+/// One recursive CTE walks *up* from `code`; `UNION` stops it at a cycle and
+/// yields each ancestor once.
 fn input_ancestors(
     conn: &Connection,
     system_id: &str,
     code: &str,
-    wanted: &HashSet<&str>,
-) -> Result<HashSet<String>, HtsError> {
+    input: &crate::backends::closure::InputCodes<'_>,
+    found: &mut Vec<u32>,
+) -> Result<(), HtsError> {
     let sql = INPUT_ANCESTORS_SQL;
     let db = |e: rusqlite::Error| HtsError::StorageError(format!("DB error: {e}"));
     let mut stmt = conn.prepare_cached(sql).map_err(db)?;
@@ -524,14 +498,12 @@ fn input_ancestors(
             row.get::<_, String>(0)
         })
         .map_err(db)?;
-    let mut found = HashSet::new();
+    found.clear();
     for row in rows {
         let ancestor = row.map_err(db)?;
-        if wanted.contains(ancestor.as_str()) {
-            found.insert(ancestor);
-        }
+        found.extend(input.position(&ancestor));
     }
-    Ok(found)
+    Ok(())
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
@@ -878,7 +850,7 @@ mod tests {
 
         let resp = backend.closure(&ctx, req).await.unwrap();
         assert_eq!(resp.name, "my-closure");
-        let cm = resp.concept_map.unwrap();
+        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
         assert_eq!(cm["group"].as_array().unwrap().len(), 0);
     }
 
@@ -934,7 +906,7 @@ mod tests {
         };
 
         let resp = backend.closure(&ctx, req).await.unwrap();
-        let cm = resp.concept_map.unwrap();
+        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
         let groups = cm["group"].as_array().unwrap();
         assert_eq!(groups.len(), 1, "All codes are in the same system");
 
@@ -980,7 +952,7 @@ mod tests {
         };
 
         let resp = backend.closure(&ctx, req).await.unwrap();
-        let cm = resp.concept_map.unwrap();
+        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
         let groups = cm["group"].as_array().unwrap();
         assert_eq!(groups.len(), 0, "No pairs for unrelated codes");
     }
@@ -1001,7 +973,7 @@ mod tests {
         };
 
         let resp = backend.closure(&ctx, req).await.unwrap();
-        let cm = resp.concept_map.unwrap();
+        let cm = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
         // Unknown system is silently skipped — no groups in output.
         assert_eq!(cm["group"].as_array().unwrap().len(), 0);
     }
