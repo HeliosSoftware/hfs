@@ -32,6 +32,7 @@ pub struct SubscriptionConfig {
 
     /// Maximum channel attempts running simultaneously. Retry sleeps do not
     /// hold an attempt slot. A value of one serializes channel attempts.
+    /// Tenants with waiting attempts take turns.
     pub dispatch_concurrency: usize,
 
     /// Share of [`Self::dispatch_concurrency`] one tenant's channel attempts
@@ -39,8 +40,11 @@ pub struct SubscriptionConfig {
     /// cannot occupy every attempt slot. `None` is half of
     /// [`Self::dispatch_concurrency`]. The effective share is kept between
     /// one and [`Self::dispatch_concurrency`]; with a concurrency of one it
-    /// is that single slot. Set it equal to the concurrency to let one
-    /// tenant use every slot (single-tenant deployments).
+    /// is that single slot. While the share is below the concurrency, a
+    /// tenant that already holds a slot leaves the last free slot to tenants
+    /// that hold none, so tenants at their shares cannot hold every slot
+    /// between them. Set it equal to the concurrency to let one tenant use
+    /// every slot (single-tenant deployments); no slot is kept free then.
     pub dispatch_concurrency_per_tenant: Option<usize>,
 
     /// Maximum activation flows running simultaneously, shared by live writes
@@ -102,6 +106,24 @@ pub struct SubscriptionConfig {
     /// notification the server can produce (`HFS_MAX_BODY_SIZE` with
     /// `full-resource` content).
     pub ws_max_queued_bytes: usize,
+
+    /// Share of [`Self::ws_max_queued_bytes`] the WebSocket clients of one
+    /// tenant may hold between them, so that one tenant's clients that stop
+    /// reading cannot make every other tenant's notifications miss the
+    /// budget. A notification that does not fit in its tenant's share is not
+    /// queued, and only that tenant's clients are dropped. `None` is half
+    /// the budget; the effective share is between 1 and the budget. Set it
+    /// equal to the budget to give a single tenant all of it.
+    pub ws_max_queued_bytes_per_tenant: Option<usize>,
+
+    /// WebSocket clients that may be bound at once across every tenant and
+    /// subscription. A bind past it is refused. `None` is no limit.
+    pub ws_max_clients: Option<usize>,
+
+    /// WebSocket clients one tenant may have bound at once across its
+    /// subscriptions. A bind past it is refused. `None` leaves only
+    /// [`Self::ws_max_clients`].
+    pub ws_max_clients_per_tenant: Option<usize>,
 
     /// Maximum WebSocket connections that may be waiting to send their bind
     /// message at once. A connection holds a slot from the upgrade request
@@ -229,6 +251,9 @@ impl Default for SubscriptionConfig {
             supported_channel_types: vec!["rest-hook".to_string()],
             ws_token_lifetime_secs: 30,
             ws_max_queued_bytes: crate::channels::ws_manager::DEFAULT_MAX_QUEUED_BYTES,
+            ws_max_queued_bytes_per_tenant: None,
+            ws_max_clients: None,
+            ws_max_clients_per_tenant: None,
             ws_max_unbound_connections: 256,
             ws_bind_timeout: Duration::from_secs(10),
             ws_send_timeout: Duration::from_secs(30),
@@ -437,6 +462,46 @@ impl SubscriptionConfig {
         };
         self.event_queue_capacity_per_tenant =
             Some(ingress_share.clamp(1, self.event_queue_capacity));
+        let ws_half = (self.ws_max_queued_bytes / 2).max(1);
+        let ws_share = match self.ws_max_queued_bytes_per_tenant {
+            Some(share) if share == 0 || share > tokio::sync::Semaphore::MAX_PERMITS => {
+                tracing::warn!(
+                    setting = "ws_max_queued_bytes_per_tenant",
+                    configured = share,
+                    effective = ws_half,
+                    "Invalid subscription dispatch limit; using half the WebSocket byte budget"
+                );
+                ws_half
+            }
+            Some(share) if share > self.ws_max_queued_bytes => {
+                tracing::warn!(
+                    setting = "ws_max_queued_bytes_per_tenant",
+                    configured = share,
+                    effective = self.ws_max_queued_bytes,
+                    "Subscription tenant share of the WebSocket byte budget exceeds the budget; clamping"
+                );
+                self.ws_max_queued_bytes
+            }
+            Some(share) => share,
+            None => ws_half,
+        };
+        self.ws_max_queued_bytes_per_tenant = Some(ws_share);
+        for (name, limit) in [
+            ("ws_max_clients", &mut self.ws_max_clients),
+            (
+                "ws_max_clients_per_tenant",
+                &mut self.ws_max_clients_per_tenant,
+            ),
+        ] {
+            if *limit == Some(0) {
+                tracing::warn!(
+                    setting = name,
+                    configured = 0,
+                    "Invalid WebSocket client limit; no limit applies"
+                );
+                *limit = None;
+            }
+        }
         self
     }
 }
@@ -637,6 +702,57 @@ mod tests {
         }
         .normalize_dispatch_limits();
         assert_eq!(config.ws_max_queued_bytes, 4096);
+    }
+
+    #[test]
+    fn the_websocket_tenant_share_defaults_to_half_and_is_capped_at_the_byte_budget() {
+        let share = |configured: Option<usize>| {
+            SubscriptionConfig {
+                ws_max_queued_bytes: 4096,
+                ws_max_queued_bytes_per_tenant: configured,
+                ..SubscriptionConfig::default()
+            }
+            .normalize_dispatch_limits()
+            .ws_max_queued_bytes_per_tenant
+        };
+        assert_eq!(share(None), Some(2048));
+        assert_eq!(share(Some(0)), Some(2048));
+        assert_eq!(share(Some(1024)), Some(1024));
+        assert_eq!(
+            share(Some(4096)),
+            Some(4096),
+            "one tenant may be given it all"
+        );
+        assert_eq!(share(Some(1 << 20)), Some(4096));
+        let smallest = SubscriptionConfig {
+            ws_max_queued_bytes: 1,
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(smallest.ws_max_queued_bytes_per_tenant, Some(1));
+    }
+
+    #[test]
+    fn websocket_client_limits_default_to_none_and_zero_means_none() {
+        let config = SubscriptionConfig::default().normalize_dispatch_limits();
+        assert_eq!(config.ws_max_clients, None);
+        assert_eq!(config.ws_max_clients_per_tenant, None);
+        let config = SubscriptionConfig {
+            ws_max_clients: Some(0),
+            ws_max_clients_per_tenant: Some(0),
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(config.ws_max_clients, None);
+        assert_eq!(config.ws_max_clients_per_tenant, None);
+        let config = SubscriptionConfig {
+            ws_max_clients: Some(500),
+            ws_max_clients_per_tenant: Some(50),
+            ..SubscriptionConfig::default()
+        }
+        .normalize_dispatch_limits();
+        assert_eq!(config.ws_max_clients, Some(500));
+        assert_eq!(config.ws_max_clients_per_tenant, Some(50));
     }
 
     #[test]
