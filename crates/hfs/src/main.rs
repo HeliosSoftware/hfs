@@ -1616,6 +1616,17 @@ async fn start_mongodb(
 type ShutdownHook =
     Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
+/// Warns when authentication is off and the listener can be reached from other
+/// hosts (#3691). Returns whether the line was logged.
+fn warn_if_open_beyond_loopback(auth_enabled: bool, ip: std::net::IpAddr) -> bool {
+    !auth_enabled
+        && helios_observability::exposure::warn_if_exposed(
+            "hfs",
+            ip,
+            "read and write every tenant's resources while HFS_AUTH_ENABLED is off",
+        )
+}
+
 /// Starts the Axum HTTP server.
 #[allow(clippy::too_many_arguments)]
 async fn serve(
@@ -1664,6 +1675,8 @@ async fn serve(
     ));
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // The bound address, as `HFS_SERVER_HOST` may be a name.
+    warn_if_open_beyond_loopback(AuthConfig::from_env().enabled, listener.local_addr()?.ip());
 
     // Peer address in request extensions: the natural-language search rate
     // limiter falls back to it when auth is disabled and there is no principal
@@ -5713,6 +5726,20 @@ mod tests {
     use super::*;
     use helios_audit::AuditConfig;
     use helios_rest::ServerConfig;
+
+    #[test]
+    fn open_listener_beyond_loopback_is_warned_about_only_with_auth_off() {
+        let ip = |text: &str| text.parse::<std::net::IpAddr>().expect("address");
+
+        for text in ["0.0.0.0", "::", "10.0.0.5", "203.0.113.7", "fd00::1"] {
+            assert!(warn_if_open_beyond_loopback(false, ip(text)), "{text}");
+            assert!(!warn_if_open_beyond_loopback(true, ip(text)), "{text}");
+        }
+        for text in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(!warn_if_open_beyond_loopback(false, ip(text)), "{text}");
+            assert!(!warn_if_open_beyond_loopback(true, ip(text)), "{text}");
+        }
+    }
 
     #[test]
     fn s3_scratch_dir_sits_under_the_local_fs_output_root() {
