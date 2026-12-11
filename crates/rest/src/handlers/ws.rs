@@ -245,14 +245,18 @@ async fn handle_ws_connection(
         return;
     }
 
-    // Register this client with the WebSocket manager.
-    let Some((client_id, mut rx)) = engine.ws_manager().register_client_until(
+    // Register this client with the WebSocket manager. A bind past a client
+    // limit is closed with a reason naming the limit it reached.
+    let (client_id, mut rx) = match engine.ws_manager().register_client_until(
         &tenant_id,
         &subscription_id,
         credential_expires_at,
-    ) else {
-        close_with_policy_violation(&mut socket, "too-many-clients").await;
-        return;
+    ) {
+        Ok(client) => client,
+        Err(refused) => {
+            close_with_policy_violation(&mut socket, refused.close_reason()).await;
+            return;
+        }
     };
     let ws_manager = Arc::clone(engine.ws_manager());
     let send_timeout = engine.config().ws_send_timeout;
@@ -278,7 +282,7 @@ async fn handle_ws_connection(
                         client_id = %client_id,
                         "Failed to send handshake, client disconnected or not reading"
                     );
-                    drop(rx);
+                    rx.discard_queue();
                     ws_manager.remove_client(&tenant_id, &subscription_id, &client_id);
                     if failure == SendFailure::Stalled {
                         close(&mut socket, CLIENT_TOO_SLOW).await;
@@ -406,8 +410,10 @@ async fn handle_ws_connection(
     };
 
     // Cleanup: free the queued notifications and remove this client from the
-    // manager before the close frame, which may wait on the peer.
-    drop(rx);
+    // manager before the close frame, which may wait on the peer. The
+    // receiver itself is kept until the connection is done: it is this
+    // client's place in the bound-client limits.
+    rx.discard_queue();
     ws_manager.remove_client(&tenant_id, &subscription_id, &client_id);
     if let Some(closing) = closing {
         close(&mut socket, closing).await;

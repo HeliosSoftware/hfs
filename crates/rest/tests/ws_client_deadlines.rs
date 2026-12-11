@@ -312,7 +312,7 @@ async fn a_client_dropped_for_the_byte_budget_is_told_it_was_too_slow() {
     let notification = json!({"resourceType": "Bundle", "padding": "x".repeat(1024)});
     let size = serde_json::to_vec(&notification).expect("serialize").len();
     let (addr, engine) = serve(SubscriptionConfig {
-        ws_max_queued_bytes: size * 2,
+        ws_max_queued_bytes: size * 4,
         ..Default::default()
     })
     .await;
@@ -351,8 +351,9 @@ async fn a_client_dropped_for_the_byte_budget_is_told_it_was_too_slow() {
     assert!(matches!(handshake, Some(Ok(Message::Text(_)))));
 
     // No await between these sends, so neither handler runs: two
-    // notifications fill the budget in the first client's queue, and the
-    // third, for the other subscription, does not fit.
+    // notifications fill the tenant's share of the budget (half of it by
+    // default) in the first client's queue, and the third, for the other
+    // subscription, does not fit.
     let manager = engine.ws_manager();
     for _ in 0..2 {
         assert_eq!(

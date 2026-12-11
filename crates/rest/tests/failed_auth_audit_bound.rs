@@ -1,7 +1,9 @@
 //! A flood of failed authentications from one peer writes a bounded number of
 //! AuditEvents (#2715): the first few are recorded in full, the rest are
 //! answered `401` without a sink write. Another peer keeps its own budget, and
-//! a successful request from the flooding peer is still audited.
+//! a successful request from the flooding peer is still audited. The first
+//! failure past the budget writes one more event, saying that counting has
+//! started (#3501).
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -21,6 +23,10 @@ const GOOD_TOKEN: &str = "good-token";
 /// Failures from one peer recorded in full per window; the middleware's
 /// `FAILED_AUTH_REPORTED_PER_WINDOW`.
 const REPORTED_PER_WINDOW: usize = 10;
+
+/// Events a flood from one peer writes in a window: the ones recorded in
+/// full, and the one saying that further failures are counted.
+const FLOOD_EVENTS: usize = REPORTED_PER_WINDOW + 1;
 
 const AUTHORIZATION: HeaderName = HeaderName::from_static("authorization");
 
@@ -49,6 +55,21 @@ impl CollectorSink {
             .iter()
             .map(|e| serde_json::to_value(e).unwrap())
             .filter(|e| e["outcome"] == outcome)
+            .count()
+    }
+
+    /// How many recorded events say that further failures are counted.
+    fn counting_notices(&self) -> usize {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .filter(|e| {
+                e["outcomeDesc"]
+                    .as_str()
+                    .is_some_and(|desc| desc.contains("are counted, not recorded individually"))
+            })
             .count()
     }
 }
@@ -119,7 +140,7 @@ async fn a_flood_of_bad_bearers_writes_a_bounded_number_of_audit_events() {
         assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
     }
 
-    assert_eq!(sink.with_outcome("8"), REPORTED_PER_WINDOW);
+    assert_eq!(sink.with_outcome("8"), FLOOD_EVENTS);
 }
 
 #[tokio::test]
@@ -131,7 +152,7 @@ async fn a_flood_without_a_bearer_writes_a_bounded_number_of_audit_events() {
         assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
     }
 
-    assert_eq!(sink.with_outcome("8"), REPORTED_PER_WINDOW);
+    assert_eq!(sink.with_outcome("8"), FLOOD_EVENTS);
 }
 
 #[tokio::test]
@@ -148,7 +169,42 @@ async fn bad_and_missing_bearers_from_one_peer_share_a_budget() {
         assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
     }
 
-    assert_eq!(sink.with_outcome("8"), REPORTED_PER_WINDOW);
+    assert_eq!(sink.with_outcome("8"), FLOOD_EVENTS);
+}
+
+#[tokio::test]
+async fn the_start_of_counting_is_audited_once_per_window() {
+    let (server, sink) = server("203.0.113.17:40000");
+
+    for _ in 0..REPORTED_PER_WINDOW {
+        let response = server
+            .get("/Patient")
+            .add_header(AUTHORIZATION, bearer("garbage"))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(sink.counting_notices(), 0);
+
+    for _ in 0..290 {
+        let response = server
+            .get("/Patient")
+            .add_header(AUTHORIZATION, bearer("garbage"))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(sink.counting_notices(), 1);
+    assert_eq!(sink.with_outcome("8"), FLOOD_EVENTS);
+
+    let events = sink.events.lock().unwrap();
+    let notice = serde_json::to_value(&events[REPORTED_PER_WINDOW]).unwrap();
+    assert_eq!(notice["outcome"], "8");
+    assert_eq!(notice["action"], "E");
+    assert!(
+        notice["outcomeDesc"]
+            .as_str()
+            .is_some_and(|desc| desc.contains("203.0.113.17")),
+        "{notice}"
+    );
 }
 
 #[tokio::test]
@@ -176,7 +232,7 @@ async fn another_peer_keeps_its_own_budget() {
             .await;
         assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
     }
-    assert_eq!(flooding_sink.with_outcome("8"), REPORTED_PER_WINDOW);
+    assert_eq!(flooding_sink.with_outcome("8"), FLOOD_EVENTS);
 
     let (other, other_sink) = server("203.0.113.15:40000");
     let response = other
@@ -197,7 +253,7 @@ async fn a_valid_bearer_from_a_flooding_peer_is_still_admitted_and_audited() {
             .await;
         assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
     }
-    assert_eq!(sink.with_outcome("8"), REPORTED_PER_WINDOW);
+    assert_eq!(sink.with_outcome("8"), FLOOD_EVENTS);
     assert_eq!(sink.with_outcome("0"), 0);
 
     let response = server
@@ -211,5 +267,5 @@ async fn a_valid_bearer_from_a_flooding_peer_is_still_admitted_and_audited() {
         response.text()
     );
     assert!(sink.with_outcome("0") >= 1);
-    assert_eq!(sink.with_outcome("8"), REPORTED_PER_WINDOW);
+    assert_eq!(sink.with_outcome("8"), FLOOD_EVENTS);
 }

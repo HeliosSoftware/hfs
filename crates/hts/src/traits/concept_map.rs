@@ -45,9 +45,9 @@ pub trait ConceptMapOperations: Send + Sync {
 
     /// Compute the transitive closure for a set of concepts.
     ///
-    /// Returns a ConceptMap resource (as JSON) representing the set of
-    /// relationships discovered through hierarchy traversal and forward
-    /// translations.
+    /// Returns a ConceptMap, which serializes as the FHIR resource,
+    /// representing the set of relationships discovered through hierarchy
+    /// traversal.
     async fn closure(
         &self,
         ctx: &TenantContext,
