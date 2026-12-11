@@ -4001,7 +4001,7 @@ async fn build_bulk_submit(
         _ => {}
     }
     #[cfg(feature = "ui")]
-    helios_ui::set_bulk_submit_trusted_providers(trusted_providers.origins());
+    helios_ui::set_bulk_submit_trusted_providers(trusted_providers.providers());
     let token_provider: Option<Arc<dyn helios_persistence::core::FileTokenProvider>> = match (
         cfg.client_id.as_deref(),
         cfg.private_key.as_deref(),
