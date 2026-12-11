@@ -14,6 +14,9 @@
 //! - otherwise a loopback URL derived from the `hts` binary's `HTS_SERVER_HOST`
 //!   / `HTS_SERVER_PORT` (passed by the mount site in [`crate::HtsUiState`]).
 //!
+//! A redirect from the upstream is followed only on the same scheme, host and
+//! port; any other `3xx` fails the call with that status (#3639).
+//!
 //! # Error contract
 //!
 //! Every fetch returns [`UpstreamOutcome`]: either the parsed payload or a
@@ -63,6 +66,10 @@ impl UpstreamClient {
     /// Build a client with custom timeouts. Exposed for tests that point at
     /// a closed loopback port and want the whole matrix to finish in seconds
     /// rather than minutes; production callers should use [`Self::new`].
+    ///
+    /// A redirect is followed only within the origin of the request (same
+    /// scheme, host and port); any other 3xx fails the call with
+    /// [`UpstreamError::HttpStatus`] carrying that status.
     pub fn new_with_timeouts(
         base_url: impl Into<String>,
         request_timeout: Duration,
@@ -78,6 +85,7 @@ impl UpstreamClient {
         // upstream in the Rust test ring binds to `127.0.0.1:0`; production
         // sidecar deployments frequently point HTS at loopback too.
         let mut builder = reqwest::Client::builder()
+            .redirect(same_origin_redirects())
             .timeout(request_timeout)
             .connect_timeout(connect_timeout)
             .user_agent(concat!("helios-hts-ui/", env!("CARGO_PKG_VERSION")));
@@ -1027,6 +1035,9 @@ impl UpstreamClient {
             .await
             .map_err(|e| UpstreamError::from_reqwest("cs-search", &url, e))?;
         let status = response.status();
+        if let Some(error) = redirect_error("cs-search", &url, status) {
+            return Err(error);
+        }
         let body: Value = response.json().await.map_err(|e| UpstreamError::Decode {
             op: "cs-search",
             url: url.clone(),
@@ -1608,6 +1619,36 @@ impl UpstreamClient {
     }
 }
 
+/// How many redirects one upstream request follows within its own origin.
+const MAX_SAME_ORIGIN_REDIRECTS: usize = 10;
+
+/// Whether `target` has the scheme, host and port of `origin`.
+fn is_same_origin(origin: &reqwest::Url, target: &reqwest::Url) -> bool {
+    origin.origin() == target.origin()
+}
+
+/// The redirect policy of [`UpstreamClient`]: a redirect is followed only
+/// when it stays on the scheme, host and port the request was sent to, at
+/// most [`MAX_SAME_ORIGIN_REDIRECTS`] times.
+///
+/// Any other redirect is not followed. Its 3xx response is handed back as the
+/// answer, so the call fails with that status and no request, query or body
+/// reaches a host the upstream named (#3639).
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let previous = attempt.previous();
+        let stays = previous.len() <= MAX_SAME_ORIGIN_REDIRECTS
+            && previous
+                .first()
+                .is_some_and(|first| is_same_origin(first, attempt.url()));
+        if stays {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 // -- Small parsing helpers (private) -------------------------------------
 
 /// Returns true when `base_url` targets a loopback host (`127.0.0.0/8`,
@@ -2155,6 +2196,9 @@ impl UpstreamClient {
             .await
             .map_err(|e| UpstreamError::from_reqwest("vs-search", &url, e))?;
         let status = response.status();
+        if let Some(error) = redirect_error("vs-search", &url, status) {
+            return Err(error);
+        }
         let body: Value = response.json().await.map_err(|e| UpstreamError::Decode {
             op: "vs-search",
             url: url.clone(),
@@ -2532,6 +2576,9 @@ impl UpstreamClient {
             .await
             .map_err(|e| fail(UpstreamError::from_reqwest(op, url, e), &exchange))?;
         let status = response.status();
+        if let Some(error) = redirect_error(op, url, status) {
+            return Err(fail(error, &exchange));
+        }
         let raw = response.text().await.map_err(|e| {
             fail(
                 UpstreamError::Decode {
@@ -2661,6 +2708,21 @@ fn parse_expansion_parameters(node: Option<&Value>) -> Vec<(String, String)> {
         out.push((name, value));
     }
     out
+}
+
+/// The error for a 3xx answer, which is one the client did not follow (see
+/// [`same_origin_redirects`]). Checked before the body is decoded, so the
+/// failure names the status instead of an empty body.
+fn redirect_error(
+    op: &'static str,
+    url: &str,
+    status: reqwest::StatusCode,
+) -> Option<UpstreamError> {
+    status.is_redirection().then(|| UpstreamError::HttpStatus {
+        op,
+        url: url.to_owned(),
+        status: status.as_u16(),
+    })
 }
 
 /// Map a non-success HTTP status to a typed [`UpstreamError`] variant,
@@ -3108,6 +3170,9 @@ impl UpstreamClient {
             .await
             .map_err(|e| UpstreamError::from_reqwest("cm-search", &url, e))?;
         let status = response.status();
+        if let Some(error) = redirect_error("cm-search", &url, status) {
+            return Err(error);
+        }
         let body: Value = response.json().await.map_err(|e| UpstreamError::Decode {
             op: "cm-search",
             url: url.clone(),
@@ -5935,5 +6000,120 @@ mod concept_plane_tests {
         };
         assert!(!manual.is_conflict());
         assert_eq!(manual.tag_modifier(), "muted");
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Serves `router` on a loopback port and returns its base URL.
+    async fn serve(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream listener");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        base
+    }
+
+    /// A server that counts its requests and answers each with `{}`.
+    async fn counting_server() -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let router = axum::Router::new().fallback(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({}))
+            }
+        });
+        (serve(router).await, hits)
+    }
+
+    /// A server that answers every request with a 307 to `location`.
+    async fn redirecting_server(location: String) -> String {
+        let router = axum::Router::new().fallback(move || {
+            let location = location.clone();
+            async move {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, location)],
+                )
+            }
+        });
+        serve(router).await
+    }
+
+    fn assert_refused(error: &UpstreamError) {
+        assert!(
+            matches!(error, UpstreamError::HttpStatus { status: 307, .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("HTTP 307"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_is_not_followed() {
+        let (other, hits) = counting_server().await;
+        let base = redirecting_server(format!("{other}/elsewhere")).await;
+        let client = UpstreamClient::new(base.as_str()).expect("client builds");
+
+        assert_refused(
+            &client
+                .health()
+                .await
+                .expect_err("GET /health is redirected"),
+        );
+        assert_refused(
+            &client
+                .search_code_systems(&CsBrowserFilters::default())
+                .await
+                .expect_err("GET /CodeSystem is redirected"),
+        );
+        let failure = client
+            .post_parameters(
+                "cs-lookup",
+                &format!("{base}/CodeSystem/$lookup"),
+                &json!({"resourceType": "Parameters"}),
+            )
+            .await
+            .expect_err("POST $lookup is redirected");
+        assert_refused(&UpstreamError::from(failure));
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "a request reached the redirect target"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_within_the_origin_is_followed() {
+        let router = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, "/health/")],
+                    )
+                }),
+            )
+            .route(
+                "/health/",
+                axum::routing::get(|| async { axum::Json(json!({"status": "ok"})) }),
+            );
+        let base = serve(router).await;
+        let client = UpstreamClient::new(base).expect("client builds");
+
+        client
+            .health()
+            .await
+            .expect("a redirect on the same origin is followed");
     }
 }

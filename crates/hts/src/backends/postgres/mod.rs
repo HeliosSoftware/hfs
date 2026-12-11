@@ -28,7 +28,7 @@ use crate::types::{
     ExpansionContains, LookupResponse, ResourceSearchQuery, SubsumesResponse, TranslateResponse,
 };
 use helios_persistence::backends::postgres::tls::{
-    self, PostgresChannelBinding, PostgresSslMode, PostgresTlsSettings,
+    self, PostgresChannelBinding, PostgresSslMode, PostgresSslNegotiation, PostgresTlsSettings,
 };
 use helios_persistence::core::database_url::redact_database_url;
 use helios_persistence::tenant::TenantContext;
@@ -805,10 +805,11 @@ mod expansion_slot_tests {
 }
 
 /// Builds the pool, with the TLS connector the URL's `sslmode`, `sslrootcert`,
-/// `sslcert` and `sslkey` ask for (#2746) and its `channel_binding`. Those
-/// parameters are read here and taken off the URL, since the driver knows
-/// neither the verify modes nor the certificate parameters. Returns the pool,
-/// the `host:port` it connects to (for the startup log) and the TLS settings.
+/// `sslcert` and `sslkey` ask for (#2746), its `channel_binding` and its other
+/// TLS parameters (see [`tls`]). They are read here and taken off the URL,
+/// since the driver knows neither the verify modes nor the certificate
+/// parameters. Returns the pool, the `host:port` it connects to (for the
+/// startup log) and the TLS settings.
 fn build_pool(database_url: &str) -> Result<(Pool, String, PostgresTlsSettings), HtsError> {
     let config_error = |message: String| {
         HtsError::StorageError(format!("Invalid PostgreSQL configuration: {message}"))
@@ -832,12 +833,22 @@ fn build_pool(database_url: &str) -> Result<(Pool, String, PostgresTlsSettings),
             tokio_postgres::config::ChannelBinding::Require => PostgresChannelBinding::Require,
             _ => PostgresChannelBinding::Prefer,
         });
+    let negotiation = params
+        .negotiation
+        .unwrap_or(match pg_config.get_ssl_negotiation() {
+            tokio_postgres::config::SslNegotiation::Direct => PostgresSslNegotiation::Direct,
+            _ => PostgresSslNegotiation::Postgres,
+        });
     let tls_settings = PostgresTlsSettings {
         mode,
         root_cert: params.root_cert,
         cert: params.cert,
         key: params.key,
         channel_binding,
+        crl: params.crl,
+        negotiation,
+        min_protocol_version: params.min_protocol_version,
+        max_protocol_version: params.max_protocol_version,
     };
     let host = match pg_config.get_hosts().first() {
         Some(tokio_postgres::config::Host::Tcp(host)) => host.clone(),
@@ -877,7 +888,7 @@ fn build_pool(database_url: &str) -> Result<(Pool, String, PostgresTlsSettings),
 }
 
 #[cfg(test)]
-mod channel_binding_tests {
+mod url_tls_tests {
     use super::*;
 
     fn settings(url: &str) -> Result<PostgresTlsSettings, String> {
@@ -920,6 +931,50 @@ mod channel_binding_tests {
             settings("postgres://u:p@db/hts?sslmode=disable&channel_binding=require").unwrap_err();
         assert!(err.contains("channel_binding=require needs TLS"), "{err}");
         assert!(err.contains("sslmode=disable"), "{err}");
+    }
+
+    #[test]
+    fn ssl_negotiation_is_read_from_both_forms_and_needs_tls() {
+        let default = settings("postgres://u:p@db/hts?sslmode=require").unwrap();
+        assert_eq!(default.negotiation, PostgresSslNegotiation::Postgres);
+        for url in [
+            "postgres://u:p@db/hts?sslmode=require&sslnegotiation=direct",
+            "host=db user=u dbname=hts sslmode=require sslnegotiation=direct",
+        ] {
+            let direct = settings(url).unwrap();
+            assert_eq!(direct.negotiation, PostgresSslNegotiation::Direct, "{url}");
+        }
+        let err = settings("postgres://u:p@db/hts?sslnegotiation=direct").unwrap_err();
+        assert!(err.contains("sslnegotiation=direct needs"), "{err}");
+    }
+
+    #[test]
+    fn protocol_versions_are_read_from_the_url() {
+        let bounded = settings(
+            "postgres://u:p@db/hts?sslmode=require&ssl_min_protocol_version=TLSv1.3\
+             &ssl_max_protocol_version=TLSv1.3",
+        )
+        .unwrap();
+        let tls13 = Some(tls::PostgresTlsVersion::Tls13);
+        assert_eq!(bounded.min_protocol_version, tls13);
+        assert_eq!(bounded.max_protocol_version, tls13);
+    }
+
+    #[test]
+    fn unsupported_and_unusable_ssl_parameters_are_refused() {
+        let err = settings("postgres://u:p@db/hts?sslpassword=s3cret").unwrap_err();
+        assert!(
+            err.contains("HTS_DATABASE_URL: sslpassword is not supported"),
+            "{err}"
+        );
+        assert!(!err.contains("s3cret"), "{err}");
+        let err = settings("postgres://u:p@db/hts?sslcompression=1").unwrap_err();
+        assert!(
+            err.contains("HTS_DATABASE_URL: TLS parameter \"sslcompression\""),
+            "{err}"
+        );
+        let err = settings("postgres://u:p@db/hts?sslmode=require&sslcrl=/crl.pem").unwrap_err();
+        assert!(err.contains("sslcrl is set, but sslmode=require"), "{err}");
     }
 }
 
@@ -1133,9 +1188,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     &cs.url,
                     cs.version.as_deref(),
                 ) {
-                    stats
-                        .errors
-                        .push(format!("CodeSystem '{}' import failed: {error}", cs.url));
+                    stats.record_failure("CodeSystem", &cs.url, &error);
                     stats.count_owner_refusal(
                         &error,
                         "CodeSystem",
@@ -1158,9 +1211,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
             )
             .await
             {
-                stats
-                    .errors
-                    .push(format!("CodeSystem '{}' import failed: {e}", cs.url));
+                stats.record_failure("CodeSystem", &cs.url, &e);
             }
         }
         for vs in &parsed.value_sets {
@@ -1171,9 +1222,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     &vs.url,
                     vs.version.as_deref(),
                 ) {
-                    stats
-                        .errors
-                        .push(format!("ValueSet '{}' import failed: {error}", vs.url));
+                    stats.record_failure("ValueSet", &vs.url, &error);
                     stats.count_owner_refusal(
                         &error,
                         "ValueSet",
@@ -1185,9 +1234,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                 }
             }
             if let Err(e) = write_value_set(&tx, vs, &mut identities, &mut stats).await {
-                stats
-                    .errors
-                    .push(format!("ValueSet '{}' import failed: {e}", vs.url));
+                stats.record_failure("ValueSet", &vs.url, &e);
             }
         }
         for cm in &parsed.concept_maps {
@@ -1198,9 +1245,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                     &cm.url,
                     cm.version.as_deref(),
                 ) {
-                    stats
-                        .errors
-                        .push(format!("ConceptMap '{}' import failed: {error}", cm.url));
+                    stats.record_failure("ConceptMap", &cm.url, &error);
                     stats.count_owner_refusal(
                         &error,
                         "ConceptMap",
@@ -1212,9 +1257,7 @@ impl BundleImportBackend for PostgresTerminologyBackend {
                 }
             }
             if let Err(e) = write_concept_map(&tx, cm, &mut stats).await {
-                stats
-                    .errors
-                    .push(format!("ConceptMap '{}' import failed: {e}", cm.url));
+                stats.record_failure("ConceptMap", &cm.url, &e);
             }
         }
 
