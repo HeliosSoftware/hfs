@@ -1134,7 +1134,10 @@ falls through to the normal REST surface.
   still applies it
   without JavaScript. With no settings
   store configured, there
-  is nothing to render and every rail opens on its page default instead. The
+  is nothing to render and every rail opens on its page default instead. A
+  page opened by a request from another site shows the selection its URL names
+  and records nothing, neither the rail's `last`/`recent` nor the Home chart
+  selection (#3663). The
   async export workspaces' job lists live there too —
   `byTenant.<tenant>.bulkExport.jobs` and `byTenant.<tenant>.sqlExport.jobs` —
   one member per job, keyed by a locally-generated id, written with the same

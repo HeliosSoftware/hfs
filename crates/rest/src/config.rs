@@ -14,7 +14,7 @@
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body (bytes; applies to the decompressed body for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds) |
 //! | `HFS_ENABLE_CORS` | true | Enable CORS |
-//! | `HFS_CORS_ORIGINS` | * | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
+//! | `HFS_CORS_ORIGINS` | * | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none). A `$export` kick-off and `$get-ws-binding-token` sent by `GET` count as writes |
 //! | `HFS_CORS_METHODS` | GET,POST,PUT,PATCH,DELETE,OPTIONS | Allowed methods |
 //! | `HFS_CORS_HEADERS` | Content-Type,Authorization,Accept,If-Match,If-None-Match,Prefer,Content-Encoding | Allowed headers |
 //! | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
@@ -1023,9 +1023,12 @@ pub struct BulkSubmitConfig {
     /// again. Set with `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`.
     pub encrypted_file_fetch_timeout_secs: u64,
     /// Wall-clock budget, in seconds, one run of a manifest may spend on
-    /// input files that could not be opened, added up across its files. An
+    /// input files that could not be fetched, added up across its files: a
+    /// file that could not be opened, and a file whose stream failed after
+    /// it opened, charged from the start of its fetch to the failure. An
     /// encrypted file is downloaded whole as part of opening it, so every
-    /// file that runs out of the budget above is charged here. Once the sum
+    /// file that runs out of the budget above is charged here. Files read to
+    /// their end are never charged. Once the sum
     /// reaches this budget the remaining files are not fetched and the
     /// manifest fails. Set with `HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`.
     pub failed_fetch_budget_secs: u64,

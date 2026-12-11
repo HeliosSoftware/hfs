@@ -12,9 +12,9 @@
 //!    `base` chain is added before the schema itself (pinned by fixture
 //!    `4_required.json`: the base's `required` errors precede the profile's).
 //! 2. Within one schema, keyword validators run in the canonical order
-//!    `fixed, pattern, constraints, required, excluded, binding, elements,
-//!    choices` (the reference validator follows JSON key declaration order;
-//!    no fixture distinguishes).
+//!    `fixed, pattern, constraints, required, excluded, binding, refers,
+//!    elements, choices` (the reference validator follows JSON key
+//!    declaration order; no fixture distinguishes).
 //! 3. Data keys are walked in document order (`serde_json`'s
 //!    `preserve_order`), array items in index order.
 //! 4. Node-level keyword errors precede per-key errors; choice-conflict
@@ -27,6 +27,8 @@
 //! - `excluded` is enforced (the reference implementation crashes on it).
 //! - Dynamic `Resource` schemas are resolved per array item; the reference
 //!   validator leaks them into the shared element set across siblings.
+//! - `refers` is enforced where the reference names its target type (see
+//!   [`super::references`]); the reference validator does not read it.
 //! - A choice branch declared by several layers is counted once per node in
 //!   the multiple-choices-present check (the reference validator counts it
 //!   once per layer, which would false-positive on real profiles).
@@ -495,6 +497,7 @@ fn eval_validators(ctx: &mut WalkCtx<'_>, set: &SchemaSet, data: &Value) {
                 type_hint: schema.type_.clone(),
             });
         }
+        super::references::validate_reference_target(ctx, schema, data);
         if schema.elements.is_some() && !data.is_object() {
             ctx.error(
                 ErrorKind::Type,
