@@ -1042,6 +1042,16 @@ limits keep their defaults; the values and the reasons are documented on
 `MAX_SQL_VALUE_BYTES` in `crates/sof/src/sqlquery/engine.rs`. PostgreSQL is
 not affected.
 
+The rows read from one such statement (the query's own, and each SQL View the
+embedded engine runs) may hold at most 256 MiB of values in total
+(`MAX_SQL_RESULT_BYTES`, not configurable). Text counts its bytes, a BLOB the
+bytes of its base64 form, a number 8 bytes. A result past it is a `422` that
+names the limit (`result exceeds the limit of 268435456 bytes of values for one
+SQL statement`); unlike the row limit it does not cut the result. This bounds
+what the server buffers of a result. It does not bound what SQLite holds while
+the statement runs (a sort or a materialised subquery over large values);
+that is bounded by the row limits and `HFS_SOF_SQLQUERY_TIMEOUT_SECS`.
+
 Cancelling a job (`DELETE` on the status URL) deletes its already-written
 partial shards immediately and stops the job. A job still waiting for an
 `HFS_EXPORT_MAX_CONCURRENCY` slot never starts. A running job stops at its next
