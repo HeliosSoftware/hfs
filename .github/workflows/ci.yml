@@ -621,7 +621,11 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner, so it does not take a
+    # self-hosted one from the test jobs. It is slower there (about 25
+    # minutes, measured on #3871), which costs nothing while `Test Rust` is the
+    # longest job of the run.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
       # test jobs' parallel compiles and links from exhausting memory. Clippy
@@ -638,12 +642,29 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Set up Rust
         uses: ./.github/actions/rust-lint-setup
 
+      # A hosted runner's toolchain has no clippy, and may lack lld, which
+      # rust-lint-setup's linker config names.
+      - name: Prepare the hosted runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          rustup component add clippy
+          command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
+
       - name: Run clippy
+        env:
+          # One job at a time on a hosted runner (16 GB). helios-fhir's
+          # all-versions lib and lib-test checks each need most of that, and at
+          # the default job count they overlap and the runner is shut down
+          # ("The runner has received a shutdown signal", no compiler output).
+          # With one job the lowest free memory measured on #3871 was 1.1 GB,
+          # so if this job starts dying that way, memory is the first suspect.
+          CARGO_BUILD_JOBS: ${{ runner.environment == 'github-hosted' && '1' || 'default' }}
         run: |
           cargo clippy --all-targets --all-features -- -D warnings -A clippy::items_after_test_module -A clippy::large_enum_variant -A clippy::question_mark -A clippy::collapsible_match -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::doc-overindented-list-items -A clippy::doc-lazy-continuation
 
@@ -666,7 +687,7 @@ jobs:
 
       # See the note in `test-rust`.
       - name: Cap target dir size
-        if: always()
+        if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
   lint-backends:
@@ -682,8 +703,7 @@ jobs:
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
     # The Linux leg runs on a GitHub-hosted runner, so it does not wait for a
     # self-hosted one behind the test jobs. Measured on #3871: this job stays
-    # well inside the hosted runner's 16 GB. The all-features clippy job does
-    # not (it is shut down at the default job count), so it stays self-hosted.
+    # well inside the hosted runner's 16 GB at the default job count.
     runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
@@ -750,8 +770,7 @@ jobs:
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
     # The Linux leg runs on a GitHub-hosted runner, so it does not wait for a
     # self-hosted one behind the test jobs. Measured on #3871: this job stays
-    # well inside the hosted runner's 16 GB. The all-features clippy job does
-    # not (it is shut down at the default job count), so it stays self-hosted.
+    # well inside the hosted runner's 16 GB at the default job count.
     runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
