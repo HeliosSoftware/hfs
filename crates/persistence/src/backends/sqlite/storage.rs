@@ -9292,6 +9292,156 @@ mod tests {
         assert!(missing.is_none());
     }
 
+    /// #3775: the bulk-export claim waits for a pooled connection on a
+    /// blocking thread, and a pool that stays busy is an empty poll.
+    #[tokio::test(flavor = "current_thread")]
+    async fn export_claim_waits_for_a_pooled_connection_off_the_runtime() {
+        use crate::core::bulk_export::{BulkExportStorage, ExportRequest, StartExportInput};
+        use crate::core::bulk_export_worker::{ExportClaimStrategy, WorkerId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let job_id = backend
+            .start_export(
+                &tenant,
+                StartExportInput {
+                    request: ExportRequest::system(),
+                    transaction_time: Utc::now(),
+                    request_url: "http://localhost/$export".to_string(),
+                    owner_subject: None,
+                    fhir_version: FhirVersion::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let worker = WorkerId::new("worker-a");
+        let lease_duration = std::time::Duration::from_secs(60);
+
+        let (release, holder) = hold_only_connection(&backend);
+        let skipped = backend
+            .claim_next(&worker, lease_duration, 3)
+            .await
+            .expect("a busy pool is not an error");
+        assert!(skipped.is_none());
+        release.send(()).unwrap();
+        holder.join().unwrap();
+
+        let lease = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.claim_next(&worker, lease_duration, 3),
+        )
+        .await
+        .expect("the queued job is claimed");
+        assert_eq!(lease.job_id, job_id);
+    }
+
+    /// #3775: the same for the bulk-submit manifest claim.
+    #[tokio::test(flavor = "current_thread")]
+    async fn submit_claim_waits_for_a_pooled_connection_off_the_runtime() {
+        use crate::core::bulk_export_worker::WorkerId;
+        use crate::core::bulk_submit::{BulkSubmitProvider, SubmissionId};
+        use crate::core::bulk_submit_worker::SubmitClaimStrategy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let submission = SubmissionId::generate("claim-off-the-runtime");
+        backend
+            .create_submission(&tenant, &submission, None)
+            .await
+            .unwrap();
+        let manifest_id = backend
+            .add_manifest(
+                &tenant,
+                &submission,
+                Some("http://provider/manifest.json"),
+                None,
+            )
+            .await
+            .unwrap()
+            .manifest_id;
+        let worker = WorkerId::new("submit-worker-a");
+        let lease_duration = std::time::Duration::from_secs(60);
+
+        let (release, holder) = hold_only_connection(&backend);
+        let skipped = backend
+            .claim_next_manifest(&worker, lease_duration)
+            .await
+            .expect("a busy pool is not an error");
+        assert!(skipped.is_none());
+        release.send(()).unwrap();
+        holder.join().unwrap();
+
+        let lease = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.claim_next_manifest(&worker, lease_duration),
+        )
+        .await
+        .expect("the pending manifest is claimed");
+        assert_eq!(lease.manifest_id, manifest_id);
+    }
+
+    /// #3775: the job counts the dashboard's reconcile loop reads wait for a
+    /// pooled connection on a blocking thread. The export count gives up on a
+    /// pool that stays busy.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dashboard_job_counts_wait_for_a_pooled_connection_off_the_runtime() {
+        use crate::core::bulk_export::{
+            BulkExportStorage, ExportRequest, ExportStatus, StartExportInput,
+        };
+        use crate::core::bulk_submit::{BulkSubmitProvider, SubmissionId};
+        use crate::core::bulk_submit_worker::SubmitWorkerStorage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        backend
+            .start_export(
+                &tenant,
+                StartExportInput {
+                    request: ExportRequest::system(),
+                    transaction_time: Utc::now(),
+                    request_url: "http://localhost/$export".to_string(),
+                    owner_subject: None,
+                    fhir_version: FhirVersion::default(),
+                },
+            )
+            .await
+            .unwrap();
+        backend
+            .create_submission(&tenant, &SubmissionId::generate("job-counts"), None)
+            .await
+            .unwrap();
+
+        let (release, holder) = hold_only_connection(&backend);
+        let busy = backend
+            .count_exports_by_status(&tenant, ExportStatus::Accepted)
+            .await;
+        assert!(
+            matches!(
+                busy,
+                Err(crate::error::StorageError::Backend(
+                    crate::error::BackendError::PoolExhausted { .. }
+                ))
+            ),
+            "{busy:?}"
+        );
+        release.send(()).unwrap();
+        holder.join().unwrap();
+
+        let queued = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.count_exports_by_status(&tenant, ExportStatus::Accepted),
+        )
+        .await;
+        assert_eq!(queued, 1);
+        let submissions =
+            answer_while_the_pool_is_exhausted(&backend, backend.count_active_submissions(&tenant))
+                .await;
+        assert_eq!(submissions, 1);
+    }
+
     /// A point read on the in-memory database finishes on the first poll: yielding
     /// between a request's read and its write would let another read overlap the
     /// write, which the shared cache fails with `SQLITE_LOCKED`.
