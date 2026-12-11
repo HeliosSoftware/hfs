@@ -15,6 +15,36 @@
 
 use std::sync::Arc;
 
+/// A JSONB containment test equivalent to one [`SqlExpr::WhereExists`], for
+/// PostgreSQL.
+///
+/// The `EXISTS` form unnests every focus step leniently: an array yields its
+/// elements, any other stored value yields itself, a missing field yields
+/// nothing. It then compares each leaf as text (`->>`). `@>` is strict about
+/// both: a pattern array matches only a stored array, and a pattern string
+/// matches only a stored string. So one pattern cannot stand for the `EXISTS`
+/// form on JSON that does not follow the FHIR schema, and this type carries
+/// what makes the two agree on every input:
+///
+/// - `variants` holds one pattern per storage shape the `EXISTS` form
+///   accepts (each focus step stored as an array or as a single value). The
+///   criterion holds when `<focus root>->'<first focus field>'` contains any
+///   of them.
+/// - `non_string_leaves` covers a leaf stored as a JSON number or boolean
+///   whose text equals the literal (`"code": 8462` against `code = '8462'`).
+///   No pattern can express that comparison, because `@>` compares numbers by
+///   value and `->>` by text. Each entry is a jsonpath filter term that is
+///   true for every such value; where one matches, the `EXISTS` form decides.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainsPattern {
+    /// Patterns for `<focus root>->'<first focus field>'`, the shape the FHIR
+    /// schema declares first. Never empty.
+    pub variants: Vec<serde_json::Value>,
+    /// jsonpath filter terms such as `@."code" == 8462`; empty when no
+    /// literal is also the text of a JSON number or boolean.
+    pub non_string_leaves: Vec<String>,
+}
+
 /// A dialect-independent value-level SQL expression.
 ///
 /// Each variant lowers to a SQL fragment via the [`Dialect`](super::dialect::Dialect)
@@ -159,13 +189,10 @@ pub enum SqlExpr {
         predicate: Box<SqlExpr>,
         /// Mirrors `where(crit).empty()` — negate the EXISTS.
         negate: bool,
-        /// Optional schema-verified JSON containment pattern for PostgreSQL
-        /// (`focus_prefix @> pattern::jsonb`): `(prefix_len, pattern)` where
-        /// `prefix_len` is the number of leading `focus` field steps to reach
-        /// the first schema-proven array element, and `pattern` wraps any
-        /// trailing steps plus the conjunction of string-primitive equalities
-        /// and nested containment checks.
-        contains_pattern: Option<(usize, serde_json::Value)>,
+        /// Optional schema-verified JSONB containment test for PostgreSQL
+        /// that returns exactly what the `EXISTS` subquery returns, for any
+        /// stored JSON. See [`ContainsPattern`].
+        contains_pattern: Option<ContainsPattern>,
     },
 
     /// FHIRPath `<focus>.where(<crit>).<navigation>` collapsed to a scalar

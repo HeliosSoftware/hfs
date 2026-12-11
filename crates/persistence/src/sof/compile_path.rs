@@ -27,8 +27,8 @@ use crate::core::sof_runner::SofError;
 
 use super::dialect::is_plain_member_name;
 use super::ir::{
-    BinOp, BoundaryKind, BoundarySide, JsonPath, JsonType, LitValue, PathStep, RowIndexScope,
-    SqlExpr, SqlType, UnaryOp,
+    BinOp, BoundaryKind, BoundarySide, ContainsPattern, JsonPath, JsonType, LitValue, PathStep,
+    RowIndexScope, SqlExpr, SqlType, UnaryOp,
 };
 
 /// Compile-time environment threaded through expression lowering.
@@ -887,23 +887,81 @@ fn schema_array_focus_steps_for_version(
     })
 }
 
-/// Builds a schema-verified JSONB containment `(prefix_len, pattern)` for a
-/// `WhereExists` expression when sound:
+#[cfg(test)]
+thread_local! {
+    static EXISTS_FORM_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the PostgreSQL containment form turned off on this thread,
+/// so `where(...).exists()` compiles to the `EXISTS` form: what the parity
+/// tests compare the containment form against.
+#[cfg(test)]
+pub(in crate::sof) fn with_exists_form_only<T>(f: impl FnOnce() -> T) -> T {
+    EXISTS_FORM_ONLY.with(|flag| flag.set(true));
+    let out = f();
+    EXISTS_FORM_ONLY.with(|flag| flag.set(false));
+    out
+}
+
+/// Most patterns one `where(...).exists()` may expand to. Each focus step and
+/// each nested `where` doubles the count; past this the `EXISTS` form is kept.
+const MAX_CONTAINS_VARIANTS: usize = 16;
+
+/// The jsonpath filter term that is true for a JSON number or boolean stored
+/// under `field` whose text (`->>`) equals `literal`, or `None` when no such
+/// value exists.
+///
+/// PostgreSQL prints a JSONB number as an optional `-`, digits without a
+/// leading zero, and an optional fraction, never with an exponent, so only a
+/// literal of that form can equal one. The term compares by value, which also
+/// accepts `8462.0` for `'8462'`: it only selects the rows the `EXISTS` form
+/// then decides.
+fn non_string_leaf_term(field: &str, literal: &str) -> Option<String> {
+    let is_json_number_text = {
+        let unsigned = literal.strip_prefix('-').unwrap_or(literal);
+        let (int, frac) = match unsigned.split_once('.') {
+            Some((int, frac)) => (int, Some(frac)),
+            None => (unsigned, None),
+        };
+        let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+        digits(int) && (int == "0" || !int.starts_with('0')) && frac.is_none_or(digits)
+    };
+    if !is_json_number_text && literal != "true" && literal != "false" {
+        return None;
+    }
+    // A JSON string is a valid jsonpath member name.
+    let key = serde_json::to_string(field).ok()?;
+    Some(format!("@.{key} == {literal}"))
+}
+
+/// Builds the schema-verified JSONB containment test for a `WhereExists`
+/// expression ([`ContainsPattern`]) when sound:
 /// - `focus` is a plain-field `JsonPath` with at least one schema-proven array
-///   step (first at index `k`; `prefix_len = k + 1`);
+///   step;
 /// - `predicate` is a conjunction of `field = 'literal'` (on single non-array
 ///   string-primitive fields of the leaf element type) and/or nested positive
-///   `WhereExists` expressions that themselves produced a containment pattern
-///   rooted on a single direct child array field of the leaf element;
+///   `WhereExists` expressions that themselves produced a containment test
+///   rooted on a single direct child field of the leaf element;
 /// - when `!env.version_pinned`, every other compiled FHIR version that defines
 ///   the root field agrees on the step cardinalities and string-primitive leaf
-///   fields.
+///   fields;
+/// - no literal is the text of a JSON object or array, and the shapes to
+///   cover stay within [`MAX_CONTAINS_VARIANTS`].
+///
+/// The schema decides only whether the test is worth emitting and which shape
+/// comes first. The result does not rely on the stored JSON following it:
+/// every focus step is covered both as an array and as a single value, as the
+/// `EXISTS` form reads it.
 fn try_build_pg_contains_pattern(
     focus: &SqlExpr,
     iter_root: &str,
     predicate: &SqlExpr,
     env: &CompileEnv,
-) -> Option<(usize, serde_json::Value)> {
+) -> Option<ContainsPattern> {
+    #[cfg(test)]
+    if EXISTS_FORM_ONLY.with(std::cell::Cell::get) {
+        return None;
+    }
     if let SqlExpr::JsonPath { root, .. } = focus
         && !env.version_pinned
         && env.focus_version_ambiguous.contains(root)
@@ -923,6 +981,9 @@ fn try_build_pg_contains_pattern(
     let mut obj = serde_json::Map::new();
     let mut leaf_string_fields = Vec::new();
     let mut has_nested_where = false;
+    // Nested `where` criteria: the child field and its patterns.
+    let mut nested: Vec<(&String, &[serde_json::Value])> = Vec::new();
+    let mut non_string_leaves = Vec::new();
     for conj in conjuncts {
         match conj {
             SqlExpr::BinOp {
@@ -942,7 +1003,9 @@ fn try_build_pg_contains_pattern(
                     }
                     _ => return None,
                 };
-                if lit.contains('\0') {
+                // `->>` prints a stored object or array as its JSON text, which
+                // no pattern can stand for.
+                if lit.contains('\0') || lit.starts_with(['{', '[']) {
                     return None;
                 }
                 let (field_ty, is_array) =
@@ -957,12 +1020,13 @@ fn try_build_pg_contains_pattern(
                 } else {
                     obj.insert(field_name.clone(), serde_json::Value::String(lit.clone()));
                     leaf_string_fields.push(field_name.clone());
+                    non_string_leaves.extend(non_string_leaf_term(field_name, lit));
                 }
             }
             SqlExpr::WhereExists {
                 focus: inner_focus,
                 negate: false,
-                contains_pattern: Some((1, inner_arr)),
+                contains_pattern: Some(inner),
                 ..
             } => {
                 let SqlExpr::JsonPath { root, path, .. } = inner_focus.as_ref() else {
@@ -974,16 +1038,20 @@ fn try_build_pg_contains_pattern(
                 let [PathStep::Field(sub_field)] = path.0.as_slice() else {
                     return None;
                 };
-                if obj.contains_key(sub_field) {
+                if obj.contains_key(sub_field) || nested.iter().any(|(f, _)| *f == sub_field) {
                     return None;
                 }
-                obj.insert(sub_field.clone(), inner_arr.clone());
+                nested.push((sub_field, inner.variants.as_slice()));
+                non_string_leaves.extend(inner.non_string_leaves.iter().cloned());
                 has_nested_where = true;
             }
             _ => return None,
         }
     }
-    if obj.is_empty() {
+    if obj.is_empty() && nested.is_empty() {
+        return None;
+    }
+    if nested.iter().any(|(f, _)| obj.contains_key(*f)) {
         return None;
     }
     if !env.version_pinned {
@@ -1017,21 +1085,60 @@ fn try_build_pg_contains_pattern(
             }
         }
     }
-    // Wrap from the leaf step back up to `first_array_idx` so every step from
-    // `first_array_idx` onward is encoded inside the JSONB containment literal.
-    let mut cur = serde_json::Value::Object(obj);
-    for idx in (first_array_idx..steps.len()).rev() {
-        let (ref name, is_array) = steps[idx];
-        if is_array {
-            cur = serde_json::Value::Array(vec![cur]);
+    // The leaf element: its string equalities, with each nested `where` in
+    // every shape that one accepts.
+    let mut shapes = vec![serde_json::Value::Object(obj)];
+    for (sub_field, inner_variants) in nested {
+        if shapes.len().saturating_mul(inner_variants.len()) > MAX_CONTAINS_VARIANTS {
+            return None;
         }
-        if idx > first_array_idx {
-            let mut wrapper = serde_json::Map::new();
-            wrapper.insert(name.clone(), cur);
-            cur = serde_json::Value::Object(wrapper);
+        let mut next = Vec::with_capacity(shapes.len() * inner_variants.len());
+        for shape in &shapes {
+            for inner in inner_variants {
+                let mut shape = shape.clone();
+                shape
+                    .as_object_mut()?
+                    .insert(sub_field.clone(), inner.clone());
+                next.push(shape);
+            }
         }
+        shapes = next;
     }
-    Some((first_array_idx + 1, cur))
+    // Wrap from the last focus step back to the first. The `EXISTS` form
+    // reads a step's value as its elements when it is an array and as one
+    // element otherwise, so each step is covered in both shapes, the one the
+    // schema declares first. The result is a pattern for
+    // `<focus root>->'<first step>'`.
+    for (idx, (name, is_array)) in steps.iter().enumerate().rev() {
+        if shapes.len().saturating_mul(2) > MAX_CONTAINS_VARIANTS {
+            return None;
+        }
+        let mut next = Vec::with_capacity(shapes.len() * 2);
+        for element in shapes {
+            let as_array = serde_json::Value::Array(vec![element.clone()]);
+            let pair = if *is_array {
+                [as_array, element]
+            } else {
+                [element, as_array]
+            };
+            for value in pair {
+                next.push(if idx == 0 {
+                    value
+                } else {
+                    let mut wrapper = serde_json::Map::new();
+                    wrapper.insert(name.clone(), value);
+                    serde_json::Value::Object(wrapper)
+                });
+            }
+        }
+        shapes = next;
+    }
+    non_string_leaves.sort();
+    non_string_leaves.dedup();
+    Some(ContainsPattern {
+        variants: shapes,
+        non_string_leaves,
+    })
 }
 
 fn collect_and_conjuncts<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {

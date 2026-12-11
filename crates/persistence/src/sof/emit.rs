@@ -322,20 +322,12 @@ fn count_root_data_reads(expr: &SqlExpr) -> usize {
             }
         }
         SqlExpr::Boundary { source, .. } => count_root_data_reads(source).saturating_mul(2),
+        // The PostgreSQL containment form tests one pattern per storage
+        // shape, so it reads the focus as often as the `EXISTS` form does.
         SqlExpr::WhereExists {
-            focus,
-            predicate,
-            contains_pattern,
-            ..
+            focus, predicate, ..
         } => {
-            if contains_pattern.is_some() {
-                // PG JSONB `@>` containment reads the focus prefix once (and
-                // embeds predicate literals into the JSONB pattern).
-                usize::from(matches!(
-                    focus.as_ref(),
-                    SqlExpr::JsonPath { root, .. } if root == "r.data"
-                ))
-            } else if unnest_focus_reads_root_data(focus) || count_root_data_reads(predicate) > 0 {
+            if unnest_focus_reads_root_data(focus) || count_root_data_reads(predicate) > 0 {
                 2
             } else {
                 0
@@ -2336,12 +2328,35 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
             contains_pattern,
         } => {
             if ctx.dialect.name() == "postgres"
-                && let Some((prefix_len, pattern)) = contains_pattern
-                && let Some(focus_jsonb) = emit_pg_jsonb_path_prefix(focus, *prefix_len)
-                && let Ok(pattern_json) = serde_json::to_string(pattern)
+                && let Some(pattern) = contains_pattern
+                && let Some(first_step) = emit_pg_first_focus_step(focus)
             {
-                let lit = lower_string_literal(&pattern_json, ctx.dialect)?;
-                let expr = format!("COALESCE(({focus_jsonb}) @> {lit}::jsonb, false)");
+                // One `@>` per storage shape the `EXISTS` form accepts; see
+                // `ContainsPattern`.
+                let mut tests = Vec::with_capacity(pattern.variants.len());
+                for variant in &pattern.variants {
+                    let json =
+                        serde_json::to_string(variant).map_err(|e| SofError::Uncompilable {
+                            reason: format!("containment pattern is not serializable: {e}"),
+                        })?;
+                    let lit = lower_string_literal(&json, ctx.dialect)?;
+                    tests.push(format!("({first_step}) @> {lit}::jsonb"));
+                }
+                let mut expr = format!("COALESCE({}, false)", tests.join(" OR "));
+                if !pattern.non_string_leaves.is_empty() {
+                    // A literal that is also the text of a JSON number or
+                    // boolean: `->>` matches that stored value and no
+                    // pattern does. Where the focus holds one, the `EXISTS`
+                    // form decides.
+                    let path = format!("$.** ? ({})", pattern.non_string_leaves.join(" || "));
+                    let path_lit = lower_string_literal(&path, ctx.dialect)?;
+                    let unnest = emit_where_exists_unnest(focus, iter_alias, ctx)?;
+                    let pred_sql = lower_expr(predicate, ctx)?;
+                    expr = format!(
+                        "({expr} OR (COALESCE(({first_step}) @? {path_lit}::jsonpath, false) \
+                         AND EXISTS (SELECT 1 {unnest} WHERE {pred_sql})))"
+                    );
+                }
                 return Ok(if *negate {
                     format!("NOT ({expr})")
                 } else {
@@ -2882,27 +2897,19 @@ fn emit_where_exists_unnest(
     Ok(format!("FROM {}", one(focus, iter_alias)?))
 }
 
-/// Emits a PostgreSQL JSONB navigation expression (`r.data->'a'` or
-/// `r.data#>'{a,b}'`) for the leading `prefix_len` plain-field steps of `focus`.
-fn emit_pg_jsonb_path_prefix(focus: &SqlExpr, prefix_len: usize) -> Option<String> {
+/// Emits `<root>->'<first field>'` for a focus path of plain field steps:
+/// the value a [`ContainsPattern`](super::ir::ContainsPattern) is tested on.
+fn emit_pg_first_focus_step(focus: &SqlExpr) -> Option<String> {
     let SqlExpr::JsonPath { root, path, .. } = focus else {
         return None;
     };
-    if prefix_len == 0 || prefix_len > path.0.len() {
+    if !path.0.iter().all(|s| matches!(s, PathStep::Field(_))) {
         return None;
     }
-    let segments: Vec<&str> = path.0[..prefix_len]
-        .iter()
-        .map(|s| match s {
-            PathStep::Field(name) => Some(name.as_str()),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if segments.len() == 1 {
-        Some(format!("{root}->{}", pg_key_literal(segments[0])))
-    } else {
-        Some(format!("{root}#>{}", pg_path_array_literal(&segments)))
-    }
+    let PathStep::Field(first) = path.0.first()? else {
+        return None;
+    };
+    Some(format!("{root}->{}", pg_key_literal(first)))
 }
 
 /// Two-argument `json_each(<root>, '$.field')` over a field the schema says is

@@ -920,3 +920,9 @@ mod jit_guard_tests;
 /// on PostgreSQL 16 and 18 (starts containers).
 #[cfg(test)]
 mod barrier_plan_tests;
+
+/// The `@>` containment form of `where(...).exists()` against the `EXISTS`
+/// form, on stored JSON that does not follow the FHIR schema (starts
+/// containers).
+#[cfg(test)]
+mod containment_parity_tests;

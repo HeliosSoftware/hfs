@@ -794,27 +794,46 @@ mod tests {
         assert!(q.sql.contains("r.data#>>'{name,family}'"), "{}", q.sql);
     }
 
+    /// The containment test over `value` for `patterns`, as the emitter
+    /// writes it: one `@>` per storage shape.
+    fn pg_contains(value: &str, patterns: &[String]) -> String {
+        let tests: Vec<String> = patterns
+            .iter()
+            .map(|p| format!("({value}) @> '{p}'::jsonb"))
+            .collect();
+        format!("COALESCE({}, false)", tests.join(" OR "))
+    }
+
     #[test]
     fn test_pg_where_exists_lowers_to_jsonb_containment_when_schema_proves_array() {
-        // Nested array-of-array (ServiceRequest.category[].coding[]):
+        // Nested array-of-array (ServiceRequest.category[].coding[]). Every
+        // step is covered as an array and as a single value, the declared
+        // shape first.
         let sr = json!({
             "resourceType": "ViewDefinition",
             "resource": "ServiceRequest",
             "status": "active",
             "where": [{
-                "path": "category.where(coding.where(system = 'http://snomed.info/sct' and code = '108252007').exists()).exists()"
+                "path": "category.where(coding.where(system = 'http://snomed.info/sct' and code = 'procedure').exists()).exists()"
             }],
             "select": [{"column": [{"path": "id", "name": "id"}]}]
         });
+        let leaf = r#"{"system":"http://snomed.info/sct","code":"procedure"}"#;
+        let category_patterns = [
+            format!(r#"[{{"coding":[{leaf}]}}]"#),
+            format!(r#"{{"coding":[{leaf}]}}"#),
+            format!(r#"[{{"coding":{leaf}}}]"#),
+            format!(r#"{{"coding":{leaf}}}"#),
+        ];
         let q = compile_pg(sr.clone()).unwrap();
         assert!(
-            q.sql.contains(
-                "COALESCE((r.data->'category') @> '[{\"coding\":[{\"system\":\"http://snomed.info/sct\",\"code\":\"108252007\"}]}]'::jsonb, false)"
-            ),
+            q.sql
+                .contains(&pg_contains("r.data->'category'", &category_patterns)),
             "{}",
             q.sql
         );
         assert!(!q.sql.contains("EXISTS"), "{}", q.sql);
+        assert!(!q.sql.contains("@?"), "{}", q.sql);
         // SQLite keeps EXISTS.
         let sq = compile(sr).unwrap();
         assert!(sq.sql.contains("EXISTS"), "{}", sq.sql);
@@ -829,30 +848,37 @@ mod tests {
             }],
             "select": [{"column": [{"path": "id", "name": "id"}]}]
         });
+        let leaf = r#"{"system":"http://loinc.org","code":"2947-0"}"#;
         let q = compile_pg(obs).unwrap();
-        assert!(
-            q.sql.contains(
-                "NOT (COALESCE((r.data#>'{code,coding}') @> '[{\"system\":\"http://loinc.org\",\"code\":\"2947-0\"}]'::jsonb, false))"
-            ),
-            "{}",
-            q.sql
+        let expected = format!(
+            "NOT ({})",
+            pg_contains(
+                "r.data->'code'",
+                &[
+                    format!(r#"{{"coding":[{leaf}]}}"#),
+                    format!(r#"[{{"coding":[{leaf}]}}]"#),
+                    format!(r#"{{"coding":{leaf}}}"#),
+                    format!(r#"[{{"coding":{leaf}}}]"#),
+                ]
+            )
         );
+        assert!(q.sql.contains(&expected), "{}", q.sql);
 
         // Multi-step array-of-array (ServiceRequest.category.coding.where(...)):
+        // the same shapes as the nested form above.
         let sr_flat = json!({
             "resourceType": "ViewDefinition",
             "resource": "ServiceRequest",
             "status": "active",
             "where": [{
-                "path": "category.coding.where(system = 'http://snomed.info/sct' and code = '108252007').exists()"
+                "path": "category.coding.where(system = 'http://snomed.info/sct' and code = 'procedure').exists()"
             }],
             "select": [{"column": [{"path": "id", "name": "id"}]}]
         });
         let q = compile_pg(sr_flat).unwrap();
         assert!(
-            q.sql.contains(
-                "COALESCE((r.data->'category') @> '[{\"coding\":[{\"system\":\"http://snomed.info/sct\",\"code\":\"108252007\"}]}]'::jsonb, false)"
-            ),
+            q.sql
+                .contains(&pg_contains("r.data->'category'", &category_patterns)),
             "{}",
             q.sql
         );
@@ -865,11 +891,25 @@ mod tests {
             "where": [{"path": "component.code.coding.where(code = '8480-6').exists()"}],
             "select": [{"column": [{"path": "id", "name": "id"}]}]
         });
+        let leaf = r#"{"code":"8480-6"}"#;
+        let coding = [
+            format!(r#"{{"coding":[{leaf}]}}"#),
+            format!(r#"{{"coding":{leaf}}}"#),
+        ];
+        let mut component_patterns = Vec::new();
+        for coding in &coding {
+            for code in [
+                format!(r#"{{"code":{coding}}}"#),
+                format!(r#"{{"code":[{coding}]}}"#),
+            ] {
+                component_patterns.push(format!("[{code}]"));
+                component_patterns.push(code);
+            }
+        }
         let q = compile_pg(comp).unwrap();
         assert!(
-            q.sql.contains(
-                "COALESCE((r.data->'component') @> '[{\"code\":{\"coding\":[{\"code\":\"8480-6\"}]}}]'::jsonb, false)"
-            ),
+            q.sql
+                .contains(&pg_contains("r.data->'component'", &component_patterns)),
             "{}",
             q.sql
         );
@@ -885,6 +925,93 @@ mod tests {
         let q = compile_pg(non_conj).unwrap();
         assert!(q.sql.contains("EXISTS (SELECT 1"), "{}", q.sql);
         assert!(!q.sql.contains("@>"), "{}", q.sql);
+    }
+
+    /// A literal that is also the text of a JSON number or boolean matches a
+    /// stored number or boolean under `->>`, which no `@>` pattern can
+    /// express. The containment test then adds the `EXISTS` form for the rows
+    /// that hold such a value.
+    #[test]
+    fn test_pg_containment_keeps_exists_for_literals_that_read_as_json_numbers() {
+        let view = |code: &str| {
+            json!({
+                "resourceType": "ViewDefinition",
+                "resource": "Observation",
+                "status": "active",
+                "where": [{"path": format!("code.coding.where(code = '{code}').exists()")}],
+                "select": [{"column": [{"path": "id", "name": "id"}]}]
+            })
+        };
+        for (code, term) in [
+            ("38341003", r#"@."code" == 38341003"#),
+            ("-1.50", r#"@."code" == -1.50"#),
+            ("0", r#"@."code" == 0"#),
+            ("true", r#"@."code" == true"#),
+            ("false", r#"@."code" == false"#),
+        ] {
+            let q = compile_pg(view(code)).unwrap();
+            let leaf = format!(r#"{{"code":"{code}"}}"#);
+            let contains = pg_contains(
+                "r.data->'code'",
+                &[
+                    format!(r#"{{"coding":[{leaf}]}}"#),
+                    format!(r#"[{{"coding":[{leaf}]}}]"#),
+                    format!(r#"{{"coding":{leaf}}}"#),
+                    format!(r#"[{{"coding":{leaf}}}]"#),
+                ],
+            );
+            let expected = format!(
+                "({contains} OR (COALESCE((r.data->'code') @? '$.** ? ({term})'::jsonpath, false) \
+                 AND EXISTS (SELECT 1 FROM "
+            );
+            assert!(q.sql.contains(&expected), "{code}: {}", q.sql);
+            assert!(
+                q.sql.contains("WHERE (w0.value->>'code' = "),
+                "{code}: {}",
+                q.sql
+            );
+        }
+        // No JSON number prints like these, so the patterns alone are exact.
+        for code in ["007", "1e3", "1.", ".5", "+1", "8462-4", "NaN", "null"] {
+            let q = compile_pg(view(code)).unwrap();
+            assert!(q.sql.contains("@>"), "{code}: {}", q.sql);
+            assert!(!q.sql.contains("@?"), "{code}: {}", q.sql);
+            assert!(!q.sql.contains("EXISTS"), "{code}: {}", q.sql);
+        }
+        // `->>` prints a stored object or array as JSON text: no pattern.
+        for code in ["{}", "[1]"] {
+            let q = compile_pg(view(code)).unwrap();
+            assert!(!q.sql.contains("@>"), "{code}: {}", q.sql);
+            assert!(q.sql.contains("EXISTS (SELECT 1"), "{code}: {}", q.sql);
+        }
+    }
+
+    /// Past sixteen storage shapes the `EXISTS` form is kept.
+    #[test]
+    fn test_pg_containment_is_not_used_past_the_shape_limit() {
+        let view = |path: &str| {
+            json!({
+                "resourceType": "ViewDefinition",
+                "resource": "Patient",
+                "status": "active",
+                "where": [{"path": path}],
+                "select": [{"column": [{"path": "id", "name": "id"}]}]
+            })
+        };
+        // Three steps: eight shapes.
+        let q = compile_pg(view(
+            "contact.relationship.coding.where(code = 'x').exists()",
+        ))
+        .unwrap();
+        assert_eq!(q.sql.matches("@>").count(), 8, "{}", q.sql);
+        assert!(!q.sql.contains("EXISTS"), "{}", q.sql);
+        // Five steps would be thirty-two.
+        let q = compile_pg(view(
+            "contact.organization.identifier.type.coding.where(code = 'x').exists()",
+        ))
+        .unwrap();
+        assert!(!q.sql.contains("@>"), "{}", q.sql);
+        assert!(q.sql.contains("EXISTS (SELECT 1"), "{}", q.sql);
     }
 
     #[test]
@@ -1910,9 +2037,10 @@ mod tests {
             fenced.sql
         );
 
-        // `id` (native r.id = 0 r.data reads) + a single `@>` containment
-        // WhereExists (1 r.data read) -> 1 read total -> skips detoast fence.
-        let unfenced = compile_pg(json!({
+        // `id` (native r.id = 0 r.data reads) + a containment WhereExists,
+        // which tests one `@>` pattern per storage shape (4 r.data reads)
+        // -> MUST fence, as the `EXISTS` form it replaces does.
+        let containment = compile_pg(json!({
             "resourceType": "ViewDefinition",
             "resource": "Observation",
             "status": "active",
@@ -1921,11 +2049,11 @@ mod tests {
         }))
         .unwrap();
         assert!(
-            !unfenced.sql.contains("jsonb_extract_path"),
-            "expected direct scan for id + single @> containment:\n{}",
-            unfenced.sql
+            containment.sql.contains("jsonb_extract_path(res.data"),
+            "expected detoast fence for id + @> containment:\n{}",
+            containment.sql
         );
-        assert!(unfenced.sql.contains("@>"), "{}", unfenced.sql);
+        assert!(containment.sql.contains("@>"), "{}", containment.sql);
     }
 
     #[cfg(all(feature = "R4", feature = "R5"))]
