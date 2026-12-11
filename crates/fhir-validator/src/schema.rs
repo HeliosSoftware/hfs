@@ -267,11 +267,16 @@ pub struct Slice {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Match {
-    /// `pattern` | `binding` | `profile` | `type` (the reference validator
-    /// only implements `pattern`; we start there too).
+    /// `pattern` | `binding` | `profile` | `type` | `exists` | `extension` |
+    /// `all`. `exists` carries `[{path, exists}]`; `extension` is a
+    /// `{url, pattern | extension}` chain. `all` ANDs nested match objects.
+    /// `resolve-ref` follows a Reference against the instance graph plus any
+    /// `ValidationOptions::resolution_resources` the caller supplied.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub type_: Option<String>,
-    /// The pattern / binding / profile / type payload.
+    /// The pattern / binding / profile / type / exists / extension payload. A
+    /// `type`, `profile` or `binding` leaf is a string, or an array of strings
+    /// that match when any one does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
     /// Match against the resolved reference target instead of the reference

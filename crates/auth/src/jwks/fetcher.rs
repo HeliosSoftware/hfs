@@ -47,8 +47,12 @@ pub struct JwksFetcher {
 
 impl JwksFetcher {
     /// Create a new JWKS fetcher with a shared HTTP client.
+    ///
+    /// The client follows no redirect: a 3xx from the JWKS endpoint fails the
+    /// fetch, so signing keys are read only from the configured URL.
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
             .expect("Failed to build HTTP client");
@@ -190,5 +194,45 @@ mod tests {
         );
         assert_eq!(parse_max_age("no-cache"), None);
         assert_eq!(parse_max_age(""), None);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for status in [301u16, 302, 307, 308] {
+            let other = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": []})),
+                )
+                .mount(&other)
+                .await;
+            let location = format!("{}/jwks", other.uri());
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(status).insert_header("Location", location.as_str()),
+                )
+                .mount(&server)
+                .await;
+
+            let result = JwksFetcher::new()
+                .fetch(&format!("{}/jwks", server.uri()))
+                .await;
+
+            match result {
+                Err(AuthError::JwksFetchError(message)) => {
+                    assert!(message.contains(&status.to_string()), "{message}");
+                }
+                Err(unexpected) => panic!("expected JwksFetchError, got {unexpected:?}"),
+                Ok(_) => panic!("a {status} was followed"),
+            }
+            assert_eq!(
+                other.received_requests().await.unwrap().len(),
+                0,
+                "a {status} reached the redirect target"
+            );
+        }
     }
 }
