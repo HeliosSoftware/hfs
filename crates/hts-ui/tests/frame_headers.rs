@@ -47,6 +47,20 @@ fn assert_framing_denied(headers: &HeaderMap, what: &str) {
         "{what}"
     );
     assert_eq!(values(headers, header::X_FRAME_OPTIONS), ["DENY"], "{what}");
+    assert_sniffing_refused_and_referrer_kept_on_origin(headers, what);
+}
+
+fn assert_sniffing_refused_and_referrer_kept_on_origin(headers: &HeaderMap, what: &str) {
+    assert_eq!(
+        values(headers, header::X_CONTENT_TYPE_OPTIONS),
+        ["nosniff"],
+        "{what}"
+    );
+    assert_eq!(
+        values(headers, header::REFERRER_POLICY),
+        ["same-origin"],
+        "{what}"
+    );
 }
 
 #[tokio::test]
@@ -77,6 +91,20 @@ async fn an_htmx_fragment_may_not_be_framed() {
 }
 
 #[tokio::test]
+async fn an_embedded_asset_carries_the_headers_too() {
+    let response = app()
+        .oneshot(
+            Request::get("/ui/hts/assets/app.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_framing_denied(response.headers(), "embedded asset");
+}
+
+#[tokio::test]
 async fn listed_origins_are_named_and_x_frame_options_is_left_out() {
     let allowed = helios_hts_ui::FrameAncestors::parse("https://portal.example.org")
         .expect("a valid allow-list");
@@ -94,4 +122,5 @@ async fn listed_origins_are_named_and_x_frame_options_is_left_out() {
         ["frame-ancestors https://portal.example.org", SCRIPT_POLICY]
     );
     assert!(response.headers().get(header::X_FRAME_OPTIONS).is_none());
+    assert_sniffing_refused_and_referrer_kept_on_origin(response.headers(), "listed origins");
 }

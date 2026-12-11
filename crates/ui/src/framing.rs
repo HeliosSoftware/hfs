@@ -11,6 +11,9 @@
 //! [`helios_ui_chrome::scripting`] as a second `Content-Security-Policy`
 //! header, so a page runs script only from the UI's own origin. A browser
 //! enforces every policy it is sent.
+//!
+//! They also carry the `X-Content-Type-Options` and `Referrer-Policy` values
+//! of [`helios_ui_chrome::response_headers`] (#3648).
 
 use std::sync::{Arc, RwLock};
 
@@ -22,6 +25,7 @@ use axum::{
 };
 use helios_ui_chrome::{
     framing::FrameAncestors,
+    response_headers,
     scripting::{SCRIPT_POLICY, sets_directive},
 };
 
@@ -67,9 +71,10 @@ impl FramingHeaders {
         Arc::new(headers)
     }
 
-    /// Adds the framing policy and the script policy to a response. A
-    /// `frame-ancestors` directive, a `script-src` directive or an
-    /// `X-Frame-Options` value the handler set itself is left as it is.
+    /// Adds the framing policy, the script policy, `X-Content-Type-Options`
+    /// and `Referrer-Policy` to a response. A `frame-ancestors` directive, a
+    /// `script-src` directive or a value of one of the other three headers
+    /// that the handler set itself is left as it is.
     /// Directive names are matched whole: a handler's `script-src-elem` is
     /// not a `script-src`, and the script policy is still added (#3679).
     fn apply(&self, headers: &mut HeaderMap) {
@@ -99,11 +104,20 @@ impl FramingHeaders {
                 .entry(header::X_FRAME_OPTIONS)
                 .or_insert_with(|| value.clone());
         }
+        headers
+            .entry(header::X_CONTENT_TYPE_OPTIONS)
+            .or_insert(HeaderValue::from_static(
+                response_headers::CONTENT_TYPE_OPTIONS,
+            ));
+        headers
+            .entry(header::REFERRER_POLICY)
+            .or_insert(HeaderValue::from_static(response_headers::REFERRER_POLICY));
     }
 }
 
-/// Middleware: stamps the framing policy and the script policy on every
-/// response of the UI router.
+/// Middleware: stamps the framing policy, the script policy,
+/// `X-Content-Type-Options` and `Referrer-Policy` on every response of the UI
+/// router.
 pub(crate) async fn restrict_framing(
     headers: Arc<FramingHeaders>,
     request: Request,
@@ -221,5 +235,34 @@ mod tests {
             ["default-src 'self'; Frame-Ancestors 'self'", SCRIPT_POLICY]
         );
         assert_eq!(values(&headers, header::X_FRAME_OPTIONS), ["SAMEORIGIN"]);
+    }
+
+    #[test]
+    fn sniffing_is_refused_and_the_referrer_stays_on_the_origin() {
+        let policy = FrameAncestors::parse("https://portal.example.org").unwrap();
+        for policy in [FrameAncestors::none(), policy] {
+            let headers = applied(&policy, HeaderMap::new());
+            assert_eq!(
+                values(&headers, header::X_CONTENT_TYPE_OPTIONS),
+                ["nosniff"]
+            );
+            assert_eq!(values(&headers, header::REFERRER_POLICY), ["same-origin"]);
+        }
+    }
+
+    #[test]
+    fn a_sniffing_or_referrer_decision_of_the_handler_is_not_overridden() {
+        let mut existing = HeaderMap::new();
+        existing.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("sniff"),
+        );
+        existing.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        let headers = applied(&FrameAncestors::none(), existing);
+        assert_eq!(values(&headers, header::X_CONTENT_TYPE_OPTIONS), ["sniff"]);
+        assert_eq!(values(&headers, header::REFERRER_POLICY), ["no-referrer"]);
     }
 }
