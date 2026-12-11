@@ -61,7 +61,10 @@
 //!   core pack for `slice_binding_version`. With neither set, that URL matches
 //!   only when the instance literally carries it. Mixed-kind discriminator
 //!   sets AND together as `type: "all"`.
-//! - `refers` (reference target types) is carried but not enforced.
+//! - `refers` (reference target types) is enforced only where the reference
+//!   names its target type (`Type/id`, an absolute URL ending in one, or
+//!   `Reference.type`). `canonical` targets, and whether the target exists
+//!   or conforms to a target *profile*, are not checked.
 //! - `extensible`-strength bindings are never checked (only `required`,
 //!   per the FHIR Schema spec); a warning mode may come later.
 //! - Constraint evaluation resolves `%resource`/`%rootResource` (and
