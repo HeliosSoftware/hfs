@@ -1646,6 +1646,7 @@ const TERMINOLOGY_UNREACHABLE: &str = "terminology server unreachable";
 /// | `404` (unknown ValueSet / code system), other `4xx` | `400`      |
 /// | `501` (operation not supported)                 | `501`          |
 /// | other `5xx`, unreachable, unusable response     | `503`          |
+/// | `3xx` (a redirect that was not followed)        | `503`          |
 ///
 /// The terminology server's response body and transport error text are not
 /// echoed to the client; the caller logs them.
@@ -2584,8 +2585,9 @@ mod tests {
             map(server(501, "{}")),
             RestError::NotImplemented { .. }
         ));
-        // Other server errors, unreachable, unusable answer.
-        for status in [500, 502, 503] {
+        // A redirect that was not followed, other server errors, unreachable,
+        // unusable answer.
+        for status in [302, 307, 308, 500, 502, 503] {
             assert!(
                 matches!(
                     map(server(status, "{}")),

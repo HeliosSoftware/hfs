@@ -81,3 +81,5 @@ With it set but an expansion failing (unknown ValueSet, HTS `422`
 (`400` / `422` / `501` / `503`); lenient handling (the default) drops the
 parameter and adds a `search.mode = outcome` warning entry to the first
 searchset page (#3466). See `crates/rest/README.md` for the full rules.
+HFS follows a redirect from the terminology server only on the same scheme,
+host and port; any other `3xx` is a failed expansion (#3639).

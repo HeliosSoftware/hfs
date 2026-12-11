@@ -247,6 +247,12 @@ pub struct ImportStats {
     /// resource once per chunk that was refused.
     #[serde(skip)]
     pub refused: Vec<RefusedResource>,
+    /// Entries of `errors` that describe a server fault, as the position in
+    /// `errors` and the text a response carries in its place. `errors` keeps
+    /// the full text, which can hold database driver text, for the CLI and
+    /// the log. A response is built from [`Self::client_errors`] (#3646).
+    #[serde(skip)]
+    pub withheld: Vec<(usize, String)>,
 }
 
 /// A resource an import left out because a REST resource holds its canonical
@@ -282,9 +288,56 @@ impl ImportStats {
         self.value_sets = self.value_sets.saturating_add(other.value_sets);
         self.concept_maps = self.concept_maps.saturating_add(other.concept_maps);
         self.concepts = self.concepts.saturating_add(other.concepts);
-        self.errors.extend(other.errors);
+        self.extend_errors(other.errors, other.withheld);
         self.conflicts = self.conflicts.saturating_add(other.conflicts);
         self.refused.extend(other.refused);
+    }
+
+    /// Append `errors`, keeping `withheld` pointed at the entries it describes.
+    fn extend_errors(&mut self, errors: Vec<String>, withheld: Vec<(usize, String)>) {
+        let offset = self.errors.len();
+        self.withheld.extend(
+            withheld
+                .into_iter()
+                .map(|(index, text)| (offset + index, text)),
+        );
+        self.errors.extend(errors);
+    }
+
+    /// List in `errors` that the write of one resource failed.
+    ///
+    /// `errors` gets the full text of `error`. When `error` is a server fault
+    /// it is also logged, and [`Self::client_errors`] answers
+    /// [`SERVER_FAULT_MESSAGE`](crate::error::SERVER_FAULT_MESSAGE) for the
+    /// entry instead.
+    pub(crate) fn record_failure(&mut self, resource_type: &str, url: &str, error: &HtsError) {
+        if error.is_server_fault() {
+            let span = tracing::error_span!("import_resource", resource_type, url);
+            span.in_scope(|| error.log_server_fault());
+            self.withheld.push((
+                self.errors.len(),
+                format!(
+                    "{resource_type} '{url}' import failed: {}",
+                    crate::error::SERVER_FAULT_MESSAGE
+                ),
+            ));
+        }
+        self.errors
+            .push(format!("{resource_type} '{url}' import failed: {error}"));
+    }
+
+    /// `errors` as a response may carry it: an entry for a server fault names
+    /// the resource and carries
+    /// [`SERVER_FAULT_MESSAGE`](crate::error::SERVER_FAULT_MESSAGE) in place
+    /// of the fault's own message. The other entries are unchanged.
+    pub fn client_errors(&self) -> Vec<String> {
+        let mut errors = self.errors.clone();
+        for (index, text) in &self.withheld {
+            if let Some(entry) = errors.get_mut(*index) {
+                entry.clone_from(text);
+            }
+        }
+        errors
     }
 
     /// Count a refusal by `check_import_owner` as a conflict and remember
@@ -314,7 +367,7 @@ impl ImportStats {
     /// For importers that write a terminology in several chunks and tally the
     /// resource counts themselves.
     pub fn take_errors(&mut self, chunk: ImportStats) {
-        self.errors.extend(chunk.errors);
+        self.extend_errors(chunk.errors, chunk.withheld);
         self.conflicts = self.conflicts.saturating_add(chunk.conflicts);
         self.refused.extend(chunk.refused);
     }
@@ -522,6 +575,54 @@ mod tests {
         merged.merge(chunk);
         merged.merge(taken);
         assert_eq!((merged.conflicts, merged.refused.len()), (2, 2));
+    }
+
+    #[test]
+    fn client_errors_withhold_server_faults_and_keep_the_other_entries() {
+        use crate::error::SERVER_FAULT_MESSAGE;
+
+        let mut first = ImportStats::default();
+        first.errors.push("ValueSet missing url".into());
+        first.record_failure(
+            "CodeSystem",
+            "http://example.org/cs",
+            &HtsError::StorageError("no such table: concepts".into()),
+        );
+        first.record_failure(
+            "ValueSet",
+            "http://example.org/vs",
+            &HtsError::Conflict("held by a REST resource".into()),
+        );
+
+        let mut second = ImportStats::default();
+        second.record_failure(
+            "ConceptMap",
+            "http://example.org/cm",
+            &HtsError::Internal("JSON serialization failed".into()),
+        );
+
+        let full = [
+            "ValueSet missing url",
+            "CodeSystem 'http://example.org/cs' import failed: Storage error: no such table: concepts",
+            "ValueSet 'http://example.org/vs' import failed: Resource conflict: held by a REST resource",
+            "ConceptMap 'http://example.org/cm' import failed: Internal error: JSON serialization failed",
+        ];
+        let client = [
+            full[0].to_string(),
+            format!("CodeSystem 'http://example.org/cs' import failed: {SERVER_FAULT_MESSAGE}"),
+            full[2].to_string(),
+            format!("ConceptMap 'http://example.org/cm' import failed: {SERVER_FAULT_MESSAGE}"),
+        ];
+
+        let mut merged = first.clone();
+        merged.merge(second.clone());
+        assert_eq!(merged.errors, full);
+        assert_eq!(merged.client_errors(), client);
+
+        let mut taken = first;
+        taken.take_errors(second);
+        assert_eq!(taken.errors, full);
+        assert_eq!(taken.client_errors(), client);
     }
 
     #[test]

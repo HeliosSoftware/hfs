@@ -118,6 +118,33 @@ async fn remote_resolve_fetches_from_trusted_server() {
     assert_eq!(rows[0]["patient_family"], serde_json::json!("Remote"));
 }
 
+/// A bundle resource sharing the remote reference's `Type/id` neither stops
+/// the fetch nor stands in for the remote resource (#3214).
+#[tokio::test]
+async fn remote_resolve_is_not_shadowed_by_a_local_resource_with_the_same_type_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/Patient/pat-remote"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "resourceType": "Patient", "id": "pat-remote", "name": [{ "family": "Remote" }]
+        })))
+        .mount(&server)
+        .await;
+
+    let base = server.uri();
+    let b = bundle(&[
+        encounter_referencing("enc-1", &format!("{base}/Patient/pat-remote")),
+        serde_json::json!({
+            "resourceType": "Patient", "id": "pat-remote", "name": [{ "family": "Local" }]
+        }),
+    ]);
+    let cfg = config(&base, 1, 256);
+
+    let rows = run(view(subject_resolve_view()), b, &cfg).await;
+    assert_eq!(rows.len(), 1, "rows: {rows:#?}");
+    assert_eq!(rows[0]["patient_family"], serde_json::json!("Remote"));
+}
+
 /// A reference whose host is NOT allowlisted is never fetched; the column is null.
 #[tokio::test]
 async fn remote_resolve_skips_non_allowlisted_host() {

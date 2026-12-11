@@ -10,27 +10,174 @@
 //! # FHIR specification
 //! <https://hl7.org/fhir/conceptmap-operation-closure.html>
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::{
     Json,
     extract::{RawQuery, State},
     http::{HeaderMap, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use helios_persistence::tenant::TenantContext;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::error::HtsError;
+use crate::error::{BUSY_RETRY_AFTER_SECS, HtsError};
 use crate::state::AppState;
 use crate::traits::{ConceptMapOperations, TerminologyBackend};
-use crate::types::{ClosureRequest, CodingConcept};
+use crate::types::{ClosureConceptMap, ClosureRequest, CodingConcept};
 
-use super::format::{fhir_respond, negotiate_format};
+use super::format::{ResponseFormat, negotiate_format, push_xml_escaped};
 use super::params::extract_parameter_array;
 
 /// Most `concept` parameters one `$closure` request may carry. Each distinct
 /// code costs one ancestor walk, and the answer pairs every code with every
 /// other.
 pub const MAX_CLOSURE_CONCEPTS: usize = 1000;
+
+/// How many `$closure` answers may be built at once.
+///
+/// One answer holds up to `MAX_CLOSURE_TARGETS` targets, so the slots bound
+/// what the requests being answered hold between them (#3506).
+pub const CLOSURE_SLOTS: usize = 8;
+
+/// How long a `$closure` request waits for a slot before it is refused. It
+/// holds no database connection while it waits.
+const CLOSURE_SLOT_WAIT: Duration = Duration::from_secs(BUSY_RETRY_AFTER_SECS);
+
+/// The slots `$closure` answers are built in; see [`CLOSURE_SLOTS`].
+#[derive(Clone)]
+pub(crate) struct ClosureSlots {
+    semaphore: Arc<Semaphore>,
+    wait: Duration,
+}
+
+impl ClosureSlots {
+    pub(crate) fn new(slots: usize, wait: Duration) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(slots)),
+            wait,
+        }
+    }
+
+    /// Waits for a slot, and refuses with [`HtsError::Busy`] when none frees
+    /// up in time.
+    pub(crate) async fn acquire(&self) -> Result<SemaphorePermit<'_>, HtsError> {
+        match tokio::time::timeout(self.wait, self.semaphore.acquire()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(HtsError::Busy(
+                "Too many $closure requests are being answered; retry shortly".into(),
+            )),
+        }
+    }
+}
+
+impl Default for ClosureSlots {
+    fn default() -> Self {
+        Self::new(CLOSURE_SLOTS, CLOSURE_SLOT_WAIT)
+    }
+}
+
+/// The Parameters resource answering `$closure`: one `return` parameter
+/// holding the ConceptMap.
+#[derive(Serialize)]
+struct ClosureParameters<'a> {
+    #[serde(rename = "resourceType")]
+    resource_type: &'static str,
+    parameter: Vec<ReturnParameter<'a>>,
+}
+
+#[derive(Serialize)]
+struct ReturnParameter<'a> {
+    name: &'static str,
+    resource: &'a ClosureConceptMap,
+}
+
+impl<'a> ClosureParameters<'a> {
+    fn new(concept_map: Option<&'a ClosureConceptMap>) -> Self {
+        Self {
+            resource_type: "Parameters",
+            parameter: concept_map
+                .into_iter()
+                .map(|resource| ReturnParameter {
+                    name: "return",
+                    resource,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The answer as FHIR JSON, written once into a buffer sized for it.
+fn closure_json(concept_map: Option<&ClosureConceptMap>) -> Result<Vec<u8>, HtsError> {
+    let capacity = 160 + concept_map.map_or(0, |cm| cm.encoded_len_hint(40, 24, 37));
+    let mut body = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut body, &ClosureParameters::new(concept_map))
+        .map_err(|e| HtsError::Internal(format!("Failed to serialize $closure answer: {e}")))?;
+    Ok(body)
+}
+
+/// The answer as FHIR XML, written once into a buffer sized for it. The
+/// output is what [`super::format::json_to_fhir_xml`] gives for the JSON form.
+fn closure_xml(concept_map: Option<&ClosureConceptMap>) -> String {
+    fn primitive(out: &mut String, name: &str, value: &str) {
+        out.push('<');
+        out.push_str(name);
+        out.push_str(" value=\"");
+        push_xml_escaped(out, value);
+        out.push_str("\"/>");
+    }
+
+    let capacity = 256 + concept_map.map_or(0, |cm| cm.encoded_len_hint(51, 35, 65));
+    let mut out = String::with_capacity(capacity);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    out.push_str("<Parameters xmlns=\"http://hl7.org/fhir\">");
+    if let Some(concept_map) = concept_map {
+        out.push_str("<parameter><name value=\"return\"/><resource><ConceptMap>");
+        primitive(&mut out, "name", &concept_map.name);
+        out.push_str("<status value=\"active\"/>");
+        for group in &concept_map.group {
+            out.push_str("<group>");
+            primitive(&mut out, "source", group.system());
+            primitive(&mut out, "target", group.system());
+            for element in group.elements() {
+                out.push_str("<element>");
+                primitive(&mut out, "code", element.code());
+                for target in element.targets() {
+                    out.push_str("<target>");
+                    primitive(&mut out, "code", target);
+                    out.push_str("<equivalence value=\"subsumes\"/></target>");
+                }
+                out.push_str("</element>");
+            }
+            out.push_str("</group>");
+        }
+        out.push_str("</ConceptMap></resource></parameter>");
+    }
+    out.push_str("</Parameters>");
+    out
+}
+
+/// The HTTP response for a `$closure` answer in the negotiated format.
+fn closure_response(
+    concept_map: Option<&ClosureConceptMap>,
+    format: ResponseFormat,
+) -> Result<Response, HtsError> {
+    Ok(match format {
+        ResponseFormat::Json => (
+            [(header::CONTENT_TYPE, "application/json")],
+            closure_json(concept_map)?,
+        )
+            .into_response(),
+        ResponseFormat::Xml => (
+            [(header::CONTENT_TYPE, "application/fhir+xml; charset=utf-8")],
+            closure_xml(concept_map),
+        )
+            .into_response(),
+    })
+}
 
 /// POST /ConceptMap/$closure
 pub async fn closure_handler<B: TerminologyBackend>(
@@ -93,28 +240,13 @@ pub async fn closure_handler<B: TerminologyBackend>(
         version,
     };
 
-    let ctx = TenantContext::system();
-    let resp = ConceptMapOperations::closure(state.backend(), &ctx, req).await?;
-
-    // ── Build FHIR Parameters response ─────────────────────────────────────────
-    let mut parameter: Vec<Value> = Vec::new();
-
-    if let Some(concept_map) = resp.concept_map {
-        parameter.push(json!({
-            "name": "return",
-            "resource": concept_map
-        }));
-    }
-
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let format = negotiate_format(raw.as_deref(), accept);
-    Ok(fhir_respond(
-        json!({
-            "resourceType": "Parameters",
-            "parameter": parameter
-        }),
-        format,
-    ))
+
+    let _slot = state.closure_slots().acquire().await?;
+    let ctx = TenantContext::system();
+    let resp = ConceptMapOperations::closure(state.backend(), &ctx, req).await?;
+    closure_response(resp.concept_map.as_ref(), format)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
@@ -123,10 +255,13 @@ pub async fn closure_handler<B: TerminologyBackend>(
 mod tests {
     use super::*;
     use axum::{Router, body::Body, http::Request, routing::post};
+    use serde_json::json;
     use tower::ServiceExt;
 
     use crate::backends::sqlite::SqliteTerminologyBackend;
+    use crate::operations::format::json_to_fhir_xml;
     use crate::state::AppState;
+    use crate::types::ClosureGroup;
 
     fn make_app() -> Router {
         let backend = SqliteTerminologyBackend::in_memory().unwrap();
@@ -460,6 +595,180 @@ mod tests {
             .map(|element| element["target"].as_array().unwrap().len())
             .sum();
         assert_eq!(targets, len * (len - 1) / 2);
+    }
+
+    /// The Parameters answer for the chain of [`chain_app`], built as a JSON
+    /// tree: every code but the last subsumes each code after it.
+    fn chain_answer(len: usize) -> Value {
+        let elements: Vec<Value> = (0..len - 1)
+            .map(|i| {
+                let targets: Vec<Value> = (i + 1..len)
+                    .map(|j| json!({"code": format!("n{j}"), "equivalence": "subsumes"}))
+                    .collect();
+                json!({"code": format!("n{i}"), "target": targets})
+            })
+            .collect();
+        json!({
+            "resourceType": "Parameters",
+            "parameter": [{
+                "name": "return",
+                "resource": {
+                    "resourceType": "ConceptMap",
+                    "name": "chain",
+                    "status": "active",
+                    "group": [{
+                        "source": "http://example.org/chain",
+                        "target": "http://example.org/chain",
+                        "element": elements
+                    }]
+                }
+            }]
+        })
+    }
+
+    async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    /// A closure of 1,770 targets is the same JSON, byte for byte, as the
+    /// JSON tree of the answer serialized in one piece.
+    #[tokio::test]
+    async fn closure_json_answer_matches_the_json_tree() {
+        let len = 60;
+        let (app, body) = chain_app(len);
+        let resp = post_json(app, "/ConceptMap/$closure", body).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        let bytes = body_bytes(resp).await;
+        let expected = chain_answer(len);
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer, expected);
+        assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
+    }
+
+    /// The XML form is the one the JSON tree converts to.
+    #[tokio::test]
+    async fn closure_xml_answer_matches_the_json_tree() {
+        let len = 60;
+        let (app, body) = chain_app(len);
+        let resp = post_json(app, "/ConceptMap/$closure?_format=xml", body).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/fhir+xml; charset=utf-8"
+        );
+        let xml = String::from_utf8(body_bytes(resp).await).unwrap();
+        assert_eq!(xml, json_to_fhir_xml(&chain_answer(len)));
+    }
+
+    /// Both forms agree with the JSON tree when a name, a system and a code
+    /// need escaping, and when a code subsumes nothing.
+    #[test]
+    fn closure_answer_escapes_like_the_json_tree() {
+        let system = "http://example.org/cs?a=1&b=<2>";
+        let group = ClosureGroup::new(
+            system.to_string(),
+            ["a\"b", "c'd", "plain", "e\\f"].map(String::from).to_vec(),
+            vec![vec![1, 2], vec![], vec![3], vec![]],
+        );
+        let concept_map = ClosureConceptMap::new("n<&>\"'", vec![group]);
+        let expected = json!({
+            "resourceType": "Parameters",
+            "parameter": [{
+                "name": "return",
+                "resource": {
+                    "resourceType": "ConceptMap",
+                    "name": "n<&>\"'",
+                    "status": "active",
+                    "group": [{
+                        "source": system,
+                        "target": system,
+                        "element": [
+                            {"code": "a\"b", "target": [
+                                {"code": "c'd", "equivalence": "subsumes"},
+                                {"code": "plain", "equivalence": "subsumes"}
+                            ]},
+                            {"code": "plain", "target": [
+                                {"code": "e\\f", "equivalence": "subsumes"}
+                            ]}
+                        ]
+                    }]
+                }
+            }]
+        });
+
+        assert_eq!(concept_map.target_count(), 3);
+        assert_eq!(
+            closure_json(Some(&concept_map)).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_eq!(closure_xml(Some(&concept_map)), json_to_fhir_xml(&expected));
+    }
+
+    /// Without a ConceptMap the answer is an empty Parameters resource.
+    #[test]
+    fn closure_answer_without_a_concept_map_is_empty_parameters() {
+        let expected = json!({"resourceType": "Parameters", "parameter": []});
+        assert_eq!(
+            closure_json(None).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_eq!(closure_xml(None), json_to_fhir_xml(&expected));
+    }
+
+    /// While every slot is taken a request is refused as busy once its wait
+    /// is over, and served again when a slot is free.
+    #[tokio::test]
+    async fn closure_is_refused_while_every_slot_is_taken() {
+        let state = AppState::new(SqliteTerminologyBackend::in_memory().unwrap())
+            .with_closure_slots(1, Duration::from_millis(20));
+        let app = Router::new()
+            .route(
+                "/ConceptMap/$closure",
+                post(closure_handler::<SqliteTerminologyBackend>),
+            )
+            .with_state(state.clone());
+
+        let held = state.closure_slots().acquire().await.unwrap();
+        let resp = post_json(app.clone(), "/ConceptMap/$closure", closure_of([])).await;
+        assert_eq!(resp.status(), 503);
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("5")
+        );
+        let json = body_json(resp).await;
+        assert_eq!(json["resourceType"], "OperationOutcome", "{json}");
+        assert_eq!(json["issue"][0]["code"], "throttled", "{json}");
+
+        drop(held);
+        let resp = post_json(app, "/ConceptMap/$closure", closure_of([])).await;
+        assert_eq!(resp.status(), 200);
+    }
+
+    /// A request refused for its size does not take a slot.
+    #[tokio::test]
+    async fn closure_refused_for_its_size_does_not_wait_for_a_slot() {
+        let state = AppState::new(SqliteTerminologyBackend::in_memory().unwrap())
+            .with_closure_slots(1, Duration::from_secs(3600));
+        let app = Router::new()
+            .route(
+                "/ConceptMap/$closure",
+                post(closure_handler::<SqliteTerminologyBackend>),
+            )
+            .with_state(state.clone());
+
+        let _held = state.closure_slots().acquire().await.unwrap();
+        let body = closure_of((0..=MAX_CLOSURE_CONCEPTS).map(|i| format!("X{i}")));
+        let resp = post_json(app, "/ConceptMap/$closure", body).await;
+        assert_eq!(resp.status(), 422);
     }
 
     /// A code sent twice is one element with its targets listed once.
