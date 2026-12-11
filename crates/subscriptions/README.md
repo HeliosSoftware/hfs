@@ -434,6 +434,8 @@ Returns a `Parameters` resource:
 
 Tokens are single-use and expire after 30 seconds (configurable via `ws_token_lifetime_secs`).
 
+With authentication disabled, a `$get-ws-binding-token` request sent by a page on another origin is answered `403` unless `HFS_CORS_ORIGINS` lists that origin: it issues a token, so it is refused like a write.
+
 **Step 2 — Connect**
 
 ```bash
