@@ -19,14 +19,20 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 ///   included), shared `100.64.0.0/10`, `192.0.0.0/24`, documentation,
 ///   benchmarking `198.18.0.0/15`, multicast, and `240.0.0.0/4` with the
 ///   broadcast address.
-/// - IPv6: unspecified, loopback, link-local, multicast, and the local-use
-///   NAT64 prefix `64:ff9b:1::/48`, whose embedded IPv4 address has no fixed
-///   position.
+/// - IPv6: unspecified, loopback, link-local, multicast, the local-use NAT64
+///   prefix `64:ff9b:1::/48`, whose embedded IPv4 address has no fixed
+///   position, discard-only `100::/64`, benchmarking `2001:2::/48`, the
+///   non-routable identifiers `2001:10::/28`, `2001:20::/28` and
+///   `2001:30::/28`, documentation `2001:db8::/32` and `3fff::/20`, and SRv6
+///   SIDs `5f00::/16`.
 ///
-/// Refused unless `allow_private`: RFC 1918 and IPv6 unique local `fc00::/7`.
+/// Refused unless `allow_private`: RFC 1918, IPv6 unique local `fc00::/7` and
+/// the deprecated IPv6 site-local `fec0::/10`.
 ///
 /// An IPv6 address that carries an IPv4 address (IPv4-mapped, IPv4-compatible,
-/// NAT64 `64:ff9b::/96`, 6to4, Teredo) is refused when that IPv4 address is.
+/// IPv4-translated `::ffff:0:0:0/96`, NAT64 `64:ff9b::/96`, 6to4, Teredo, or an
+/// ISATAP interface identifier under any prefix) is refused when that IPv4
+/// address is.
 pub fn is_blocked_address(ip: IpAddr, allow_private: bool) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_v4(v4, allow_private),
@@ -62,29 +68,53 @@ fn is_blocked_v6(ip: Ipv6Addr, allow_private: bool) -> bool {
     let segments = ip.segments();
     let link_local = (segments[0] & 0xffc0) == 0xfe80;
     let unique_local = (segments[0] & 0xfe00) == 0xfc00;
+    // Site-local, deprecated by RFC 3879: the private addressing of older
+    // networks.
+    let site_local = (segments[0] & 0xffc0) == 0xfec0;
     let local_use_nat64 = segments[..3] == [0x64, 0xff9b, 1];
+    // Discard-only, RFC 6666.
+    let discard = segments[..4] == [0x100, 0, 0, 0];
+    // Benchmarking, RFC 5180.
+    let benchmarking = segments[..3] == [0x2001, 2, 0];
+    // ORCHID `2001:10::/28` (RFC 4843), ORCHIDv2 `2001:20::/28` (RFC 7343)
+    // and DRIP `2001:30::/28` (RFC 9374): identifiers, not routable.
+    let identifiers = segments[0] == 0x2001 && matches!(segments[1] & 0xfff0, 0x10 | 0x20 | 0x30);
+    // Documentation, RFC 3849 and RFC 9637.
+    let documentation = (segments[0] == 0x2001 && segments[1] == 0xdb8)
+        || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0);
+    // SRv6 SIDs, RFC 9602.
+    let srv6_sids = segments[0] == 0x5f00;
     ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
         || link_local
         || local_use_nat64
-        || (!allow_private && unique_local)
+        || discard
+        || benchmarking
+        || identifiers
+        || documentation
+        || srv6_sids
+        || (!allow_private && (unique_local || site_local))
         || embedded_ipv4(ip)
             .into_iter()
             .flatten()
             .any(|v4| is_blocked_v4(v4, allow_private))
 }
 
-/// The IPv4 addresses `ip` carries: one for the mapped, compatible, NAT64 and
-/// 6to4 forms, the server's and the client's for Teredo, none otherwise.
-fn embedded_ipv4(ip: Ipv6Addr) -> [Option<Ipv4Addr>; 2] {
+/// The IPv4 addresses `ip` carries. Its prefix gives one for the mapped,
+/// compatible, translated, NAT64 and 6to4 forms, and the server's and the
+/// client's for Teredo. An ISATAP interface identifier gives one more, under
+/// any prefix.
+fn embedded_ipv4(ip: Ipv6Addr) -> [Option<Ipv4Addr>; 3] {
     let v4 = |high: u16, low: u16| Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
-    match ip.segments() {
-        // IPv4-compatible `::/96`, IPv4-mapped `::ffff:0:0/96` and NAT64
-        // `64:ff9b::/96`: the last 32 bits.
-        [0, 0, 0, 0, 0, 0 | 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
-            [Some(v4(high, low)), None]
-        }
+    let segments = ip.segments();
+    let [first, second] = match segments {
+        // IPv4-compatible `::/96`, IPv4-mapped `::ffff:0:0/96`, IPv4-translated
+        // `::ffff:0:0:0/96` (RFC 7915) and NAT64 `64:ff9b::/96`: the last 32
+        // bits.
+        [0, 0, 0, 0, 0, 0 | 0xffff, high, low]
+        | [0, 0, 0, 0, 0xffff, 0, high, low]
+        | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => [Some(v4(high, low)), None],
         // 6to4: the 32 bits after the prefix.
         [0x2002, high, low, ..] => [Some(v4(high, low)), None],
         // Teredo: the server after the prefix, the client inverted at the end.
@@ -92,7 +122,14 @@ fn embedded_ipv4(ip: Ipv6Addr) -> [Option<Ipv4Addr>; 2] {
             [Some(v4(high, low)), Some(v4(!client_high, !client_low))]
         }
         _ => [None, None],
-    }
+    };
+    // ISATAP, RFC 5214: the interface identifier is `0000:5efe` or `0200:5efe`
+    // (an IANA OUI) followed by the IPv4 address, whatever the /64 prefix.
+    let isatap = match segments {
+        [_, _, _, _, 0 | 0x200, 0x5efe, high, low] => Some(v4(high, low)),
+        _ => None,
+    };
+    [first, second, isatap]
 }
 
 #[cfg(test)]
@@ -191,8 +228,16 @@ mod tests {
             [0, 0, 0, 0, 0, 0xffff, high, low],
             // IPv4-compatible.
             [0, 0, 0, 0, 0, 0, high, low],
+            // IPv4-translated.
+            [0, 0, 0, 0, 0xffff, 0, high, low],
             // NAT64.
             [0x64, 0xff9b, 0, 0, 0, 0, high, low],
+            // ISATAP under a global prefix, with the universal bit clear and
+            // set.
+            [0x2606, 0x4700, 0, 1, 0, 0x5efe, high, low],
+            [0x2606, 0x4700, 0, 1, 0x200, 0x5efe, high, low],
+            // ISATAP under a 6to4 prefix that carries a public address.
+            [0x2002, public_high, public_low, 0, 0, 0x5efe, high, low],
             // 6to4, with a subnet and an interface identifier.
             [0x2002, high, low, 0, 0, 0, 0, 1],
             [0x2002, high, low, 0xabcd, 1, 2, 3, 4],
@@ -251,6 +296,38 @@ mod tests {
             "64:ff9b:1::",
             "64:ff9b:1::8.8.8.8",
             "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+            // Discard-only.
+            "100::",
+            "100::ffff:ffff:ffff:ffff",
+            // Benchmarking.
+            "2001:2::",
+            "2001:2:0:ffff:ffff:ffff:ffff:ffff",
+            // ORCHID, ORCHIDv2 and DRIP.
+            "2001:10::",
+            "2001:1f:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:20::",
+            "2001:2f:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:30::",
+            "2001:3f:ffff:ffff:ffff:ffff:ffff:ffff",
+            // Documentation.
+            "2001:db8::",
+            "2001:db8::1",
+            "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+            "3fff::",
+            "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // SRv6 SIDs.
+            "5f00::",
+            "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // IPv4-translated and ISATAP carrying loopback, link-local and
+            // "this network" addresses.
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:0.0.0.0",
+            "2606:4700::5efe:127.0.0.1",
+            "2606:4700::200:5efe:127.0.0.1",
+            "2606:4700::5efe:169.254.169.254",
+            "fd00::5efe:127.0.0.1",
+            "fec0::5efe:127.0.0.1",
         ] {
             let ip = IpAddr::V6(v6(address));
             assert!(is_blocked_address(ip, false), "{address}");
@@ -261,6 +338,20 @@ mod tests {
             "fd00:ec2::254",
             "fd12:3456::1",
             "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // Site-local; link-local below it and multicast above it are
+            // refused either way.
+            "fec0::",
+            "fec0::1",
+            "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // IPv4-translated and ISATAP carrying a private address.
+            "::ffff:0:10.0.0.1",
+            "::ffff:0:192.168.1.1",
+            "2606:4700::5efe:10.0.0.1",
+            "2606:4700::200:5efe:172.16.0.1",
+            // A unique local or site-local prefix with a public address in an
+            // ISATAP interface identifier.
+            "fd00::5efe:8.8.8.8",
+            "fec0::200:5efe:8.8.8.8",
         ] {
             let ip = IpAddr::V6(v6(address));
             assert!(is_blocked_address(ip, false), "{address}");
@@ -275,6 +366,31 @@ mod tests {
             "64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff",
             "64:ff9b:0:0:0:1:a00:1",
             "64:ff9b:2::",
+            "ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "100:0:0:1::",
+            "2001:1:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:2:1::",
+            "2001:f:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:40::",
+            "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:db9::",
+            "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "3fff:1000::",
+            "5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "5f01::",
+            // IPv4-translated and ISATAP carrying a public address.
+            "::ffff:0:8.8.8.8",
+            "2606:4700::5efe:8.8.8.8",
+            "2606:4700::200:5efe:93.184.216.34",
+            // Near the IPv4-translated prefix and the ISATAP identifier, with
+            // a loopback address in the last 32 bits.
+            "::fffe:0:127.0.0.1",
+            "::ffff:1:127.0.0.1",
+            "::1:ffff:0:127.0.0.1",
+            "2606:4700::100:5efe:127.0.0.1",
+            "2606:4700::5efd:127.0.0.1",
+            "2606:4700::5eff:127.0.0.1",
+            "2606:4700::5efe:0:127.0.0.1",
         ] {
             let ip = IpAddr::V6(v6(address));
             assert!(!is_blocked_address(ip, false), "{address}");

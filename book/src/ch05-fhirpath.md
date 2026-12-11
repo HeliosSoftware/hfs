@@ -179,6 +179,7 @@ FHIRPATH_SERVER_PORT=8080 FHIRPATH_SERVER_HOST=0.0.0.0 fhirpath-server
 |----------|---------|-------------|
 | `FHIRPATH_SERVER_PORT` | `3000` | Server port |
 | `FHIRPATH_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `FHIRPATH_SERVER_API_TOKEN` | *(none)* | Shared bearer token. When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>` and answers 401 without it. Unset or empty, every route is open. |
 | `FHIRPATH_LOG_LEVEL` | `info` | Log level |
 | `FHIRPATH_ENABLE_CORS` | `true` | Enable CORS |
 | `FHIRPATH_CORS_ORIGINS` | `*` | Allowed CORS origins |

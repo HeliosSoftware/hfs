@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -174,6 +174,29 @@ pub(crate) fn connection_cache_kb() -> i64 {
         .unwrap_or(65536)
 }
 
+/// `HFS_SQLITE_MEMORY_MAX_MB`: the most an in-memory database may hold, in
+/// MiB. Unset, empty, zero or not a number leaves SQLite's limit of 1 GiB.
+fn memory_max_mb_from_env() -> Option<u64> {
+    parse_memory_max_mb(std::env::var("HFS_SQLITE_MEMORY_MAX_MB").ok().as_deref())
+}
+
+fn parse_memory_max_mb(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok().filter(|mb| *mb > 0)
+}
+
+/// Sets the size limit of the in-memory database `conn` is connected to and
+/// returns the limit now in force, in bytes. The limit belongs to the
+/// database, not the connection: every pooled connection sees it. SQLite does
+/// not lower it below what the database already holds.
+fn set_memory_size_limit(conn: &rusqlite::Connection, max_mb: u64) -> rusqlite::Result<i64> {
+    let mut limit = i64::try_from(max_mb.saturating_mul(1024 * 1024)).unwrap_or(i64::MAX);
+    conn.file_control(
+        Some(rusqlite::MAIN_DB),
+        rusqlite::FileControl::SizeLimit(&mut limit),
+    )?;
+    Ok(limit)
+}
+
 /// SQLite backend for FHIR resource storage.
 ///
 /// Cloning is cheap — the pool and the registries are shared handles — and
@@ -187,6 +210,10 @@ pub struct SqliteBackend {
     /// The `-wal` file next to a file database, watched by WAL maintenance
     /// without taking a pooled connection (#2025). `None` in memory.
     wal_path: Option<std::path::PathBuf>,
+    /// Set while a tenant purge has committed and no checkpoint has truncated
+    /// the `-wal` file since, so the purged rows may still be readable there
+    /// (#3667). Shared by every clone of the backend.
+    purge_truncate_owed: Arc<AtomicBool>,
     /// Per-tenant search parameter registries: a shared base (embedded + spec +
     /// custom) plus each tenant's stored (POSTed) overlay, built lazily.
     registries: Arc<TenantSearchRegistries>,
@@ -243,6 +270,13 @@ pub struct SqliteBackendConfig {
     /// The SQLite search_index and resource_fts tables will not be populated.
     #[serde(default)]
     pub search_offloaded: bool,
+
+    /// The most an in-memory database may hold, in MiB. `None` reads
+    /// `HFS_SQLITE_MEMORY_MAX_MB`, and without that keeps SQLite's own limit
+    /// of 1 GiB. A write that would grow the database past the limit fails
+    /// with `SQLITE_FULL`. Ignored for a file database.
+    #[serde(default)]
+    pub memory_max_mb: Option<u64>,
 }
 
 fn default_max_connections() -> u32 {
@@ -284,6 +318,7 @@ impl Default for SqliteBackendConfig {
             fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_offloaded: false,
+            memory_max_mb: None,
         }
     }
 }
@@ -354,13 +389,20 @@ impl SqliteBackend {
         let path_str = path.as_ref().to_string_lossy();
         let is_memory = path_str == ":memory:";
 
-        // For in-memory databases with connection pools, we need to use a shared-cache
-        // URI so all connections access the same database. Otherwise, each connection
-        // gets its own isolated in-memory database. Each backend instance gets a unique
-        // database name to ensure test isolation.
+        // An in-memory database is opened by name on the `memdb` VFS so every
+        // pooled connection reaches the same database; a plain `:memory:` gives
+        // each connection its own. `memdb` locks the database as a file does, so
+        // a conflicting statement waits `busy_timeout`. A shared-cache URI
+        // (`cache=shared`) locks per table and fails such a statement at once
+        // with `SQLITE_LOCKED`, which `busy_timeout` never retries (#3516,
+        // #3224). The name starts with `/`, which is what makes `memdb` share
+        // it, and is unique per backend instance.
+        //
+        // `memdb` refuses to grow a database past 1 GiB unless the limit is
+        // raised, which `memory_max_mb` / `HFS_SQLITE_MEMORY_MAX_MB` do.
         let manager = if is_memory {
             let db_id = MEMORY_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let uri = format!("file:hfs_mem_{}?mode=memory&cache=shared", db_id);
+            let uri = format!("file:/hfs_mem_{}?vfs=memdb", db_id);
             SqliteConnectionManager::file(uri)
         } else {
             // The path and the OS error go to the log, like the pool-build
@@ -389,7 +431,15 @@ impl SqliteBackend {
         let busy_timeout_ms = config.busy_timeout_ms;
         let enable_foreign_keys = config.enable_foreign_keys;
         let enable_wal = config.enable_wal;
+        let memory_max_mb = if is_memory {
+            config.memory_max_mb.or_else(memory_max_mb_from_env)
+        } else {
+            None
+        };
         let manager = manager.with_init(move |conn| {
+            if let Some(max_mb) = memory_max_mb {
+                set_memory_size_limit(conn, max_mb)?;
+            }
             conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms as u64))?;
             // The write path runs its statements through `prepare_cached`, so
             // a bulk import compiles each one once per connection instead of
@@ -568,6 +618,7 @@ impl SqliteBackend {
             config,
             is_memory,
             wal_path,
+            purge_truncate_owed: Arc::new(AtomicBool::new(false)),
             registries,
         };
 
@@ -916,6 +967,12 @@ impl SqliteBackend {
         self.wal_path.as_deref()
     }
 
+    /// Whether a tenant purge still waits for a checkpoint to truncate the
+    /// `-wal` file (#3667).
+    pub(super) fn purge_truncate_owed(&self) -> &Arc<AtomicBool> {
+        &self.purge_truncate_owed
+    }
+
     /// Returns whether this is an in-memory database.
     pub fn is_memory(&self) -> bool {
         self.is_memory
@@ -1194,6 +1251,92 @@ mod tests {
         let rows = vec![Err(undecodable), Ok(b"{}".to_vec())];
         let defs = parse_stored_search_params(rows.into_iter(), FhirVersion::default()).unwrap();
         assert!(defs.is_empty());
+    }
+
+    /// The limit in force on the database `conn` is connected to, in bytes.
+    /// A negative value asks SQLite for the limit without changing it.
+    fn memory_size_limit(conn: &rusqlite::Connection) -> i64 {
+        let mut limit = -1;
+        conn.file_control(
+            Some(rusqlite::MAIN_DB),
+            rusqlite::FileControl::SizeLimit(&mut limit),
+        )
+        .unwrap();
+        limit
+    }
+
+    /// Inserts 1 MiB rows until one fails or `rows` are in.
+    fn fill_mib(backend: &SqliteBackend, rows: usize) -> Result<(), rusqlite::Error> {
+        let conn = backend.get_connection().unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS cap_probe(x BLOB)")?;
+        for _ in 0..rows {
+            conn.execute("INSERT INTO cap_probe VALUES (zeroblob(1048576))", [])?;
+        }
+        Ok(())
+    }
+
+    /// The in-memory database is on the `memdb` VFS, which stops it at 1 GiB
+    /// unless told otherwise. `memory_max_mb` moves that limit for the
+    /// database, so every pooled connection has it.
+    #[test]
+    fn memory_max_mb_sets_the_limit_of_the_in_memory_database() {
+        let default = SqliteBackend::in_memory().unwrap();
+        assert_eq!(
+            memory_size_limit(&default.get_connection().unwrap()),
+            1024 * 1024 * 1024,
+            "SQLite's own limit"
+        );
+
+        let raised = SqliteBackend::with_config(
+            ":memory:",
+            SqliteBackendConfig {
+                memory_max_mb: Some(4096),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let first = raised.get_connection().unwrap();
+        let second = raised.get_connection().unwrap();
+        assert_eq!(memory_size_limit(&first), 4096 * 1024 * 1024);
+        assert_eq!(memory_size_limit(&second), 4096 * 1024 * 1024);
+    }
+
+    /// A write past the limit fails with `SQLITE_FULL`; under it, it succeeds.
+    #[test]
+    fn a_write_past_memory_max_mb_is_refused() {
+        let small = SqliteBackend::with_config(
+            ":memory:",
+            SqliteBackendConfig {
+                memory_max_mb: Some(8),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let refused = fill_mib(&small, 16).unwrap_err();
+        assert_eq!(
+            refused.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull),
+            "{refused}"
+        );
+
+        let roomy = SqliteBackend::with_config(
+            ":memory:",
+            SqliteBackendConfig {
+                memory_max_mb: Some(64),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fill_mib(&roomy, 16).unwrap();
+    }
+
+    #[test]
+    fn memory_max_mb_env_value_parsing() {
+        assert_eq!(parse_memory_max_mb(Some("4096")), Some(4096));
+        assert_eq!(parse_memory_max_mb(Some(" 2048 ")), Some(2048));
+        for unset in [None, Some(""), Some("0"), Some("-1"), Some("4g")] {
+            assert_eq!(parse_memory_max_mb(unset), None, "{unset:?}");
+        }
     }
 
     #[test]

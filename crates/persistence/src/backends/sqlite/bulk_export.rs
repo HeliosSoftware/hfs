@@ -763,7 +763,7 @@ impl BulkExportStorage for SqliteBackend {
         tx.commit()
             .or_query_error("Failed to commit export purge")?;
         if self.wal_path().is_some() {
-            super::wal::checkpoint_after_purge(&conn, tenant_id);
+            super::wal::checkpoint_after_purge(&conn, tenant_id, self.purge_truncate_owed());
         }
         Ok(jobs as u64)
     }
