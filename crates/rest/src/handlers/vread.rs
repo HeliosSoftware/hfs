@@ -79,7 +79,7 @@ where
             //
             // The backend is free to stop storing that body once nothing can
             // ask for it, which the PostgreSQL delete path now does.
-            compartment.refuse_deleted(resource_type)?;
+            compartment.refuse_deleted("read", resource_type)?;
             if state.return_gone() {
                 Err(RestError::Gone {
                     resource_type: resource_type.to_string(),

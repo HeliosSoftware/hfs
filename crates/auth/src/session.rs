@@ -398,7 +398,7 @@ impl SessionStore {
     pub fn new(config: LoginConfig) -> Self {
         Self {
             config,
-            http: reqwest::Client::new(),
+            http: no_redirect_client(),
             pending: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             persistence: RwLock::new(None),
@@ -1198,6 +1198,16 @@ pub async fn discover_endpoints(
     Ok((auth, token, end_session))
 }
 
+/// The HTTP client of the login flow. It follows no redirect: the discovery
+/// document and the tokens are read only from the configured URLs, and the
+/// client secret and authorization code are sent only there.
+fn no_redirect_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("failed to build the login HTTP client")
+}
+
 async fn fetch_discovery(url: &str) -> Result<Value, AuthError> {
     // The URL is printed redacted, and stripped from reqwest's own error
     // text, which would otherwise repeat it whole (#2149).
@@ -1208,21 +1218,26 @@ async fn fetch_discovery(url: &str) -> Result<Value, AuthError> {
             e.without_url()
         ))
     };
-    reqwest::Client::new()
+    let response = no_redirect_client()
         .get(url)
         .send()
         .await
         .map_err(failed)?
         .error_for_status()
-        .map_err(failed)?
-        .json()
-        .await
-        .map_err(|e| {
-            AuthError::InternalError(format!(
-                "OIDC discovery at {shown} unreadable: {}",
-                e.without_url()
-            ))
-        })
+        .map_err(failed)?;
+    // `error_for_status` passes a 3xx, which this client does not follow.
+    if !response.status().is_success() {
+        return Err(AuthError::InternalError(format!(
+            "OIDC discovery at {shown} failed: HTTP status {}",
+            response.status()
+        )));
+    }
+    response.json().await.map_err(|e| {
+        AuthError::InternalError(format!(
+            "OIDC discovery at {shown} unreadable: {}",
+            e.without_url()
+        ))
+    })
 }
 
 /// The value of `cookie_name` in a request's `Cookie` header(s), when the
@@ -2037,6 +2052,79 @@ mod token_endpoint_tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A server answering every request with `status` and a `Location` on
+    /// the second server, which answers 200 with `body`.
+    async fn redirect_to_another_origin(status: u16, body: Value) -> (MockServer, MockServer) {
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&other)
+            .await;
+        let location = format!("{}/elsewhere", other.uri());
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(status).insert_header("Location", location.as_str()),
+            )
+            .mount(&server)
+            .await;
+        (server, other)
+    }
+
+    #[tokio::test]
+    async fn a_token_endpoint_redirect_is_not_followed() {
+        for status in [302u16, 307, 308] {
+            let (server, other) = redirect_to_another_origin(
+                status,
+                json!({"access_token": "at-1", "expires_in": 300, "token_type": "Bearer"}),
+            )
+            .await;
+            let store = SessionStore::new(config_for(&server));
+            let (pending_id, authorize_url) = store.begin("/ui").await;
+            let state = state_of(&authorize_url);
+
+            let err = store
+                .complete(&pending_id, &state, "the-code")
+                .await
+                .unwrap_err();
+
+            assert!(matches!(err, AuthError::ValidationError(_)), "{err}");
+            assert!(err.to_string().contains(&status.to_string()), "{err}");
+            assert!(store.is_empty());
+            assert_eq!(
+                other.received_requests().await.unwrap().len(),
+                0,
+                "a {status} reached the redirect target"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discovery_redirect_is_not_followed() {
+        for status in [302u16, 307] {
+            let (server, other) = redirect_to_another_origin(
+                status,
+                json!({
+                    "authorization_endpoint": "https://elsewhere/auth",
+                    "token_endpoint": "https://elsewhere/token"
+                }),
+            )
+            .await;
+
+            let err = discover_endpoints(&server.uri(), None, None, None)
+                .await
+                .unwrap_err();
+
+            assert!(matches!(err, AuthError::InternalError(_)), "{err}");
+            assert!(err.to_string().contains(&status.to_string()), "{err}");
+            assert_eq!(
+                other.received_requests().await.unwrap().len(),
+                0,
+                "a {status} reached the redirect target"
+            );
+        }
     }
 }
 
