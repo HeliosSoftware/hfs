@@ -1593,12 +1593,14 @@ impl ResourceStorage for SqliteBackend {
         // `TENANT_ADMIN_LOCK_RETRY_BUDGET`) replays the whole purge.
         let id = id.to_owned();
         let has_wal = self.wal_path().is_some();
+        let truncate_owed = self.purge_truncate_owed().clone();
         retry_bookkeeping_on_busy_async(
             self,
             "purge_tenant_data",
             TENANT_ADMIN_LOCK_RETRY_BUDGET,
             || {
                 let id = id.clone();
+                let truncate_owed = truncate_owed.clone();
                 move |conn: &rusqlite::Connection| {
                     let id = id.as_str();
                     let _secure_delete = super::wal::SecureDeleteGuard::enable(conn)
@@ -1682,7 +1684,7 @@ impl ResourceStorage for SqliteBackend {
                     restore_fts_secure_delete(&tx, &fts_secure_delete)?;
                     tx.commit().or_query_error("purge commit")?;
                     if has_wal {
-                        super::wal::checkpoint_after_purge(conn, id);
+                        super::wal::checkpoint_after_purge(conn, id, &truncate_owed);
                     }
                     if settings > 0 {
                         tracing::info!(
