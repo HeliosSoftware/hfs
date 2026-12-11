@@ -2914,8 +2914,9 @@ impl SubmitWorkerStorage for MongoBackend {
     ) -> StorageResult<Vec<crate::core::bulk_submit_worker::ExpiredSubmission>> {
         let cutoff = now
             - chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::seconds(86_400));
-        // In-progress submissions that still have an unfinished manifest are live
-        // work (heartbeats do not touch `updated_at`): never list them. The
+        // Complete or in-progress submissions that still have an unfinished
+        // manifest are live work (heartbeats do not touch `updated_at`): never
+        // list them. `complete` only means no further manifests will come. The
         // active set is read through the `status`-prefixed claim index.
         let active_ids = self
             .manifests()
@@ -2939,11 +2940,11 @@ impl SubmitWorkerStorage for MongoBackend {
             .find(doc! {
                 "updated_at": { "$lt": to_bson_time(cutoff) },
                 "$or": [
+                    { "status": SubmissionStatus::Aborted.to_string() },
                     { "status": { "$in": [
                         SubmissionStatus::Complete.to_string(),
-                        SubmissionStatus::Aborted.to_string(),
-                    ] } },
-                    { "status": SubmissionStatus::InProgress.to_string(),
+                        SubmissionStatus::InProgress.to_string(),
+                    ] },
                       "submission_id": { "$nin": active_ids } },
                 ],
             })
@@ -2991,6 +2992,26 @@ impl SubmitWorkerStorage for MongoBackend {
             .await
             .map_err(|e| internal_error(format!("purge check: {e}")))?
             == 0
+        {
+            return Ok(false);
+        }
+        // A complete submission whose manifest is still being ingested is live
+        // work. Aborted ones have no such manifest: the abort failed them.
+        let mut unfinished = submission_filter(tenant, id);
+        unfinished.insert(
+            "status",
+            doc! { "$in": [
+                ManifestStatus::Pending.to_string(),
+                ManifestStatus::Processing.to_string(),
+            ] },
+        );
+        if self
+            .manifests()
+            .await?
+            .count_documents(unfinished)
+            .await
+            .map_err(|e| internal_error(format!("purge check manifests: {e}")))?
+            > 0
         {
             return Ok(false);
         }

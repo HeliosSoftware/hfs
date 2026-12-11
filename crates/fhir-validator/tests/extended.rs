@@ -5,7 +5,9 @@
 //! unspecified: `excluded`, numeric array cardinality messages, fixed/pattern
 //! messages, slicing rules (closed/openAtEnd/ordered/@default, prohibited
 //! `max: 0` slices), primitive-extension sidecars (`_field`),
-//! `elementReference` recursion, and required-satisfied-by-choice-branch.
+//! `elementReference` recursion, required-satisfied-by-choice-branch, and
+//! slice matchers (`type` / `profile` / `binding` / `exists` / `extension`,
+//! reslicing).
 //! Same fixture format and exact-match contract as the upstream suite.
 
 mod common;
@@ -37,6 +39,21 @@ fn extended_choice_required() {
 #[test]
 fn extended_slicing_rules() {
     run_extended("slicing_rules.json");
+}
+
+#[test]
+fn extended_slice_matchers() {
+    run_extended("slice_matchers.json");
+}
+
+#[test]
+fn extended_exists_extension_matchers() {
+    run_extended("exists_extension_matchers.json");
+}
+
+#[test]
+fn extended_reslicing() {
+    run_extended("reslicing.json");
 }
 
 #[test]

@@ -17,6 +17,12 @@
 //! too, unless the browser marks it as a navigation: following a link from
 //! another site to a UI page keeps working.
 //!
+//! Some pages record what a `GET` selects (a rail's type, the Home chart's
+//! series) in the caller's settings. A read from another origin that is let
+//! through, a navigation or any read when no login is installed, renders what
+//! it names and records nothing ([`is_foreign_read`]): following a link from
+//! another site does not change what the UI remembers (#3663).
+//!
 //! A refusal is logged at `warn` and handed to the recorder the server
 //! installed with [`set_cross_site_refusal_recorder`], which writes it to the
 //! audit trail. The recorder is **process-wide**, like the interactive login,
@@ -136,6 +142,22 @@ type Recorder =
 
 static RECORDER: RwLock<Option<Recorder>> = RwLock::new(None);
 
+tokio::task_local! {
+    static FOREIGN_READ: ();
+}
+
+/// Runs `fut` as the handling of a read that a page on another origin sent.
+pub(crate) async fn as_foreign_read<F: Future>(fut: F) -> F::Output {
+    FOREIGN_READ.scope((), fut).await
+}
+
+/// Whether the request being handled is a read that a page on another origin
+/// sent and [`refuse_cross_site_requests`] let through. A handler serves it
+/// and stores nothing the request chose.
+pub(crate) fn is_foreign_read() -> bool {
+    FOREIGN_READ.try_with(|_| ()).is_ok()
+}
+
 /// Install (or replace) the process-wide recorder that a refused cross-site
 /// `/ui` request is handed to, after it is logged. The server installs one that
 /// writes an AuditEvent; without one a refusal is only logged. A flood of
@@ -221,7 +243,8 @@ pub(crate) fn is_foreign_session_read(
 /// request has an unsafe method or, with a login installed, is a read that
 /// would ride the session cookie ([`is_foreign_session_read`]). The refusal
 /// is logged and reported to the installed recorder, within the budget
-/// described in the module documentation.
+/// described in the module documentation. A read from another origin that is
+/// not refused is handled as a foreign read ([`is_foreign_read`]).
 pub(crate) async fn refuse_cross_site_requests(
     State(state): State<WebState>,
     request: Request,
@@ -297,6 +320,9 @@ pub(crate) async fn refuse_cross_site_requests(
         }
         return refused;
     }
+    if is_cross_site(request.headers(), &state.public_base_url) {
+        return as_foreign_read(next.run(request)).await;
+    }
     next.run(request).await
 }
 
@@ -304,8 +330,8 @@ pub(crate) async fn refuse_cross_site_requests(
 mod tests {
     use super::{
         CrossSiteRefusal, REFUSAL_WINDOW, REFUSALS_REPORTED_PER_WINDOW, RefusalBudget,
-        describe_refusal, installed_recorder, is_cross_site, is_foreign_session_read,
-        set_cross_site_refusal_recorder,
+        as_foreign_read, describe_refusal, installed_recorder, is_cross_site, is_foreign_read,
+        is_foreign_session_read, set_cross_site_refusal_recorder,
     };
     use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
     use helios_auth::{
@@ -587,6 +613,13 @@ mod tests {
         assert!(foreign("hfs_session=sess-1", SESSION_COOKIE));
         assert!(!foreign("hfs_session=sess-1", HOST_SESSION_COOKIE));
         assert!(!foreign("__Host-hfs_session=sess-1", SESSION_COOKIE));
+    }
+
+    #[tokio::test]
+    async fn a_read_is_foreign_only_while_it_is_handled_as_one() {
+        assert!(!is_foreign_read());
+        assert!(as_foreign_read(async { is_foreign_read() }).await);
+        assert!(!is_foreign_read());
     }
 
     #[test]
