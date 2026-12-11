@@ -584,19 +584,14 @@ where
             // resources only (#1618): the resource must currently be in the
             // compartment — a deleted or absent one has no payload to prove it
             // with — and versions from before it joined are left out of the
-            // page below.
+            // page below. A deleted one is refused like a live one outside the
+            // compartment (#3643).
             if compartment.is_confined() {
-                let current = match state
+                let current = state
                     .storage()
                     .read(tenant.context(), resource_type, id)
                     .await
-                {
-                    Ok(current) => current,
-                    Err(helios_persistence::error::StorageError::Resource(
-                        helios_persistence::error::ResourceError::Gone { .. },
-                    )) => None,
-                    Err(e) => return Err(e.into()),
-                };
+                    .map_err(|e| compartment.current_state_error(e, "history"))?;
                 let Some(current) = current else {
                     return Err(compartment.outside_compartment(format!(
                         "history of {resource_type}/{id} is not available under a patient/ scope: the resource has no current version in the launch patient's compartment"

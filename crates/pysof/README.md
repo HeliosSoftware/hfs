@@ -150,7 +150,10 @@ result = pysof.run_view_definition_with_options(
 
 ### Remote `resolve()` (Trusted Servers)
 
-`resolve()` dereferences references against the input bundle by default. You can
+`resolve()` dereferences references against the input bundle by default: a
+relative `Type/id` by type and id, an absolute URL or `urn:` only when it equals
+an entry's `fullUrl`. An absolute reference to another server does not resolve
+to a bundle resource that shares its `Type/id` (#3214). You can
 optionally let it fetch references that point at **explicitly trusted** FHIR
 servers and fold them into the resolution pool before rows are generated. This is
 **off by default** and gated by a strict allowlist (matching scheme + host + port

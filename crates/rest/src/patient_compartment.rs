@@ -161,17 +161,20 @@ impl PatientCompartment {
         ))
     }
 
-    /// Refuses, with `403`, a read that reached a deleted resource or the
-    /// version that deleted it. `Ok` when the request is not confined.
+    /// Refuses, with `403`, an interaction that reached a deleted resource or
+    /// the version that deleted it. `Ok` when the request is not confined.
+    ///
+    /// `what` names the interaction, as for
+    /// [`assert_member`](Self::assert_member).
     ///
     /// A tombstone has no payload to judge membership on, so a confined
     /// request cannot be shown to own it. The refusal is the one
     /// [`assert_member`](Self::assert_member) gives for a live resource
     /// outside the compartment, word for word, so the delete of another
     /// patient's resource does not change what the token is told.
-    pub fn refuse_deleted(&self, resource_type: &str) -> RestResult<()> {
+    pub fn refuse_deleted(&self, what: &str, resource_type: &str) -> RestResult<()> {
         if self.is_confined() {
-            return Err(self.not_a_member("read", resource_type));
+            return Err(self.not_a_member(what, resource_type));
         }
         Ok(())
     }
@@ -183,11 +186,26 @@ impl PatientCompartment {
     /// goes through [`RestError::gone_as_configured`].
     pub fn read_error(&self, err: StorageError, return_gone: bool) -> RestError {
         if let StorageError::Resource(ResourceError::Gone { resource_type, .. }) = &err
-            && let Err(refusal) = self.refuse_deleted(resource_type)
+            && let Err(refusal) = self.refuse_deleted("read", resource_type)
         {
             return refusal;
         }
         RestError::gone_as_configured(err, return_gone)
+    }
+
+    /// Converts the storage error of the read that precedes an update, a
+    /// patch or an instance history (`what`) into the client error (#3643).
+    ///
+    /// Under a confined request [`ResourceError::Gone`] is refused as
+    /// [`refuse_deleted`](Self::refuse_deleted) refuses it; every other case
+    /// is the plain conversion of the storage error.
+    pub fn current_state_error(&self, err: StorageError, what: &str) -> RestError {
+        if let StorageError::Resource(ResourceError::Gone { resource_type, .. }) = &err
+            && let Err(refusal) = self.refuse_deleted(what, resource_type)
+        {
+            return refusal;
+        }
+        err.into()
     }
 
     /// Confines a type-level [`SearchQuery`] to the compartment.
@@ -540,15 +558,45 @@ mod tests {
             );
         }
         assert_eq!(
-            forbidden_message(scope.refuse_deleted("Observation").unwrap_err()),
+            forbidden_message(scope.refuse_deleted("read", "Observation").unwrap_err()),
             live
         );
     }
 
     #[test]
+    fn a_confined_write_or_history_of_a_deleted_resource_is_refused_like_a_live_one_outside() {
+        let scope = PatientCompartment::confined_to("p1");
+        for what in ["update", "patch", "history"] {
+            let live = forbidden_message(
+                scope
+                    .assert_member(
+                        registry,
+                        FhirVersion::R4,
+                        &json!({
+                            "resourceType": "Observation",
+                            "id": "o2",
+                            "subject": {"reference": "Patient/p2"}
+                        }),
+                        what,
+                    )
+                    .unwrap_err(),
+            );
+            assert_eq!(
+                forbidden_message(scope.current_state_error(gone(), what)),
+                live
+            );
+        }
+
+        assert!(matches!(
+            PatientCompartment::unconfined().current_state_error(gone(), "patch"),
+            RestError::Gone { .. }
+        ));
+    }
+
+    #[test]
     fn an_unconfined_read_of_a_deleted_resource_keeps_the_configured_answer() {
         let scope = PatientCompartment::unconfined();
-        assert!(scope.refuse_deleted("Observation").is_ok());
+        assert!(scope.refuse_deleted("read", "Observation").is_ok());
         assert!(matches!(
             scope.read_error(gone(), true),
             RestError::Gone { .. }

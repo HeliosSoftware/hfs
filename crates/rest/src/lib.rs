@@ -170,6 +170,7 @@ pub mod middleware;
 pub mod patient_compartment;
 pub(crate) mod public_url;
 pub(crate) mod rate_limit;
+pub(crate) mod reference_integrity;
 pub mod responses;
 pub mod routing;
 pub mod state;
@@ -220,7 +221,9 @@ pub(crate) mod test_support {
 pub use audit::{record_cross_origin_refusal, record_suppressed_cross_origin_refusals};
 pub use config::{MultitenancyConfig, ServerConfig, StorageBackendMode, TenantRoutingMode};
 pub use error::{RestError, RestResult};
-pub use middleware::auth::AuthMiddlewareState;
+pub use middleware::auth::{
+    AuthMiddlewareState, flush_failed_auth_summaries, spawn_failed_auth_summary_flush,
+};
 pub use state::{AppState, WriteObservability};
 pub use tenant::{ResolvedTenant, TenantResolver, TenantSource};
 
@@ -373,11 +376,16 @@ pub struct OperationsBundle {
 
 /// The bulk-submit job store, input fetcher, output store, and download
 /// authorizer, wired into [`AppState`] by [`create_app_with_auth_and_bulk_export`].
+///
+/// A bundle without a fetcher is the one a server with bulk submit disabled
+/// builds: only its output store is wired, so a tenant purge deletes the
+/// status files left from when bulk submit was enabled (#3673).
 pub struct BulkSubmitBundle {
     /// Job-state store (claim + worker storage + ingestion engine + lifecycle).
     pub jobs: Arc<dyn helios_persistence::core::BulkSubmitJobStore>,
-    /// Remote input fetcher (manifest + NDJSON retrieval).
-    pub fetcher: Arc<dyn helios_persistence::core::SubmitInputFetcher>,
+    /// Remote input fetcher (manifest + NDJSON retrieval). `None` when bulk
+    /// submit is disabled.
+    pub fetcher: Option<Arc<dyn helios_persistence::core::SubmitInputFetcher>>,
     /// Output store for status-manifest artifacts.
     pub output: Arc<dyn helios_persistence::core::ExportOutputStore>,
     /// Download authorizer (reuses the export file-auth trait).
@@ -676,7 +684,10 @@ where
                     .as_ref()
                     .filter(|_| config.bulk_export.enabled)
                     .map(|b| Arc::clone(&b.jobs)),
-                bulk_submit.as_ref().map(|b| Arc::clone(&b.jobs)),
+                bulk_submit
+                    .as_ref()
+                    .filter(|b| b.fetcher.is_some())
+                    .map(|b| Arc::clone(&b.jobs)),
             )
             .with_reindex(ops_reindex.clone()),
     );
@@ -889,7 +900,13 @@ where
 
     // Wire the bulk-submit subsystem if provided.
     let state = match bulk_submit {
-        Some(b) => state.with_bulk_submit(b.jobs, b.fetcher, b.output, b.file_auth),
+        Some(BulkSubmitBundle {
+            jobs,
+            fetcher: Some(fetcher),
+            output,
+            file_auth,
+        }) => state.with_bulk_submit(jobs, fetcher, output, file_auth),
+        Some(b) => state.with_bulk_submit_purge_output(b.output),
         None => state,
     };
 
@@ -1098,6 +1115,7 @@ where
     ));
 
     // Apply audit middleware if enabled (inner layer = runs after auth)
+    let cross_origin_audit = audit_state.clone();
     let router = if let Some(audit) = audit_state {
         router.layer(axum::middleware::from_fn_with_state(
             audit,
@@ -1193,7 +1211,8 @@ where
     // that origin. Inside the CORS layer so the refusal carries CORS headers.
     let router = if auth_state.is_none() {
         router.layer(axum::middleware::from_fn_with_state(
-            middleware::cross_origin::CrossOriginState::from_config(&config),
+            middleware::cross_origin::CrossOriginState::from_config(&config)
+                .with_audit(cross_origin_audit),
             middleware::cross_origin::refuse_foreign_writes,
         ))
     } else {
@@ -1477,6 +1496,43 @@ fn subscription_dispatch_config(
             Some(&raw),
             fallback.max(1),
         ));
+    }
+    // Unset keeps the engine's default, half the WebSocket byte budget.
+    const WS_TENANT_BYTES: &str = "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT";
+    if let Some(raw) = lookup(WS_TENANT_BYTES) {
+        let fallback = config.ws_max_queued_bytes / 2;
+        config.ws_max_queued_bytes_per_tenant = Some(subscription_dispatch_limit(
+            WS_TENANT_BYTES,
+            Some(&raw),
+            fallback.max(1),
+        ));
+    }
+    // Unset keeps the default, no limit; zero or garbage keeps it too.
+    for (name, field) in [
+        (
+            "HFS_SUBSCRIPTION_WS_MAX_CLIENTS",
+            &mut config.ws_max_clients,
+        ),
+        (
+            "HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT",
+            &mut config.ws_max_clients_per_tenant,
+        ),
+    ] {
+        let Some(raw) = lookup(name) else {
+            continue;
+        };
+        match raw.trim().parse::<usize>() {
+            Ok(limit) if limit > 0 => *field = Some(limit),
+            _ => {
+                let effective = *field;
+                warn!(
+                    setting = name,
+                    configured = raw.as_str(),
+                    effective = ?effective,
+                    "Invalid WebSocket client limit; using default"
+                );
+            }
+        }
     }
     // Unset keeps the engine's default, half the dispatch concurrency.
     const TENANT_ATTEMPTS: &str = "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY_PER_TENANT";
@@ -1923,6 +1979,54 @@ mod subscription_dispatch_config_tests {
     }
 
     #[test]
+    fn websocket_tenant_share_env_is_read_and_garbage_keeps_half_the_budget() {
+        let share = |raw: Option<&str>| {
+            subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| match name {
+                    "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => Some("8192".to_string()),
+                    "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT" => raw.map(str::to_string),
+                    _ => None,
+                },
+            )
+            .ws_max_queued_bytes_per_tenant
+        };
+        assert_eq!(share(None), None, "unset is left to the engine: half");
+        assert_eq!(share(Some(" 2048 ")), Some(2048));
+        assert_eq!(
+            share(Some("8192")),
+            Some(8192),
+            "one tenant may be given it all"
+        );
+        assert_eq!(share(Some("0")), Some(4096));
+        assert_eq!(share(Some("half")), Some(4096));
+    }
+
+    #[test]
+    fn websocket_client_limit_envs_are_read_and_garbage_keeps_no_limit() {
+        let limits = |raw: Option<&str>| {
+            let config = subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| {
+                    matches!(
+                        name,
+                        "HFS_SUBSCRIPTION_WS_MAX_CLIENTS"
+                            | "HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT"
+                    )
+                    .then(|| raw.map(str::to_string))
+                    .flatten()
+                },
+            );
+            (config.ws_max_clients, config.ws_max_clients_per_tenant)
+        };
+        assert_eq!(limits(None), (None, None));
+        assert_eq!(limits(Some(" 300 ")), (Some(300), Some(300)));
+        assert_eq!(limits(Some("0")), (None, None));
+        assert_eq!(limits(Some("-1")), (None, None));
+        assert_eq!(limits(Some("many")), (None, None));
+    }
+
+    #[test]
     fn event_history_size_env_accepts_zero_and_ignores_garbage() {
         let size = |raw: Option<&str>| {
             subscription_dispatch_config(
@@ -1984,6 +2088,9 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE" => "0",
                         "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => "4096",
+                        "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT" => "1024",
+                        "HFS_SUBSCRIPTION_WS_MAX_CLIENTS" => "500",
+                        "HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT" => "50",
                         "HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT" => "5",
                         _ => panic!("unknown dispatch setting: {name}"),
                     }
@@ -1992,6 +2099,9 @@ mod subscription_dispatch_config_tests {
             },
         );
         assert_eq!(config.ws_max_queued_bytes, 4096);
+        assert_eq!(config.ws_max_queued_bytes_per_tenant, Some(1024));
+        assert_eq!(config.ws_max_clients, Some(500));
+        assert_eq!(config.ws_max_clients_per_tenant, Some(50));
         assert_eq!(config.ws_max_unbound_connections, 4);
         let engine = helios_subscriptions::SubscriptionEngine::new(
             config,
