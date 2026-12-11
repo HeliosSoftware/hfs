@@ -457,6 +457,14 @@
       "reason": "Genuine defect in the published example, not an engine bug: the nested `Questionnaire.item` really omits the required `linkId` (verified in the corpus)."
     },
     {
+      "file": "devicemetric-example.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `DeviceMetric.parent` points to type DeviceDefinition, and the element allows only Device. Reported since #3612 enforces reference target types."
+    },
+    {
       "file": "devicemetric-questionnaire.json",
       "issues": 26,
       "kinds": [
@@ -479,6 +487,14 @@
         "required"
       ],
       "reason": "Genuine defect in the published example, not an engine bug: the nested `Questionnaire.item` really omits the required `linkId` (verified in the corpus)."
+    },
+    {
+      "file": "deviceusestatement-example.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `DeviceUseStatement.reasonReference` points to type Procedure, and the element allows only Condition, Observation, DiagnosticReport, DocumentReference, Media. Reported since #3612 enforces reference target types."
     },
     {
       "file": "deviceusestatement-questionnaire.json",
@@ -881,6 +897,14 @@
       "reason": "Genuine defect in the published example, not an engine bug: the nested `Questionnaire.item` really omits the required `linkId` (verified in the corpus)."
     },
     {
+      "file": "medicationrequest0301.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `MedicationRequest.dispenseRequest.performer` points to type Practitioner, and the element allows only Organization. Reported since #3612 enforces reference target types."
+    },
+    {
       "file": "medicationstatement-questionnaire.json",
       "issues": 28,
       "kinds": [
@@ -1007,6 +1031,14 @@
         "required"
       ],
       "reason": "Genuine defect in the published example, not an engine bug: the nested `Questionnaire.item` really omits the required `linkId` (verified in the corpus)."
+    },
+    {
+      "file": "observation-example-clinical-gender.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `Observation.performer` points to type Encounter, and the element allows only Practitioner, PractitionerRole, Organization, CareTeam, Patient, RelatedPerson. Reported since #3612 enforces reference target types."
     },
     {
       "file": "observation-genetics-questionnaire.json",

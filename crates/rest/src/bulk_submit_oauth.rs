@@ -16,7 +16,9 @@
 //! destination of that token endpoint's origin in
 //! `HFS_BULK_SUBMIT_TRUSTED_PROVIDERS` ([`TrustedProviders`]): a token issued
 //! by one listed provider is never sent to another's. When that list is set,
-//! discovery and the token request themselves are confined to it too.
+//! discovery and the token request themselves are confined to its provider
+//! origins: an origin named only as a destination serves files and is neither
+//! a metadata origin nor a token endpoint.
 //!
 //! **Tenants:** HFS uses its client identity only for a submission whose
 //! tenant the operator mapped, in `HFS_BULK_SUBMIT_PROVIDER_TENANTS`
@@ -113,11 +115,15 @@ fn token_ttl(expires_in: u64) -> Duration {
 ///
 /// An entry is a bare origin, or `provider=>destination1|destination2`: the
 /// origin of a provider's token endpoint followed by the origins that may
-/// receive the tokens it issues. Every origin named either way is listed. A
-/// token is sent only to the origin of the token endpoint that issued it and
-/// to the destinations named for that origin, so listing a second provider,
-/// or another provider's file host, does not widen where the first one's
-/// tokens go.
+/// receive the tokens it issues. Every origin named either way is listed and
+/// may be fetched from. A token is sent only to the origin of the token
+/// endpoint that issued it and to the destinations named for that origin, so
+/// listing a second provider, or another provider's file host, does not widen
+/// where the first one's tokens go.
+///
+/// Only a provider origin (a bare entry, or the left of `=>`) may serve the
+/// `oauthMetadataUrl` or be a token endpoint. An origin named only on the
+/// right of `=>` is a file host: it is never sent the client assertion.
 ///
 /// Empty (the default) lets the submitter name any origin except a loopback,
 /// private or link-local address (see [`crate::bulk_submit_egress`]; allowed
@@ -125,7 +131,11 @@ fn token_ttl(expires_in: u64) -> Duration {
 /// the origin of the token endpoint that issued it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustedProviders {
+    /// Every listed origin: what `$bulk-submit` may fetch from.
     origins: Vec<String>,
+    /// The origins listed bare or on the left of `=>`: where metadata may be
+    /// read and the client assertion presented.
+    providers: Vec<String>,
     /// Per token endpoint origin, the other origins its tokens may be sent to.
     destinations: Vec<(String, Vec<String>)>,
     /// With no origin listed, whether requests may reach loopback, private
@@ -136,6 +146,12 @@ pub struct TrustedProviders {
 /// Why a URL outside a configured list was refused, after the URL itself.
 const NOT_LISTED: &str =
     "is not at a trusted Data Provider origin; list it in HFS_BULK_SUBMIT_TRUSTED_PROVIDERS";
+
+/// Why a URL at a listed origin was refused as a metadata URL or token
+/// endpoint, after the URL itself.
+const DESTINATION_ONLY: &str = "is at an origin HFS_BULK_SUBMIT_TRUSTED_PROVIDERS names only as a destination of \
+     another origin's tokens; list that origin by itself, or on the left of `=>`, to use it as \
+     an authorization server";
 
 /// Redirect hops followed, as reqwest's default policy allows.
 const MAX_REDIRECTS: usize = 10;
@@ -166,6 +182,7 @@ impl TrustedProviders {
     /// destinations of all of them.
     pub fn parse<S: AsRef<str>>(entries: impl IntoIterator<Item = S>) -> Result<Self, String> {
         let mut origins: Vec<String> = Vec::new();
+        let mut providers: Vec<String> = Vec::new();
         let mut destinations: Vec<(String, Vec<String>)> = Vec::new();
         for entry in entries {
             let entry = entry.as_ref().trim();
@@ -179,6 +196,9 @@ impl TrustedProviders {
             let provider = parse_origin(provider)?;
             if !origins.contains(&provider) {
                 origins.push(provider.clone());
+            }
+            if !providers.contains(&provider) {
+                providers.push(provider.clone());
             }
             let Some(named) = named else {
                 continue;
@@ -208,6 +228,7 @@ impl TrustedProviders {
         }
         Ok(Self {
             origins,
+            providers,
             destinations,
             private_networks: false,
         })
@@ -234,6 +255,19 @@ impl TrustedProviders {
     /// Every listed origin, bare or on either side of a `=>` entry.
     pub fn origins(&self) -> impl Iterator<Item = &str> {
         self.origins.iter().map(String::as_str)
+    }
+
+    /// Whether `origin` is listed bare or on the left of a `=>` entry: an
+    /// origin that may serve the `oauthMetadataUrl` and be a token endpoint.
+    /// An origin named only as a destination is not one.
+    pub fn is_provider(&self, origin: &str) -> bool {
+        self.providers.iter().any(|o| o == origin)
+    }
+
+    /// The origins listed bare or on the left of a `=>` entry, without those
+    /// named only as a destination.
+    pub fn providers(&self) -> impl Iterator<Item = &str> {
+        self.providers.iter().map(String::as_str)
     }
 
     /// Whether a token issued by the token endpoint at `token_origin` may be
@@ -269,6 +303,20 @@ impl TrustedProviders {
             && reqwest::Url::parse(url)
                 .is_ok_and(|url| crate::bulk_submit_egress::url_is_blocked(&url));
         blocked.then_some(crate::bulk_submit_egress::REFUSED_DESTINATION)
+    }
+
+    /// Why `url` may not serve the `oauthMetadataUrl` or be a token endpoint,
+    /// or `None` when it may: [`Self::refusal`], and with a list configured
+    /// an origin named only as a destination of another origin's tokens.
+    pub fn provider_refusal(&self, url: &str) -> Option<&'static str> {
+        if let Some(reason) = self.refusal(url) {
+            return Some(reason);
+        }
+        if self.is_empty() {
+            return None;
+        }
+        let provider = origin_of(url).is_some_and(|origin| self.is_provider(&origin));
+        (!provider).then_some(DESTINATION_ONLY)
     }
 
     /// Whether the address rules apply and the process environment names a
@@ -370,10 +418,11 @@ impl TrustedProviders {
         }
     }
 
-    /// Refuses an origin outside a configured list, or, without one, a
+    /// Refuses an origin that a configured list does not name as a provider
+    /// (unlisted, or named only as a destination), or, without a list, a
     /// literal private address.
     fn require(&self, origin: &str) -> Result<(), FileTokenError> {
-        match self.refusal(origin) {
+        match self.provider_refusal(origin) {
             None => Ok(()),
             Some(_) if !self.is_empty() => Err(FileTokenError::UntrustedProvider {
                 origin: origin.to_string(),
@@ -725,8 +774,11 @@ impl JwtClientCredentialsTokenProvider {
         }))
     }
 
-    /// Refuses a redirect of the metadata GET to a URL `$bulk-submit` may
-    /// not fetch from, or that no location mapped to `tenant` covers. With a
+    /// Refuses a redirect of the metadata GET to a URL that may not serve
+    /// the `oauthMetadataUrl` ([`TrustedProviders::provider_refusal`]: the
+    /// hop is where the metadata is read from, so an origin named only as a
+    /// destination is refused), or that no location mapped to `tenant`
+    /// covers. With a
     /// proxy set and the address rules in force, a hop whose name resolves
     /// to any private address is refused as well, as
     /// [`TrustedProviders::redirect_policy`] does for the clients that
@@ -737,7 +789,7 @@ impl JwtClientCredentialsTokenProvider {
         tenant: &TenantId,
         shown: &str,
     ) -> Result<(), FileTokenError> {
-        if let Some(reason) = self.trusted_providers.refusal(next.as_str()) {
+        if let Some(reason) = self.trusted_providers.provider_refusal(next.as_str()) {
             return Err(FileTokenError::Unavailable(format!(
                 "metadata GET {shown} was redirected to a URL that {reason}"
             )));
@@ -1043,6 +1095,10 @@ gMMPIjEueYREkCGj6cILnLaP5hAey+Q7JjRgVO6Xqf0u2uCO6yn8UTU=\n\
                     "https://auth.example.org".to_string(),
                     "https://files.example.org:8443".to_string(),
                 ],
+                providers: vec![
+                    "https://auth.example.org".to_string(),
+                    "https://files.example.org:8443".to_string(),
+                ],
                 destinations: Vec::new(),
                 private_networks: false,
             }
@@ -1119,6 +1175,69 @@ gMMPIjEueYREkCGj6cILnLaP5hAey+Q7JjRgVO6Xqf0u2uCO6yn8UTU=\n\
         let none = TrustedProviders::default();
         assert!(none.sends_token("https://auth.a.example", "https://auth.a.example"));
         assert!(!none.sends_token("https://auth.a.example", "https://files.a.example"));
+    }
+
+    #[test]
+    fn a_destination_only_origin_is_listed_but_is_not_a_provider() {
+        let trusted = TrustedProviders::parse([
+            "https://auth.a.example=>https://fhir.a.example|https://files.a.example",
+            "https://auth.b.example=>https://files.b.example|https://auth.c.example",
+            "https://auth.c.example",
+            "https://fhir.a.example=>https://archive.a.example",
+        ])
+        .expect("entries parse");
+
+        // Bare entries and left sides, in the order first named.
+        assert_eq!(
+            trusted.providers().collect::<Vec<_>>(),
+            [
+                "https://auth.a.example",
+                "https://auth.b.example",
+                "https://auth.c.example",
+                "https://fhir.a.example",
+            ]
+        );
+        assert_eq!(trusted.origins().count(), 7);
+
+        for origin in [
+            "https://files.a.example",
+            "https://files.b.example",
+            "https://archive.a.example",
+        ] {
+            assert!(trusted.contains(origin), "{origin} is fetched from");
+            assert!(!trusted.is_provider(origin), "{origin}");
+            assert_eq!(trusted.refusal(&format!("{origin}/a.ndjson")), None);
+            assert_eq!(
+                trusted.provider_refusal(&format!("{origin}/token")),
+                Some(DESTINATION_ONLY),
+                "{origin}"
+            );
+            assert_eq!(
+                trusted.require(origin),
+                Err(FileTokenError::UntrustedProvider {
+                    origin: origin.to_string()
+                })
+            );
+        }
+        // A destination that is also listed bare, or on the left of another
+        // entry, keeps the provider role.
+        for origin in ["https://auth.c.example", "https://fhir.a.example"] {
+            assert!(trusted.is_provider(origin), "{origin}");
+            assert_eq!(trusted.provider_refusal(&format!("{origin}/token")), None);
+            assert_eq!(trusted.require(origin), Ok(()));
+        }
+        assert_eq!(
+            trusted.provider_refusal("https://stranger.example/token"),
+            Some(NOT_LISTED)
+        );
+
+        // Without a list every origin may be a provider.
+        let none = TrustedProviders::default();
+        assert_eq!(
+            none.provider_refusal("https://anything.example/token"),
+            None
+        );
+        assert_eq!(none.providers().count(), 0);
     }
 
     #[test]
