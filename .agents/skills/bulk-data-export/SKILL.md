@@ -51,6 +51,8 @@ Bulk export is currently available on `sqlite`, `postgres`, `sqlite-elasticsearc
 
 The sidecar is `bulk_export.db` in `HFS_BULK_EXPORT_OUTPUT_DIR`, else in `HFS_DATA_DIR`, else in `./data/exports`, so job state survives a restart. On Unix the file is created `0600`, and an existing one is tightened to `0600` at startup. The main SQLite database (`HFS_DATABASE_URL`) is treated differently: an existing file keeps its mode and the server only logs a startup warning (#3746), because another account may read it on purpose. No other account is expected to read the job store. It is never placed in the temp directory; `hfs-bulk-export-*.db*` files left there by older versions can be deleted.
 
+The sidecar is local to each HFS instance, although the MongoDB or S3 primary is shared (#3179). With more than one instance, an export job exists only on the instance that accepted the kick-off: a status poll or cancel that reaches another instance answers `404`, and a tenant purge removes the tenant's export jobs only on the instance that handles it. Run a single instance on these primaries, or use a PostgreSQL primary, where export job state is shared. With bulk export enabled, the server logs a warning about this at startup.
+
 ## Single-instance Recipe
 
 ```bash

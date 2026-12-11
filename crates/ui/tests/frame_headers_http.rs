@@ -54,6 +54,20 @@ fn assert_framing_denied(headers: &HeaderMap, what: &str) {
         "{what}"
     );
     assert_eq!(values(headers, header::X_FRAME_OPTIONS), ["DENY"], "{what}");
+    assert_sniffing_refused_and_referrer_kept_on_origin(headers, what);
+}
+
+fn assert_sniffing_refused_and_referrer_kept_on_origin(headers: &HeaderMap, what: &str) {
+    assert_eq!(
+        values(headers, header::X_CONTENT_TYPE_OPTIONS),
+        ["nosniff"],
+        "{what}"
+    );
+    assert_eq!(
+        values(headers, header::REFERRER_POLICY),
+        ["same-origin"],
+        "{what}"
+    );
 }
 
 #[tokio::test]
@@ -79,6 +93,20 @@ async fn an_htmx_fragment_may_not_be_framed() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_framing_denied(response.headers(), "htmx fragment");
+}
+
+#[tokio::test]
+async fn an_embedded_asset_carries_the_headers_too() {
+    let response = app()
+        .oneshot(
+            Request::get("/ui/assets/app.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_framing_denied(response.headers(), "embedded asset");
 }
 
 #[tokio::test]
@@ -124,4 +152,11 @@ async fn the_fhir_api_is_left_without_framing_headers() {
             .is_none()
     );
     assert!(response.headers().get(header::X_FRAME_OPTIONS).is_none());
+    assert!(
+        response
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .is_none()
+    );
+    assert!(response.headers().get(header::REFERRER_POLICY).is_none());
 }
