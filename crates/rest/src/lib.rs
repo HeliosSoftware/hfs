@@ -1151,9 +1151,10 @@ where
     // Tenant-scoped console metrics sit behind the same bearer-token auth as the
     // FHIR routes. The tenant is taken authoritatively from the JWT claim (see
     // TenantExtractor), so a spoofed `X-Tenant-ID` cannot widen access, and each
-    // handler only ever reads the caller's own tenant. `authz_middleware` no
-    // longer mis-classifies these `/console/*` paths as FHIR operations (see
-    // `extract_operation`), so it is a no-op here — authentication alone is the
+    // handler only ever reads the caller's own tenant. `authz_middleware` does
+    // not classify these `/console/*` routes as FHIR operations (they are not
+    // declared in `routing::requirements`; see `unrouted_operation`), so it
+    // runs no scope check here — authentication alone is the
     // control. When auth is disabled server-wide, this tier is unprotected like
     // every other route, matching existing behaviour.
     let protected_console = routing::console_metrics::protected_routes(console_protected_state);
