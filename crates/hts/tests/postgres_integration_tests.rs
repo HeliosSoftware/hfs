@@ -2077,8 +2077,7 @@ async fn closure_empty_input_returns_empty_map() {
     let groups = resp
         .concept_map
         .as_ref()
-        .and_then(|cm| cm["group"].as_array())
-        .map(|g| g.len())
+        .map(|cm| cm.group.len())
         .unwrap_or(0);
     assert_eq!(groups, 0, "Empty input should produce no groups");
 }
@@ -2131,8 +2130,7 @@ async fn closure_unrelated_codes_produce_no_pairs() {
     let groups = resp
         .concept_map
         .as_ref()
-        .and_then(|cm| cm["group"].as_array())
-        .map(|g| g.len())
+        .map(|cm| cm.group.len())
         .unwrap_or(0);
     assert_eq!(
         groups, 0,
@@ -2188,7 +2186,7 @@ async fn closure_three_level_hierarchy_pairs_each_code_once() {
     .await
     .unwrap();
 
-    let concept_map = resp.concept_map.unwrap();
+    let concept_map = serde_json::to_value(resp.concept_map.unwrap()).unwrap();
     assert_eq!(
         concept_map["group"],
         serde_json::json!([{
@@ -2231,8 +2229,7 @@ async fn closure_unknown_system_skipped() {
     let groups = resp
         .concept_map
         .as_ref()
-        .and_then(|cm| cm["group"].as_array())
-        .map(|g| g.len())
+        .map(|cm| cm.group.len())
         .unwrap_or(0);
     assert_eq!(
         groups, 0,
