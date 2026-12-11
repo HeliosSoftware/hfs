@@ -190,6 +190,43 @@ async fn a_second_file_waits_until_the_first_reader_is_dropped() {
         .expect("the second file opens");
 }
 
+/// The wait for the budget has a deadline: past it the second file fails,
+/// naming the setting, and keeps nothing of the budget (#3541).
+#[tokio::test]
+async fn a_file_that_gets_no_memory_within_the_wait_timeout_fails() {
+    let plaintext = ndjson(30_000);
+    let jwe = seal_plain(&plaintext);
+    let charge = jwe.len() as u64 * ENCRYPTED_FILE_MEMORY_MULTIPLE;
+    let addr = serve(jwe).await;
+    let f = fetcher(&addr)
+        .with_encrypted_memory_budget(charge + 4096)
+        .with_encrypted_memory_wait_timeout(Duration::from_millis(300));
+
+    let first = open(&f, addr).await.expect("the first file fits");
+
+    let err = match tokio::time::timeout(Duration::from_secs(20), open(&f, addr))
+        .await
+        .expect("the wait ends at its deadline")
+    {
+        Err(e) => e,
+        Ok(_) => panic!("the second file gets no memory while the first is held"),
+    };
+    assert!(
+        err.contains("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT"),
+        "{err}"
+    );
+    assert!(
+        err.contains("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES"),
+        "{err}"
+    );
+
+    drop(first);
+    let reader = open(&f, addr)
+        .await
+        .expect("the budget is whole again once the first reader is dropped");
+    assert_eq!(read_all(reader).await, plaintext);
+}
+
 /// A `zip` JWE may inflate to the file ceiling whatever its own length, so it
 /// is charged for the ceiling.
 #[tokio::test]

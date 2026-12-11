@@ -7,15 +7,14 @@
 
 use async_trait::async_trait;
 use helios_persistence::tenant::TenantContext;
-use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::HtsError;
 use crate::traits::ConceptMapOperations;
 use crate::types::{
-    ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest, TranslateResponse,
-    TranslationMatch,
+    ClosureConceptMap, ClosureRequest, ClosureResponse, ResourceSearchQuery, TranslateRequest,
+    TranslateResponse, TranslationMatch,
 };
 
 use super::code_system::build_synthetic_resource;
@@ -125,16 +124,13 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
         _ctx: &TenantContext,
         req: ClosureRequest,
     ) -> Result<ClosureResponse, HtsError> {
+        use crate::backends::closure::{GroupPairs, InputCodes, TargetBudget};
+
         if req.concept.is_empty() {
             return Ok(ClosureResponse {
-                name: req.name.clone(),
-                version: req.version.clone(),
-                concept_map: Some(json!({
-                    "resourceType": "ConceptMap",
-                    "name": req.name,
-                    "status": "active",
-                    "group": []
-                })),
+                concept_map: Some(ClosureConceptMap::new(req.name.clone(), Vec::new())),
+                name: req.name,
+                version: req.version,
             });
         }
 
@@ -144,16 +140,16 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
             .await
             .map_err(|e| HtsError::StorageError(format!("Pool error: {}", error_chain(&e))))?;
 
-        let mut by_system: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_system: HashMap<&str, Vec<&str>> = HashMap::new();
         for concept in &req.concept {
             by_system
-                .entry(concept.system.clone())
+                .entry(concept.system.as_str())
                 .or_default()
-                .push(concept.code.clone());
+                .push(concept.code.as_str());
         }
 
-        let mut groups: Vec<serde_json::Value> = Vec::new();
-        let mut budget = crate::backends::closure::TargetBudget::default();
+        let mut groups = Vec::new();
+        let mut budget = TargetBudget::default();
 
         for (system_url, codes) in &by_system {
             let sql = format!(
@@ -170,37 +166,21 @@ impl ConceptMapOperations for PostgresTerminologyBackend {
                 None => continue,
             };
 
-            // One ancestor walk per distinct input code, then pair them in memory.
-            let codes = crate::backends::closure::distinct_codes(codes);
-            let wanted: HashSet<&str> = codes.iter().copied().collect();
-            let mut ancestors = Vec::with_capacity(codes.len());
-            for code in &codes {
-                let above = input_ancestors(&client, &system_id, code, &wanted).await?;
-                budget.charge(code, &above)?;
-                ancestors.push(above);
+            // One ancestor walk per distinct input code, each pair kept as
+            // two positions among the input codes.
+            let input = InputCodes::new(codes);
+            let mut pairs = GroupPairs::new(&input);
+            for (position, code) in input.codes().iter().enumerate() {
+                let above = input_ancestors(&client, &system_id, code, &input).await?;
+                budget.charge(pairs.record(position as u32, &above))?;
             }
-            let elements = crate::backends::closure::closure_elements(&codes, &ancestors);
-
-            if !elements.is_empty() {
-                groups.push(json!({
-                    "source": system_url,
-                    "target": system_url,
-                    "element": elements
-                }));
-            }
+            groups.extend(pairs.into_group(system_url, &input));
         }
-
-        let concept_map = json!({
-            "resourceType": "ConceptMap",
-            "name": req.name,
-            "status": "active",
-            "group": groups
-        });
 
         Ok(ClosureResponse {
             name: req.name.clone(),
             version: req.version.clone(),
-            concept_map: Some(concept_map),
+            concept_map: Some(ClosureConceptMap::new(req.name.clone(), groups)),
         })
     }
 
@@ -391,14 +371,14 @@ async fn query_translate_elements(
     Ok(rows)
 }
 
-/// The (possibly transitive) ancestors of `code` in the given code system
-/// that are among `wanted`.
+/// The positions in `input` of the (possibly transitive) ancestors of `code`
+/// in the given code system. `UNION` yields each ancestor once.
 async fn input_ancestors(
     client: &tokio_postgres::Client,
     system_id: &str,
     code: &str,
-    wanted: &HashSet<&str>,
-) -> Result<HashSet<String>, HtsError> {
+    input: &crate::backends::closure::InputCodes<'_>,
+) -> Result<Vec<u32>, HtsError> {
     let rows = client
         .query(
             "WITH RECURSIVE ancestors(code) AS (
@@ -418,8 +398,7 @@ async fn input_ancestors(
         .map_err(|e| HtsError::StorageError(format!("DB error: {}", error_chain(&e))))?;
 
     Ok(rows
-        .into_iter()
-        .map(|row| row.get::<_, String>(0))
-        .filter(|ancestor| wanted.contains(ancestor.as_str()))
+        .iter()
+        .filter_map(|row| input.position(row.get::<_, &str>(0)))
         .collect())
 }
