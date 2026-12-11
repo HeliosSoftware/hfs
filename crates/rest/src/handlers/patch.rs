@@ -248,11 +248,13 @@ where
 
     let patch_format = parse_patch_format(content_type, &body)?;
 
-    // Read existing resource
+    // Read existing resource. Under a `patient/` scope a deleted one is
+    // refused like a live one outside the compartment (#3643).
     let existing = state
         .storage()
         .read(tenant.context(), &resource_type, &id)
-        .await?
+        .await
+        .map_err(|e| compartment.current_state_error(e, "patch"))?
         .ok_or_else(|| RestError::NotFound {
             resource_type: resource_type.clone(),
             id: id.clone(),
