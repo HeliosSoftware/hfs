@@ -621,8 +621,7 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    # TRIAL: Linux leg on a GitHub-hosted runner, to measure time and memory.
-    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
+    runs-on: [self-hosted, "${{ matrix.os }}"]
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
       # test jobs' parallel compiles and links from exhausting memory. Clippy
@@ -639,35 +638,12 @@ jobs:
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
       - name: Renormalize the working tree
-        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Set up Rust
         uses: ./.github/actions/rust-lint-setup
 
-      # A hosted runner starts with the minimal toolchain profile (no clippy)
-      # and may lack lld, which rust-lint-setup's linker config names. The
-      # sampler records available memory every 5 s for the report step.
-      - name: Prepare the hosted runner
-        if: runner.environment == 'github-hosted'
-        run: |
-          rustup component add clippy
-          command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
-          nohup bash -c 'while sleep 5; do awk "/MemAvailable/{print \$2}" /proc/meminfo; done' > "$RUNNER_TEMP/mem.log" 2>/dev/null &
-          nproc; free -g; df -h /
-
-      - name: Cache cargo build (hosted)
-        if: runner.environment == 'github-hosted'
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-
       - name: Run clippy
-        env:
-          # TRIAL: at the default 4 jobs the hosted runner (16 GB) was shut
-          # down two minutes into helios-fhir's all-versions lib and lib-test
-          # checks, which overlap. One job at a time keeps them apart.
-          CARGO_BUILD_JOBS: ${{ runner.environment == 'github-hosted' && '1' || 'default' }}
         run: |
           cargo clippy --all-targets --all-features -- -D warnings -A clippy::items_after_test_module -A clippy::large_enum_variant -A clippy::question_mark -A clippy::collapsible_match -A clippy::collapsible_if -A clippy::field_reassign_with_default -A clippy::doc-overindented-list-items -A clippy::doc-lazy-continuation
 
@@ -690,19 +666,8 @@ jobs:
 
       # See the note in `test-rust`.
       - name: Cap target dir size
-        if: always() && runner.environment == 'self-hosted'
+        if: always()
         uses: ./.github/actions/cargo-target-gc
-
-      - name: Report hosted-runner resources
-        if: always() && runner.environment == 'github-hosted'
-        run: |
-          {
-            echo "### Hosted runner resources"
-            echo "cores: $(nproc)"
-            echo "lowest MemAvailable: $(sort -n "$RUNNER_TEMP/mem.log" | head -1) kB of $(awk '/MemTotal/{print $2}' /proc/meminfo) kB"
-            echo "disk: $(df -h / | tail -1)"
-            echo "target dir: $(du -sh "$CARGO_TARGET_DIR" | cut -f1)"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   lint-backends:
     name: ${{ matrix.os == 'Linux' && 'Linting (backend feature sets)' || format('Linting (backend feature sets) ({0})', matrix.os) }}
@@ -715,7 +680,10 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    # TRIAL: Linux leg on a GitHub-hosted runner, to measure time and memory.
+    # The Linux leg runs on a GitHub-hosted runner, so it does not wait for a
+    # self-hosted one behind the test jobs. Measured on #3871: this job stays
+    # well inside the hosted runner's 16 GB. The all-features clippy job does
+    # not (it is shut down at the default job count), so it stays self-hosted.
     runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
@@ -739,22 +707,13 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/rust-lint-setup
 
-      # A hosted runner starts with the minimal toolchain profile (no clippy)
-      # and may lack lld, which rust-lint-setup's linker config names. The
-      # sampler records available memory every 5 s for the report step.
+      # A hosted runner's toolchain has no clippy, and may lack lld, which
+      # rust-lint-setup's linker config names.
       - name: Prepare the hosted runner
         if: runner.environment == 'github-hosted'
         run: |
           rustup component add clippy
           command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
-          nohup bash -c 'while sleep 5; do awk "/MemAvailable/{print \$2}" /proc/meminfo; done' > "$RUNNER_TEMP/mem.log" 2>/dev/null &
-          nproc; free -g; df -h /
-
-      - name: Cache cargo build (hosted)
-        if: runner.environment == 'github-hosted'
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
 
       # The `lint-clippy` run uses `--all-features`, and every workflow that
       # builds `hfs` on a PR enables most backends at once, so an item gated on
@@ -778,17 +737,6 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
 
-      - name: Report hosted-runner resources
-        if: always() && runner.environment == 'github-hosted'
-        run: |
-          {
-            echo "### Hosted runner resources"
-            echo "cores: $(nproc)"
-            echo "lowest MemAvailable: $(sort -n "$RUNNER_TEMP/mem.log" | head -1) kB of $(awk '/MemTotal/{print $2}' /proc/meminfo) kB"
-            echo "disk: $(df -h / | tail -1)"
-            echo "target dir: $(du -sh "$CARGO_TARGET_DIR" | cut -f1)"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-
   lint-fhir-versions:
     name: ${{ matrix.os == 'Linux' && 'Linting (FHIR version feature sets)' || format('Linting (FHIR version feature sets) ({0})', matrix.os) }}
     # Same Linux / nightly macOS matrix as `lint`.
@@ -800,7 +748,10 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    # TRIAL: Linux leg on a GitHub-hosted runner, to measure time and memory.
+    # The Linux leg runs on a GitHub-hosted runner, so it does not wait for a
+    # self-hosted one behind the test jobs. Measured on #3871: this job stays
+    # well inside the hosted runner's 16 GB. The all-features clippy job does
+    # not (it is shut down at the default job count), so it stays self-hosted.
     runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     env:
       # The workflow-wide `CARGO_BUILD_JOBS: 4` is there to keep the
@@ -824,22 +775,13 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/rust-lint-setup
 
-      # A hosted runner starts with the minimal toolchain profile (no clippy)
-      # and may lack lld, which rust-lint-setup's linker config names. The
-      # sampler records available memory every 5 s for the report step.
+      # A hosted runner's toolchain has no clippy, and may lack lld, which
+      # rust-lint-setup's linker config names.
       - name: Prepare the hosted runner
         if: runner.environment == 'github-hosted'
         run: |
           rustup component add clippy
           command -v ld.lld >/dev/null || { sudo apt-get update && sudo apt-get install -y lld; }
-          nohup bash -c 'while sleep 5; do awk "/MemAvailable/{print \$2}" /proc/meminfo; done' > "$RUNNER_TEMP/mem.log" 2>/dev/null &
-          nproc; free -g; df -h /
-
-      - name: Cache cargo build (hosted)
-        if: runner.environment == 'github-hosted'
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
 
       # FHIR version features are the other axis a default build never
       # exercises. `helios-audit`'s R5/R6 features deliberately enable
@@ -889,17 +831,6 @@ jobs:
       - name: Cap target dir size
         if: always() && runner.environment == 'self-hosted'
         uses: ./.github/actions/cargo-target-gc
-
-      - name: Report hosted-runner resources
-        if: always() && runner.environment == 'github-hosted'
-        run: |
-          {
-            echo "### Hosted runner resources"
-            echo "cores: $(nproc)"
-            echo "lowest MemAvailable: $(sort -n "$RUNNER_TEMP/mem.log" | head -1) kB of $(awk '/MemTotal/{print $2}' /proc/meminfo) kB"
-            echo "disk: $(df -h / | tail -1)"
-            echo "target dir: $(du -sh "$CARGO_TARGET_DIR" | cut -f1)"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   lint-pysof:
     name: ${{ matrix.os == 'Linux' && 'Linting (pysof)' || format('Linting (pysof) ({0})', matrix.os) }}
