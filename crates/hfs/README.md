@@ -100,7 +100,7 @@ variable records it in a debug build.
 | `HFS_DASHBOARD_REFRESH_SECS` | 5 | Seconds between refreshes of a Home dashboard whose figures are moving (approximate, or an import running) (CLI `--dashboard-refresh-secs`). Re-reads in-memory counters only, never storage. Whole seconds, must be `> 0` and `<=` `HFS_DASHBOARD_IDLE_REFRESH_SECS`; otherwise a startup error. |
 | `HFS_DASHBOARD_IDLE_REFRESH_SECS` | 10 | Seconds between watch ticks of a Home dashboard whose figures are settled (exact, no import running), so an open tab notices an import starting (CLI `--dashboard-idle-refresh-secs`). Whole seconds, must be `> 0` and `>=` `HFS_DASHBOARD_REFRESH_SECS`; otherwise a startup error. |
 | `HFS_ENABLE_CORS` | true | Enable CORS |
-| `HFS_CORS_ORIGINS` | * | Allowed CORS origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
+| `HFS_CORS_ORIGINS` | * | Allowed CORS origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none). A `$export` kick-off and `$get-ws-binding-token` sent by `GET` count as writes |
 | `HFS_CORS_METHODS` | GET,POST,PUT,DELETE,OPTIONS | Allowed HTTP methods |
 | `HFS_CORS_HEADERS` | Content-Type,Authorization,X-Requested-With | Allowed headers |
 | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
@@ -234,6 +234,8 @@ cargo build -p helios-hfs --features sqlite
 # Run with in-memory database
 ./target/release/hfs --database-url :memory:
 ```
+
+The in-memory database is meant for tests and short-lived local runs. It holds at most 1 GiB, after which writes fail with `database or disk is full`; set `HFS_SQLITE_MEMORY_MAX_MB` (in MiB, for example `4096`) to raise the limit.
 
 On Unix, a SQLite database file the server creates is owner-only (`0600`), and SQLite gives its `-wal` and `-shm` files the same mode; a directory the server creates to hold a database is `0700`. An existing database file or directory keeps its mode, so when upgrading an existing deployment run `chmod 600` on the database and its `-wal` and `-shm` files yourself.
 

@@ -18,6 +18,12 @@
 //! and is not affected, nor is any read, the read operations sent by `POST`
 //! included.
 //!
+//! FHIR defines two operations for `GET` that are not reads: the Bulk Data
+//! kick-off (`$export`) creates a job, and `$get-ws-binding-token` issues a
+//! token against a per-subscription limit. The `Prefer` header the kick-off
+//! needs forces a preflight, but the default CORS configuration answers that
+//! preflight for any origin. Both are refused like a write (#3663).
+//!
 //! A refusal is logged at `warn` and, when audit is on and the path is not
 //! excluded from it, recorded as an AuditEvent with outcome `8` that carries
 //! the request's `Origin` and `Sec-Fetch-Site` (#3476).
@@ -45,6 +51,11 @@ const READ_POST_SEGMENTS: &[&str] = &[
     "$sql-run",
     "$validate",
 ];
+
+/// The final path segments of the `GET` routes that change state: the Bulk
+/// Data kick-off and the WebSocket binding-token operation. A `GET` route
+/// that stores, deletes or starts something belongs here.
+const STATE_CHANGING_GET_SEGMENTS: &[&str] = &["$export", "$get-ws-binding-token"];
 
 /// What the cross-origin write check needs from the server configuration.
 #[derive(Clone)]
@@ -93,16 +104,20 @@ fn normalise_origin(origin: &str) -> String {
 }
 
 /// Whether `method` on `path` can change what the server stores. Every
-/// method that is not safe, except a `POST` to a search or read operation.
-/// The path may carry a tenant prefix: only its last segment is read.
+/// method that is not safe, except a `POST` to a search or read operation,
+/// and a `GET` or `HEAD` to one of [`STATE_CHANGING_GET_SEGMENTS`]. The path
+/// may carry a tenant prefix: only its last segment is read.
 pub(crate) fn is_state_changing(method: &Method, path: &str) -> bool {
+    let last_segment = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if *method == Method::GET || *method == Method::HEAD {
+        return STATE_CHANGING_GET_SEGMENTS.contains(&last_segment);
+    }
     if method.is_safe() {
         return false;
     }
     if *method != Method::POST {
         return true;
     }
-    let last_segment = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     !READ_POST_SEGMENTS.contains(&last_segment)
 }
 
@@ -206,6 +221,14 @@ mod tests {
             (Method::PATCH, "/Patient/1"),
             (Method::DELETE, "/Patient/1"),
             (Method::DELETE, "/Patient/1/$purge"),
+            (Method::GET, "/$export"),
+            (Method::GET, "/Patient/$export"),
+            (Method::GET, "/Group/1/$export"),
+            (Method::GET, "/acme/$export"),
+            (Method::GET, "/acme/Group/1/$export/"),
+            (Method::HEAD, "/$export"),
+            (Method::GET, "/Subscription/1/$get-ws-binding-token"),
+            (Method::HEAD, "/acme/Subscription/1/$get-ws-binding-token"),
         ] {
             assert!(is_state_changing(&method, path), "{method} {path}");
         }
@@ -223,6 +246,15 @@ mod tests {
             (Method::GET, "/Patient"),
             (Method::HEAD, "/Patient/1"),
             (Method::OPTIONS, "/Patient/1"),
+            (Method::OPTIONS, "/$export"),
+            (Method::GET, "/export-status/1"),
+            (Method::GET, "/export-file/1/0"),
+            (Method::GET, "/Subscription/1/$status"),
+            (Method::GET, "/Subscription/1/$events"),
+            (Method::GET, "/$sql-run"),
+            (Method::GET, "/Patient/1/$everything"),
+            (Method::GET, "/Patient/1/$validate"),
+            (Method::GET, "/Patient/1/$meta"),
         ] {
             assert!(!is_state_changing(&method, path), "{method} {path}");
         }

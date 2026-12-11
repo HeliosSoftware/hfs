@@ -176,12 +176,15 @@ Security model (default-deny):
 - Hostnames are resolved and validated before connecting, and the HTTP client is
   pinned to the validated addresses (this defeats DNS rebinding). By default a name
   that resolves to a private, loopback, link-local, or otherwise non-public address
-  is **blocked**. An IPv6 address that carries an IPv4 address (IPv4-mapped,
-  IPv4-compatible, NAT64, 6to4, Teredo) is judged by that IPv4 address.
+  is **blocked**. Non-public includes the IPv6 documentation, benchmarking,
+  discard-only, ORCHID / DRIP identifier and SRv6 SID ranges. An IPv6 address
+  that carries an IPv4 address (IPv4-mapped, IPv4-compatible, IPv4-translated,
+  NAT64, 6to4, Teredo, ISATAP) is judged by that IPv4 address.
 - **Internal servers and load balancers** (e.g. Traefik) addressed by hostname are
   supported via `SOF_RESOLVE_ALLOW_PRIVATE_ADDRESSES=true` /
   `--resolve-allow-private-addresses`, which permits allowlisted hosts to resolve
-  to RFC1918 / IPv6-ULA addresses. Even then, **loopback and link-local (including
+  to RFC1918 / IPv6-ULA addresses (and the deprecated IPv6 site-local
+  `fec0::/10`). Even then, **loopback and link-local (including
   the `169.254.169.254` cloud-metadata endpoint) remain blocked**. Allowlisting a
   literal IP (e.g. `https://10.0.0.5/r4`) is also accepted as an explicit operator
   decision.
@@ -497,6 +500,8 @@ With authentication enabled, a token needs an unrestricted search grant (for exa
 Stored-data runners on SQLite, PostgreSQL and S3 use `HFS_DEFAULT_FHIR_VERSION` for FHIR metadata. A server configured for R5 therefore uses R5 cardinality and compartment rules; correcting an earlier R4 default can change stored-data results on such a server.
 
 When SQLite or PostgreSQL cannot lower a computed iteration source, a direct ViewDefinition `$sql-run` returns `422`, including a NUL string literal inside a nested `extension()` or `where()` focus. It no longer substitutes an empty source. A non-path `forEach` source remains unsupported. A compilation failure inside a SQL Query or SQL View dependency is a `422` naming the view on SQLite and PostgreSQL; on MongoDB and S3 it currently surfaces as `500`, tracked in [#1864](https://github.com/HeliosSoftware/hfs/issues/1864).
+
+Where the SQL runs in SQLite (the primary database of a SQLite server, the embedded engine on MongoDB and S3), one statement is also bounded by fixed limits of the SQLite connection, set for that statement only: a string, BLOB or row of at most 128 MiB, a statement of at most 8 MiB, a `LIKE` or `GLOB` pattern of at most 1,024 bytes, and at most 128 `SELECT`s in one `UNION`, `INTERSECT` or `EXCEPT` chain. On a SQLite server the statement is the Library's SQL together with the SQL compiled for every ViewDefinition and SQL View it reaches, so the 8 MiB cover them all. A statement past a limit is a `422` carrying SQLite's message (`string or blob too big`, `statement too long`, `LIKE or GLOB pattern too complex`, `too many terms in compound SELECT`). They are not configurable and do not apply on PostgreSQL.
 
 These limits apply to SQL Query and SQL View subjects of `$sql-run` and `$sql-export`:
 
