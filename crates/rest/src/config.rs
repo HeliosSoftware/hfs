@@ -2048,8 +2048,10 @@ pub struct ServerConfig {
     /// Request timeout in seconds.
     ///
     /// It bounds the time to the response head. A `$sql-run` (ViewDefinition
-    /// subject) that streams its result is also ended when the client takes
-    /// nothing of the body for this long. A client that reads steadily but
+    /// subject) that streams its result is ended, as an aborted body, when
+    /// the body is not complete this long after the request started, so the
+    /// limit covers the whole streamed run. It is also ended when the client
+    /// takes nothing of the body for this long. A client that reads steadily but
     /// slowly is ended as well: the limit is on how long the server waits to
     /// hand over the next part of the body (on loopback at the default, a
     /// reader at 30 kB/s was ended and one at 60 kB/s was not).
