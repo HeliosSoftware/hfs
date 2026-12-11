@@ -28,6 +28,7 @@ use crate::tenant::{TenantContext, TenantId, TenantPermissions};
 use crate::types::StoredResource;
 
 use super::SqliteBackend;
+use super::backend::OnDrop;
 
 /// Process-local lock serializing `claim_next` for the single-instance
 /// SQLite job store (SQLite has no `SELECT … FOR UPDATE SKIP LOCKED`).
@@ -675,16 +676,27 @@ impl BulkExportStorage for SqliteBackend {
         tenant: &TenantContext,
         status: ExportStatus,
     ) -> StorageResult<u64> {
-        let conn = self.get_connection()?;
-        let tenant_id = tenant.tenant_id().as_str();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM bulk_export_jobs WHERE tenant_id = ?1 AND status = ?2",
-                params![tenant_id, status.to_string()],
-                |row| row.get(0),
-            )
-            .or_query_error("Failed to count exports by status")?;
-        Ok(count as u64)
+        let tenant_id = tenant.tenant_id().as_str().to_string();
+        let status = status.to_string();
+        // Only the dashboard's background loop reads this, and it keeps its
+        // previous value on an error, so a busy pool is reported at once
+        // rather than waited out (#3775).
+        self.run_background(OnDrop::Interrupt, move |conn: &rusqlite::Connection| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM bulk_export_jobs WHERE tenant_id = ?1 AND status = ?2",
+                    params![tenant_id, status],
+                    |row| row.get(0),
+                )
+                .or_query_error("Failed to count exports by status")?;
+            Ok(count as u64)
+        })
+        .await?
+        .ok_or_else(|| {
+            StorageError::Backend(BackendError::PoolExhausted {
+                backend_name: "sqlite".to_string(),
+            })
+        })
     }
 
     async fn list_expired_exports(
@@ -779,7 +791,100 @@ impl ExportClaimStrategy for SqliteBackend {
         max_attempts: u32,
     ) -> StorageResult<Option<ExportJobLease>> {
         let _guard = CLAIM_LOCK.lock().await;
+        let worker_id = worker_id.clone();
+        // The worker loop polls again, so a busy pool is an empty poll (#3775).
+        let claimed = self
+            .run_background(OnDrop::Finish, move |conn: &rusqlite::Connection| {
+                SqliteBackend::claim_next_on(conn, &worker_id, lease_duration, max_attempts)
+            })
+            .await?;
+        Ok(claimed.flatten())
+    }
+
+    async fn heartbeat(&self, lease: &ExportJobLease) -> Result<DateTime<Utc>, LeaseError> {
+        let conn = self.get_connection().map_err(LeaseError::Storage)?;
+        let now = Utc::now();
+        // Renew by the duration the job was claimed under, not by a constant
+        // this backend picked: a deployment that raises
+        // `HFS_BULK_EXPORT_LEASE_DURATION` for slow batches would otherwise see
+        // every heartbeat shrink the lease back to 60s, and the job be
+        // reclaimed mid-run (#1152).
+        let new_expiry = export_lease_expiry(now, lease.lease_duration);
+        let affected = conn
+            .execute(
+                "UPDATE bulk_export_jobs
+                 SET lease_expiry = ?1, heartbeat_at = ?2
+                 WHERE id = ?3 AND worker_id = ?4 AND fencing_token = ?5",
+                params![
+                    new_expiry.to_rfc3339(),
+                    now.to_rfc3339(),
+                    lease.job_id.as_str(),
+                    lease.worker_id.as_str(),
+                    lease.fencing_token as i64
+                ],
+            )
+            .or_query_error("heartbeat failed")
+            .map_err(LeaseError::Storage)?;
+        if affected == 0 {
+            Err(LeaseError::LeaseLost {
+                job_id: lease.job_id.clone(),
+            })
+        } else {
+            Ok(new_expiry)
+        }
+    }
+
+    async fn release(&self, lease: ExportJobLease) -> StorageResult<bool> {
         let mut conn = self.get_connection()?;
+        // The fenced UPDATE and the wipe commit together: a claim that saw the
+        // job `accepted` again but still found this run's rows would resume
+        // from them (#1041). The fence also keeps a zombie from refunding or
+        // wiping an attempt that another worker now runs.
+        let txn = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .or_query_error("Failed to begin release txn")?;
+        let released = txn
+            .execute(
+                "UPDATE bulk_export_jobs
+                 SET status = 'accepted', worker_id = NULL, lease_expiry = NULL,
+                     attempts = MAX(attempts - 1, 0),
+                     current_type = NULL, types_done = 0
+                 WHERE id = ?1 AND worker_id = ?2 AND fencing_token = ?3
+                   AND status = 'in-progress'",
+                params![
+                    lease.job_id.as_str(),
+                    lease.worker_id.as_str(),
+                    lease.fencing_token as i64
+                ],
+            )
+            .or_query_error("Failed to release lease")?
+            == 1;
+        if released {
+            txn.execute(
+                "DELETE FROM bulk_export_progress WHERE job_id = ?1",
+                params![lease.job_id.as_str()],
+            )
+            .or_query_error("Failed to clear released progress")?;
+            txn.execute(
+                "DELETE FROM bulk_export_files WHERE job_id = ?1",
+                params![lease.job_id.as_str()],
+            )
+            .or_query_error("Failed to clear released file rows")?;
+        }
+        txn.commit()
+            .or_query_error("Failed to commit release txn")?;
+        Ok(released)
+    }
+}
+
+impl SqliteBackend {
+    /// The claim of [`ExportClaimStrategy::claim_next`] on one connection.
+    fn claim_next_on(
+        conn: &rusqlite::Connection,
+        worker_id: &WorkerId,
+        lease_duration: StdDuration,
+        max_attempts: u32,
+    ) -> StorageResult<Option<ExportJobLease>> {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let lease_expiry = export_lease_expiry(now, lease_duration);
@@ -828,9 +933,9 @@ impl ExportClaimStrategy for SqliteBackend {
         // together: a reader that saw the new token but the old progress rows
         // would resume a run that is in the middle of being restarted (#1041).
         // `CLAIM_LOCK` only serializes claims within this process.
-        let txn = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .or_query_error("Failed to begin claim txn")?;
+        let txn =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .or_query_error("Failed to begin claim txn")?;
 
         // Each turn either claims a job or retires one whose attempts are
         // spent. Retiring moves the job out of the eligible set, so the scan
@@ -967,81 +1072,6 @@ impl ExportClaimStrategy for SqliteBackend {
         txn.commit().or_query_error("Failed to commit claim txn")?;
 
         Ok(claimed)
-    }
-
-    async fn heartbeat(&self, lease: &ExportJobLease) -> Result<DateTime<Utc>, LeaseError> {
-        let conn = self.get_connection().map_err(LeaseError::Storage)?;
-        let now = Utc::now();
-        // Renew by the duration the job was claimed under, not by a constant
-        // this backend picked: a deployment that raises
-        // `HFS_BULK_EXPORT_LEASE_DURATION` for slow batches would otherwise see
-        // every heartbeat shrink the lease back to 60s, and the job be
-        // reclaimed mid-run (#1152).
-        let new_expiry = export_lease_expiry(now, lease.lease_duration);
-        let affected = conn
-            .execute(
-                "UPDATE bulk_export_jobs
-                 SET lease_expiry = ?1, heartbeat_at = ?2
-                 WHERE id = ?3 AND worker_id = ?4 AND fencing_token = ?5",
-                params![
-                    new_expiry.to_rfc3339(),
-                    now.to_rfc3339(),
-                    lease.job_id.as_str(),
-                    lease.worker_id.as_str(),
-                    lease.fencing_token as i64
-                ],
-            )
-            .or_query_error("heartbeat failed")
-            .map_err(LeaseError::Storage)?;
-        if affected == 0 {
-            Err(LeaseError::LeaseLost {
-                job_id: lease.job_id.clone(),
-            })
-        } else {
-            Ok(new_expiry)
-        }
-    }
-
-    async fn release(&self, lease: ExportJobLease) -> StorageResult<bool> {
-        let mut conn = self.get_connection()?;
-        // The fenced UPDATE and the wipe commit together: a claim that saw the
-        // job `accepted` again but still found this run's rows would resume
-        // from them (#1041). The fence also keeps a zombie from refunding or
-        // wiping an attempt that another worker now runs.
-        let txn = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .or_query_error("Failed to begin release txn")?;
-        let released = txn
-            .execute(
-                "UPDATE bulk_export_jobs
-                 SET status = 'accepted', worker_id = NULL, lease_expiry = NULL,
-                     attempts = MAX(attempts - 1, 0),
-                     current_type = NULL, types_done = 0
-                 WHERE id = ?1 AND worker_id = ?2 AND fencing_token = ?3
-                   AND status = 'in-progress'",
-                params![
-                    lease.job_id.as_str(),
-                    lease.worker_id.as_str(),
-                    lease.fencing_token as i64
-                ],
-            )
-            .or_query_error("Failed to release lease")?
-            == 1;
-        if released {
-            txn.execute(
-                "DELETE FROM bulk_export_progress WHERE job_id = ?1",
-                params![lease.job_id.as_str()],
-            )
-            .or_query_error("Failed to clear released progress")?;
-            txn.execute(
-                "DELETE FROM bulk_export_files WHERE job_id = ?1",
-                params![lease.job_id.as_str()],
-            )
-            .or_query_error("Failed to clear released file rows")?;
-        }
-        txn.commit()
-            .or_query_error("Failed to commit release txn")?;
-        Ok(released)
     }
 }
 

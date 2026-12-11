@@ -20,6 +20,9 @@ pub(crate) mod closure;
 mod hierarchy;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) mod regex_filter;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) mod request_scope;
 
 pub(crate) mod resource_identity;
