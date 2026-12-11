@@ -11,6 +11,7 @@ use axum::{
     routing::{get, post},
 };
 use helios_observability::allowed_hosts::AllowedHosts;
+use helios_observability::api_token::{self, ApiToken};
 use http::{HeaderValue, Method};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -48,6 +49,9 @@ pub struct ServerConfig {
     /// any). Empty: only the loopback names on a loopback bind, no check on
     /// any other bind.
     pub allowed_hosts: String,
+    /// Shared bearer token every route but `/health` and `/metrics` requires
+    /// (#3144). `None` or blank leaves every route open.
+    pub api_token: Option<String>,
 }
 
 /// Prints `terminology_server` without its credentials, query or fragment
@@ -68,6 +72,7 @@ impl std::fmt::Debug for ServerConfig {
             terminology_server,
             source_prefixes,
             allowed_hosts,
+            api_token,
         } = self;
         f.debug_struct("ServerConfig")
             .field("source_prefixes", source_prefixes)
@@ -87,6 +92,7 @@ impl std::fmt::Debug for ServerConfig {
                     .map(helios_observability::redact::redact_url),
             )
             .field("allowed_hosts", allowed_hosts)
+            .field("api_token", &api_token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -106,6 +112,7 @@ impl Default for ServerConfig {
             terminology_server: None,
             source_prefixes: crate::data_source::SourcePolicy::default(),
             allowed_hosts: String::new(),
+            api_token: None,
         }
     }
 }
@@ -193,6 +200,15 @@ pub fn create_app_with_config(config: &ServerConfig) -> Router {
                 ))
                 .into_inner(),
         );
+
+    // `SOF_SERVER_API_TOKEN`: every route but `/health` needs the bearer
+    // token. Inside CORS, so preflights are answered and a 401 carries CORS
+    // headers; `/metrics` is merged below, outside it.
+    if let Some(token) = ApiToken::from_config(config.api_token.as_deref()) {
+        app = app.layer(axum::middleware::from_fn(move |request, next| {
+            api_token::require(token.clone(), &["/health"], request, next)
+        }));
+    }
 
     // A panic in a handler is answered with 500 and an OperationOutcome
     // instead of a closed connection; the layers below see that 500.
@@ -754,10 +770,12 @@ mod debug_tests {
             terminology_server: Some(
                 "https://tx:PASS-SECRET@hts.internal:8090/fhir?token=QUERY-SECRET".to_string(),
             ),
+            api_token: Some("TOKEN-SECRET".to_string()),
             ..Default::default()
         };
         let debug = format!("{config:?}");
         assert!(!debug.contains("SECRET"), "secret in Debug output: {debug}");
         assert!(debug.contains("hts.internal:8090/fhir"), "{debug}");
+        assert!(debug.contains("api_token"), "{debug}");
     }
 }

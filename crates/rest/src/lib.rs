@@ -1098,6 +1098,7 @@ where
     ));
 
     // Apply audit middleware if enabled (inner layer = runs after auth)
+    let cross_origin_audit = audit_state.clone();
     let router = if let Some(audit) = audit_state {
         router.layer(axum::middleware::from_fn_with_state(
             audit,
@@ -1192,7 +1193,8 @@ where
     // that origin. Inside the CORS layer so the refusal carries CORS headers.
     let router = if auth_state.is_none() {
         router.layer(axum::middleware::from_fn_with_state(
-            middleware::cross_origin::CrossOriginState::from_config(&config),
+            middleware::cross_origin::CrossOriginState::from_config(&config)
+                .with_audit(cross_origin_audit),
             middleware::cross_origin::refuse_foreign_writes,
         ))
     } else {

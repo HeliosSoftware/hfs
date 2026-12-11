@@ -1534,6 +1534,7 @@ async fn start_mongodb(
     let export_bundle = {
         #[cfg(feature = "sqlite")]
         {
+            warn_if_export_job_store_is_per_instance(&config, "MongoDB");
             build_bulk_export(&config, backend.clone(), export_sidecar.clone()).await?
         }
         #[cfg(not(feature = "sqlite"))]
@@ -1867,9 +1868,11 @@ fn mount_ui(
         settled_secs: u32::try_from(config.dashboard_idle_refresh_secs).unwrap_or(u32::MAX),
     });
     // A tenant purge from the web UI also removes the tenant's SQL-on-FHIR
-    // export jobs and their output, held by the controller the app built.
+    // export jobs and their output, held by the controller the app built. The
+    // page shows the hook's error text, so a sink fault is a fixed sentence
+    // there; the controller logs the detail (#3640).
     helios_ui::register_tenant_purge_hook(Arc::new(|tenant: &str| {
-        helios_rest::export::purge_tenant_export_jobs(tenant).map_err(|e| e.to_string())
+        helios_rest::export::purge_tenant_export_jobs(tenant).map_err(|e| e.client_text())
     }));
     helios_ui::set_request_timeout(std::time::Duration::from_secs(config.request_timeout));
     helios_ui::set_frame_ancestors(ui_frame_ancestors(
@@ -3189,6 +3192,43 @@ fn build_embedded_job_store(config: &ServerConfig) -> anyhow::Result<Arc<SqliteB
     Ok(Arc::new(job_backend))
 }
 
+/// The startup warning for bulk-export job state kept in the embedded SQLite
+/// job store of [`build_embedded_job_store`] (#3179), or `None` when bulk
+/// export is disabled.
+///
+/// `primary` names the primary store for the operator (`MongoDB`, `S3`). That
+/// store is shared by every instance of a deployment, but the job store is a
+/// file local to each instance. Only the start paths that build the embedded
+/// job store ask: SQLite and PostgreSQL primaries keep export jobs in the
+/// primary itself.
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "mongodb", all(feature = "s3", feature = "elasticsearch"))
+))]
+fn per_instance_export_job_store_warning(config: &ServerConfig, primary: &str) -> Option<String> {
+    config.bulk_export.enabled.then(|| {
+        format!(
+            "With {primary} as the primary store, bulk export jobs are kept on this instance only, in the \
+             local file {}: another instance of the same deployment does not see them, so a \
+             status poll or cancel that reaches it answers 404, and a tenant purge removes \
+             them only on the instance that handles it. Run a single instance, or use a \
+             PostgreSQL primary, where export job state is shared",
+            embedded_job_store_path(config).display()
+        )
+    })
+}
+
+/// Logs [`per_instance_export_job_store_warning`] when it applies.
+#[cfg(all(
+    feature = "sqlite",
+    any(feature = "mongodb", all(feature = "s3", feature = "elasticsearch"))
+))]
+fn warn_if_export_job_store_is_per_instance(config: &ServerConfig, primary: &str) {
+    if let Some(message) = per_instance_export_job_store_warning(config, primary) {
+        warn!("{message}");
+    }
+}
+
 /// Where an S3 output store buffers its in-flight parts: `name` under the
 /// directory the local-fs store of the same feature would write to, which is
 /// `output_dir` when set and `{data_dir}/{default_subdir}` otherwise.
@@ -3955,6 +3995,9 @@ async fn build_bulk_submit(
         .with_decryption_keys(decryption_keys)
         .with_body_limits(cfg.max_manifest_bytes, cfg.max_encrypted_file_bytes)
         .with_encrypted_memory_budget(cfg.effective_encrypted_memory_budget_bytes())
+        .with_encrypted_memory_wait_timeout(std::time::Duration::from_secs(
+            cfg.encrypted_memory_wait_timeout_secs,
+        ))
         .with_encrypted_file_fetch_timeout(std::time::Duration::from_secs(
             cfg.encrypted_file_fetch_timeout_secs,
         ))
@@ -4985,6 +5028,7 @@ async fn start_mongodb_elasticsearch(
             // The worker searches through `composite` (not the bare `mongo`
             // primary) so a `_typeFilter` runs against Elasticsearch, the
             // index that actually serves search in this deployment.
+            warn_if_export_job_store_is_per_instance(&config, "MongoDB");
             build_bulk_export(&config, composite.clone(), export_sidecar.clone()).await?
         }
         #[cfg(not(feature = "sqlite"))]
@@ -5471,6 +5515,7 @@ async fn start_s3_elasticsearch(
             // The worker searches through `composite` (not the bare `s3`
             // primary) so a `_typeFilter` runs against Elasticsearch, the
             // only search index in this deployment.
+            warn_if_export_job_store_is_per_instance(&config, "S3");
             build_bulk_export(&config, composite.clone(), export_sidecar.clone()).await?
         }
         #[cfg(not(feature = "sqlite"))]
@@ -7709,6 +7754,43 @@ mod tests {
                 embedded_job_store_path(&config),
                 Path::new("/srv/exports").join("bulk_export.db")
             );
+        }
+
+        #[test]
+        fn enabled_export_warns_that_job_state_is_per_instance() {
+            let config = config_with_output_dir(Path::new("/srv/exports"));
+            assert!(config.bulk_export.enabled);
+
+            for primary in ["MongoDB", "S3"] {
+                let warning = per_instance_export_job_store_warning(&config, primary)
+                    .expect("enabled export on an embedded job store warns");
+                let job_db = embedded_job_store_path(&config).display().to_string();
+                for expected in [
+                    format!("With {primary} as the primary store"),
+                    job_db,
+                    "this instance only".to_string(),
+                    "tenant purge".to_string(),
+                    "single instance".to_string(),
+                    "PostgreSQL primary".to_string(),
+                ] {
+                    assert!(
+                        warning.contains(&expected),
+                        "{expected:?} not in: {warning}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn disabled_export_does_not_warn_about_per_instance_job_state() {
+            let mut config = ServerConfig::default();
+            config.bulk_export.enabled = false;
+
+            assert_eq!(
+                per_instance_export_job_store_warning(&config, "MongoDB"),
+                None
+            );
+            assert_eq!(per_instance_export_job_store_warning(&config, "S3"), None);
         }
 
         #[test]

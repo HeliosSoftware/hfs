@@ -12,8 +12,9 @@ Use this when working in `helios-sof`, `sof-cli`, `sof-server`, or ViewDefinitio
 | Variable | Default | Description |
 |---|---|---|
 | `SOF_SERVER_PORT` | `8080` | Server port |
-| `SOF_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `SOF_SERVER_HOST` | `127.0.0.1` | Host to bind. A non-loopback bind logs a startup warning unless `SOF_SERVER_API_TOKEN` is set |
 | `SOF_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `SOF_CORS_ORIGINS` is `*` |
+| `SOF_SERVER_API_TOKEN` | none | Shared bearer token (`--api-token`). When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>`, else `401` with `WWW-Authenticate: Bearer` and an OperationOutcome; CORS preflights still answered. Unset or empty: every route open. Compared in constant time, never logged (`helios_observability::api_token`) |
 | `SOF_LOG_LEVEL` | `info` | Log level |
 | `SOF_MAX_BODY_SIZE` | `10485760` | Max request body size in bytes, applied after decompression |
 | `SOF_REQUEST_TIMEOUT` | `30` | Request timeout in seconds |
@@ -56,6 +57,14 @@ limits, read the
 [stored-data ordering contract](../../../book/src/ch06-sql-on-fhir.md#hfs-stored-data-ordering).
 
 Parameter precedence is request body, then query params, then Accept header.
+
+## `resolve()` in views
+
+The pool is the input bundle (or the NDJSON chunk / scanned batch) plus external resources (`ExternalResource`: remote prefetch, storage prefetch), held by `ResolutionScope` in `crates/sof/src/lib.rs` and installed on each context. Absolute references (#3214):
+
+- An absolute URL or `urn:` resolves to the bundle entry whose `fullUrl` equals it (`BundleTrait::entry_full_urls`), or to the remote resource fetched from that exact URL (`ExternalResource::full_url`); its trailing `Type/id` never matches a local resource.
+- `<base>/Type/id` reads as `Type/id` only when the run knows the server's base URL: `PreparedViewDefinition::with_local_base_url`. HFS passes it for storage runs through `ViewFilters::local_base_url` (`AppState::public_base_url_for_request`, tenant segment included); the in-process runner also storage-prefetches such references (`collect_missing_references_under`). `sof-cli`, `sof-server`, `pysof` and HFS inline `resource` runs have no base, so only `fullUrl` matches apply there.
+- `resolves_in_bundle` (remote prefetch skip) follows the same rule, so a local same-`Type/id` resource no longer stops a trusted remote fetch.
 
 ## Structural Validation (Lint) — the Single Source of Truth (#821)
 

@@ -76,7 +76,7 @@ none of them):
 |---|---|---|
 | `system/bulk-submit` | `c` | `$bulk-submit` ingestion |
 | `system/purge` | `d` | `$purge` — permanent, irreversible deletion of a resource and its history |
-| `system/reindex` | `u` | `$reindex` — rebuilding a tenant's entire search index |
+| `system/reindex` | `u` | `$reindex` — rebuilding a tenant's entire search index. Polling and cancelling the job (`GET` and `DELETE /$reindex-status/[job_id]`) need the same scope: a read-only `system/*.rs` gets `403` on both |
 
 These deliberately do **not** fall out of ordinary resource scopes: a token that
 may soft-delete a Patient (`system/Patient.d`) must not thereby be able to

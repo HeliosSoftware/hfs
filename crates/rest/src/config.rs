@@ -985,6 +985,12 @@ pub struct BulkSubmitConfig {
     /// at the ceiling. Set with
     /// `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES`.
     pub encrypted_memory_budget_bytes: u64,
+    /// Seconds one JWE-encrypted input file may wait for
+    /// [`Self::encrypted_memory_budget_bytes`], all its waits together. Past
+    /// it the file fails, so its worker is not held for as long as other
+    /// files keep the budget. Set with
+    /// `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT`.
+    pub encrypted_memory_wait_timeout_secs: u64,
     /// Leave an existing resource untouched when a submitted resource is
     /// identical to it (ignoring `meta.versionId`/`meta.lastUpdated`), so
     /// replaying a manifest writes no new versions (#1127). Off by default.
@@ -1134,6 +1140,7 @@ impl fmt::Debug for BulkSubmitConfig {
             min_stream_bytes_per_sec,
             min_stream_window_secs,
             encrypted_memory_budget_bytes,
+            encrypted_memory_wait_timeout_secs,
             skip_unchanged,
             index_queue,
             index_concurrency,
@@ -1200,6 +1207,10 @@ impl fmt::Debug for BulkSubmitConfig {
             .field(
                 "encrypted_memory_budget_bytes",
                 encrypted_memory_budget_bytes,
+            )
+            .field(
+                "encrypted_memory_wait_timeout_secs",
+                encrypted_memory_wait_timeout_secs,
             )
             .field("skip_unchanged", skip_unchanged)
             .field("index_queue", index_queue)
@@ -1272,6 +1283,8 @@ impl Default for BulkSubmitConfig {
             min_stream_bytes_per_sec: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_BYTES_PER_SEC,
             min_stream_window_secs: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_WINDOW.as_secs(),
             encrypted_memory_budget_bytes: 0,
+            encrypted_memory_wait_timeout_secs:
+                crate::bulk_submit_fetcher::DEFAULT_ENCRYPTED_MEMORY_WAIT_TIMEOUT.as_secs(),
             skip_unchanged: false,
             index_queue: 16,
             index_concurrency: 4,
@@ -1509,6 +1522,10 @@ impl BulkSubmitConfig {
                 "HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES",
                 d.encrypted_memory_budget_bytes,
             ),
+            encrypted_memory_wait_timeout_secs: env.u64(
+                "HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT",
+                d.encrypted_memory_wait_timeout_secs,
+            ),
             skip_unchanged: env.flag("HFS_BULK_SUBMIT_SKIP_UNCHANGED", d.skip_unchanged),
             index_queue: env.u32("HFS_BULK_SUBMIT_INDEX_QUEUE", d.index_queue),
             index_concurrency: env.u32("HFS_BULK_SUBMIT_INDEX_CONCURRENCY", d.index_concurrency),
@@ -1695,6 +1712,9 @@ impl BulkSubmitConfig {
                  four times HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES: lower that ceiling to \
                  lower the budget"
             ));
+        }
+        if self.encrypted_memory_wait_timeout_secs == 0 {
+            errors.push("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT must be > 0".to_string());
         }
         if self.index_queue == 0 {
             errors.push("HFS_BULK_SUBMIT_INDEX_QUEUE must be >= 1".to_string());
@@ -4816,6 +4836,33 @@ mod tests {
         let cfg = BulkSubmitConfig {
             max_encrypted_file_bytes: 1000,
             encrypted_memory_budget_bytes: 4000,
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_encrypted_memory_wait_timeout_default_and_zero() {
+        let cfg = BulkSubmitConfig::default();
+        assert_eq!(cfg.encrypted_memory_wait_timeout_secs, 600);
+        assert_eq!(
+            cfg.encrypted_memory_wait_timeout_secs, cfg.encrypted_file_fetch_timeout_secs,
+            "by default a file may wait as long as the file ahead of it may download"
+        );
+
+        let cfg = BulkSubmitConfig {
+            encrypted_memory_wait_timeout_secs: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT")),
+            "{errs:?}"
+        );
+
+        let cfg = BulkSubmitConfig {
+            encrypted_memory_wait_timeout_secs: 1,
             ..BulkSubmitConfig::default()
         };
         assert!(cfg.validate().is_ok());

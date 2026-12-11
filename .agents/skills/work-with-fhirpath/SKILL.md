@@ -52,8 +52,9 @@ FHIRPATH_SERVER_PORT=8080 FHIRPATH_SERVER_HOST=0.0.0.0 cargo run --bin fhirpath-
 | Variable | Default | Description |
 |---|---|---|
 | `FHIRPATH_SERVER_PORT` | `3000` | Server port |
-| `FHIRPATH_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `FHIRPATH_SERVER_HOST` | `127.0.0.1` | Host to bind. A non-loopback bind logs a startup warning unless `FHIRPATH_SERVER_API_TOKEN` is set |
 | `FHIRPATH_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to (comma-separated, `*` for any); others get 421. Empty: loopback names on a loopback bind, no check on any other bind. Does not stop cross-origin reads while `FHIRPATH_CORS_ORIGINS` is `*` |
+| `FHIRPATH_SERVER_API_TOKEN` | none | Shared bearer token (`--api-token`). When set, every `fhirpath-server` route but `/health` and `/metrics` needs `Authorization: Bearer <token>`, else `401` with `WWW-Authenticate: Bearer` and an OperationOutcome; CORS preflights still answered. Unset or empty: every route open. Compared in constant time, never logged (`helios_observability::api_token`) |
 | `FHIRPATH_LOG_LEVEL` | `info` | Log level |
 | `FHIRPATH_ENABLE_CORS` | `true` | Enable CORS |
 | `FHIRPATH_CORS_ORIGINS` | `*` | Allowed origins |
@@ -74,6 +75,13 @@ Request bodies with gzip, deflate, br, or zstd `Content-Encoding` are decompress
 - A leading identifier that is neither a known type (in any enabled FHIR version) nor an element of the context is governed by `EvaluationContext::set_unresolved_identifier_policy` (`Ignore` | `Warn` default | `Error`).
 - `fhirpath-cli` and `fhirpath-server` set `Error` (exit 1 / 422); the search extractor, validator and compartments stay on `Warn`.
 - The search extractor still strips `Resource.`/`DomainResource.` prefixes: that is union-member selection, not an evaluator workaround.
+
+## `resolve()`
+
+- In scope only (`crates/fhirpath/src/resolve_function.rs`): `#id`/bare id against contained resources, relative `Type/id` against top-level resources of the pool (`EvaluationContext::resources`, widened with `set_resolution_scope`).
+- An absolute reference (URL or `urn:`) resolves only when it equals a full URL from `set_resolution_full_urls` (index-aligned with the pool: a Bundle entry's `fullUrl`, a fetched resource's URL), or is `<base>/Type/id` under `set_local_base_url`. Anything else, including another server's `…/Patient/123` next to a local `Patient/123`, never picks a local resource: it gets the data-free typed stub `{resourceType}` like any unresolved `Type/id` (#3214).
+- `set_resolution_scope` clears the full URLs; `inherit_resolution_scope(parent)` copies pool, full URLs, base URL and record root into a `forEach`-style context.
+- `fhirpath-cli`/`fhirpath-server` set neither, so an absolute reference never resolves there.
 
 ## Tests
 
