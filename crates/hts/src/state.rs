@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use crate::operations::closure::ClosureSlots;
 use crate::traits::TerminologyBackend;
 use bytes::Bytes;
 use helios_persistence::ResourceStorage;
@@ -463,6 +464,9 @@ pub struct AppState<B: TerminologyBackend> {
     /// Must stay below the router's 30 s request timeout. See
     /// [`DEFAULT_IMPORT_FINALIZE_WAIT`].
     pub import_finalize_wait: Duration,
+
+    /// Bounds how many `$closure` answers are built at once.
+    closure_slots: ClosureSlots,
 }
 
 /// Default for [`AppState::import_finalize_wait`]: comfortably inside the
@@ -517,6 +521,7 @@ impl<B: TerminologyBackend> AppState<B> {
             cache_epoch: Arc::new(AtomicU64::new(0)),
             closure_rebuild_lock: Arc::new(tokio::sync::Mutex::new(())),
             import_finalize_wait: DEFAULT_IMPORT_FINALIZE_WAIT,
+            closure_slots: ClosureSlots::default(),
         }
     }
 
@@ -604,6 +609,20 @@ impl<B: TerminologyBackend> AppState<B> {
     pub fn with_import_finalize_wait(mut self, wait: Duration) -> Self {
         self.import_finalize_wait = wait;
         self
+    }
+
+    /// Replaces the slots `$closure` answers are built in: `slots` of them
+    /// at once, each request waiting up to `wait` for one before it is
+    /// refused with [`HtsError::Busy`](crate::error::HtsError::Busy). The
+    /// default is 8 slots and 5 s.
+    pub fn with_closure_slots(mut self, slots: usize, wait: Duration) -> Self {
+        self.closure_slots = ClosureSlots::new(slots, wait);
+        self
+    }
+
+    /// The slots `$closure` answers are built in.
+    pub(crate) fn closure_slots(&self) -> &ClosureSlots {
+        &self.closure_slots
     }
 
     /// Attach a `helios-persistence` SQLite backend for raw FHIR resource storage.

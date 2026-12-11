@@ -471,6 +471,108 @@ async fn a_configured_list_refuses_an_unlisted_token_endpoint() {
     assert_eq!(real_token_hits.load(Ordering::SeqCst), 0);
 }
 
+// ---- destination-only origins (#3632) -------------------------------------
+
+#[tokio::test]
+async fn a_destination_only_origin_is_refused_as_the_metadata_origin_before_discovery() {
+    // The file host answers like an authorization server; the list names it
+    // only as a destination of another origin's tokens.
+    let (files, metadata_hits, token_hits) = spawn_idp(None).await;
+    let auth = other_origin().await;
+    let entry = format!("{auth}=>{files}");
+    let discovery = vec![format!("{files}/.well-known/smart-configuration")];
+    let err = provider(&[&entry], &[&auth, &files])
+        .token(
+            &tenant(),
+            &discovery,
+            "system/*.rs",
+            &format!("{files}/bulk/manifest.json"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        FileTokenError::UntrustedProvider {
+            origin: files.clone()
+        }
+    );
+    assert_eq!(metadata_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(token_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_destination_only_origin_is_refused_as_the_token_endpoint() {
+    // The provider's metadata names a token endpoint on its file host.
+    let (files, _, files_token_hits) = spawn_idp(None).await;
+    let (auth, auth_metadata_hits, _) = spawn_idp(Some(format!("{files}/token"))).await;
+    let entry = format!("{auth}=>{files}");
+    let discovery = vec![format!("{auth}/.well-known/smart-configuration")];
+    let destination = format!("{files}/bulk/Patient.ndjson");
+
+    let err = provider(&[&entry], &[&auth, &files])
+        .token(&tenant(), &discovery, "system/*.rs", &destination)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        FileTokenError::UntrustedProvider {
+            origin: files.clone()
+        }
+    );
+    assert_eq!(auth_metadata_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        files_token_hits.load(Ordering::SeqCst),
+        0,
+        "no client assertion is presented to a file host"
+    );
+
+    // Listed bare as well, the same origin is a provider.
+    let token = provider(&[&entry, &files], &[&auth, &files])
+        .token(&tenant(), &discovery, "system/*.rs", &destination)
+        .await;
+    assert_eq!(token.as_deref(), Ok("tok"));
+    assert_eq!(files_token_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_metadata_redirect_to_a_destination_only_origin_is_not_followed() {
+    use axum::http::{StatusCode, header};
+
+    let (files, files_metadata_hits, files_token_hits) = spawn_idp(None).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth = format!("http://{}", listener.local_addr().unwrap());
+    let location = format!("{files}/.well-known/smart-configuration");
+    let app = Router::new().route(
+        "/metadata",
+        get(move || {
+            let location = location.clone();
+            async move { (StatusCode::FOUND, [(header::LOCATION, location)]) }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let entry = format!("{auth}=>{files}");
+    let discovery = vec![format!("{auth}/metadata")];
+    let err = provider(&[&entry], &[&auth, &files])
+        .token(
+            &tenant(),
+            &discovery,
+            "system/*.rs",
+            &format!("{files}/bulk/manifest.json"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, FileTokenError::Unavailable(reason)
+            if reason.contains("was redirected") && reason.contains("only as a destination")),
+        "{err:?}"
+    );
+    assert_eq!(files_metadata_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(files_token_hits.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn a_metadata_document_cannot_redirect_a_token_to_its_own_host() {
     // The attack: metadata on the submitter's host names a token endpoint

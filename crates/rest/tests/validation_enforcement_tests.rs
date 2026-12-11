@@ -78,6 +78,44 @@ async fn enforce_mode_rejects_invalid_writes_with_outcome() {
     response.assert_status_unprocessable_entity();
 }
 
+/// A reference names its target type, and `Observation.subject` does not
+/// allow an Appointment (#3612). Whether the target exists is not checked.
+#[tokio::test]
+async fn enforce_mode_rejects_a_reference_to_a_disallowed_type() {
+    let server = create_test_server("enforce").await;
+    let observation = |subject: &str| {
+        json!({
+            "resourceType": "Observation", "status": "final", "code": {"text": "demo"},
+            "subject": {"reference": subject}
+        })
+    };
+
+    let response = server
+        .post("/Observation")
+        .json(&observation("Appointment/x"))
+        .await;
+    response.assert_status_unprocessable_entity();
+    let outcome: Value = response.json();
+    assert!(
+        outcome["issue"].as_array().unwrap().iter().any(|i| {
+            i["severity"] == "error"
+                && i["code"] == "invalid"
+                && i["expression"][0] == "Observation.subject"
+                && i["diagnostics"]
+                    .as_str()
+                    .or(i["details"]["text"].as_str())
+                    .is_some_and(|text| text.contains("Appointment"))
+        }),
+        "expected the reference-target issue in the 422 body: {outcome:#}"
+    );
+
+    let response = server
+        .post("/Observation")
+        .json(&observation("Patient/does-not-exist"))
+        .await;
+    assert_eq!(response.status_code(), 201, "{}", response.text());
+}
+
 #[tokio::test]
 async fn enforce_mode_allows_valid_writes() {
     let server = create_test_server("enforce").await;
