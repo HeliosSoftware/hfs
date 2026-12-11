@@ -877,6 +877,15 @@ The server can be configured via command-line arguments or environment variables
 
 Two limits are fixed and not configurable: an expression cannot build a string longer than 8 MiB (a string read from the data is passed through whatever its size), and no collection may hold more than 1,000,000 items, whether they come from the data or from the expression. Past either one the evaluation fails with an error naming the limit.
 
+A library caller can also bound evaluations by time.
+`helios_fhirpath::with_evaluation_deadline(Some(instant), || ...)` sets a
+deadline for the evaluations the closure runs on the calling thread. An
+evaluation still running when the deadline has passed ends with
+`EvaluationError::DeadlineExceeded`. The clock is read every few hundred steps,
+so one long step can run past the deadline. No deadline is set by default, and
+no environment variable sets one. The HFS validator uses it for
+`HFS_VALIDATION_CONSTRAINT_BUDGET_MS`.
+
 #### Network placement
 
 Unless `FHIRPATH_SERVER_API_TOKEN` is set, `fhirpath-server` authenticates no
