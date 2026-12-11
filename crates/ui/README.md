@@ -1071,6 +1071,17 @@ falls through to the normal REST surface.
   the loopback address — storage is the source of truth, seeded per provisioned
   tenant. `ConformanceSource` is the seam; `StaticConformanceSource` stands in
   for it in tests.
+- **The two registries are cached per tenant and FHIR version, and only for
+  the tenant the answer was produced for** (#2801). The FHIR API answers a
+  self-call for the tenant in the token's claim and ignores a differing
+  `X-Tenant-ID` unless `HFS_TENANT_STRICT_VALIDATION` is on. So a read is
+  cached under the selected tenant only when that tenant is the one the
+  session's verified token is bound to and the request sent no
+  `Authorization` header of its own (the self-call would forward it). Any
+  other read is fetched for that request and not kept, and its `?refresh=1`
+  drops nothing. With authentication off every read is cached. Handlers pass
+  `RequestTenant::catalog()` to `SpCatalog` and `CompartmentCatalog`,
+  never the bare tenant id.
 - **Dashboard counts and the chart** come from the storage backend through
   `helios_observability::dashboard`, a provider the server registers at startup.
   That keeps this crate free of any persistence dependency for the read path;

@@ -17,6 +17,10 @@
 //! without `Sec-Fetch-Site` and `Origin` did not come from a browser page
 //! and is not affected, nor is any read, the read operations sent by `POST`
 //! included.
+//!
+//! A refusal is logged at `warn` and, when audit is on and the path is not
+//! excluded from it, recorded as an AuditEvent with outcome `8` that carries
+//! the request's `Origin` and `Sec-Fetch-Site` (#3476).
 
 use std::sync::Arc;
 
@@ -26,6 +30,8 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+
+use tracing::warn;
 
 use crate::config::ServerConfig;
 
@@ -41,10 +47,11 @@ const READ_POST_SEGMENTS: &[&str] = &[
 ];
 
 /// What the cross-origin write check needs from the server configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CrossOriginState {
     allowed_origins: Arc<Vec<String>>,
     public_base_url: Arc<str>,
+    audit: Option<Arc<helios_audit::AuditMiddlewareState>>,
 }
 
 impl CrossOriginState {
@@ -65,7 +72,14 @@ impl CrossOriginState {
         Self {
             allowed_origins: Arc::new(allowed_origins),
             public_base_url: Arc::from(config.base_url.as_str()),
+            audit: None,
         }
+    }
+
+    /// Records each refusal through `audit`, when audit is on.
+    pub fn with_audit(mut self, audit: Option<Arc<helios_audit::AuditMiddlewareState>>) -> Self {
+        self.audit = audit;
+        self
     }
 
     fn lists(&self, origin: &str) -> bool {
@@ -112,6 +126,27 @@ pub async fn refuse_foreign_writes(
     if is_state_changing(request.method(), request.uri().path())
         && is_foreign(request.headers(), &state)
     {
+        let origin = helios_auth::RequestOrigin::from_headers(request.headers());
+        let path = request.uri().path();
+        let method = request.method().as_str();
+        warn!(
+            path = %path,
+            method = %method,
+            origin = origin.origin.as_deref().unwrap_or(""),
+            sec_fetch_site = origin.sec_fetch_site.as_deref().unwrap_or(""),
+            "Write refused: cross-origin request while authentication is off"
+        );
+        if let Some(audit) = &state.audit
+            && !audit.exclusion_filter.is_excluded(path, method)
+        {
+            crate::audit::record_cross_origin_refusal(
+                audit.sink.as_ref(),
+                &audit.config.source_observer,
+                &origin,
+                None,
+            )
+            .await;
+        }
         let body = serde_json::json!({
             "resourceType": "OperationOutcome",
             "issue": [{

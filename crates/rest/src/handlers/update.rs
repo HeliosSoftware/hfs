@@ -90,7 +90,8 @@ where
     // compartment, and the resource being replaced must already be in it —
     // otherwise another patient's resource could be overwritten by one that
     // names the launch patient. A deleted resource has no current payload to
-    // prove membership with, so it cannot be restored under this grant.
+    // prove membership with, so it cannot be restored under this grant; it is
+    // refused like a live one outside the compartment (#3643).
     if compartment.is_confined() {
         let registry = || state.storage().search_param_registry(tenant.context());
         compartment.assert_member(registry, fhir_version, &resource, "update")?;
@@ -106,12 +107,7 @@ where
                 "update",
             )?,
             Ok(None) => {}
-            Err(StorageError::Resource(ResourceError::Gone { .. })) => {
-                return Err(compartment.outside_compartment(format!(
-                    "update of the deleted {resource_type}/{id} is not permitted under a patient/ scope: a deleted resource has no current payload to place it in the launch patient's compartment"
-                )));
-            }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(compartment.current_state_error(e, "update")),
         }
     }
 

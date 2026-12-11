@@ -20,7 +20,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use helios_audit::{AuditAction, AuditEventBuilder, AuditSink, ExclusionFilter};
+use helios_audit::{AuditAction, AuditEventBuilder, AuditSink, DenialRecorded, ExclusionFilter};
 
 use crate::audit::AttributeToPrincipal;
 use crate::error::ForbiddenReason;
@@ -530,6 +530,16 @@ pub async fn auth_middleware(
 /// is a `403`, a denial event (outcome `8`) is recorded after the grant, with
 /// the handler's reason, so the trail does not end on "Granted".
 ///
+/// An operation this layer does not classify is authorized by its handler
+/// alone (`$reindex`, `$bulk-submit`, system `$export`, `$purge`, the job
+/// routes), and no grant is recorded for it. When such a handler answers
+/// `403` with a reason, one denial event (outcome `8`) is recorded here,
+/// naming the caller, the method and path, and the reason (#3500) — unless
+/// the refusal was already recorded: by the audit middleware, which marks the
+/// response [`DenialRecorded`], or by the handler itself (the SQL-on-FHIR
+/// operations audit their own scope decision). A path excluded from auditing
+/// records nothing.
+///
 /// If no [`Principal`] is present in extensions (exempt path or auth disabled),
 /// the request passes through.
 pub async fn authz_middleware(
@@ -640,18 +650,17 @@ pub async fn authz_middleware(
         None => {}
     }
 
-    let response = next.run(request).await;
-    if let Some((resource_type, operation)) = granted
-        && response.status() == StatusCode::FORBIDDEN
-    {
-        let outcome_desc = handler_denial_desc(
-            operation,
-            &resource_type,
-            response
-                .extensions()
-                .get::<ForbiddenReason>()
-                .map(|reason| reason.0.as_str()),
-        );
+    let (response, recorded_by_handler) =
+        crate::audit::tracking_handler_denials(next.run(request)).await;
+    if response.status() != StatusCode::FORBIDDEN {
+        return response;
+    }
+    let reason = response
+        .extensions()
+        .get::<ForbiddenReason>()
+        .map(ForbiddenReason::capped);
+    if let Some((resource_type, operation)) = granted {
+        let outcome_desc = handler_denial_desc(operation, &resource_type, reason.as_deref());
         warn!(
             sub = %principal.subject(),
             resource_type = %resource_type,
@@ -666,13 +675,36 @@ pub async fn authz_middleware(
             .resource(&resource_type, "")
             .build();
         auth_state.audit_sink.record(event).await;
+    } else if let Some(reason) = reason
+        && !recorded_by_handler
+        && response.extensions().get::<DenialRecorded>().is_none()
+        && !auth_state
+            .audit_exclusion_filter
+            .is_excluded(&path, method.as_str())
+    {
+        warn!(
+            sub = %principal.subject(),
+            method = %method,
+            path = %path,
+            "Authorization denied by the handler"
+        );
+        let event = AuditEventBuilder::new(&auth_state.audit_source_observer)
+            .action(AuditAction::Execute)
+            .outcome("8")
+            .outcome_desc(unclassified_denial_desc(method.as_str(), &path, &reason))
+            .principal(&principal)
+            .build();
+        auth_state.audit_sink.record(event).await;
     }
     response
 }
 
-/// The most characters of a handler's refusal an audit event records. The
-/// text can quote values the request supplied.
-const HANDLER_DENIAL_REASON_MAX_CHARS: usize = 512;
+/// The outcome description of the denial recorded when a handler answers
+/// `403` to a request this layer did not classify: the method and path, as
+/// there is no resource type to name, then the handler's reason.
+fn unclassified_denial_desc(method: &str, path: &str, reason: &str) -> String {
+    format!("Forbidden: {method} {path}: {reason}")
+}
 
 /// The outcome description of the denial recorded when a handler answers
 /// `403` to a request this layer granted: the operation and type the grant
@@ -683,13 +715,7 @@ fn handler_denial_desc(
     reason: Option<&str>,
 ) -> String {
     match reason {
-        Some(reason) => {
-            let reason: String = reason
-                .chars()
-                .take(HANDLER_DENIAL_REASON_MAX_CHARS)
-                .collect();
-            format!("Forbidden: {operation} on {resource_type}: {reason}")
-        }
+        Some(reason) => format!("Forbidden: {operation} on {resource_type}: {reason}"),
         None => format!("Forbidden: {operation} on {resource_type}"),
     }
 }
