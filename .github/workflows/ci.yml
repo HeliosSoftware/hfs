@@ -575,7 +575,12 @@ jobs:
         # the one OS a manual dispatch picked. Kept identical across the
         # matrix jobs; see `on.schedule`.
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.os == 'macOS')) && '["macOS"]' || '["Linux"]') }}
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    # The Linux leg runs on a GitHub-hosted runner. It compiles nothing
+    # (`cargo fmt --check` and a grep), so it gains nothing from the warm
+    # target directory on the self-hosted agents, and there it waited in the
+    # same queue as the 80-minute `test-rust` jobs: hours for a job that takes
+    # seconds, when many PRs are open. The macOS leg stays on the Mac agent.
+    runs-on: ${{ matrix.os == 'Linux' && 'ubuntu-latest' || fromJSON('["self-hosted", "macOS"]') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -585,13 +590,19 @@ jobs:
       # With `clean: false` a reused workspace keeps files materialized under
       # whatever line-ending rules held when they were first checked out, so
       # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
+      # Only the self-hosted macOS leg reuses a workspace.
       - name: Renormalize the working tree
+        if: runner.environment == 'self-hosted'
         uses: ./.github/actions/renormalize-eol
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+          # Named because a hosted runner starts without the self-hosted
+          # agents' existing toolchain, and this action installs the minimal
+          # profile, which has no rustfmt.
+          components: rustfmt
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -844,65 +855,25 @@ jobs:
 
   security:
     name: Security Audit
-    runs-on: [self-hosted, Linux]
-    needs: [lint, lint-clippy, lint-backends, lint-fhir-versions, lint-pysof]
+    # On a GitHub-hosted runner, and with no `needs`. `cargo audit` reads
+    # Cargo.lock and the advisory database; it builds nothing from this
+    # workspace, so it has no use for the self-hosted agents' warm target
+    # directory. It used to wait for the five lint jobs and then for a free
+    # agent, behind every `test-rust` job queued by then: with many PRs open
+    # this one-minute job reported hours after the rest of its run. A PR's
+    # merge still needs every check green, so the lint jobs gate it as before.
+    runs-on: ubuntu-latest
     # `cargo audit` reads Cargo.lock and is OS-independent, so the nightly
     # pass skips it rather than repeat the push/PR result.
     if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.os == 'Linux')
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-        with:
-          clean: false
-
-      # With `clean: false` a reused workspace keeps files materialized under
-      # whatever line-ending rules held when they were first checked out, so
-      # rewrite stale CRLF copies of `eol=lf` files (#671). See the action.
-      - name: Renormalize the working tree
-        uses: ./.github/actions/renormalize-eol
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-
-      - name: Configure Rust to use LLD (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p ~/.cargo
-          rm -f ~/.cargo/config.toml
-          echo '[target.x86_64-unknown-linux-gnu]' >> ~/.cargo/config.toml
-          echo 'linker = "clang"' >> ~/.cargo/config.toml
-          echo 'rustflags = ["-C", "link-arg=-fuse-ld=lld", "-C", "link-arg=-Wl,-zstack-size=8388608"]' >> ~/.cargo/config.toml
-
-      - name: Configure Rust linker (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p ~/.cargo
-          rm -f ~/.cargo/config.toml
-          echo '[target.aarch64-apple-darwin]' >> ~/.cargo/config.toml
-          echo 'linker = "clang"' >> ~/.cargo/config.toml
-          # `-A linker_messages` is a rustc lint flag, not a linker flag. Current
-          # stable makes `linker_messages` warn-by-default, and ld64 prints
-          # "__eh_frame section too large (max 16MB) to encode dwarf unwind
-          # offsets in compact unwind table" for every large debug test binary
-          # (hfs, helios-rest/-persistence/-sof/-fhirpath tests). It is benign:
-          # unwinding falls back to the DWARF tables, which only matters for
-          # panic-heavy hot paths, and these are test builds.
-          echo 'rustflags = ["-A", "linker_messages"]' >> ~/.cargo/config.toml
-          # No custom linker flags on macOS. Two that were tried here both
-          # broke the build:
-          #   * `-undefined dynamic_lookup` is a loadable-bundle linker mode,
-          #     invalid for executables/test binaries. On Apple Silicon it
-          #     yields Mach-O binaries dyld cannot map against the shared cache
-          #     ("syscall to map cache into shared region failed" ->
-          #     SystemConfiguration.framework fails to load -> SIGABRT).
-          #   * `-stack_size` is rejected by ld64 on any non-main-executable
-          #     link ("-stack_size option can only be used when linking a main
-          #     executable"), and cargo applies rustflags to proc-macro/cdylib
-          #     links too (e.g. serde_derive), so it fails the build outright.
-          # The main-thread stack already defaults to 8 MB on macOS, matching
-          # the Linux `-zstack-size=8388608`, so no override is needed.
 
       - name: Install cargo-audit
         run: cargo install cargo-audit
@@ -1010,11 +981,6 @@ jobs:
           --ignore RUSTSEC-2026-0346
           --ignore RUSTSEC-2026-0349
           --ignore RUSTSEC-2026-0387
-
-      # See the note in `test-rust`.
-      - name: Cap target dir size
-        if: always()
-        uses: ./.github/actions/cargo-target-gc
 
   coverage:
     name: Code Coverage

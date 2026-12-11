@@ -276,6 +276,29 @@ pub enum ExportError {
     Unavailable(String),
 }
 
+/// The client text of a server-side export fault; the detail is logged.
+pub const INTERNAL_EXPORT_TEXT: &str = "internal export error; the server log has the detail";
+
+impl ExportError {
+    /// The text an operator or client may see for this error outside the job
+    /// result endpoint, such as the web UI's failed-purge banner (#3640). A
+    /// [`ExportError::Client`] is about the request and keeps its message.
+    /// Every other variant is a server-side fault whose text is the runner's,
+    /// the sink's or the store's own, so it becomes [`INTERNAL_EXPORT_TEXT`].
+    ///
+    /// Nothing is logged here: the code that produced the error logs its
+    /// detail.
+    pub fn client_text(&self) -> String {
+        match self {
+            ExportError::Client { message, .. } => message.clone(),
+            ExportError::Runner(_)
+            | ExportError::Sink(_)
+            | ExportError::Serialization(_)
+            | ExportError::Unavailable(_) => INTERNAL_EXPORT_TEXT.to_string(),
+        }
+    }
+}
+
 /// Why a controller refused to accept an export job.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -438,4 +461,36 @@ pub fn purge_tenant_export_jobs(tenant_id: &str) -> Result<(), ExportError> {
         }
     }
     first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_text_withholds_every_server_side_fault() {
+        let detail = "failed to delete job dir: /var/lib/hfs/exports/job-1: Permission denied";
+        for error in [
+            ExportError::Runner(detail.to_string()),
+            ExportError::Sink(detail.to_string()),
+            ExportError::Serialization(detail.to_string()),
+            ExportError::Unavailable(detail.to_string()),
+        ] {
+            assert!(
+                error.to_string().contains(detail),
+                "the test must start from an error that carries the detail: {error}"
+            );
+            assert_eq!(error.client_text(), INTERNAL_EXPORT_TEXT, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn client_text_keeps_the_message_of_a_client_error() {
+        let error = ExportError::Client {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "processing",
+            message: "row limit exceeded".to_string(),
+        };
+        assert_eq!(error.client_text(), "row limit exceeded");
+    }
 }
