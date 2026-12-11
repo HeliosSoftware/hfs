@@ -3739,6 +3739,7 @@ dependencies = [
  "jsonpath-rust",
  "jsonwebtoken",
  "libc",
+ "matchit",
  "mime",
  "p256 0.14.0",
  "p384",

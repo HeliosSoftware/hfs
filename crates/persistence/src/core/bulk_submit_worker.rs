@@ -1295,6 +1295,10 @@ pub struct DefaultSubmitWorker<Js: ?Sized, Fetcher: ?Sized, Os: ?Sized> {
     /// (`HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`). Once it is spent the
     /// remaining files are not fetched.
     failed_fetch_budget: Duration,
+    /// Most files one manifest may list, `output` and `deleted` together
+    /// (`HFS_BULK_SUBMIT_MAX_MANIFEST_FILES`). A manifest listing more
+    /// fails before any of its files is fetched.
+    max_manifest_files: u64,
     /// Longest NDJSON line buffered before parsing
     /// (`HFS_BULK_SUBMIT_MAX_LINE_BYTES`). `None` keeps the engine's default.
     max_line_bytes: Option<u64>,
@@ -1972,6 +1976,18 @@ pub const DEFAULT_MANIFEST_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
 /// Default for [`DefaultSubmitWorker::with_failed_fetch_budget`].
 pub const DEFAULT_FAILED_FETCH_BUDGET: Duration = Duration::from_secs(1800);
 
+/// Default for [`DefaultSubmitWorker::with_max_manifest_files`].
+pub const DEFAULT_MAX_MANIFEST_FILES: u64 = 10_000;
+
+/// The error of a manifest that lists more files than the cap allows. It is
+/// shown to the submitter.
+fn manifest_file_cap_message(listed: u64, max: u64) -> String {
+    format!(
+        "manifest lists {listed} files (output + deleted), more than the {max} allowed \
+         (HFS_BULK_SUBMIT_MAX_MANIFEST_FILES)"
+    )
+}
+
 /// Default for [`DefaultSubmitWorker::with_sizing_timeout`].
 pub const DEFAULT_SIZING_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -2035,6 +2051,7 @@ where
             sizing_timeout: DEFAULT_SIZING_TIMEOUT,
             max_attempts: DEFAULT_MAX_MANIFEST_ATTEMPTS,
             failed_fetch_budget: DEFAULT_FAILED_FETCH_BUDGET,
+            max_manifest_files: DEFAULT_MAX_MANIFEST_FILES,
             max_line_bytes: None,
             batch_writers: None,
             skip_unchanged: false,
@@ -2088,6 +2105,20 @@ where
     /// queued for the encrypted-file memory budget (#3796).
     pub fn with_failed_fetch_budget(mut self, budget: Duration) -> Self {
         self.failed_fetch_budget = budget;
+        self
+    }
+
+    /// Sets the most files one manifest may list, `output` and `deleted`
+    /// together (`HFS_BULK_SUBMIT_MAX_MANIFEST_FILES`). Values below 1 are
+    /// treated as 1.
+    ///
+    /// A manifest listing more fails with one error artifact naming the
+    /// setting, before any of its files is sized or fetched (#3570). Each
+    /// file that fails or is skipped writes its own error artifact and
+    /// progress update, so this is also the most of those one manifest can
+    /// cause.
+    pub fn with_max_manifest_files(mut self, max_manifest_files: u64) -> Self {
+        self.max_manifest_files = max_manifest_files.max(1);
         self
     }
 
@@ -2365,6 +2396,23 @@ where
                     .await;
             }
         };
+
+        let listed_files = u64::try_from(manifest.output.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(manifest.deleted.len()).unwrap_or(u64::MAX));
+        if listed_files > self.max_manifest_files {
+            let message = manifest_file_cap_message(listed_files, self.max_manifest_files);
+            tracing::warn!(
+                submission = %lease.submission_id,
+                manifest = %lease.manifest_id,
+                files = listed_files,
+                max = self.max_manifest_files,
+                "bulk-submit manifest lists more files than HFS_BULK_SUBMIT_MAX_MANIFEST_FILES allows; none is fetched"
+            );
+            return self
+                .fail_before_ingest(&lease, keeper, &manifest_url, &message, message.clone())
+                .await;
+        }
 
         // Apply the pre-coordinated `import` directives the Data Provider sent at
         // kickoff. `metadata` carries no processing semantics of its own — it is
@@ -5417,6 +5465,197 @@ mod tests {
                 OUTPUT_FILES + DELETED_FILES - 3
             )) && message.contains("HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET"),
             "{message}"
+        );
+    }
+
+    /// Serves a fixed manifest and counts every request for one of its files.
+    struct CountingFetcher {
+        manifest: RemoteManifest,
+        files: std::collections::HashMap<String, Vec<u8>>,
+        opens: AtomicU64,
+        size_probes: AtomicU64,
+    }
+
+    #[async_trait]
+    impl SubmitInputFetcher for CountingFetcher {
+        async fn fetch_manifest(
+            &self,
+            _tenant: &crate::tenant::TenantId,
+            _url: &str,
+            _headers: &[(String, String)],
+            _oauth: &[String],
+            _encryption_key: Option<&Value>,
+        ) -> StorageResult<RemoteManifest> {
+            Ok(self.manifest.clone())
+        }
+
+        async fn open_file_stream(
+            &self,
+            _tenant: &crate::tenant::TenantId,
+            url: &str,
+            _headers: &[(String, String)],
+            _requires_access_token: bool,
+            _oauth: &[String],
+            _encryption_key: Option<&Value>,
+        ) -> StorageResult<(Box<dyn tokio::io::AsyncBufRead + Send + Unpin>, Option<u64>)> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            let data = self.files.get(url).cloned().unwrap_or_default();
+            Ok((
+                Box::new(tokio::io::BufReader::new(std::io::Cursor::new(data))),
+                None,
+            ))
+        }
+
+        async fn file_size(
+            &self,
+            _tenant: &crate::tenant::TenantId,
+            _url: &str,
+            _headers: &[(String, String)],
+            _requires_access_token: bool,
+            _oauth: &[String],
+        ) -> StorageResult<Option<u64>> {
+            self.size_probes.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+    }
+
+    /// A manifest of `output_files` Patient files and `deleted_files` empty
+    /// `deleted` files, run by a worker allowing `max_manifest_files`.
+    async fn run_manifest_against_the_file_cap(
+        output_files: usize,
+        deleted_files: usize,
+        max_manifest_files: u64,
+    ) -> (
+        Arc<SqliteBackend>,
+        tempfile::TempDir,
+        TenantContext,
+        SubmissionId,
+        Arc<CountingFetcher>,
+    ) {
+        let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+        backend.init_schema().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let tenant = tenant();
+        let sub = SubmissionId::generate("manifest-file-cap");
+        backend
+            .create_submission(&tenant, &sub, None)
+            .await
+            .unwrap();
+        backend
+            .add_manifest(&tenant, &sub, Some("http://provider/many.json"), None)
+            .await
+            .unwrap();
+        let lease = backend
+            .claim_next_manifest(
+                &WorkerId::new("manifest-file-cap"),
+                StdDuration::from_secs(60),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let output = stalling_files("output", output_files, Some("Patient"));
+        let files = output
+            .iter()
+            .enumerate()
+            .map(|(i, file)| {
+                (
+                    file.url.clone(),
+                    patient_lines(&format!("cap-{i}"), 1).into_bytes(),
+                )
+            })
+            .collect();
+        let fetcher = Arc::new(CountingFetcher {
+            manifest: RemoteManifest {
+                requires_access_token: false,
+                output,
+                deleted: stalling_files("deleted", deleted_files, None),
+            },
+            files,
+            opens: AtomicU64::new(0),
+            size_probes: AtomicU64::new(0),
+        });
+        let worker = DefaultSubmitWorker::new(
+            backend.clone(),
+            fetcher.clone(),
+            Arc::new(LocalFsOutputStore::new(
+                tmp.path().to_path_buf(),
+                "http://localhost",
+            )),
+            WorkerId::new("manifest-file-cap"),
+        )
+        .with_max_manifest_files(max_manifest_files);
+        worker.run_job(lease).await.unwrap();
+        (backend, tmp, tenant, sub, fetcher)
+    }
+
+    /// #3570: a manifest listing more `output` and `deleted` files than
+    /// `HFS_BULK_SUBMIT_MAX_MANIFEST_FILES` allows fails with one error naming
+    /// the setting, and none of its files is sized or fetched.
+    #[tokio::test]
+    async fn a_manifest_listing_more_files_than_the_cap_fails_with_one_error() {
+        let (backend, tmp, tenant, sub, fetcher) = run_manifest_against_the_file_cap(4, 1, 4).await;
+
+        assert_eq!(fetcher.opens.load(Ordering::Relaxed), 0);
+        assert_eq!(fetcher.size_probes.load(Ordering::Relaxed), 0);
+        assert_eq!(backend.count(&tenant, Some("Patient")).await.unwrap(), 0);
+
+        let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+        assert_eq!(manifests[0].status, ManifestStatus::Failed);
+        let message: Option<String> = backend
+            .get_connection()
+            .unwrap()
+            .query_row(
+                "SELECT publication_error_message FROM bulk_manifests
+                 WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3",
+                params![
+                    tenant.tenant_id().as_str(),
+                    sub.submitter,
+                    sub.submission_id
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let message = message.unwrap_or_default();
+        assert!(
+            message.contains("manifest lists 5 files")
+                && message.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES"),
+            "{message}"
+        );
+
+        let files = backend.list_submit_files(&tenant, &sub).await.unwrap();
+        assert_eq!(files.len(), 1, "one artifact, the error: {files:?}");
+        assert_eq!(files[0].file_type, "error");
+        let job_id = submission_output_job_id(&sub);
+        let lines = read_submit_file_lines(
+            tmp.path(),
+            tenant.tenant_id().as_str(),
+            job_id.as_str(),
+            &files[0],
+        );
+        assert_eq!(lines.len(), 1);
+        let oo: Value = serde_json::from_str(&lines[0]).unwrap();
+        let diagnostics = oo["issue"][0]["diagnostics"].as_str().unwrap();
+        assert!(
+            diagnostics.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES"),
+            "{oo}"
+        );
+    }
+
+    /// #3570: a manifest listing exactly as many files as the cap allows is
+    /// ingested as usual.
+    #[tokio::test]
+    async fn a_manifest_listing_as_many_files_as_the_cap_is_ingested() {
+        let (backend, _tmp, tenant, sub, fetcher) =
+            run_manifest_against_the_file_cap(3, 1, 4).await;
+
+        assert_eq!(fetcher.opens.load(Ordering::Relaxed), 4);
+        let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+        assert_eq!(manifests[0].status, ManifestStatus::Completed);
+        assert_eq!(backend.count(&tenant, Some("Patient")).await.unwrap(), 3);
+        let files = backend.list_submit_files(&tenant, &sub).await.unwrap();
+        assert!(
+            files.iter().all(|f| f.file_type != "error"),
+            "no error artifact: {files:?}"
         );
     }
 

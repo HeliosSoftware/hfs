@@ -212,6 +212,102 @@ pub async fn conditional_put_creates_when_nothing_matches<B: BundleProvider>(
     assert_eq!(patient_count(backend, tenant).await, 1);
 }
 
+/// The error an `update_only` entry that found nothing to update rolls the
+/// bundle back with (#3611).
+fn assert_update_create_refused(
+    result: Result<helios_persistence::core::BundleResult, TransactionError>,
+    index: usize,
+    target: &str,
+) {
+    let err = result.expect_err("an update_only PUT with nothing to update must fail the bundle");
+    assert!(
+        matches!(
+            &err,
+            TransactionError::UpdateCreateRefused { index: i, target: t }
+                if *i == index && t == target
+        ),
+        "{err:?}"
+    );
+}
+
+/// No match on an `update_only` entry: refused rather than created, and the
+/// plain create that preceded it is rolled back (#3611).
+pub async fn update_only_conditional_put_is_refused_when_nothing_matches<B: BundleProvider>(
+    backend: &B,
+    tenant: &TenantContext,
+) {
+    let mut put = conditional_put("New", None);
+    put.update_only = true;
+    let target = put.url.clone();
+
+    let result = backend
+        .process_transaction(
+            tenant,
+            vec![plain_post("Bystander"), put],
+            FhirVersion::default(),
+        )
+        .await;
+
+    assert_update_create_refused(result, 1, &target);
+    assert_eq!(patient_count(backend, tenant).await, 0);
+}
+
+/// An `update_only` instance `PUT` updates a current resource, and refuses an
+/// id that was never stored and a deleted one alike: it neither creates nor
+/// restores (#3611).
+pub async fn update_only_put_updates_but_never_creates_or_restores<B: BundleProvider>(
+    backend: &B,
+    tenant: &TenantContext,
+) {
+    let update_only_put = |id: &str, family: &str| {
+        let mut resource = patient(family);
+        resource["id"] = json!(id);
+        BundleEntry {
+            method: BundleMethod::Put,
+            url: format!("Patient/{id}"),
+            resource: Some(resource),
+            update_only: true,
+            ..Default::default()
+        }
+    };
+    seed_identified_patient(backend, tenant, "p1", "Original").await;
+
+    let result = backend
+        .process_transaction(
+            tenant,
+            vec![update_only_put("p1", "Updated")],
+            FhirVersion::default(),
+        )
+        .await
+        .expect("an update_only PUT of a current resource is an update");
+    assert_eq!(result.entries[0].status, 200, "{:?}", result.entries[0]);
+    assert_eq!(family_of(backend, tenant, "p1").await, "Updated");
+
+    let never_stored = backend
+        .process_transaction(
+            tenant,
+            vec![update_only_put("p2", "New")],
+            FhirVersion::default(),
+        )
+        .await;
+    assert_update_create_refused(never_stored, 0, "Patient/p2");
+    assert_eq!(patient_count(backend, tenant).await, 1);
+
+    backend
+        .delete(tenant, "Patient", "p1")
+        .await
+        .expect("delete p1");
+    let deleted = backend
+        .process_transaction(
+            tenant,
+            vec![update_only_put("p1", "Restored")],
+            FhirVersion::default(),
+        )
+        .await;
+    assert_update_create_refused(deleted, 0, "Patient/p1");
+    assert_eq!(patient_count(backend, tenant).await, 0);
+}
+
 /// Several matches fail the bundle with `412 multiple-matches`, and the plain
 /// create that preceded the conditional entry is rolled back.
 pub async fn conditional_put_with_several_matches_rolls_back<B: BundleProvider>(
