@@ -509,7 +509,7 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_S3_REGION` | *(falls back to `HFS_S3_REGION`, then AWS chain)* | AWS region override for submit artifacts. |
 | `HFS_BULK_SUBMIT_REQUIRES_ACCESS_TOKEN` | `auto` | Manifest posture: `auto` / `true` / `false`. **`false` is invalid with `local-fs`.** |
 | `HFS_BULK_SUBMIT_FILE_URL_TTL` | `3600` | Pre-signed artifact-URL lifetime, seconds. |
-| `HFS_BULK_SUBMIT_OUTPUT_TTL` | `86400` | Retention, seconds after a submission's last activity. A completed or aborted submission older than this is purged whole (output files, manifests, receipts, change records); an idle `in-progress` one with no pending work is aborted first and purged one TTL later; one with pending or processing manifests is never purged. A purged `submissionId` can be reused by a new kickoff. |
+| `HFS_BULK_SUBMIT_OUTPUT_TTL` | `86400` | Retention, seconds after a submission's last activity. An aborted submission older than this, or a completed one with no pending or processing manifest, is purged whole (output files, manifests, receipts, change records); an idle `in-progress` one with no pending work is aborted first and purged one TTL later; any submission with pending or processing manifests is never purged, so an import may run longer than the TTL. A purged `submissionId` can be reused by a new kickoff. |
 | `HFS_BULK_SUBMIT_RETRY_AFTER` | `120` | `Retry-After` (seconds) advertised on an in-progress status poll once ingestion has started. |
 | `HFS_BULK_SUBMIT_PRE_INGEST_RETRY_AFTER` | `10` | `Retry-After` (seconds) advertised while the submission is pre-ingest (queued / reading manifest / sizing / downloading). Never above `RETRY_AFTER`, never below `POLL_RATE_WINDOW / POLL_RATE_LIMIT`. |
 | `HFS_BULK_SUBMIT_MANIFEST_PAGE_SIZE` | `1000` | Max `output` + `outcome` + `deleted` entries per status-manifest page; further pages are chained by `link[]` `next`. `0` disables pagination. |
@@ -741,11 +741,12 @@ through that proxy and the proxy resolves the host name. HFS then resolves the
 name itself before each request, and before following a redirect to another
 host, and refuses it when any address it resolves to is such an address: the
 proxy, not HFS, picks the address it connects to, so a Data Provider whose
-name carries both a public and a private record is refused behind a proxy. It
-cannot check what the proxy resolves: a name only the proxy can resolve, or
-one that answers differently the second time, is the proxy's to refuse, and
-startup logs a `warn` saying so. The proxy's own host may be on a private
-address.
+name carries both a public and a private record is refused behind a proxy. The
+submitter reads the same error for that name as for any other failed fetch;
+which name was refused is in the server log at `warn`. HFS cannot check what
+the proxy resolves: a name only the proxy can resolve, or one that answers
+differently the second time, is the proxy's to refuse, and startup logs a
+`warn` saying so. The proxy's own host may be on a private address.
 
 HFS publishes the public half of that key at
 `GET /.well-known/bulk-submit-jwks.json`, which needs no authentication. A

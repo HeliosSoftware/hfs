@@ -63,6 +63,8 @@ FHIRPATH_SERVER_PORT=8080 FHIRPATH_SERVER_HOST=0.0.0.0 cargo run --bin fhirpath-
 | `FHIRPATH_TERMINOLOGY_MAX_CALLS` | `1000` | Max remote terminology server calls per evaluation session: each distinct lookup, plus each identical lookup re-sent after a transient failure (timeout, connection error, unreadable response body, 408, 5xx except 501 and except a 503 with `Retry-After`); a rate-limited answer (429, or 503 with `Retry-After`) is held, after the client's own back-off, until the server's retry time (default 1 s, at most 60 s); cache hits do not count (`0` disables) |
 | `FHIRPATH_MAX_EVALUATION_STEPS` | `100000000` | Max work of one evaluation, in steps: one per evaluated sub-expression plus one per item of each collection produced; past it the evaluation fails with an error naming this variable (`0` disables). Read by the evaluator itself, so it applies to every FHIRPath caller in the process, not only `fhirpath-server` |
 
+Two limits are fixed and not configurable: an expression cannot build a string longer than 8 MiB (a string read from the data is passed through whatever its size), and no collection may hold more than 1,000,000 items, whether they come from the data or from the expression. Past either one the evaluation fails with an error naming the limit.
+
 Request bodies with gzip, deflate, br, or zstd `Content-Encoding` are decompressed before parsing. Unsupported encodings return `415`. Responses are compressed when the client sends `Accept-Encoding`.
 
 ## Unresolved leading identifiers

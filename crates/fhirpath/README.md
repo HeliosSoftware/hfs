@@ -874,6 +874,8 @@ The server can be configured via command-line arguments or environment variables
 | `FHIRPATH_TERMINOLOGY_MAX_CALLS` | — | Max remote terminology server calls per evaluation: each distinct lookup, plus each identical lookup re-sent after a transient failure; a rate-limited answer (429, or 503 with `Retry-After`) is held, after the client's own back-off, until the server's retry time (default 1 s, at most 60 s); cache hits do not count (`0` disables) | `1000` |
 | `FHIRPATH_MAX_EVALUATION_STEPS` | — | Max work of one evaluation, in steps: one per evaluated sub-expression (so one or more per item a function such as `select()`, `where()` or `repeat()` iterates) plus one per item of each collection produced. Past it the evaluation fails with an error naming this variable (`0` disables) | `100000000` |
 
+Two limits are fixed and not configurable: an expression cannot build a string longer than 8 MiB (a string read from the data is passed through whatever its size), and no collection may hold more than 1,000,000 items, whether they come from the data or from the expression. Past either one the evaluation fails with an error naming the limit.
+
 #### Network placement
 
 `fhirpath-server` authenticates no caller. Any peer that can reach the listener

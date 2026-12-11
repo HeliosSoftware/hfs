@@ -1,71 +1,188 @@
 //! Discriminator → slice-match translation.
 //!
+//! Discriminator paths are the FHIR "restricted FHIRPath" subset: dotted
+//! element selections, `$this`, `extension('url')`, `ofType(Type)`, and
+//! `resolve()`. The converter never performs I/O.
+//!
+//! `resolve()` and required-binding discriminators need data that is not in the
+//! resource: the referenced resource, a ValueSet expansion. Each is translated
+//! only when its [`super::ConvertOptions`] flag is on. `resolve()` (flag
+//! `resolve_matchers`) compiles to `resolve-ref`, evaluated against the
+//! instance graph (`contained`, Bundle entries) plus any
+//! `ValidationOptions::resolution_resources` the caller prefetched. A
+//! required-binding `value`/`pattern` (flag `binding_matchers`) compiles to a
+//! `binding` matcher, expanded through the options' terminology source. With
+//! the flag off the slice gets no matcher and no `min`, with a warning.
+//!
 //! A `value`/`pattern` discriminator at path `P` becomes a partial-match
 //! pattern built from the `fixed[x]`/`pattern[x]` constant found at `P`
-//! inside the slice's subtree (`$this` meaning the item root). Discriminator
-//! types we cannot evaluate yet (`type`, `profile`, `exists`, and any path
-//! containing `resolve()` or `extension(...)`), and discriminator paths whose
-//! constants overlap (`system` next to `system.value`), produce a slice with
-//! **no match and no minimum**: it can never produce false cardinality errors,
-//! its constraints simply stay dormant until the matcher lands (Phase 7),
-//! and the generator surfaces a warning.
+//! inside the slice's subtree (`$this` meaning the item root). Paths that
+//! traverse `extension('url')` compile to a dedicated `extension` matcher
+//! instead (array containment is not expressible as a plain pattern).
+//! Discriminator paths whose constants overlap (`system` next to
+//! `system.value`) produce a slice with no match and no minimum, with a
+//! warning (#3403).
 //!
-//! Under `ordered: true` each slice also gets its declaration ordinal as
-//! `order` — FHIR's ordered slicing means "matched items appear in the order
-//! the slices are declared", and the engine's check needs a number to compare.
-//! Emitted only when the slicing is ordered, matching upstream's generated
-//! schemas (an unordered slicing carries no `order`).
+//! `exists` discriminators compile to an `exists` matcher: expected
+//! presence/absence per path, read from the slice differential (`min >= 1`
+//! ⇒ must exist, `max = 0` ⇒ must be absent).
+//!
+//! A `value`/`pattern` discriminator whose target has no fixed/pattern
+//! constant but a `required` ValueSet binding compiles to a `binding` matcher
+//! (the item's code must be in the ValueSet). That is how R5 and R6 define
+//! `value`/`pattern` ("fixed value, pattern, or required binding"). A constant,
+//! when present, wins over the binding. Extensible and weaker bindings do not
+//! discriminate. R5/R6 `position` discriminators (index in the repeating list)
+//! are not translated.
+//!
+//! `type` and `profile` discriminators become typed [`Match`]
+//! values evaluated at runtime by the engine. Mixed-kind sets (and more than
+//! one typed discriminator) AND together as `type: "all"`. A typed
+//! discriminator whose path goes through `extension('url')` is not translated
+//! (the typed matchers cannot select an extension by url), so its slice stays
+//! dormant with a warning.
+//!
+//! `$this` and `resolve()` discriminators read the type the slice ED declares
+//! for the slice root. With `resolve()` the item is the resolved resource, so a
+//! `type` match uses the core resources the Reference is restricted to
+//! (`Reference(Patient)` gives `Patient`), and a `profile` match uses its
+//! `targetProfile`s. Several candidates (`Reference(Patient | Group)`, a type
+//! with several profiles) compile to an array the engine reads as any-of. A
+//! `type` match on a data type the engine cannot infer from
+//! JSON (`Identifier`, `Period`, `BackboneElement`, ...) is not translated.
+//!
+//! A slice only keeps its `min` when the engine can actually put an item in
+//! it. Otherwise the count stays at 0 and every instance fails the minimum,
+//! with no way to fix the resource. The converter mirrors the engine's rules
+//! (`slice_matches_with_reslice`):
+//!
+//! - a plain slice matches through its own matcher;
+//! - a `sliceIsConstraining` slice with no matcher of its own matches nothing
+//!   (it does not inherit one);
+//! - a `parent/child` reslice matches only when its parent slice matches, so
+//!   it can match only if the parent can.
 
 use super::EdDiscriminator;
-use super::tree::{SliceNode, finalize};
+use super::tree::{FinalizeCx, Node, SliceNode, capitalize, finalize};
 use crate::schema::{Match, Slice, Slicing};
 use indexmap::IndexMap;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
+
+/// A slice after its own matcher has been built, before `min` is decided.
+struct PendingSlice {
+    node: Node,
+    min: Option<u64>,
+    max: Option<u64>,
+    match_: Option<Match>,
+    reslice: Option<String>,
+    slice_is_constraining: Option<bool>,
+}
+
+/// Can the engine ever put an item in `name`? Follows reslice parents; a
+/// parent missing from the slicing, or a cycle, cannot match.
+fn can_match(name: &str, slices: &IndexMap<String, PendingSlice>) -> bool {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut current = name;
+    loop {
+        let Some(slice) = slices.get(current) else {
+            return false;
+        };
+        let Some(parent) = slice.reslice.as_deref() else {
+            // A constraining slice with no matcher of its own matches nothing,
+            // the same as having no matcher at all.
+            return slice.match_.is_some();
+        };
+        if seen.contains(&current) {
+            return false;
+        }
+        seen.push(current);
+        current = parent;
+    }
+}
 
 pub(super) fn build_slicing(
     slices: IndexMap<String, SliceNode>,
     discriminators: &[EdDiscriminator],
     rules: Option<String>,
     ordered: Option<bool>,
-    warnings: &mut Vec<String>,
+    cx: &mut FinalizeCx<'_>,
 ) -> Option<Slicing> {
     let is_ordered = ordered == Some(true);
-    let mut out: IndexMap<String, Slice> = IndexMap::new();
-    for (position, (name, slice_node)) in slices.into_iter().enumerate() {
+
+    // Pass 1: each slice's own matcher. Whether a slice can match may depend
+    // on its reslice parent, so `min` is decided only once all are built.
+    let mut pending: IndexMap<String, PendingSlice> = IndexMap::new();
+    for (name, slice_node) in slices {
         let SliceNode {
             node,
             min,
             max,
+            // Extension-sugar slices are lifted into `extensions` by the parent
+            // before slicing is built, so none reaches matcher building.
             extension_profile: _,
+            reslice,
+            slice_is_constraining,
         } = slice_node;
+        let match_ = build_match(&node, discriminators, cx.options);
+        pending.insert(
+            name,
+            PendingSlice {
+                node,
+                min,
+                max,
+                match_,
+                reslice,
+                slice_is_constraining,
+            },
+        );
+    }
 
-        let match_ = build_match(&node, discriminators);
-        if match_.is_none() {
-            warnings.push(format!(
-                "slice '{name}': discriminator(s) {:?} not translatable to a match; \
-                 slice kept without match or min",
-                discriminators
-                    .iter()
-                    .map(|d| format!("{}@{}", d.type_, d.path))
-                    .collect::<Vec<_>>()
-            ));
+    // Pass 2: a slice the engine can never put an item in must not enforce a
+    // minimum, or every instance fails it.
+    let matchable: Vec<bool> = pending
+        .keys()
+        .map(|name| can_match(name, &pending))
+        .collect();
+
+    let mut out: IndexMap<String, Slice> = IndexMap::new();
+    for (position, ((name, slice), matchable)) in pending.into_iter().zip(matchable).enumerate() {
+        let PendingSlice {
+            node,
+            min,
+            max,
+            match_,
+            reslice,
+            slice_is_constraining,
+        } = slice;
+
+        if !matchable {
+            cx.warnings.push(match &reslice {
+                Some(parent) => format!(
+                    "slice '{name}': reslice of '{parent}', which has no match to build on; \
+                     slice kept without min"
+                ),
+                None => format!(
+                    "slice '{name}': discriminator(s) {:?} not translatable to a match; \
+                     slice kept without match or min",
+                    discriminators
+                        .iter()
+                        .map(|d| format!("{}@{}", d.type_, d.path))
+                        .collect::<Vec<_>>()
+                ),
+            });
         }
 
-        let schema = finalize(node, warnings);
+        let schema = finalize(node, cx);
         out.insert(
             name,
             Slice {
-                // Without a matcher the slice must not enforce a minimum —
-                // nothing can ever match it.
-                min: if match_.is_some() { min } else { None },
+                min: if matchable { min } else { None },
                 max,
                 match_,
-                // Ordinals are relative — only their sequence is compared —
-                // so gaps from lifted extension-sugar slices are harmless.
                 order: is_ordered.then_some(position as u64),
-                reslice: None,
-                slice_is_constraining: None,
+                reslice,
+                slice_is_constraining,
                 schema: schema.map(Arc::from),
             },
         );
@@ -81,31 +198,529 @@ pub(super) fn build_slicing(
     })
 }
 
-/// Build a pattern match from `value`/`pattern` discriminators, reading the
-/// constant at each discriminator path out of the slice subtree.
-fn build_match(node: &super::tree::Node, discriminators: &[EdDiscriminator]) -> Option<Match> {
+// ---------------------------------------------------------------------------
+// Restricted-FHIRPath discriminator paths
+// ---------------------------------------------------------------------------
+
+/// One parsed segment of a restricted discriminator path.
+#[derive(Debug, Clone, PartialEq)]
+enum DSeg {
+    /// Plain element selection (`code`, `component`).
+    Key(String),
+    /// `extension('url')` — select a particular extension by url.
+    Extension(String),
+    /// `ofType(Type)` — pick one branch of a choice element.
+    OfType(String),
+    /// `resolve()` — follow a Reference against the instance graph (and any
+    /// prefetched store resources the engine was given).
+    Resolve,
+}
+
+/// A resolved segment of the runtime match path: choice elements and
+/// `ofType()` collapse into the concrete JSON key.
+#[derive(Debug, Clone, PartialEq)]
+enum RSeg {
+    Key(String),
+    Extension(String),
+}
+
+/// Parse a discriminator path. `$this` (alone or as a leading segment)
+/// contributes no segments. Returns `None` on anything outside the
+/// restricted grammar.
+fn parse_disc_path(path: &str) -> Option<Vec<DSeg>> {
+    let mut out = Vec::new();
+    for raw in split_top_level(path) {
+        let raw = raw.trim();
+        if raw == "$this" {
+            continue;
+        }
+        if raw == "resolve()" {
+            out.push(DSeg::Resolve);
+            continue;
+        }
+        if let Some(url) = function_arg(raw, "extension") {
+            out.push(DSeg::Extension(url));
+            continue;
+        }
+        if let Some(ty) = function_arg(raw, "ofType") {
+            out.push(DSeg::OfType(ty));
+            continue;
+        }
+        if raw.is_empty() || raw.contains('(') || raw.contains(')') {
+            return None;
+        }
+        out.push(DSeg::Key(raw.to_string()));
+    }
+    Some(out)
+}
+
+/// Split on top-level `.` only — extension urls contain dots inside `(...)`.
+fn split_top_level(path: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in path.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '.' if depth == 0 => {
+                out.push(&path[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&path[start..]);
+    out
+}
+
+/// `function_arg("extension('http://x')", "extension")` → `Some("http://x")`.
+fn function_arg(segment: &str, name: &str) -> Option<String> {
+    let inner = segment
+        .strip_prefix(name)?
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let arg = inner.trim().trim_matches(|c| c == '\'' || c == '"');
+    if arg.is_empty() {
+        return None;
+    }
+    Some(arg.to_string())
+}
+
+/// Navigate parsed segments through the slice subtree, resolving choice
+/// elements and `ofType()` to concrete JSON keys and `extension('url')` to
+/// the matching extension sub-slice.
+fn resolve_path<'a>(
+    node: &'a super::tree::Node,
+    segs: &[DSeg],
+) -> Option<(&'a super::tree::Node, Vec<RSeg>)> {
+    let mut current = node;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < segs.len() {
+        match &segs[i] {
+            DSeg::Resolve => {
+                i += 1;
+            }
+            // `ofType()` is consumed with the key it follows; a leading one
+            // has nothing to type-select.
+            DSeg::OfType(_) => return None,
+            DSeg::Extension(url) => {
+                let ext = current.children.get("extension")?;
+                let slice = find_extension_slice(ext, url)?;
+                current = &slice.node;
+                out.push(RSeg::Extension(url.clone()));
+                i += 1;
+            }
+            DSeg::Key(name) => {
+                let key = match segs.get(i + 1) {
+                    Some(DSeg::OfType(ty)) => {
+                        i += 1;
+                        format!("{name}{}", capitalize(ty))
+                    }
+                    _ => name.clone(),
+                };
+                let (child, resolved) = child_resolving_choice(current, &key)?;
+                current = child;
+                out.push(RSeg::Key(resolved));
+                i += 1;
+            }
+        }
+    }
+    Some((current, out))
+}
+
+/// Child lookup that sees through choice elements: a declarer with a single
+/// branch (`value` → `valueQuantity`) resolves to that branch, and a bare
+/// branch (`valueQuantity` present without its declarer) is found via
+/// `choiceOf` when it is unambiguous.
+fn child_resolving_choice<'a>(
+    node: &'a super::tree::Node,
+    name: &str,
+) -> Option<(&'a super::tree::Node, String)> {
+    if let Some(child) = node.children.get(name) {
+        if let Some(choices) = &child.schema.choices
+            && choices.len() == 1
+            && let Some(branch) = node.children.get(&choices[0])
+        {
+            return Some((branch, choices[0].clone()));
+        }
+        return Some((child, name.to_string()));
+    }
+    let mut branches = node
+        .children
+        .iter()
+        .filter(|(_, c)| c.schema.choice_of.as_deref() == Some(name));
+    match (branches.next(), branches.next()) {
+        (Some((key, child)), None) => Some((child, key.clone())),
+        _ => None,
+    }
+}
+
+/// Find the extension sub-slice discriminated by `url` — either sliced by
+/// type profile (sugar) or by a fixed/pattern `url` child.
+fn find_extension_slice<'a>(ext: &'a super::tree::Node, url: &str) -> Option<&'a SliceNode> {
+    ext.slices.values().find(|s| {
+        s.extension_profile.as_deref() == Some(url)
+            || s.node
+                .children
+                .get("url")
+                .and_then(|u| u.schema.fixed.as_ref().or(u.schema.pattern.as_ref()))
+                .and_then(Value::as_str)
+                == Some(url)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Match building
+// ---------------------------------------------------------------------------
+
+/// Build a match from discriminators, reading constants / type / binding /
+/// profile / cardinality metadata out of the slice subtree.
+///
+/// A discriminator that needs data the engine cannot see in the resource
+/// yields no match unless `options` allows it ([`super::ConvertOptions`]): a
+/// `resolve()` target needs `resolve_matchers`, a ValueSet expansion needs
+/// `binding_matchers`. The slice then stays dormant instead of failing every
+/// instance on `min`.
+fn build_match(
+    node: &super::tree::Node,
+    discriminators: &[EdDiscriminator],
+    options: super::ConvertOptions,
+) -> Option<Match> {
     if discriminators.is_empty() {
         return None;
+    }
+
+    let mut parsed: Vec<(&EdDiscriminator, Vec<DSeg>)> = Vec::with_capacity(discriminators.len());
+    for disc in discriminators {
+        let segs = parse_disc_path(&disc.path)?;
+        if !options.resolve_matchers && segs.iter().any(|s| matches!(s, DSeg::Resolve)) {
+            return None;
+        }
+        parsed.push((disc, segs));
+    }
+
+    // Each discriminator becomes one part and the parts AND together (FHIR: the
+    // item belongs to the slice iff every discriminator matches). A lone
+    // discriminator, or several of one kind, yields a single part unchanged.
+    let mut pattern_group: Vec<(&EdDiscriminator, Vec<DSeg>)> = Vec::new();
+    let mut binding_group: Vec<(&EdDiscriminator, Vec<DSeg>)> = Vec::new();
+    let mut exists_group: Vec<(&EdDiscriminator, Vec<DSeg>)> = Vec::new();
+    let mut typed: Vec<(&EdDiscriminator, Vec<DSeg>)> = Vec::new();
+    for (disc, segs) in parsed {
+        match disc.type_.as_str() {
+            "value" | "pattern"
+                if options.binding_matchers && is_distinguished_by_binding(node, &segs) =>
+            {
+                binding_group.push((disc, segs))
+            }
+            "value" | "pattern" => pattern_group.push((disc, segs)),
+            "exists" => exists_group.push((disc, segs)),
+            _ => typed.push((disc, segs)),
+        }
+    }
+
+    let mut parts: Vec<Match> = Vec::new();
+    if !pattern_group.is_empty() {
+        let mut m = build_pattern_match(node, &pattern_group)?;
+        if pattern_group
+            .iter()
+            .any(|(_, segs)| segs.iter().any(|s| matches!(s, DSeg::Resolve)))
+        {
+            m.resolve_ref = Some(true);
+        }
+        parts.push(m);
+    }
+    for (_, segs) in &binding_group {
+        let this_resolve = segs.iter().any(|s| matches!(s, DSeg::Resolve));
+        parts.push(build_binding_match(node, segs, this_resolve)?);
+    }
+    if !exists_group.is_empty() {
+        parts.push(build_exists_match(node, &exists_group)?);
+    }
+    for (disc, segs) in &typed {
+        let this_resolve = segs.iter().any(|s| matches!(s, DSeg::Resolve));
+        parts.push(build_typed_match(node, disc, segs, this_resolve)?);
+    }
+    and_matches(parts)
+}
+
+/// A `value`/`pattern` discriminator whose slices are told apart by a required
+/// ValueSet binding rather than a fixed or pattern constant. R5 and R6 define
+/// `value` (and the deprecated `pattern`) as "determined by the applicable fixed
+/// value, pattern, or required ValueSet binding"; there is no separate binding
+/// discriminator type. A constant, when there is one, wins.
+fn is_distinguished_by_binding(node: &Node, segs: &[DSeg]) -> bool {
+    if segs.iter().any(|s| matches!(s, DSeg::Extension(_))) {
+        return false;
+    }
+    resolve_path(node, segs).is_some_and(|(target, _)| {
+        constant_of(target).is_none()
+            && target
+                .schema
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.strength.as_deref() == Some("required"))
+    })
+}
+
+fn build_binding_match(node: &Node, segs: &[DSeg], resolve_ref: bool) -> Option<Match> {
+    let (target, rsegs) = resolve_path(node, segs)?;
+    let value_set = target.schema.binding.as_ref()?.value_set.clone();
+    Some(Match {
+        type_: Some("binding".to_string()),
+        value: Some(match_value_from_rsegs(&rsegs, Value::String(value_set))),
+        resolve_ref: resolve_ref.then_some(true),
+    })
+}
+
+fn and_matches(parts: Vec<Match>) -> Option<Match> {
+    match parts.len() {
+        0 => None,
+        1 => parts.into_iter().next(),
+        _ => Some(Match {
+            type_: Some("all".to_string()),
+            value: Some(Value::Array(
+                parts
+                    .into_iter()
+                    .map(|m| serde_json::to_value(m).expect("Match is JSON"))
+                    .collect(),
+            )),
+            resolve_ref: None,
+        }),
+    }
+}
+
+fn build_typed_match(
+    node: &super::tree::Node,
+    disc: &EdDiscriminator,
+    segs: &[DSeg],
+    resolve_ref: bool,
+) -> Option<Match> {
+    // The typed matchers walk plain element keys and cannot select an extension
+    // by url. Dropping that step would test the same key on the sliced item
+    // itself (`extension('u').value` becoming `value`), matching the wrong
+    // items and missing the right ones. Refuse instead: the slice stays
+    // dormant with a warning, as it was before typed matchers existed.
+    // `exists` and `value`/`pattern` have their own extension handling.
+    if segs.iter().any(|s| matches!(s, DSeg::Extension(_))) {
+        return None;
+    }
+    match disc.type_.as_str() {
+        "type" => {
+            let (target, rsegs) = resolve_path(node, segs)?;
+            // With `resolve()` the item is the resolved resource, so its type is
+            // the Reference's target, not `Reference` itself.
+            let type_codes = if resolve_ref {
+                resolved_resource_types(target)?
+            } else {
+                vec![declared_type(target)?.to_string()]
+            };
+            // A type the engine cannot recognise from JSON would leave the slice
+            // empty while it still enforces `min`; keep it dormant instead.
+            if !type_codes.iter().all(|t| engine_can_infer(t)) {
+                return None;
+            }
+            Some(Match {
+                type_: Some("type".to_string()),
+                value: Some(match_value_from_rsegs(&rsegs, any_of(type_codes))),
+                resolve_ref: resolve_ref.then_some(true),
+            })
+        }
+        "profile" => {
+            let (target, rsegs) = resolve_path(node, segs)?;
+            let profiles: Vec<String> = if resolve_ref {
+                // The resolved resource is matched against the profiles the
+                // Reference is restricted to, not a profile of the Reference.
+                declared_targets(target).to_vec()
+            } else if !target.type_profiles.is_empty() {
+                target.type_profiles.clone()
+            } else if let Some(url) = &target.schema.url {
+                vec![url.clone()]
+            } else {
+                declared_targets(target).to_vec()
+            };
+            if profiles.is_empty() {
+                return None;
+            }
+            Some(Match {
+                type_: Some("profile".to_string()),
+                value: Some(match_value_from_rsegs(&rsegs, any_of(profiles))),
+                resolve_ref: resolve_ref.then_some(true),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The type a node declares: its own, or, for a slice root, the one its slice
+/// ED declared.
+fn declared_type(node: &Node) -> Option<&str> {
+    node.schema
+        .type_
+        .as_deref()
+        .or(node.declared.as_deref().map(|d| d.type_code.as_str()))
+}
+
+/// The `targetProfile`s a node's Reference is restricted to: its own, or, for a
+/// slice root, the ones its slice ED declared.
+fn declared_targets(node: &Node) -> &[String] {
+    match node.schema.refers.as_deref() {
+        Some(refers) if !refers.is_empty() => refers,
+        _ => node
+            .declared
+            .as_deref()
+            .map_or(&[], |d| d.target_profiles.as_slice()),
+    }
+}
+
+const CORE_STRUCTURE_DEFINITION_PREFIX: &str = "http://hl7.org/fhir/StructureDefinition/";
+
+/// Abstract resource types: no instance carries one as its `resourceType`.
+const ABSTRACT_RESOURCE_TYPES: &[&str] = &[
+    "Resource",
+    "DomainResource",
+    "CanonicalResource",
+    "MetadataResource",
+];
+
+/// The resource types a `resolve()` discriminator can leave the item as: the
+/// core resources the Reference is restricted to (`Reference(Patient | Group)`
+/// gives `Patient` and `Group`). `None` unless every `targetProfile` is a core
+/// resource: a profile URL does not name the resource type it constrains, and
+/// with no target nothing is known.
+fn resolved_resource_types(node: &Node) -> Option<Vec<String>> {
+    let mut types: Vec<String> = Vec::new();
+    for target in declared_targets(node) {
+        let name = target
+            .split('|')
+            .next()
+            .and_then(|url| url.strip_prefix(CORE_STRUCTURE_DEFINITION_PREFIX))?;
+        let is_resource_name = name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && name.chars().all(|c| c.is_ascii_alphanumeric());
+        if !is_resource_name || ABSTRACT_RESOURCE_TYPES.contains(&name) {
+            return None;
+        }
+        if !types.iter().any(|t| t == name) {
+            types.push(name.to_string());
+        }
+    }
+    (!types.is_empty()).then_some(types)
+}
+
+/// A matcher payload for one candidate (a string) or several (an array the
+/// engine reads as any-of).
+fn any_of(mut candidates: Vec<String>) -> Value {
+    if candidates.len() == 1 {
+        return Value::String(candidates.remove(0));
+    }
+    Value::Array(candidates.into_iter().map(Value::String).collect())
+}
+
+/// Data types the engine cannot recognise from an instance's JSON shape.
+/// `type` matching infers a type from the value (`system` + `code` is a Coding,
+/// `resourceType` names a resource, ...), so a `type` match on one of these
+/// could never hold. Anything not listed, including every resource, is left to
+/// the engine as before.
+const TYPES_NOT_INFERABLE_FROM_JSON: &[&str] = &[
+    // Abstract and structural types.
+    "Element",
+    "BackboneElement",
+    "BackboneType",
+    "DataType",
+    "Base",
+    "Resource",
+    "DomainResource",
+    "CanonicalResource",
+    "MetadataResource",
+    // Complex data types with no distinguishing property of their own.
+    "Address",
+    "Age",
+    "Annotation",
+    "Attachment",
+    "Availability",
+    "ContactDetail",
+    "ContactPoint",
+    "Contributor",
+    "Count",
+    "DataRequirement",
+    "Distance",
+    "Dosage",
+    "Duration",
+    "ElementDefinition",
+    "Expression",
+    "ExtendedContactDetail",
+    "HumanName",
+    "Identifier",
+    "Meta",
+    "Money",
+    "MonetaryComponent",
+    "Narrative",
+    "ParameterDefinition",
+    "Period",
+    "Range",
+    "Ratio",
+    "RatioRange",
+    "RelatedArtifact",
+    "SampledData",
+    "Signature",
+    "Timing",
+    "TriggerDefinition",
+    "UsageContext",
+    "VirtualServiceDetail",
+    // Quantity specialisations are indistinguishable from a Quantity.
+    "SimpleQuantity",
+    "MoneyQuantity",
+    // A reference to a concept or a resource, not a Reference or a Coding.
+    "CodeableReference",
+];
+
+/// Can the engine tell `type_code` from an instance's JSON?
+fn engine_can_infer(type_code: &str) -> bool {
+    !TYPES_NOT_INFERABLE_FROM_JSON.contains(&type_code)
+}
+
+fn build_pattern_match(
+    node: &super::tree::Node,
+    discs: &[(&EdDiscriminator, Vec<DSeg>)],
+) -> Option<Match> {
+    // A path traversing extension('url') is not expressible as a plain
+    // partial-match pattern (patterns match arrays prefix-wise, extensions
+    // need containment); it compiles to a dedicated `extension` matcher,
+    // only supported as the sole discriminator.
+    if discs
+        .iter()
+        .any(|(_, segs)| segs.iter().any(|s| matches!(s, DSeg::Extension(_))))
+    {
+        if discs.len() != 1 {
+            return None;
+        }
+        return build_extension_match(node, &discs[0].1);
     }
 
     let mut this_constant: Option<Value> = None;
     let mut pattern = Map::new();
 
-    for disc in discriminators {
-        if !matches!(disc.type_.as_str(), "value" | "pattern") {
-            return None;
-        }
-        if disc.path.contains("resolve()") || disc.path.contains("extension(") {
-            return None;
-        }
-        let constant = constant_at(node, &disc.path)?;
-        if disc.path == "$this" {
-            if discriminators.len() > 1 {
+    for (_, segs) in discs {
+        let (target, rsegs) = resolve_path(node, segs)?;
+        let constant = constant_of(target)?;
+        if segs.is_empty() {
+            if discs.len() > 1 {
                 return None; // $this plus siblings — ambiguous
             }
             this_constant = Some(constant);
         } else {
-            insert_nested(node, &mut pattern, &disc.path, constant)?;
+            let keys: Vec<&str> = rsegs
+                .iter()
+                .map(|r| match r {
+                    RSeg::Key(k) => k.as_str(),
+                    RSeg::Extension(_) => unreachable!("extension paths handled above"),
+                })
+                .collect();
+            // `node` is the sliced element; resolved keys (not the raw
+            // discriminator path) decide which segments repeat.
+            insert_nested(node, &mut pattern, &keys, constant)?;
         }
     }
 
@@ -121,27 +736,185 @@ fn build_match(node: &super::tree::Node, discriminators: &[EdDiscriminator]) -> 
     })
 }
 
-/// The fixed/pattern constant at `path` within the slice subtree
-/// (`$this` → the subtree root itself).
-fn constant_at(node: &super::tree::Node, path: &str) -> Option<Value> {
-    let target = if path == "$this" {
-        node
+/// `extension('u1')[.extension('u2')…][.key…]` — compiled to a nested
+/// `extension` matcher: `{url, extension: {…}}` for each chained url, with
+/// the trailing keys becoming a partial-match `pattern` on the innermost
+/// extension element.
+fn build_extension_match(node: &super::tree::Node, segs: &[DSeg]) -> Option<Match> {
+    let mut urls: Vec<String> = Vec::new();
+    let mut idx = 0;
+    while let Some(DSeg::Extension(url)) = segs.get(idx) {
+        urls.push(url.clone());
+        idx += 1;
+    }
+    // Keys before the first extension(), or extension() again after keys,
+    // are not expressible in this matcher shape.
+    if urls.is_empty()
+        || segs[idx..]
+            .iter()
+            .any(|s| !matches!(s, DSeg::Key(_) | DSeg::OfType(_)))
+    {
+        return None;
+    }
+
+    let (target, rsegs) = resolve_path(node, segs)?;
+    let constant = constant_of(target)?;
+
+    let tail_keys: Vec<&str> = rsegs[urls.len()..]
+        .iter()
+        .map(|r| match r {
+            RSeg::Key(k) => k.as_str(),
+            RSeg::Extension(_) => unreachable!("chain shape checked above"),
+        })
+        .collect();
+    let pattern = if tail_keys.is_empty() {
+        constant
     } else {
-        let mut current = node;
-        for segment in path.split('.') {
-            current = current.children.get(segment)?;
-        }
-        current
+        let mut map = Map::new();
+        let start = extension_pattern_root(node, segs).unwrap_or(node);
+        insert_nested(start, &mut map, &tail_keys, constant)?;
+        Value::Object(map)
     };
-    target
-        .schema
-        .fixed
-        .clone()
-        .or_else(|| target.schema.pattern.clone())
+
+    let mut matcher = json!({ "url": urls.pop()?, "pattern": pattern });
+    while let Some(url) = urls.pop() {
+        matcher = json!({ "url": url, "extension": matcher });
+    }
+    Some(Match {
+        type_: Some("extension".to_string()),
+        value: Some(matcher),
+        resolve_ref: None,
+    })
 }
 
-/// Insert a constant at its path, using objects where no array shape is known.
-/// Repeating segments use arrays, merging sibling paths into the same item.
+/// `exists` discriminators: one `{path, exists}` entry per discriminator.
+/// Expected presence is read from the slice differential; a path whose
+/// presence the differential doesn't pin is untranslatable.
+fn build_exists_match(
+    node: &super::tree::Node,
+    discs: &[(&EdDiscriminator, Vec<DSeg>)],
+) -> Option<Match> {
+    let mut entries: Vec<Value> = Vec::new();
+    for (_, segs) in discs {
+        let (last, init) = segs.split_last()?;
+        let DSeg::Key(name) = last else {
+            return None;
+        };
+        let (parent, rsegs) = resolve_path(node, init)?;
+        let expected = expected_existence(parent, name)?;
+        let mut path: Vec<Value> = rsegs
+            .iter()
+            .map(|r| match r {
+                RSeg::Key(k) => Value::String(k.clone()),
+                RSeg::Extension(u) => json!({ "extension": u }),
+            })
+            .collect();
+        path.push(Value::String(name.clone()));
+        entries.push(json!({ "path": path, "exists": expected }));
+    }
+    Some(Match {
+        type_: Some("exists".to_string()),
+        value: Some(Value::Array(entries)),
+        resolve_ref: None,
+    })
+}
+
+/// Did the slice differential pin `name` as present (`min >= 1`) or absent
+/// (`max = 0`) under `parent`?
+fn expected_existence(parent: &super::tree::Node, name: &str) -> Option<bool> {
+    let listed =
+        |list: &Option<Vec<String>>| list.as_ref().is_some_and(|l| l.iter().any(|v| v == name));
+    if listed(&parent.schema.required) {
+        return Some(true);
+    }
+    if listed(&parent.schema.excluded) {
+        return Some(false);
+    }
+    let child = parent.children.get(name)?;
+    if child.dead {
+        return Some(false);
+    }
+    if child.schema.min.is_some_and(|m| m >= 1) {
+        return Some(true);
+    }
+    if child.schema.max == Some(0) {
+        return Some(false);
+    }
+    None
+}
+
+/// The fixed/pattern constant carried by a resolved node.
+fn constant_of(node: &super::tree::Node) -> Option<Value> {
+    node.schema
+        .fixed
+        .clone()
+        .or_else(|| node.schema.pattern.clone())
+}
+
+/// Nest a type/profile/binding leaf under the resolved JSON keys so the
+/// engine walks the same path at mark time (`$this` stays a scalar).
+fn match_value_from_rsegs(rsegs: &[RSeg], leaf: Value) -> Value {
+    let keys: Vec<&str> = rsegs
+        .iter()
+        .filter_map(|r| match r {
+            RSeg::Key(k) => Some(k.as_str()),
+            RSeg::Extension(_) => {
+                // `build_typed_match` refuses paths with extension steps.
+                debug_assert!(false, "typed matchers cannot carry an extension step");
+                None
+            }
+        })
+        .collect();
+    if keys.is_empty() {
+        return leaf;
+    }
+    let mut map = Map::new();
+    // Typed matchers walk objects; they fan out over an instance array
+    // themselves, so this nesting stays an object even when a segment repeats.
+    nest_object(&mut map, &keys, leaf);
+    Value::Object(map)
+}
+
+/// `{a: {b: v}}`, merging siblings. No array wrapping.
+fn nest_object(map: &mut Map<String, Value>, keys: &[&str], value: Value) {
+    let (last, init) = keys.split_last().expect("non-empty key path");
+    let mut current = map;
+    for key in init {
+        current = current
+            .entry((*key).to_string())
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .expect("nested pattern segment is an object");
+    }
+    current.insert((*last).to_string(), value);
+}
+
+/// The node tail keys of an `extension()` discriminator are relative to:
+/// the extension slice selected by the leading `extension('url')` chain.
+fn extension_pattern_root<'a>(
+    node: &'a super::tree::Node,
+    segs: &[DSeg],
+) -> Option<&'a super::tree::Node> {
+    let mut current = node;
+    for seg in segs {
+        match seg {
+            DSeg::Extension(url) => {
+                let ext = current.children.get("extension")?;
+                current = &find_extension_slice(ext, url)?.node;
+            }
+            _ => break,
+        }
+    }
+    Some(current)
+}
+
+/// Nest `value` under `keys`, merging sibling discriminators into one object.
+/// A segment the slice subtree marks `array` is wrapped in an array, and
+/// later siblings join that same item, so `coding.code` + `coding.system` on
+/// a repeating `coding` compiles to `{coding: [{code, system}]}` rather than
+/// an object an instance array can never match (#3402). A segment whose
+/// shape the differential does not mark stays an object; slice matching then
+/// treats one array item as enough.
 ///
 /// Returns `None` when the path overlaps a constant another discriminator
 /// already placed: a segment to descend into holds something other than an
@@ -150,28 +923,16 @@ fn constant_at(node: &super::tree::Node, path: &str) -> Option<Value> {
 fn insert_nested(
     node: &super::tree::Node,
     map: &mut Map<String, Value>,
-    path: &str,
+    keys: &[&str],
     value: Value,
 ) -> Option<()> {
-    let mut segments = path.split('.').peekable();
+    let (last, init) = keys.split_last().expect("non-empty key path");
     let mut current_node = Some(node);
     let mut current = map;
-    while let Some(segment) = segments.next() {
-        current_node = current_node.and_then(|node| node.children.get(segment));
-        let repeats = current_node.is_some_and(|node| node.schema.array == Some(true));
-        if segments.peek().is_none() {
-            let value = if repeats && !value.is_array() {
-                Value::Array(vec![value])
-            } else {
-                value
-            };
-            if let Some(existing) = current.get(segment) {
-                return (*existing == value).then_some(());
-            }
-            current.insert(segment.to_string(), value);
-            return Some(());
-        }
-        let nested = current.entry(segment.to_string()).or_insert_with(|| {
+    for key in init {
+        current_node = current_node.and_then(|n| n.children.get(*key));
+        let repeats = current_node.is_some_and(|n| n.schema.array == Some(true));
+        let nested = current.entry((*key).to_string()).or_insert_with(|| {
             let object = Value::Object(Map::new());
             if repeats {
                 Value::Array(vec![object])
@@ -186,5 +947,16 @@ fn insert_nested(
         }
         .and_then(Value::as_object_mut)?;
     }
+    let leaf = current_node.and_then(|n| n.children.get(*last));
+    let repeats = leaf.is_some_and(|n| n.schema.array == Some(true));
+    let value = if repeats && !value.is_array() {
+        Value::Array(vec![value])
+    } else {
+        value
+    };
+    if let Some(existing) = current.get(*last) {
+        return (*existing == value).then_some(());
+    }
+    current.insert((*last).to_string(), value);
     Some(())
 }

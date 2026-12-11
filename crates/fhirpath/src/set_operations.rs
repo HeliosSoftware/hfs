@@ -3,7 +3,9 @@
 //! Implements set operations including `union()`, `intersect()`, and `exclude()` for collections.
 
 use crate::distinct_functions::normalize_collection_result;
-use crate::evaluator::{EvaluationContext, items_are_equal};
+use crate::evaluator::{
+    EvaluationContext, collection_item_count, items_are_equal, refuse_oversized_collection,
+};
 use helios_fhirpath_support::EvaluationError;
 use helios_fhirpath_support::EvaluationResult;
 
@@ -208,6 +210,7 @@ pub fn union_function(
             .iter()
             .any(|existing| equal_helper(existing, &item, context))
         {
+            refuse_oversized_collection("union", union_items.len().saturating_add(1))?;
             union_items.push(item);
         }
     }
@@ -248,6 +251,12 @@ pub fn combine_function(
     preserve_order: bool,
     _context: &EvaluationContext,
 ) -> Result<EvaluationResult, EvaluationError> {
+    refuse_oversized_collection(
+        "combine",
+        collection_item_count(invocation_base)
+            .saturating_add(collection_item_count(other_collection)),
+    )?;
+
     // Convert inputs to Vec for processing
     let left_items = match invocation_base {
         EvaluationResult::Collection { items, .. } => items.clone(),
