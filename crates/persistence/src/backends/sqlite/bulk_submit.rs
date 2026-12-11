@@ -3055,9 +3055,11 @@ impl SubmitWorkerStorage for SqliteBackend {
         if self.is_memory() {
             return;
         }
+        let truncate_owed = self.purge_truncate_owed().clone();
         let outcome = self
-            .run_blocking_to_completion(|conn| {
-                checkpoint_wal(conn).map_err(|e| internal_error(format!("WAL checkpoint: {e}")))
+            .run_blocking_to_completion(move |conn| {
+                super::wal::settling_purges(&truncate_owed, || checkpoint_wal(conn))
+                    .map_err(|e| internal_error(format!("WAL checkpoint: {e}")))
             })
             .await;
         match outcome {
@@ -3224,9 +3226,11 @@ impl SubmitWorkerStorage for SqliteBackend {
         let cutoff = (now
             - chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::seconds(86400)))
         .to_rfc3339();
-        // Terminal submissions, or in-progress ones with no unfinished manifest
-        // (abandoned). The worker heartbeat does not move `updated_at`, so an
-        // in-progress submission with pending/processing work is never listed.
+        // Aborted submissions, plus complete or in-progress ones with no
+        // unfinished manifest. The worker heartbeat does not move `updated_at`,
+        // so a submission with pending/processing work is never listed --
+        // `complete` included: it only means no further manifests will come,
+        // and the ones already registered can ingest for longer than the TTL.
         // Unknown statuses are excluded in SQL: one corrupt row would otherwise
         // fail the parse below and with it every sweep pass.
         let mut stmt = conn
@@ -3234,8 +3238,8 @@ impl SubmitWorkerStorage for SqliteBackend {
                 "SELECT s.tenant_id, s.submitter, s.submission_id, s.status
                  FROM bulk_submissions s
                  WHERE s.updated_at < ?1
-                   AND (s.status IN ('complete', 'aborted')
-                        OR (s.status IN ('in-progress', 'in_progress')
+                   AND (s.status = 'aborted'
+                        OR (s.status IN ('complete', 'in-progress', 'in_progress')
                             AND NOT EXISTS (
                                 SELECT 1 FROM bulk_manifests m
                                 WHERE m.tenant_id = s.tenant_id
@@ -3286,12 +3290,19 @@ impl SubmitWorkerStorage for SqliteBackend {
             .map_err(|e| StorageError::Backend(classify_sqlite_error("begin purge", e)))?;
         let tenant_id = tenant.tenant_id().as_str();
         let cutoff = cutoff.to_rfc3339();
-        // Re-check under the write lock: still terminal and still old enough.
+        // Re-check under the write lock: still terminal, still old enough, and
+        // no manifest of a complete submission still being ingested.
         let eligible: bool = tx
             .query_row(
                 "SELECT 1 FROM bulk_submissions
                  WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3
-                   AND status IN ('complete', 'aborted') AND updated_at < ?4",
+                   AND status IN ('complete', 'aborted') AND updated_at < ?4
+                   AND NOT (status = 'complete' AND EXISTS (
+                       SELECT 1 FROM bulk_manifests m
+                       WHERE m.tenant_id = bulk_submissions.tenant_id
+                         AND m.submitter = bulk_submissions.submitter
+                         AND m.submission_id = bulk_submissions.submission_id
+                         AND m.status IN ('pending', 'processing')))",
                 params![tenant_id, id.submitter, id.submission_id, cutoff],
                 |_| Ok(()),
             )

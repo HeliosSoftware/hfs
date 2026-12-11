@@ -1133,11 +1133,24 @@ mod tests {
             pg_sliced.sql
         );
 
+        // A Library's SQL may not call `regexp_like` on SQLite (#3397), so the
+        // SQLite case keeps the same CTE shape with `LIKE`.
+        let mut sqlite_query = base_query(false, false, None);
+        sqlite_query.sql = sql
+            .replace(
+                "regexp_like(o.ordered_at, '^20[0-9]{2}')",
+                "o.ordered_at LIKE '20%'",
+            )
+            .replace(
+                "regexp_like(s.discharged_at, '^20[0-9]{2}')",
+                "s.discharged_at LIKE '20%'",
+            );
+        assert!(!sqlite_query.sql.contains("regexp_like"));
         let sqlite_full = compose(
             SqlDialect::Sqlite,
             FhirVersion::default_enabled(),
             "t",
-            &base_query(false, false, None),
+            &sqlite_query,
             |_| async { Ok(Vec::new()) },
         )
         .await

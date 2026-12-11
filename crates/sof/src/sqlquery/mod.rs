@@ -30,8 +30,9 @@ pub mod terminology;
 
 pub use bind::{BINDABLE_PARAMETER_TYPES, BoundParam, SqlValue, bind_supplied_params};
 pub use engine::{
-    ColumnFhirType, InMemorySqlEngine, MAX_SQL_VALUE_BYTES, QueryResult, TableSchema,
-    read_query_result,
+    CALLER_SQL_LIMITS, ColumnFhirType, InMemorySqlEngine, MAX_SQL_COMPOUND_SELECT_TERMS,
+    MAX_SQL_LIKE_PATTERN_BYTES, MAX_SQL_STATEMENT_BYTES, MAX_SQL_VALUE_BYTES, QueryResult,
+    SavedSqlLimits, TableSchema, read_query_result,
 };
 pub use library::{
     DependsOnView, LibraryParameter, SqlQueryLibrary, parse_sqlquery_library,
@@ -40,6 +41,7 @@ pub use library::{
 pub use native::{
     NativeDialect, NativeSql, NativeSqlOptions, RESERVED_RELATION_PREFIX,
     is_single_unjoined_table_query, prepare_native_sql, prepare_native_sql_with_options,
+    sqlite_function_allowed,
 };
 pub use output::format_fhir_parameters;
 pub use params::{SqlQueryRunParams, extract_sqlquery_params_from_json};

@@ -98,8 +98,12 @@ What `resolve()` can dereference:
 
 - **Bundle-level references** — `Type/id` (e.g. `Patient/pat-1`) matched against
   any resource in the input bundle, regardless of its type.
-- **Absolute URLs** — the trailing `Type/id` of a URL such as
-  `http://example.org/fhir/Patient/pat-1`.
+- **Absolute references** — a URL or URN (such as
+  `https://example.org/fhir/Patient/pat-1` or `urn:uuid:…`) that equals the
+  `fullUrl` of a bundle entry resolves to that entry. When HFS runs a view over
+  its own storage, a URL under the server's base URL (`<base>/Patient/pat-1`,
+  with the tenant segment when the tenant is in the URL) resolves as
+  `Patient/pat-1`.
 - **Contained resources** — `#fragment` (and bare-id) references resolved against
   the `contained` array of the resource being processed.
 
@@ -112,6 +116,16 @@ Behavior and limits:
   URL, or a canonical URL such as `http://loinc.org/vs/abc`) does not resolve:
   `resolve()` returns empty. Its last path segment is not matched against
   resource ids.
+- An absolute reference that matches no entry's `fullUrl` and is not under the
+  server's own base URL names a resource on another server: `resolve()`
+  returns only the data-free typed stub, never a resource of the input with the
+  same `Type/id`
+  ([#3214](https://github.com/HeliosSoftware/hfs/issues/3214)). `sof-cli`,
+  `sof-server`, `pysof` and inline `resource` runs on HFS have no base URL, so
+  for them only `fullUrl` matches apply. Views that relied on
+  `http://other.example/fhir/Patient/1` resolving to a local `Patient/1` now
+  see null columns; use relative references, entry `fullUrl`s, or remote
+  resolution below.
 - In **streaming NDJSON mode** (`sof-cli` on large `.ndjson` inputs), the scope
   is limited to the current chunk; a reference that points at a resource in a
   different chunk will not resolve. Use a single Bundle for full cross-resource
@@ -123,7 +137,8 @@ By default `resolve()` only searches resources present in the input. You can
 optionally let it fetch references that point at **explicitly trusted** FHIR
 servers, so a reference like `https://fhir.example.org/r4/Patient/pat-1` is
 retrieved over the network and folded into the resolution pool before rows are
-generated.
+generated. A fetched resource is matched by the URL it was fetched from, so a
+resource in the input with the same `Type/id` does not stand in for it.
 
 This is **off by default** and gated by a strict allowlist. Enable it with the
 `SOF_RESOLVE_*` environment variables (or the `sof-cli` flags):
@@ -161,12 +176,15 @@ Security model (default-deny):
 - Hostnames are resolved and validated before connecting, and the HTTP client is
   pinned to the validated addresses (this defeats DNS rebinding). By default a name
   that resolves to a private, loopback, link-local, or otherwise non-public address
-  is **blocked**. An IPv6 address that carries an IPv4 address (IPv4-mapped,
-  IPv4-compatible, NAT64, 6to4, Teredo) is judged by that IPv4 address.
+  is **blocked**. Non-public includes the IPv6 documentation, benchmarking,
+  discard-only, ORCHID / DRIP identifier and SRv6 SID ranges. An IPv6 address
+  that carries an IPv4 address (IPv4-mapped, IPv4-compatible, IPv4-translated,
+  NAT64, 6to4, Teredo, ISATAP) is judged by that IPv4 address.
 - **Internal servers and load balancers** (e.g. Traefik) addressed by hostname are
   supported via `SOF_RESOLVE_ALLOW_PRIVATE_ADDRESSES=true` /
   `--resolve-allow-private-addresses`, which permits allowlisted hosts to resolve
-  to RFC1918 / IPv6-ULA addresses. Even then, **loopback and link-local (including
+  to RFC1918 / IPv6-ULA addresses (and the deprecated IPv6 site-local
+  `fec0::/10`). Even then, **loopback and link-local (including
   the `169.254.169.254` cloud-metadata endpoint) remain blocked**. Allowlisting a
   literal IP (e.g. `https://10.0.0.5/r4`) is also accepted as an explicit operator
   decision.
@@ -355,12 +373,13 @@ curl -X POST http://localhost:8080/\$sql-run \
 |----------|---------|-------------|
 | `SOF_SERVER_PORT` | `8080` | Server port |
 | `SOF_SERVER_HOST` | `127.0.0.1` | Host to bind |
+| `SOF_SERVER_API_TOKEN` | (none) | Shared bearer token. When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>` and answers 401 without it. Unset or empty, every route is open. |
 | `SOF_LOG_LEVEL` | `info` | Log level |
 | `SOF_MAX_BODY_SIZE` | `10485760` | Max request body (bytes; applies to the decompressed body for compressed requests) |
 | `SOF_REQUEST_TIMEOUT` | `30` | Request timeout (seconds) |
 | `SOF_ENABLE_CORS` | `true` | Enable CORS |
 | `SOF_CORS_ORIGINS` | `*` | Allowed CORS origins |
-| `SOF_SERVER_SOURCE_PREFIXES` | (none) | URL prefixes a `$sql-run` `source` may name, comma-separated (for example `file:///srv/fhir/,s3://my-bucket/exports/`). Unset, `source` is refused with 501. A source must match a prefix's scheme, user info, host and port, with a path at or below it; a `file:` source must be a regular file whose real path (symlinks resolved) is under the prefix; HTTP redirects are not followed. The server does not authenticate callers, so list only what every caller may read. |
+| `SOF_SERVER_SOURCE_PREFIXES` | (none) | URL prefixes a `$sql-run` `source` may name, comma-separated (for example `file:///srv/fhir/,s3://my-bucket/exports/`). Unset, `source` is refused with 501. A source must match a prefix's scheme, user info, host and port, with a path at or below it; a `file:` source must be a regular file whose real path (symlinks resolved) is under the prefix; HTTP redirects are not followed. Unless `SOF_SERVER_API_TOKEN` is set the server does not authenticate callers, so list only what every caller may read. |
 | `SOF_SERVER_SOURCE_MAX_BYTES` | `104857600` | Largest `source` loaded, in bytes; a larger one is refused with 400. `0` is no limit. |
 
 ---
@@ -654,13 +673,13 @@ The HFS server's `$sql-run` and `$sql-export` operations accept a SQL Query or S
 
 The SQL is written in the database's own dialect, and the `content` attachment is chosen for it. A PostgreSQL server reads the `application/sql;dialect=postgresql` attachment, or a bare `application/sql` one; a Library that offers its SQL only under another dialect (for example only `application/sql;dialect=sqlite`) is refused with a `422` that names the attachment to add. A SQLite server reads `application/sql;dialect=sqlite`, then a bare `application/sql`, then any other. A Library meant to run on both carries one attachment per dialect, or portable SQL in a bare one. Inside the query, a column has the type its ViewDefinition declares: `boolean` (PostgreSQL `boolean`, SQLite `1`/`0`), `integer` and `integer64` (`bigint`), `decimal` (`numeric`; `REAL` on SQLite); every other column, dates and times included, is text, because a FHIR date may be partial. A column without a declared `type` is text. On PostgreSQL a label or column name with upper-case letters must be double-quoted to keep its case (`"birthDate"`), as for any PostgreSQL identifier; a label is also defined in lower case, so `Obs` and `obs` both find a label `Obs`. Rows have no order unless the query has an `ORDER BY`.
 
-Because the Library's SQL runs beside the stored resources, it is checked before it runs, and the statement that runs is rebuilt from the parsed query, not the text received. It must be one `SELECT` (a `WITH` is fine). It can read only its `depends-on` labels and its own CTEs, by unqualified name: a stored table, a schema-qualified name or a catalog is a `400`. `SELECT ... INTO`, `TABLE name`, a locking clause and placeholders other than a declared `:name` are refused. On PostgreSQL a function must be on the server's list of value, aggregate, window, date, string and JSON functions; functions that read files, run SQL held in a string, change settings, take locks or sleep are not on it, and a call to one is a `400` naming the function. The statement runs in a `READ ONLY` transaction under `HFS_SOF_SQLQUERY_TIMEOUT_SECS` on PostgreSQL, and under a read-only authorizer on SQLite. A result column of a PostgreSQL type the server cannot return (an array, a range, a composite) is a `400` asking for a cast, for example to `text` or with `to_jsonb()`. An error the database raises about the SQL (a syntax error, an unknown column, a failed cast) is a `422` carrying the database's message. A label may not be named after a stored table (`resources`, `search_index`).
+Because the Library's SQL runs beside the stored resources, it is checked before it runs, and the statement that runs is rebuilt from the parsed query, not the text received. It must be one `SELECT` (a `WITH` is fine). It can read only its `depends-on` labels and its own CTEs, by unqualified name: a stored table, a schema-qualified name or a catalog is a `400`. `SELECT ... INTO`, `TABLE name`, a locking clause and placeholders other than a declared `:name` are refused. A function must be on the server's list for the database: value, aggregate, window, date, string, math and JSON functions. On PostgreSQL, functions that read files, run SQL held in a string, change settings, take locks or sleep are not on it. On SQLite, neither are `load_extension`, the functions that name the SQLite build (`sqlite_version()`, `sqlite_source_id()`, `sqlite_compileoption_*`) or report on the connection (`changes()`, `total_changes()`, `last_insert_rowid()`), nor the helper functions of the full-text and R-tree modules; `json_each` and `json_tree` (and their `jsonb_` forms) are the only table-valued functions. A call to a function that is not on the list is a `400` naming it. The statement runs in a `READ ONLY` transaction under `HFS_SOF_SQLQUERY_TIMEOUT_SECS` on PostgreSQL, and under a read-only authorizer on SQLite. A result column of a PostgreSQL type the server cannot return (an array, a range, a composite) is a `400` asking for a cast, for example to `text` or with `to_jsonb()`. An error the database raises about the SQL (a syntax error, an unknown column, a failed cast) is a `422` carrying the database's message. A label may not be named after a stored table (`resources`, `search_index`).
 
 **Upgrading from 0.2.12 on PostgreSQL.** HFS 0.2.12 installed stored ViewDefinition objects on PostgreSQL at startup. HFS versions after 0.2.12 remove them at startup without touching `resources`, `ViewDefinition`, or `Library` rows: the four `hfs_sof_views_*` triggers on `resources`, the `hfs_sof_views_maintain()` and `hfs_sof_views_truncated()` functions, the `hfs_sof_views` schema (with its generated tables), and the `sof_stored_view_pending`, `sof_stored_view_stale`, and `sof_stored_views` catalog tables. If `resources` is locked (for example during a long `pg_dump`) or a 0.2.12 node is installing at the same time, startup still succeeds and the newer node waits for or retries the removal in the background with exponential backoff. Because a 0.2.12 node installs these objects when it starts (or while still retrying its first install), whereas an already-running 0.2.12 node whose objects are removed falls back to compiling views live, finish the rollout so no 0.2.12 node is starting for the cleanup to stay final (restarting 0.2.12 with `HFS_SOF_MATERIALIZED_VIEWS=false` also attempts a one-shot best-effort removal, logging a warning on failure); if a 0.2.12 node starts afterwards, the next start of a newer node removes the objects again. Leftover `HFS_SOF_MATERIALIZED_VIEWS*` variables now trigger the "set but no Helios component reads it" warning at startup and can be removed.
 
-**MongoDB and S3: in an embedded engine.** These backends have no SQL engine, so the ViewDefinitions are read from storage (an aggregation pipeline on MongoDB, an in-process scan on S3) and the Library's SQL, in the SQLite dialect, runs in an embedded SQLite database created for the request. Each `depends-on` ViewDefinition or nested SQL View is materialized into it in full, and the query's `WHERE` is applied afterwards. Only the columns that the SQL names anywhere are read from storage; a query that selects `*` (or `t.*`) or uses `NATURAL JOIN` reads every column of every dependency. The simplest filters are pushed into the dependency: when the query is one plain `SELECT` over a single `depends-on` ViewDefinition (no join, subquery, CTE or set operation, no SQL View in the graph), each top-level `AND` conjunct of the form `column = literal`, `column <> literal`, `column IS NULL` or `column IS NOT NULL` becomes a `where` of the view, provided the column is declared at the top level of the view with a plain navigation `path`, no `collection`, and a declared `type` matching the literal (date, time and binary columns are never filtered this way). Each dependency is subject to `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` (default 1,000,000); one that produces more rows fails the request with a `422` that names it. To stay under the cap, add a `where` to the ViewDefinition, or raise the cap at the cost of memory.
+**MongoDB and S3: in an embedded engine.** These backends have no SQL engine, so the ViewDefinitions are read from storage (an aggregation pipeline on MongoDB, an in-process scan on S3) and the Library's SQL, in the SQLite dialect, runs in an embedded SQLite database created for the request. The SQLite function list above applies there too. Each `depends-on` ViewDefinition or nested SQL View is materialized into it in full, and the query's `WHERE` is applied afterwards. Only the columns that the SQL names anywhere are read from storage; a query that selects `*` (or `t.*`) or uses `NATURAL JOIN` reads every column of every dependency. The simplest filters are pushed into the dependency: when the query is one plain `SELECT` over a single `depends-on` ViewDefinition (no join, subquery, CTE or set operation, no SQL View in the graph), each top-level `AND` conjunct of the form `column = literal`, `column <> literal`, `column IS NULL` or `column IS NOT NULL` becomes a `where` of the view, provided the column is declared at the top level of the view with a plain navigation `path`, no `collection`, and a declared `type` matching the literal (date, time and binary columns are never filtered this way). Each dependency is subject to `HFS_SOF_SQLQUERY_MAX_SOURCE_ROWS_PER_VD` (default 1,000,000); one that produces more rows fails the request with a `422` that names it. To stay under the cap, add a `where` to the ViewDefinition, or raise the cap at the cost of memory.
 
-A Library may declare at most 4 × `HFS_SOF_SQLQUERY_MAX_VDS` `depends-on` entries (64 by default) and a request at most 256 `context` entries; exceeding either is a `400` before that Library's own dependencies are fetched. `$sql-export` also accepts at most 64 `subject` entries, both operations accept at most 1000 `patient` plus `group` values, and a tenant may have at most `HFS_EXPORT_MAX_JOBS_PER_TENANT` (default 8) export jobs queued or running, with a `429` and `Retry-After` beyond that. Of those, a tenant runs at most `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT` at once (by default one less than `HFS_EXPORT_MAX_CONCURRENCY`), and the ViewDefinition subjects of one job have `HFS_EXPORT_VIEW_TIMEOUT_SECS` (default 3600, `0` for no limit) between them before the job fails with a `504` `timeout`. With authentication off the tenant is whatever the caller names, so requests without an authenticated principal also share `HFS_EXPORT_MAX_JOBS_ANONYMOUS` (default 32) export jobs queued or running across all tenants, refused the same way.
+A Library may declare at most 4 × `HFS_SOF_SQLQUERY_MAX_VDS` `depends-on` entries (64 by default) and a request at most 256 `context` entries; exceeding either is a `400` before that Library's own dependencies are fetched. `$sql-export` also accepts at most 64 `subject` entries, both operations accept at most 1000 `patient` plus `group` values, and a tenant may have at most `HFS_EXPORT_MAX_JOBS_PER_TENANT` (default 8) export jobs queued or running, with a `429` and `Retry-After` beyond that. Of those, a tenant runs at most `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT` at once (by default one less than `HFS_EXPORT_MAX_CONCURRENCY`), and the ViewDefinition subjects of one job have `HFS_EXPORT_VIEW_TIMEOUT_SECS` (default 3600, `0` for no limit) between them before the job fails with a `504` `timeout`. With authentication off the tenant is whatever the caller names, so requests without an authenticated principal also share `HFS_EXPORT_MAX_JOBS_ANONYMOUS` (default 32) export jobs queued or running across all tenants, refused the same way. When `HFS_TENANT_REQUIRE_PROVISIONED` is also `false`, startup logs a warning that this shared budget is the only bound on such callers.
 
 A `unionAll` ViewDefinition can be a dependency of either Library type. Its dependency table has one column per distinct name, retaining the first declaration's position and type; every branch contributes its rows, including duplicates. The SQL emitters still require the branches to declare the same columns in the same order.
 
@@ -671,6 +690,8 @@ With authentication enabled, a token needs an unrestricted search grant (for exa
 Stored-data runners on SQLite, PostgreSQL and S3 use `HFS_DEFAULT_FHIR_VERSION` for FHIR metadata. A server configured for R5 therefore uses R5 cardinality and compartment rules; correcting an earlier R4 default can change stored-data results on such a server.
 
 When SQLite or PostgreSQL cannot lower a computed iteration source, a direct ViewDefinition `$sql-run` returns `422`, including a NUL string literal inside a nested `extension()` or `where()` focus. It no longer substitutes an empty source. A non-path `forEach` source remains unsupported. A compilation failure inside a SQL Query or SQL View dependency is a `422` naming the view on SQLite and PostgreSQL; on MongoDB and S3 it currently surfaces as `500`, tracked in [#1864](https://github.com/HeliosSoftware/hfs/issues/1864).
+
+Where the SQL runs in SQLite (the primary database of a SQLite server, the embedded engine on MongoDB and S3), one statement is also bounded by fixed limits of the SQLite connection, set for that statement only: a string, BLOB or row of at most 128 MiB, a statement of at most 8 MiB, a `LIKE` or `GLOB` pattern of at most 1,024 bytes, and at most 128 `SELECT`s in one `UNION`, `INTERSECT` or `EXCEPT` chain. On a SQLite server the statement is the Library's SQL together with the SQL compiled for every ViewDefinition and SQL View it reaches, so the 8 MiB cover them all. A statement past a limit is a `422` carrying SQLite's message (`string or blob too big`, `statement too long`, `LIKE or GLOB pattern too complex`, `too many terms in compound SELECT`). They are not configurable and do not apply on PostgreSQL.
 
 These limits apply to SQL Query and SQL View subjects of `$sql-run` and `$sql-export`:
 

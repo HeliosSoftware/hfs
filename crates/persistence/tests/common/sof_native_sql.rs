@@ -209,6 +209,7 @@ pub async fn run_suite<S: ResourceStorage>(storage: &S, runner: Arc<dyn SofRunne
     the_result_is_capped_not_refused(&runner, &main).await;
     stored_tables_and_unsafe_sql_are_refused(&runner, &main, dialect).await;
     a_statement_past_its_time_limit_is_stopped(&runner, &main).await;
+    a_view_with_repeat_is_a_relation(storage, &runner, &main).await;
     // Whatever the statements above left on a pooled connection, the next
     // query runs normally.
     let result = run(
@@ -599,6 +600,13 @@ async fn stored_tables_and_unsafe_sql_are_refused(
             "SELECT * FROM sqlite_master",
             "SELECT * FROM pragma_table_info('resources')",
             "SELECT load_extension('x')",
+            "SELECT sqlite_version()",
+            "SELECT sqlite_source_id()",
+            "SELECT sqlite_compileoption_get(0)",
+            "SELECT changes()",
+            "SELECT fhir_last_segment(id) FROM p",
+            "SELECT sof_repeat_guard('x', id, id, 0) FROM p",
+            "SELECT id FROM p ORDER BY sqlite_version()",
         ],
     };
     for sql in by_dialect {
@@ -712,4 +720,49 @@ async fn per_relation_slices_and_canonical_peek_order(
     let val_res = run(runner, main, val_q).await;
     assert_eq!(val_res.columns, vec!["id", "gender"]);
     assert!(val_res.rows.is_empty());
+}
+
+/// A `depends-on` ViewDefinition with a `repeat` is read like any other: on
+/// SQLite its compiled SQL calls the server's `sof_repeat_guard` function,
+/// which the statement's authorizer must let through although the Library's
+/// own SQL may not call it.
+async fn a_view_with_repeat_is_a_relation<S: ResourceStorage>(
+    storage: &S,
+    runner: &Arc<dyn SofRunner>,
+    main: &TenantContext,
+) {
+    storage
+        .create(
+            main,
+            "QuestionnaireResponse",
+            json!({"resourceType": "QuestionnaireResponse", "id": "qr1", "status": "completed",
+                   "item": [{"linkId": "a", "item": [{"linkId": "a.1",
+                             "item": [{"linkId": "a.1.1"}]}]},
+                            {"linkId": "b"}]}),
+            FhirVersion::R4,
+        )
+        .await
+        .expect("seed QuestionnaireResponse");
+    let items = json!({
+        "resourceType": "ViewDefinition", "name": "qr_items",
+        "resource": "QuestionnaireResponse", "status": "active",
+        "select": [{
+            "column": [{"name": "id", "path": "id", "type": "id"}],
+            "select": [{"repeat": ["item"],
+                        "column": [{"name": "link_id", "path": "linkId", "type": "string"}]}]
+        }]
+    });
+    let result = run(
+        runner,
+        main,
+        query(
+            vec![view("__sof_node_0", &["items"], items)],
+            "SELECT count(*) AS n, min(link_id) AS first, max(link_id) AS last FROM items",
+        ),
+    )
+    .await;
+    assert_eq!(
+        objects(&result),
+        vec![json!({"n": 4, "first": "a", "last": "b"})]
+    );
 }

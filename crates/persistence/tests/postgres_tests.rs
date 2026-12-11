@@ -1854,6 +1854,23 @@ mod postgres_integration {
                 .await
                 .unwrap();
             if i % 2 == 0 {
+                // The worker finished the manifest: an unfinished one would
+                // make the complete submission live work.
+                backend
+                    .get_client()
+                    .await
+                    .unwrap()
+                    .execute(
+                        "UPDATE bulk_manifests SET status = 'completed'
+                         WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3",
+                        &[
+                            &tenant.tenant_id().as_str(),
+                            &id.submitter.as_str(),
+                            &id.submission_id.as_str(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
                 backend.complete_submission(&tenant, &id).await.unwrap();
             } else {
                 backend
@@ -1873,6 +1890,21 @@ mod postgres_integration {
             .add_manifest(&tenant, &live, Some("https://provider/live.json"), None)
             .await
             .unwrap();
+        // Also live work: closed to further manifests (`complete`) while the
+        // one it has is still to be ingested.
+        let running = SubmissionId::generate("expired-sweep-running");
+        backend
+            .create_submission(&tenant, &running, None)
+            .await
+            .unwrap();
+        backend
+            .add_manifest(&tenant, &running, Some("https://provider/run.json"), None)
+            .await
+            .unwrap();
+        backend
+            .complete_submission(&tenant, &running)
+            .await
+            .unwrap();
         // Abandoned: in-progress, no manifests.
         let abandoned = SubmissionId::generate("expired-sweep-abandoned");
         backend
@@ -1887,6 +1919,13 @@ mod postgres_integration {
             .await
             .unwrap();
         assert!(!listed.iter().any(|e| e.id == live));
+        assert!(!listed.iter().any(|e| e.id == running));
+        assert!(
+            !backend
+                .purge_submission(&tenant, &running, soon())
+                .await
+                .unwrap()
+        );
         assert!(listed.iter().any(|e| e.id == abandoned
             && e.status == helios_persistence::core::SubmissionStatus::InProgress));
 
@@ -1916,6 +1955,13 @@ mod postgres_integration {
         assert!(
             backend
                 .get_submission_status(&tenant, &live)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            backend
+                .get_submission_status(&tenant, &running)
                 .await
                 .unwrap()
                 .is_some()
@@ -14452,6 +14498,7 @@ mod postgres_integration {
             if_none_exist: Some("identifier=http://example.org/mrn|MRN-TX-COND-1".to_string()),
             full_url: Some(full_url.to_string()),
             criteria: None,
+            update_only: false,
         }
     }
 
@@ -14554,6 +14601,7 @@ mod postgres_integration {
                         if_none_exist: None,
                         full_url: Some("urn:uuid:observation".to_string()),
                         criteria: None,
+                        update_only: false,
                     },
                 ],
                 FhirVersion::default(),
@@ -14599,6 +14647,7 @@ mod postgres_integration {
                         if_none_exist: None,
                         full_url: None,
                         criteria: None,
+                        update_only: false,
                     },
                     if_none_exist_entry("Ambiguous", "urn:uuid:ambiguous"),
                 ],
@@ -34794,6 +34843,14 @@ mod postgres_integration {
     pg_conditional_url_test!(
         postgres_integration_conditional_put_creates_when_nothing_matches,
         conditional_put_creates_when_nothing_matches
+    );
+    pg_conditional_url_test!(
+        postgres_integration_update_only_conditional_put_is_refused_when_nothing_matches,
+        update_only_conditional_put_is_refused_when_nothing_matches
+    );
+    pg_conditional_url_test!(
+        postgres_integration_update_only_put_updates_but_never_creates_or_restores,
+        update_only_put_updates_but_never_creates_or_restores
     );
     pg_conditional_url_test!(
         postgres_integration_conditional_put_with_several_matches_rolls_back,

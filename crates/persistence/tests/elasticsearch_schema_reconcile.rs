@@ -22,10 +22,12 @@ mod elasticsearch_timeout;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use elasticsearch::http::response::Response;
 use elasticsearch::http::transport::Transport;
 use elasticsearch::indices::{
-    IndicesDeleteTemplateParts, IndicesExistsTemplateParts, IndicesGetMappingParts,
-    IndicesGetSettingsParts, IndicesPutMappingParts, IndicesPutSettingsParts,
+    IndicesCreateParts, IndicesDeleteTemplateParts, IndicesExistsTemplateParts,
+    IndicesGetMappingParts, IndicesGetSettingsParts, IndicesPutMappingParts,
+    IndicesPutSettingsParts,
 };
 use elasticsearch::{Elasticsearch, IndexParts, SearchParts};
 use helios_fhir::FhirVersion;
@@ -141,6 +143,67 @@ async fn raw_client() -> Elasticsearch {
     Elasticsearch::new(Transport::single_node(es_url().await).expect("transport"))
 }
 
+/// How long Elasticsearch itself waits on a request of this file that changes
+/// the cluster state (index create, `PUT _mapping`, `PUT _settings`, template
+/// delete): both for the master to take the task (`master_timeout`) and for
+/// the change to be acknowledged (`timeout`). Both default to 30 s, and a
+/// longer HTTP client timeout does not change them, so on a slow node these
+/// requests came back non-2xx well inside `SHARED_NODE_REQUEST_TIMEOUT_MS`
+/// (#3260). Same budget as that constant.
+const CLUSTER_STATE_TIMEOUT: &str = "120s";
+
+/// Panics with the HTTP status and the response body unless `response` is a
+/// 2xx. `what` names the request.
+async fn assert_success(response: Response, what: &str) {
+    let status = response.status_code();
+    if !status.is_success() {
+        let body = response
+            .text()
+            .await
+            .unwrap_or_else(|e| format!("<unreadable body: {e}>"));
+        panic!("{what} failed: HTTP {status}: {body}");
+    }
+}
+
+/// The JSON body of a 2xx `response`; panics with the HTTP status and the body
+/// otherwise. `what` names the request.
+async fn json_of(response: Response, what: &str) -> Value {
+    let status = response.status_code();
+    let body = response
+        .text()
+        .await
+        .unwrap_or_else(|e| format!("<unreadable body: {e}>"));
+    assert!(status.is_success(), "{what} failed: HTTP {status}: {body}");
+    serde_json::from_str(&body).unwrap_or_else(|e| {
+        panic!("{what}: HTTP {status} with a body that is not JSON ({e}): {body}")
+    })
+}
+
+/// Creates `index` with `mappings` and the settings HFS gives an index, the
+/// way an older build would have: straight on the cluster, not through the
+/// backend.
+async fn create_index_with_mapping(index: &str, mappings: &Value) {
+    let response = raw_client()
+        .await
+        .indices()
+        .create(IndicesCreateParts::Index(index))
+        .master_timeout(CLUSTER_STATE_TIMEOUT)
+        .timeout(CLUSTER_STATE_TIMEOUT)
+        .body(json!({
+            "settings": {
+                "number_of_replicas": 0,
+                "analysis": { "normalizer": { "lowercase_normalizer": {
+                    "type": "custom", "filter": ["lowercase"]
+                } } }
+            },
+            "mappings": mappings
+        }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("create {index}: {e}"));
+    assert_success(response, &format!("create {index}")).await;
+}
+
 fn tenant() -> TenantContext {
     TenantContext::new(TenantId::new("reconcile"), TenantPermissions::full_access())
 }
@@ -187,16 +250,14 @@ async fn found_ids(backend: &ElasticsearchBackend, query: &SearchQuery) -> Vec<S
 
 /// The mapping of `index`.
 async fn mapping_of(index: &str) -> Value {
-    let body: Value = raw_client()
+    let response = raw_client()
         .await
         .indices()
         .get_mapping(IndicesGetMappingParts::Index(&[index]))
         .send()
         .await
-        .expect("get mapping")
-        .json()
-        .await
-        .expect("mapping json");
+        .expect("get mapping");
+    let body = json_of(response, &format!("get mapping of {index}")).await;
     body[index]["mappings"].clone()
 }
 
@@ -220,6 +281,8 @@ async fn downgrade_to_pre_1335_mapping(index: &str, meta: Value) {
         .await
         .indices()
         .put_mapping(IndicesPutMappingParts::Index(&[index]))
+        .master_timeout(CLUSTER_STATE_TIMEOUT)
+        .timeout(CLUSTER_STATE_TIMEOUT)
         .body(json!({
             "_meta": meta.clone(),
             "properties": { "search_params": { "properties": {
@@ -230,7 +293,7 @@ async fn downgrade_to_pre_1335_mapping(index: &str, meta: Value) {
         .send()
         .await
         .expect("put old mapping");
-    assert!(response.status_code().is_success(), "downgrade failed");
+    assert_success(response, &format!("downgrade of {index}")).await;
 
     let mapping = mapping_of(index).await;
     let (date, composite_date) = date_fields(&mapping);
@@ -261,15 +324,13 @@ fn assert_reconciled(mapping: &Value) {
 /// Returns the HTTP status and body.
 async fn index_document_with_malformed_dates(index: &str, id: &str) -> (u16, String) {
     let client = raw_client().await;
-    let hits: Value = client
+    let response = client
         .search(SearchParts::Index(&[index]))
         .body(json!({ "query": { "term": { "resource_id": "seed" } } }))
         .send()
         .await
-        .expect("find seed")
-        .json()
-        .await
-        .expect("seed json");
+        .expect("find seed");
+    let hits = json_of(response, &format!("seed search in {index}")).await;
     let mut doc = hits["hits"]["hits"][0]["_source"].clone();
     assert!(doc.is_object(), "seed document not found: {hits}");
 
@@ -353,23 +414,7 @@ async fn startup_adds_the_date_range_end_to_a_version_1_index() {
     let index = backend_on(&prefix)
         .await
         .index_name("reconcile", "Encounter");
-    let response = raw_client()
-        .await
-        .indices()
-        .create(elasticsearch::indices::IndicesCreateParts::Index(&index))
-        .body(json!({
-            "settings": {
-                "number_of_replicas": 0,
-                "analysis": { "normalizer": { "lowercase_normalizer": {
-                    "type": "custom", "filter": ["lowercase"]
-                } } }
-            },
-            "mappings": mapping
-        }))
-        .send()
-        .await
-        .expect("create a version-1 index");
-    assert!(response.status_code().is_success(), "create failed");
+    create_index_with_mapping(&index, &mapping).await;
 
     let backend = started_backend_on(&prefix).await;
     assert_reconciled(&mapping_of(&index).await);
@@ -419,23 +464,7 @@ async fn a_descending_date_sort_works_on_an_index_not_yet_reconciled() {
     // Not initialized: models an index the startup pass did not reconcile.
     let backend = backend_on(&prefix).await;
     let index = backend.index_name("reconcile", "Encounter");
-    let response = raw_client()
-        .await
-        .indices()
-        .create(elasticsearch::indices::IndicesCreateParts::Index(&index))
-        .body(json!({
-            "settings": {
-                "number_of_replicas": 0,
-                "analysis": { "normalizer": { "lowercase_normalizer": {
-                    "type": "custom", "filter": ["lowercase"]
-                } } }
-            },
-            "mappings": mapping
-        }))
-        .send()
-        .await
-        .expect("create a version-1 index");
-    assert!(response.status_code().is_success(), "create failed");
+    create_index_with_mapping(&index, &mapping).await;
     assert_eq!(mapping_version_meta(&index).await, Some(1));
 
     for direction in [
@@ -539,16 +568,14 @@ async fn quantity_sort_interleaves_legacy_documents_without_a_rewrite() {
         );
     }
     mapping["_meta"] = json!({ SCHEMA_VERSION_META_KEY: 3 });
-    let hits: Value = raw_client()
+    let response = raw_client()
         .await
         .search(SearchParts::Index(&[&template_index]))
         .body(json!({ "query": { "term": { "resource_id": "seed" } } }))
         .send()
         .await
-        .expect("find seed")
-        .json()
-        .await
-        .expect("seed json");
+        .expect("find seed");
+    let hits = json_of(response, &format!("seed search in {template_index}")).await;
     let seed = hits["hits"]["hits"][0]["_source"].clone();
     assert!(seed.is_object(), "{hits}");
 
@@ -556,23 +583,8 @@ async fn quantity_sort_interleaves_legacy_documents_without_a_rewrite() {
     // Not initialized: the index is never reconciled until a write.
     let backend = backend_on(&prefix).await;
     let index = backend.index_name("reconcile", "Condition");
+    create_index_with_mapping(&index, &mapping).await;
     let client = raw_client().await;
-    let response = client
-        .indices()
-        .create(elasticsearch::indices::IndicesCreateParts::Index(&index))
-        .body(json!({
-            "settings": {
-                "number_of_replicas": 0,
-                "analysis": { "normalizer": { "lowercase_normalizer": {
-                    "type": "custom", "filter": ["lowercase"]
-                } } }
-            },
-            "mappings": mapping
-        }))
-        .send()
-        .await
-        .expect("create a version-3 index");
-    assert!(response.status_code().is_success(), "create failed");
 
     // Legacy documents: one quantity entry, no `high`, `canonical_high` or
     // `sort_name`, as a version-3 build wrote them.
@@ -603,7 +615,7 @@ async fn quantity_sort_interleaves_legacy_documents_without_a_rewrite() {
             .send()
             .await
             .expect("index legacy document");
-        assert!(response.status_code().is_success(), "{id}");
+        assert_success(response, &format!("index legacy document {id}")).await;
     }
     assert_eq!(mapping_version_meta(&index).await, Some(3));
 
@@ -694,19 +706,18 @@ async fn mapping_version_meta(index: &str) -> Option<u64> {
 /// The per-index mapping version Elasticsearch keeps in the cluster state; it
 /// goes up by one for every mapping update that changed something.
 async fn mapping_version(index: &str) -> u64 {
-    let body: Value = raw_client()
+    let response = raw_client()
         .await
         .cluster()
         .state(elasticsearch::cluster::ClusterStateParts::MetricIndex(
             &["metadata"],
             &[index],
         ))
+        .master_timeout(CLUSTER_STATE_TIMEOUT)
         .send()
         .await
-        .expect("cluster state")
-        .json()
-        .await
-        .expect("cluster state json");
+        .expect("cluster state");
+    let body = json_of(response, &format!("cluster state of {index}")).await;
     body["metadata"]["indices"][index]["mapping_version"]
         .as_u64()
         .unwrap_or_else(|| panic!("no mapping_version for {index}: {body}"))
@@ -835,7 +846,7 @@ impl WarningLog {
 /// cluster default.
 async fn nested_objects_limit(index: &str) -> u64 {
     const SETTING: &str = "index.mapping.nested_objects.limit";
-    let body: Value = raw_client()
+    let response = raw_client()
         .await
         .indices()
         .get_settings(IndicesGetSettingsParts::IndexName(&[index], &[SETTING]))
@@ -843,10 +854,8 @@ async fn nested_objects_limit(index: &str) -> u64 {
         .flat_settings(true)
         .send()
         .await
-        .expect("get settings")
-        .json()
-        .await
-        .expect("settings json");
+        .expect("get settings");
+    let body = json_of(response, &format!("get settings of {index}")).await;
     body[index]["settings"][SETTING]
         .as_str()
         .or_else(|| body[index]["defaults"][SETTING].as_str())
@@ -871,19 +880,32 @@ async fn a_refused_template_does_not_skip_the_rest_of_the_startup() {
     let lowered = client
         .indices()
         .put_settings(IndicesPutSettingsParts::Index(&[&index]))
+        .master_timeout(CLUSTER_STATE_TIMEOUT)
+        .timeout(CLUSTER_STATE_TIMEOUT)
         .body(json!({ "index.mapping.nested_objects.limit": 10_000 }))
         .send()
         .await
         .expect("lower the nested-object limit");
-    assert!(lowered.status_code().is_success(), "lowering failed");
+    assert_success(
+        lowered,
+        &format!("lowering the nested-object limit of {index}"),
+    )
+    .await;
     // The template the first start wrote: the next start must write its own.
+    // A 404 is fine: a first start whose template request failed (it only
+    // warns, and does on a slow node) left none to delete.
     let template = format!("{prefix}_template");
-    client
+    let deleted = client
         .indices()
         .delete_template(IndicesDeleteTemplateParts::Name(&template))
+        // No `timeout` here: Elasticsearch 7.17 refuses it on this request.
+        .master_timeout(CLUSTER_STATE_TIMEOUT)
         .send()
         .await
         .expect("delete template");
+    if deleted.status_code().as_u16() != 404 {
+        assert_success(deleted, &format!("delete of template {template}")).await;
+    }
 
     let config = ElasticsearchConfig {
         nodes: vec![es_url().await.to_string()],
@@ -966,7 +988,7 @@ async fn upgrading_an_old_index_with_documents_warns_that_reindex_is_needed() {
         .send()
         .await
         .expect("delete");
-    assert!(deleted.status_code().is_success(), "delete failed");
+    assert_success(deleted, &format!("delete of Patient_gone in {empty_index}")).await;
     downgrade_to_pre_1335_mapping(&empty_index, json!({ SCHEMA_VERSION_META_KEY: 1 })).await;
     started_backend_on(&empty_prefix).await;
     assert_reconciled(&mapping_of(&empty_index).await);

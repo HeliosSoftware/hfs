@@ -27,7 +27,7 @@
 //! | Variable | Default | Description |
 //! |----------|---------|-------------|
 //! | `HFS_AUDIT_BACKEND` | `none` | `none`, `file`, `database` |
-//! | `HFS_AUDIT_FILE_PATH` | — | File path for the file sink; on Unix created `0600` (missing directories `0700`), existing ones keep their mode |
+//! | `HFS_AUDIT_FILE_PATH` | — | File path for the file sink; on Unix created `0600` (missing directories `0700`), existing ones keep their mode, with a startup warning for an existing file open to group or others |
 //! | `HFS_AUDIT_DATABASE_URL` | — | Dedicated DB URL (optional) |
 //! | `HFS_AUDIT_SOURCE_OBSERVER` | `Device/hfs` | AuditEvent.source.observer |
 //! | `HFS_AUDIT_EXCLUDE_PATHS` | — | Comma-separated paths to skip |
@@ -79,7 +79,9 @@ pub use config::{AuditBackend, AuditConfig};
 pub use correlation::{AuditCorrelation, BundleAuditEntry};
 pub use error::{AuditError, AuditResult};
 pub use exclusion::ExclusionFilter;
-pub use middleware::{AuditMiddlewareState, AuditResponseContext, AuditTenant};
+pub use middleware::{
+    AuditMiddlewareState, AuditResponseContext, AuditTenant, DenialRecorded, ForbiddenReason,
+};
 pub use sink::AuditSink;
 #[cfg(feature = "cloudwatch")]
 pub use sinks::CloudWatchLogsSink;

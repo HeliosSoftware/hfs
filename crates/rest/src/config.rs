@@ -14,7 +14,7 @@
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body (bytes; applies to the decompressed body for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds) |
 //! | `HFS_ENABLE_CORS` | true | Enable CORS |
-//! | `HFS_CORS_ORIGINS` | * | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
+//! | `HFS_CORS_ORIGINS` | * | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none). A `$export` kick-off and `$get-ws-binding-token` sent by `GET` count as writes |
 //! | `HFS_CORS_METHODS` | GET,POST,PUT,PATCH,DELETE,OPTIONS | Allowed methods |
 //! | `HFS_CORS_HEADERS` | Content-Type,Authorization,Accept,If-Match,If-None-Match,Prefer,Content-Encoding | Allowed headers |
 //! | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
@@ -45,10 +45,11 @@
 //! | `HFS_VALIDATION_CONSTRAINTS` | true | Evaluate FHIRPath invariants |
 //! | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | 10000 | Time one resource's FHIRPath invariants may take; the ones not reached are reported as one error (0 = no limit) |
 //! | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | dom-6 | Comma-separated constraint ids to skip |
-//! | `HFS_VALIDATION_TERMINOLOGY` | embedded | Required-binding checks: embedded (offline FHIR core value sets), remote (`$validate-code` against `HFS_TERMINOLOGY_SERVER`), or off |
+//! | `HFS_VALIDATION_TERMINOLOGY` | embedded | Required-binding checks: embedded (offline FHIR core value sets), remote (`$validate-code` against `HFS_TERMINOLOGY_SERVER`; an answer over 1 MiB, or over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is smaller, fails the check), or off |
 //! | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | 3000 | Per-check terminology timeout |
 //! | `HFS_VALIDATION_TERMINOLOGY_FAIL` | open | Terminology outage posture: open (warn) or closed (error) |
 //! | `HFS_VALIDATION_STORED_PROFILES` | true | Maintain per-tenant profile registries from stored StructureDefinitions |
+//! | `HFS_REFERENCE_POLICY` | off | Referential integrity on write, a comma-separated list: `enforced` (a literal reference must resolve in the request's tenant, 422 otherwise), `local` (a reference to another server is refused); `off` checks nothing |
 //!
 //! # Example
 //!
@@ -333,6 +334,133 @@ impl FromStr for TenantRoutingMode {
     }
 }
 
+/// For which resource types a `PUT` may create (`HFS_UPDATE_CREATE`, #3611).
+///
+/// FHIR lets a server accept `PUT [type]/[id]` for an id that does not exist
+/// and create the resource under it ("update as create"), and lets it refuse
+/// with `405 Method Not Allowed` when it "does not allow client defined ids"
+/// (<https://hl7.org/fhir/R5/http.html#update>). This is the choice, per
+/// resource type. Where a type is not allowed, only the server assigns its
+/// ids: `POST` is the one way to create it through the REST API.
+///
+/// | value | a `PUT` may create |
+/// |---|---|
+/// | `true` (default) | every resource type |
+/// | `false` | no resource type |
+/// | `only:Type,Type` | the listed types |
+/// | `except:Type,Type` | every type but the listed ones |
+///
+/// It governs the update interaction wherever it is reached: `PUT [type]/[id]`,
+/// a conditional `PUT [type]?[criteria]` whose body carries an id, and the
+/// `PUT` entries of a batch or transaction Bundle. It does not govern loads
+/// that are not updates and carry their ids by design (`$bulk-submit`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateCreatePolicy {
+    /// A `PUT` may create a resource of any type.
+    #[default]
+    All,
+    /// A `PUT` never creates.
+    None,
+    /// A `PUT` may create a resource of these types only.
+    Only(std::collections::BTreeSet<String>),
+    /// A `PUT` may create a resource of every type but these.
+    Except(std::collections::BTreeSet<String>),
+}
+
+impl UpdateCreatePolicy {
+    /// Whether a `PUT` may create a resource of `resource_type`.
+    pub fn allows(&self, resource_type: &str) -> bool {
+        match self {
+            UpdateCreatePolicy::All => true,
+            UpdateCreatePolicy::None => false,
+            UpdateCreatePolicy::Only(types) => types.contains(resource_type),
+            UpdateCreatePolicy::Except(types) => !types.contains(resource_type),
+        }
+    }
+
+    /// Parses the type list of an `only:` or `except:` value.
+    ///
+    /// A name that is not a resource type of an enabled FHIR version is an
+    /// error rather than an entry that never matches: resource type names are
+    /// case-sensitive, and `except:patient` silently protecting nothing is the
+    /// opposite of what the operator asked for.
+    fn parse_types(form: &str, list: &str) -> Result<std::collections::BTreeSet<String>, String> {
+        let mut types = std::collections::BTreeSet::new();
+        for name in list
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let known = FhirVersion::enabled_versions().iter().any(|version| {
+                crate::fhir_types::is_valid_resource_type_for_version(name, *version)
+            });
+            if !known {
+                return Err(format!(
+                    "Invalid update-create policy: '{name}' is not a resource type of an \
+                     enabled FHIR version (names are case-sensitive, e.g. 'Patient')"
+                ));
+            }
+            types.insert(name.to_string());
+        }
+        if types.is_empty() {
+            return Err(format!(
+                "Invalid update-create policy: '{form}:' needs at least one resource type, \
+                 e.g. '{form}:Patient,Practitioner'"
+            ));
+        }
+        Ok(types)
+    }
+}
+
+impl fmt::Display for UpdateCreatePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let join = |types: &std::collections::BTreeSet<String>| {
+            types
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        match self {
+            UpdateCreatePolicy::All => write!(f, "true"),
+            UpdateCreatePolicy::None => write!(f, "false"),
+            UpdateCreatePolicy::Only(types) => write!(f, "only:{}", join(types)),
+            UpdateCreatePolicy::Except(types) => write!(f, "except:{}", join(types)),
+        }
+    }
+}
+
+impl FromStr for UpdateCreatePolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let value = s.trim();
+        match value.to_ascii_lowercase().as_str() {
+            "true" | "all" => return Ok(UpdateCreatePolicy::All),
+            "false" | "none" => return Ok(UpdateCreatePolicy::None),
+            _ => {}
+        }
+        // The keyword is case-insensitive like `true`/`false`; the type names
+        // after it are not.
+        let (form, list) = value.split_once(':').ok_or_else(|| {
+            format!(
+                "Invalid update-create policy '{s}'. Valid values: true, false, \
+                 only:<Type,...>, except:<Type,...>"
+            )
+        })?;
+        match form.trim().to_ascii_lowercase().as_str() {
+            "only" => Ok(UpdateCreatePolicy::Only(Self::parse_types("only", list)?)),
+            "except" => Ok(UpdateCreatePolicy::Except(Self::parse_types(
+                "except", list,
+            )?)),
+            _ => Err(format!(
+                "Invalid update-create policy '{s}'. Valid values: true, false, \
+                 only:<Type,...>, except:<Type,...>"
+            )),
+        }
+    }
+}
+
 /// Configuration for multi-tenant behavior.
 #[derive(Debug, Clone)]
 pub struct MultitenancyConfig {
@@ -600,6 +728,76 @@ impl BulkExportConfig {
         } else {
             Err(errors)
         }
+    }
+}
+
+/// What a write's literal references are held to, loaded from
+/// `HFS_REFERENCE_POLICY` (#3609).
+///
+/// The two switches are the `CapabilityStatement.rest.resource.referencePolicy`
+/// codes of the same names, and `/metadata` advertises the ones that are on.
+/// Both are off by default: a reference is then stored as it was sent.
+/// `crate::reference_integrity` holds the check.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReferencePolicyConfig {
+    /// `enforced`: a literal reference to a resource of this server must
+    /// resolve in the request's own tenant, or the write is refused.
+    pub enforced: bool,
+    /// `local`: a literal reference to another server is refused.
+    pub local: bool,
+}
+
+impl ReferencePolicyConfig {
+    /// The policy `HFS_REFERENCE_POLICY` names: a comma-separated list of
+    /// `enforced` and `local`, or `off` (or nothing) for neither. `None` when
+    /// an item is none of those.
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut policy = Self::default();
+        let mut off = false;
+        let mut items = 0;
+        for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            items += 1;
+            match item.to_ascii_lowercase().as_str() {
+                "enforced" => policy.enforced = true,
+                "local" => policy.local = true,
+                "off" => off = true,
+                _ => return None,
+            }
+        }
+        // `off` beside another item says two things at once.
+        (!off || items == 1).then_some(policy)
+    }
+
+    /// Loads the policy from `HFS_REFERENCE_POLICY`. A value that cannot be
+    /// read keeps the default; [`ServerConfig::try_from_env`] reports it.
+    pub fn from_env() -> Self {
+        Self::read_env(&mut EnvSettings::default())
+    }
+
+    fn read_env(env: &mut EnvSettings) -> Self {
+        env.parsed(
+            "HFS_REFERENCE_POLICY",
+            Self::default(),
+            "off, or a comma-separated list of enforced and local",
+            Self::parse,
+        )
+    }
+
+    /// True when no reference is checked.
+    pub fn is_off(&self) -> bool {
+        !self.enforced && !self.local
+    }
+
+    /// The `referencePolicy` codes to advertise.
+    pub fn codes(&self) -> Vec<&'static str> {
+        let mut codes = Vec::new();
+        if self.enforced {
+            codes.push("enforced");
+        }
+        if self.local {
+            codes.push("local");
+        }
+        codes
     }
 }
 
@@ -952,12 +1150,22 @@ pub struct BulkSubmitConfig {
     /// again. Set with `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`.
     pub encrypted_file_fetch_timeout_secs: u64,
     /// Wall-clock budget, in seconds, one run of a manifest may spend on
-    /// input files that could not be opened, added up across its files. An
+    /// input files that could not be fetched, added up across its files: a
+    /// file that could not be opened, and a file whose stream failed after
+    /// it opened, charged from the start of its fetch to the failure. An
     /// encrypted file is downloaded whole as part of opening it, so every
-    /// file that runs out of the budget above is charged here. Once the sum
+    /// file that runs out of the budget above is charged here. Files read to
+    /// their end are never charged. Once the sum
     /// reaches this budget the remaining files are not fetched and the
     /// manifest fails. Set with `HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`.
     pub failed_fetch_budget_secs: u64,
+    /// Most files one manifest may list, `output` and `deleted` together. A
+    /// manifest listing more fails with one error naming this setting,
+    /// before any of its files is fetched. Each file that fails or is
+    /// skipped writes its own error artifact and progress update, so this
+    /// also bounds those per manifest. Set with
+    /// `HFS_BULK_SUBMIT_MAX_MANIFEST_FILES`.
+    pub max_manifest_files: u64,
     /// Ceiling, in decoded bytes, on a Bulk Export manifest the worker
     /// fetches; the manifest is read whole. Set with
     /// `HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES`.
@@ -985,6 +1193,12 @@ pub struct BulkSubmitConfig {
     /// at the ceiling. Set with
     /// `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES`.
     pub encrypted_memory_budget_bytes: u64,
+    /// Seconds one JWE-encrypted input file may wait for
+    /// [`Self::encrypted_memory_budget_bytes`], all its waits together. Past
+    /// it the file fails, so its worker is not held for as long as other
+    /// files keep the budget. Set with
+    /// `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT`.
+    pub encrypted_memory_wait_timeout_secs: u64,
     /// Leave an existing resource untouched when a submitted resource is
     /// identical to it (ignoring `meta.versionId`/`meta.lastUpdated`), so
     /// replaying a manifest writes no new versions (#1127). Off by default.
@@ -1129,11 +1343,13 @@ impl fmt::Debug for BulkSubmitConfig {
             max_attempts,
             encrypted_file_fetch_timeout_secs,
             failed_fetch_budget_secs,
+            max_manifest_files,
             max_manifest_bytes,
             max_encrypted_file_bytes,
             min_stream_bytes_per_sec,
             min_stream_window_secs,
             encrypted_memory_budget_bytes,
+            encrypted_memory_wait_timeout_secs,
             skip_unchanged,
             index_queue,
             index_concurrency,
@@ -1193,6 +1409,7 @@ impl fmt::Debug for BulkSubmitConfig {
                 encrypted_file_fetch_timeout_secs,
             )
             .field("failed_fetch_budget_secs", failed_fetch_budget_secs)
+            .field("max_manifest_files", max_manifest_files)
             .field("max_manifest_bytes", max_manifest_bytes)
             .field("max_encrypted_file_bytes", max_encrypted_file_bytes)
             .field("min_stream_bytes_per_sec", min_stream_bytes_per_sec)
@@ -1200,6 +1417,10 @@ impl fmt::Debug for BulkSubmitConfig {
             .field(
                 "encrypted_memory_budget_bytes",
                 encrypted_memory_budget_bytes,
+            )
+            .field(
+                "encrypted_memory_wait_timeout_secs",
+                encrypted_memory_wait_timeout_secs,
             )
             .field("skip_unchanged", skip_unchanged)
             .field("index_queue", index_queue)
@@ -1267,11 +1488,15 @@ impl Default for BulkSubmitConfig {
             encrypted_file_fetch_timeout_secs: 600,
             failed_fetch_budget_secs:
                 helios_persistence::core::bulk_submit_worker::DEFAULT_FAILED_FETCH_BUDGET.as_secs(),
+            max_manifest_files:
+                helios_persistence::core::bulk_submit_worker::DEFAULT_MAX_MANIFEST_FILES,
             max_manifest_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_MANIFEST_BYTES,
             max_encrypted_file_bytes: crate::bulk_submit_fetcher::DEFAULT_MAX_ENCRYPTED_FILE_BYTES,
             min_stream_bytes_per_sec: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_BYTES_PER_SEC,
             min_stream_window_secs: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_WINDOW.as_secs(),
             encrypted_memory_budget_bytes: 0,
+            encrypted_memory_wait_timeout_secs:
+                crate::bulk_submit_fetcher::DEFAULT_ENCRYPTED_MEMORY_WAIT_TIMEOUT.as_secs(),
             skip_unchanged: false,
             index_queue: 16,
             index_concurrency: 4,
@@ -1492,6 +1717,7 @@ impl BulkSubmitConfig {
                 "HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET",
                 d.failed_fetch_budget_secs,
             ),
+            max_manifest_files: env.u64("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES", d.max_manifest_files),
             max_manifest_bytes: env.u64("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES", d.max_manifest_bytes),
             max_encrypted_file_bytes: env.u64(
                 "HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES",
@@ -1508,6 +1734,10 @@ impl BulkSubmitConfig {
             encrypted_memory_budget_bytes: env.u64(
                 "HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES",
                 d.encrypted_memory_budget_bytes,
+            ),
+            encrypted_memory_wait_timeout_secs: env.u64(
+                "HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT",
+                d.encrypted_memory_wait_timeout_secs,
             ),
             skip_unchanged: env.flag("HFS_BULK_SUBMIT_SKIP_UNCHANGED", d.skip_unchanged),
             index_queue: env.u32("HFS_BULK_SUBMIT_INDEX_QUEUE", d.index_queue),
@@ -1671,6 +1901,9 @@ impl BulkSubmitConfig {
         if self.failed_fetch_budget_secs == 0 {
             errors.push("HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET must be > 0".to_string());
         }
+        if self.max_manifest_files == 0 {
+            errors.push("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES must be >= 1".to_string());
+        }
         if self.max_manifest_bytes == 0 {
             errors.push("HFS_BULK_SUBMIT_MAX_MANIFEST_BYTES must be > 0".to_string());
         }
@@ -1695,6 +1928,9 @@ impl BulkSubmitConfig {
                  four times HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES: lower that ceiling to \
                  lower the budget"
             ));
+        }
+        if self.encrypted_memory_wait_timeout_secs == 0 {
+            errors.push("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT must be > 0".to_string());
         }
         if self.index_queue == 0 {
             errors.push("HFS_BULK_SUBMIT_INDEX_QUEUE must be >= 1".to_string());
@@ -1897,6 +2133,17 @@ pub struct ServerConfig {
     /// got unconditional deletes). `PATCH` does not yet consult it.
     #[arg(long, env = "HFS_REQUIRE_IF_MATCH", default_value = "false")]
     pub require_if_match: bool,
+
+    /// For which resource types a `PUT` may create a resource (update as
+    /// create): `true` (every type, the default), `false` (none),
+    /// `only:Type,Type` or `except:Type,Type`.
+    ///
+    /// Where it is not allowed, a `PUT` that finds no current resource to
+    /// update answers `405 Method Not Allowed` and `/metadata` reports
+    /// `updateCreate: false` for the type, so only the server assigns ids.
+    /// See [`UpdateCreatePolicy`].
+    #[arg(long, env = "HFS_UPDATE_CREATE", default_value = "true")]
+    pub update_create: UpdateCreatePolicy,
 
     /// Default FHIR version for operations that need it before request parsing
     /// (e.g., tenant resolution, resource type detection).
@@ -2522,6 +2769,10 @@ pub struct ServerConfig {
     /// Resource validation configuration (loaded from environment variables).
     #[arg(skip)]
     pub validation: ValidationConfig,
+
+    /// Referential integrity on write (loaded from `HFS_REFERENCE_POLICY`).
+    #[arg(skip)]
+    pub reference_policy: ReferencePolicyConfig,
 }
 
 /// Parses an `auto`-or-count setting (`HFS_REINDEX_STREAMS`,
@@ -2562,6 +2813,7 @@ impl fmt::Debug for ServerConfig {
             return_gone,
             enable_versioning,
             require_if_match,
+            update_create,
             default_fhir_version,
             data_dir,
             search_param_cache_ttl,
@@ -2639,6 +2891,7 @@ impl fmt::Debug for ServerConfig {
             bulk_export,
             bulk_submit,
             validation,
+            reference_policy,
         } = self;
         f.debug_struct("ServerConfig")
             .field("port", port)
@@ -2665,6 +2918,7 @@ impl fmt::Debug for ServerConfig {
             .field("return_gone", return_gone)
             .field("enable_versioning", enable_versioning)
             .field("require_if_match", require_if_match)
+            .field("update_create", update_create)
             .field("default_fhir_version", default_fhir_version)
             .field("data_dir", data_dir)
             .field("search_param_cache_ttl", search_param_cache_ttl)
@@ -2787,6 +3041,7 @@ impl fmt::Debug for ServerConfig {
             .field("bulk_export", bulk_export)
             .field("bulk_submit", bulk_submit)
             .field("validation", validation)
+            .field("reference_policy", reference_policy)
             .finish()
     }
 }
@@ -2861,6 +3116,7 @@ impl ServerConfig {
         config.bulk_export = BulkExportConfig::read_env(&mut env);
         config.bulk_submit = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
         config.validation = ValidationConfig::read_env(&mut env);
+        config.reference_policy = ReferencePolicyConfig::read_env(&mut env);
         config.normalize_public_base_url().map_err(|message| {
             clap::Error::raw(clap::error::ErrorKind::ValueValidation, message)
         })?;
@@ -2925,6 +3181,7 @@ impl Default for ServerConfig {
             return_gone: true,
             enable_versioning: true,
             require_if_match: false,
+            update_create: UpdateCreatePolicy::All,
             default_fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_param_cache_ttl: 3600,
@@ -3003,6 +3260,7 @@ impl Default for ServerConfig {
             bulk_export: BulkExportConfig::default(),
             bulk_submit: BulkSubmitConfig::default(),
             validation: ValidationConfig::default(),
+            reference_policy: ReferencePolicyConfig::default(),
         }
     }
 }
@@ -3042,6 +3300,7 @@ impl ServerConfig {
         );
         // Load validation config from environment
         config.validation = ValidationConfig::from_env();
+        config.reference_policy = ReferencePolicyConfig::from_env();
         config
     }
 
@@ -3348,6 +3607,7 @@ impl ServerConfig {
             return_gone: true,
             enable_versioning: true,
             require_if_match: false,
+            update_create: UpdateCreatePolicy::All,
             default_fhir_version: FhirVersion::default_enabled(),
             data_dir: None,
             search_param_cache_ttl: 3600,
@@ -3426,6 +3686,7 @@ impl ServerConfig {
             bulk_export: BulkExportConfig::default(),
             bulk_submit: BulkSubmitConfig::default(),
             validation: ValidationConfig::default(),
+            reference_policy: ReferencePolicyConfig::default(),
         }
     }
 
@@ -3863,6 +4124,69 @@ mod tests {
     }
 
     #[test]
+    fn update_create_policy_parses_every_form() {
+        let set = |types: &[&str]| types.iter().map(|t| t.to_string()).collect();
+        for all in ["true", "TRUE", "all", " true "] {
+            assert_eq!(all.parse(), Ok(UpdateCreatePolicy::All), "{all}");
+        }
+        for none in ["false", "False", "none"] {
+            assert_eq!(none.parse(), Ok(UpdateCreatePolicy::None), "{none}");
+        }
+        assert_eq!(
+            "only:Patient, Organization".parse(),
+            Ok(UpdateCreatePolicy::Only(set(&["Organization", "Patient"])))
+        );
+        assert_eq!(
+            "Except:Patient".parse(),
+            Ok(UpdateCreatePolicy::Except(set(&["Patient"])))
+        );
+    }
+
+    #[test]
+    fn update_create_policy_rejects_what_it_cannot_honour() {
+        // A misspelt or mis-cased type would otherwise be an entry that never
+        // matches, leaving the type the operator named unprotected.
+        for bad in [
+            "",
+            "yes",
+            "Patient",
+            "only:",
+            "except: ,",
+            "except:patient",
+            "only:Patient,NotAResource",
+            "unless:Patient",
+        ] {
+            assert!(bad.parse::<UpdateCreatePolicy>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn update_create_policy_allows_by_resource_type() {
+        let policy = |s: &str| s.parse::<UpdateCreatePolicy>().unwrap();
+        assert!(policy("true").allows("Patient"));
+        assert!(!policy("false").allows("Patient"));
+        assert!(policy("only:Patient").allows("Patient"));
+        assert!(!policy("only:Patient").allows("Observation"));
+        assert!(!policy("except:Patient").allows("Patient"));
+        assert!(policy("except:Patient").allows("Observation"));
+        assert!(ServerConfig::default().update_create.allows("Patient"));
+    }
+
+    #[test]
+    fn update_create_policy_display_round_trips() {
+        for value in [
+            "true",
+            "false",
+            "only:Organization,Patient",
+            "except:Patient",
+        ] {
+            let policy: UpdateCreatePolicy = value.parse().unwrap();
+            assert_eq!(policy.to_string(), value);
+            assert_eq!(policy.to_string().parse(), Ok(policy));
+        }
+    }
+
+    #[test]
     fn test_tenant_routing_mode_display() {
         assert_eq!(TenantRoutingMode::HeaderOnly.to_string(), "header_only");
         assert_eq!(TenantRoutingMode::UrlPath.to_string(), "url_path");
@@ -4107,6 +4431,36 @@ mod tests {
             r#"HFS_TENANT_ROUTING_MODE="path_only" is not a tenant routing mode"#,
         ] {
             assert!(error.contains(expected), "{expected}\nin\n{error}");
+        }
+    }
+
+    #[test]
+    fn the_reference_policy_is_a_list_of_the_capability_statement_codes() {
+        let policy = |value: &str| {
+            ServerConfig::finish_parsed_with(
+                ServerConfig::default(),
+                EnvSettings::from_pairs([("HFS_REFERENCE_POLICY", value)]),
+            )
+            .map(|config| config.reference_policy)
+        };
+        let of = |enforced, local| ReferencePolicyConfig { enforced, local };
+        assert!(ServerConfig::default().reference_policy.is_off());
+        for (value, expected) in [
+            ("off", of(false, false)),
+            ("", of(false, false)),
+            ("enforced", of(true, false)),
+            ("local", of(false, true)),
+            (" Enforced , local ", of(true, true)),
+        ] {
+            assert_eq!(policy(value).expect(value), expected, "{value:?}");
+        }
+        assert_eq!(of(true, true).codes(), ["enforced", "local"]);
+        for value in ["enforce", "resolves", "off,enforced", "enforced;local"] {
+            let error = policy(value).expect_err(value).to_string();
+            assert!(
+                error.contains(&format!("HFS_REFERENCE_POLICY={value:?} is not off")),
+                "{error}"
+            );
         }
     }
 
@@ -4888,6 +5242,33 @@ mod tests {
     }
 
     #[test]
+    fn test_bulk_submit_encrypted_memory_wait_timeout_default_and_zero() {
+        let cfg = BulkSubmitConfig::default();
+        assert_eq!(cfg.encrypted_memory_wait_timeout_secs, 600);
+        assert_eq!(
+            cfg.encrypted_memory_wait_timeout_secs, cfg.encrypted_file_fetch_timeout_secs,
+            "by default a file may wait as long as the file ahead of it may download"
+        );
+
+        let cfg = BulkSubmitConfig {
+            encrypted_memory_wait_timeout_secs: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT")),
+            "{errs:?}"
+        );
+
+        let cfg = BulkSubmitConfig {
+            encrypted_memory_wait_timeout_secs: 1,
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
     fn test_bulk_submit_config_invalid_output_backend() {
         let cfg = BulkSubmitConfig {
             output_backend: "gcs".to_string(),
@@ -5419,6 +5800,24 @@ mod tests {
         };
         let errs = cfg.validate().unwrap_err();
         assert!(errs.iter().any(|e| e.contains("LEASE_DURATION")));
+    }
+
+    #[test]
+    fn test_bulk_submit_config_max_manifest_files_defaults_to_10000_and_rejects_zero() {
+        let cfg = BulkSubmitConfig::default();
+        assert_eq!(cfg.max_manifest_files, 10_000);
+        assert!(cfg.validate().is_ok());
+
+        let cfg = BulkSubmitConfig {
+            max_manifest_files: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_MAX_MANIFEST_FILES")),
+            "{errs:?}"
+        );
     }
 
     #[test]

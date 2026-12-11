@@ -157,6 +157,8 @@ pub struct AppState<S> {
     bulk_submit_fetcher: Option<Arc<dyn SubmitInputFetcher>>,
 
     /// Bulk submit output store (status-manifest output/error/deleted artifacts).
+    /// Wired without the job store on a server with bulk submit disabled, so
+    /// its presence does not mean bulk submit is served.
     bulk_submit_output: Option<Arc<dyn ExportOutputStore>>,
 
     /// Bulk submit download authorizer (reuses the export file-auth trait).
@@ -465,6 +467,15 @@ impl<S: ResourceStorage> AppState<S> {
         self
     }
 
+    /// Wires the bulk-submit output store alone, for a server with bulk
+    /// submit disabled: a tenant purge still deletes the tenant's status
+    /// files (#3673). No job store is wired, so the `$bulk-submit` endpoints
+    /// and `/metadata` are unchanged.
+    pub fn with_bulk_submit_purge_output(mut self, output: Arc<dyn ExportOutputStore>) -> Self {
+        self.bulk_submit_output = Some(output);
+        self
+    }
+
     /// Returns the bulk-submit job store, if configured.
     pub fn bulk_submit_jobs(&self) -> Option<&Arc<dyn BulkSubmitJobStore>> {
         self.bulk_submit_jobs.as_ref()
@@ -608,6 +619,13 @@ impl<S: ResourceStorage> AppState<S> {
     /// Returns whether If-Match is required for updates.
     pub fn require_if_match(&self) -> bool {
         self.config.require_if_match
+    }
+
+    /// Whether a `PUT` may create a resource of `resource_type`
+    /// (`HFS_UPDATE_CREATE`, #3611). `false` means only the server assigns
+    /// ids for the type.
+    pub fn allows_update_create(&self, resource_type: &str) -> bool {
+        self.config.update_create.allows(resource_type)
     }
 
     /// Returns the default page size for search results.

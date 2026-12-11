@@ -71,7 +71,13 @@ Other servers: same steps, no `data/`, e.g. `--build-arg BINARY_NAME=sof-server`
 > export output there. The `hts`, `sof-server` and `fhirpath-server` images
 > authenticate no caller: publish their ports only to a private network or
 > behind a proxy that does. `hts` can require a bearer token for the requests
-> that change its content: set `HTS_API_TOKEN`. To get a shell, build with the
+> that change its content: set `HTS_API_TOKEN`. `sof-server` and
+> `fhirpath-server` can require a bearer token on every route but `/health`
+> and `/metrics`: set `SOF_SERVER_API_TOKEN` or `FHIRPATH_SERVER_API_TOKEN`.
+> The `hfs` image authenticates callers only when `HFS_AUTH_ENABLED` is
+> `true`; without it, `hfs` logs a warning at startup, because any peer that
+> can reach the port can read and write every tenant's resources. To get a
+> shell, build with the
 > `gcr.io/distroless/cc-debian13:debug` base and run `--entrypoint sh`.
 
 Set `HFS_BASE_URL` to the address used outside the container. For a TLS proxy

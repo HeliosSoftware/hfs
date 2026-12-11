@@ -420,6 +420,10 @@ impl ValidationService {
             profiles,
             use_meta_profiles: self.use_meta_profiles,
             unknown_profile: self.unknown_profile,
+            // A slice told apart by a required binding is sorted by the core
+            // value sets embedded for this version. They cover core bindings
+            // only: `upsert_stored_profile` emits the matchers that read them.
+            slice_binding_version: Some(version),
             ..Default::default()
         };
         let handlers = EffectHandlers {
@@ -836,7 +840,17 @@ impl ValidationService {
         sd: &Value,
     ) {
         let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            helios_fhir_validator::converter::convert(sd)
+            // Required-binding slices are matched against the core value
+            // sets `validate_resource` hands the engine. `resolve()` slices
+            // stay dormant: nothing here prefetches the resources a
+            // reference names.
+            helios_fhir_validator::converter::convert_with(
+                sd,
+                &helios_fhir_validator::converter::ConvertOptions {
+                    binding_matchers: true,
+                    ..Default::default()
+                },
+            )
         }));
         let converted = match converted {
             Ok(converted) => converted,
@@ -923,21 +937,45 @@ pub struct RemoteTerminologyProvider {
     client: reqwest::Client,
     /// `(valueSet, coded-token)` → validity, cached for [`CACHE_TTL`].
     cache: DashMap<String, (bool, Instant)>,
+    /// Largest 2xx response body read, in decoded bytes.
+    max_response_bytes: u64,
 }
 
 /// How long `$validate-code` verdicts are cached.
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
+/// Largest `$validate-code` response body read, in bytes after decompression.
+/// The answer is a small `Parameters` resource.
+const VALIDATE_CODE_MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+/// The `$validate-code` response limit under a terminology response limit of
+/// `configured` bytes (`HFS_TERMINOLOGY_MAX_RESPONSE_BYTES`): the smaller of
+/// the two.
+fn validate_code_response_limit(configured: u64) -> u64 {
+    configured.min(VALIDATE_CODE_MAX_RESPONSE_BYTES)
+}
+
 impl RemoteTerminologyProvider {
     /// `base_url` is the terminology server root (e.g. `http://hts:8090`).
+    ///
+    /// A redirect is followed only within the origin of the request (same
+    /// scheme, host and port); any other 3xx fails the call with that status.
+    ///
+    /// A 2xx response body larger than 1 MiB, or than
+    /// `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is smaller, fails the
+    /// check instead of being read.
     pub fn new(base_url: String, timeout: Duration) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client: reqwest::Client::builder()
+                .redirect(crate::terminology::same_origin_redirects())
                 .timeout(timeout)
                 .build()
                 .expect("reqwest client builds"),
             cache: DashMap::new(),
+            max_response_bytes: validate_code_response_limit(
+                crate::terminology::max_response_bytes(),
+            ),
         }
     }
 
@@ -996,12 +1034,25 @@ impl TerminologyProvider for RemoteTerminologyProvider {
                 response.status()
             )));
         }
-        let body: Value = response.json().await.map_err(|e| {
-            TerminologyError(format!(
-                "invalid $validate-code response: {}",
-                redact_urls_in(&e.to_string())
-            ))
-        })?;
+        let body = crate::terminology::read_json(response, self.max_response_bytes)
+            .await
+            .map_err(|e| match e {
+                crate::terminology::TerminologyError::ResponseTooLarge { limit } => {
+                    TerminologyError(format!(
+                        "$validate-code response from {} is larger than the {limit}-byte limit",
+                        redact_url(&url)
+                    ))
+                }
+                crate::terminology::TerminologyError::Network(detail)
+                | crate::terminology::TerminologyError::Parse(detail) => TerminologyError(format!(
+                    "invalid $validate-code response: {}",
+                    redact_urls_in(&detail)
+                )),
+                other => TerminologyError(format!(
+                    "invalid $validate-code response: {}",
+                    redact_urls_in(&other.to_string())
+                )),
+            })?;
         let verdict = body
             .get("parameter")
             .and_then(Value::as_array)
@@ -1036,6 +1087,9 @@ pub fn to_outcome_issue(error: &ValidationError) -> Issue {
         // A known extension outside its declared context (#615): invalid
         // content by placement, not a structural malformation.
         ErrorKind::ExtensionContext => IssueType::Invalid,
+        // A reference to a resource type the element does not allow
+        // (#3612): well-formed content that breaks a rule of the element.
+        ErrorKind::ReferenceTarget => IssueType::Invalid,
         ErrorKind::TerminologyBinding => IssueType::CodeInvalid,
         ErrorKind::UnknownSchema | ErrorKind::UnknownProfile => IssueType::NotSupported,
         // Everything structural: unknown-element, shape, cardinality,
@@ -1230,6 +1284,238 @@ mod remote_terminology_redaction_tests {
             .expect_err("the server answers 503");
         assert_redacted(&err.0, &addr.to_string());
         assert!(err.0.contains("503"), "{}", err.0);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_is_not_followed() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resourceType": "Parameters",
+                "parameter": [{"name": "result", "valueBoolean": true}]
+            })))
+            .mount(&other)
+            .await;
+        let location = format!("{}/elsewhere", other.uri());
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", location.as_str()))
+            .mount(&server)
+            .await;
+
+        let provider = RemoteTerminologyProvider::new(server.uri(), Duration::from_secs(5));
+        let coded = CodedValue::Code("male".to_string());
+        let value_set = "http://hl7.org/fhir/ValueSet/administrative-gender";
+        for _ in 0..2 {
+            let err = provider
+                .validate_code(value_set, &coded)
+                .await
+                .expect_err("the redirect is not followed");
+            assert!(err.0.contains("307"), "{}", err.0);
+        }
+
+        assert_eq!(other.received_requests().await.unwrap().len(), 0);
+        // The refusal is not cached as a verdict.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod remote_terminology_response_limit_tests {
+    use super::*;
+
+    const VALUE_SET: &str = "http://hl7.org/fhir/ValueSet/administrative-gender";
+
+    fn male() -> CodedValue {
+        CodedValue::Code("male".to_string())
+    }
+
+    #[test]
+    fn the_limit_never_exceeds_the_configured_terminology_limit() {
+        assert_eq!(
+            validate_code_response_limit(64 * 1024 * 1024),
+            VALIDATE_CODE_MAX_RESPONSE_BYTES
+        );
+        assert_eq!(
+            validate_code_response_limit(u64::MAX),
+            VALIDATE_CODE_MAX_RESPONSE_BYTES
+        );
+        assert_eq!(validate_code_response_limit(4096), 4096);
+    }
+
+    #[tokio::test]
+    async fn a_body_declared_above_the_limit_fails_the_check() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let answer = json!({
+            "resourceType": "Parameters",
+            "parameter": [{"name": "result", "valueBoolean": true}]
+        });
+        let length = serde_json::to_vec(&answer).unwrap().len() as u64;
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+
+        let mut provider = RemoteTerminologyProvider::new(server.uri(), Duration::from_secs(5));
+        assert!(provider.max_response_bytes <= VALIDATE_CODE_MAX_RESPONSE_BYTES);
+
+        provider.max_response_bytes = length - 1;
+        let err = provider
+            .validate_code(VALUE_SET, &male())
+            .await
+            .expect_err("the body is above the limit");
+        assert!(
+            err.0
+                .contains(&format!("larger than the {}-byte limit", length - 1)),
+            "{}",
+            err.0
+        );
+        assert!(err.0.contains("$validate-code"), "{}", err.0);
+
+        provider.max_response_bytes = length;
+        assert!(provider.validate_code(VALUE_SET, &male()).await.unwrap());
+    }
+
+    /// Serves one connection: answers `200` with a chunked body, without a
+    /// `Content-Length`, of up to `total` bytes of JSON whitespace. The handle
+    /// yields how many body bytes were written before the peer closed the
+    /// connection.
+    async fn chunked_body_server(total: usize) -> (String, tokio::task::JoinHandle<usize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/fhir+json\r\n\
+                        Transfer-Encoding: chunked\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+
+            const CHUNK: usize = 16 * 1024;
+            let mut frame = format!("{CHUNK:x}\r\n").into_bytes();
+            frame.resize(frame.len() + CHUNK, b' ');
+            frame.extend_from_slice(b"\r\n");
+            let mut sent = 0;
+            while sent < total {
+                if socket.write_all(&frame).await.is_err() {
+                    return sent;
+                }
+                sent += CHUNK;
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+            sent
+        });
+        (uri, handle)
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_is_dropped_once_it_passes_the_limit() {
+        const STREAMED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+        let (uri, served) = chunked_body_server(STREAMED_BODY_BYTES).await;
+        let provider = RemoteTerminologyProvider::new(uri, Duration::from_secs(30));
+        let limit = provider.max_response_bytes;
+        assert!(limit <= VALIDATE_CODE_MAX_RESPONSE_BYTES);
+
+        let err = provider
+            .validate_code(VALUE_SET, &male())
+            .await
+            .expect_err("the body is above the limit");
+
+        assert!(
+            err.0
+                .contains(&format!("larger than the {limit}-byte limit")),
+            "{}",
+            err.0
+        );
+        let sent = served.await.unwrap();
+        assert!(sent < STREAMED_BODY_BYTES, "the whole body was read");
+    }
+}
+
+#[cfg(test)]
+mod slice_binding_tests {
+    use super::*;
+
+    const PROFILE: &str = "http://example.org/StructureDefinition/lab-observation";
+
+    /// An Observation profile whose `category` slice `lab` (1..*) is told
+    /// apart only by the required `observation-category` binding.
+    fn lab_observation_profile() -> Value {
+        json!({
+            "resourceType": "StructureDefinition",
+            "id": "lab-observation",
+            "url": PROFILE,
+            "name": "LabObservation",
+            "status": "active",
+            "kind": "resource",
+            "abstract": false,
+            "type": "Observation",
+            "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Observation",
+            "derivation": "constraint",
+            "differential": { "element": [
+                { "id": "Observation", "path": "Observation" },
+                { "id": "Observation.category", "path": "Observation.category",
+                  "slicing": { "discriminator": [{ "type": "value", "path": "$this" }],
+                               "rules": "open" } },
+                { "id": "Observation.category:lab", "path": "Observation.category",
+                  "sliceName": "lab", "min": 1,
+                  "type": [{ "code": "CodeableConcept" }],
+                  "binding": { "strength": "required",
+                               "valueSet": "http://hl7.org/fhir/ValueSet/observation-category" } }
+            ] }
+        })
+    }
+
+    fn observation(category_code: &str) -> Value {
+        json!({
+            "resourceType": "Observation",
+            "status": "final",
+            "code": { "text": "probe" },
+            "category": [{ "coding": [{
+                "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                "code": category_code
+            }] }]
+        })
+    }
+
+    async fn slice_issues(code: &str) -> Vec<ValidationError> {
+        let service = ValidationService::new();
+        service.upsert_stored_profile("t", FhirVersion::R4, &lab_observation_profile());
+        service
+            .validate_resource(
+                FhirVersion::R4,
+                &observation(code),
+                vec![PROFILE.to_string()],
+                Some("t"),
+            )
+            .await
+            .into_iter()
+            .filter(|issue| issue.kind == helios_fhir_validator::ErrorKind::SliceCardinality)
+            .collect()
+    }
+
+    /// A stored profile that slices by a required binding sorts items with the
+    /// core value set for the request's version: a code in the set fills the
+    /// slice, a code outside it leaves the slice short of its minimum.
+    #[tokio::test]
+    async fn a_stored_required_binding_slice_uses_the_core_value_set() {
+        assert_eq!(slice_issues("laboratory").await, vec![]);
+        let short = slice_issues("not-in-the-value-set").await;
+        assert_eq!(short.len(), 1, "{short:?}");
     }
 }
 

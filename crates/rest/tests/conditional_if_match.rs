@@ -309,7 +309,14 @@ async fn conditional_update_with_if_match_does_not_create() {
     seed(&server).await;
 
     // Control: the instance endpoint refuses to create under `If-Match`.
-    let response = put(&server, "/Patient/missing", Some("W/\"1\"")).await;
+    let response = with_if_match(
+        server
+            .put("/Patient/missing")
+            .add_header(X_TENANT_ID, tenant())
+            .json(&patient(Some("missing"), "Renamed", "ne123")),
+        Some("W/\"1\""),
+    )
+    .await;
     assert_eq!(response.status_code(), StatusCode::PRECONDITION_FAILED);
 
     for if_match in ["W/\"1\"", "*", "garbage"] {

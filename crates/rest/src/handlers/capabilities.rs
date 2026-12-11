@@ -192,7 +192,17 @@ where
     // S3 serves only an identifier-scoped create on its own, and a composite's
     // answer depends on how it is composed (#1384). The conditional handlers
     // refuse with `501` from this same source.
-    let conditionals = super::conditional_support::advertised(state.storage(), version);
+    let mut conditionals = super::conditional_support::advertised(state.storage(), version);
+
+    // `HFS_REFERENCE_POLICY` (#3609): what a write's references are held to,
+    // on every type a client can write. Nothing is declared while it is off.
+    let reference_policy = state.config().reference_policy.codes();
+    if !reference_policy.is_empty() {
+        conditionals.insert(
+            "referencePolicy".to_string(),
+            serde_json::json!(reference_policy),
+        );
+    }
 
     // Bulk Data export, at every level, is listed only where a kick-off can be
     // served: the handlers answer `501` when it is disabled by config and when
@@ -207,6 +217,7 @@ where
             build_resource_capability(
                 rt,
                 &conditionals,
+                state.allows_update_create(rt),
                 &registry,
                 supports_search,
                 supports_contained,
@@ -499,6 +510,9 @@ fn build_rest_operations<S: ResourceStorage + Send + Sync + 'static>(
 /// `searchParam`, `searchInclude` and `searchRevInclude` lists keep only what it
 /// serves.
 ///
+/// `update_create` is whether a `PUT` may create a resource of this type
+/// (`HFS_UPDATE_CREATE`, #3611), reported as `updateCreate`.
+///
 /// The per-resource operations are listed only where they are served (#3015):
 /// Patient and Group `$export` when `serves_bulk_export`, and Patient
 /// `$everything` when `supports_search`, since `$everything` is composed over
@@ -508,6 +522,7 @@ fn build_rest_operations<S: ResourceStorage + Send + Sync + 'static>(
 fn build_resource_capability(
     resource_type: &str,
     conditionals: &serde_json::Map<String, serde_json::Value>,
+    update_create: bool,
     registry: &SearchParameterRegistry,
     supports_search: bool,
     supports_contained: bool,
@@ -561,7 +576,7 @@ fn build_resource_capability(
     }
 
     if resource_type != "AuditEvent" {
-        entry["updateCreate"] = serde_json::Value::Bool(true);
+        entry["updateCreate"] = serde_json::Value::Bool(update_create);
         for (element, value) in conditionals {
             entry[element.as_str()] = value.clone();
         }
@@ -1206,6 +1221,7 @@ mod tests {
         build_resource_capability(
             resource_type,
             &conditionals,
+            true,
             &reg,
             supports_search,
             false,

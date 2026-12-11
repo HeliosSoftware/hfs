@@ -151,8 +151,17 @@ impl SubscriptionEngine {
         let rest_hook_channel = Arc::new(
             RestHookChannel::new().with_private_endpoints_allowed(config.allow_private_endpoints),
         );
-        let ws_manager =
-            Arc::new(WebSocketManager::new().with_max_queued_bytes(config.ws_max_queued_bytes));
+        let ws_manager = Arc::new(
+            WebSocketManager::new()
+                .with_max_queued_bytes(config.ws_max_queued_bytes)
+                .with_max_queued_bytes_per_tenant(
+                    config
+                        .ws_max_queued_bytes_per_tenant
+                        .unwrap_or((config.ws_max_queued_bytes / 2).max(1)),
+                )
+                .with_max_clients(config.ws_max_clients)
+                .with_max_clients_per_tenant(config.ws_max_clients_per_tenant),
+        );
         let ws_channel = Arc::new(WebSocketChannel::new(Arc::clone(&ws_manager)));
         let ws_token_manager = Arc::new(WsBindingTokenManager::new(config.ws_token_lifetime_secs));
         let ws_unbound_slots = Arc::new(Semaphore::new(config.ws_max_unbound_connections));
@@ -266,6 +275,12 @@ impl SubscriptionEngine {
     /// Returns a reference to the WebSocket manager.
     pub fn ws_manager(&self) -> &Arc<WebSocketManager> {
         &self.core.ws_manager
+    }
+
+    /// Longest a bound WebSocket stream may live
+    /// (`HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS`).
+    pub fn ws_max_stream_lifetime(&self) -> std::time::Duration {
+        self.core.config.ws_max_stream_lifetime
     }
 
     /// Returns a reference to the WebSocket binding token manager.

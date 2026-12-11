@@ -116,6 +116,11 @@ struct RestPatchValidator<'a> {
     /// so the bundle answers with it rather than with the `422` a rejected
     /// candidate is given.
     authority_refusal: std::sync::Mutex<Option<RestError>>,
+    /// The references the bundle's patch documents can introduce, looked up
+    /// before the transaction opened (#3609). `None` with
+    /// `HFS_REFERENCE_POLICY` off, and outside a transaction, where the
+    /// caller checks the candidate itself.
+    references: Option<&'a crate::reference_integrity::IntroducedReferences>,
 }
 
 impl RestPatchValidator<'_> {
@@ -173,7 +178,12 @@ impl PatchCandidateValidator for RestPatchValidator<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refusal);
             return Err(outcome);
         }
-        Ok(())
+        match self.references {
+            Some(references) => references
+                .check(resource_type, candidate)
+                .map_err(|error| error.client_outcome().1),
+            None => Ok(()),
+        }
     }
 }
 
@@ -680,6 +690,26 @@ where
                         }
                     }
                 }
+                // A PUT of a type whose ids only the server assigns may update
+                // and never create (`HFS_UPDATE_CREATE`, #3611). The executor
+                // enforces it, on the row it reads inside the transaction; this
+                // only tells it which entries. A conditional PUT carrying no id
+                // is exempt, as on `PUT [type]?[criteria]`: with no match the
+                // server assigns the id, which is a plain create.
+                if matches!(bundle_entry.method, BundleMethod::Put)
+                    && let Ok((resource_type, _)) = parse_request_url(&bundle_entry.url)
+                {
+                    bundle_entry.update_only = match &bundle_entry.resource {
+                        Some(resource) if bundle_entry.criteria.is_some() => {
+                            !super::update::conditional_update_may_create(
+                                state,
+                                &resource_type,
+                                resource,
+                            )
+                        }
+                        _ => !state.allows_update_create(&resource_type),
+                    };
+                }
 
                 // Enforce per-entry scope authorization for transactions.
                 // Transactions are atomic so any denied entry rejects the whole bundle.
@@ -849,18 +879,25 @@ where
         ) {
             continue;
         }
-        let (resource_type, _) =
+        let (resource_type, entry_id) =
             parse_request_url(&entry.url).map_err(|error| RestError::BadRequest {
                 message: format!("Entry {index}: {error}"),
             })?;
         admit_bundle_mutation(
             &entry.method,
             &resource_type,
+            (!entry_id.is_empty()).then_some(entry_id.as_str()),
             entry.resource.as_ref(),
             fhir_version,
         )
         .map_err(|error| match error {
             RestError::BadRequest { message } => RestError::BadRequest {
+                message: format!("Entry {index}: {message}"),
+            },
+            RestError::MissingElement { message } => RestError::MissingElement {
+                message: format!("Entry {index}: {message}"),
+            },
+            RestError::InvalidElementValue { message } => RestError::InvalidElementValue {
                 message: format!("Entry {index}: {message}"),
             },
             other => other,
@@ -1030,6 +1067,13 @@ where
         }
     }
 
+    // #3609: referential integrity. Runs on the cleaned documents with their
+    // conditional references already resolved, and before anything executes,
+    // so one broken reference stores nothing.
+    let introduced_references =
+        check_transaction_references(state, &tenant, fhir_version, principal, &indexed_entries)
+            .await?;
+
     // Sort by processing order: DELETE -> POST -> PUT/PATCH -> GET
     indexed_entries.sort_by_key(|(_, entry, _)| method_processing_order(&entry.method));
 
@@ -1059,6 +1103,7 @@ where
         default_fhir_version: state.config().default_fhir_version,
         authority: &patch_authority,
         authority_refusal: std::sync::Mutex::new(None),
+        references: introduced_references.as_ref(),
     };
     let result = state
         .storage()
@@ -1735,7 +1780,7 @@ where
             }
 
             if let Err(error) =
-                admit_bundle_mutation(&method, &resource_type, Some(&resource), fhir_version)
+                admit_bundle_mutation(&method, &resource_type, None, Some(&resource), fhir_version)
             {
                 return entry_failure(error);
             }
@@ -1776,6 +1821,20 @@ where
                 &mut resource,
                 None,
             );
+
+            // #3609: referential integrity, per entry in batch semantics.
+            if let Err(e) = crate::reference_integrity::check_write(
+                state,
+                tenant,
+                principal,
+                &resource_type,
+                None,
+                &resource,
+            )
+            .await
+            {
+                return entry_failure(e);
+            }
 
             // Conditional create. The criteria are passed verbatim, as the
             // resource endpoint passes its `If-None-Exist` header and as the
@@ -1868,9 +1927,13 @@ where
                 }
             };
 
-            if let Err(error) =
-                admit_bundle_mutation(&method, &resource_type, Some(&resource), fhir_version)
-            {
+            if let Err(error) = admit_bundle_mutation(
+                &method,
+                &resource_type,
+                (!id.is_empty()).then_some(id.as_str()),
+                Some(&resource),
+                fhir_version,
+            ) {
                 return entry_failure(error);
             }
             if let Err(error) = super::subscription_authority::admit_write(
@@ -1920,6 +1983,22 @@ where
                     None,
                 );
 
+                // #3609: referential integrity, per entry in batch semantics.
+                if let Err(e) = crate::reference_integrity::check_write(
+                    state,
+                    tenant,
+                    principal,
+                    &resource_type,
+                    resource.get("id").and_then(Value::as_str),
+                    &resource,
+                )
+                .await
+                {
+                    return entry_failure(e);
+                }
+
+                let upsert =
+                    super::update::conditional_update_may_create(state, &resource_type, &resource);
                 return match state
                     .storage()
                     .conditional_update(
@@ -1927,7 +2006,7 @@ where
                         &resource_type,
                         resource,
                         criteria,
-                        true,
+                        upsert,
                         fhir_version,
                         &if_match,
                     )
@@ -1967,12 +2046,13 @@ where
                         record_stored_profile(state, tenant, fhir_version, &stored);
                         BundleEntryResult::created(stored)
                     }
-                    // Unreachable with upsert, kept so the match stays
-                    // exhaustive over the trait's contract.
-                    Ok(ConditionalUpdateResult::NoMatch) => entry_failure(RestError::NotFound {
-                        resource_type: resource_type.clone(),
-                        id: "conditional".to_string(),
-                    }),
+                    // Only reached without upsert: the body named an id
+                    // this deployment does not let a client assign (#3611).
+                    Ok(ConditionalUpdateResult::NoMatch) => {
+                        entry_failure(RestError::UpdateCreateNotAllowed {
+                            target: format!("{resource_type}?{criteria}"),
+                        })
+                    }
                     Ok(ConditionalUpdateResult::MultipleMatches(count)) => {
                         entry_failure(RestError::MultipleMatches {
                             operation: "update".to_string(),
@@ -2033,6 +2113,20 @@ where
             )
             .await;
 
+            // #3609: referential integrity, per entry in batch semantics.
+            if let Err(e) = crate::reference_integrity::check_write(
+                state,
+                tenant,
+                principal,
+                &resource_type,
+                Some(&id),
+                &resource,
+            )
+            .await
+            {
+                return entry_failure(e);
+            }
+
             // With a held `ifMatch` the write is a compare-and-swap against the
             // row the precondition was evaluated on, as `handlers::update`
             // does (#2527): a version written since is `VersionConflict` → 409,
@@ -2044,6 +2138,22 @@ where
                     .update(tenant.context(), &held.current, resource)
                     .await
                     .map(|stored| (stored, false)),
+                // Only the server assigns ids for this type (#3611): the
+                // entry may replace a current resource and nothing else.
+                None if !state.allows_update_create(&resource_type) => {
+                    match super::update::update_existing_only(
+                        state,
+                        tenant.context(),
+                        &resource_type,
+                        &id,
+                        resource,
+                    )
+                    .await
+                    {
+                        Ok(stored) => Ok((stored, false)),
+                        Err(refused) => return entry_failure(refused),
+                    }
+                }
                 None => {
                     state
                         .storage()
@@ -2091,7 +2201,9 @@ where
             }
         }
         BundleMethod::Delete => {
-            if let Err(error) = admit_bundle_mutation(&method, &resource_type, None, fhir_version) {
+            if let Err(error) =
+                admit_bundle_mutation(&method, &resource_type, None, None, fhir_version)
+            {
                 return entry_failure(error);
             }
 
@@ -2252,11 +2364,12 @@ async fn process_batch_patch<S>(
     audit_target: &mut Option<AuditTarget>,
 ) -> BundleEntryResult
 where
-    S: ResourceStorage + ConditionalStorage + Send + Sync,
+    S: ResourceStorage + SearchProvider + ConditionalStorage + Send + Sync,
 {
     if let Err(error) = admit_bundle_mutation(
         &BundleMethod::Patch,
         resource_type,
+        None,
         entry.get("resource"),
         fhir_version,
     ) {
@@ -2357,6 +2470,7 @@ where
         default_fhir_version: state.config().default_fhir_version,
         authority: &judged_above,
         authority_refusal: std::sync::Mutex::new(None),
+        references: None,
     };
     let mut candidate = candidate;
     validator.prepare_patch_candidate(
@@ -2375,6 +2489,19 @@ where
         .await
     {
         return BundleEntryResult::error(422, outcome);
+    }
+    // #3609: the references this patch introduces resolve in this tenant.
+    if let Err(error) = crate::reference_integrity::check_patch(
+        state,
+        tenant,
+        principal,
+        &patch,
+        resource_type,
+        &candidate,
+    )
+    .await
+    {
+        return entry_failure(error);
     }
     let stored = match state
         .storage()
@@ -2582,6 +2709,7 @@ where
 fn admit_bundle_mutation(
     method: &BundleMethod,
     resource_type: &str,
+    url_id: Option<&str>,
     resource: Option<&Value>,
     fhir_version: FhirVersion,
 ) -> RestResult<()> {
@@ -2591,6 +2719,37 @@ fn admit_bundle_mutation(
         })?;
 
         admit_resource_type(resource_type, resource, fhir_version)?;
+
+        if matches!(method, BundleMethod::Put)
+            && let Some(url_id) = url_id
+        {
+            match resource.get("id") {
+                None => {
+                    return Err(RestError::MissingElement {
+                        message: format!(
+                            "PUT {resource_type}/{url_id} requires the resource to carry an id matching the URL; it has none"
+                        ),
+                    });
+                }
+                Some(body_id) => match body_id.as_str() {
+                    None => {
+                        return Err(RestError::InvalidElementValue {
+                            message: format!(
+                                "PUT {resource_type}/{url_id} requires the resource id to be a string matching the URL"
+                            ),
+                        });
+                    }
+                    Some(body_id) if body_id != url_id => {
+                        return Err(RestError::BadRequest {
+                            message: format!(
+                                "Resource ID in body ({body_id}) does not match URL ({resource_type}/{url_id})"
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
     }
 
     // A DELETE entry has no payload to admit the type through, and a URL
@@ -4074,6 +4233,101 @@ where
     Ok(())
 }
 
+/// Holds a transaction's write entries to `HFS_REFERENCE_POLICY` (#3609).
+///
+/// POST and PUT entries are checked whole, here. A PATCH entry's result only
+/// exists inside the storage transaction, where nothing can be looked up, so
+/// what its patch document can introduce is resolved here and returned for
+/// [`RestPatchValidator`] to judge the patched candidate with.
+async fn check_transaction_references<S>(
+    state: &AppState<S>,
+    tenant: &TenantExtractor,
+    fhir_version: FhirVersion,
+    principal: Option<&Principal>,
+    indexed_entries: &[(usize, BundleEntry, Option<String>)],
+) -> RestResult<Option<crate::reference_integrity::IntroducedReferences>>
+where
+    S: ResourceStorage + SearchProvider + Send + Sync,
+{
+    use crate::reference_integrity::{BundleScope, ReferenceGuard, Write};
+
+    let Some(guard) = ReferenceGuard::for_request(state, tenant, principal) else {
+        return Ok(None);
+    };
+
+    // What the bundle itself settles: the entries a reference may name, and
+    // the resources it removes. Built twice, since the PATCH entries' share
+    // outlives this function.
+    let scope = || {
+        let mut scope = BundleScope::default();
+        for (_, entry, full_url) in indexed_entries {
+            let instance = parse_bundle_request_url(&entry.method, &entry.url)
+                .ok()
+                .filter(|(_, id)| !id.is_empty());
+            match entry.method {
+                BundleMethod::Post | BundleMethod::Put => {
+                    if let Some(full_url) = full_url {
+                        scope.writes_full_url(full_url);
+                    }
+                    if let (BundleMethod::Put, Some((resource_type, id))) =
+                        (&entry.method, &instance)
+                    {
+                        scope.writes(resource_type, id);
+                    }
+                }
+                BundleMethod::Delete => {
+                    if let Some((resource_type, id)) = &instance {
+                        scope.deletes(resource_type, id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        scope
+    };
+
+    let mut targets = Vec::new();
+    let mut patches = Vec::new();
+    for (index, entry, _) in indexed_entries {
+        let Some(resource) = &entry.resource else {
+            continue;
+        };
+        match entry.method {
+            BundleMethod::Post | BundleMethod::Put => {
+                // An entry whose URL does not parse is refused by its own arm.
+                if let Ok(target) = parse_bundle_request_url(&entry.method, &entry.url) {
+                    targets.push((*index, target, resource));
+                }
+            }
+            BundleMethod::Patch => {
+                // Likewise a patch document that does not decode.
+                if let Ok(patch) = decode_bundle_patch_resource(resource, fhir_version) {
+                    patches.push(patch);
+                }
+            }
+            _ => {}
+        }
+    }
+    let writes: Vec<Write<'_>> = targets
+        .iter()
+        .map(|(index, (resource_type, id), resource)| Write {
+            resource_type,
+            id: (!id.is_empty()).then_some(id.as_str()),
+            content: resource,
+            label: Some(format!("Entry {index}")),
+        })
+        .collect();
+    guard.check(&writes, Some(&scope())).await?;
+
+    if patches.is_empty() {
+        return Ok(None);
+    }
+    guard
+        .introduced_by(patches.iter(), Some(scope()))
+        .await
+        .map(Some)
+}
+
 /// Whether a reference literal is a conditional reference (`Type?query`).
 fn is_conditional_reference(reference: &str) -> bool {
     match reference.split_once('?') {
@@ -4220,6 +4474,7 @@ fn parse_bundle_entry(mut entry: Value) -> Result<(BundleEntry, Option<String>),
             if_none_exist,
             full_url: None, // Will be set later
             criteria: None,
+            update_only: false,
         },
         full_url,
     ))
@@ -4509,6 +4764,12 @@ fn with_client_entry_indices(
                 message,
             }
         }
+        TransactionError::UpdateCreateRefused { index, target } => {
+            TransactionError::UpdateCreateRefused {
+                index: client_index(index),
+                target,
+            }
+        }
         // Names two entries, and both are positions in the executor's list.
         TransactionError::OverlappingIdentity {
             index,
@@ -4757,6 +5018,17 @@ fn transaction_error_response_parts(err: &TransactionError) -> (StatusCode, &'st
             StatusCode::PRECONDITION_FAILED,
             "conflict",
             format!("Transaction failed at entry {}: {}", index, message),
+        ),
+        // 405 + `not-supported`, as `PUT [type]/[id]` answers the same refusal
+        // outside a Bundle (#3611).
+        TransactionError::UpdateCreateRefused { index, target } => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            "not-supported",
+            format!(
+                "Transaction failed at entry {}: {}",
+                index,
+                helios_persistence::core::update_create_refused_diagnostics(target)
+            ),
         ),
         TransactionError::InvalidTransaction => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -5975,6 +6247,7 @@ mod tests {
             if_none_exist: None,
             criteria: None,
             full_url: None,
+            update_only: false,
         };
         let err = TransactionError::CommitOutcomeUnknown {
             reason: "raw driver detail".to_string(),
@@ -6938,13 +7211,74 @@ mod tests {
     #[test]
     fn a_delete_entry_needs_a_resource_type_of_the_version() {
         let version = FhirVersion::default_enabled();
-        let refused = admit_bundle_mutation(&BundleMethod::Delete, "p1", None, version)
+        let refused = admit_bundle_mutation(&BundleMethod::Delete, "p1", None, None, version)
             .expect_err("p1 is not a resource type");
         assert!(
             matches!(refused, RestError::UnknownResourceType { .. }),
             "{refused:?}"
         );
-        assert!(admit_bundle_mutation(&BundleMethod::Delete, "Patient", None, version).is_ok());
+        assert!(
+            admit_bundle_mutation(&BundleMethod::Delete, "Patient", None, None, version).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_put_entry_body_id_is_judged_against_the_url_id() {
+        let version = FhirVersion::default_enabled();
+        let admit = |url_id: Option<&str>, resource: &Value| {
+            admit_bundle_mutation(
+                &BundleMethod::Put,
+                "Patient",
+                url_id,
+                Some(resource),
+                version,
+            )
+        };
+
+        let matching = serde_json::json!({"resourceType": "Patient", "id": "p1"});
+        assert!(admit(Some("p1"), &matching).is_ok());
+
+        let absent = serde_json::json!({"resourceType": "Patient"});
+        let refused = admit(Some("p1"), &absent).expect_err("body has no id");
+        assert!(
+            matches!(refused, RestError::MissingElement { .. }),
+            "{refused:?}"
+        );
+
+        let non_string = serde_json::json!({"resourceType": "Patient", "id": 7});
+        let refused = admit(Some("p1"), &non_string).expect_err("body id is not a string");
+        assert!(
+            matches!(refused, RestError::InvalidElementValue { .. }),
+            "{refused:?}"
+        );
+
+        let mismatched = serde_json::json!({"resourceType": "Patient", "id": "other"});
+        let refused = admit(Some("p1"), &mismatched).expect_err("body id names another instance");
+        match refused {
+            RestError::BadRequest { message } => {
+                assert!(
+                    message.contains("other") && message.contains("Patient/p1"),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+
+        assert!(
+            admit(None, &absent).is_ok(),
+            "a conditional PUT may omit the body id"
+        );
+        assert!(
+            admit_bundle_mutation(
+                &BundleMethod::Post,
+                "Patient",
+                Some("p1"),
+                Some(&absent),
+                version
+            )
+            .is_ok(),
+            "only PUT compares the body id"
+        );
     }
 
     /// The transaction arm's parser is the choke point for every method: a
@@ -8590,6 +8924,7 @@ mod tests {
             default_fhir_version: FhirVersion::default(),
             authority: &refuse,
             authority_refusal: std::sync::Mutex::new(None),
+            references: None,
         };
         let tenant = helios_persistence::tenant::TenantContext::system();
         let candidate = serde_json::json!({"resourceType": "Subscription", "id": "s1"});
@@ -8633,6 +8968,7 @@ mod tests {
             default_fhir_version: FhirVersion::default(),
             authority: &admit,
             authority_refusal: std::sync::Mutex::new(None),
+            references: None,
         };
         validator
             .validate_patch_candidate(
@@ -8655,6 +8991,7 @@ mod tests {
             default_fhir_version: FhirVersion::default(),
             authority: &refuse,
             authority_refusal: std::sync::Mutex::new(None),
+            references: None,
         };
         validator
             .validate_patch_candidate(

@@ -196,7 +196,8 @@ pub use preconditions::{
     EntityTag, EntityTagPrecondition, MalformedPrecondition, bundle_if_match_gate,
     bundle_if_none_exist_gate, bundle_read_result, conditional_if_match_gate,
     delete_under_precondition, if_match_field_satisfied, multiple_matches_entry,
-    not_supported_entry, precondition_failed_entry,
+    not_supported_entry, precondition_failed_entry, update_create_refusal,
+    update_create_refused_diagnostics, update_create_refused_entry,
 };
 pub use search::{
     FullSearchProvider, INCLUDE_TRUNCATION_OUTCOME_ID, IncludeProvider, MAX_ITERATE_INCLUDED,
