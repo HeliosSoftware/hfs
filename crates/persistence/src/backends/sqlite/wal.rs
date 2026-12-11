@@ -14,11 +14,17 @@
 //! truncated (118 of 143 passes still busy at 10 s) and held writers back,
 //! raising the "database is locked" 503s from 4.6 % to 7.9 % (#1636). Only the
 //! shutdown checkpoint, with no load left, waits longer.
+//!
+//! A tenant purge truncates the WAL itself, so the purged rows do not stay
+//! readable in the `-wal` file. When a reader or writer holds that checkpoint
+//! up, the backend records that a truncate is owed, and the maintenance pass
+//! truncates whatever the WAL size until one succeeds (#3667).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::SqliteBackend;
-use super::bulk_submit::checkpoint_wal_waiting;
+use super::bulk_submit::{CheckpointReport, checkpoint_wal_waiting};
 use crate::error::{BackendError, StorageError, StorageResult};
 
 /// A WAL file larger than this is folded back by [`SqliteBackend::maintain_wal`].
@@ -79,24 +85,68 @@ impl Drop for SecureDeleteGuard<'_> {
 /// readable in the `-wal` file.
 ///
 /// Never fails the purge, which is already committed: a checkpoint that a
-/// reader or writer held up, or that errored, is logged, and the next
-/// checkpoint of this database finishes the job.
-pub(super) fn checkpoint_after_purge(conn: &rusqlite::Connection, tenant: &str) {
-    match checkpoint_wal_waiting(conn, PURGE_TRUNCATE_WAIT) {
+/// reader or writer held up, or that errored, is logged and leaves
+/// `truncate_owed` set, so the next maintenance pass retries it (#3667).
+pub(super) fn checkpoint_after_purge(
+    conn: &rusqlite::Connection,
+    tenant: &str,
+    truncate_owed: &AtomicBool,
+) {
+    truncate_owed.store(true, Ordering::SeqCst);
+    let outcome = settling_purges(truncate_owed, || {
+        checkpoint_wal_waiting(conn, PURGE_TRUNCATE_WAIT)
+    });
+    match outcome {
         Ok(report) if report.truncate_busy => tracing::warn!(
             tenant = %tenant,
             wal_frames_left = report.truncate_frames,
             truncate_wait_ms = PURGE_TRUNCATE_WAIT.as_millis() as u64,
             "sqlite WAL not truncated after a tenant purge: a reader or writer was in the way; \
-             purged rows stay readable in the -wal file until the next checkpoint"
+             purged rows stay readable in the -wal file until WAL maintenance truncates it"
         ),
         Ok(_) => {}
         Err(error) => tracing::warn!(
             tenant = %tenant,
             %error,
             "sqlite WAL checkpoint after a tenant purge failed; \
-             purged rows stay readable in the -wal file until the next checkpoint"
+             purged rows stay readable in the -wal file until WAL maintenance truncates it"
         ),
+    }
+}
+
+/// Runs a truncating checkpoint and keeps `truncate_owed` right: clear once
+/// the checkpoint has truncated the WAL, unchanged when it was busy or failed.
+///
+/// The flag is taken before the checkpoint starts and put back when it does
+/// not truncate. A purge that commits while the checkpoint runs sets the flag
+/// after that, and a success here leaves it set.
+pub(super) fn settling_purges(
+    truncate_owed: &AtomicBool,
+    checkpoint: impl FnOnce() -> rusqlite::Result<CheckpointReport>,
+) -> rusqlite::Result<CheckpointReport> {
+    let mut taken = TakenTruncate {
+        flag: truncate_owed,
+        owed: truncate_owed.swap(false, Ordering::SeqCst),
+    };
+    let report = checkpoint()?;
+    if !report.truncate_busy {
+        taken.owed = false;
+    }
+    Ok(report)
+}
+
+/// Puts an owed truncate back when dropped, on every path out of a checkpoint
+/// that did not truncate.
+struct TakenTruncate<'f> {
+    flag: &'f AtomicBool,
+    owed: bool,
+}
+
+impl Drop for TakenTruncate<'_> {
+    fn drop(&mut self) {
+        if self.owed {
+            self.flag.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -119,6 +169,9 @@ impl SqliteBackend {
     /// pooled connection. Past it, it copies passively first, then truncates,
     /// waiting at most a second for readers and writers. A busy pass leaves the
     /// rest to the next one.
+    ///
+    /// While a tenant purge still waits for its truncate, the pass runs
+    /// whatever the WAL size, with the same wait, until one truncates (#3667).
     /// `None` when nothing was due, or for an in-memory database.
     pub async fn maintain_wal(&self) -> StorageResult<Option<WalMaintenance>> {
         self.maintain_wal_over(WAL_MAINTENANCE_BYTES).await
@@ -138,7 +191,8 @@ impl SqliteBackend {
             return Ok(None);
         };
         let before = file_bytes(&wal_path);
-        if before == 0 || before < threshold {
+        let truncate_owed = self.purge_truncate_owed().clone();
+        if !truncate_owed.load(Ordering::SeqCst) && (before == 0 || before < threshold) {
             return Ok(None);
         }
         let wait = if threshold == 0 {
@@ -148,13 +202,15 @@ impl SqliteBackend {
         };
         let report = self
             .run_blocking_to_completion(move |conn| {
-                checkpoint_wal_waiting(conn, wait).map_err(|e| {
-                    StorageError::Backend(BackendError::Internal {
-                        backend_name: "sqlite".to_string(),
-                        message: format!("WAL checkpoint: {e}"),
-                        source: None,
-                    })
-                })
+                settling_purges(&truncate_owed, || checkpoint_wal_waiting(conn, wait)).map_err(
+                    |e| {
+                        StorageError::Backend(BackendError::Internal {
+                            backend_name: "sqlite".to_string(),
+                            message: format!("WAL checkpoint: {e}"),
+                            source: None,
+                        })
+                    },
+                )
             })
             .await?;
         let after = file_bytes(&wal_path);
@@ -504,7 +560,9 @@ mod tests {
     }
 
     /// A reader holding a WAL snapshot keeps the purge from truncating; the
-    /// purge still succeeds, and the next checkpoint clears the log.
+    /// purge still succeeds and records that the truncate is owed. The next
+    /// maintenance pass after the reader is done truncates the log, far below
+    /// the size threshold (#3667).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reader_in_the_wal_does_not_fail_the_purge() {
         let dir = tempfile::tempdir().unwrap();
@@ -531,13 +589,103 @@ mod tests {
             .unwrap();
 
         assert_eq!(backend.purge_tenant_exports("acme").await.unwrap(), 1);
-        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        let left = std::fs::metadata(&wal).unwrap().len();
+        assert!(left > 0);
+        assert!(left < WAL_MAINTENANCE_BYTES);
+        assert!(backend.purge_truncate_owed().load(Ordering::SeqCst));
+
+        // Still held up: the pass runs, gives up, and the truncate stays owed.
+        let busy = backend.maintain_wal().await.unwrap().expect("owed");
+        assert!(busy.truncate_busy);
+        assert!(busy.wal_file_bytes_after > 0);
+        assert!(backend.purge_truncate_owed().load(Ordering::SeqCst));
 
         reader.execute_batch("COMMIT").unwrap();
         drop(reader);
-        backend.checkpoint_wal_at_shutdown().await.unwrap();
+        let done = backend.maintain_wal().await.unwrap().expect("owed");
+        assert!(!done.truncate_busy);
+        assert_eq!(done.wal_file_bytes_after, 0);
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert!(!backend.purge_truncate_owed().load(Ordering::SeqCst));
         assert!(!file_contains(&db, "SecretAcme42"));
+
+        assert_eq!(backend.maintain_wal().await.unwrap(), None);
+    }
+
+    /// With no truncate owed, a pass leaves a small WAL alone, also after a
+    /// purge whose own checkpoint truncated.
+    #[tokio::test]
+    async fn a_pass_with_no_truncate_owed_leaves_a_small_wal_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with_writes(dir.path()).await;
+        let wal = dir.path().join("wal.db-wal");
+        assert_eq!(backend.purge_tenant_data("t").await.unwrap(), 50);
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert!(!backend.purge_truncate_owed().load(Ordering::SeqCst));
+
+        let tenant = TenantContext::new(TenantId::new("u"), TenantPermissions::full_access());
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({ "resourceType": "Patient", "id": "after" }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        let small = std::fs::metadata(&wal).unwrap().len();
+        assert!(small > 0);
+
+        assert_eq!(backend.maintain_wal().await.unwrap(), None);
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), small);
+    }
+
+    /// Any truncating checkpoint settles an owed truncate; one that is held
+    /// up, or fails, leaves it owed.
+    #[tokio::test]
+    async fn only_a_checkpoint_that_truncated_clears_an_owed_truncate() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_with_writes(dir.path()).await;
+        let owed = backend.purge_truncate_owed().clone();
+        let reader = rusqlite::Connection::open(dir.path().join("wal.db")).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM resources", [], |row| row.get(0))
+            .unwrap();
+        let tenant = TenantContext::new(TenantId::new("t"), TenantPermissions::full_access());
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({ "resourceType": "Patient", "id": "late" }),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+        let conn = backend.get_connection().unwrap();
+
+        owed.store(true, Ordering::SeqCst);
+        let busy = settling_purges(&owed, || {
+            checkpoint_wal_waiting(&conn, Duration::from_millis(50))
+        })
+        .unwrap();
+        assert!(busy.truncate_busy);
+        assert!(owed.load(Ordering::SeqCst));
+
+        let failed = settling_purges(&owed, || Err(rusqlite::Error::QueryReturnedNoRows));
+        assert!(failed.is_err());
+        assert!(owed.load(Ordering::SeqCst));
+
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        drop(conn);
+        let done = backend
+            .checkpoint_wal_at_shutdown()
+            .await
+            .unwrap()
+            .expect("due");
+        assert_eq!(done.wal_file_bytes_after, 0);
+        assert!(!owed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
