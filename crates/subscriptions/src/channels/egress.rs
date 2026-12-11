@@ -369,6 +369,14 @@ mod tests {
             " x-http-method-override ",
             "X-Method-Override",
             "X-HTTP-Method",
+            "X-Forwarded",
+            "X-Host",
+            "X-Original-Host",
+            "X-Client-IP",
+            "True-Client-IP",
+            "X-Envoy-Original-Path",
+            "X-Original-Method",
+            "X_Forwarded_Host",
         ] {
             assert!(is_refused_delivery_header(name), "{name}");
         }
@@ -382,7 +390,6 @@ mod tests {
             "Range",
             "If-Range",
             "Accept-Encoding",
-            "X-Forwarded",
             "X-Forwardedfor",
             "Forwarded-For",
             "X-Real-IP-Hint",

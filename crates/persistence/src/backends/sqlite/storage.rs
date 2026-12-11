@@ -1593,12 +1593,14 @@ impl ResourceStorage for SqliteBackend {
         // `TENANT_ADMIN_LOCK_RETRY_BUDGET`) replays the whole purge.
         let id = id.to_owned();
         let has_wal = self.wal_path().is_some();
+        let truncate_owed = self.purge_truncate_owed().clone();
         retry_bookkeeping_on_busy_async(
             self,
             "purge_tenant_data",
             TENANT_ADMIN_LOCK_RETRY_BUDGET,
             || {
                 let id = id.clone();
+                let truncate_owed = truncate_owed.clone();
                 move |conn: &rusqlite::Connection| {
                     let id = id.as_str();
                     let _secure_delete = super::wal::SecureDeleteGuard::enable(conn)
@@ -1682,7 +1684,7 @@ impl ResourceStorage for SqliteBackend {
                     restore_fts_secure_delete(&tx, &fts_secure_delete)?;
                     tx.commit().or_query_error("purge commit")?;
                     if has_wal {
-                        super::wal::checkpoint_after_purge(conn, id);
+                        super::wal::checkpoint_after_purge(conn, id, &truncate_owed);
                     }
                     if settings > 0 {
                         tracing::info!(
@@ -9692,9 +9694,9 @@ mod tests {
     }
 
     /// Opens a read transaction on `table` from another pooled connection of
-    /// a shared-cache in-memory backend and keeps it, with its table read
-    /// lock, until the returned sender fires (or is dropped).
-    fn hold_shared_cache_read_lock(
+    /// an in-memory backend and keeps it, with its read lock, until the
+    /// returned sender fires (or is dropped).
+    fn hold_read_lock(
         backend: &SqliteBackend,
         table: &'static str,
     ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
@@ -9717,15 +9719,11 @@ mod tests {
         (release_tx, holder)
     }
 
-    /// #1827: on the shared-cache in-memory database a reader on another
-    /// connection makes a write fail at once with `SQLITE_LOCKED`, which
-    /// `busy_timeout` does not retry. With the tenant reads on blocking
-    /// threads an inventory refresh can overlap a tenant delete that way, so
-    /// the registry writes retry it. The precondition check below shows the
-    /// conflict is real on this build; the deregister and the purge must then
-    /// wait it out instead of failing.
+    /// #1827, #3516: a reader on another connection of the in-memory database
+    /// must not fail a tenant registry write or a purge. Both wait for the
+    /// reader to finish.
     #[tokio::test(flavor = "current_thread")]
-    async fn tenant_writes_wait_out_a_shared_cache_reader() {
+    async fn tenant_writes_wait_out_an_in_memory_reader() {
         let backend = create_test_backend();
         let acme = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
         backend.register_tenant("acme", None).await.unwrap();
@@ -9736,16 +9734,7 @@ mod tests {
             .unwrap();
 
         // Registry write against a registry reader.
-        let (release, holder) = hold_shared_cache_read_lock(&backend, "tenants");
-        let raw = backend
-            .get_connection()
-            .unwrap()
-            .execute("DELETE FROM tenants WHERE id = 'nobody'", []);
-        assert_eq!(
-            raw.as_ref().err().and_then(|e| e.sqlite_error_code()),
-            Some(rusqlite::ErrorCode::DatabaseLocked),
-            "precondition: a shared-cache reader locks writers out: {raw:?}"
-        );
+        let (release, holder) = hold_read_lock(&backend, "tenants");
         let (deregistered, ()) = tokio::join!(backend.deregister_tenant("beta"), async {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             release.send(()).unwrap();
@@ -9762,7 +9751,7 @@ mod tests {
         assert_eq!(ids, vec!["acme".to_string()]);
 
         // Purge against a reader of the resources table (a count).
-        let (release, holder) = hold_shared_cache_read_lock(&backend, "resources");
+        let (release, holder) = hold_read_lock(&backend, "resources");
         let (removed, ()) = tokio::join!(backend.purge_tenant_data("acme"), async {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             release.send(()).unwrap();
@@ -9770,6 +9759,56 @@ mod tests {
         holder.join().unwrap();
         assert_eq!(removed.unwrap(), 1);
         assert!(backend.count_by_tenant().await.unwrap().is_empty());
+    }
+
+    /// #3516, #3224: a reader on another connection of the in-memory database
+    /// must not fail a resource write with `table is locked`. The create and
+    /// the update wait for the reader to finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resource_writes_wait_out_an_in_memory_reader() {
+        let backend = create_test_backend();
+        let tenant = TenantContext::new(TenantId::new("acme"), TenantPermissions::full_access());
+        backend
+            .create(
+                &tenant,
+                "Patient",
+                json!({"id": "p1"}),
+                FhirVersion::default(),
+            )
+            .await
+            .unwrap();
+
+        for table in ["resource_history", "resources"] {
+            let (release, holder) = hold_read_lock(&backend, table);
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                release.send(()).unwrap();
+            });
+            let created = backend
+                .create(&tenant, "Patient", json!({}), FhirVersion::default())
+                .await;
+            releaser.join().unwrap();
+            holder.join().unwrap();
+            created.unwrap_or_else(|e| panic!("create against a reader of {table}: {e}"));
+
+            let (release, holder) = hold_read_lock(&backend, table);
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                release.send(()).unwrap();
+            });
+            let updated = backend
+                .create_or_update(
+                    &tenant,
+                    "Patient",
+                    "p1",
+                    json!({"id": "p1", "active": true}),
+                    FhirVersion::default(),
+                )
+                .await;
+            releaser.join().unwrap();
+            holder.join().unwrap();
+            updated.unwrap_or_else(|e| panic!("update against a reader of {table}: {e}"));
+        }
     }
 
     #[tokio::test]
