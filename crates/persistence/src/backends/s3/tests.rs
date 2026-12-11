@@ -7727,6 +7727,18 @@ mod bulk_submit_worker {
         (id, manifest.manifest_id)
     }
 
+    /// Has a worker claim and finish the one pending manifest: a submission
+    /// with a `pending` / `processing` manifest is live work, which the expiry
+    /// sweep never lists or purges.
+    async fn finish_pending_manifest(backend: &S3Backend) {
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("seed-worker"), lease_duration())
+            .await
+            .expect("claim")
+            .expect("the seeded manifest is claimable");
+        backend.finish_manifest(&lease).await.expect("finish");
+    }
+
     /// A synchronous `process_entries` call holds its manifest in `processing`
     /// with no lease until it settles the terminal status on its way out. No
     /// worker may claim it in that window (#1530). The SQL and MongoDB suites
@@ -8663,6 +8675,13 @@ mod bulk_submit_worker {
             1,
             "a completed submission keeps its slot while its manifest is still queued"
         );
+        // Closed to further manifests, but the one it has is still pending:
+        // live work, however old.
+        let expired = backend
+            .list_expired_submissions(Utc::now(), Duration::from_secs(0), 10)
+            .await
+            .expect("expiry scan");
+        assert!(!expired.iter().any(|e| e.id == id));
         let lease = backend
             .claim_next_manifest(&WorkerId::new("worker-1"), lease_duration())
             .await
@@ -8675,6 +8694,14 @@ mod bulk_submit_worker {
                 .expect("count active"),
             1,
             "and while that manifest is being processed"
+        );
+        let expired = backend
+            .list_expired_submissions(Utc::now(), Duration::from_secs(0), 10)
+            .await
+            .expect("expiry scan");
+        assert!(
+            !expired.iter().any(|e| e.id == id),
+            "a manifest being processed keeps its submission out of the sweep"
         );
         backend
             .fail_manifest(&lease, "worker gave up")
@@ -8780,6 +8807,7 @@ mod bulk_submit_worker {
         let mut ids = Vec::new();
         for _ in 0..250 {
             let (id, _) = seed(&backend, &t).await;
+            finish_pending_manifest(&backend).await;
             backend
                 .complete_submission(&t, &id)
                 .await
@@ -8846,6 +8874,22 @@ mod bulk_submit_worker {
         assert!(
             !backend.purge_submission(&t, &id, now).await.expect("purge"),
             "an in-progress submission is not purgeable"
+        );
+
+        // `complete` only closes the submission to further manifests: the one
+        // still queued keeps it alive.
+        backend
+            .complete_submission(&t, &id)
+            .await
+            .expect("complete");
+        let listed = backend
+            .list_expired_submissions(now, Duration::from_secs(0), 10)
+            .await
+            .expect("expiry scan");
+        assert!(!listed.iter().any(|e| e.id == id));
+        assert!(
+            !backend.purge_submission(&t, &id, now).await.expect("purge"),
+            "a complete submission with a pending manifest is not purgeable"
         );
     }
 

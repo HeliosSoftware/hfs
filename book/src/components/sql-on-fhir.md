@@ -49,6 +49,7 @@ Parameter precedence: request body > query params > `Accept` header.
 |----------|---------|-------------|
 | `SOF_SERVER_PORT` | 8080 | Server port |
 | `SOF_SERVER_HOST` | 127.0.0.1 | Host to bind |
+| `SOF_SERVER_API_TOKEN` | (none) | Shared bearer token. When set, every route but `/health` and `/metrics` needs `Authorization: Bearer <token>` and answers 401 without it. Unset or empty, every route is open. |
 | `SOF_LOG_LEVEL` | info | Log level |
 | `SOF_MAX_BODY_SIZE` | 10485760 | Max request body (bytes; applies to the decompressed body for compressed requests) |
 | `SOF_REQUEST_TIMEOUT` | 30 | Request timeout (seconds) |
