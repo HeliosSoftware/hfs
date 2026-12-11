@@ -305,6 +305,7 @@ where
             // dependency, so it stays out of the filters.
             let filters = ViewFilters {
                 limit: None,
+                local_base_url: Some(state.public_base_url_for_request(&tenant)),
                 ..build_filters(
                     &merge_params(query_params, &body_params),
                     &body_params,
@@ -514,7 +515,10 @@ where
         })?
         .clone();
     let effective_tenant = tenant.context().clone();
-    let filters = build_filters(&params, &body_params, requested_version, principal)?;
+    let filters = ViewFilters {
+        local_base_url: Some(state.public_base_url_for_request(&tenant)),
+        ..build_filters(&params, &body_params, requested_version, principal)?
+    };
 
     debug!(
         runner = runner.runner_name(),
@@ -1949,6 +1953,7 @@ fn build_filters(
         since,
         limit: params.limit,
         fhir_version,
+        local_base_url: None,
         resolve_grant: super::authz::resolve_grant(principal),
     })
 }

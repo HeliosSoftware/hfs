@@ -1780,6 +1780,8 @@ pub struct PreparedViewDefinition {
     column_names: Vec<String>,
     /// Terminology session shared by every chunk this prepared view processes (#1802).
     terminology_session: std::sync::Arc<TerminologySession>,
+    /// The server's own base URL; see [`Self::with_local_base_url`].
+    local_base_url: Option<std::sync::Arc<str>>,
 }
 
 impl PreparedViewDefinition {
@@ -1865,7 +1867,19 @@ impl PreparedViewDefinition {
             variables,
             column_names,
             terminology_session: std::sync::Arc::new(TerminologySession::default()),
+            local_base_url: None,
         })
+    }
+
+    /// Sets the base URL of the server the processed resources are stored on,
+    /// such as `https://example.org/fhir`.
+    ///
+    /// `resolve()` then reads an absolute reference `<base>/Type/id` as the
+    /// relative `Type/id`. Without it, an absolute reference resolves only to a
+    /// resource fetched from that exact URL (#3214).
+    pub fn with_local_base_url(mut self, base_url: impl Into<std::sync::Arc<str>>) -> Self {
+        self.local_base_url = Some(base_url.into());
+        self
     }
 
     /// Get the column names that will be produced by this ViewDefinition.
@@ -1883,17 +1897,17 @@ impl PreparedViewDefinition {
     /// Returns a `ChunkedResult` containing the rows generated from the chunk.
     /// Uses parallel processing via rayon for improved throughput.
     pub fn process_chunk(&self, chunk: ResourceChunk) -> Result<ChunkedResult, SofError> {
-        self.process_chunk_with_external(chunk, Vec::new())
+        self.process_chunk_with_external(chunk, Vec::<ExternalResource>::new())
     }
 
     /// Like [`Self::process_chunk`], but folds `external` resources into this
     /// chunk's resolution pool. Used by the streaming remote-`resolve()` driver
     /// ([`process_ndjson_chunked_remote`]) to inject resources prefetched from
     /// trusted servers for references found in the chunk.
-    pub fn process_chunk_with_external(
+    pub fn process_chunk_with_external<E: Into<ExternalResource>>(
         &self,
         chunk: ResourceChunk,
-        external: Vec<helios_fhir::FhirResource>,
+        external: Vec<E>,
     ) -> Result<ChunkedResult, SofError> {
         // Build the resolution pool for `resolve()` from the resources in this chunk
         // plus any remotely-prefetched `external` resources.
@@ -1905,14 +1919,13 @@ impl PreparedViewDefinition {
         // `external` resources prefetched per chunk with a cross-chunk cache. The
         // non-streaming Bundle path resolves across the entire bundle.
         let version = self.view_definition.version();
-        let mut pool: Vec<helios_fhir::FhirResource> = chunk
+        let pool: Vec<helios_fhir::FhirResource> = chunk
             .resources
             .iter()
             .filter_map(|json| parse_json_to_fhir_resource(json.clone(), version).ok())
             .collect();
-        pool.extend(external);
-        let resolution_scope: std::sync::Arc<Vec<helios_fhir::FhirResource>> =
-            std::sync::Arc::new(pool);
+        let mut resolution_scope = ResolutionScope::new(pool, Vec::new(), external);
+        resolution_scope.local_base_url = self.local_base_url.clone();
 
         let limits = run_limits::current();
 
@@ -1955,7 +1968,7 @@ impl PreparedViewDefinition {
     fn process_single_resource(
         &self,
         resource_json: &serde_json::Value,
-        resolution_scope: &std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+        resolution_scope: &ResolutionScope,
     ) -> Result<Vec<ProcessedRow>, SofError> {
         match &self.view_definition {
             #[cfg(feature = "R4")]
@@ -1981,7 +1994,7 @@ impl PreparedViewDefinition {
         &self,
         view_definition: &VD,
         resource_json: &serde_json::Value,
-        resolution_scope: &std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+        resolution_scope: &ResolutionScope,
     ) -> Result<Vec<ProcessedRow>, SofError>
     where
         VD: ViewDefinitionTrait,
@@ -1994,7 +2007,7 @@ impl PreparedViewDefinition {
         // ViewDefinition paths are user-authored: report a typo'd leading identifier.
         context.set_unresolved_identifier_policy(UnresolvedIdentifierPolicy::Error);
         // Expose the chunk-wide pool so `resolve()` can reach sibling resources.
-        context.set_resolution_scope(std::sync::Arc::clone(resolution_scope));
+        resolution_scope.install(&mut context);
         context.set_terminology_session(std::sync::Arc::clone(&self.terminology_session));
 
         // Add variables to the context
@@ -2609,7 +2622,7 @@ fn run_view_definition_inner(
     bundle: SofBundle,
     content_type: ContentType,
     options: RunOptions,
-    external: Vec<helios_fhir::FhirResource>,
+    external: Vec<ExternalResource>,
 ) -> Result<Vec<u8>, SofError> {
     // Declared column types fix the Parquet / Arrow schema, as on the REST path.
     let declared = view_definition.try_declared_columns()?;
@@ -2637,16 +2650,16 @@ pub fn process_view_definition(
     view_definition: SofViewDefinition,
     bundle: SofBundle,
 ) -> Result<ProcessedResult, SofError> {
-    process_view_definition_with_external(view_definition, bundle, Vec::new())
+    process_view_definition_with_external(view_definition, bundle, Vec::<ExternalResource>::new())
 }
 
 /// Like [`process_view_definition`], but folds `external` resources (fetched by the
 /// remote `resolve()` prefetch) into the resolution pool. `external` must already
 /// be parsed in the bundle's FHIR version.
-pub fn process_view_definition_with_external(
+pub fn process_view_definition_with_external<E: Into<ExternalResource>>(
     view_definition: SofViewDefinition,
     bundle: SofBundle,
-    external: Vec<helios_fhir::FhirResource>,
+    external: Vec<E>,
 ) -> Result<ProcessedResult, SofError> {
     // Ensure both resources use the same FHIR version
     if view_definition.version() != bundle.version() {
@@ -2654,6 +2667,7 @@ pub fn process_view_definition_with_external(
             "ViewDefinition and Bundle must use the same FHIR version".to_string(),
         ));
     }
+    let external: Vec<ExternalResource> = external.into_iter().map(Into::into).collect();
 
     match (view_definition, bundle) {
         #[cfg(feature = "R4")]
@@ -2720,7 +2734,7 @@ fn extract_view_definition_constants<VD: ViewDefinitionTrait>(
 pub(crate) fn process_view_definition_generic<VD, B>(
     view_definition: VD,
     bundle: B,
-    external: Vec<helios_fhir::FhirResource>,
+    external: Vec<ExternalResource>,
 ) -> Result<ProcessedResult, SofError>
 where
     VD: ViewDefinitionTrait + Serialize,
@@ -3047,7 +3061,8 @@ fn get_column_names<S: ViewDefinitionSelectTrait>(select: &S) -> Result<Vec<Stri
 /// `contained` children of the resource under evaluation).
 ///
 /// The returned pool is installed on each evaluation context via
-/// [`EvaluationContext::set_resolution_scope`].
+/// [`ResolutionScope::install`]. Each entry's `fullUrl` goes with it, so an
+/// absolute reference equal to that `fullUrl` resolves to the entry (#3214).
 ///
 /// `external` holds resources fetched from trusted remote servers (the remote
 /// `resolve()` prefetch, [`remote_fetch::prefetch_external_resources`]); they are
@@ -3055,15 +3070,72 @@ fn get_column_names<S: ViewDefinitionSelectTrait>(select: &S) -> Result<Vec<Stri
 /// wins over a remotely-fetched copy of the same `Type/id`.
 fn build_resolution_scope<B: BundleTrait>(
     bundle: &B,
-    external: Vec<helios_fhir::FhirResource>,
-) -> std::sync::Arc<Vec<helios_fhir::FhirResource>> {
-    let mut resources: Vec<helios_fhir::FhirResource> = bundle
+    external: Vec<ExternalResource>,
+) -> ResolutionScope {
+    let resources: Vec<helios_fhir::FhirResource> = bundle
         .entries()
         .into_iter()
         .map(|resource| resource.to_fhir_resource())
         .collect();
-    resources.extend(external);
-    std::sync::Arc::new(resources)
+    ResolutionScope::new(resources, bundle.entry_full_urls(), external)
+}
+
+/// A resource added to the `resolve()` pool of a run from outside its input,
+/// such as one read from storage or fetched from a trusted server.
+pub struct ExternalResource {
+    /// The resource, parsed in the run's FHIR version.
+    pub resource: helios_fhir::FhirResource,
+    /// The absolute URL the resource was fetched from. An absolute reference
+    /// reaches the resource only through this URL (#3214). `None` for a
+    /// resource that only a relative `Type/id` reaches.
+    pub full_url: Option<String>,
+}
+
+impl From<helios_fhir::FhirResource> for ExternalResource {
+    fn from(resource: helios_fhir::FhirResource) -> Self {
+        Self {
+            resource,
+            full_url: None,
+        }
+    }
+}
+
+/// The pool `resolve()` searches during a run: its resources, the absolute
+/// URL each is known by (index-aligned), and the server's own base URL.
+struct ResolutionScope {
+    resources: std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+    full_urls: std::sync::Arc<Vec<Option<String>>>,
+    local_base_url: Option<std::sync::Arc<str>>,
+}
+
+impl ResolutionScope {
+    /// `resources` with their `full_urls` (index-aligned, possibly shorter),
+    /// followed by `external`.
+    fn new<E: Into<ExternalResource>>(
+        mut resources: Vec<helios_fhir::FhirResource>,
+        mut full_urls: Vec<Option<String>>,
+        external: Vec<E>,
+    ) -> Self {
+        full_urls.resize(resources.len(), None);
+        for external in external.into_iter().map(Into::into) {
+            resources.push(external.resource);
+            full_urls.push(external.full_url);
+        }
+        Self {
+            resources: std::sync::Arc::new(resources),
+            full_urls: std::sync::Arc::new(full_urls),
+            local_base_url: None,
+        }
+    }
+
+    /// Makes this pool the one `resolve()` searches in `context`.
+    fn install(&self, context: &mut EvaluationContext) {
+        context.set_resolution_scope(std::sync::Arc::clone(&self.resources));
+        context.set_resolution_full_urls(std::sync::Arc::clone(&self.full_urls));
+        if let Some(base_url) = &self.local_base_url {
+            context.set_local_base_url(std::sync::Arc::clone(base_url));
+        }
+    }
 }
 
 // Generic resource filtering
@@ -3083,7 +3155,7 @@ fn apply_where_clauses<'a, R, W>(
     resources: Vec<&'a R>,
     where_clauses: Option<&[W]>,
     variables: &HashMap<String, EvaluationResult>,
-    resolution_scope: &std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+    resolution_scope: &ResolutionScope,
     terminology: &std::sync::Arc<TerminologySession>,
 ) -> Result<Vec<&'a R>, SofError>
 where
@@ -3104,7 +3176,7 @@ where
                 // ViewDefinition paths are user-authored: report a typo'd leading identifier.
                 context.set_unresolved_identifier_policy(UnresolvedIdentifierPolicy::Error);
                 // Expose the whole bundle so `where` clauses can use `resolve()`.
-                context.set_resolution_scope(std::sync::Arc::clone(resolution_scope));
+                resolution_scope.install(&mut context);
                 context.set_terminology_session(std::sync::Arc::clone(terminology));
 
                 // Add variables to the context
@@ -3280,7 +3352,7 @@ fn generate_rows_from_selects<R, S>(
     resources: &[&R],
     selects: &[S],
     variables: &HashMap<String, EvaluationResult>,
-    resolution_scope: &std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+    resolution_scope: &ResolutionScope,
     terminology: &std::sync::Arc<TerminologySession>,
 ) -> Result<(Vec<String>, Vec<ProcessedRow>), SofError>
 where
@@ -3336,7 +3408,7 @@ fn generate_rows_for_resource<R, S>(
     selects: &[S],
     all_columns: &mut Vec<String>,
     variables: &HashMap<String, EvaluationResult>,
-    resolution_scope: &std::sync::Arc<Vec<helios_fhir::FhirResource>>,
+    resolution_scope: &ResolutionScope,
     terminology: &std::sync::Arc<TerminologySession>,
 ) -> Result<Vec<ProcessedRow>, SofError>
 where
@@ -3350,7 +3422,7 @@ where
     context.set_unresolved_identifier_policy(UnresolvedIdentifierPolicy::Error);
     // Expose the whole bundle so column/forEach paths can use `resolve()`. `this`
     // stays the current resource, so `%resource`/root semantics are unchanged.
-    context.set_resolution_scope(std::sync::Arc::clone(resolution_scope));
+    resolution_scope.install(&mut context);
     context.set_terminology_session(std::sync::Arc::clone(terminology));
 
     // Add variables to the context
@@ -4140,8 +4212,7 @@ fn evaluate_path_on_item(
     // item came from, so chained `resolve()` calls (e.g. `forEach: list.resolve()`
     // then a column that resolves a nested reference) can still reach sibling
     // resources, and terminology lookups share the run's cache and call budget.
-    temp_context.set_resolution_scope(std::sync::Arc::clone(&parent.resources));
-    temp_context.inherit_resolution_root(parent);
+    temp_context.inherit_resolution_scope(parent);
     temp_context.set_terminology_session(parent.terminology_session());
 
     // Add variables to the temporary context
@@ -4187,8 +4258,7 @@ fn create_iteration_context(
     // Keep the run's resolution pool available to nested selects/columns evaluated
     // against this iteration item, so `resolve()` still works here, and share the
     // run's terminology session so lookups use one cache and call budget.
-    context.set_resolution_scope(std::sync::Arc::clone(&parent.resources));
-    context.inherit_resolution_root(parent);
+    context.inherit_resolution_scope(parent);
     context.set_terminology_session(parent.terminology_session());
 
     // Preserve variables from the parent context
