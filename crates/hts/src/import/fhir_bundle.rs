@@ -145,9 +145,7 @@ fn write_parsed_bundle(
         };
         if let Err(error) = ownership {
             stats.count_owner_refusal(&error, "CodeSystem", &cs.id, &cs.url, cs.version.as_deref());
-            stats
-                .errors
-                .push(format!("CodeSystem '{url}' import failed: {error}"));
+            stats.record_failure("CodeSystem", url, &error);
             continue;
         }
         // Chunked loaders rebuild existing systems once after their final
@@ -162,9 +160,7 @@ fn write_parsed_bundle(
                 systems_needing_closure.push((cs.url.clone(), cs.version.clone()))
             }
             Ok(()) => {}
-            Err(error) => stats
-                .errors
-                .push(format!("CodeSystem '{url}' import failed: {error}")),
+            Err(error) => stats.record_failure("CodeSystem", url, &error),
         }
     }
     for vs in &parsed.value_sets {
@@ -184,9 +180,7 @@ fn write_parsed_bundle(
             stats.count_owner_refusal(e, "ValueSet", &vs.id, &vs.url, vs.version.as_deref());
         }
         if let Err(e) = ownership.and_then(|()| write_value_set(conn, vs, stats)) {
-            stats
-                .errors
-                .push(format!("ValueSet '{url}' import failed: {e}"));
+            stats.record_failure("ValueSet", url, &e);
         }
     }
     for cm in &parsed.concept_maps {
@@ -206,9 +200,7 @@ fn write_parsed_bundle(
             stats.count_owner_refusal(e, "ConceptMap", &cm.id, &cm.url, cm.version.as_deref());
         }
         if let Err(e) = ownership.and_then(|()| write_concept_map(conn, cm, stats)) {
-            stats
-                .errors
-                .push(format!("ConceptMap '{url}' import failed: {e}"));
+            stats.record_failure("ConceptMap", url, &e);
         }
     }
     Ok(systems_needing_closure)

@@ -21,10 +21,12 @@
 //!   caller's [`TenantContext`]; resolution never crosses tenant boundaries.
 //! - **FHIR version match:** only resources whose stored version equals the
 //!   evaluation's version are returned, so the engine never mixes versions.
-//! - **No network / no SSRF:** only relative `Type/id` references are resolved.
-//!   Absolute URLs (`http(s)://…`), `urn:` references, bare ids, and `#fragment`
-//!   references are ignored here — absolute-URL resolution is the separate,
-//!   allowlisted concern of `helios_sof::remote_resolver`.
+//! - **No network / no SSRF:** only relative `Type/id` references, and absolute
+//!   ones under the server's own base URL when the caller passes it
+//!   ([`collect_missing_references_under`]), are resolved. Other absolute URLs
+//!   (`http(s)://…`), `urn:` references, bare ids, and `#fragment` references
+//!   are ignored here — absolute-URL resolution is the separate, allowlisted
+//!   concern of `helios_sof::remote_resolver`.
 //! - **Bounded fan-out:** a single evaluation can reference many resources, so the
 //!   reference set is de-duplicated and capped ([`StorageBackedResolver::new`]).
 //!   A batch over the cap fails the run rather than leaving references unresolved.
@@ -169,6 +171,17 @@ fn group_by_type(refs: &[(String, String)]) -> BTreeMap<&str, Vec<&str>> {
 ///
 /// This function is pure (no I/O) and order-stable.
 pub fn collect_missing_references(resources: &[Value]) -> Vec<(String, String)> {
+    collect_missing_references_under(resources, None)
+}
+
+/// [`collect_missing_references`], also taking an absolute reference
+/// `<local_base_url>/Type/id` as the relative `Type/id`: it names a resource
+/// of this server (#3214). Absolute references under any other base stay
+/// excluded.
+pub fn collect_missing_references_under(
+    resources: &[Value],
+    local_base_url: Option<&str>,
+) -> Vec<(String, String)> {
     let present: HashSet<(String, String)> = resources.iter().filter_map(resource_key).collect();
 
     let mut reference_strings = BTreeSet::new();
@@ -179,7 +192,10 @@ pub fn collect_missing_references(resources: &[Value]) -> Vec<(String, String)> 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for reference in &reference_strings {
-        if let Some(key) = parse_relative_type_id(reference)
+        let relative = local_base_url
+            .and_then(|base| strip_local_base(reference, base))
+            .unwrap_or(reference);
+        if let Some(key) = parse_relative_type_id(relative)
             && !present.contains(&key)
             && seen.insert(key.clone())
         {
@@ -187,6 +203,15 @@ pub fn collect_missing_references(resources: &[Value]) -> Vec<(String, String)> 
         }
     }
     out
+}
+
+/// The path of `reference` after `<base>/`, when `reference` is under `base`.
+fn strip_local_base<'a>(reference: &'a str, base: &str) -> Option<&'a str> {
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    reference.strip_prefix(base)?.strip_prefix('/')
 }
 
 /// Returns a resource JSON object's `(resourceType, id)` key, if both are present.
@@ -284,6 +309,34 @@ mod tests {
         });
         let refs = collect_missing_references(&[obs]);
         assert_eq!(refs, vec![("Patient".to_string(), "keep".to_string())]);
+    }
+
+    #[test]
+    fn collects_absolute_references_under_the_local_base_only() {
+        let obs = json!({
+            "resourceType": "Observation",
+            "id": "obs-1",
+            "a": {"reference": "https://hfs.example/fhir/Patient/own"},
+            "b": {"reference": "https://other.example/fhir/Patient/remote"},
+            "c": {"reference": "https://hfs.example/fhir-other/Patient/prefix"},
+            "d": {"reference": "Patient/relative"}
+        });
+        let mut refs = collect_missing_references_under(
+            std::slice::from_ref(&obs),
+            Some("https://hfs.example/fhir/"),
+        );
+        refs.sort();
+        assert_eq!(
+            refs,
+            vec![
+                ("Patient".to_string(), "own".to_string()),
+                ("Patient".to_string(), "relative".to_string()),
+            ]
+        );
+        assert_eq!(
+            collect_missing_references(&[obs]),
+            vec![("Patient".to_string(), "relative".to_string())]
+        );
     }
 
     #[test]

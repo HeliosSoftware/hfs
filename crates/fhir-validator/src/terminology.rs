@@ -155,7 +155,7 @@ impl CoreTerminology {
     /// `Some(true)` in-set, `Some(false)` definitely out, `None` can't judge
     /// offline (value set not embedded, or shape not coded). This is the sync
     /// core both `validate_code` and the editor's binding check share.
-    fn member(&self, value_set: &str, coded: &CodedValue) -> Option<bool> {
+    pub fn member(&self, value_set: &str, coded: &CodedValue) -> Option<bool> {
         match coded {
             CodedValue::Code(code) => self.contains(value_set, None, code),
             CodedValue::Coding(coding) => {
@@ -217,6 +217,46 @@ impl CoreTerminology {
             }
         }
         errors
+    }
+}
+
+/// ValueSet membership for binding slice discriminators.
+///
+/// `Some(true)` is in the set, `Some(false)` is definitely out, and `None`
+/// means this source cannot judge the value set. On `None` the engine does
+/// not pull the item into the slice, and does not hold the slice to its
+/// minimum either: a slice nothing can be sorted into is not a missing one.
+pub trait SliceTerminology: Send + Sync {
+    fn member(&self, value_set: &str, coded: &CodedValue) -> Option<bool>;
+}
+
+impl SliceTerminology for CoreTerminology {
+    fn member(&self, value_set: &str, coded: &CodedValue) -> Option<bool> {
+        CoreTerminology::member(self, value_set, coded)
+    }
+}
+
+/// Caller-supplied [`SliceTerminology`], held so [`crate::ValidationOptions`]
+/// can stay `Debug` + `Clone`.
+#[derive(Clone)]
+pub struct SliceTerminologySource {
+    inner: Arc<dyn SliceTerminology>,
+}
+
+impl std::fmt::Debug for SliceTerminologySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SliceTerminologySource")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SliceTerminologySource {
+    pub fn new(source: Arc<dyn SliceTerminology>) -> Self {
+        Self { inner: source }
+    }
+
+    pub(crate) fn arc(&self) -> Arc<dyn SliceTerminology> {
+        Arc::clone(&self.inner)
     }
 }
 

@@ -1305,6 +1305,30 @@
       "reason": "Genuine defect in the published example, not an engine bug: it declares `meta.profile` `shareablecodesystem`/`shareablevalueset` and omits an element that profile requires (a few also omit base-required `status`)."
     },
     {
+      "file": "devicemetric-example.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `DeviceMetric.parent` points to type DeviceDefinition, and the element allows only Device. Reported since #3612 enforces reference target types."
+    },
+    {
+      "file": "evidencevariable-example-Wardlaw2014Analysis1.16.3EvidenceSet.json",
+      "issues": 6,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `EvidenceVariable.characteristic.definitionReference` points to type Evidence, and the element allows only Group, EvidenceVariable. Reported since #3612 enforces reference target types."
+    },
+    {
+      "file": "observation-example-clinical-gender.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `Observation.performer` points to type Encounter, and the element allows only Practitioner, PractitionerRole, Organization, CareTeam, Patient, RelatedPerson. Reported since #3612 enforces reference target types."
+    },
+    {
       "file": "questionnaireresponse-extensions-QuestionnaireResponse-item-subject.json",
       "issues": 1,
       "kinds": [

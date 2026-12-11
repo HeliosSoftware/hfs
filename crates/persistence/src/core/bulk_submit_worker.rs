@@ -725,10 +725,13 @@ pub trait SubmitWorkerStorage: Send + Sync {
     /// cleanup task (bounded by `limit`, oldest `updated_at` first).
     ///
     /// A submission is listed only when `updated_at < now - ttl` **and** it is
-    /// either terminal (`complete` / `aborted`) or `in-progress` with no
-    /// `pending` / `processing` manifest (abandoned). An `in-progress`
-    /// submission with unfinished manifests is never listed: the worker
-    /// heartbeat does not move `updated_at`, so age alone does not mean idle.
+    /// either `aborted`, or `complete` / `in-progress` with no `pending` /
+    /// `processing` manifest (finished, or abandoned). A submission with
+    /// unfinished manifests is never listed: the worker heartbeat does not
+    /// move `updated_at`, so age alone does not mean idle. That holds for
+    /// `complete` too -- it says the submitter will send no further manifests,
+    /// not that the registered ones are done, and a large manifest can ingest
+    /// for longer than the TTL.
     /// Each entry carries the stored status so [`sweep_expired_submissions`]
     /// can abort the abandoned ones (which resets `updated_at`, giving them one
     /// more TTL of grace) and purge the terminal ones.
@@ -743,9 +746,10 @@ pub trait SubmitWorkerStorage: Send + Sync {
     /// the submission row/record, its manifests, entry receipts, change records,
     /// per-file progress and submit-file rows (#2280).
     ///
-    /// Re-checks atomically that the submission is still terminal and that
-    /// `updated_at < cutoff`; returns `Ok(false)` (and deletes nothing) when it
-    /// is not, or when it no longer exists. Idempotent. Callers must delete the
+    /// Re-checks atomically that the submission is still terminal, that
+    /// `updated_at < cutoff` and that it has no `pending` / `processing`
+    /// manifest; returns `Ok(false)` (and deletes nothing) when it is not, or
+    /// when it no longer exists. Idempotent. Callers must delete the
     /// output-store objects first ([`sweep_expired_submissions`] does): once the
     /// record is gone nothing can find those objects any more.
     async fn purge_submission(
@@ -7736,6 +7740,16 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            // `process_entries` leaves the manifest `processing`; a worker
+            // would have finished it, and an unfinished one is live work.
+            backend
+                .get_connection()
+                .unwrap()
+                .execute(
+                    "UPDATE bulk_manifests SET status = 'completed' WHERE manifest_id = ?1",
+                    params![manifest.manifest_id.as_str()],
+                )
+                .unwrap();
         }
         backend.complete_submission(tenant, &id).await.unwrap();
         id
@@ -7885,6 +7899,50 @@ mod tests {
             sweep_expired_submissions(&*backend, &*output, later, StdDuration::ZERO, 100).await;
         assert_eq!(report.purged, 1);
         assert_eq!(submit_table_counts(&backend, &tenant)[0], 1);
+    }
+
+    /// `complete` means the submitter will send no further manifests, not that
+    /// the registered ones are done: a manifest that ingests for longer than
+    /// the TTL must not have its submission purged underneath it.
+    #[tokio::test]
+    async fn sweep_leaves_a_complete_submission_alone_while_its_manifest_runs() {
+        let (backend, _tmp, output) = sweep_fixture();
+        let tenant = tenant();
+        let id = SubmissionId::generate("sweep-complete-running");
+        backend.create_submission(&tenant, &id, None).await.unwrap();
+        backend
+            .add_manifest(&tenant, &id, None, None)
+            .await
+            .unwrap();
+        backend.complete_submission(&tenant, &id).await.unwrap();
+        let later = Utc::now() + chrono::Duration::days(2);
+
+        for status in ["pending", "processing"] {
+            backend
+                .get_connection()
+                .unwrap()
+                .execute("UPDATE bulk_manifests SET status = ?1", params![status])
+                .unwrap();
+            let report =
+                sweep_expired_submissions(&*backend, &*output, later, StdDuration::ZERO, 100).await;
+            assert_eq!(report, SweepReport::default(), "manifest {status}");
+            assert!(
+                !backend.purge_submission(&tenant, &id, later).await.unwrap(),
+                "manifest {status}"
+            );
+            assert_eq!(submit_table_counts(&backend, &tenant)[..2], [1, 1]);
+        }
+
+        // Once the manifest is done the submission expires like any other.
+        backend
+            .get_connection()
+            .unwrap()
+            .execute("UPDATE bulk_manifests SET status = 'completed'", [])
+            .unwrap();
+        let report =
+            sweep_expired_submissions(&*backend, &*output, later, StdDuration::ZERO, 100).await;
+        assert_eq!(report.purged, 1);
+        assert_eq!(submit_table_counts(&backend, &tenant), [0, 0, 0]);
     }
 
     /// An abandoned in-progress submission is aborted first (its `updated_at`

@@ -111,8 +111,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// resume and framing logic. Credentials (`Authorization`) stay allowed:
 /// carrying them is what the parameter is for.
 pub fn is_refused_file_request_header(name: &str) -> bool {
-    let name = name.trim();
-    is_refused_outbound_header(name)
+    let name = name.trim().replace('_', "-");
+    is_refused_outbound_header(&name)
         || name.eq_ignore_ascii_case("range")
         || name.eq_ignore_ascii_case("if-range")
         || name.eq_ignore_ascii_case("accept-encoding")
@@ -138,6 +138,13 @@ pub const ENCRYPTED_FILE_MEMORY_MULTIPLE: u64 = 4;
 
 /// Bytes one permit of the encrypted-file memory budget stands for.
 const MEMORY_BUDGET_UNIT_BYTES: u64 = 4096;
+
+/// Bytes of body by which the charge of an encrypted file of undeclared
+/// length is raised as the body arrives (#3541).
+const ENCRYPTED_FILE_GROWTH_STEP_BYTES: u64 = 64 * 1024;
+
+/// The setting that raises the ceiling on an encrypted file body.
+const ENCRYPTED_FILE_CEILING_SETTING: &str = "HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES";
 
 /// The process-wide allowance of memory for JWE-encrypted input files
 /// (`HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES`), counted in permits of
@@ -244,14 +251,30 @@ impl AsRef<[u8]> for ReservedBytes {
 enum WholeFile {
     /// The body, with the memory budget holding its charge.
     Ready(Vec<u8>),
-    /// Nothing was read: this many permits of the memory budget are needed
-    /// first and were not free.
+    /// No body is kept and no share is held: this many permits of the memory
+    /// budget are needed first and were not free.
     NeedsBudget(u32),
+}
+
+/// What reading one response body under the memory budget came to.
+enum ChargedBody {
+    /// The whole body, covered by the reservation.
+    Whole(Vec<u8>),
+    /// The next step of the charge was not free: what had arrived was
+    /// dropped, the share released, and this many permits are needed.
+    NeedsBudget(u32),
+    /// The transfer broke; the cause, as [`error_chain`] renders it.
+    Broken(String),
 }
 
 /// Default wall-clock budget for downloading one JWE-encrypted file
 /// (`HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`).
 pub const DEFAULT_ENCRYPTED_FILE_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Default time one JWE-encrypted file may wait for the encrypted-file memory
+/// budget (`HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT`): as long as the
+/// file ahead of it may take to download.
+pub const DEFAULT_ENCRYPTED_MEMORY_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Default floor on the average rate of a streamed file, in wire bytes per
 /// second (`HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC`).
@@ -391,6 +414,9 @@ pub struct HttpSubmitInputFetcher {
     memory_budget: MemoryBudget,
     /// Whether the budget was set rather than derived from the file ceiling.
     memory_budget_is_set: bool,
+    /// How long one JWE file may wait for the memory budget, all its waits
+    /// together.
+    encrypted_memory_wait_timeout: Duration,
 }
 
 /// Builds the decoding and the non-decoding client with the same timeouts,
@@ -440,6 +466,7 @@ impl HttpSubmitInputFetcher {
                 DEFAULT_MAX_ENCRYPTED_FILE_BYTES,
             )),
             memory_budget_is_set: false,
+            encrypted_memory_wait_timeout: DEFAULT_ENCRYPTED_MEMORY_WAIT_TIMEOUT,
         }
     }
 
@@ -493,15 +520,21 @@ impl HttpSubmitInputFetcher {
 
     /// Refuses a URL outside the trusted providers, a literal private
     /// address or, with a proxy set, a name that resolves to any private
-    /// address, before any request is sent.
+    /// address, before any request is sent. The first two refusals say why:
+    /// the submitter wrote the address or the origin. The last reads like any
+    /// other failed fetch, and which name was refused goes to the log at
+    /// `warn` (#3649).
     async fn check_source(&self, url: &str) -> StorageResult<()> {
-        let refusal = match self.trusted_providers.refusal(url) {
-            Some(reason) => Some(reason),
-            None => self.trusted_providers.resolved_refusal(url).await,
-        };
-        match refusal {
+        let shown = redact_url(url);
+        if let Some(reason) = self.trusted_providers.refusal(url) {
+            return Err(Self::err(format!("{shown} {reason}")));
+        }
+        match self.trusted_providers.resolved_refusal(url).await {
             None => Ok(()),
-            Some(reason) => Err(Self::err(format!("{} {reason}", redact_url(url)))),
+            Some(reason) => Err(self.failure(
+                &shown,
+                format!("{shown} {reason} (its host name resolves to such an address)"),
+            )),
         }
     }
 
@@ -533,11 +566,14 @@ impl HttpSubmitInputFetcher {
     /// together across every worker of the process
     /// (`HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES`). A file is charged
     /// [`ENCRYPTED_FILE_MEMORY_MULTIPLE`] times its declared length before
-    /// its body is read, or that multiple of the file ceiling when the length
-    /// is not known beforehand (a `gzip` transfer, a `zip` JWE), and keeps
-    /// the size of its plaintext until its reader is dropped. A file waits
-    /// for the others when its charge is not free, and fails when the charge
-    /// is above the whole budget. Without this call the budget is
+    /// its body is read. A body of undeclared length (a `gzip` transfer, a
+    /// chunked one) is charged that multiple of what has arrived, a step at
+    /// a time as it is read (#3541); a payload that may inflate (a `zip`
+    /// JWE) is charged that multiple of the file ceiling once it is
+    /// downloaded. A file keeps the size of its plaintext until its reader
+    /// is dropped. A file waits for the others, holding nothing, when its
+    /// charge is not free, and fails when the charge is above the whole
+    /// budget. Without this call the budget is
     /// [`default_encrypted_memory_budget`] of the file ceiling.
     pub fn with_encrypted_memory_budget(mut self, bytes: u64) -> Self {
         self.memory_budget = MemoryBudget::new(bytes);
@@ -552,6 +588,33 @@ impl HttpSubmitInputFetcher {
             .unwrap_or(self.max_encrypted_file_bytes)
             .min(self.max_encrypted_file_bytes)
             .saturating_mul(ENCRYPTED_FILE_MEMORY_MULTIPLE)
+    }
+
+    /// The body length a reservation is raised to cover once `needed` bytes
+    /// of a body of undeclared length have arrived: the next whole step,
+    /// never past the file ceiling.
+    fn covered_after(&self, needed: u64) -> u64 {
+        needed
+            .max(1)
+            .div_ceil(ENCRYPTED_FILE_GROWTH_STEP_BYTES)
+            .saturating_mul(ENCRYPTED_FILE_GROWTH_STEP_BYTES)
+            .min(self.max_encrypted_file_bytes)
+    }
+
+    /// The permits a file queues for after a step of its charge was not
+    /// free: the charge of a file at the ceiling, so that it grows no
+    /// further once it holds them, or the whole budget when that is less.
+    fn ceiling_units(&self) -> u32 {
+        MemoryBudget::units(self.encrypted_file_charge(None)).min(self.memory_budget.total)
+    }
+
+    /// How long one JWE-encrypted file may wait for the memory budget, all
+    /// its waits together (`HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT`).
+    /// Past it the file fails, so the worker that opened it is not held for
+    /// as long as other files keep the budget.
+    pub fn with_encrypted_memory_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.encrypted_memory_wait_timeout = timeout;
+        self
     }
 
     /// Brings `reservation` up to `bytes` without waiting. `Ok(None)` when it
@@ -803,8 +866,11 @@ impl HttpSubmitInputFetcher {
     /// which are buffered anyway, so there is no offset to resume from.
     ///
     /// The body is read only once `reservation` covers the file's charge
-    /// against the memory budget; when the charge is not free the attempt
-    /// ends with [`WholeFile::NeedsBudget`] and nothing read.
+    /// against the memory budget, or the first step of it when the length is
+    /// not declared; the charge then follows the body as it arrives. When
+    /// the charge, or a further step of it, is not free the attempt ends
+    /// with [`WholeFile::NeedsBudget`], the response dropped and nothing
+    /// held.
     async fn fetch_whole_file(
         &self,
         request: &FileRequest,
@@ -832,30 +898,38 @@ impl HttpSubmitInputFetcher {
                     ));
                 }
                 Ok(resp) => {
-                    // A declared length above the ceiling is refused below
-                    // without a byte read, so it needs no share.
+                    let limit = self.max_encrypted_file_bytes;
                     let declared = resp.content_length();
-                    if declared.is_none_or(|d| d <= self.max_encrypted_file_bytes)
-                        && let Some(units) =
-                            self.hold(reservation, self.encrypted_file_charge(declared), shown)?
+                    // Refused without a byte read, so it needs no share;
+                    // re-fetching a file that is too large cannot help.
+                    if let Some(declared) = declared
+                        && declared > limit
                     {
+                        return Err(self.failure(
+                            shown,
+                            declared_above_ceiling(
+                                "file",
+                                shown,
+                                declared,
+                                limit,
+                                ENCRYPTED_FILE_CEILING_SETTING,
+                            ),
+                        ));
+                    }
+                    let covered = declared.unwrap_or_else(|| self.covered_after(0));
+                    if let Some(units) = self.hold(
+                        reservation,
+                        self.encrypted_file_charge(Some(covered)),
+                        shown,
+                    )? {
                         return Ok(WholeFile::NeedsBudget(units));
                     }
-                    match read_capped(
-                        resp,
-                        self.max_encrypted_file_bytes,
-                        "file",
-                        shown,
-                        "HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES",
-                    )
-                    .await
-                    {
-                        Ok(bytes) => return Ok(WholeFile::Ready(bytes)),
-                        // Re-fetching a file that is too large cannot help.
-                        Err(ReadCapped::TooLarge(message)) => {
-                            return Err(self.failure(shown, message));
+                    match self.read_charged(resp, covered, reservation, shown).await? {
+                        ChargedBody::Whole(bytes) => return Ok(WholeFile::Ready(bytes)),
+                        ChargedBody::NeedsBudget(units) => {
+                            return Ok(WholeFile::NeedsBudget(units));
                         }
-                        Err(ReadCapped::Broken(cause)) => cause,
+                        ChargedBody::Broken(cause) => cause,
                     }
                 }
             };
@@ -882,13 +956,67 @@ impl HttpSubmitInputFetcher {
         }
     }
 
+    /// Collects the body of an encrypted file, of which `reservation`
+    /// already covers the first `covered` bytes. Before a chunk that takes
+    /// the body past what is covered is kept, the reservation is raised to
+    /// the next step (#3541), so a body of undeclared length holds the
+    /// charge of what has arrived rather than of a file at the ceiling. A
+    /// step that is not free ends the read with
+    /// [`ChargedBody::NeedsBudget`] for [`Self::ceiling_units`]: the file
+    /// never waits while it holds a share. A body that passes the file
+    /// ceiling fails as soon as it does.
+    async fn read_charged(
+        &self,
+        resp: reqwest::Response,
+        mut covered: u64,
+        reservation: &mut Option<MemoryReservation>,
+        shown: &str,
+    ) -> StorageResult<ChargedBody> {
+        let limit = self.max_encrypted_file_bytes;
+        let mut body = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(e) => {
+                    return Ok(ChargedBody::Broken(format!(
+                        "reading file {shown}: {}",
+                        error_chain(&e)
+                    )));
+                }
+            };
+            let needed = body.len() as u64 + chunk.len() as u64;
+            if needed > limit {
+                return Err(self.failure(
+                    shown,
+                    body_above_ceiling("file", shown, limit, ENCRYPTED_FILE_CEILING_SETTING),
+                ));
+            }
+            if needed > covered {
+                let target = self.covered_after(needed);
+                if self
+                    .hold(reservation, self.encrypted_file_charge(Some(target)), shown)?
+                    .is_some()
+                {
+                    return Ok(ChargedBody::NeedsBudget(self.ceiling_units()));
+                }
+                covered = target;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(ChargedBody::Whole(body))
+    }
+
     /// Downloads and decrypts one JWE file under the memory budget, and
     /// returns the plaintext holding a share of the budget for its own size.
     ///
     /// The download budget (`HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`)
     /// covers each attempt to read the body, not the wait for memory: a file
     /// whose charge is not free drops its response, waits its turn holding
-    /// nothing, and is requested again once it holds the charge.
+    /// nothing, and is requested again once it holds the charge. The waits
+    /// of one file together are bounded by
+    /// `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT`, past which the file
+    /// fails (#3541).
     async fn fetch_decrypted(
         &self,
         request: &FileRequest,
@@ -896,6 +1024,7 @@ impl HttpSubmitInputFetcher {
     ) -> StorageResult<ReservedBytes> {
         let shown = &request.shown_url;
         let mut reservation = None;
+        let mut wait_left = self.encrypted_memory_wait_timeout;
         loop {
             // Final, like a file past its byte ceiling: fetching it again
             // would only hold the worker for another budget.
@@ -919,6 +1048,11 @@ impl HttpSubmitInputFetcher {
                     let short = if jwe::may_inflate(&bytes) {
                         self.hold(&mut reservation, self.encrypted_file_charge(None), shown)?
                     } else {
+                        if let Some(held) = reservation.as_mut() {
+                            held.shrink_to(MemoryBudget::units(
+                                self.encrypted_file_charge(Some(bytes.len() as u64)),
+                            ));
+                        }
                         None
                     };
                     match short {
@@ -945,7 +1079,25 @@ impl HttpSubmitInputFetcher {
                 "bulk-submit encrypted file is waiting for the encrypted-file memory budget \
                  (HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES)"
             );
-            reservation = Some(self.memory_budget.reserve(units).await);
+            let waiting_since = tokio::time::Instant::now();
+            let held = tokio::time::timeout(wait_left, self.memory_budget.reserve(units))
+                .await
+                .map_err(|_| {
+                    let waited = self.encrypted_memory_wait_timeout;
+                    tracing::warn!(
+                        url = %shown,
+                        ?waited,
+                        "bulk-submit encrypted file gave up waiting for the encrypted-file \
+                         memory budget (HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT)"
+                    );
+                    Self::err(format!(
+                        "encrypted file {shown} waited {waited:?} for memory that other \
+                         encrypted files hold (HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT); \
+                         the files in flight share HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES"
+                    ))
+                })?;
+            wait_left = wait_left.saturating_sub(waiting_since.elapsed());
+            reservation = Some(held);
         }
     }
 }
@@ -999,8 +1151,8 @@ async fn read_capped(
     if let Some(declared) = resp.content_length()
         && declared > limit
     {
-        return Err(ReadCapped::TooLarge(format!(
-            "{what} {shown} declares {declared} bytes, above the {limit}-byte ceiling ({setting})"
+        return Err(ReadCapped::TooLarge(declared_above_ceiling(
+            what, shown, declared, limit, setting,
         )));
     }
     let mut body = Vec::new();
@@ -1010,13 +1162,29 @@ async fn read_capped(
             ReadCapped::Broken(format!("reading {what} {shown}: {}", error_chain(&e)))
         })?;
         if body.len() as u64 + chunk.len() as u64 > limit {
-            return Err(ReadCapped::TooLarge(format!(
-                "{what} {shown} exceeds the {limit}-byte ceiling on its decoded body ({setting})"
+            return Err(ReadCapped::TooLarge(body_above_ceiling(
+                what, shown, limit, setting,
             )));
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// The refusal of a body whose declared length is above its ceiling.
+fn declared_above_ceiling(
+    what: &str,
+    shown: &str,
+    declared: u64,
+    limit: u64,
+    setting: &str,
+) -> String {
+    format!("{what} {shown} declares {declared} bytes, above the {limit}-byte ceiling ({setting})")
+}
+
+/// The refusal of a body that passed its ceiling while it was read.
+fn body_above_ceiling(what: &str, shown: &str, limit: u64, setting: &str) -> String {
+    format!("{what} {shown} exceeds the {limit}-byte ceiling on its decoded body ({setting})")
 }
 
 /// Runs CPU-bound JWE work on the blocking pool, so that no runtime thread is
@@ -1794,8 +1962,8 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         if !self.trusted_providers.permits_url(url)
             || self.trusted_providers.resolved_refusal(url).await.is_some()
         {
-            // The GET that follows refuses the URL with the reason; the probe
-            // is best-effort and says nothing.
+            // The GET that follows refuses the URL; the probe is best-effort
+            // and says nothing.
             return Ok(None);
         }
         // Identity encoding on purpose: a gzip Content-Length would be the
@@ -1897,6 +2065,12 @@ mod tests {
             "X-HTTP-Method-Override",
             "X-HTTP-Method",
             "X-Method-Override",
+            "X-Forwarded",
+            "X-Host",
+            "True-Client-IP",
+            "X-Envoy-Original-Path",
+            "X_Forwarded_Host",
+            "If_Range",
         ] {
             assert!(is_refused_file_request_header(name), "{name}");
         }
@@ -1907,7 +2081,6 @@ mod tests {
             "X-Proxy-Hint",
             "Proxy",
             "X-Api-Key",
-            "X-Forwarded",
             "X-Forward",
             "X-Real-IP-Hint",
             "X-Original-URL-Hint",
@@ -3757,5 +3930,197 @@ mod tests {
             .with_encrypted_memory_budget(7 * MEMORY_BUDGET_UNIT_BYTES)
             .with_body_limits(DEFAULT_MAX_MANIFEST_BYTES, MEMORY_BUDGET_UNIT_BYTES);
         assert_eq!(f.memory_budget.total, 7);
+    }
+
+    #[test]
+    fn test_a_body_of_undeclared_length_is_covered_a_step_at_a_time() {
+        let step = ENCRYPTED_FILE_GROWTH_STEP_BYTES;
+        let f = fetcher().with_body_limits(DEFAULT_MAX_MANIFEST_BYTES, 10 * step + 1);
+        assert_eq!(f.covered_after(0), step);
+        assert_eq!(f.covered_after(1), step);
+        assert_eq!(f.covered_after(step), step);
+        assert_eq!(f.covered_after(step + 1), 2 * step);
+        assert_eq!(f.covered_after(10 * step + 1), 10 * step + 1);
+        assert_eq!(f.ceiling_units(), f.memory_budget.total);
+
+        let small = fetcher().with_body_limits(DEFAULT_MAX_MANIFEST_BYTES, 100);
+        assert_eq!(small.covered_after(0), 100);
+
+        let tight = fetcher()
+            .with_encrypted_memory_budget(7 * MEMORY_BUDGET_UNIT_BYTES)
+            .with_body_limits(DEFAULT_MAX_MANIFEST_BYTES, 10 * step);
+        assert_eq!(tight.ceiling_units(), 7);
+    }
+
+    /// The scenario of #3541: a body of undeclared length that arrives
+    /// slowly holds the charge of what it has received, so another encrypted
+    /// file is read meanwhile.
+    #[tokio::test]
+    async fn test_a_slow_body_of_undeclared_length_does_not_hold_the_budget() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = listener.local_addr().unwrap();
+        let (release, held_open) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\neyJ\r\n")
+                .await;
+            let _ = socket.flush().await;
+            let _ = held_open.await;
+        });
+
+        let key = [7u8; 32];
+        let plaintext = ndjson_patients(200);
+        let compact = seal(&key, &plaintext).into_bytes();
+        let enc_key = json!({"coding": {"code": "jwe"}, "value": B64URL.encode(key)});
+        let (base, _requests) = scripted_server(vec![Scripted::ok(&compact)]).await;
+
+        let f = Arc::new(quick_fetcher().with_body_limits(DEFAULT_MAX_MANIFEST_BYTES, 1024 * 1024));
+        let total = f.memory_budget.total as usize;
+        let step =
+            MemoryBudget::units(ENCRYPTED_FILE_GROWTH_STEP_BYTES * ENCRYPTED_FILE_MEMORY_MULTIPLE)
+                as usize;
+
+        let slow = {
+            let f = Arc::clone(&f);
+            let enc_key = enc_key.clone();
+            tokio::spawn(async move {
+                f.open_file_stream(
+                    &tenant(),
+                    &format!("http://{slow_addr}/slow.ndjson.jwe"),
+                    &[],
+                    false,
+                    &[],
+                    Some(&enc_key),
+                )
+                .await
+                .is_ok()
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.memory_budget.semaphore.available_permits() == total {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the slow file is charged once its response arrives");
+        assert_eq!(
+            f.memory_budget.semaphore.available_permits(),
+            total - step,
+            "a body of undeclared length holds one step, not the file ceiling"
+        );
+
+        let (read, _) = read_file(&f, &format!("{base}/small.ndjson.jwe"), Some(&enc_key)).await;
+        assert_eq!(read.unwrap(), plaintext);
+        assert!(!slow.is_finished(), "the slow file is still downloading");
+
+        slow.abort();
+        drop(release);
+    }
+
+    /// A step that is not free gives back what the file held and drops what
+    /// it had read; the file waits for the charge of a file at the ceiling
+    /// and is requested again.
+    #[tokio::test]
+    async fn test_a_growth_step_that_is_not_free_gives_the_share_back_and_refetches() {
+        let key = [7u8; 32];
+        let plaintext = ndjson_patients(4000);
+        let compact = seal(&key, &plaintext).into_bytes();
+        assert!(compact.len() as u64 > 2 * ENCRYPTED_FILE_GROWTH_STEP_BYTES);
+        let enc_key = json!({"coding": {"code": "jwe"}, "value": B64URL.encode(key)});
+        let (base, requests) = scripted_server(vec![
+            Scripted::ok(&compact).header("Transfer-Encoding: chunked"),
+        ])
+        .await;
+
+        let f = quick_fetcher_at(&base).with_body_limits(DEFAULT_MAX_MANIFEST_BYTES, 1024 * 1024);
+        let total = f.memory_budget.total;
+        let first_step =
+            MemoryBudget::units(ENCRYPTED_FILE_GROWTH_STEP_BYTES * ENCRYPTED_FILE_MEMORY_MULTIPLE);
+        let other = f
+            .memory_budget
+            .try_reserve(total - first_step - 1)
+            .expect("the budget is free");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(other);
+        });
+
+        let (read, _) = read_file(&f, &format!("{base}/f.ndjson.jwe"), Some(&enc_key)).await;
+        assert_eq!(read.unwrap(), plaintext);
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            2,
+            "the file is requested again once it holds the charge of a file at the ceiling"
+        );
+        assert_eq!(
+            f.memory_budget.semaphore.available_permits(),
+            total as usize,
+            "everything is released once the reader is dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_file_that_gets_no_memory_in_time_fails_naming_the_setting() {
+        let key = [7u8; 32];
+        let compact = seal(&key, &ndjson_patients(200)).into_bytes();
+        let enc_key = json!({"coding": {"code": "jwe"}, "value": B64URL.encode(key)});
+        let (base, requests) = scripted_server(vec![Scripted::ok(&compact)]).await;
+
+        let f = quick_fetcher()
+            .with_body_limits(DEFAULT_MAX_MANIFEST_BYTES, 1024 * 1024)
+            .with_encrypted_memory_wait_timeout(Duration::from_millis(200));
+        let total = f.memory_budget.total;
+        let other = f
+            .memory_budget
+            .try_reserve(total)
+            .expect("the budget is free");
+
+        let started = std::time::Instant::now();
+        let err = match f
+            .open_file_stream(
+                &tenant(),
+                &format!("{base}/f.ndjson.jwe"),
+                &[],
+                false,
+                &[],
+                Some(&enc_key),
+            )
+            .await
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("a file that never gets its charge opens no stream"),
+        };
+        assert!(
+            err.contains("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT"),
+            "{err}"
+        );
+        assert!(
+            err.contains("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES"),
+            "{err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the wait ended at its deadline"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "a file that gave up waiting is not requested again"
+        );
+        assert_eq!(
+            f.memory_budget.semaphore.available_permits(),
+            0,
+            "a wait that timed out keeps no permits"
+        );
+        drop(other);
+        assert_eq!(
+            f.memory_budget.semaphore.available_permits(),
+            total as usize
+        );
     }
 }
