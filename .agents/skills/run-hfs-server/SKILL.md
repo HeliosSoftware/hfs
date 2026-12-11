@@ -118,6 +118,17 @@ On an ES-backed composite the primary is the system of record: a write succeeds 
 
 To list what is owed: `SELECT * FROM secondary_sync_failures ORDER BY last_failed_at;` on the primary.
 
+### Startup check for stored non-FHIR resource types (#3106)
+
+After the backend is up, a background task checks each tenant for resources stored under a type that is not a FHIR resource type. Releases before the `$bulk-submit` type check could store them. The FHIR API refuses the type, so they cannot be read, searched or deleted through it.
+
+- **Log**: one `WARN` "Resources are stored under a type that is not a FHIR resource type" per tenant and type, with fields `tenant`, `resource_type` (quoted, escaped, cut to 64 characters) and `count`. At most 20 such lines, then one closing `WARN` with `tenant_and_type_pairs`, `not_listed` and `resources`, which says the resources are not reachable through the FHIR API. Nothing is logged when none are found.
+- **Scope**: tenants in the tenant registry plus the default tenant; current, non-deleted resources only (no history or search-index rows). One grouped count per tenant, no resource body is read.
+- **Rule**: exact, case-sensitive match against the resource types of every FHIR version in the build, the rule `$bulk-submit` refuses an output file by.
+- **Backends**: SQLite, PostgreSQL and MongoDB, alone or with Elasticsearch. S3 with Elasticsearch counts from the search index. Standalone S3 has no per-type counts and is not checked.
+- **Failure**: the check never delays or fails startup. A count that fails or takes longer than 60 seconds leaves the tenant unchecked: one `WARN` with the number of unchecked tenants, detail at `debug`.
+- **Removal**: the check only reports. HFS has no command that removes these resources; they stay until they are removed in the database.
+
 ## Storage Backends
 
 | Mode | Value |
