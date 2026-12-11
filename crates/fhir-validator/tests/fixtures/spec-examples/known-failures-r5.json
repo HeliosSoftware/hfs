@@ -9,6 +9,22 @@
   ],
   "knownFailures": [
     {
+      "file": "biologicallyderivedproduct-example-allogeneicHCT.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `BiologicallyDerivedProduct.request` points to type BiologicallyDerivedProduct, and the element allows only ServiceRequest. Reported since #3612 enforces reference target types."
+    },
+    {
+      "file": "biologicallyderivedproduct-example-autologousHCT.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `BiologicallyDerivedProduct.request` points to type BiologicallyDerivedProduct, and the element allows only ServiceRequest. Reported since #3612 enforces reference target types."
+    },
+    {
       "file": "codesystem-account-aggregate.json",
       "issues": 1,
       "kinds": [
@@ -3145,12 +3161,44 @@
       "reason": "Documented gap: core extension StructureDefinitions (`extension-definitions.json`) are not in the vendored spec bundles, so these extension canonicals cannot be resolved."
     },
     {
+      "file": "documentreference-example-xray.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `DocumentReference.context` points to type DocumentReference, and the element allows only Appointment, Encounter, EpisodeOfCare. Reported since #3612 enforces reference target types."
+    },
+    {
+      "file": "encounter-example.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `Encounter.careTeam` points to type Encounter, and the element allows only CareTeam. Reported since #3612 enforces reference target types."
+    },
+    {
+      "file": "imagingstudy-example-xr.json",
+      "issues": 1,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `ImagingStudy.procedure.reference` points to type Procedure, and the element allows only PlanDefinition, ActivityDefinition. Reported since #3612 enforces reference target types."
+    },
+    {
       "file": "questionnaireresponse-example-f201-lifelines.json",
       "issues": 1,
       "kinds": [
         "required"
       ],
       "reason": "Genuine defect in the published example, not an engine bug: R5 makes `QuestionnaireResponse.questionnaire` 1..1 and the example omits it."
+    },
+    {
+      "file": "transport-example.json",
+      "issues": 2,
+      "kinds": [
+        "reference-target"
+      ],
+      "reason": "Genuine defect in the published example, not an engine bug: `Transport.currentLocation` points to type Transport, and the element allows only Location; `Transport.requestedLocation` points to a Transport, and the element allows only Location. Reported since #3612 enforces reference target types."
     },
     {
       "file": "valueset-FHIR-version.json",

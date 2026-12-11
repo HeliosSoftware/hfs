@@ -1600,12 +1600,15 @@ impl SubmitWorkerStorage for S3Backend {
             .into_iter()
             .filter(|entry| entry.updated_at.is_some_and(|updated| updated < cutoff))
             .filter(|entry| match entry.status {
-                Some(SubmissionStatus::Complete | SubmissionStatus::Aborted) => true,
-                Some(SubmissionStatus::InProgress) => !queued.contains(&(
-                    entry.tenant_id.clone(),
-                    entry.submitter.clone(),
-                    entry.submission_id.clone(),
-                )),
+                Some(SubmissionStatus::Aborted) => true,
+                // `complete` only means no further manifests will come; the
+                // ones already queued can ingest for longer than the TTL.
+                Some(SubmissionStatus::Complete | SubmissionStatus::InProgress) => !queued
+                    .contains(&(
+                        entry.tenant_id.clone(),
+                        entry.submitter.clone(),
+                        entry.submission_id.clone(),
+                    )),
                 None => false,
             })
             .collect();
@@ -1655,10 +1658,23 @@ impl SubmitWorkerStorage for S3Backend {
         if !terminal || !entry.updated_at.is_some_and(|updated| updated < cutoff) {
             return Ok(false);
         }
+        // A complete submission whose manifest is still being ingested is live
+        // work. Aborted ones have no such manifest: the abort failed them.
+        let tenant_location = self.tenant_location(tenant)?;
+        let manifest_states = self.list_manifest_states(&tenant_location, id).await?;
+        if entry.status == Some(SubmissionStatus::Complete)
+            && manifest_states.iter().any(|state| {
+                matches!(
+                    state.manifest.status,
+                    ManifestStatus::Pending | ManifestStatus::Processing
+                )
+            })
+        {
+            return Ok(false);
+        }
 
         // Index entries are derived from the submission objects, so they go
         // first; once the prefix is gone they could no longer be located.
-        let tenant_location = self.tenant_location(tenant)?;
         let state_key = tenant_location
             .keyspace
             .submit_state_key(&id.submitter, &id.submission_id);
@@ -1670,7 +1686,7 @@ impl SubmitWorkerStorage for S3Backend {
             self.delete_index_entry(TOKEN_NAMESPACE, &submit_index_object_id(&[&token]))
                 .await?;
         }
-        for state in self.list_manifest_states(&tenant_location, id).await? {
+        for state in manifest_states {
             let manifest_id = &state.manifest.manifest_id;
             self.dequeue_manifest(tenant, id, manifest_id).await?;
             self.delete_index_entry(

@@ -274,6 +274,17 @@ through the service token (`pages/compartments-degraded.html`, covered by
 `e2e/tests/auth/degraded.spec.ts`). A short-lived auto-minted token is the
 planned follow-up (`crates/auth/src/outbound.rs`).
 
+The two registries are cached per tenant and FHIR version (`SpCatalog`,
+`CompartmentCatalog`), but only for the tenant the answer was produced for
+(#2801). The FHIR API answers a self-call for the tenant in the token's claim
+and ignores a differing `X-Tenant-ID` unless strict validation is on. A read
+is cached under the selected tenant only when the session's verified token is
+bound to that tenant and the request sent no `Authorization` header of its
+own. Any other read (a `system/*.r` session that selected another tenant, a
+forwarded bearer) is fetched for that request and not kept, and its
+`?refresh=1` drops nothing. Pass `rt.catalog()` (`RequestTenant::catalog`)
+to the catalogs, never `&rt.id`.
+
 ### Per-user preferences
 
 Theme, nav state, FHIR version, tenant, saved/recent queries, and — since
@@ -285,7 +296,10 @@ the full semantics. The server renders each rail's "Recently used" group
 from `recent`; Compartments is the one exception — it remembers only `last`,
 no group, since its 4-5 definitions would make one noise. With no settings
 store configured there is nothing to render or restore, and every rail opens
-on its page default. A rail's filter box applies to the "Recently used" group
+on its page default. A page opened by a request from another site
+(`cross_site::is_foreign_read`) shows the selection its URL names and records
+nothing: neither the rail's `last`/`recent` nor the Home chart selection
+(#3663). A rail's filter box applies to the "Recently used" group
 as well as the list (a term matching nothing hides the group and its divider):
 the SQL and Search Parameters rails filter server-side and swap the list and
 group via htmx as you type (View Definitions also swaps its pagination, and the

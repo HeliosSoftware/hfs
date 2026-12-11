@@ -14,7 +14,7 @@
 //! | `HFS_MAX_BODY_SIZE` | 134217728 | Max request body (bytes; applies to the decompressed body for compressed requests) |
 //! | `HFS_REQUEST_TIMEOUT` | 30 | Request timeout (seconds) |
 //! | `HFS_ENABLE_CORS` | true | Enable CORS |
-//! | `HFS_CORS_ORIGINS` | * | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none) |
+//! | `HFS_CORS_ORIGINS` | * | Allowed origins. With authentication off, a write sent by a page on another origin is refused with `403` unless that origin is listed here (`*` lists none). A `$export` kick-off and `$get-ws-binding-token` sent by `GET` count as writes |
 //! | `HFS_CORS_METHODS` | GET,POST,PUT,PATCH,DELETE,OPTIONS | Allowed methods |
 //! | `HFS_CORS_HEADERS` | Content-Type,Authorization,Accept,If-Match,If-None-Match,Prefer,Content-Encoding | Allowed headers |
 //! | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
@@ -49,6 +49,7 @@
 //! | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | 3000 | Per-check terminology timeout |
 //! | `HFS_VALIDATION_TERMINOLOGY_FAIL` | open | Terminology outage posture: open (warn) or closed (error) |
 //! | `HFS_VALIDATION_STORED_PROFILES` | true | Maintain per-tenant profile registries from stored StructureDefinitions |
+//! | `HFS_REFERENCE_POLICY` | off | Referential integrity on write, a comma-separated list: `enforced` (a literal reference must resolve in the request's tenant, 422 otherwise), `local` (a reference to another server is refused); `off` checks nothing |
 //!
 //! # Example
 //!
@@ -603,6 +604,76 @@ impl BulkExportConfig {
     }
 }
 
+/// What a write's literal references are held to, loaded from
+/// `HFS_REFERENCE_POLICY` (#3609).
+///
+/// The two switches are the `CapabilityStatement.rest.resource.referencePolicy`
+/// codes of the same names, and `/metadata` advertises the ones that are on.
+/// Both are off by default: a reference is then stored as it was sent.
+/// `crate::reference_integrity` holds the check.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReferencePolicyConfig {
+    /// `enforced`: a literal reference to a resource of this server must
+    /// resolve in the request's own tenant, or the write is refused.
+    pub enforced: bool,
+    /// `local`: a literal reference to another server is refused.
+    pub local: bool,
+}
+
+impl ReferencePolicyConfig {
+    /// The policy `HFS_REFERENCE_POLICY` names: a comma-separated list of
+    /// `enforced` and `local`, or `off` (or nothing) for neither. `None` when
+    /// an item is none of those.
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut policy = Self::default();
+        let mut off = false;
+        let mut items = 0;
+        for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            items += 1;
+            match item.to_ascii_lowercase().as_str() {
+                "enforced" => policy.enforced = true,
+                "local" => policy.local = true,
+                "off" => off = true,
+                _ => return None,
+            }
+        }
+        // `off` beside another item says two things at once.
+        (!off || items == 1).then_some(policy)
+    }
+
+    /// Loads the policy from `HFS_REFERENCE_POLICY`. A value that cannot be
+    /// read keeps the default; [`ServerConfig::try_from_env`] reports it.
+    pub fn from_env() -> Self {
+        Self::read_env(&mut EnvSettings::default())
+    }
+
+    fn read_env(env: &mut EnvSettings) -> Self {
+        env.parsed(
+            "HFS_REFERENCE_POLICY",
+            Self::default(),
+            "off, or a comma-separated list of enforced and local",
+            Self::parse,
+        )
+    }
+
+    /// True when no reference is checked.
+    pub fn is_off(&self) -> bool {
+        !self.enforced && !self.local
+    }
+
+    /// The `referencePolicy` codes to advertise.
+    pub fn codes(&self) -> Vec<&'static str> {
+        let mut codes = Vec::new();
+        if self.enforced {
+            codes.push("enforced");
+        }
+        if self.local {
+            codes.push("local");
+        }
+        codes
+    }
+}
+
 /// Resource validation configuration, loaded from `HFS_VALIDATION_*`
 /// environment variables.
 ///
@@ -954,9 +1025,12 @@ pub struct BulkSubmitConfig {
     /// again. Set with `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT`.
     pub encrypted_file_fetch_timeout_secs: u64,
     /// Wall-clock budget, in seconds, one run of a manifest may spend on
-    /// input files that could not be opened, added up across its files. An
+    /// input files that could not be fetched, added up across its files: a
+    /// file that could not be opened, and a file whose stream failed after
+    /// it opened, charged from the start of its fetch to the failure. An
     /// encrypted file is downloaded whole as part of opening it, so every
-    /// file that runs out of the budget above is charged here. Once the sum
+    /// file that runs out of the budget above is charged here. Files read to
+    /// their end are never charged. Once the sum
     /// reaches this budget the remaining files are not fetched and the
     /// manifest fails. Set with `HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`.
     pub failed_fetch_budget_secs: u64,
@@ -987,6 +1061,12 @@ pub struct BulkSubmitConfig {
     /// at the ceiling. Set with
     /// `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES`.
     pub encrypted_memory_budget_bytes: u64,
+    /// Seconds one JWE-encrypted input file may wait for
+    /// [`Self::encrypted_memory_budget_bytes`], all its waits together. Past
+    /// it the file fails, so its worker is not held for as long as other
+    /// files keep the budget. Set with
+    /// `HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT`.
+    pub encrypted_memory_wait_timeout_secs: u64,
     /// Leave an existing resource untouched when a submitted resource is
     /// identical to it (ignoring `meta.versionId`/`meta.lastUpdated`), so
     /// replaying a manifest writes no new versions (#1127). Off by default.
@@ -1136,6 +1216,7 @@ impl fmt::Debug for BulkSubmitConfig {
             min_stream_bytes_per_sec,
             min_stream_window_secs,
             encrypted_memory_budget_bytes,
+            encrypted_memory_wait_timeout_secs,
             skip_unchanged,
             index_queue,
             index_concurrency,
@@ -1202,6 +1283,10 @@ impl fmt::Debug for BulkSubmitConfig {
             .field(
                 "encrypted_memory_budget_bytes",
                 encrypted_memory_budget_bytes,
+            )
+            .field(
+                "encrypted_memory_wait_timeout_secs",
+                encrypted_memory_wait_timeout_secs,
             )
             .field("skip_unchanged", skip_unchanged)
             .field("index_queue", index_queue)
@@ -1274,6 +1359,8 @@ impl Default for BulkSubmitConfig {
             min_stream_bytes_per_sec: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_BYTES_PER_SEC,
             min_stream_window_secs: crate::bulk_submit_fetcher::DEFAULT_MIN_STREAM_WINDOW.as_secs(),
             encrypted_memory_budget_bytes: 0,
+            encrypted_memory_wait_timeout_secs:
+                crate::bulk_submit_fetcher::DEFAULT_ENCRYPTED_MEMORY_WAIT_TIMEOUT.as_secs(),
             skip_unchanged: false,
             index_queue: 16,
             index_concurrency: 4,
@@ -1511,6 +1598,10 @@ impl BulkSubmitConfig {
                 "HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_BUDGET_BYTES",
                 d.encrypted_memory_budget_bytes,
             ),
+            encrypted_memory_wait_timeout_secs: env.u64(
+                "HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT",
+                d.encrypted_memory_wait_timeout_secs,
+            ),
             skip_unchanged: env.flag("HFS_BULK_SUBMIT_SKIP_UNCHANGED", d.skip_unchanged),
             index_queue: env.u32("HFS_BULK_SUBMIT_INDEX_QUEUE", d.index_queue),
             index_concurrency: env.u32("HFS_BULK_SUBMIT_INDEX_CONCURRENCY", d.index_concurrency),
@@ -1697,6 +1788,9 @@ impl BulkSubmitConfig {
                  four times HFS_BULK_SUBMIT_MAX_ENCRYPTED_FILE_BYTES: lower that ceiling to \
                  lower the budget"
             ));
+        }
+        if self.encrypted_memory_wait_timeout_secs == 0 {
+            errors.push("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT must be > 0".to_string());
         }
         if self.index_queue == 0 {
             errors.push("HFS_BULK_SUBMIT_INDEX_QUEUE must be >= 1".to_string());
@@ -2530,6 +2624,10 @@ pub struct ServerConfig {
     /// Resource validation configuration (loaded from environment variables).
     #[arg(skip)]
     pub validation: ValidationConfig,
+
+    /// Referential integrity on write (loaded from `HFS_REFERENCE_POLICY`).
+    #[arg(skip)]
+    pub reference_policy: ReferencePolicyConfig,
 }
 
 /// Parses an `auto`-or-count setting (`HFS_REINDEX_STREAMS`,
@@ -2644,6 +2742,7 @@ impl fmt::Debug for ServerConfig {
             bulk_export,
             bulk_submit,
             validation,
+            reference_policy,
         } = self;
         f.debug_struct("ServerConfig")
             .field("port", port)
@@ -2795,6 +2894,7 @@ impl fmt::Debug for ServerConfig {
             .field("bulk_export", bulk_export)
             .field("bulk_submit", bulk_submit)
             .field("validation", validation)
+            .field("reference_policy", reference_policy)
             .finish()
     }
 }
@@ -2869,6 +2969,7 @@ impl ServerConfig {
         config.bulk_export = BulkExportConfig::read_env(&mut env);
         config.bulk_submit = BulkSubmitConfig::read_env(&mut env, BulkSubmitConfig::default());
         config.validation = ValidationConfig::read_env(&mut env);
+        config.reference_policy = ReferencePolicyConfig::read_env(&mut env);
         config.normalize_public_base_url().map_err(|message| {
             clap::Error::raw(clap::error::ErrorKind::ValueValidation, message)
         })?;
@@ -3008,6 +3109,7 @@ impl Default for ServerConfig {
             bulk_export: BulkExportConfig::default(),
             bulk_submit: BulkSubmitConfig::default(),
             validation: ValidationConfig::default(),
+            reference_policy: ReferencePolicyConfig::default(),
         }
     }
 }
@@ -3047,6 +3149,7 @@ impl ServerConfig {
         );
         // Load validation config from environment
         config.validation = ValidationConfig::from_env();
+        config.reference_policy = ReferencePolicyConfig::from_env();
         config
     }
 
@@ -3409,6 +3512,7 @@ impl ServerConfig {
             bulk_export: BulkExportConfig::default(),
             bulk_submit: BulkSubmitConfig::default(),
             validation: ValidationConfig::default(),
+            reference_policy: ReferencePolicyConfig::default(),
         }
     }
 
@@ -4043,6 +4147,36 @@ mod tests {
             r#"HFS_TENANT_ROUTING_MODE="path_only" is not a tenant routing mode"#,
         ] {
             assert!(error.contains(expected), "{expected}\nin\n{error}");
+        }
+    }
+
+    #[test]
+    fn the_reference_policy_is_a_list_of_the_capability_statement_codes() {
+        let policy = |value: &str| {
+            ServerConfig::finish_parsed_with(
+                ServerConfig::default(),
+                EnvSettings::from_pairs([("HFS_REFERENCE_POLICY", value)]),
+            )
+            .map(|config| config.reference_policy)
+        };
+        let of = |enforced, local| ReferencePolicyConfig { enforced, local };
+        assert!(ServerConfig::default().reference_policy.is_off());
+        for (value, expected) in [
+            ("off", of(false, false)),
+            ("", of(false, false)),
+            ("enforced", of(true, false)),
+            ("local", of(false, true)),
+            (" Enforced , local ", of(true, true)),
+        ] {
+            assert_eq!(policy(value).expect(value), expected, "{value:?}");
+        }
+        assert_eq!(of(true, true).codes(), ["enforced", "local"]);
+        for value in ["enforce", "resolves", "off,enforced", "enforced;local"] {
+            let error = policy(value).expect_err(value).to_string();
+            assert!(
+                error.contains(&format!("HFS_REFERENCE_POLICY={value:?} is not off")),
+                "{error}"
+            );
         }
     }
 
@@ -4818,6 +4952,33 @@ mod tests {
         let cfg = BulkSubmitConfig {
             max_encrypted_file_bytes: 1000,
             encrypted_memory_budget_bytes: 4000,
+            ..BulkSubmitConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bulk_submit_encrypted_memory_wait_timeout_default_and_zero() {
+        let cfg = BulkSubmitConfig::default();
+        assert_eq!(cfg.encrypted_memory_wait_timeout_secs, 600);
+        assert_eq!(
+            cfg.encrypted_memory_wait_timeout_secs, cfg.encrypted_file_fetch_timeout_secs,
+            "by default a file may wait as long as the file ahead of it may download"
+        );
+
+        let cfg = BulkSubmitConfig {
+            encrypted_memory_wait_timeout_secs: 0,
+            ..BulkSubmitConfig::default()
+        };
+        let errs = cfg.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("HFS_BULK_SUBMIT_ENCRYPTED_MEMORY_WAIT_TIMEOUT")),
+            "{errs:?}"
+        );
+
+        let cfg = BulkSubmitConfig {
+            encrypted_memory_wait_timeout_secs: 1,
             ..BulkSubmitConfig::default()
         };
         assert!(cfg.validate().is_ok());

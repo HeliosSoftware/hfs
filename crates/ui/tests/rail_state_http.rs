@@ -245,6 +245,59 @@ async fn resources_explicit_type_wins_over_stored_and_is_recorded() {
     assert_eq!(rail["recent"][0]["id"], "Encounter");
 }
 
+/// A navigation from another site renders the type its link names and leaves
+/// the stored selection alone (#3663); the same request from this origin
+/// records it.
+#[tokio::test]
+async fn resources_a_selection_from_another_site_is_rendered_and_not_recorded() {
+    let store = Arc::new(InMemorySettingsStore::new());
+    seed_rail(
+        &store,
+        "resources",
+        json!({"last": "Observation", "recent": [{"id": "Observation"}]}),
+    )
+    .await;
+
+    for site in ["cross-site", "same-site"] {
+        let response = app_with(store.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/ui/resources?type=Encounter")
+                    .header("sec-fetch-site", site)
+                    .header("sec-fetch-mode", "navigate")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{site}");
+        let html = body_text(response).await;
+        assert!(html.contains(r#"data-selected-type="Encounter""#), "{site}");
+
+        let doc = store.peek("l2:").expect("settings stored");
+        assert_eq!(
+            stored_rail(&doc, "resources"),
+            &json!({"last": "Observation", "recent": [{"id": "Observation"}]}),
+            "{site}"
+        );
+    }
+
+    let response = app_with(store.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/ui/resources?type=Encounter")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "navigate")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let doc = store.peek("l2:").expect("settings stored");
+    assert_eq!(stored_rail(&doc, "resources")["last"], "Encounter");
+}
+
 /// A stored `last` that no longer names a real type
 /// falls back to the page default in silence — no error, and the stale value
 /// is left untouched rather than overwritten by the fallback.

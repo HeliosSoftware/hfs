@@ -227,36 +227,181 @@ fn resolve_full_bundle_scope() {
     assert_eq!(rows[1]["patient_family"], serde_json::json!("Beta"));
 }
 
-/// An absolute-URL reference whose trailing `Type/id` matches a bundle resource
-/// must resolve.
+/// Builds an R4 collection bundle whose entries carry the given `fullUrl`s.
+fn bundle_with_full_urls(entries: &[(Option<&str>, serde_json::Value)]) -> SofBundle {
+    let entries: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(full_url, resource)| match full_url {
+            Some(url) => serde_json::json!({ "fullUrl": url, "resource": resource }),
+            None => serde_json::json!({ "resource": resource }),
+        })
+        .collect();
+    let bundle: helios_fhir::r4::Bundle = serde_json::from_value(serde_json::json!({
+        "resourceType": "Bundle", "id": "test-bundle", "type": "collection", "entry": entries
+    }))
+    .expect("valid R4 bundle");
+    SofBundle::R4(bundle)
+}
+
+fn subject_family_view() -> serde_json::Value {
+    serde_json::json!({
+        "resource": "Observation",
+        "select": [{ "column": [
+            { "name": "id", "path": "id" },
+            { "name": "family", "path": "subject.resolve().name.family.first()" },
+            { "name": "resolved", "path": "subject.resolve().id.exists()" }
+        ] }]
+    })
+}
+
+fn observation_about(id: &str, subject: &str) -> serde_json::Value {
+    serde_json::json!({
+        "resourceType": "Observation", "id": id, "status": "final",
+        "code": { "text": "x" },
+        "subject": { "reference": subject }
+    })
+}
+
+/// An absolute reference to another server does not resolve to the local
+/// resource that shares its trailing `Type/id` (#3214): the run knows no base
+/// URL and no entry has that `fullUrl`, so the reference gets only the
+/// data-free typed stub.
 #[test]
-fn resolve_absolute_url() {
+fn an_absolute_reference_to_another_server_does_not_resolve_to_the_local_resource() {
     let bundle = create_test_bundle(&[
+        observation_about("obs", "https://other-hospital.example/fhir/Patient/123"),
         serde_json::json!({
-            "resourceType": "Patient",
-            "id": "pat-1",
-            "name": [{ "family": "Absolute" }]
-        }),
-        serde_json::json!({
-            "resourceType": "Encounter",
-            "id": "enc-1",
-            "status": "finished",
-            "subject": { "reference": "http://example.org/fhir/Patient/pat-1" }
+            "resourceType": "Patient", "id": "123", "name": [{ "family": "LocalNotRemote" }]
         }),
     ])
     .expect("bundle");
 
-    let view = serde_json::json!({
-        "resource": "Encounter",
-        "select": [{
-            "forEach": "subject.resolve()",
-            "column": [{ "name": "patient_family", "path": "name.family" }]
-        }]
-    });
+    let rows = run(&subject_family_view(), bundle);
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(rows[0]["family"], serde_json::Value::Null, "{rows:#?}");
+    assert_eq!(rows[0]["resolved"], serde_json::json!(false), "{rows:#?}");
+}
 
-    let rows = run(&view, bundle);
-    assert_eq!(rows.len(), 1, "expected one row, got {rows:#?}");
-    assert_eq!(rows[0]["patient_family"], serde_json::json!("Absolute"));
+/// An absolute reference equal to an entry's `fullUrl` resolves to that
+/// entry, even next to a same-`Type/id` entry without that `fullUrl`. A
+/// relative `Type/id` reference keeps resolving by type and id.
+#[test]
+fn an_absolute_reference_equal_to_an_entry_full_url_resolves() {
+    let bundle = bundle_with_full_urls(&[
+        (
+            None,
+            observation_about(
+                "obs-absolute",
+                "https://other-hospital.example/fhir/Patient/123",
+            ),
+        ),
+        (None, observation_about("obs-relative", "Patient/123")),
+        (
+            None,
+            serde_json::json!({
+                "resourceType": "Patient", "id": "123", "name": [{ "family": "Local" }]
+            }),
+        ),
+        (
+            Some("https://other-hospital.example/fhir/Patient/123"),
+            serde_json::json!({
+                "resourceType": "Patient", "id": "123", "name": [{ "family": "Remote" }]
+            }),
+        ),
+    ]);
+
+    let rows = run(&subject_family_view(), bundle);
+    let family_of = |id: &str| {
+        rows.iter()
+            .find(|row| row["id"] == id)
+            .map(|row| row["family"].clone())
+    };
+    assert_eq!(
+        family_of("obs-absolute"),
+        Some(serde_json::json!("Remote")),
+        "{rows:#?}"
+    );
+    assert_eq!(
+        family_of("obs-relative"),
+        Some(serde_json::json!("Local")),
+        "{rows:#?}"
+    );
+}
+
+/// A `urn:uuid:` reference resolves to the entry with that `fullUrl`.
+#[test]
+fn a_urn_reference_resolves_to_the_entry_with_that_full_url() {
+    let urn = "urn:uuid:0c3151bd-1cbf-4d64-b04d-cd9187a4c6e0";
+    let bundle = bundle_with_full_urls(&[
+        (None, observation_about("obs", urn)),
+        (
+            Some(urn),
+            serde_json::json!({
+                "resourceType": "Patient", "id": "p1", "name": [{ "family": "ByUrn" }]
+            }),
+        ),
+    ]);
+
+    let rows = run(&subject_family_view(), bundle);
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(rows[0]["family"], serde_json::json!("ByUrn"), "{rows:#?}");
+}
+
+/// With the server's own base URL set, an absolute reference under it
+/// resolves as the relative `Type/id`; one under another base does not.
+#[test]
+fn an_absolute_reference_under_the_local_base_resolves() {
+    use helios_sof::{PreparedViewDefinition, ResourceChunk};
+
+    let view = parse_view_definition(&subject_family_view()).expect("view");
+    let prepared = PreparedViewDefinition::new(view)
+        .expect("prepare")
+        .with_local_base_url("https://hfs.example/fhir/");
+    let chunk = ResourceChunk {
+        resources: vec![
+            observation_about("obs-own", "https://hfs.example/fhir/Patient/123"),
+            observation_about(
+                "obs-other",
+                "https://other-hospital.example/fhir/Patient/123",
+            ),
+            observation_about("obs-relative", "Patient/123"),
+            serde_json::json!({
+                "resourceType": "Patient", "id": "123", "name": [{ "family": "Local" }]
+            }),
+        ],
+        chunk_index: 0,
+        is_last: true,
+    };
+
+    let result = prepared.process_chunk(chunk).expect("process chunk");
+    let column = |name: &str| {
+        result
+            .columns
+            .iter()
+            .position(|column| column == name)
+            .expect("column")
+    };
+    let (id, family) = (column("id"), column("family"));
+    let family_of = |wanted: &str| {
+        result
+            .rows
+            .iter()
+            .find(|row| row.values[id] == Some(serde_json::json!(wanted)))
+            .map(|row| row.values[family].clone())
+    };
+    assert_eq!(family_of("obs-own"), Some(Some(serde_json::json!("Local"))));
+    assert_eq!(
+        family_of("obs-relative"),
+        Some(Some(serde_json::json!("Local")))
+    );
+    assert!(
+        matches!(
+            family_of("obs-other"),
+            Some(None) | Some(Some(serde_json::Value::Null))
+        ),
+        "{:?}",
+        family_of("obs-other")
+    );
 }
 
 /// `resolve()` used inside a `where` clause must see the whole bundle too.

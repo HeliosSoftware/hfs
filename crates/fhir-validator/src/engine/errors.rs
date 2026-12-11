@@ -64,6 +64,9 @@ pub enum ErrorKind {
     /// warning severity: context matching is conservative and ad-hoc
     /// extensions must stay permissive.
     ExtensionContext,
+    /// A reference names a resource type its element does not allow
+    /// (`refers`, #3612).
+    ReferenceTarget,
 }
 
 /// Issue severity. Internal only — deliberately not serialized, so the
@@ -328,6 +331,14 @@ pub(crate) fn msg_schema_chain_too_deep(reference: &str, limit: usize) -> String
     )
 }
 
+/// [helios] a reference names a resource type the element does not allow.
+pub(crate) fn msg_reference_target(target: &str, allowed: &[String]) -> String {
+    format!(
+        "a reference to {target} is not allowed here; allowed target types are: {}",
+        allowed.join(", ")
+    )
+}
+
 /// [helios] a profile reference could not be resolved.
 pub(crate) fn msg_unknown_profile(reference: &str) -> String {
     format!("could not resolve profile '{reference}'")
@@ -461,6 +472,7 @@ mod tests {
             (ErrorKind::PatternValue, "pattern-value"),
             (ErrorKind::FhirpathConstraint, "fhirpath-constraint"),
             (ErrorKind::TerminologyBinding, "terminology-binding"),
+            (ErrorKind::ReferenceTarget, "reference-target"),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), json!(s));
         }
