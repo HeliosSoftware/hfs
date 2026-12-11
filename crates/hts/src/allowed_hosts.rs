@@ -18,7 +18,8 @@
 //! for no check). Left empty, the check is in force only when
 //! `HTS_SERVER_HOST` is a loopback address, and is off for any other bind.
 //! Whenever it is in force, the loopback names (`localhost`, names under
-//! `.localhost`, `127.0.0.0/8`, `[::1]`) are allowed as well.
+//! `.localhost`, `127.0.0.0/8`, `[::1]`, `[::ffff:127.0.0.1]`) are allowed as
+//! well.
 
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
@@ -101,13 +102,15 @@ fn normalise_host(value: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
+/// Whether `host` is a literal loopback address, an IPv4-mapped one
+/// (`::ffff:127.0.0.1`) included (#3692).
 fn loopback_address(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(host);
     host.parse::<IpAddr>()
-        .is_ok_and(|address| address.is_loopback())
+        .is_ok_and(|address| address.to_canonical().is_loopback())
 }
 
 /// Whether a normalised host can only ever name this machine.
@@ -163,6 +166,9 @@ mod tests {
             "[::1]",
             "[::1]:8090",
             "[0:0:0:0:0:0:0:1]:8090",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:127.0.0.1]:8090",
+            "[::FFFF:7f00:1]:8090",
         ] {
             assert!(allowed.allows(host), "{host}");
         }
@@ -172,6 +178,7 @@ mod tests {
             "notlocalhost",
             "10.0.0.5:8090",
             "[2001:db8::1]:8090",
+            "[::ffff:10.0.0.1]:8090",
             "",
             "two words",
         ] {
@@ -181,14 +188,29 @@ mod tests {
 
     #[test]
     fn every_loopback_bind_form_is_recognised() {
-        for bind in ["127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost"] {
+        for bind in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+            "localhost",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "::ffff:7f00:1",
+        ] {
             assert!(AllowedHosts::new(bind, "").is_enforced(), "{bind}");
         }
     }
 
     #[test]
     fn another_bind_is_unrestricted_until_hosts_are_listed() {
-        for bind in ["0.0.0.0", "::", "10.0.0.5", "hts.internal"] {
+        for bind in [
+            "0.0.0.0",
+            "::",
+            "10.0.0.5",
+            "::ffff:10.0.0.1",
+            "hts.internal",
+        ] {
             let allowed = AllowedHosts::new(bind, "");
             assert!(!allowed.is_enforced(), "{bind}");
             assert!(allowed.allows("rebind.attacker.example"));

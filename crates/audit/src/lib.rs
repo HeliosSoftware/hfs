@@ -79,7 +79,9 @@ pub use config::{AuditBackend, AuditConfig};
 pub use correlation::{AuditCorrelation, BundleAuditEntry};
 pub use error::{AuditError, AuditResult};
 pub use exclusion::ExclusionFilter;
-pub use middleware::{AuditMiddlewareState, AuditResponseContext, AuditTenant};
+pub use middleware::{
+    AuditMiddlewareState, AuditResponseContext, AuditTenant, DenialRecorded, ForbiddenReason,
+};
 pub use sink::AuditSink;
 #[cfg(feature = "cloudwatch")]
 pub use sinks::CloudWatchLogsSink;

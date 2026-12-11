@@ -20,7 +20,7 @@ use helios_rest::config::{MultitenancyConfig, TenantRoutingMode};
 use helios_rest::export::controller::NamedView;
 use helios_rest::export::{
     CompletedFile, ExportError, ExportJobController, ExportSink, ExportTask, ExportWork,
-    FilesystemSink, InMemoryController, InMemorySink, JobStatus, SubmitError,
+    FilesystemSink, INTERNAL_EXPORT_TEXT, InMemoryController, InMemorySink, JobStatus, SubmitError,
     purge_tenant_export_jobs, register_tenant_purge_controller,
 };
 use serde_json::{Value, json};
@@ -313,6 +313,26 @@ async fn the_registry_reaches_a_registered_controller() {
 
     purge_tenant_export_jobs(tenant).expect("purge");
     assert!(controller.get_status(tenant, &job_id).is_none());
+}
+
+/// The web UI's purge hook shows `client_text()` of this error in the
+/// failed-purge banner (#3640).
+#[tokio::test]
+async fn a_failed_registry_purge_has_a_fixed_client_text() {
+    let tenant = "registry-purge-3640";
+    let sink = FlakyDeleteSink::new();
+    let controller: Arc<dyn ExportJobController> = Arc::new(InMemoryController::new(
+        Arc::new(OneRowRunner),
+        sink.clone(),
+        None,
+    ));
+    register_tenant_purge_controller(&controller);
+    completed_job(controller.as_ref(), tenant).await;
+
+    sink.fail_deletes.store(true, Ordering::SeqCst);
+    let error = purge_tenant_export_jobs(tenant).expect_err("the delete fails");
+    assert!(error.to_string().contains("the sink is unavailable"));
+    assert_eq!(error.client_text(), INTERNAL_EXPORT_TEXT);
 }
 
 #[tokio::test]
