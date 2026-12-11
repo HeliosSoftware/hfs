@@ -1920,6 +1920,26 @@ fn patient_name_search_support(mode: StorageBackendMode) -> helios_ui::PatientNa
     }
 }
 
+/// The startup warning for a server that runs without authentication and
+/// accepts tenants nobody provisioned (#3538), or `None` otherwise.
+///
+/// Such a caller names its own tenant, so a cap or limit counted per tenant
+/// does not bound it; the server-wide budgets for requests without
+/// authentication do, and every such caller draws on the same ones.
+fn anonymous_job_budget_warning(
+    auth_enabled: bool,
+    require_provisioned_tenant: bool,
+) -> Option<&'static str> {
+    (!auth_enabled && !require_provisioned_tenant).then_some(
+        "Authentication is disabled and HFS_TENANT_REQUIRE_PROVISIONED=false: a caller chooses \
+         its tenant, so per-tenant caps and limits do not bound it. Only the server-wide budgets \
+         HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS, HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS and \
+         HFS_EXPORT_MAX_JOBS_ANONYMOUS bound jobs started without authentication, and all \
+         callers share them: one caller can hold every place. Enable authentication, or set \
+         HFS_TENANT_REQUIRE_PROVISIONED=true so only provisioned tenants are accepted.",
+    )
+}
+
 /// Initializes the authentication subsystem from environment configuration.
 ///
 /// When audit is enabled, the auth middleware uses an `AuditBridge` to record
@@ -2340,6 +2360,13 @@ async fn main() -> anyhow::Result<()> {
         &config.base_url,
     )
     .await?;
+
+    if let Some(message) = anonymous_job_budget_warning(
+        auth_config.enabled,
+        config.multitenancy.require_provisioned_tenant,
+    ) {
+        warn!("{message}");
+    }
 
     let audit_config = AuditConfig::from_env();
 
@@ -5725,6 +5752,27 @@ mod tests {
         ] {
             assert!(logged.contains(host), "`{host}` missing from {logged}");
         }
+    }
+
+    #[test]
+    fn anonymous_job_budget_warning_needs_auth_off_and_unprovisioned_tenants_accepted() {
+        let warning = anonymous_job_budget_warning(false, false)
+            .expect("authentication off and any tenant accepted");
+        for variable in [
+            "HFS_TENANT_REQUIRE_PROVISIONED",
+            "HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS",
+            "HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS",
+            "HFS_EXPORT_MAX_JOBS_ANONYMOUS",
+        ] {
+            assert!(
+                warning.contains(variable),
+                "`{variable}` missing: {warning}"
+            );
+        }
+
+        assert_eq!(anonymous_job_budget_warning(false, true), None);
+        assert_eq!(anonymous_job_budget_warning(true, false), None);
+        assert_eq!(anonymous_job_budget_warning(true, true), None);
     }
 
     #[test]
