@@ -611,6 +611,122 @@ pub async fn deleted_resources_are_refused_on_every_read_path(server: &TestServe
     );
 }
 
+async fn patch_status(server: &TestServer, token: &str, path: &str) -> axum_test::TestResponse {
+    let ops = json!([{"op": "replace", "path": "/status", "value": "amended"}]);
+    server
+        .patch(path)
+        .add_header(AUTHORIZATION, bearer(token))
+        .content_type("application/json-patch+json")
+        .bytes(serde_json::to_vec(&ops).unwrap().into())
+        .await
+}
+
+/// What a p1 token is told by PATCH, PUT and instance history of
+/// `Observation/{id}`: a label, the status and the OperationOutcome issues
+/// (code and text) of each answer. The history is asked directly and as a
+/// batch `GET` entry.
+async fn write_and_history_answers(server: &TestServer, id: &str) -> Vec<(String, u16, Value)> {
+    let path = format!("/Observation/{id}");
+    let history = format!("Observation/{id}/_history");
+    let mut answers = Vec::new();
+
+    let r = patch_status(server, P1_WRITE, &path).await;
+    answers.push((
+        format!("PATCH {id}"),
+        r.status_code().as_u16(),
+        r.json::<Value>()["issue"].clone(),
+    ));
+    let r = put(server, P1_WRITE, &path, observation(id, "Patient/p1")).await;
+    answers.push((
+        format!("PUT {id}"),
+        r.status_code().as_u16(),
+        r.json::<Value>()["issue"].clone(),
+    ));
+    for token in [P1_READ, P1_WRITE] {
+        let r = get(server, token, &format!("/{history}")).await;
+        answers.push((
+            format!("history of {id} with {token}"),
+            r.status_code().as_u16(),
+            r.json::<Value>()["issue"].clone(),
+        ));
+    }
+    let r = post_bundle(server, P1_READ, &get_entries("batch", &[history.as_str()])).await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+    let bundle: Value = r.json();
+    let entry = &bundle["entry"][0];
+    answers.push((
+        format!("batch GET history of {id}"),
+        entry_status(entry),
+        entry["response"]["outcome"]["issue"].clone(),
+    ));
+
+    answers
+}
+
+/// PATCH, PUT and instance history answer a `patient/` scope the same for a
+/// deleted resource as for a live one outside the compartment: same status,
+/// issue code and text (#3643), so the delete of another patient's resource
+/// is not observable there either. An unknown id stays `404` for PATCH.
+pub async fn deleted_resources_are_refused_on_patch_update_and_history(server: &TestServer) {
+    let before = write_and_history_answers(server, "o2").await;
+    for (label, status, issue) in &before {
+        assert_eq!(*status, 403, "{label} before the delete: {issue}");
+        assert_eq!(issue[0]["code"], "forbidden", "{label} before the delete");
+    }
+
+    for path in ["/Observation/o2", "/Observation/o1"] {
+        let deleted = server
+            .delete(path)
+            .add_header(AUTHORIZATION, bearer(SYSTEM))
+            .await;
+        assert!(
+            deleted.status_code().is_success(),
+            "delete {path}: {} {}",
+            deleted.status_code(),
+            deleted.text()
+        );
+    }
+
+    let after = write_and_history_answers(server, "o2").await;
+    assert_eq!(after, before, "the answers must not change with the delete");
+
+    // The refused PUT did not restore the resource.
+    let status = get(server, SYSTEM, "/Observation/o2").await.status_code();
+    assert!(
+        status == StatusCode::GONE || status == StatusCode::NOT_FOUND,
+        "Observation/o2 after the refused PUT: {status}"
+    );
+
+    // A tombstone has no payload to judge, so the launch patient's own
+    // deleted resource is refused too, as its read is (#2976).
+    for (label, status, issue) in write_and_history_answers(server, "o1").await {
+        assert_eq!(status, 403, "{label} after the delete: {issue}");
+        assert_eq!(issue[0]["code"], "forbidden", "{label} after the delete");
+    }
+
+    assert_eq!(
+        patch_status(server, P1_WRITE, "/Observation/nope")
+            .await
+            .status_code(),
+        StatusCode::NOT_FOUND,
+        "PATCH of an unknown id"
+    );
+    assert_eq!(
+        patch_status(server, P1_WRITE, "/Observation/o3")
+            .await
+            .status_code(),
+        StatusCode::OK,
+        "PATCH of a live resource of the launch patient"
+    );
+    assert_eq!(
+        get(server, P1_READ, "/Observation/o3/_history")
+            .await
+            .status_code(),
+        StatusCode::OK,
+        "history of a live resource of the launch patient"
+    );
+}
+
 pub async fn searches_are_filtered_to_the_compartment_whatever_the_client_asks(
     server: &TestServer,
 ) {
@@ -1698,7 +1814,7 @@ pub async fn patient_export_is_pinned_to_the_launch_patient(server: &TestServer)
 #[macro_export]
 macro_rules! patient_scope_suite {
     ($factory:path) => {
-        $crate::patient_scope_suite!(@each $factory; the_issue_repro_is_closed, the_launch_patient_and_its_resources_are_readable, other_patients_resources_are_refused_on_every_read_path, deleted_resources_are_refused_on_every_read_path, searches_are_filtered_to_the_compartment_whatever_the_client_asks, includes_outside_the_compartment_are_dropped, included_types_outside_the_scopes_are_dropped, the_omitted_types_outcome_does_not_depend_on_the_data, compartment_search_includes_outside_the_compartment_are_dropped, compartment_search_does_not_return_linked_patients, chained_and_has_hops_are_judged_like_direct_searches, types_outside_the_patient_compartment_are_not_reachable, compartment_paths_are_the_launch_patients_only, endpoints_that_cannot_be_confined_are_refused, writes_stay_inside_the_compartment, bundles_confine_reads_and_refuse_writes, bundle_history_entries_are_confined_like_the_direct_requests, transaction_get_entries_are_confined_by_their_own_scope, a_patient_scope_without_a_usable_launch_patient_is_refused_everywhere, a_wider_context_scope_is_not_confined_but_the_patient_scope_still_is, unrestricted_callers_are_unchanged, patient_export_is_pinned_to_the_launch_patient);
+        $crate::patient_scope_suite!(@each $factory; the_issue_repro_is_closed, the_launch_patient_and_its_resources_are_readable, other_patients_resources_are_refused_on_every_read_path, deleted_resources_are_refused_on_every_read_path, deleted_resources_are_refused_on_patch_update_and_history, searches_are_filtered_to_the_compartment_whatever_the_client_asks, includes_outside_the_compartment_are_dropped, included_types_outside_the_scopes_are_dropped, the_omitted_types_outcome_does_not_depend_on_the_data, compartment_search_includes_outside_the_compartment_are_dropped, compartment_search_does_not_return_linked_patients, chained_and_has_hops_are_judged_like_direct_searches, types_outside_the_patient_compartment_are_not_reachable, compartment_paths_are_the_launch_patients_only, endpoints_that_cannot_be_confined_are_refused, writes_stay_inside_the_compartment, bundles_confine_reads_and_refuse_writes, bundle_history_entries_are_confined_like_the_direct_requests, transaction_get_entries_are_confined_by_their_own_scope, a_patient_scope_without_a_usable_launch_patient_is_refused_everywhere, a_wider_context_scope_is_not_confined_but_the_patient_scope_still_is, unrestricted_callers_are_unchanged, patient_export_is_pinned_to_the_launch_patient);
     };
     (@each $factory:path; $($name:ident),* $(,)?) => {
         $(

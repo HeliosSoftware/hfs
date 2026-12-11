@@ -4,6 +4,8 @@
 //!
 //! - a `POST` with no `Content-Type` (sent without a preflight) and a
 //!   preflighted `DELETE` / `PUT` from another origin store nothing;
+//! - a `GET` that changes state (`$export` kick-off, `$get-ws-binding-token`)
+//!   from another origin is refused too;
 //! - an origin listed in `HFS_CORS_ORIGINS` may write, `*` lists none;
 //! - requests without browser provenance headers, same-origin requests,
 //!   reads and search by `POST` are not affected;
@@ -17,6 +19,7 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum_test::TestServer;
 use helios_audit::ExclusionFilter;
+use helios_audit::exclusion::ExclusionRule;
 use helios_auth::{AuthConfig, AuthError, AuthProvider, Principal};
 use helios_persistence::backends::sqlite::{SqliteBackend, SqliteBackendConfig};
 use helios_rest::{AuthMiddlewareState, ServerConfig};
@@ -243,6 +246,61 @@ async fn cross_site_reads_and_search_by_post_are_not_refused() {
     assert_eq!(search.status_code(), StatusCode::OK);
 }
 
+/// The `GET` routes that change state, as a browser on another origin sends
+/// them once the default CORS configuration has answered its preflight.
+#[tokio::test]
+async fn a_cross_site_get_that_changes_state_is_refused() {
+    let server = server("*");
+
+    for path in ["/$export", "/Patient/$export", "/Group/g1/$export"] {
+        let kick_off = server
+            .get(path)
+            .add_header("x-tenant-id", TENANT)
+            .add_header("prefer", "respond-async")
+            .add_header("origin", EVIL_ORIGIN)
+            .add_header("sec-fetch-site", "cross-site")
+            .await;
+        assert_refused(&kick_off);
+
+        let direct = server
+            .get(path)
+            .add_header("x-tenant-id", TENANT)
+            .add_header("prefer", "respond-async")
+            .await;
+        assert_ne!(direct.status_code(), StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let token = server
+        .get("/Subscription/s1/$get-ws-binding-token")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .await;
+    assert_refused(&token);
+
+    let same_origin = server
+        .get("/Subscription/s1/$get-ws-binding-token")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("sec-fetch-site", "same-origin")
+        .await;
+    assert_ne!(same_origin.status_code(), StatusCode::FORBIDDEN);
+}
+
+/// A listed origin may send them, as it may write.
+#[tokio::test]
+async fn a_listed_origin_may_send_a_get_that_changes_state() {
+    let server = server(APP_ORIGIN);
+
+    let listed = server
+        .get("/$export")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("prefer", "respond-async")
+        .add_header("origin", APP_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .await;
+    assert_ne!(listed.status_code(), StatusCode::FORBIDDEN);
+}
+
 /// Rejects every bearer.
 struct RejectingProvider;
 
@@ -285,4 +343,105 @@ async fn with_authentication_on_the_bearer_decides_not_the_origin() {
         .add_header("sec-fetch-site", "cross-site")
         .await;
     assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+}
+
+#[derive(Clone, Default)]
+struct CollectorSink {
+    events: Arc<std::sync::Mutex<Vec<helios_fhir::r4::AuditEvent>>>,
+}
+
+#[async_trait]
+impl helios_audit::AuditSink for CollectorSink {
+    async fn record(&self, event: helios_fhir::r4::AuditEvent) {
+        self.events.lock().expect("collector poisoned").push(event);
+    }
+    async fn flush(&self) {}
+    fn name(&self) -> &str {
+        "collector"
+    }
+}
+
+impl CollectorSink {
+    fn events(&self) -> Vec<Value> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .collect()
+    }
+}
+
+fn details(event: &Value, name: &str) -> Vec<String> {
+    event["entity"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entity| entity["detail"].as_array().into_iter().flatten())
+        .filter(|d| d["type"] == name)
+        .filter_map(|d| d["valueString"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn audited_server(sink: &CollectorSink, excluded: Vec<ExclusionRule>) -> TestServer {
+    let audit = Arc::new(helios_audit::AuditMiddlewareState {
+        sink: Arc::new(sink.clone()),
+        config: helios_audit::AuditConfig::default(),
+        exclusion_filter: ExclusionFilter::new(excluded),
+    });
+    let app = helios_rest::create_app_with_auth(
+        backend(),
+        config("*"),
+        AuthConfig::default(),
+        None,
+        Some(audit),
+    );
+    TestServer::new(app).expect("test server")
+}
+
+/// The refusal used to leave no AuditEvent (#3476).
+#[tokio::test]
+async fn a_refused_write_is_audited_with_the_origin_it_declared() {
+    let sink = CollectorSink::default();
+    let server = audited_server(&sink, Vec::new());
+
+    let response = server
+        .delete("/Patient/au1")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .await;
+    assert_refused(&response);
+
+    let events = sink.events();
+    assert_eq!(events.len(), 1, "one event for the refusal: {events:?}");
+    let event = &events[0];
+    assert_eq!(event["outcome"], "8");
+    assert_eq!(
+        event["outcomeDesc"],
+        AuthError::CrossOriginRefused.to_string()
+    );
+    assert_eq!(details(event, "origin"), [EVIL_ORIGIN]);
+    assert_eq!(details(event, "sec-fetch-site"), ["cross-site"]);
+}
+
+#[tokio::test]
+async fn a_refused_write_on_an_excluded_path_is_not_audited() {
+    let sink = CollectorSink::default();
+    let server = audited_server(
+        &sink,
+        vec![ExclusionRule {
+            path: "/Patient/au1".to_string(),
+            method: None,
+        }],
+    );
+
+    let response = server
+        .delete("/Patient/au1")
+        .add_header("x-tenant-id", TENANT)
+        .add_header("origin", EVIL_ORIGIN)
+        .add_header("sec-fetch-site", "cross-site")
+        .await;
+    assert_refused(&response);
+    assert!(sink.events().is_empty(), "{:?}", sink.events());
 }
