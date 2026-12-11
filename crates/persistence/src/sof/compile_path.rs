@@ -907,31 +907,109 @@ pub(in crate::sof) fn with_exists_form_only<T>(f: impl FnOnce() -> T) -> T {
 /// each nested `where` doubles the count; past this the `EXISTS` form is kept.
 const MAX_CONTAINS_VARIANTS: usize = 16;
 
-/// The jsonpath filter term that is true for a JSON number or boolean stored
-/// under `field` whose text (`->>`) equals `literal`, or `None` when no such
-/// value exists.
+/// Most `@>` tests one `where(...).exists()` may emit, the patterns and the
+/// guards of [`non_string_guards`] together; past this the `EXISTS` form is
+/// kept.
+const MAX_CONTAINS_TESTS: usize = 32;
+
+/// Whether a stored JSON number or boolean can print (`->>`) as `literal`.
 ///
 /// PostgreSQL prints a JSONB number as an optional `-`, digits without a
 /// leading zero, and an optional fraction, never with an exponent, so only a
-/// literal of that form can equal one. The term compares by value, which also
-/// accepts `8462.0` for `'8462'`: it only selects the rows the `EXISTS` form
-/// then decides.
-fn non_string_leaf_term(field: &str, literal: &str) -> Option<String> {
-    let is_json_number_text = {
-        let unsigned = literal.strip_prefix('-').unwrap_or(literal);
-        let (int, frac) = match unsigned.split_once('.') {
-            Some((int, frac)) => (int, Some(frac)),
-            None => (unsigned, None),
-        };
-        let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
-        digits(int) && (int == "0" || !int.starts_with('0')) && frac.is_none_or(digits)
-    };
-    if !is_json_number_text && literal != "true" && literal != "false" {
-        return None;
+/// literal of that form can equal one.
+fn is_json_number_or_boolean_text(literal: &str) -> bool {
+    if literal == "true" || literal == "false" {
+        return true;
     }
-    // A JSON string is a valid jsonpath member name.
-    let key = serde_json::to_string(field).ok()?;
-    Some(format!("@.{key} == {literal}"))
+    let unsigned = literal.strip_prefix('-').unwrap_or(literal);
+    let (int, frac) = match unsigned.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (unsigned, None),
+    };
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    digits(int) && (int == "0" || !int.starts_with('0')) && frac.is_none_or(digits)
+}
+
+/// The guards for the leaves of `variants` that a stored JSON number or
+/// boolean can equal as text: for each such leaf of each variant, the variant
+/// with that leaf as the number or boolean itself.
+///
+/// `@>` compares numbers by value, so a guard also contains `8462.0` for
+/// `'8462'`; it only selects the rows the `EXISTS` form then decides. The
+/// other leaves of that kind are left out of the guard, because each may be
+/// stored as a string or as a number independently. The remaining leaves can
+/// only equal a string, and stay.
+fn non_string_guards(variants: &[serde_json::Value]) -> Option<Vec<String>> {
+    use serde_json::Value;
+
+    /// Stands for the number in the serialized guard. A literal never holds
+    /// a NUL (the caller refuses one), so nothing else serializes to this.
+    const MARK: &str = "\0number\0";
+
+    /// The paths, as object keys and array indexes, of the leaves a number
+    /// or boolean can equal, with their literals.
+    fn collect(value: &Value, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, String)>) {
+        match value {
+            Value::String(literal) if is_json_number_or_boolean_text(literal) => {
+                out.push((path.clone(), literal.clone()));
+            }
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    path.push(key.clone());
+                    collect(child, path, out);
+                    path.pop();
+                }
+            }
+            Value::Array(items) => {
+                for (idx, child) in items.iter().enumerate() {
+                    path.push(idx.to_string());
+                    collect(child, path, out);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The object holding the leaf at `path`.
+    fn parent<'a>(mut value: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+        for step in &path[..path.len().checked_sub(1)?] {
+            value = match value {
+                Value::Object(fields) => fields.get_mut(step)?,
+                Value::Array(items) => items.get_mut(step.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+        }
+        Some(value)
+    }
+
+    let mark_json = serde_json::to_string(MARK).ok()?;
+    let mut guards = Vec::new();
+    for variant in variants {
+        let mut leaves = Vec::new();
+        collect(variant, &mut Vec::new(), &mut leaves);
+        for (kept, (_, literal)) in leaves.iter().enumerate() {
+            let mut guard = variant.clone();
+            for (idx, (other, _)) in leaves.iter().enumerate() {
+                let holder = parent(&mut guard, other)?.as_object_mut()?;
+                if idx == kept {
+                    *holder.get_mut(other.last()?)? = Value::String(MARK.to_string());
+                } else {
+                    holder.remove(other.last()?);
+                }
+            }
+            // The literal is JSON number or boolean text: written as it is,
+            // so no digit is lost to a float.
+            guards.push(
+                serde_json::to_string(&guard)
+                    .ok()?
+                    .replace(&mark_json, literal),
+            );
+        }
+    }
+    guards.sort();
+    guards.dedup();
+    Some(guards)
 }
 
 /// Builds the schema-verified JSONB containment test for a `WhereExists`
@@ -945,8 +1023,9 @@ fn non_string_leaf_term(field: &str, literal: &str) -> Option<String> {
 /// - when `!env.version_pinned`, every other compiled FHIR version that defines
 ///   the root field agrees on the step cardinalities and string-primitive leaf
 ///   fields;
-/// - no literal is the text of a JSON object or array, and the shapes to
-///   cover stay within [`MAX_CONTAINS_VARIANTS`].
+/// - no literal is the text of a JSON object or array, the shapes to cover
+///   stay within [`MAX_CONTAINS_VARIANTS`], and with their guards within
+///   [`MAX_CONTAINS_TESTS`].
 ///
 /// The schema decides only whether the test is worth emitting and which shape
 /// comes first. The result does not rely on the stored JSON following it:
@@ -983,7 +1062,6 @@ fn try_build_pg_contains_pattern(
     let mut has_nested_where = false;
     // Nested `where` criteria: the child field and its patterns.
     let mut nested: Vec<(&String, &[serde_json::Value])> = Vec::new();
-    let mut non_string_leaves = Vec::new();
     for conj in conjuncts {
         match conj {
             SqlExpr::BinOp {
@@ -1020,7 +1098,6 @@ fn try_build_pg_contains_pattern(
                 } else {
                     obj.insert(field_name.clone(), serde_json::Value::String(lit.clone()));
                     leaf_string_fields.push(field_name.clone());
-                    non_string_leaves.extend(non_string_leaf_term(field_name, lit));
                 }
             }
             SqlExpr::WhereExists {
@@ -1042,7 +1119,6 @@ fn try_build_pg_contains_pattern(
                     return None;
                 }
                 nested.push((sub_field, inner.variants.as_slice()));
-                non_string_leaves.extend(inner.non_string_leaves.iter().cloned());
                 has_nested_where = true;
             }
             _ => return None,
@@ -1133,11 +1209,13 @@ fn try_build_pg_contains_pattern(
         }
         shapes = next;
     }
-    non_string_leaves.sort();
-    non_string_leaves.dedup();
+    let non_string_guards = non_string_guards(&shapes)?;
+    if shapes.len() + non_string_guards.len() > MAX_CONTAINS_TESTS {
+        return None;
+    }
     Some(ContainsPattern {
         variants: shapes,
-        non_string_leaves,
+        non_string_guards,
     })
 }
 

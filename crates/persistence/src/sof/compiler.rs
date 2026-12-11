@@ -942,35 +942,75 @@ mod tests {
                 "select": [{"column": [{"path": "id", "name": "id"}]}]
             })
         };
-        for (code, term) in [
-            ("38341003", r#"@."code" == 38341003"#),
-            ("-1.50", r#"@."code" == -1.50"#),
-            ("0", r#"@."code" == 0"#),
-            ("true", r#"@."code" == true"#),
-            ("false", r#"@."code" == false"#),
-        ] {
+        for code in ["38341003", "-1.50", "0", "true", "false"] {
             let q = compile_pg(view(code)).unwrap();
-            let leaf = format!(r#"{{"code":"{code}"}}"#);
-            let contains = pg_contains(
-                "r.data->'code'",
-                &[
-                    format!(r#"{{"coding":[{leaf}]}}"#),
-                    format!(r#"[{{"coding":[{leaf}]}}]"#),
-                    format!(r#"{{"coding":{leaf}}}"#),
-                    format!(r#"[{{"coding":{leaf}}}]"#),
-                ],
-            );
-            let expected = format!(
-                "({contains} OR (COALESCE((r.data->'code') @? '$.** ? ({term})'::jsonpath, false) \
-                 AND EXISTS (SELECT 1 FROM "
-            );
+            let shapes = |leaf: &str| {
+                pg_contains(
+                    "r.data->'code'",
+                    &[
+                        format!(r#"{{"coding":[{leaf}]}}"#),
+                        format!(r#"[{{"coding":[{leaf}]}}]"#),
+                        format!(r#"{{"coding":{leaf}}}"#),
+                        format!(r#"[{{"coding":{leaf}}}]"#),
+                    ],
+                )
+            };
+            // The string patterns, then the same shapes with the code as the
+            // number or boolean itself (sorted as text) in front of `EXISTS`.
+            let strings = shapes(&format!(r#"{{"code":"{code}"}}"#));
+            let mut guards = [
+                format!(r#"{{"coding":[{{"code":{code}}}]}}"#),
+                format!(r#"[{{"coding":[{{"code":{code}}}]}}]"#),
+                format!(r#"{{"coding":{{"code":{code}}}}}"#),
+                format!(r#"[{{"coding":{{"code":{code}}}}}]"#),
+            ];
+            guards.sort();
+            let guards = pg_contains("r.data->'code'", &guards);
+            let expected = format!("({strings} OR ({guards} AND EXISTS (SELECT 1 FROM ");
             assert!(q.sql.contains(&expected), "{code}: {}", q.sql);
             assert!(
                 q.sql.contains("WHERE (w0.value->>'code' = "),
                 "{code}: {}",
                 q.sql
             );
+            assert!(!q.sql.contains("@?"), "{code}: {}", q.sql);
         }
+        // Two such literals: each guard holds one of them as a number and
+        // leaves the other out, because each may be stored either way.
+        let q = compile_pg(json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path": "code.coding.where(system = '1' and code = '0').exists()"}],
+            "select": [{"column": [{"path": "id", "name": "id"}]}]
+        }))
+        .unwrap();
+        for guard in [r#"{"coding":[{"code":0}]}"#, r#"{"coding":[{"system":1}]}"#] {
+            assert!(
+                q.sql.contains(&format!("@> '{guard}'::jsonb")),
+                "{guard}: {}",
+                q.sql
+            );
+        }
+        assert_eq!(q.sql.matches("@>").count(), 12, "{}", q.sql);
+        // A literal no number prints like stays in the guard of the other.
+        let q = compile_pg(json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Observation",
+            "status": "active",
+            "where": [{"path":
+                "code.coding.where(system = 'http://snomed.info/sct' and code = '38341003').exists()"}],
+            "select": [{"column": [{"path": "id", "name": "id"}]}]
+        }))
+        .unwrap();
+        assert!(
+            q.sql.contains(
+                r#"@> '{"coding":[{"system":"http://snomed.info/sct","code":38341003}]}'::jsonb"#
+            ),
+            "{}",
+            q.sql
+        );
+        assert_eq!(q.sql.matches("@>").count(), 8, "{}", q.sql);
         // No JSON number prints like these, so the patterns alone are exact.
         for code in ["007", "1e3", "1.", ".5", "+1", "8462-4", "NaN", "null"] {
             let q = compile_pg(view(code)).unwrap();

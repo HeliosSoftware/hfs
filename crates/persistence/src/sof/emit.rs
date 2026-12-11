@@ -2343,18 +2343,22 @@ fn lower_expr(expr: &SqlExpr, ctx: &mut ExprCtx<'_>) -> Result<String, SofError>
                     tests.push(format!("({first_step}) @> {lit}::jsonb"));
                 }
                 let mut expr = format!("COALESCE({}, false)", tests.join(" OR "));
-                if !pattern.non_string_leaves.is_empty() {
+                if !pattern.non_string_guards.is_empty() {
                     // A literal that is also the text of a JSON number or
                     // boolean: `->>` matches that stored value and no
-                    // pattern does. Where the focus holds one, the `EXISTS`
-                    // form decides.
-                    let path = format!("$.** ? ({})", pattern.non_string_leaves.join(" || "));
-                    let path_lit = lower_string_literal(&path, ctx.dialect)?;
+                    // pattern above does. Where the focus holds one, the
+                    // `EXISTS` form decides.
+                    let mut guards = Vec::with_capacity(pattern.non_string_guards.len());
+                    for guard in &pattern.non_string_guards {
+                        let lit = lower_string_literal(guard, ctx.dialect)?;
+                        guards.push(format!("({first_step}) @> {lit}::jsonb"));
+                    }
                     let unnest = emit_where_exists_unnest(focus, iter_alias, ctx)?;
                     let pred_sql = lower_expr(predicate, ctx)?;
                     expr = format!(
-                        "({expr} OR (COALESCE(({first_step}) @? {path_lit}::jsonpath, false) \
-                         AND EXISTS (SELECT 1 {unnest} WHERE {pred_sql})))"
+                        "({expr} OR (COALESCE({}, false) \
+                         AND EXISTS (SELECT 1 {unnest} WHERE {pred_sql})))",
+                        guards.join(" OR ")
                     );
                 }
                 return Ok(if *negate {

@@ -30,19 +30,20 @@ use std::sync::Arc;
 ///   accepts (each focus step stored as an array or as a single value). The
 ///   criterion holds when `<focus root>->'<first focus field>'` contains any
 ///   of them.
-/// - `non_string_leaves` covers a leaf stored as a JSON number or boolean
+/// - `non_string_guards` covers a leaf stored as a JSON number or boolean
 ///   whose text equals the literal (`"code": 8462` against `code = '8462'`).
 ///   No pattern can express that comparison, because `@>` compares numbers by
-///   value and `->>` by text. Each entry is a jsonpath filter term that is
-///   true for every such value; where one matches, the `EXISTS` form decides.
+///   value and `->>` by text (`8462.0` equals `8462` but prints differently).
+///   Each entry is a pattern, as JSON text, that contains every such value
+///   and possibly more; where one matches, the `EXISTS` form decides.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContainsPattern {
     /// Patterns for `<focus root>->'<first focus field>'`, the shape the FHIR
     /// schema declares first. Never empty.
     pub variants: Vec<serde_json::Value>,
-    /// jsonpath filter terms such as `@."code" == 8462`; empty when no
-    /// literal is also the text of a JSON number or boolean.
-    pub non_string_leaves: Vec<String>,
+    /// Patterns for the same value, as JSON text, with one leaf as a JSON
+    /// number or boolean; empty when no literal is also the text of one.
+    pub non_string_guards: Vec<String>,
 }
 
 /// A dialect-independent value-level SQL expression.
