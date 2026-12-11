@@ -274,6 +274,17 @@ through the service token (`pages/compartments-degraded.html`, covered by
 `e2e/tests/auth/degraded.spec.ts`). A short-lived auto-minted token is the
 planned follow-up (`crates/auth/src/outbound.rs`).
 
+The two registries are cached per tenant and FHIR version (`SpCatalog`,
+`CompartmentCatalog`), but only for the tenant the answer was produced for
+(#2801). The FHIR API answers a self-call for the tenant in the token's claim
+and ignores a differing `X-Tenant-ID` unless strict validation is on. A read
+is cached under the selected tenant only when the session's verified token is
+bound to that tenant and the request sent no `Authorization` header of its
+own. Any other read (a `system/*.r` session that selected another tenant, a
+forwarded bearer) is fetched for that request and not kept, and its
+`?refresh=1` drops nothing. Pass `rt.catalog()` (`RequestTenant::catalog`)
+to the catalogs, never `&rt.id`.
+
 ### Per-user preferences
 
 Theme, nav state, FHIR version, tenant, saved/recent queries, and — since

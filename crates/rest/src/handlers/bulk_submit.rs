@@ -464,8 +464,10 @@ fn check_poll_rate_limit(
 /// Refuses a kick-off whose `manifestUrl` or `oauthMetadataUrl` is outside
 /// the trusted Data Provider origins (`HFS_BULK_SUBMIT_TRUSTED_PROVIDERS`)
 /// before anything is stored: the worker would refuse the fetch anyway, and
-/// the submitter learns it now rather than from a failed manifest. With no
-/// list configured every origin is accepted.
+/// the submitter learns it now rather than from a failed manifest. An
+/// `oauthMetadataUrl` must be at a provider origin: one the list names only
+/// as a destination of another origin's tokens is refused too (#3632). With
+/// no list configured every origin is accepted.
 fn check_sources(req: &SubmitRequest, cfg: &BulkSubmitConfig) -> RestResult<()> {
     let trusted = TrustedProviders::parse(&cfg.trusted_providers)
         .unwrap_or_default()
@@ -473,14 +475,14 @@ fn check_sources(req: &SubmitRequest, cfg: &BulkSubmitConfig) -> RestResult<()> 
     let named = req
         .manifest_url
         .iter()
-        .map(|url| ("manifestUrl", url))
+        .map(|url| ("manifestUrl", url, trusted.refusal(url)))
         .chain(
             req.oauth_metadata_urls
                 .iter()
-                .map(|url| ("oauthMetadataUrl", url)),
+                .map(|url| ("oauthMetadataUrl", url, trusted.provider_refusal(url))),
         );
-    for (parameter, url) in named {
-        if let Some(reason) = trusted.refusal(url) {
+    for (parameter, url, refusal) in named {
+        if let Some(reason) = refusal {
             return Err(bad_request(format!(
                 "`{parameter}` {} {reason}",
                 redact_url(url)
@@ -2074,6 +2076,24 @@ mod tests {
         let err = refusal(&["https://auth.example"]).expect("the manifest origin is unlisted");
         assert!(err.contains("manifestUrl"), "{err}");
         assert!(!err.contains("secret123"), "{err}");
+
+        // A destination serves the manifest, not the metadata (#3632).
+        assert_eq!(
+            refusal(&["https://auth.example=>https://provider.example"]),
+            None
+        );
+        let err = refusal(&["https://provider.example=>https://auth.example"])
+            .expect("the metadata origin is only a destination");
+        assert!(err.contains("oauthMetadataUrl"), "{err}");
+        assert!(err.contains("only as a destination"), "{err}");
+        assert_eq!(
+            refusal(&[
+                "https://provider.example=>https://auth.example",
+                "https://auth.example"
+            ]),
+            None,
+            "listed bare as well, the destination is a provider"
+        );
     }
 
     #[test]
