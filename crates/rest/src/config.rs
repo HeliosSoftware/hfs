@@ -43,7 +43,7 @@
 //! | `HFS_VALIDATION_META_PROFILES` | true | Validate against `meta.profile` claims |
 //! | `HFS_VALIDATION_UNKNOWN_PROFILE` | warn | Unresolvable profiles: warn, error, or ignore |
 //! | `HFS_VALIDATION_CONSTRAINTS` | true | Evaluate FHIRPath invariants |
-//! | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | 10000 | Time one resource's FHIRPath invariants may take; the ones not reached are reported as one error (0 = no limit) |
+//! | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | 10000 | Time one resource's FHIRPath invariants may take; it also ends an invariant that is running, and the ones not reached or not finished are reported as one error (0 = no limit) |
 //! | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | dom-6 | Comma-separated constraint ids to skip |
 //! | `HFS_VALIDATION_TERMINOLOGY` | embedded | Required-binding checks: embedded (offline FHIR core value sets), remote (`$validate-code` against `HFS_TERMINOLOGY_SERVER`; an answer over 1 MiB, or over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is smaller, fails the check), or off |
 //! | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | 3000 | Per-check terminology timeout |
@@ -819,9 +819,11 @@ pub struct ValidationConfig {
     /// Evaluate FHIRPath invariant constraints.
     pub constraints: bool,
     /// How long one resource's FHIRPath invariants may take, in
-    /// milliseconds; `0` is no limit. Invariants not reached in that time
-    /// are reported as a single error issue, so under `enforce` a resource
-    /// that runs out the budget is rejected, not stored unchecked.
+    /// milliseconds; `0` is no limit. The budget also ends an invariant
+    /// that is running when it runs out. Invariants not reached or not
+    /// finished in that time are reported as a single error issue, so under
+    /// `enforce` a resource that runs out the budget is rejected, not
+    /// stored unchecked.
     pub constraint_budget_ms: u64,
     /// Constraint ids never evaluated (comma-separated in the env var).
     pub suppress_constraints: Vec<String>,
