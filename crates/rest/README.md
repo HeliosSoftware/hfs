@@ -966,7 +966,7 @@ which subject failed without parsing the message.
 | `HFS_SOF_RUNNER_HEADER` | `false` | Add an `X-HFS-Runner` response header naming the runner that served a `$sql-run` ViewDefinition request (`sqlite-indb`, `postgres-indb`, `in-process`). Off by default: it discloses the storage backend; turn it on for debugging. |
 | `HFS_SOF_PEEK_ENABLED` | `true` | Master switch for `$sql-run` `Prefer: peek` bounded preview mode. When `false`, `Prefer: peek` is ignored everywhere (no `Preference-Applied`, no `/metadata` extension, and `$sql-export` ignores it as well). |
 | `HFS_SOF_PEEK_DEFAULT_WAIT_SECS` | `5` | Default wall-clock budget, seconds, for `$sql-run` `Prefer: peek` when the caller omits `wait=N` (must be ≥ 1 and ≤ `HFS_SOF_PEEK_MAX_WAIT_SECS`). |
-| `HFS_SOF_PEEK_MAX_WAIT_SECS` | `30` | Maximum wall-clock budget, seconds, for `$sql-run` `Prefer: peek, wait=N`. Larger caller values are clamped to `min(HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT − 1)`. |
+| `HFS_SOF_PEEK_MAX_WAIT_SECS` | `30` | Maximum wall-clock budget, seconds, for `$sql-run` `Prefer: peek, wait=N`. Larger caller values are clamped to `min(HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT − 1)`. Must be ≥ 1 and ≤ 3600; the server refuses to start otherwise. |
 | `HFS_SOF_PEEK_MAX_RESOURCES` | `50000` | Maximum live resources read per relation during a `$sql-run` peek before stopping with `stop=scan` (must be ≥ 1). |
 | `HFS_SOF_PEEK_MAX_PATIENTS` | `1000` | Maximum `patients=K` value accepted on `Prefer: peek; patients=K` (must be ≥ 1). |
 | `HFS_EXPORT_SINK` | `fs` | Output sink for finished shards: `fs` (local filesystem) or `s3`. Any other value fails startup, and `s3` fails startup on a build without the `s3` feature. Not checked when `HFS_SOF_ENABLED=false`. |

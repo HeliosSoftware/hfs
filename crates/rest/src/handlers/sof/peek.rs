@@ -241,10 +241,13 @@ impl PeekRequest {
             }
         };
 
+        // `validate()` refuses a larger `HFS_SOF_PEEK_MAX_WAIT_SECS` at
+        // startup; the bound is applied here as well so that no settings
+        // value can make a deadline (`Instant + wait`) overflow.
         let max_allowed = settings
             .max_wait_secs
             .min(request_timeout_secs.saturating_sub(1))
-            .max(1);
+            .clamp(1, crate::config::SOF_PEEK_MAX_WAIT_SECS_LIMIT);
         let effective_wait_secs = requested_wait.min(max_allowed).max(1);
 
         let strict = handling_pref
@@ -2618,6 +2621,27 @@ mod tests {
             "return=minimal",
             "PEEK=prefix"
         ])));
+    }
+
+    /// No settings value lets a caller's `wait` reach the point where
+    /// `Instant + wait` overflows.
+    #[test]
+    fn wait_never_exceeds_the_upper_bound_whatever_the_settings() {
+        let mut s = default_settings();
+        s.max_wait_secs = u64::MAX;
+        let req = PeekRequest::from_headers(
+            &headers_with(&["peek, wait=18446744073709551615"]),
+            &s,
+            u64::MAX,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            req.effective_wait_secs,
+            crate::config::SOF_PEEK_MAX_WAIT_SECS_LIMIT
+        );
+        let deadline = Instant::now() + Duration::from_secs(req.effective_wait_secs);
+        assert!(deadline > Instant::now());
     }
 
     #[test]

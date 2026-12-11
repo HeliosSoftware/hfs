@@ -1985,6 +1985,12 @@ impl BulkSubmitConfig {
     }
 }
 
+/// Upper bound, in seconds, for `HFS_SOF_PEEK_MAX_WAIT_SECS` (one hour).
+///
+/// A peek deadline is `Instant::now() + wait`. The bound keeps that sum far
+/// from overflow on every platform, and no preview is meant to wait longer.
+pub const SOF_PEEK_MAX_WAIT_SECS_LIMIT: u64 = 3600;
+
 /// Server configuration for the FHIR REST API.
 ///
 /// This struct can be constructed from environment variables using [`ServerConfig::from_env`],
@@ -2720,7 +2726,8 @@ pub struct ServerConfig {
 
     /// Maximum wall-clock budget (seconds) accepted for `$sql-run`
     /// `Prefer: peek, wait=N`. Larger client `wait` values are clamped to
-    /// `min(HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT - 1)`.
+    /// `min(HFS_SOF_PEEK_MAX_WAIT_SECS, HFS_REQUEST_TIMEOUT - 1)`. Must be at
+    /// least 1 and at most 3600 ([`SOF_PEEK_MAX_WAIT_SECS_LIMIT`]).
     #[arg(long, env = "HFS_SOF_PEEK_MAX_WAIT_SECS", default_value = "30")]
     pub sof_peek_max_wait_secs: u64,
 
@@ -3428,6 +3435,12 @@ impl ServerConfig {
         if self.sof_peek_max_wait_secs == 0 {
             errors.push("HFS_SOF_PEEK_MAX_WAIT_SECS cannot be 0".to_string());
         }
+        if self.sof_peek_max_wait_secs > SOF_PEEK_MAX_WAIT_SECS_LIMIT {
+            errors.push(format!(
+                "HFS_SOF_PEEK_MAX_WAIT_SECS ({}) cannot exceed {SOF_PEEK_MAX_WAIT_SECS_LIMIT}",
+                self.sof_peek_max_wait_secs
+            ));
+        }
         if self.sof_peek_default_wait_secs > self.sof_peek_max_wait_secs {
             errors.push(format!(
                 "HFS_SOF_PEEK_DEFAULT_WAIT_SECS ({}) cannot exceed HFS_SOF_PEEK_MAX_WAIT_SECS ({})",
@@ -3886,6 +3899,16 @@ mod tests {
             (
                 (|c: &mut ServerConfig| c.sof_peek_max_wait_secs = 0) as fn(&mut ServerConfig),
                 "HFS_SOF_PEEK_MAX_WAIT_SECS",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_wait_secs = SOF_PEEK_MAX_WAIT_SECS_LIMIT + 1)
+                    as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_WAIT_SECS (3601) cannot exceed 3600",
+            ),
+            (
+                (|c: &mut ServerConfig| c.sof_peek_max_wait_secs = u64::MAX)
+                    as fn(&mut ServerConfig),
+                "HFS_SOF_PEEK_MAX_WAIT_SECS (18446744073709551615) cannot exceed 3600",
             ),
             (
                 (|c: &mut ServerConfig| {

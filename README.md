@@ -426,7 +426,7 @@ for the full `HFS_EXPORT_*` table.
 | `HFS_SOF_SQLQUERY_TIMEOUT_SECS` | `30` | Timeout, seconds, for a SQL Query. On SQLite and PostgreSQL the query is one statement in the primary database and this bounds it (on PostgreSQL as `SET LOCAL statement_timeout`, so `HFS_PG_STATEMENT_TIMEOUT_MS` does not cut it short). On MongoDB and S3 it bounds each step: the query's own SQL, each SQL View's, and the materialization of each ViewDefinition it depends on; a `$sql-export` job there bounds each statement but not the read of a dependency as a whole. Exceeding it answers `504` with code `timeout` |
 | `HFS_SOF_PEEK_ENABLED` | `true` | Master switch for `$sql-run` `Prefer: peek` bounded preview mode |
 | `HFS_SOF_PEEK_DEFAULT_WAIT_SECS` | `5` | Default wall-clock budget, seconds, for `$sql-run` `Prefer: peek` (must be ≥ 1 and ≤ `HFS_SOF_PEEK_MAX_WAIT_SECS`) |
-| `HFS_SOF_PEEK_MAX_WAIT_SECS` | `30` | Maximum wall-clock budget, seconds, for `$sql-run` `Prefer: peek, wait=N` (clamped below `HFS_REQUEST_TIMEOUT − 1`) |
+| `HFS_SOF_PEEK_MAX_WAIT_SECS` | `30` | Maximum wall-clock budget, seconds, for `$sql-run` `Prefer: peek, wait=N` (must be ≥ 1 and ≤ 3600; clamped below `HFS_REQUEST_TIMEOUT − 1`) |
 | `HFS_SOF_PEEK_MAX_RESOURCES` | `50000` | Maximum live resources read per relation during a `$sql-run` peek before `stop=scan` |
 | `HFS_SOF_PEEK_MAX_PATIENTS` | `1000` | Maximum `patients=K` value accepted on `Prefer: peek; patients=K` |
 | `HFS_EXPORT_SINK` | `fs` | Output sink for finished shards: `fs` (local filesystem) or `s3`. Any other value fails startup; `s3` fails startup on a build without the `s3` feature. Not checked when `HFS_SOF_ENABLED=false` |
