@@ -108,6 +108,31 @@ async fn an_explicit_full_page_selection_is_persisted() {
     );
 }
 
+/// A selection that arrives as a navigation from another site is rendered
+/// and not persisted (#3663).
+#[tokio::test]
+async fn a_selection_from_another_site_is_not_persisted() {
+    let store = Arc::new(InMemorySettingsStore::new());
+    let resp = app_with(store.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/ui?types=Patient,Observation&window=24h&all=1")
+                .header(HeaderName::from_static("sec-fetch-site"), "cross-site")
+                .header(HeaderName::from_static("sec-fetch-mode"), "navigate")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    assert_eq!(
+        stored_dashboard(&store),
+        None,
+        "a selection sent from another site must not be written"
+    );
+}
+
 /// The `dash-live` polling refresh must not write settings, even though its
 /// poll URL carries the current selection — otherwise every refresh tick
 /// would hit the store.

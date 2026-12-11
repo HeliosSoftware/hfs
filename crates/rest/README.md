@@ -320,6 +320,7 @@ The server is configured via environment variables:
 | `HFS_DATABASE_URL` | - | Database connection string |
 | `HFS_TENANT_ROUTING_MODE` | header_only | Tenant routing mode |
 | `HFS_TENANT_STRICT_VALIDATION` | false | Error on tenant mismatch |
+| `HFS_TENANT_REQUIRE_PROVISIONED` | false | Reject (`404`) a request for a tenant that was not provisioned through the admin API (backends that keep a tenant registry). While this and authentication are both off, a caller chooses its tenant, so per-tenant caps do not bound it: only the shared `HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS`, `HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS` and `HFS_EXPORT_MAX_JOBS_ANONYMOUS` budgets do, and startup logs a warning saying so |
 | `HFS_AUTH_TENANT_CLAIM` | tenant_id | JWT claim carrying the tenant id (read by `helios-auth`) |
 | `HFS_AUTH_REQUIRE_TENANT_CLAIM` | false | Refuse (`401`) a token without the tenant claim instead of serving it from the default tenant; a token whose scopes are all `system/` scopes is exempt (read by `helios-auth`) |
 
@@ -394,7 +395,7 @@ Bulk export is available on the `sqlite`, `postgres`, `sqlite-elasticsearch`, an
 | `HFS_BULK_EXPORT_WORKER_CONCURRENCY` | `2` | In-process worker pool size. |
 | `HFS_BULK_EXPORT_DISABLE_LOCAL_WORKER` | `false` | Disable in-pod workers (use a separate exporter deployment). |
 | `HFS_BULK_EXPORT_MAX_CONCURRENT_PER_TENANT` | `4` | Per-tenant active-job cap (kick-off returns `429` if exceeded). |
-| `HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS` | `16` | Server-wide active-job cap, counted across all tenants, applied to a kick-off without an authenticated principal (must be ≥ 1; kick-off returns `429` if exceeded). With authentication off the tenant is whatever the caller names, so the per-tenant cap alone does not bound one caller. |
+| `HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS` | `16` | Server-wide active-job cap, counted across all tenants, applied to a kick-off without an authenticated principal (must be ≥ 1; kick-off returns `429` if exceeded). With authentication off the tenant is whatever the caller names, so the per-tenant cap alone does not bound one caller. With authentication off and `HFS_TENANT_REQUIRE_PROVISIONED=false`, startup logs a warning that this shared budget is the only bound on such callers. |
 | `HFS_BULK_EXPORT_MAX_ATTEMPTS` | `3` | How many times one job may be claimed before it is failed as abandoned. A run that meets a transient storage failure (an error answered with `503`) leaves its lease to lapse; the next claim restarts the export from scratch and spends one of these. A transient failure on the last attempt fails the job with `export failed: storage temporarily unavailable; retry the export` (#2384). |
 | `HFS_BULK_EXPORT_BATCH_SIZE` | `1000` | Resources per export batch. |
 | `HFS_BULK_EXPORT_LEASE_DURATION` | `60` | Initial lease length, seconds. Must be greater than the heartbeat interval. |
@@ -489,11 +490,16 @@ them, and exposes results through a status manifest.
   that routes the request or frames the transfer is refused with `400` on the
   kick-off: `Host`, `Range`, `If-Range`, `Accept-Encoding`, `Content-Length`,
   `Transfer-Encoding`, `Connection`, `TE`, `Trailer`, `Upgrade`, `Keep-Alive`,
-  `Proxy-*`, `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Original-URL`,
-  `X-Rewrite-URL`, `X-HTTP-Method-Override`, `X-HTTP-Method` and
-  `X-Method-Override`. The trusted-provider check judges the URL, and `Host` or a
-  forwarding or rewrite header would otherwise pick the backend, path or method
-  that answers on an origin that trusts it.
+  `Proxy-*`, `Forwarded`, `X-Forwarded`, `X-Forwarded-*`, `X-Host`,
+  `X-Original-Host`, `X-Original-Forwarded-For`, `X-Real-IP`, `X-Client-IP`,
+  `True-Client-IP`, `X-Cluster-Client-IP`, `CF-Connecting-IP`,
+  `Fastly-Client-IP`, `X-Envoy-*`, `X-Original-URL`, `X-Rewrite-URL`,
+  `X-Original-Method`, `X-HTTP-Method-Override`, `X-HTTP-Method` and
+  `X-Method-Override`. `_` in a name is read as `-`. The trusted-provider check
+  judges the URL, and `Host` or a forwarding or rewrite header would otherwise
+  pick the backend, path or method that answers on an origin that trusts it. The
+  list names the spellings in common use and is not complete: a provider behind
+  a proxy that trusts another header has to strip it there.
 - **Resume after a lease reclaim**: every backend records each output file the
   worker walked to its end, and the run that reclaims the manifest skips those
   files; the file that was in flight resumes past the lines its committed batches
@@ -536,13 +542,13 @@ Configured via `HFS_BULK_SUBMIT_*` environment variables:
 | `HFS_BULK_SUBMIT_BATCH_WRITERS` | `4` | How many batches of one output file are written concurrently. The next batch is always parsed while the current one writes; above `1`, up to this many batches are in flight on PostgreSQL (capped at half of `HFS_PG_MAX_CONNECTIONS`), MongoDB and S3, while the file watermark and manifest counters (and PostgreSQL's `COMMIT`) still advance in file order, so receipts, resume after a crash, rollback and cancellation keep their semantics. **SQLite always writes one batch at a time.** Forced to `1` for a manifest whose `max_errors` / `continue_on_error = false` can stop a file mid-way. On PostgreSQL every in-flight batch holds a pooled connection, so keep `HFS_BULK_SUBMIT_FILE_CONCURRENCY × HFS_BULK_SUBMIT_BATCH_WRITERS` well below the pool size. Measured on the 72k mix: PostgreSQL deferred ingest 7.0 s → 2.5 s (4) / 2.05 s (8), MongoDB inline 31.2 s → 10.4 s (4) / 7.7 s (8), S3 89 s → 37 s (4). |
 | `HFS_BULK_SUBMIT_DISABLE_LOCAL_WORKER` | `false` | Disable in-pod workers. |
 | `HFS_BULK_SUBMIT_MAX_CONCURRENT_PER_TENANT` | `4` | Per-tenant active-submission cap (kick-off returns `429` if exceeded). |
-| `HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS` | `16` | Server-wide active-submission cap, counted across all tenants, applied to a kick-off without an authenticated principal (must be ≥ 1; kick-off returns `429` if exceeded). With authentication off the tenant is whatever the caller names, so the per-tenant cap alone does not bound one caller. |
+| `HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS` | `16` | Server-wide active-submission cap, counted across all tenants, applied to a kick-off without an authenticated principal (must be ≥ 1; kick-off returns `429` if exceeded). With authentication off the tenant is whatever the caller names, so the per-tenant cap alone does not bound one caller. With authentication off and `HFS_TENANT_REQUIRE_PROVISIONED=false`, startup logs a warning that this shared budget is the only bound on such callers. |
 | `HFS_BULK_SUBMIT_MAX_QUEUED_MANIFESTS_PER_SUBMISSION` | `16` | Manifests one submission may have queued (`pending` or `processing`) at a time (must be ≥ 1). A kick-off that would add one more returns `429` with `Retry-After` and changes nothing; the same kick-off is accepted once a queued manifest finishes. A manifest the kick-off replaces with `replacesManifestUrl` is not counted. A submission holds one place under the two caps above however many manifests it carries, so this is what bounds the work one open submission can queue. |
 | `HFS_BULK_SUBMIT_BATCH_SIZE` | `1000` | Resources per ingestion batch, one database transaction each. Was `100` before #945. Honoured by the worker since #1127 (before, every run used `100` whatever this said). An older measurement (index-during-ingest on, before the Elasticsearch recipe below) found `1000` slower than `100`. The recipe below, measured later on the same 133,527-resource slice, uses `1000` as part of a combined setting and was the better combination; batch size alone was not isolated again. |
 | `HFS_BULK_SUBMIT_MAX_LINE_BYTES` | `134217728` | Longest line of an NDJSON input file the ingest buffers before parsing it (bytes). A longer line is rejected like a malformed one, its bytes are discarded up to the next newline, and the file continues or aborts under the `max_errors` rules, so one provider-served line can never take more than this much memory in the server process. The default is the REST API body ceiling, so a submitted resource may be as large as one the API accepts. |
 | `HFS_BULK_SUBMIT_FETCH_READ_TIMEOUT` | `60` | Seconds the input-file fetcher waits for the next bytes before treating the body as broken and resuming it with `Range`. Connecting is capped at 10 s. |
 | `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT` | `600` | Wall-clock budget, in seconds, for downloading one JWE-encrypted input file, which is buffered whole before it can be decrypted. Past it the file fails and is not fetched again. Unencrypted files stream and are bounded by the read timeout and the resume limit instead. Must be `> 0`. |
-| `HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET` | `1800` | Wall-clock budget, in seconds, one run of a manifest may spend on input files that could not be opened, added up across its `output` and `deleted` files. A JWE-encrypted file is downloaded whole as part of opening it, so each one that runs out of `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT` is charged its full time. Once the sum reaches the budget the files not yet started are not fetched: each is recorded as a failed file whose error names this setting, and the manifest ends `failed`. Files that open are never charged, however large. Must be `> 0`. |
+| `HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET` | `1800` | Wall-clock budget, in seconds, one run of a manifest may spend on input files that could not be fetched, added up across its `output` and `deleted` files. A file that could not be opened is charged the time the open took; a file that opened and then failed mid-stream (a stalled or dropped connection) is charged the whole time from the start of its fetch to the failure. A JWE-encrypted file is downloaded whole as part of opening it, so each one that runs out of `HFS_BULK_SUBMIT_ENCRYPTED_FILE_FETCH_TIMEOUT` is charged its full time. Once the sum reaches the budget the files not yet started are not fetched: each is recorded as a failed file whose error names this setting, and the manifest ends `failed`. Files read to their end are never charged, however large or slow. Must be `> 0`. |
 | `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC` | `1024` | Floor, in bytes per second as received on the wire, on the average rate of a streamed (unencrypted) input file. The read timeout only bounds idle time and the resume limit only counts failures, so neither ends a body that keeps arriving a little at a time; a file whose origin averages below this floor over a window (next row) fails with an error naming this setting and is not fetched again, and the worker moves on. Only time spent waiting on the origin counts, so a slow database does not fail a fast origin. `0` sets no floor. |
 | `HFS_BULK_SUBMIT_MIN_STREAM_WINDOW` | `120` | Seconds spent waiting on the origin over which `HFS_BULK_SUBMIT_MIN_STREAM_BYTES_PER_SEC` is averaged. Each window is judged on its own, so a fast start buys no credit for a later crawl. Must be `> 0`. |
 | `HFS_BULK_SUBMIT_MANIFEST_FETCH_TIMEOUT` | `600` | Wall-clock budget, in seconds, for fetching one remote Bulk Export manifest. The read timeout above only bounds idle time, so a body that keeps producing bytes never trips it; past this budget the manifest fails with a fetch error and the worker moves on to the next claim. The claim itself prefers tenants holding no live lease, so one tenant cannot take every worker while another tenant waits. |
@@ -758,13 +764,19 @@ body above its byte ceiling. The submitter's error artifact says that the
 fetch failed, not what the address answered, so `$bulk-submit` cannot be used
 to map the network around HFS. Nor can it reach that network: without a list,
 no request (the manifest, the metadata document, the token endpoint it names,
-a file, or a redirect hop) goes to a loopback, private (RFC 1918 / RFC 4193),
+a file, or a redirect hop) goes to a loopback, private (RFC 1918 / RFC 4193,
+and the deprecated IPv6 site-local `fec0::/10`),
 link-local (cloud instance metadata included), shared (`100.64.0.0/10`) or
 unspecified address, nor to the reserved and special-purpose ranges
 (`0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, the IPv4 documentation ranges,
-multicast, `240.0.0.0/4`, NAT64 `64:ff9b:1::/48`). An IPv6 address that carries
-an IPv4 address (IPv4-mapped, IPv4-compatible, NAT64 `64:ff9b::/96`, 6to4,
-Teredo) is judged by that IPv4 address. A URL whose host is such an address is refused before any
+multicast, `240.0.0.0/4`, NAT64 `64:ff9b:1::/48`, IPv6 discard-only
+`100::/64`, benchmarking `2001:2::/48`, the non-routable identifier ranges
+`2001:10::/28`, `2001:20::/28` and `2001:30::/28`, the IPv6 documentation
+ranges `2001:db8::/32` and `3fff::/20`, SRv6 SIDs `5f00::/16`). An IPv6
+address that carries an IPv4 address (IPv4-mapped, IPv4-compatible,
+IPv4-translated `::ffff:0:0:0/96`, NAT64 `64:ff9b::/96`, 6to4, Teredo, or an
+ISATAP interface identifier `0:5efe:a.b.c.d` / `200:5efe:a.b.c.d` under any
+prefix) is judged by that IPv4 address. A URL whose host is such an address is refused before any
 request, a kick-off naming one is `400`, and a host name is resolved through a
 resolver that drops those addresses, so a name that points inward, or rebinds
 to an inward address, has nothing to connect to. The submitter reads the same
@@ -963,7 +975,7 @@ which subject failed without parsing the message.
 | `HFS_EXPORT_PRESIGN_TTL_SECS` | `86400` | Pre-signed download-URL lifetime for the `s3` sink, seconds (spec requires ≥ 24h). Each URL is capped at the job's remaining `HFS_EXPORT_OUTPUT_TTL` retention (never below 60 s), so a late poll does not hand out a URL that outlives the object. |
 | `HFS_EXPORT_MAX_CONCURRENCY` | `4` | Maximum concurrent export jobs. |
 | `HFS_EXPORT_MAX_JOBS_PER_TENANT` | `8` | Maximum export jobs one tenant may have queued or running at once (must be ≥ 1). A job counts from kick-off until its worker ends, so a job cancelled while it waits for an `HFS_EXPORT_MAX_CONCURRENCY` slot counts until its turn comes. Beyond it `$sql-export` answers `429 Too Many Requests` with `Retry-After: 5`. |
-| `HFS_EXPORT_MAX_JOBS_ANONYMOUS` | `32` | Maximum export jobs that requests without an authenticated principal may have queued or running at once, counted across all tenants (must be ≥ 1). With authentication off the tenant is whatever the caller names, so the per-tenant limit alone does not bound one caller. Beyond it `$sql-export` answers `429 Too Many Requests` with `Retry-After: 5`. |
+| `HFS_EXPORT_MAX_JOBS_ANONYMOUS` | `32` | Maximum export jobs that requests without an authenticated principal may have queued or running at once, counted across all tenants (must be ≥ 1). With authentication off the tenant is whatever the caller names, so the per-tenant limit alone does not bound one caller. Beyond it `$sql-export` answers `429 Too Many Requests` with `Retry-After: 5`. With authentication off and `HFS_TENANT_REQUIRE_PROVISIONED=false`, startup logs a warning that this shared budget is the only bound on such callers. |
 | `HFS_EXPORT_MAX_RUNNING_JOBS_PER_TENANT` | one less than `HFS_EXPORT_MAX_CONCURRENCY`, at least `1` | Maximum export jobs one tenant runs at once (must be ≥ 1). Its further jobs stay queued without taking an `HFS_EXPORT_MAX_CONCURRENCY` slot, so with the default one tenant cannot hold every slot. A single-tenant deployment can set it to `HFS_EXPORT_MAX_CONCURRENCY` to use them all. |
 | `HFS_EXPORT_VIEW_TIMEOUT_SECS` | `3600` | Time limit, seconds, for the ViewDefinition subjects of one export job together, counted from when the job starts running (time spent queued does not count). A job past it fails, its result URL answers `504` with code `timeout`, its partial shards are deleted and its slot is freed. `0` disables the limit. SQL Query subjects are bounded by `HFS_SOF_SQLQUERY_TIMEOUT_SECS` instead. |
 | `HFS_EXPORT_SHARD_ROWS` | `500000` | Target rows per output shard; larger result sets are split across files. A ViewDefinition subject's rows are encoded as they arrive and written as each shard fills, so it holds at most one encoded shard in memory (the buffer can briefly reach about twice that while it grows by doubling). With `0` the whole output is one shard and stays in memory. A running view job keeps its row stream, and the storage connection or cursor behind it, open while it writes each shard, so keep `HFS_EXPORT_MAX_CONCURRENCY` below the storage connection pool size. |
@@ -990,6 +1002,24 @@ Fixed request limits (not configurable) bound the size of a request's inputs:
 
 Each is a `400` that names the limit. It is returned before the work it bounds
 (subject resolution, `patient`/`group` lookups, dependency fetches) starts.
+
+Where a SQL Query runs in SQLite (the primary database of a SQLite server, the
+embedded engine on MongoDB and S3), fixed limits of the SQLite connection also
+bound one statement, and are in force for that statement only:
+
+- a string, BLOB or row of at most 128 MiB (`SQLITE_LIMIT_LENGTH`);
+- a statement of at most 8 MiB (`SQLITE_LIMIT_SQL_LENGTH`); on a SQLite server
+  that is the Library's SQL together with the SQL compiled for every
+  ViewDefinition and SQL View it reaches;
+- a `LIKE` or `GLOB` pattern of at most 1,024 bytes
+  (`SQLITE_LIMIT_LIKE_PATTERN_LENGTH`);
+- at most 128 `SELECT`s in one `UNION`, `INTERSECT` or `EXCEPT` chain
+  (`SQLITE_LIMIT_COMPOUND_SELECT`).
+
+A statement past one is a `422` carrying SQLite's message. SQLite's other
+limits keep their defaults; the values and the reasons are documented on
+`MAX_SQL_VALUE_BYTES` in `crates/sof/src/sqlquery/engine.rs`. PostgreSQL is
+not affected.
 
 Cancelling a job (`DELETE` on the status URL) deletes its already-written
 partial shards immediately and stops the job. A job still waiting for an
