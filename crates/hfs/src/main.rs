@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 mod env_names;
 mod env_values;
+mod stored_type_check;
 mod worker_shutdown;
 
 use helios_audit::{
@@ -1514,6 +1515,7 @@ async fn start_mongodb(
     attach_login_sessions(auth_state.as_ref(), backend.clone());
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
     spawn_mongodb_search_param_refresh(backend.clone(), &config);
     spawn_mongodb_deferred_index_repair(
         backend.clone(),
@@ -1531,6 +1533,8 @@ async fn start_mongodb(
     // MongoDB primary; embedded SQLite sidecar for bulk-export job state.
     #[cfg(feature = "sqlite")]
     let export_sidecar = build_embedded_job_store(&config)?;
+    #[cfg(feature = "sqlite")]
+    spawn_sqlite_wal_maintenance(export_sidecar.clone());
     let export_bundle = {
         #[cfg(feature = "sqlite")]
         {
@@ -1714,6 +1718,7 @@ async fn serve(
     // inside it ran while requests were still in flight and lost every audit
     // event and span they produced. Flush on a serve error too.
     if let Some(state) = audit_state {
+        helios_rest::flush_failed_auth_summaries(&*state.sink, &state.config.source_observer).await;
         lifecycle::record_shutdown(&*state.sink, &state.config.source_observer).await;
         state.sink.flush().await;
     }
@@ -1917,6 +1922,26 @@ fn patient_name_search_support(mode: StorageBackendMode) -> helios_ui::PatientNa
     }
 }
 
+/// The startup warning for a server that runs without authentication and
+/// accepts tenants nobody provisioned (#3538), or `None` otherwise.
+///
+/// Such a caller names its own tenant, so a cap or limit counted per tenant
+/// does not bound it; the server-wide budgets for requests without
+/// authentication do, and every such caller draws on the same ones.
+fn anonymous_job_budget_warning(
+    auth_enabled: bool,
+    require_provisioned_tenant: bool,
+) -> Option<&'static str> {
+    (!auth_enabled && !require_provisioned_tenant).then_some(
+        "Authentication is disabled and HFS_TENANT_REQUIRE_PROVISIONED=false: a caller chooses \
+         its tenant, so per-tenant caps and limits do not bound it. Only the server-wide budgets \
+         HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS, HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS and \
+         HFS_EXPORT_MAX_JOBS_ANONYMOUS bound jobs started without authentication, and all \
+         callers share them: one caller can hold every place. Enable authentication, or set \
+         HFS_TENANT_REQUIRE_PROVISIONED=true so only provisioned tenants are accepted.",
+    )
+}
+
 /// Initializes the authentication subsystem from environment configuration.
 ///
 /// When audit is enabled, the auth middleware uses an `AuditBridge` to record
@@ -2014,6 +2039,10 @@ async fn init_auth_with_audit(
         sessions,
         public_base_url: public_base_url.to_string(),
     });
+
+    if audit_config.backend != AuditBackend::None {
+        helios_rest::spawn_failed_auth_summary_flush(&auth_state);
+    }
 
     Ok((auth_config, Some(auth_state)))
 }
@@ -2334,6 +2363,13 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
+    if let Some(message) = anonymous_job_budget_warning(
+        auth_config.enabled,
+        config.multitenancy.require_provisioned_tenant,
+    ) {
+        warn!("{message}");
+    }
+
     let audit_config = AuditConfig::from_env();
 
     info!(
@@ -2492,6 +2528,10 @@ where
 /// 200–250 MB/s, so a slower check lets it reach gigabytes between passes. A
 /// pass that finds readers or writers in the way gives up after a second and
 /// the next one retries.
+///
+/// The same pass finishes a tenant purge whose own checkpoint was held up
+/// (#3667), so it also runs for the bulk-export sidecar of a MongoDB or S3
+/// primary.
 #[cfg(feature = "sqlite")]
 fn spawn_sqlite_wal_maintenance(backend: Arc<SqliteBackend>) {
     tokio::spawn(async move {
@@ -3015,6 +3055,7 @@ async fn start_sqlite(
     attach_login_sessions(auth_state.as_ref(), backend.clone());
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
     spawn_sqlite_search_param_refresh(backend.clone(), &config);
     spawn_sqlite_wal_maintenance(backend.clone());
     let wal_backend = backend.clone();
@@ -3168,7 +3209,8 @@ fn prepare_embedded_job_store_file(job_db: &std::path::Path) -> anyhow::Result<(
 ///
 /// Isolated from FHIR resource data either way.
 ///
-/// The caller keeps the returned backend to fold its WAL back at shutdown with
+/// The caller keeps the returned backend to run [`spawn_sqlite_wal_maintenance`]
+/// for it and to fold its WAL back at shutdown with
 /// [`checkpoint_sqlite_wal_at_shutdown`], as the SQLite primary does.
 ///
 /// Only compiled for backends that can't host job state themselves and so need
@@ -3768,9 +3810,17 @@ fn composite_submit_jobs(
 }
 
 /// Builds the bulk-submit subsystem (input fetcher + output store + file auth +
-/// worker pool) from a caller-supplied job store. Returns `None` when bulk submit
-/// is disabled. The job store is the same backend instance that holds the FHIR
-/// resources (so ingestion writes go to the primary store).
+/// worker pool) from a caller-supplied job store. The job store is the same
+/// backend instance that holds the FHIR resources (so ingestion writes go to
+/// the primary store).
+///
+/// With bulk submit disabled the bundle is still returned, without a fetcher,
+/// and its output store is still registered with the web UI, so a tenant purge
+/// deletes the status files left from when bulk submit was enabled (#3673). No
+/// fetcher is built, no worker is spawned, and the `$bulk-submit` endpoints
+/// keep answering 501 from the configuration flag. `None` is returned only
+/// when bulk submit is disabled and the output store cannot be built: the `s3`
+/// backend is not compiled into this build, or its settings are incomplete.
 ///
 /// Unlike bulk *export*, every backend that can run `$bulk-submit` hosts its own
 /// job state — MongoDB in its own collections, S3 in the same objects its
@@ -3816,9 +3866,6 @@ async fn build_bulk_submit(
         "Bulk submit config: enabled={} output_backend={} requires_access_token={}",
         cfg.enabled, cfg.output_backend, cfg.requires_access_token
     );
-    if !cfg.enabled {
-        return Ok(None);
-    }
 
     // --- Output store (status-manifest artifacts) -----------------------
     let output: Arc<dyn ExportOutputStore> = match cfg.output_backend.as_str() {
@@ -3841,9 +3888,16 @@ async fn build_bulk_submit(
                 use helios_persistence::backends::s3::{
                     AccessTokenMode, AwsS3Client, AwsS3ClientOptions, S3OutputStore,
                 };
-                let bucket = cfg.s3_bucket.clone().ok_or_else(|| {
-                    anyhow::anyhow!("HFS_BULK_SUBMIT_S3_BUCKET is required for OUTPUT_BACKEND=s3")
-                })?;
+                let Some(bucket) = cfg.s3_bucket.clone() else {
+                    if !cfg.enabled {
+                        warn!(
+                            "Bulk submit is disabled and HFS_BULK_SUBMIT_S3_BUCKET is not set: \
+                             a tenant purge will not delete bulk-submit status files"
+                        );
+                        return Ok(None);
+                    }
+                    anyhow::bail!("HFS_BULK_SUBMIT_S3_BUCKET is required for OUTPUT_BACKEND=s3");
+                };
                 let region = std::env::var("HFS_BULK_SUBMIT_S3_REGION")
                     .ok()
                     .or_else(|| std::env::var("HFS_S3_REGION").ok());
@@ -3868,7 +3922,10 @@ async fn build_bulk_submit(
                     AccessTokenMode::parse(&cfg.requires_access_token),
                     std::time::Duration::from_secs(cfg.file_url_ttl_secs),
                 );
-                let scratch = (!cfg.disable_local_worker).then(|| {
+                // A server with bulk submit disabled builds this store only
+                // for the tenant purge (#3673). It runs no worker, so it must
+                // not clear a scratch directory another process may be writing.
+                let scratch = (cfg.enabled && !cfg.disable_local_worker).then(|| {
                     s3_scratch_dir(
                         cfg.output_dir.as_deref(),
                         config.data_dir.as_deref(),
@@ -3880,14 +3937,44 @@ async fn build_bulk_submit(
             }
             #[cfg(not(feature = "s3"))]
             {
+                if !cfg.enabled {
+                    warn!(
+                        "Bulk submit is disabled and its s3 output backend is not compiled in: \
+                         a tenant purge will not delete bulk-submit status files"
+                    );
+                    return Ok(None);
+                }
                 anyhow::bail!(
                     "HFS_BULK_SUBMIT_OUTPUT_BACKEND=s3 requires the 's3' feature. \
                      Build with: cargo build -p helios-hfs --features s3"
                 );
             }
         }
-        other => anyhow::bail!("invalid HFS_BULK_SUBMIT_OUTPUT_BACKEND '{other}'"),
+        other => {
+            if !cfg.enabled {
+                warn!(
+                    "Bulk submit is disabled and HFS_BULK_SUBMIT_OUTPUT_BACKEND '{other}' is invalid: \
+                     a tenant purge will not delete bulk-submit status files"
+                );
+                return Ok(None);
+            }
+            anyhow::bail!("invalid HFS_BULK_SUBMIT_OUTPUT_BACKEND '{other}'")
+        }
     };
+
+    // A tenant purge deletes this store's files too (#2279), from the web UI
+    // through this registration and from the admin API through the bundle.
+    #[cfg(feature = "ui")]
+    helios_ui::register_tenant_purge_output(output.clone());
+
+    if !cfg.enabled {
+        return Ok(Some(helios_rest::BulkSubmitBundle {
+            jobs,
+            fetcher: None,
+            output,
+            file_auth: Arc::new(BearerScopeAuth),
+        }));
+    }
 
     // --- Remote input fetcher (+ optional outbound SMART client) --------
     // When a client_id + private key are configured, protected-file fetches use
@@ -3956,7 +4043,7 @@ async fn build_bulk_submit(
         _ => {}
     }
     #[cfg(feature = "ui")]
-    helios_ui::set_bulk_submit_trusted_providers(trusted_providers.origins());
+    helios_ui::set_bulk_submit_trusted_providers(trusted_providers.providers());
     let token_provider: Option<Arc<dyn helios_persistence::core::FileTokenProvider>> = match (
         cfg.client_id.as_deref(),
         cfg.private_key.as_deref(),
@@ -4041,13 +4128,10 @@ async fn build_bulk_submit(
         reindex_hook,
         write_observer,
     );
-    // A tenant purge from the web UI deletes this store's files too (#2279).
-    #[cfg(feature = "ui")]
-    helios_ui::register_tenant_purge_output(output.clone());
 
     Ok(Some(helios_rest::BulkSubmitBundle {
         jobs,
-        fetcher,
+        fetcher: Some(fetcher),
         output,
         file_auth: Arc::new(BearerScopeAuth),
     }))
@@ -4397,6 +4481,7 @@ async fn start_sqlite_elasticsearch(
     // (empty /SearchParameter and /CompartmentDefinition, and empty UI viewers).
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the SQLite primary (Elasticsearch is
     // search-only), so it is wired from the underlying `sqlite` backend even
@@ -4554,6 +4639,7 @@ async fn start_postgres(
     attach_login_sessions(auth_state.as_ref(), backend.clone());
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
     spawn_postgres_search_param_refresh(backend.clone(), &config);
     spawn_postgres_materialized_views(backend.clone(), &config);
 
@@ -4771,6 +4857,7 @@ async fn start_postgres_elasticsearch(
     // seeding it directly would leave the conformance resources unsearchable.
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the PostgreSQL primary (Elasticsearch
     // is search-only), so it is wired from the underlying `pg` backend even
@@ -5011,6 +5098,7 @@ async fn start_mongodb_elasticsearch(
     // seeding it directly would leave the conformance resources unsearchable.
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the MongoDB primary (Elasticsearch is
     // search-only), so it is wired from the underlying `mongo` backend even
@@ -5022,6 +5110,8 @@ async fn start_mongodb_elasticsearch(
     // MongoDB primary; embedded SQLite sidecar for bulk-export job state.
     #[cfg(feature = "sqlite")]
     let export_sidecar = build_embedded_job_store(&config)?;
+    #[cfg(feature = "sqlite")]
+    spawn_sqlite_wal_maintenance(export_sidecar.clone());
     let export_bundle = {
         #[cfg(feature = "sqlite")]
         {
@@ -5174,6 +5264,7 @@ async fn start_s3(
     // idempotent: a tenant that already holds the set costs one LIST-backed
     // count per type on later starts.
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
 
     // Second handle to the same backend (S3Backend clones share the client)
     // for the web UI's tenant-maintenance read/write path.
@@ -5473,6 +5564,7 @@ async fn start_s3_elasticsearch(
     )
     .await;
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the S3 primary (Elasticsearch is
     // search-only), so it is wired from the underlying `s3` backend even though
@@ -5509,6 +5601,8 @@ async fn start_s3_elasticsearch(
     // `ops` and `settings_store` are each consumed exactly once.
     #[cfg(feature = "sqlite")]
     let export_sidecar = build_embedded_job_store(&config)?;
+    #[cfg(feature = "sqlite")]
+    spawn_sqlite_wal_maintenance(export_sidecar.clone());
     let bulk_export = {
         #[cfg(feature = "sqlite")]
         {
@@ -5669,6 +5763,27 @@ mod tests {
         ] {
             assert!(logged.contains(host), "`{host}` missing from {logged}");
         }
+    }
+
+    #[test]
+    fn anonymous_job_budget_warning_needs_auth_off_and_unprovisioned_tenants_accepted() {
+        let warning = anonymous_job_budget_warning(false, false)
+            .expect("authentication off and any tenant accepted");
+        for variable in [
+            "HFS_TENANT_REQUIRE_PROVISIONED",
+            "HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS",
+            "HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS",
+            "HFS_EXPORT_MAX_JOBS_ANONYMOUS",
+        ] {
+            assert!(
+                warning.contains(variable),
+                "`{variable}` missing: {warning}"
+            );
+        }
+
+        assert_eq!(anonymous_job_budget_warning(false, true), None);
+        assert_eq!(anonymous_job_budget_warning(true, false), None);
+        assert_eq!(anonymous_job_budget_warning(true, true), None);
     }
 
     #[test]
@@ -7701,6 +7816,125 @@ mod tests {
                 !files_left,
                 "the purged tenant's export files are still on disk"
             );
+        }
+    }
+
+    // ── Tenant purge with bulk submit disabled (#3673) ──────────
+
+    #[cfg(feature = "sqlite")]
+    mod disabled_submit_purge_3673 {
+        use super::*;
+        use tower::ServiceExt;
+
+        fn scratch_root(label: &str) -> std::path::PathBuf {
+            std::env::temp_dir().join(format!(
+                "hfs-3673-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .subsec_nanos()
+            ))
+        }
+
+        async fn disabled_bundle(config: &ServerConfig) -> Option<helios_rest::BulkSubmitBundle> {
+            let jobs = Arc::new(SqliteBackend::in_memory().unwrap());
+            jobs.init_schema().unwrap();
+            build_bulk_submit(
+                config,
+                jobs as Arc<dyn BulkSubmitJobStore>,
+                None,
+                helios_rest::WriteObservability::new().observers,
+            )
+            .await
+            .expect("a disabled bulk submit does not fail startup")
+        }
+
+        /// With `HFS_BULK_SUBMIT_ENABLED=false` the bundle still carries the
+        /// output store, so a tenant purge deletes the status files written
+        /// while bulk submit was enabled. The bundle has no fetcher, so the
+        /// app wires the output store alone and `$bulk-submit` answers 501.
+        #[tokio::test]
+        async fn a_purge_empties_the_output_while_submit_is_disabled() {
+            let root = scratch_root("purge");
+            let submission_dir = root.join("acme").join("submission-1");
+            std::fs::create_dir_all(&submission_dir).unwrap();
+            std::fs::write(submission_dir.join("error-Patient-0-1.ndjson"), "{}\n").unwrap();
+
+            let mut config = ServerConfig::for_testing();
+            config.seed_conformance = false;
+            config.bulk_submit.enabled = false;
+            config.bulk_submit.output_dir = Some(root.to_string_lossy().into_owned());
+
+            let bundle = disabled_bundle(&config)
+                .await
+                .expect("a disabled bulk submit still hands the purge its output store");
+            assert!(
+                bundle.fetcher.is_none(),
+                "a disabled bulk submit built an input fetcher"
+            );
+
+            let primary = Arc::new(SqliteBackend::in_memory().unwrap());
+            primary.init_schema().unwrap();
+            let state = helios_rest::AppState::new(primary, config)
+                .with_bulk_submit_purge_output(bundle.output);
+            assert!(state.bulk_submit_jobs().is_none());
+
+            let kickoff = helios_rest::routing::fhir_routes::create_routes(state.clone())
+                .oneshot(
+                    axum::http::Request::post("/$bulk-submit")
+                        .header("x-tenant-id", "acme")
+                        .header("content-type", "application/fhir+json")
+                        .body(axum::body::Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(kickoff.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+
+            let purge = helios_rest::routing::admin_tenants::routes(state)
+                .oneshot(
+                    axum::http::Request::delete("/admin/tenants/acme?purge=true")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(purge.status(), axum::http::StatusCode::OK);
+            let files_left = root.join("acme").exists();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(
+                !files_left,
+                "the purged tenant's bulk-submit status files are still on disk"
+            );
+        }
+
+        /// Fetcher settings that fail the startup of an enabled server are
+        /// not read while bulk submit is disabled.
+        #[tokio::test]
+        async fn disabled_submit_ignores_invalid_fetcher_settings() {
+            let mut config = ServerConfig::for_testing();
+            config.bulk_submit.enabled = false;
+            config.bulk_submit.output_dir =
+                Some(scratch_root("fetcher").to_string_lossy().into_owned());
+            config.bulk_submit.client_id = Some("hfs".to_string());
+            config.bulk_submit.private_key = Some("not a PEM key".to_string());
+
+            let bundle = disabled_bundle(&config).await;
+
+            assert!(bundle.is_some_and(|bundle| bundle.fetcher.is_none()));
+        }
+
+        /// An output store that cannot be built is not wired, and does not
+        /// stop a server that has bulk submit disabled.
+        #[tokio::test]
+        async fn disabled_submit_starts_without_a_usable_output_backend() {
+            let mut config = ServerConfig::for_testing();
+            config.bulk_submit.enabled = false;
+            config.bulk_submit.output_backend = "s3".to_string();
+            config.bulk_submit.s3_bucket = None;
+
+            assert!(disabled_bundle(&config).await.is_none());
         }
     }
 
