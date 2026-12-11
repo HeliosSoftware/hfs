@@ -5816,6 +5816,159 @@ mod total_order_acceptance {
         );
     }
 
+    /// A search-offloaded write skips the local index and says so in
+    /// `search_index_dirty`. That record stays one row per tenant and resource
+    /// type however many resources are written, and a clean tenant-wide
+    /// reindex clears it once the index is maintained locally again.
+    #[tokio::test]
+    async fn pg_offloaded_writes_keep_one_ledger_row_per_type_until_a_clean_local_reindex() {
+        use helios_fhir::FhirVersion;
+        use helios_persistence::search::{ReindexOperation, ReindexRequest, ReindexStatus};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let pg = MatrixPg::start().await;
+        let (admin, _admin_connection) = pg.admin().await;
+        let open = |search_offloaded: bool| {
+            let pg = &pg;
+            async move {
+                let backend = PostgresBackend::new(PostgresConfig {
+                    host: pg.host.clone(),
+                    port: pg.port,
+                    dbname: "postgres".into(),
+                    user: "postgres".into(),
+                    password: Some("postgres".into()),
+                    max_connections: 5,
+                    search_offloaded,
+                    data_dir: Some(
+                        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data"),
+                    ),
+                    ..Default::default()
+                })
+                .await
+                .expect("create pg backend");
+                backend.init_schema().await.expect("init schema");
+                backend
+            }
+        };
+        let name = format!("pg-offloaded-{}", uuid::Uuid::new_v4());
+        let tenant = TenantContext::new(TenantId::new(&name), TenantPermissions::full_access());
+        let ledger = || {
+            let admin = &admin;
+            let name = name.clone();
+            async move {
+                admin
+                    .query(
+                        "SELECT resource_type, COUNT(*) FROM search_index_dirty \
+                         WHERE tenant_id = $1 GROUP BY 1 ORDER BY 1",
+                        &[&name],
+                    )
+                    .await
+                    .expect("read ledger")
+                    .into_iter()
+                    .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let index_rows = || {
+            let admin = &admin;
+            let name = name.clone();
+            async move {
+                admin
+                    .query_one(
+                        "SELECT COUNT(*) FROM search_index WHERE tenant_id = $1",
+                        &[&name],
+                    )
+                    .await
+                    .expect("count index rows")
+                    .get::<_, i64>(0)
+            }
+        };
+        let one_row_per_type = vec![("Observation".to_string(), 1), ("Patient".to_string(), 1)];
+        let observation = |i: usize, status: &str| {
+            json!({
+                "resourceType": "Observation",
+                "id": format!("o{i}"),
+                "status": status,
+                "code": {"coding": [{"system": "http://loinc.org", "code": "8462-4"}]}
+            })
+        };
+
+        {
+            let offloaded = open(true).await;
+            for i in 0..40 {
+                offloaded
+                    .create(
+                        &tenant,
+                        "Observation",
+                        observation(i, "preliminary"),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .expect("offloaded create");
+            }
+            for i in 0..5 {
+                offloaded
+                    .create(
+                        &tenant,
+                        "Patient",
+                        json!({"resourceType": "Patient", "id": format!("p{i}")}),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .expect("offloaded create");
+            }
+            for i in 0..10 {
+                offloaded
+                    .create_or_update(
+                        &tenant,
+                        "Observation",
+                        &format!("o{i}"),
+                        observation(i, "final"),
+                        FhirVersion::R4,
+                    )
+                    .await
+                    .expect("offloaded update");
+            }
+            offloaded
+                .delete(&tenant, "Patient", "p0")
+                .await
+                .expect("offloaded delete");
+            assert_eq!(
+                ledger().await,
+                one_row_per_type,
+                "56 offloaded writes must leave one row per resource type"
+            );
+            assert_eq!(index_rows().await, 0);
+        }
+
+        // The same database with search served locally again: the index is
+        // still incomplete, and a clean tenant-wide reindex both rebuilds it
+        // and clears the record.
+        let local = open(false).await;
+        assert_eq!(ledger().await, one_row_per_type);
+        let reindex =
+            ReindexOperation::new(Arc::new(local.clone()), local.tenant_registries().clone());
+        let job_id = reindex
+            .start(tenant.clone(), ReindexRequest::all(), None)
+            .await
+            .expect("start reindex");
+        let mut completed = false;
+        for _ in 0..400 {
+            let progress = reindex.get_progress(&job_id).await.expect("progress");
+            if progress.status == ReindexStatus::Completed {
+                assert!(!progress.has_errors(), "reindex had errors: {progress:?}");
+                completed = true;
+                break;
+            }
+            assert_ne!(progress.status, ReindexStatus::Failed, "{progress:?}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(completed, "reindex did not complete in time");
+        assert_eq!(ledger().await, Vec::<(String, i64)>::new());
+        assert!(index_rows().await > 0);
+    }
+
     /// Exactness test for PostgreSQL inner `forEach` pre-filtering across all
     /// JSONB value shapes: missing key, empty array `[]`, JSON `null`,
     /// non-array singleton object, non-array scalar, and multi-element array,
