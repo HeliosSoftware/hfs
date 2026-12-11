@@ -1533,6 +1533,8 @@ async fn start_mongodb(
     // MongoDB primary; embedded SQLite sidecar for bulk-export job state.
     #[cfg(feature = "sqlite")]
     let export_sidecar = build_embedded_job_store(&config)?;
+    #[cfg(feature = "sqlite")]
+    spawn_sqlite_wal_maintenance(export_sidecar.clone());
     let export_bundle = {
         #[cfg(feature = "sqlite")]
         {
@@ -2526,6 +2528,10 @@ where
 /// 200–250 MB/s, so a slower check lets it reach gigabytes between passes. A
 /// pass that finds readers or writers in the way gives up after a second and
 /// the next one retries.
+///
+/// The same pass finishes a tenant purge whose own checkpoint was held up
+/// (#3667), so it also runs for the bulk-export sidecar of a MongoDB or S3
+/// primary.
 #[cfg(feature = "sqlite")]
 fn spawn_sqlite_wal_maintenance(backend: Arc<SqliteBackend>) {
     tokio::spawn(async move {
@@ -3203,7 +3209,8 @@ fn prepare_embedded_job_store_file(job_db: &std::path::Path) -> anyhow::Result<(
 ///
 /// Isolated from FHIR resource data either way.
 ///
-/// The caller keeps the returned backend to fold its WAL back at shutdown with
+/// The caller keeps the returned backend to run [`spawn_sqlite_wal_maintenance`]
+/// for it and to fold its WAL back at shutdown with
 /// [`checkpoint_sqlite_wal_at_shutdown`], as the SQLite primary does.
 ///
 /// Only compiled for backends that can't host job state themselves and so need
@@ -5103,6 +5110,8 @@ async fn start_mongodb_elasticsearch(
     // MongoDB primary; embedded SQLite sidecar for bulk-export job state.
     #[cfg(feature = "sqlite")]
     let export_sidecar = build_embedded_job_store(&config)?;
+    #[cfg(feature = "sqlite")]
+    spawn_sqlite_wal_maintenance(export_sidecar.clone());
     let export_bundle = {
         #[cfg(feature = "sqlite")]
         {
@@ -5592,6 +5601,8 @@ async fn start_s3_elasticsearch(
     // `ops` and `settings_store` are each consumed exactly once.
     #[cfg(feature = "sqlite")]
     let export_sidecar = build_embedded_job_store(&config)?;
+    #[cfg(feature = "sqlite")]
+    spawn_sqlite_wal_maintenance(export_sidecar.clone());
     let bulk_export = {
         #[cfg(feature = "sqlite")]
         {
