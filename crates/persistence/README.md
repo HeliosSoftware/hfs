@@ -710,6 +710,13 @@ whether its key list is short enough to drive the query from, instead of letting
 `last_updated` order. Set `HFS_SQLITE_SEARCH_PROBE=0` (`false`, `off` and `no` also work) to turn the probe off and
 always use the planner's plan; it is read once per process and defaults to on. Results are the same either way.
 
+**In-memory database.** `:memory:` is meant for tests and short-lived local runs. It holds at most 1 GiB: a write
+that would grow it past that fails with `database or disk is full`. Set `HFS_SQLITE_MEMORY_MAX_MB` to the limit you
+want, in MiB (for example `4096`), or `memory_max_mb` on `SqliteBackendConfig`; unset, empty or `0` keeps 1 GiB. The
+database lives in one allocation that doubles when it fills, so allow for about twice the data in RAM. A read waits
+for the whole of a write transaction open on another connection, up to the busy timeout, where a file database in WAL
+mode would read the last committed state.
+
 ### SQLite + Elasticsearch
 
 SQLite handles CRUD, versioning, history, and transactions. Elasticsearch handles all search operations with:
