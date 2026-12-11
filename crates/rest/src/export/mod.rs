@@ -40,8 +40,8 @@ pub mod planner;
 pub mod sink;
 
 pub use controller::{
-    CompletedFile, ExportError, ExportJobController, ExportTask, ExportWork, JobStatus,
-    NamedSqlQuery, SqlExportLimits, SubmitError, purge_tenant_export_jobs,
+    CompletedFile, ExportError, ExportJobController, ExportTask, ExportWork, INTERNAL_EXPORT_TEXT,
+    JobStatus, NamedSqlQuery, SqlExportLimits, SubmitError, purge_tenant_export_jobs,
     register_tenant_purge_controller,
 };
 pub use in_memory::{CleanupConfig, InMemoryController};

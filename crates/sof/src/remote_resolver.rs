@@ -44,9 +44,9 @@ use url::Url;
 /// Applied by the fetch stage to addresses obtained from DNS resolution (to
 /// defeat DNS rebinding): an allowlisted *hostname* that resolves to a refused
 /// address is not fetched. `allow_private` is
-/// [`RemoteResolveConfig::allow_private_addresses`]: it permits RFC1918 and
-/// IPv6 ULA only, so an allowlisted hostname can point at an internal load
-/// balancer / reverse proxy.
+/// [`RemoteResolveConfig::allow_private_addresses`]: it permits RFC1918,
+/// IPv6 ULA and the deprecated IPv6 site-local `fec0::/10` only, so an
+/// allowlisted hostname can point at an internal load balancer / reverse proxy.
 pub use helios_observability::egress::is_blocked_address;
 
 /// Environment variable names (documented in `book/src/ch06-sql-on-fhir.md`).

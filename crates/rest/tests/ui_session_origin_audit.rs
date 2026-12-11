@@ -306,7 +306,8 @@ async fn an_excluded_path_records_no_refusal_event() {
 
 /// A request needs no credential to be refused this way, so the refusals
 /// draw on the peer's failed-authentication budget (#2715): the first ten in
-/// a window are recorded, the rest are answered without a sink write.
+/// a window are recorded, the rest are answered without a sink write, but for
+/// the one event saying that counting has started (#3501).
 #[tokio::test]
 async fn a_flood_of_refused_requests_writes_a_bounded_number_of_events() {
     let (server, sink) = server_for_peer(ExclusionFilter::new(vec![]), Some("203.0.113.40:40000"));
@@ -323,8 +324,23 @@ async fn a_flood_of_refused_requests_writes_a_bounded_number_of_events() {
     }
 
     let events = sink.events();
-    assert_eq!(events.len(), 10, "ten events, not one per request");
-    assert!(events.iter().all(|e| e["outcomeDesc"] == refused_text()));
+    assert_eq!(
+        events.len(),
+        11,
+        "ten events and the counting notice, not one per request"
+    );
+    assert!(
+        events[..10]
+            .iter()
+            .all(|e| e["outcomeDesc"] == refused_text())
+    );
+    assert!(
+        events[10]["outcomeDesc"]
+            .as_str()
+            .is_some_and(|desc| desc.contains("are counted, not recorded individually")),
+        "{}",
+        events[10]
+    );
 }
 
 /// The budget is the one a missing or bad bearer draws on, not a second one.
@@ -342,5 +358,5 @@ async fn refused_requests_and_missing_tokens_from_one_peer_share_a_budget() {
         };
         response.assert_status(StatusCode::UNAUTHORIZED);
     }
-    assert_eq!(sink.events().len(), 10);
+    assert_eq!(sink.events().len(), 11);
 }
