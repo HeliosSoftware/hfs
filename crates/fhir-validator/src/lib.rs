@@ -43,11 +43,24 @@
 //!
 //! ## Current limitations (hardening backlog)
 //!
-//! - Slice matchers: only `pattern` matching is evaluated (both FHIR `value`
-//!   and `pattern` discriminators compile to this matcher). `type`,
-//!   `profile`, `binding`, and `resolve-ref` matchers are parsed but inert
-//!   (such slices match nothing and never enforce a minimum; the converter
-//!   emits a warning when it cannot build a pattern match).
+//! - Slice matchers: `pattern` (both FHIR `value` and `pattern` discriminators
+//!   compile to it), `type`, `profile`, `binding`, `exists`, and
+//!   `extension('url')` are evaluated. A path through a repeating element
+//!   matches when one array item does. `resolve()` follows References already
+//!   in the instance (`contained`, Bundle entries) and any resources passed in
+//!   `ValidationOptions::resolution_resources`. An unresolved reference does
+//!   not match; the engine does not read storage. `binding` comes from a
+//!   `value`/`pattern` discriminator whose slice has a required binding and no
+//!   constant (the R5/R6 definition; FHIR has no binding discriminator type).
+//!   `binding` and `resolve()` matchers are emitted only with
+//!   `converter::ConvertOptions::{binding_matchers, resolve_matchers}` (off by
+//!   default; they need a terminology source / `resolution_resources` the
+//!   caller must supply). R5/R6 `position` discriminators are not translated. A binding matcher
+//!   whose payload is a ValueSet URL consults
+//!   `ValidationOptions::slice_terminology` when set, otherwise the embedded
+//!   core pack for `slice_binding_version`. With neither set, that URL matches
+//!   only when the instance literally carries it. Mixed-kind discriminator
+//!   sets AND together as `type: "all"`.
 //! - `refers` (reference target types) is enforced only where the reference
 //!   names its target type (`Type/id`, an absolute URL ending in one, or
 //!   `Reference.type`). `canonical` targets, and whether the target exists
@@ -92,4 +105,6 @@ pub use engine::{
 };
 pub use resolver::{CompositeResolver, SchemaRegistry, SchemaResolver};
 pub use schema::{Binding, Constraint, FhirSchema, Match, Slice, Slicing};
-pub use terminology::{CoreTerminology, core_terminology};
+pub use terminology::{
+    CoreTerminology, SliceTerminology, SliceTerminologySource, core_terminology,
+};
