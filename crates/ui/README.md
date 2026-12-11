@@ -561,7 +561,10 @@ scopes decide what is asked (`terminology_access::TerminologyAccess`, the
 rule `$sql-run` applies): a kind — `ValueSet`, `ConceptMap` — is requested
 and shown only with an unrestricted Search grant on it, no request is made
 for a caller with neither, and a dependency left unanswered for that reason
-is `Withheld` ("Not looked up"), never "Not found". With authentication on
+is `Withheld` ("Not looked up"), never "Not found". A session the gate
+marked `login::Unverified` — its token was not accepted, or its tenant claim
+is one the FHIR API refuses — is treated as holding neither grant, whatever
+its scopes (#3677). With authentication on
 and no interactive login, no caller can be identified and nothing is looked
 up. Resolution runs once
 per render, is memoized per request by `dep.resource` (a repeated dependency
