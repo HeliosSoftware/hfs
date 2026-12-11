@@ -59,6 +59,7 @@ fn if_none_exist_entry(family: &str, full_url: &str) -> BundleEntry {
         if_none_exist: Some("identifier=http://example.org|12345".to_string()),
         full_url: Some(full_url.to_string()),
         criteria: None,
+        update_only: false,
     }
 }
 
@@ -472,6 +473,7 @@ async fn test_bundle_create_entries() {
             if_none_exist: None,
             full_url: Some("urn:uuid:patient-1".to_string()),
             criteria: None,
+            update_only: false,
         },
         BundleEntry {
             method: BundleMethod::Post,
@@ -485,6 +487,7 @@ async fn test_bundle_create_entries() {
             if_none_exist: None,
             full_url: Some("urn:uuid:patient-2".to_string()),
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -528,6 +531,7 @@ async fn test_bundle_put_entries() {
         if_none_exist: None,
         full_url: Some("urn:uuid:patient-put".to_string()),
         criteria: None,
+        update_only: false,
     }];
 
     let result = backend
@@ -577,6 +581,7 @@ async fn test_bundle_delete_entries() {
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }];
 
     let result = backend
@@ -644,6 +649,7 @@ async fn test_bundle_mixed_operations() {
             if_none_exist: None,
             full_url: Some("urn:uuid:new-patient".to_string()),
             criteria: None,
+            update_only: false,
         },
         // UPDATE
         BundleEntry {
@@ -659,6 +665,7 @@ async fn test_bundle_mixed_operations() {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         },
         // DELETE
         BundleEntry {
@@ -670,6 +677,7 @@ async fn test_bundle_mixed_operations() {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -726,6 +734,7 @@ async fn test_bundle_internal_references() {
             if_none_exist: None,
             full_url: Some("urn:uuid:new-patient".to_string()),
             criteria: None,
+            update_only: false,
         },
         // Create observation referencing patient by urn:uuid
         BundleEntry {
@@ -742,6 +751,7 @@ async fn test_bundle_internal_references() {
             if_none_exist: None,
             full_url: Some("urn:uuid:new-observation".to_string()),
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -876,6 +886,7 @@ async fn test_bundle_if_none_exist_match_resolves_urn_references() {
             if_none_exist: None,
             full_url: Some("urn:uuid:observation".to_string()),
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -928,6 +939,7 @@ async fn test_bundle_if_none_exist_multiple_matches_rolls_back() {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         },
         if_none_exist_entry("Ambiguous", "urn:uuid:ambiguous"),
     ];
@@ -1399,6 +1411,7 @@ async fn test_bundle_conditional_update_if_match() {
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }];
 
     let result = backend
@@ -1449,6 +1462,7 @@ async fn test_bundle_entry_effects() {
             if_none_match: None,
             if_none_exist: None,
             full_url: None,
+            update_only: false,
         };
 
     let entries = vec![
@@ -1587,6 +1601,7 @@ async fn test_bundle_if_match_failure() {
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }];
 
     let result = backend
@@ -1624,6 +1639,7 @@ async fn test_bundle_atomicity() {
             if_none_exist: None,
             full_url: Some("urn:uuid:valid".to_string()),
             criteria: None,
+            update_only: false,
         },
         // Invalid - delete non-existent
         BundleEntry {
@@ -1635,6 +1651,7 @@ async fn test_bundle_atomicity() {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         },
     ];
 
@@ -1688,6 +1705,7 @@ async fn test_bundle_single_entry() {
         if_none_exist: None,
         full_url: Some("urn:uuid:single".to_string()),
         criteria: None,
+        update_only: false,
     }];
 
     let result = backend
@@ -1718,6 +1736,7 @@ async fn test_bundle_tenant_isolation() {
         if_none_exist: None,
         full_url: Some("urn:uuid:tenant-patient".to_string()),
         criteria: None,
+        update_only: false,
     }];
 
     let result = backend
@@ -2027,6 +2046,8 @@ macro_rules! sqlite_conditional_url_test {
 
 sqlite_conditional_url_test!(conditional_put_updates_the_single_match);
 sqlite_conditional_url_test!(conditional_put_creates_when_nothing_matches);
+sqlite_conditional_url_test!(update_only_conditional_put_is_refused_when_nothing_matches);
+sqlite_conditional_url_test!(update_only_put_updates_but_never_creates_or_restores);
 sqlite_conditional_url_test!(conditional_put_with_several_matches_rolls_back);
 sqlite_conditional_url_test!(conditional_delete_removes_the_single_match);
 sqlite_conditional_url_test!(conditional_delete_with_no_match_is_204);

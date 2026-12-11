@@ -4472,6 +4472,10 @@ impl BundleProvider for SqliteBackend {
                                 status: entry_result.status,
                                 outcome: entry_result.outcome.clone().unwrap_or_default(),
                             });
+                        } else if let Some(refusal) =
+                            crate::core::update_create_refusal(idx, entry, &entry_result)
+                        {
+                            patch_error = Some(refusal);
                         }
                         error_info = Some((
                             idx,
@@ -4655,6 +4659,11 @@ impl SqliteBackend {
                         Some(existing) => crate::core::conditional_update_entry(
                             tx.update(existing, resource).await?,
                         ),
+                        // Nothing matched, so this would create: refused
+                        // when the entry may only update (#3611).
+                        None if entry.update_only => {
+                            crate::core::update_create_refused_entry(&entry.url)
+                        }
                         None => BundleEntryResult::created(
                             tx.create(&target.resource_type, resource).await?,
                         ),
@@ -4684,6 +4693,11 @@ impl SqliteBackend {
                         let updated = tx.update(&existing, resource).await?;
                         Ok(BundleEntryResult::updated(updated))
                     }
+                    // No current resource, so this would create or restore:
+                    // refused when the entry may only update (#3611).
+                    None if entry.update_only => Ok(crate::core::update_create_refused_entry(
+                        &format!("{resource_type}/{id}"),
+                    )),
                     None => {
                         let mut resource_with_id = resource;
                         resource_with_id["id"] = serde_json::json!(id);
@@ -12717,6 +12731,7 @@ mod tests {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         };
 
         let tx_result = backend
@@ -12766,6 +12781,7 @@ mod tests {
                 if_none_exist: None,
                 full_url: None,
                 criteria: None,
+                update_only: false,
             },
             // This should fail (duplicate ID)
             BundleEntry {
@@ -12777,6 +12793,7 @@ mod tests {
                 if_none_exist: None,
                 full_url: None,
                 criteria: None,
+                update_only: false,
             },
         ];
 
@@ -12809,6 +12826,7 @@ mod tests {
                 if_none_exist: None,
                 full_url: None,
                 criteria: None,
+                update_only: false,
             },
             BundleEntry {
                 method: BundleMethod::Post,
@@ -12819,6 +12837,7 @@ mod tests {
                 if_none_exist: None,
                 full_url: None,
                 criteria: None,
+                update_only: false,
             },
         ];
 

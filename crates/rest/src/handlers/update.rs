@@ -43,6 +43,8 @@ use crate::state::AppState;
 /// - `200 OK` - Resource updated successfully
 /// - `201 Created` - Resource created (upsert)
 /// - `400 Bad Request` - Invalid resource
+/// - `405 Method Not Allowed` - No current resource to update, and
+///   `HFS_UPDATE_CREATE` does not let a `PUT` create this type (#3611)
 /// - `409 Conflict` - Version conflict (concurrent modification)
 /// - `412 Precondition Failed` - If-Match condition not met
 ///
@@ -331,6 +333,13 @@ where
                     .await?
             }
         }
+    } else if !state.allows_update_create(&resource_type) {
+        // Only the server assigns ids for this type (`HFS_UPDATE_CREATE`,
+        // #3611): the write may replace a current resource and nothing else.
+        (
+            update_existing_only(&state, tenant.context(), &resource_type, &id, resource).await?,
+            false,
+        )
     } else {
         state
             .storage()
@@ -548,6 +557,7 @@ where
     // the compare-and-swap that writes it — this handler never holds that row.
     let if_match = conditional_if_match(&conditional)?;
 
+    let upsert = conditional_update_may_create(&state, &resource_type, &resource);
     let result = state
         .storage()
         .conditional_update(
@@ -555,7 +565,7 @@ where
             &resource_type,
             resource,
             &search_params,
-            true, // upsert
+            upsert,
             fhir_version,
             if_match,
         )
@@ -658,17 +668,99 @@ where
                 response
             })
         }
-        ConditionalUpdateResult::NoMatch => {
-            // With upsert=true, this shouldn't happen, but handle it
-            Err(RestError::NotFound {
-                resource_type,
-                id: "conditional".to_string(),
-            })
-        }
+        // Only reached without upsert: the body named an id this deployment
+        // does not let a client assign (#3611).
+        ConditionalUpdateResult::NoMatch => Err(RestError::UpdateCreateNotAllowed {
+            target: format!("{resource_type}?{search_params}"),
+        }),
         ConditionalUpdateResult::MultipleMatches(count) => Err(RestError::MultipleMatches {
             operation: "update".to_string(),
             count,
         }),
+    }
+}
+
+/// Whether a conditional update whose criteria match nothing may create.
+///
+/// With no match and no id in the body the server creates the resource and
+/// assigns its id, which is a plain create. With an id in the body FHIR
+/// treats it as an update as create, under the client's id, "or rejects it, if
+/// it does not support Update as Create"
+/// (<https://hl7.org/fhir/R5/http.html#cond-update>) — so that one case follows
+/// `HFS_UPDATE_CREATE` (#3611).
+pub(super) fn conditional_update_may_create<S: ResourceStorage>(
+    state: &AppState<S>,
+    resource_type: &str,
+    resource: &serde_json::Value,
+) -> bool {
+    let names_an_id = resource
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    !names_an_id || state.allows_update_create(resource_type)
+}
+
+/// Replaces the current resource at `[type]/[id]`, and never creates one.
+///
+/// The `PUT` of a type whose ids only the server assigns (`HFS_UPDATE_CREATE`,
+/// #3611). An id that was never stored and a deleted resource are answered
+/// alike, `405`: neither has a current resource, and restoring a deleted one
+/// is a create under an id the client chose to reuse.
+///
+/// `create_or_update` cannot be asked to do this — it decides between update,
+/// create and restore itself — so the row is read here and handed to `update`,
+/// whose compare-and-swap writes only over the version that was read. That
+/// keeps the refusal honest under a race: a delete landing after the read
+/// makes `update` find no live row, which is the same `405`, never a restore.
+///
+/// A concurrent *update* landing in that window is a version conflict, which
+/// an unconditional `PUT` must not report: without `If-Match` the last writer
+/// wins. So the read and write are retried against the newer version, a
+/// bounded number of times; a `PUT` still losing after that answers the `409`
+/// the conflict maps to.
+pub(super) async fn update_existing_only<S>(
+    state: &AppState<S>,
+    tenant: &helios_persistence::tenant::TenantContext,
+    resource_type: &str,
+    id: &str,
+    resource: serde_json::Value,
+) -> RestResult<helios_persistence::types::StoredResource>
+where
+    S: ResourceStorage + Send + Sync,
+{
+    use helios_persistence::error::ConcurrencyError;
+
+    const ATTEMPTS: usize = 4;
+    let refused = || RestError::UpdateCreateNotAllowed {
+        target: format!("{resource_type}/{id}"),
+    };
+
+    let mut attempt = 1;
+    loop {
+        let current = match state.storage().read(tenant, resource_type, id).await {
+            Ok(Some(current)) => current,
+            Ok(None) | Err(StorageError::Resource(ResourceError::Gone { .. })) => {
+                return Err(refused());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        match state
+            .storage()
+            .update(tenant, &current, resource.clone())
+            .await
+        {
+            Ok(stored) => return Ok(stored),
+            Err(StorageError::Concurrency(ConcurrencyError::VersionConflict { .. }))
+                if attempt < ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            // Deleted between the read and the write.
+            Err(StorageError::Resource(
+                ResourceError::NotFound { .. } | ResourceError::Gone { .. },
+            )) => return Err(refused()),
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 
