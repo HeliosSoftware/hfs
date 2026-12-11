@@ -224,6 +224,36 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
+/// How many redirects one terminology request follows within its own origin.
+const MAX_SAME_ORIGIN_REDIRECTS: usize = 10;
+
+/// Whether `target` has the scheme, host and port of `origin`.
+fn is_same_origin(origin: &reqwest::Url, target: &reqwest::Url) -> bool {
+    origin.origin() == target.origin()
+}
+
+/// The redirect policy of the terminology clients: a redirect is followed
+/// only when it stays on the scheme, host and port the request was sent to,
+/// at most [`MAX_SAME_ORIGIN_REDIRECTS`] times.
+///
+/// Any other redirect is not followed. Its 3xx response is handed back as the
+/// answer, so the call fails like any other non-2xx status and no request,
+/// query or body reaches a host the terminology server named (#3639).
+pub(crate) fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let previous = attempt.previous();
+        let stays = previous.len() <= MAX_SAME_ORIGIN_REDIRECTS
+            && previous
+                .first()
+                .is_some_and(|first| is_same_origin(first, attempt.url()));
+        if stays {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 /// A single expanded code from a FHIR ValueSet expansion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpandedCode {
@@ -283,8 +313,13 @@ impl TerminologyServiceClient {
     /// [`TerminologyError::ResponseTooLarge`] instead of being read; the limit
     /// can be overridden with `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` (bytes; `0`
     /// disables it). At most 64 KiB of any other response body is read.
+    ///
+    /// A redirect is followed only within the origin of the request (same
+    /// scheme, host and port); any other 3xx is returned as a
+    /// [`TerminologyError::ServerError`] with that status.
     pub fn new(base_url: String) -> Self {
         let client = Client::builder()
+            .redirect(same_origin_redirects())
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(2))
             .no_proxy()
@@ -1107,5 +1142,115 @@ mod tests {
                 other => panic!("expected ServerError, got {other}"),
             }
         }
+    }
+
+    /// A server answering every request with `status` and a `Location` on
+    /// `other`, and `other` itself, which answers 200 with an expansion.
+    async fn redirect_to_another_origin(
+        status: u16,
+    ) -> (wiremock::MockServer, wiremock::MockServer) {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resourceType": "ValueSet",
+                "expansion": {"contains": [{"system": "http://s", "code": "a"}]}
+            })))
+            .mount(&other)
+            .await;
+        let location = format!("{}/elsewhere", other.uri());
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(status).insert_header("Location", location.as_str()),
+            )
+            .mount(&server)
+            .await;
+        (server, other)
+    }
+
+    #[tokio::test]
+    async fn test_redirect_to_another_origin_is_not_followed() {
+        for status in [302u16, 307, 308] {
+            let (server, other) = redirect_to_another_origin(status).await;
+            let client = TerminologyServiceClient::new(server.uri());
+
+            let refused = |result: Option<TerminologyError>| {
+                let err = result.expect("the redirect is not followed");
+                assert!(
+                    matches!(
+                        err,
+                        TerminologyError::ServerError { status: got, detail: None, too_costly: false }
+                            if got == status
+                    ),
+                    "{err}"
+                );
+                assert!(err.to_string().contains(&format!("HTTP {status}")), "{err}");
+            };
+            refused(client.expand_value_set("http://vs").await.err());
+            refused(
+                client
+                    .expand_subsumption("http://s", "a", "is-a")
+                    .await
+                    .err(),
+            );
+            refused(client.expand_value_set_page("http://vs", 0, 10).await.err());
+            refused(client.find_concept_map("http://cm").await.err());
+
+            assert_eq!(
+                other.received_requests().await.unwrap().len(),
+                0,
+                "a {status} reached the redirect target"
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_redirect_within_the_origin_is_followed() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let location = format!("{}/new/ValueSet/$expand", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/old/ValueSet/$expand"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", location.as_str()))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/new/ValueSet/$expand"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resourceType": "ValueSet",
+                "expansion": {"contains": [{"system": "http://s", "code": "a"}]}
+            })))
+            .mount(&server)
+            .await;
+
+        let client = TerminologyServiceClient::new(format!("{}/old", server.uri()));
+        let codes = client.expand_value_set("http://vs").await.unwrap();
+
+        assert_eq!(codes.len(), 1);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_same_origin_needs_the_same_scheme_host_and_port() {
+        fn same(a: &str, b: &str) -> bool {
+            is_same_origin(
+                &reqwest::Url::parse(a).unwrap(),
+                &reqwest::Url::parse(b).unwrap(),
+            )
+        }
+
+        assert!(same("http://tx.example/fhir", "http://tx.example/fhir/"));
+        assert!(same("https://tx.example/fhir", "https://tx.example:443/r4"));
+        assert!(!same("http://tx.example/fhir", "https://tx.example/fhir"));
+        assert!(!same(
+            "http://tx.example/fhir",
+            "http://tx.example:8080/fhir"
+        ));
+        assert!(!same("http://tx.example/fhir", "http://other.example/fhir"));
     }
 }
