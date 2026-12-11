@@ -812,6 +812,7 @@ where
         patient: inputs.patient.clone(),
         group: inputs.group.clone(),
         fhir_version: inputs.fhir_version,
+        local_base_url: Some(state.public_base_url_for_request(tenant)),
         resolve_grant: inputs.resolve_grant.clone(),
     };
 

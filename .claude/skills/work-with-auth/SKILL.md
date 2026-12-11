@@ -25,7 +25,7 @@ Use this when working in `helios-auth` or HFS auth behavior. The crate validates
 | Variable | Default | Description |
 |---|---|---|
 | `HFS_AUTH_ENABLED` | `false` | Require bearer-token auth |
-| `HFS_AUTH_JWKS_URL` | none | JWKS endpoint for token signature verification |
+| `HFS_AUTH_JWKS_URL` | none | JWKS endpoint for token signature verification. No redirect is followed: a `3xx` fails the fetch (#3639) |
 | `HFS_AUTH_ISSUER` | none | Expected `iss` |
 | `HFS_AUTH_AUDIENCE` | none | Expected `aud` |
 | `HFS_AUTH_ALGORITHMS` | `RS256,RS384,ES256,ES384` | Allowed signing algorithms |
@@ -38,7 +38,7 @@ Use this when working in `helios-auth` or HFS auth behavior. The crate validates
 
 SMART discovery passthrough (advertised in `/.well-known/smart-configuration`): `HFS_SMART_TOKEN_ENDPOINT`, `HFS_SMART_AUTHORIZE_ENDPOINT`, `HFS_SMART_JWKS_URL`, `HFS_SMART_INTROSPECTION_ENDPOINT`, `HFS_SMART_MANAGEMENT_ENDPOINT`, `HFS_SMART_REGISTRATION_ENDPOINT`, `HFS_SMART_REVOCATION_ENDPOINT`. Outbound calls can carry `HFS_OUTBOUND_BEARER_TOKEN`.
 
-Web UI interactive login (Authorization Code + PKCE, #1449): `HFS_UI_LOGIN_CLIENT_ID` enables it (plus optional `HFS_UI_LOGIN_CLIENT_SECRET`, `HFS_UI_LOGIN_REDIRECT_URI`, `HFS_UI_LOGIN_SCOPES`, `HFS_UI_LOGIN_COOKIE_SECURE`, and `HFS_SMART_END_SESSION_ENDPOINT` for Sign out). Sessions live server-side (`crates/auth/src/session.rs`); the auth middleware turns the session cookie (`__Host-hfs_session`; plain `hfs_session` when `HFS_UI_LOGIN_COOKIE_SECURE=false`; a request carrying two is treated as carrying none, #3181) into the session's bearer for browser-originated FHIR calls, only on a request from this origin (a read or write sent by a page on another origin, a sibling subdomain included, is `401`; under `/ui` a non-navigation read carrying the cookie from another origin is `403`, #3182) and never over an explicit `Authorization`. The user's token must carry a `sub` (on Keycloak 26 that is the `basic` client scope) and SMART scopes HFS honors — an interactive user acts in the `user/` context (`user/*.cruds`); the bundled realm assigns `basic`, `profile`, `email`, `user/*.cruds` to `hfs-web` — see the auth README. Sessions are store-backed where the primary implements `helios_auth::SessionPersistence` (#1481: the `login_sessions` table/collection on SQLite, PostgreSQL and MongoDB, `_system.login-sessions/` on S3; attached from each `start_*` in `main.rs`) — shared across nodes, kept over a restart, refresh races settled by the row version; the in-process fallback (with a startup warning) exists only for S3 `HFS_S3_TENANCY=bucket-per-tenant` without `HFS_S3_SYSTEM_BUCKET` (#1598).
+Web UI interactive login (Authorization Code + PKCE, #1449): `HFS_UI_LOGIN_CLIENT_ID` enables it (plus optional `HFS_UI_LOGIN_CLIENT_SECRET`, `HFS_UI_LOGIN_REDIRECT_URI`, `HFS_UI_LOGIN_SCOPES`, `HFS_UI_LOGIN_COOKIE_SECURE`, and `HFS_SMART_END_SESSION_ENDPOINT` for Sign out). The login's discovery and token calls follow no redirect: a `3xx` fails the discovery or the login (#3639). Sessions live server-side (`crates/auth/src/session.rs`); the auth middleware turns the session cookie (`__Host-hfs_session`; plain `hfs_session` when `HFS_UI_LOGIN_COOKIE_SECURE=false`; a request carrying two is treated as carrying none, #3181) into the session's bearer for browser-originated FHIR calls, only on a request from this origin (a read or write sent by a page on another origin, a sibling subdomain included, is `401`; under `/ui` a non-navigation read carrying the cookie from another origin is `403`, #3182) and never over an explicit `Authorization`. The user's token must carry a `sub` (on Keycloak 26 that is the `basic` client scope) and SMART scopes HFS honors — an interactive user acts in the `user/` context (`user/*.cruds`); the bundled realm assigns `basic`, `profile`, `email`, `user/*.cruds` to `hfs-web` — see the auth README. Sessions are store-backed where the primary implements `helios_auth::SessionPersistence` (#1481: the `login_sessions` table/collection on SQLite, PostgreSQL and MongoDB, `_system.login-sessions/` on S3; attached from each `start_*` in `main.rs`) — shared across nodes, kept over a restart, refresh races settled by the row version; the in-process fallback (with a startup warning) exists only for S3 `HFS_S3_TENANCY=bucket-per-tenant` without `HFS_S3_SYSTEM_BUCKET` (#1598).
 
 ## Token replay
 
@@ -76,7 +76,7 @@ none of them):
 |---|---|---|
 | `system/bulk-submit` | `c` | `$bulk-submit` ingestion |
 | `system/purge` | `d` | `$purge` — permanent, irreversible deletion of a resource and its history |
-| `system/reindex` | `u` | `$reindex` — rebuilding a tenant's entire search index |
+| `system/reindex` | `u` | `$reindex` — rebuilding a tenant's entire search index. Polling and cancelling the job (`GET` and `DELETE /$reindex-status/[job_id]`) need the same scope: a read-only `system/*.rs` gets `403` on both |
 
 These deliberately do **not** fall out of ordinary resource scopes: a token that
 may soft-delete a Patient (`system/Patient.d`) must not thereby be able to
