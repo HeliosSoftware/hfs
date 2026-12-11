@@ -47,7 +47,7 @@ tail -f ./audit/audit.ndjson
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `HFS_AUDIT_FILE_PATH` | Yes | Path to the NDJSON audit file (parent dirs created automatically). On Unix the file is created `0600` and missing parent directories `0700`; existing ones keep their mode, so a log shipper that reads the file as another user needs the file or directory pre-created with the mode it wants. |
+| `HFS_AUDIT_FILE_PATH` | Yes | Path to the NDJSON audit file (parent dirs created automatically). On Unix the file is created `0600` and missing parent directories `0700`; existing ones keep their mode, so a log shipper that reads the file as another user needs the file or directory pre-created with the mode it wants. When an existing file is accessible to group or others, the server logs one warning at startup with the path and the mode and leaves the mode unchanged; run `chmod 600` on a log left by an older version unless another account must read it. |
 
 ### `DatabaseSink` — FHIR storage backend (`HFS_AUDIT_BACKEND=database`)
 

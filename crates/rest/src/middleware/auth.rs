@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use axum::{
     Json,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, MatchedPath, Request, State},
     http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -33,6 +33,7 @@ use helios_fhir::FhirVersion;
 use tracing::{debug, error, warn};
 
 use crate::middleware::tenant_prefix::extract_tenant_from_path;
+use crate::routing::requirements::{self, RouteRequirement};
 
 /// Shared state for the auth middleware layers.
 pub struct AuthMiddlewareState {
@@ -788,13 +789,22 @@ pub async fn authz_middleware(
     let path = request.uri().path().to_string();
     let method = request.method().clone();
 
-    // Determine the FHIR operation and resource type from the path. Under
-    // URL-path tenant routing the tenant prefix has not been stripped yet (that
+    // What the request needs is what its route declares. Under URL-path
+    // tenant routing the tenant prefix has not been stripped yet (that
     // happens downstream, inside the FHIR router), so strip it here first.
     let routed = routed_path(&path, auth_state.tenant_url_routing);
+    let classified = classify(
+        request
+            .extensions()
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str),
+        &path,
+        &routed,
+        method.as_str(),
+    );
     let mut granted = None;
-    match extract_operation(&routed, method.as_str()) {
-        Some((resource_type, operation)) => {
+    match classified {
+        Classified::Operation(resource_type, operation) => {
             match SmartScopePolicy::check(&principal, &resource_type, operation) {
                 Ok(scope) => {
                     if let AccessScope::PatientCompartment { patient_id } = &scope
@@ -862,9 +872,9 @@ pub async fn authz_middleware(
         // confined to a patient compartment, so a token that holds nothing
         // but `patient/` scopes is refused all of them — except the root
         // batch/transaction endpoint, whose handler judges every entry.
-        None if principal.scopes.is_patient_only()
-            && !patient_only_unclassified_path_allowed(&routed) =>
-        {
+        Classified::Unclassified {
+            admits_patient_scope: false,
+        } if principal.scopes.is_patient_only() => {
             warn!(
                 sub = %principal.subject(),
                 path = %path,
@@ -879,7 +889,7 @@ pub async fn authz_middleware(
             auth_state.audit_sink.record(event).await;
             return forbidden_response(PATIENT_SCOPE_ENDPOINT_REFUSED);
         }
-        None => {}
+        Classified::Unclassified { .. } => {}
     }
 
     let (response, recorded_by_handler) =
@@ -1174,16 +1184,14 @@ fn admin_tier_permission(method: &axum::http::Method) -> (SmartPermissions, &'st
 /// When `tenant_url_routing` is set (routing mode `url_path`/`both`), the
 /// request path still carries its `/{tenant}` prefix at this layer — the router
 /// strips it further downstream. Left in place, that leading segment shifts
-/// every other segment right, so `extract_operation` would authorize
-/// `/{tenant}/Patient/123` as `Search` on type `123` and `/{tenant}/Patient` as
-/// `Read`/`Create` on type `{tenant}` — the wrong resource type entirely.
+/// every other segment right, so `/{tenant}/Patient/123` would resolve to the
+/// compartment-search route and be authorized as `Search` on type `123`, and
+/// `/{tenant}/Patient` as `Read`/`Create` on type `{tenant}` — the wrong
+/// resource type entirely.
 ///
-/// We therefore re-classify against the tenant-stripped path, reusing the exact
-/// same [`extract_tenant_from_path`] logic the router uses (so reserved paths
-/// and real FHIR resource types are never mistaken for tenants). System/console
-/// paths that [`extract_operation`] already declines on the raw path (returning
-/// `None`) are honoured as-is and never stripped — notably `/console/metrics/*`,
-/// which the router serves verbatim rather than as a tenant-prefixed route.
+/// We therefore classify the tenant-stripped path, reusing the exact same
+/// [`extract_tenant_from_path`] logic the router uses (so reserved paths and
+/// real FHIR resource types are never mistaken for tenants).
 ///
 /// In `header_only` mode `tenant_url_routing` is `false` and the raw path is
 /// used verbatim, leaving behaviour byte-for-byte unchanged.
@@ -1199,15 +1207,13 @@ fn extract_operation_for_routing(
 /// The path the FHIR router will dispatch to: the request path with its
 /// URL-path tenant prefix stripped, when that routing mode is on.
 ///
-/// Strip a URL-path tenant prefix BEFORE classifying, mirroring the router.
-/// Classifying the raw path first would wrongly `None`-out (and thus skip the
-/// scope check for) a path whose tenant segment happens to look system-like to
-/// `extract_operation` — e.g. `/_x/Patient/123`, where `_x` is a valid,
-/// non-reserved tenant the router strips, yet `extract_operation` sees the
-/// leading `_` and returns `None`. `extract_tenant_from_path` returns `None`
-/// for reserved first segments (real FHIR resource types, `metadata`,
-/// `_history`, `console`, …), so those fall through to the raw classification
-/// and behave exactly as before.
+/// The prefix is stripped BEFORE classifying, with the router's own
+/// [`extract_tenant_from_path`], so the route resolved here is the one the
+/// FHIR router dispatches to: `/_x/Patient/123`, where `_x` is a valid,
+/// non-reserved tenant, is a read of `Patient/123`, not a compartment search
+/// under a type named `_x`. `extract_tenant_from_path` returns `None` for
+/// reserved first segments (real FHIR resource types, `metadata`, `_history`,
+/// `console`, …), whose paths are classified as received.
 fn routed_path(path: &str, tenant_url_routing: bool) -> String {
     if tenant_url_routing
         && let Some((_tenant, remaining)) =
@@ -1226,8 +1232,11 @@ fn routed_path(path: &str, tenant_url_routing: bool) -> String {
 /// This MUST stay a narrow, explicit allowlist — add an operation only after
 /// confirming it is read-only and needs no scope of its own. A destructive or
 /// write-shaped `$`-operation (e.g. `$bulk-submit`, a genuine write) belongs
-/// with the handler-authorized route shapes in `extract_operation` instead,
+/// with the handler-authorized route shapes in `unrouted_operation` instead,
 /// with its own handler-level check.
+///
+/// Only [`unrouted_operation`] reads this list. What a served route requires
+/// is declared in [`requirements`].
 ///
 /// `$export` (Bulk Data) is read-shaped: type-level `/{type}/$export` and
 /// Group-instance `/Group/{id}/$export` return the exported data and are
@@ -1244,13 +1253,97 @@ const READ_SHAPED_OPERATIONS: &[&str] = &["$everything", "$export", "$meta"];
 /// `POST` → `Create` fallthrough would classify them.
 const UPDATE_SHAPED_OPERATIONS: &[&str] = &["$meta-add", "$meta-delete"];
 
-/// Extract the FHIR resource type and operation from a request path and method.
+/// What the authorization layer does with a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Classified {
+    /// Check the principal's scopes for this operation on this resource type.
+    Operation(String, FhirOperation),
+    /// Run no scope check: the route is public, its handler authorizes the
+    /// caller itself, or nothing serves the request. A token holding only
+    /// `patient/` scopes is refused unless `admits_patient_scope`.
+    Unclassified { admits_patient_scope: bool },
+}
+
+/// What a request needs, read from the route it is dispatched to (#3464).
+///
+/// `matched_route` is the template axum recorded when this layer runs behind
+/// the router's own matching; `path` is the request path as received. Where
+/// the layer runs ahead of the FHIR router — under URL-path tenant routing,
+/// before the tenant prefix is stripped — there is no such template, and
+/// `routed`, the path the FHIR router will be handed, is resolved through the
+/// same matcher over the same routes.
+///
+/// A route outside [`requirements`] (the console tier), a declared route that
+/// does not serve the method (`405`) and a path no route matches (`404`) keep
+/// the classification of [`unrouted_operation`].
+fn classify(matched_route: Option<&str>, path: &str, routed: &str, method: &str) -> Classified {
+    let (route, dispatched) = match matched_route {
+        Some(template) => (requirements::declared_route(template), path),
+        None => (requirements::route_for_path(routed), routed),
+    };
+    if let Some(pattern) = route
+        && let Some(requirement) = requirements::requirement(pattern, method)
+        && let Some(classified) = declared(pattern, requirement, dispatched)
+    {
+        return classified;
+    }
+    match unrouted_operation(routed, method) {
+        Some((resource_type, operation)) => Classified::Operation(resource_type, operation),
+        None => Classified::Unclassified {
+            admits_patient_scope: patient_only_unclassified_path_allowed(routed),
+        },
+    }
+}
+
+/// The classification a declared route asks for. The resource type is the
+/// segment the route binds as its type parameter, or the type the route names.
+fn declared(pattern: &str, requirement: RouteRequirement, dispatched: &str) -> Option<Classified> {
+    let bound = |parameter: &str| {
+        requirements::bound_segment(pattern, dispatched, parameter).map(str::to_string)
+    };
+    Some(match requirement {
+        RouteRequirement::Handler => Classified::Unclassified {
+            admits_patient_scope: false,
+        },
+        RouteRequirement::Public | RouteRequirement::HandlerAdmitsPatientScope => {
+            Classified::Unclassified {
+                admits_patient_scope: true,
+            }
+        }
+        RouteRequirement::OnType(resource_type, operation) => {
+            Classified::Operation(resource_type.to_string(), operation)
+        }
+        RouteRequirement::OnPathType(operation) => {
+            Classified::Operation(bound(requirements::RESOURCE_TYPE_PARAMETER)?, operation)
+        }
+        RouteRequirement::OnCompartmentTarget(operation) => {
+            Classified::Operation(bound(requirements::TARGET_TYPE_PARAMETER)?, operation)
+        }
+    })
+}
+
+/// The resource type and operation the authorization layer checks for a path
+/// handed to the FHIR router, when it checks one.
+#[cfg(test)]
+fn extract_operation(path: &str, method: &str) -> Option<(String, FhirOperation)> {
+    match classify(None, path, path, method) {
+        Classified::Operation(resource_type, operation) => Some((resource_type, operation)),
+        Classified::Unclassified { .. } => None,
+    }
+}
+
+/// The resource type and operation of a request that no declared route
+/// serves: a path the router answers `404`, a method it answers `405`, or a
+/// route outside the FHIR router. Nothing here decides a request that reaches
+/// a FHIR handler; this is the classification by path shape those requests
+/// had before routes declared their requirement, kept so that they are
+/// refused or passed on exactly as before.
 ///
 /// Returns `None` for system-level operations (batch, `$`-operations) where
 /// per-resource-type authorization doesn't apply. Type and system history are
 /// a `Search` (system history on the all-resource type `*`); instance history
 /// and vread are a `Read`.
-fn extract_operation(path: &str, method: &str) -> Option<(String, FhirOperation)> {
+fn unrouted_operation(path: &str, method: &str) -> Option<(String, FhirOperation)> {
     // Split path segments, filtering empty
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
@@ -1702,11 +1795,23 @@ mod tests {
         // Console endpoints must not be mapped onto FHIR resource operations —
         // otherwise `/console/metrics/tenants` would be authorized as a Search on
         // resource type "tenants", admitting any wildcard-search token. They are
-        // gated separately by `admin_authz_middleware`.
-        assert!(extract_operation("/console/metrics/tenants", "GET").is_none());
-        assert!(extract_operation("/console/metrics/traffic", "GET").is_none());
-        assert!(extract_operation("/console/metrics/resource-counts", "GET").is_none());
-        assert!(extract_operation("/console/metrics/uptime", "GET").is_none());
+        // gated separately by `admin_authz_middleware`. The console routes are
+        // matched by the router ahead of this layer and are not declared FHIR
+        // routes.
+        for path in [
+            "/console/metrics/tenants",
+            "/console/metrics/traffic",
+            "/console/metrics/resource-counts",
+            "/console/metrics/uptime",
+        ] {
+            assert_eq!(
+                classify(Some(path), path, path, "GET"),
+                Classified::Unclassified {
+                    admits_patient_scope: false
+                },
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -1952,12 +2057,20 @@ mod tests {
     fn test_url_routing_console_not_stripped() {
         // /console/metrics/* is served verbatim by the router (never as a tenant
         // prefix) and must stay unauthorized-as-FHIR even with URL routing on.
-        assert!(extract_operation_for_routing("/console/metrics/uptime", "GET", true).is_none());
-        assert!(extract_operation_for_routing("/console/metrics/tenants", "GET", true).is_none());
-        assert!(
-            extract_operation_for_routing("/console/metrics/resource-counts", "GET", true)
-                .is_none()
-        );
+        for path in [
+            "/console/metrics/uptime",
+            "/console/metrics/tenants",
+            "/console/metrics/resource-counts",
+        ] {
+            assert_eq!(routed_path(path, true), path);
+            assert_eq!(
+                classify(Some(path), path, &routed_path(path, true), "GET"),
+                Classified::Unclassified {
+                    admits_patient_scope: false
+                },
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -1999,12 +2112,242 @@ mod tests {
         assert_eq!(rt, extract_operation("/acme/Patient/123", "GET").unwrap().0);
         assert_eq!(op, extract_operation("/acme/Patient/123", "GET").unwrap().1);
 
-        // A leading `_`-tenant path must NOT be stripped in header_only mode: it
-        // matches raw extract_operation, which declines the `_`-prefixed first
-        // segment as a system path (`None`). (In url_path mode it strips — see
+        // A leading `_`-tenant path must NOT be stripped in header_only mode: the
+        // router dispatches it to the compartment-search route, so it is checked
+        // as that search, on the type its third segment names. (In url_path mode
+        // it strips — see
         // `test_url_routing_underscore_tenant_strips_and_classifies`.)
-        assert!(extract_operation_for_routing("/_x/Patient/123", "GET", false).is_none());
-        assert_eq!(extract_operation("/_x/Patient/123", "GET"), None);
+        assert_eq!(
+            extract_operation_for_routing("/_x/Patient/123", "GET", false),
+            Some(("123".to_string(), FhirOperation::Search))
+        );
+        assert_eq!(
+            extract_operation("/_x/Patient/123", "GET"),
+            Some(("123".to_string(), FhirOperation::Search))
+        );
+    }
+
+    // ── The requirement is read from the route, not from the path's shape (#3464) ──
+
+    fn operation(resource_type: &str, operation: FhirOperation) -> Classified {
+        Classified::Operation(resource_type.to_string(), operation)
+    }
+
+    fn unclassified(admits_patient_scope: bool) -> Classified {
+        Classified::Unclassified {
+            admits_patient_scope,
+        }
+    }
+
+    /// What the path-shape rules made of a request.
+    fn by_path_shape(path: &str, method: &str) -> Classified {
+        match unrouted_operation(path, method) {
+            Some((resource_type, operation)) => Classified::Operation(resource_type, operation),
+            None => unclassified(patient_only_unclassified_path_allowed(path)),
+        }
+    }
+
+    /// A path the route `pattern` matches, with ordinary values bound.
+    fn sample_path(pattern: &str) -> String {
+        pattern
+            .split('/')
+            .map(|segment| match segment {
+                "{resource_type}" | "{target_type}" => "Observation",
+                "{compartment_type}" => "Encounter",
+                parameter if parameter.starts_with('{') => "x1",
+                fixed => fixed,
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// Every declared route asks for what the path-shape rules gave a request
+    /// with ordinary ids, so declaring the requirements changed no request
+    /// that was classified correctly. The public discovery documents are the
+    /// exception: their shape was a read of a type named `.well-known`.
+    #[test]
+    fn a_declared_route_requires_what_its_path_shape_did() {
+        for declaration in requirements::declarations() {
+            let path = sample_path(declaration.pattern);
+            let mut methods = vec![declaration.method.as_str()];
+            if declaration.method.as_str() == "GET" {
+                methods.push("HEAD");
+            }
+            for method in methods {
+                let classified = classify(None, &path, &path, method);
+                if declaration.requirement == RouteRequirement::Public {
+                    assert_eq!(classified, unclassified(true), "{method} {path}");
+                } else {
+                    assert_eq!(classified, by_path_shape(&path, method), "{method} {path}");
+                }
+                assert_eq!(
+                    classify(Some(declaration.pattern), &path, &path, method),
+                    classified,
+                    "{method} {path} by its matched route"
+                );
+            }
+        }
+    }
+
+    /// The routes served without authentication are the routes declared
+    /// public.
+    #[test]
+    fn the_exempt_paths_are_the_public_routes() {
+        let mut public: Vec<&str> = requirements::declarations()
+            .filter(|declaration| declaration.requirement == RouteRequirement::Public)
+            .map(|declaration| declaration.pattern)
+            .collect();
+        public.sort_unstable();
+        let mut exempt = EXEMPT_PATHS.to_vec();
+        exempt.sort_unstable();
+        assert_eq!(public, exempt);
+    }
+
+    /// A segment the router binds as a parameter is never read as an
+    /// operation name or as a system path: the request is checked as the
+    /// route it is dispatched to.
+    #[test]
+    fn a_bound_segment_does_not_choose_the_requirement() {
+        use FhirOperation::{Read, Search};
+        for (path, expected) in [
+            // An operation or control name where a compartment search binds
+            // its target type.
+            (
+                "/Observation/o1/$everything",
+                operation("$everything", Search),
+            ),
+            ("/Group/g1/$everything", operation("$everything", Search)),
+            ("/Patient/p1/$export", operation("$export", Search)),
+            ("/Observation/o1/$unknown", operation("$unknown", Search)),
+            ("/Observation/o1/_tags", operation("_tags", Search)),
+            // A system-looking name where a route binds its resource type.
+            ("/_x", operation("_x", Search)),
+            ("/_x/y", operation("_x", Read)),
+            ("/$x/y", operation("$x", Read)),
+            ("/metadata/x", operation("metadata", Read)),
+            ("/health/x", operation("health", Read)),
+            ("/_x/Patient/123", operation("123", Search)),
+            // A console path no console route serves reaches the FHIR router.
+            ("/console/metrics", operation("console", Read)),
+            ("/console/metrics/unknown", operation("unknown", Search)),
+        ] {
+            assert_eq!(classify(None, path, path, "GET"), expected, "GET {path}");
+        }
+    }
+
+    /// A request no declared route serves keeps the classification its path
+    /// shape gave it: a `404` or `405` is refused or passed on as before.
+    #[test]
+    fn a_request_no_route_serves_keeps_its_path_shape_classification() {
+        use FhirOperation::{Create, Read, Search, Update};
+        for (path, method, expected) in [
+            (
+                "/Observation/o1/sub/4/5",
+                "GET",
+                operation("Observation", Read),
+            ),
+            (
+                "/ui/bulk-export/job-1/cancel",
+                "POST",
+                operation("ui", Create),
+            ),
+            ("/Patient/", "GET", operation("Patient", Search)),
+            (
+                "/Observation/$meta",
+                "PUT",
+                operation("Observation", Update),
+            ),
+            (
+                "/Observation/$everything",
+                "POST",
+                operation("Observation", Read),
+            ),
+            ("/Observation/o1/$purge", "POST", unclassified(false)),
+            ("/export-status/job-1", "PUT", unclassified(true)),
+            ("/Observation", "OPTIONS", unclassified(false)),
+        ] {
+            assert_eq!(
+                requirements::route_for_path(path)
+                    .and_then(|pattern| { requirements::requirement(pattern, method) }),
+                None,
+                "{method} {path} is served by no declared route"
+            );
+            assert_eq!(
+                classify(None, path, path, method),
+                expected,
+                "{method} {path}"
+            );
+            assert_eq!(by_path_shape(path, method), expected, "{method} {path}");
+        }
+    }
+
+    /// Behind the router the matched route is the source; ahead of it — under
+    /// URL-path tenant routing — the tenant-stripped path resolves to the
+    /// same route.
+    #[test]
+    fn the_matched_route_and_the_tenant_stripped_path_agree() {
+        use FhirOperation::{Delete, Read, Search, Update};
+        for (path, method, template, expected) in [
+            (
+                "/Observation/o1",
+                "GET",
+                "/{resource_type}/{id}",
+                operation("Observation", Read),
+            ),
+            (
+                "/Observation/$everything",
+                "PUT",
+                "/{resource_type}/{id}",
+                operation("Observation", Update),
+            ),
+            (
+                "/Observation/o1/_history/$meta",
+                "DELETE",
+                "/{resource_type}/{id}/_history/{version_id}",
+                operation("Observation", Delete),
+            ),
+            (
+                "/Patient/p1/Observation",
+                "GET",
+                "/{compartment_type}/{compartment_id}/{target_type}",
+                operation("Observation", Search),
+            ),
+            (
+                "/Patient/p1/$everything",
+                "POST",
+                "/Patient/{id}/$everything",
+                operation("Patient", Read),
+            ),
+            (
+                "/Observation/o1/$purge",
+                "DELETE",
+                "/{resource_type}/{id}/$purge",
+                unclassified(false),
+            ),
+            (
+                "/export-status/job-1",
+                "GET",
+                "/export-status/{job_id}",
+                unclassified(true),
+            ),
+            ("/", "POST", "/", unclassified(true)),
+        ] {
+            assert_eq!(
+                classify(Some(template), path, path, method),
+                expected,
+                "{method} {path} behind the router"
+            );
+            for tenant in ["acme", "_x", "__system__"] {
+                let prefixed = format!("/{tenant}{path}");
+                let routed = routed_path(&prefixed, true);
+                assert_eq!(routed, path, "{prefixed}");
+                assert_eq!(
+                    classify(None, &prefixed, &routed, method),
+                    expected,
+                    "{method} {prefixed} ahead of the router"
+                );
+            }
+        }
     }
 
     // ── Additional branch coverage for `extract_operation` ──

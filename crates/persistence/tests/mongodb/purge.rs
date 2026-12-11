@@ -1877,6 +1877,7 @@ async fn seed_patients(
                     if_none_exist: None,
                     criteria: None,
                     full_url: None,
+                    update_only: false,
                 }
             })
             .collect();

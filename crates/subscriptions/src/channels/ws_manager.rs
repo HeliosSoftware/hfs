@@ -236,8 +236,10 @@ impl std::error::Error for WsBindRefused {}
 struct BoundClient {
     id: String,
     sender: WsClientSender,
-    /// When the credential that authorized the bind expires, if it has an
-    /// expiry. Nothing is delivered to the client from then on.
+    /// When the stream ends, if it has a deadline: the expiry of the
+    /// credential that authorized the bind or the end of the longest
+    /// lifetime a stream may have, whichever is sooner. Nothing is delivered
+    /// to the client from then on.
     deadline: Option<DateTime<Utc>>,
 }
 
@@ -453,8 +455,9 @@ impl WebSocketManager {
     }
 
     /// Registers a client like [`register_client`](Self::register_client),
-    /// bound until `deadline`: the time the credential that authorized the
-    /// bind expires, or `None` when it has no expiry.
+    /// bound until `deadline`: the sooner of the time the credential that
+    /// authorized the bind expires and the end of the longest lifetime a
+    /// stream may have, or `None` for no deadline.
     ///
     /// A client past its deadline is released the next time its subscription
     /// is broadcast to or bound: its receiver closes and it receives nothing

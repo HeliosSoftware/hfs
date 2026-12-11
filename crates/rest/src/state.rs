@@ -621,6 +621,13 @@ impl<S: ResourceStorage> AppState<S> {
         self.config.require_if_match
     }
 
+    /// Whether a `PUT` may create a resource of `resource_type`
+    /// (`HFS_UPDATE_CREATE`, #3611). `false` means only the server assigns
+    /// ids for the type.
+    pub fn allows_update_create(&self, resource_type: &str) -> bool {
+        self.config.update_create.allows(resource_type)
+    }
+
     /// Returns the default page size for search results.
     pub fn default_page_size(&self) -> usize {
         self.config.default_page_size

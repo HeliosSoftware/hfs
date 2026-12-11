@@ -4188,6 +4188,7 @@ fn spawn_submit_workers(
     let sizing_timeout = std::time::Duration::from_secs(cfg.sizing_timeout_secs);
     let max_attempts = cfg.max_attempts;
     let failed_fetch_budget = std::time::Duration::from_secs(cfg.failed_fetch_budget_secs);
+    let max_manifest_files = cfg.max_manifest_files;
     let max_line_bytes = cfg.max_line_bytes;
     // Batches of one file written concurrently; the engine caps it (SQLite
     // keeps one, PostgreSQL half its pool), and the stream driver keeps the
@@ -4276,6 +4277,7 @@ fn spawn_submit_workers(
                     .with_sizing_timeout(sizing_timeout)
                     .with_max_attempts(max_attempts)
                     .with_failed_fetch_budget(failed_fetch_budget)
+                    .with_max_manifest_files(max_manifest_files)
                     .with_batch_writers(batch_writers)
                     .with_max_line_bytes(max_line_bytes)
                     .with_skip_unchanged(skip_unchanged)

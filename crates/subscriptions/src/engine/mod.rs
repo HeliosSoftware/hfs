@@ -277,6 +277,12 @@ impl SubscriptionEngine {
         &self.core.ws_manager
     }
 
+    /// Longest a bound WebSocket stream may live
+    /// (`HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS`).
+    pub fn ws_max_stream_lifetime(&self) -> std::time::Duration {
+        self.core.config.ws_max_stream_lifetime
+    }
+
     /// Returns a reference to the WebSocket binding token manager.
     /// The rolling delivery counters (#586) — the operator page reads its
     /// last-24-hours figures from here.

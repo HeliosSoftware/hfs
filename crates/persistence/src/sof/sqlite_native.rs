@@ -7,7 +7,10 @@
 //!
 //! - an authorizer that allows only reads (the layer below the SQL check of
 //!   `helios_sof::sqlquery::native`): no write, DDL, `PRAGMA`, `ATTACH`, no
-//!   read of the `sqlite_*` schema tables, no `load_extension`;
+//!   read of the `sqlite_*` schema tables, and no call to a function that
+//!   is neither on the list a SQL Query may call
+//!   (`helios_sof::sqlquery::sqlite_function_allowed`) nor one the compiled
+//!   views call;
 //! - a progress handler that interrupts the statement at its time limit, or as
 //!   soon as nobody waits for its result;
 //! - the run-time limits of [`CALLER_SQL_LIMITS`]
@@ -23,7 +26,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use helios_fhir::FhirVersion;
-use helios_sof::sqlquery::{QueryResult, SavedSqlLimits, SqlQueryError, read_query_result};
+use helios_sof::sqlquery::{
+    QueryResult, SavedSqlLimits, SqlQueryError, read_query_result, sqlite_function_allowed,
+};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -40,6 +45,20 @@ use super::sqlite::{SqliteParam, load_group_documents};
 /// SQLite virtual-machine steps between two checks of the time limit and of
 /// whether the result is still wanted.
 const PROGRESS_STEPS: i32 = 10_000;
+
+/// Functions the compiled views call that are not on the list a Library's
+/// own SQL may call: `fhir_last_segment` for `getReferenceKey()` and
+/// `sof_repeat_guard` for `repeat`. The authorizer sees the composed
+/// statement, compiled views included, so it allows them; the SQL check
+/// refuses them in the Library's SQL before the statement is composed.
+const COMPILED_VIEW_FUNCTIONS: &[&str] = &["fhir_last_segment", "sof_repeat_guard"];
+
+fn function_allowed(name: &str) -> bool {
+    sqlite_function_allowed(name)
+        || COMPILED_VIEW_FUNCTIONS
+            .iter()
+            .any(|function| function.eq_ignore_ascii_case(name))
+}
 
 /// Runs `query` for `tenant` as one read-only statement. Dropping the returned
 /// future (a request timeout, a disconnect, a cancelled export job) interrupts
@@ -108,9 +127,7 @@ fn execute(
         AuthAction::Read { table_name, .. } if !table_name.starts_with("sqlite_") => {
             Authorization::Allow
         }
-        AuthAction::Function { function_name }
-            if !function_name.eq_ignore_ascii_case("load_extension") =>
-        {
+        AuthAction::Function { function_name } if function_allowed(function_name) => {
             Authorization::Allow
         }
         other => {
@@ -210,6 +227,40 @@ mod tests {
     use crate::tenant::{TenantId, TenantPermissions};
 
     use super::*;
+
+    #[test]
+    fn the_authorizer_allows_only_listed_functions_and_those_of_the_compiled_views() {
+        for name in [
+            "json_extract",
+            "JSON_EXTRACT",
+            "coalesce",
+            "like",
+            "->>",
+            "fhir_last_segment",
+            "FHIR_LAST_SEGMENT",
+            "sof_repeat_guard",
+        ] {
+            assert!(function_allowed(name), "{name}");
+        }
+        // Only the composed statement may call these, not a Library's SQL.
+        for name in COMPILED_VIEW_FUNCTIONS {
+            assert!(!sqlite_function_allowed(name), "{name}");
+        }
+        for name in [
+            "load_extension",
+            "sqlite_version",
+            "sqlite_source_id",
+            "sqlite_compileoption_get",
+            "sqlite_compileoption_used",
+            "fts3_tokenizer",
+            "fts5_source_id",
+            "rtreecheck",
+            "changes",
+            "a_function_registered_later",
+        ] {
+            assert!(!function_allowed(name), "{name}");
+        }
+    }
 
     fn pool() -> Pool<SqliteConnectionManager> {
         Pool::builder()
