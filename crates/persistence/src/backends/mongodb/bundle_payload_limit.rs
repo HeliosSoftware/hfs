@@ -217,6 +217,7 @@ mod tests {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         }
     }
 

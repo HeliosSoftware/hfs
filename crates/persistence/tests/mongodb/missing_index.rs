@@ -460,6 +460,7 @@ async fn mongodb_missing_metadata_transaction_and_bulk_writes_share_absence() {
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }];
     let result = backend
         .process_transaction(&tenant, entries, FhirVersion::default())
@@ -651,6 +652,7 @@ fn patch_extensions(id: &str, values: Vec<Value>) -> BundleEntry {
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     }
 }
 
@@ -757,6 +759,7 @@ async fn mongodb_missing_metadata_patch_rollback_and_stale_reindex_preserve_curr
                 if_none_exist: None,
                 full_url: None,
                 criteria: None,
+                update_only: false,
             }],
             FhirVersion::default(),
         )
@@ -1518,6 +1521,7 @@ async fn mongodb_missing_conditional_transactions_match_absence() {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         };
         let delete = |missing: bool| {
             conditional_url_suite::with_typed_criteria(
@@ -1532,6 +1536,7 @@ async fn mongodb_missing_conditional_transactions_match_absence() {
                     if_none_exist: None,
                     full_url: None,
                     criteria: None,
+                    update_only: false,
                 },
             )
         };
@@ -1576,6 +1581,7 @@ async fn mongodb_missing_conditional_transactions_match_absence() {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         };
         let absent_conditional_create = BundleEntry {
             method: BundleMethod::Post,
@@ -1586,6 +1592,7 @@ async fn mongodb_missing_conditional_transactions_match_absence() {
             if_none_exist: Some("missing-token:missing=true".into()),
             full_url: None,
             criteria: None,
+            update_only: false,
         };
         let result = backend
             .process_transaction(
@@ -1642,6 +1649,7 @@ async fn mongodb_missing_conditional_transactions_match_absence() {
             if_none_exist: Some("missing-token:missing=false".into()),
             full_url: None,
             criteria: None,
+            update_only: false,
         };
         let result = backend
             .process_transaction(
@@ -2722,6 +2730,7 @@ async fn mongodb_missing_conditional_matches_same_bundle_write_on_empty_tenant()
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     };
     let conditional = BundleEntry {
         method: BundleMethod::Post,
@@ -2732,6 +2741,7 @@ async fn mongodb_missing_conditional_matches_same_bundle_write_on_empty_tenant()
         if_none_exist: Some("missing-token:missing=true".into()),
         full_url: None,
         criteria: None,
+        update_only: false,
     };
     let result = backend
         .process_transaction(&tenant, vec![bare_put, conditional], FhirVersion::default())
@@ -2753,6 +2763,7 @@ async fn mongodb_missing_conditional_matches_same_bundle_write_on_empty_tenant()
         if_none_exist: None,
         full_url: None,
         criteria: None,
+        update_only: false,
     };
     let conditional = BundleEntry {
         method: BundleMethod::Post,
@@ -2763,6 +2774,7 @@ async fn mongodb_missing_conditional_matches_same_bundle_write_on_empty_tenant()
         if_none_exist: Some("gender:missing=true".into()),
         full_url: None,
         criteria: None,
+        update_only: false,
     };
     let result = backend
         .process_transaction(&spec_tenant, vec![put, conditional], FhirVersion::default())
@@ -2813,6 +2825,7 @@ async fn mongodb_missing_conditional_criteria_cross_candidate_batches() {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         };
         for chunk in 0..6 {
             let entries = (0..100)
@@ -2841,6 +2854,7 @@ async fn mongodb_missing_conditional_criteria_cross_candidate_batches() {
             if_none_exist: Some(criteria.to_owned()),
             full_url: None,
             criteria: None,
+            update_only: false,
         };
         let run = |criteria: &'static str| {
             let backend = &backend;
