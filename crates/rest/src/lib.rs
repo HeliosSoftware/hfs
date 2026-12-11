@@ -1496,6 +1496,43 @@ fn subscription_dispatch_config(
             fallback.max(1),
         ));
     }
+    // Unset keeps the engine's default, half the WebSocket byte budget.
+    const WS_TENANT_BYTES: &str = "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT";
+    if let Some(raw) = lookup(WS_TENANT_BYTES) {
+        let fallback = config.ws_max_queued_bytes / 2;
+        config.ws_max_queued_bytes_per_tenant = Some(subscription_dispatch_limit(
+            WS_TENANT_BYTES,
+            Some(&raw),
+            fallback.max(1),
+        ));
+    }
+    // Unset keeps the default, no limit; zero or garbage keeps it too.
+    for (name, field) in [
+        (
+            "HFS_SUBSCRIPTION_WS_MAX_CLIENTS",
+            &mut config.ws_max_clients,
+        ),
+        (
+            "HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT",
+            &mut config.ws_max_clients_per_tenant,
+        ),
+    ] {
+        let Some(raw) = lookup(name) else {
+            continue;
+        };
+        match raw.trim().parse::<usize>() {
+            Ok(limit) if limit > 0 => *field = Some(limit),
+            _ => {
+                let effective = *field;
+                warn!(
+                    setting = name,
+                    configured = raw.as_str(),
+                    effective = ?effective,
+                    "Invalid WebSocket client limit; using default"
+                );
+            }
+        }
+    }
     // Unset keeps the engine's default, half the dispatch concurrency.
     const TENANT_ATTEMPTS: &str = "HFS_SUBSCRIPTION_DISPATCH_CONCURRENCY_PER_TENANT";
     if let Some(raw) = lookup(TENANT_ATTEMPTS) {
@@ -1941,6 +1978,54 @@ mod subscription_dispatch_config_tests {
     }
 
     #[test]
+    fn websocket_tenant_share_env_is_read_and_garbage_keeps_half_the_budget() {
+        let share = |raw: Option<&str>| {
+            subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| match name {
+                    "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => Some("8192".to_string()),
+                    "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT" => raw.map(str::to_string),
+                    _ => None,
+                },
+            )
+            .ws_max_queued_bytes_per_tenant
+        };
+        assert_eq!(share(None), None, "unset is left to the engine: half");
+        assert_eq!(share(Some(" 2048 ")), Some(2048));
+        assert_eq!(
+            share(Some("8192")),
+            Some(8192),
+            "one tenant may be given it all"
+        );
+        assert_eq!(share(Some("0")), Some(4096));
+        assert_eq!(share(Some("half")), Some(4096));
+    }
+
+    #[test]
+    fn websocket_client_limit_envs_are_read_and_garbage_keeps_no_limit() {
+        let limits = |raw: Option<&str>| {
+            let config = subscription_dispatch_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| {
+                    matches!(
+                        name,
+                        "HFS_SUBSCRIPTION_WS_MAX_CLIENTS"
+                            | "HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT"
+                    )
+                    .then(|| raw.map(str::to_string))
+                    .flatten()
+                },
+            );
+            (config.ws_max_clients, config.ws_max_clients_per_tenant)
+        };
+        assert_eq!(limits(None), (None, None));
+        assert_eq!(limits(Some(" 300 ")), (Some(300), Some(300)));
+        assert_eq!(limits(Some("0")), (None, None));
+        assert_eq!(limits(Some("-1")), (None, None));
+        assert_eq!(limits(Some("many")), (None, None));
+    }
+
+    #[test]
     fn event_history_size_env_accepts_zero_and_ignores_garbage() {
         let size = |raw: Option<&str>| {
             subscription_dispatch_config(
@@ -2002,6 +2087,9 @@ mod subscription_dispatch_config_tests {
                         "HFS_SUBSCRIPTION_MAX_PENDING_NOTIFICATIONS_PER_TENANT" => "2",
                         "HFS_SUBSCRIPTION_EVENT_HISTORY_SIZE" => "0",
                         "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES" => "4096",
+                        "HFS_SUBSCRIPTION_WS_MAX_QUEUED_BYTES_PER_TENANT" => "1024",
+                        "HFS_SUBSCRIPTION_WS_MAX_CLIENTS" => "500",
+                        "HFS_SUBSCRIPTION_WS_MAX_CLIENTS_PER_TENANT" => "50",
                         "HFS_SUBSCRIPTION_MAX_SUBSCRIPTIONS_PER_TENANT" => "5",
                         _ => panic!("unknown dispatch setting: {name}"),
                     }
@@ -2010,6 +2098,9 @@ mod subscription_dispatch_config_tests {
             },
         );
         assert_eq!(config.ws_max_queued_bytes, 4096);
+        assert_eq!(config.ws_max_queued_bytes_per_tenant, Some(1024));
+        assert_eq!(config.ws_max_clients, Some(500));
+        assert_eq!(config.ws_max_clients_per_tenant, Some(50));
         assert_eq!(config.ws_max_unbound_connections, 4);
         let engine = helios_subscriptions::SubscriptionEngine::new(
             config,
