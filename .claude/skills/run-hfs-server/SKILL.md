@@ -367,7 +367,7 @@ StructureDefinitions (per tenant) become validatable profiles on write.
 | `HFS_VALIDATION_CONSTRAINTS` | `true` | Evaluate FHIRPath invariants |
 | `HFS_VALIDATION_CONSTRAINT_BUDGET_MS` | `10000` | Time one resource's FHIRPath invariants may take; the ones not reached are reported as one error (`0` = no limit) |
 | `HFS_VALIDATION_SUPPRESS_CONSTRAINTS` | `dom-6` | Comma-separated constraint ids to skip |
-| `HFS_VALIDATION_TERMINOLOGY` | `off` | Required-binding checks: `off` or `remote` (`ValueSet/$validate-code` against `HFS_TERMINOLOGY_SERVER`). A redirect to another scheme, host or port is not followed: the check fails with the `3xx` status, like any other failed call (#3639) |
+| `HFS_VALIDATION_TERMINOLOGY` | `off` | Required-binding checks: `off` or `remote` (`ValueSet/$validate-code` against `HFS_TERMINOLOGY_SERVER`; an answer over 1 MiB, or over `HFS_TERMINOLOGY_MAX_RESPONSE_BYTES` when that is smaller, fails the check). A redirect to another scheme, host or port is not followed: the check fails with the `3xx` status, like any other failed call (#3639) |
 | `HFS_VALIDATION_TERMINOLOGY_TIMEOUT_MS` | `3000` | Per-check terminology timeout |
 | `HFS_VALIDATION_TERMINOLOGY_FAIL` | `open` | Terminology outage posture: `open` (warn) or `closed` (error) |
 | `HFS_VALIDATION_STORED_PROFILES` | `true` | Maintain per-tenant profile registries from stored StructureDefinitions |
