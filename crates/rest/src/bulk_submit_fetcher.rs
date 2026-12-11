@@ -106,8 +106,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// resume and framing logic. Credentials (`Authorization`) stay allowed:
 /// carrying them is what the parameter is for.
 pub fn is_refused_file_request_header(name: &str) -> bool {
-    let name = name.trim();
-    is_refused_outbound_header(name)
+    let name = name.trim().replace('_', "-");
+    is_refused_outbound_header(&name)
         || name.eq_ignore_ascii_case("range")
         || name.eq_ignore_ascii_case("if-range")
         || name.eq_ignore_ascii_case("accept-encoding")
@@ -515,15 +515,21 @@ impl HttpSubmitInputFetcher {
 
     /// Refuses a URL outside the trusted providers, a literal private
     /// address or, with a proxy set, a name that resolves to any private
-    /// address, before any request is sent.
+    /// address, before any request is sent. The first two refusals say why:
+    /// the submitter wrote the address or the origin. The last reads like any
+    /// other failed fetch, and which name was refused goes to the log at
+    /// `warn` (#3649).
     async fn check_source(&self, url: &str) -> StorageResult<()> {
-        let refusal = match self.trusted_providers.refusal(url) {
-            Some(reason) => Some(reason),
-            None => self.trusted_providers.resolved_refusal(url).await,
-        };
-        match refusal {
+        let shown = redact_url(url);
+        if let Some(reason) = self.trusted_providers.refusal(url) {
+            return Err(Self::err(format!("{shown} {reason}")));
+        }
+        match self.trusted_providers.resolved_refusal(url).await {
             None => Ok(()),
-            Some(reason) => Err(Self::err(format!("{} {reason}", redact_url(url)))),
+            Some(reason) => Err(self.failure(
+                &shown,
+                format!("{shown} {reason} (its host name resolves to such an address)"),
+            )),
         }
     }
 
@@ -2008,8 +2014,8 @@ impl SubmitInputFetcher for HttpSubmitInputFetcher {
         if !self.trusted_providers.permits_url(url)
             || self.trusted_providers.resolved_refusal(url).await.is_some()
         {
-            // The GET that follows refuses the URL with the reason; the probe
-            // is best-effort and says nothing.
+            // The GET that follows refuses the URL; the probe is best-effort
+            // and says nothing.
             return Ok(None);
         }
         // Identity encoding on purpose: a gzip Content-Length would be the
@@ -2111,6 +2117,12 @@ mod tests {
             "X-HTTP-Method-Override",
             "X-HTTP-Method",
             "X-Method-Override",
+            "X-Forwarded",
+            "X-Host",
+            "True-Client-IP",
+            "X-Envoy-Original-Path",
+            "X_Forwarded_Host",
+            "If_Range",
         ] {
             assert!(is_refused_file_request_header(name), "{name}");
         }
@@ -2121,7 +2133,6 @@ mod tests {
             "X-Proxy-Hint",
             "Proxy",
             "X-Api-Key",
-            "X-Forwarded",
             "X-Forward",
             "X-Real-IP-Hint",
             "X-Original-URL-Hint",

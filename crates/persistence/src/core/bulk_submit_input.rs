@@ -333,8 +333,8 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
 }
 
 /// Exact names of the headers a caller may not put on a request the server
-/// makes on its behalf, compared ASCII case-insensitively.
-const REFUSED_OUTBOUND_HEADERS: [&str; 15] = [
+/// makes on its behalf, in lower case with `-` as the separator.
+const REFUSED_OUTBOUND_HEADERS: [&str; 25] = [
     "host",
     "content-length",
     "transfer-encoding",
@@ -344,17 +344,27 @@ const REFUSED_OUTBOUND_HEADERS: [&str; 15] = [
     "trailer",
     "upgrade",
     "forwarded",
+    "x-forwarded",
+    "x-host",
+    "x-original-host",
     "x-real-ip",
+    "x-client-ip",
+    "true-client-ip",
+    "x-cluster-client-ip",
+    "cf-connecting-ip",
+    "fastly-client-ip",
+    "x-original-forwarded-for",
     "x-original-url",
     "x-rewrite-url",
+    "x-original-method",
     "x-http-method-override",
     "x-http-method",
     "x-method-override",
 ];
 
-/// Name prefixes refused the same way: every `Proxy-*` and `X-Forwarded-*`
-/// header.
-const REFUSED_OUTBOUND_HEADER_PREFIXES: [&str; 2] = ["proxy-", "x-forwarded-"];
+/// Name prefixes refused the same way: every `Proxy-*`, `X-Forwarded-*` and
+/// `X-Envoy-*` header.
+const REFUSED_OUTBOUND_HEADER_PREFIXES: [&str; 3] = ["proxy-", "x-forwarded-", "x-envoy-"];
 
 /// Whether a caller-supplied header name is never sent on a request the
 /// server makes for that caller: a `$bulk-submit` `fileRequestHeader` or a
@@ -364,26 +374,35 @@ const REFUSED_OUTBOUND_HEADER_PREFIXES: [&str; 2] = ["proxy-", "x-forwarded-"];
 /// check made on the URL would judge one host while another answered.
 /// `Content-Length` and `Transfer-Encoding` reframe the request, and
 /// `Connection`, `Keep-Alive`, `TE`, `Trailer`, `Upgrade` and `Proxy-*` are
-/// hop-by-hop. The forwarding headers (`Forwarded`, `X-Forwarded-*`,
-/// `X-Real-IP`) and the URL and method rewrite headers (`X-Original-URL`,
-/// `X-Rewrite-URL`, `X-HTTP-Method-Override`, `X-HTTP-Method`,
-/// `X-Method-Override`) change the host, path or method on a receiver whose
-/// proxy or framework trusts them. Credentials (`Authorization`, API keys)
-/// are not refused.
+/// hop-by-hop. The forwarding headers (`Forwarded`, `X-Forwarded`,
+/// `X-Forwarded-*`, `X-Host`, `X-Original-Host`, `X-Original-Forwarded-For`),
+/// the client-address headers (`X-Real-IP`, `X-Client-IP`, `True-Client-IP`,
+/// `X-Cluster-Client-IP`, `CF-Connecting-IP`, `Fastly-Client-IP`), the URL
+/// and method rewrite headers (`X-Original-URL`, `X-Rewrite-URL`,
+/// `X-Original-Method`, `X-HTTP-Method-Override`, `X-HTTP-Method`,
+/// `X-Method-Override`) and every `X-Envoy-*` header change the host, client
+/// address, path or method on a receiver whose proxy or framework trusts
+/// them. Credentials (`Authorization`, API keys) are not refused.
 ///
-/// The name is trimmed and compared ASCII case-insensitively, by bytes: a
-/// `str` slice panics when the cut falls inside a character. A caller adds
-/// the names specific to its own request on top of this list.
+/// The list names the spellings in common use and is not complete: a
+/// receiver behind a proxy that trusts another header has to strip it there.
+///
+/// The name is trimmed and compared ASCII case-insensitively with `_` read
+/// as `-`, as some gateways and CGI-style stacks treat the two alike. A
+/// caller adds the names specific to its own request on top of this list.
 pub fn is_refused_outbound_header(name: &str) -> bool {
-    let name = name.trim();
-    REFUSED_OUTBOUND_HEADERS
-        .iter()
-        .any(|refused| name.eq_ignore_ascii_case(refused))
-        || REFUSED_OUTBOUND_HEADER_PREFIXES.iter().any(|prefix| {
-            name.as_bytes()
-                .get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    let name: String = name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '_' => '-',
+            other => other.to_ascii_lowercase(),
         })
+        .collect();
+    REFUSED_OUTBOUND_HEADERS.contains(&name.as_str())
+        || REFUSED_OUTBOUND_HEADER_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 /// Maps a submission to the stable [`ExportJobId`] used as the output-store key
@@ -441,6 +460,23 @@ mod tests {
             "X-HTTP-Method-Override",
             "X-HTTP-Method",
             "X-Method-Override",
+            "X-Forwarded",
+            "X-Host",
+            "X-Original-Host",
+            "X-Original-Forwarded-For",
+            "X-Client-IP",
+            "True-Client-IP",
+            "X-Cluster-Client-IP",
+            "CF-Connecting-IP",
+            "Fastly-Client-IP",
+            "X-Original-Method",
+            "X-Envoy-Original-Path",
+            "x-envoy-external-address",
+            "X_Forwarded_Host",
+            "x_real_ip",
+            "X_HTTP_Method_Override",
+            "Content_Length",
+            "Proxy_Authorization",
         ] {
             assert!(is_refused_outbound_header(name), "{name}");
         }
@@ -455,8 +491,10 @@ mod tests {
             "Accept-Encoding",
             "X-Proxy-Hint",
             "Proxy",
-            "X-Forwarded",
             "X-Forward",
+            "X-Hostname",
+            "X-Envoy",
+            "X-Client-ID",
             "X-Real-IP-Hint",
             "X-Original-URL-Hint",
             "Forwarded-For",

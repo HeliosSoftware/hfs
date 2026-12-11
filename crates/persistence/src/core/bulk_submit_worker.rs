@@ -725,10 +725,13 @@ pub trait SubmitWorkerStorage: Send + Sync {
     /// cleanup task (bounded by `limit`, oldest `updated_at` first).
     ///
     /// A submission is listed only when `updated_at < now - ttl` **and** it is
-    /// either terminal (`complete` / `aborted`) or `in-progress` with no
-    /// `pending` / `processing` manifest (abandoned). An `in-progress`
-    /// submission with unfinished manifests is never listed: the worker
-    /// heartbeat does not move `updated_at`, so age alone does not mean idle.
+    /// either `aborted`, or `complete` / `in-progress` with no `pending` /
+    /// `processing` manifest (finished, or abandoned). A submission with
+    /// unfinished manifests is never listed: the worker heartbeat does not
+    /// move `updated_at`, so age alone does not mean idle. That holds for
+    /// `complete` too -- it says the submitter will send no further manifests,
+    /// not that the registered ones are done, and a large manifest can ingest
+    /// for longer than the TTL.
     /// Each entry carries the stored status so [`sweep_expired_submissions`]
     /// can abort the abandoned ones (which resets `updated_at`, giving them one
     /// more TTL of grace) and purge the terminal ones.
@@ -743,9 +746,10 @@ pub trait SubmitWorkerStorage: Send + Sync {
     /// the submission row/record, its manifests, entry receipts, change records,
     /// per-file progress and submit-file rows (#2280).
     ///
-    /// Re-checks atomically that the submission is still terminal and that
-    /// `updated_at < cutoff`; returns `Ok(false)` (and deletes nothing) when it
-    /// is not, or when it no longer exists. Idempotent. Callers must delete the
+    /// Re-checks atomically that the submission is still terminal, that
+    /// `updated_at < cutoff` and that it has no `pending` / `processing`
+    /// manifest; returns `Ok(false)` (and deletes nothing) when it is not, or
+    /// when it no longer exists. Idempotent. Callers must delete the
     /// output-store objects first ([`sweep_expired_submissions`] does): once the
     /// record is gone nothing can find those objects any more.
     async fn purge_submission(
@@ -1287,7 +1291,8 @@ pub struct DefaultSubmitWorker<Js: ?Sized, Fetcher: ?Sized, Os: ?Sized> {
     /// instead of running it.
     max_attempts: u32,
     /// Wall-clock time one run may spend on input files that could not be
-    /// opened (`HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`). Once it is spent the
+    /// opened or whose stream failed after it opened
+    /// (`HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`). Once it is spent the
     /// remaining files are not fetched.
     failed_fetch_budget: Duration,
     /// Longest NDJSON line buffered before parsing
@@ -1378,13 +1383,16 @@ struct OwnedFileRunContext {
 }
 
 /// The wall-clock time one run of a manifest has spent on input files that
-/// could not be opened, against the budget for it
+/// could not be fetched, against the budget for it
 /// (`HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`).
 ///
-/// Only failed opens are charged, so a manifest whose files arrive is never
-/// stopped by it however long they take. Opens that overlap each charge their
-/// own time, so the run ends no later than a sequential one would. The part
-/// of an open that the fetcher reports as queued behind other submissions
+/// A file that could not be opened is charged the time the open took; a file
+/// whose stream failed after it opened is charged the whole time from the
+/// start of its fetch to the failure (#3572). A file read to its end is never
+/// charged, so a manifest whose files arrive is never stopped by it however
+/// long they take. Fetches that overlap each charge their own time, so the
+/// run ends no later than a sequential one would. The part of an open that
+/// the fetcher reports as queued behind other submissions
 /// ([`SubmitInputFetcher::open_file_stream_timed`]) is not charged (#3796).
 struct FailedFetchBudget {
     budget: Duration,
@@ -1401,7 +1409,7 @@ impl FailedFetchBudget {
         }
     }
 
-    /// Charges the time one failed open took.
+    /// Charges the time one failed fetch took.
     fn charge(&self, elapsed: Duration) {
         let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         // `fetch_update` is deprecated from Rust 1.98 in favour of
@@ -1423,7 +1431,7 @@ impl FailedFetchBudget {
         }
         self.skipped.fetch_add(1, Ordering::Relaxed);
         Some(format!(
-            "not fetched: input files of this manifest that could not be opened took {} s, \
+            "not fetched: input files of this manifest that could not be fetched took {} s, \
              which uses the {} s budget (HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET)",
             spent.as_secs(),
             self.budget.as_secs()
@@ -2067,15 +2075,17 @@ where
     }
 
     /// Sets how long one run of a manifest may spend on input files that
-    /// could not be opened (`HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`).
+    /// could not be fetched (`HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET`).
     ///
-    /// The time each failed open took is added up across the manifest's
-    /// `output` and `deleted` files. Once the sum reaches the budget the
-    /// files not yet started are not fetched: each is recorded as a failed
-    /// file whose error names the setting. The manifest was already going to
-    /// end `failed`. Files that open are never charged, whatever their size,
-    /// and neither is the time a failed open spent queued for the
-    /// encrypted-file memory budget (#3796).
+    /// The time each failed fetch took is added up across the manifest's
+    /// `output` and `deleted` files: the open of a file that could not be
+    /// opened, and the whole time from the start of the fetch to the failure
+    /// of a file whose stream failed after it opened. Once the sum reaches
+    /// the budget the files not yet started are not fetched: each is recorded
+    /// as a failed file whose error names the setting. The manifest was
+    /// already going to end `failed`. Files read to their end are never
+    /// charged, whatever their size, and neither is the time an open spent
+    /// queued for the encrypted-file memory budget (#3796).
     pub fn with_failed_fetch_budget(mut self, budget: Duration) -> Self {
         self.failed_fetch_budget = budget;
         self
@@ -2720,6 +2730,9 @@ where
                         .process_deleted_stream(&lease, reader, &mut deleted_refs)
                         .await
                     {
+                        file_run
+                            .fetch_budget
+                            .charge(fetch_started.elapsed().saturating_sub(queued));
                         let cause = error_chain(&e);
                         let url = redact_url(&file.url);
                         tracing::warn!(
@@ -3986,6 +3999,14 @@ where
             }
         }
         Err(e) => {
+            // A write failure is not a failed fetch (#3572).
+            if matches!(
+                e,
+                StorageError::BulkSubmit(BulkSubmitError::InputStream { .. })
+            ) {
+                run.fetch_budget
+                    .charge(fetch_started.elapsed().saturating_sub(queued));
+            }
             let detail = error_chain(&e);
             let cause = ingest_failure_cause(&e, &detail);
             let url = redact_url(&context.file.url);
@@ -5544,6 +5565,262 @@ mod tests {
         assert!(!message.contains("were not fetched"), "{message}");
     }
 
+    /// The tail of a [`StallingFetcher`] stream: nothing arrives for a while,
+    /// then the stream ends, in a read error or at a clean end of file.
+    struct StallThenEnd {
+        stall: std::pin::Pin<Box<tokio::time::Sleep>>,
+        stalled: bool,
+        fail: bool,
+    }
+
+    impl tokio::io::AsyncRead for StallThenEnd {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if !self.stalled {
+                std::task::ready!(self.stall.as_mut().poll(cx));
+                self.stalled = true;
+            }
+            std::task::Poll::Ready(if self.fail {
+                Err(std::io::Error::other("connection reset"))
+            } else {
+                Ok(())
+            })
+        }
+    }
+
+    /// A file store whose files all open at once and then stall before they
+    /// end: in a read error when `fail` is set, at their end of file otherwise.
+    struct StallingFetcher {
+        manifest: RemoteManifest,
+        files: std::collections::HashMap<String, Vec<u8>>,
+        stall: StdDuration,
+        fail: bool,
+        opened: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SubmitInputFetcher for StallingFetcher {
+        async fn fetch_manifest(
+            &self,
+            _tenant: &crate::tenant::TenantId,
+            _url: &str,
+            _headers: &[(String, String)],
+            _oauth: &[String],
+            _encryption_key: Option<&Value>,
+        ) -> StorageResult<RemoteManifest> {
+            Ok(self.manifest.clone())
+        }
+
+        async fn open_file_stream(
+            &self,
+            _tenant: &crate::tenant::TenantId,
+            url: &str,
+            _headers: &[(String, String)],
+            _requires_access_token: bool,
+            _oauth: &[String],
+            _encryption_key: Option<&Value>,
+        ) -> StorageResult<(Box<dyn tokio::io::AsyncBufRead + Send + Unpin>, Option<u64>)> {
+            use tokio::io::AsyncReadExt;
+            self.opened.lock().unwrap().push(url.to_string());
+            let data = self.files.get(url).cloned().unwrap_or_default();
+            Ok((
+                Box::new(tokio::io::BufReader::new(std::io::Cursor::new(data).chain(
+                    StallThenEnd {
+                        stall: Box::pin(tokio::time::sleep(self.stall)),
+                        stalled: false,
+                        fail: self.fail,
+                    },
+                ))),
+                None,
+            ))
+        }
+    }
+
+    fn stalling_files(kind: &str, count: usize, resource_type: Option<&str>) -> Vec<RemoteFile> {
+        (0..count)
+            .map(|i| RemoteFile {
+                resource_type: resource_type.map(str::to_string),
+                url: format!("http://provider/{kind}-{i}.ndjson"),
+                count: None,
+            })
+            .collect()
+    }
+
+    /// #3572: a manifest listing many input files that open and then fail
+    /// mid-stream holds the worker for the failed-fetch budget, not for the
+    /// number of files times the time each one takes. The `deleted` files are
+    /// charged like the `output` ones.
+    #[tokio::test]
+    async fn files_that_fail_after_opening_hold_a_worker_for_the_budget_not_per_file() {
+        const STREAM_TAKES: StdDuration = StdDuration::from_millis(400);
+
+        for (output_files, deleted_files) in [(40_usize, 2_usize), (0, 40)] {
+            let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+            backend.init_schema().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let tenant = tenant();
+            let sub = SubmissionId::generate("failed-stream-budget");
+            backend
+                .create_submission(&tenant, &sub, None)
+                .await
+                .unwrap();
+            backend
+                .add_manifest(&tenant, &sub, Some("http://provider/stalling.json"), None)
+                .await
+                .unwrap();
+            let lease = backend
+                .claim_next_manifest(
+                    &WorkerId::new("failed-stream-budget"),
+                    StdDuration::from_secs(60),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let fetcher = Arc::new(StallingFetcher {
+                manifest: RemoteManifest {
+                    requires_access_token: false,
+                    output: stalling_files("output", output_files, Some("Patient")),
+                    deleted: stalling_files("deleted", deleted_files, None),
+                },
+                files: std::collections::HashMap::new(),
+                stall: STREAM_TAKES,
+                fail: true,
+                opened: std::sync::Mutex::new(Vec::new()),
+            });
+            let worker = DefaultSubmitWorker::new(
+                backend.clone(),
+                fetcher.clone(),
+                Arc::new(LocalFsOutputStore::new(
+                    tmp.path().to_path_buf(),
+                    "http://localhost",
+                )),
+                WorkerId::new("failed-stream-budget"),
+            )
+            .with_failed_fetch_budget(StdDuration::from_secs(1));
+
+            let started = std::time::Instant::now();
+            worker.run_job(lease).await.unwrap();
+            let elapsed = started.elapsed();
+
+            let total = output_files + deleted_files;
+            let opened = fetcher.opened.lock().unwrap().len();
+            assert!(
+                (1..=3).contains(&opened),
+                "three 400 ms failures use the 1 s budget; {opened} files were fetched"
+            );
+            assert!(
+                elapsed < STREAM_TAKES * (total as u32) / 2,
+                "the run took {elapsed:?}"
+            );
+
+            let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+            assert_eq!(manifests[0].status, ManifestStatus::Failed);
+            let message: Option<String> = backend
+                .get_connection()
+                .unwrap()
+                .query_row(
+                    "SELECT publication_error_message FROM bulk_manifests
+                     WHERE tenant_id = ?1 AND submitter = ?2 AND submission_id = ?3",
+                    params![
+                        tenant.tenant_id().as_str(),
+                        sub.submitter,
+                        sub.submission_id
+                    ],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let message = message.unwrap_or_default();
+            assert!(
+                message.contains(&format!("{total} of {total} input file(s)")),
+                "{message}"
+            );
+            assert!(message.contains("connection reset"), "{message}");
+            assert!(
+                message.contains(&format!("{} file(s) were not fetched", total - opened))
+                    && message.contains("HFS_BULK_SUBMIT_FAILED_FETCH_BUDGET"),
+                "{message}"
+            );
+        }
+    }
+
+    /// #3572: files that are read to their end are never charged, so a
+    /// manifest whose files all arrive completes even when they take longer
+    /// than the failed-fetch budget between them.
+    #[tokio::test]
+    async fn files_that_complete_are_never_stopped_by_the_failed_fetch_budget() {
+        const OUTPUT_FILES: usize = 4;
+        const STREAM_TAKES: StdDuration = StdDuration::from_millis(400);
+
+        let backend = Arc::new(SqliteBackend::in_memory().unwrap());
+        backend.init_schema().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let tenant = tenant();
+        let sub = SubmissionId::generate("slow-complete");
+        backend
+            .create_submission(&tenant, &sub, None)
+            .await
+            .unwrap();
+        backend
+            .add_manifest(&tenant, &sub, Some("http://provider/slow.json"), None)
+            .await
+            .unwrap();
+        let lease = backend
+            .claim_next_manifest(&WorkerId::new("slow-complete"), StdDuration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        let output = stalling_files("output", OUTPUT_FILES, Some("Patient"));
+        let files = output
+            .iter()
+            .enumerate()
+            .map(|(i, file)| {
+                (
+                    file.url.clone(),
+                    patient_lines(&format!("slow-{i}"), 1).into_bytes(),
+                )
+            })
+            .collect();
+        let fetcher = Arc::new(StallingFetcher {
+            manifest: RemoteManifest {
+                requires_access_token: false,
+                output,
+                deleted: stalling_files("deleted", 1, None),
+            },
+            files,
+            stall: STREAM_TAKES,
+            fail: false,
+            opened: std::sync::Mutex::new(Vec::new()),
+        });
+        let worker = DefaultSubmitWorker::new(
+            backend.clone(),
+            fetcher.clone(),
+            Arc::new(LocalFsOutputStore::new(
+                tmp.path().to_path_buf(),
+                "http://localhost",
+            )),
+            WorkerId::new("slow-complete"),
+        )
+        .with_failed_fetch_budget(StdDuration::from_secs(1));
+
+        let started = std::time::Instant::now();
+        worker.run_job(lease).await.unwrap();
+        assert!(
+            started.elapsed() > StdDuration::from_secs(1),
+            "the files took longer than the budget"
+        );
+
+        assert_eq!(fetcher.opened.lock().unwrap().len(), OUTPUT_FILES + 1);
+        let manifests = backend.list_manifests(&tenant, &sub).await.unwrap();
+        assert_eq!(manifests[0].status, ManifestStatus::Completed);
+        assert_eq!(
+            backend.count(&tenant, Some("Patient")).await.unwrap(),
+            OUTPUT_FILES as u64
+        );
+    }
+
     /// Serves files like [`MockFetcher`], except that a size probe never
     /// answers.
     struct UnansweredSizeFetcher {
@@ -6834,6 +7111,16 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            // `process_entries` leaves the manifest `processing`; a worker
+            // would have finished it, and an unfinished one is live work.
+            backend
+                .get_connection()
+                .unwrap()
+                .execute(
+                    "UPDATE bulk_manifests SET status = 'completed' WHERE manifest_id = ?1",
+                    params![manifest.manifest_id.as_str()],
+                )
+                .unwrap();
         }
         backend.complete_submission(tenant, &id).await.unwrap();
         id
@@ -6983,6 +7270,50 @@ mod tests {
             sweep_expired_submissions(&*backend, &*output, later, StdDuration::ZERO, 100).await;
         assert_eq!(report.purged, 1);
         assert_eq!(submit_table_counts(&backend, &tenant)[0], 1);
+    }
+
+    /// `complete` means the submitter will send no further manifests, not that
+    /// the registered ones are done: a manifest that ingests for longer than
+    /// the TTL must not have its submission purged underneath it.
+    #[tokio::test]
+    async fn sweep_leaves_a_complete_submission_alone_while_its_manifest_runs() {
+        let (backend, _tmp, output) = sweep_fixture();
+        let tenant = tenant();
+        let id = SubmissionId::generate("sweep-complete-running");
+        backend.create_submission(&tenant, &id, None).await.unwrap();
+        backend
+            .add_manifest(&tenant, &id, None, None)
+            .await
+            .unwrap();
+        backend.complete_submission(&tenant, &id).await.unwrap();
+        let later = Utc::now() + chrono::Duration::days(2);
+
+        for status in ["pending", "processing"] {
+            backend
+                .get_connection()
+                .unwrap()
+                .execute("UPDATE bulk_manifests SET status = ?1", params![status])
+                .unwrap();
+            let report =
+                sweep_expired_submissions(&*backend, &*output, later, StdDuration::ZERO, 100).await;
+            assert_eq!(report, SweepReport::default(), "manifest {status}");
+            assert!(
+                !backend.purge_submission(&tenant, &id, later).await.unwrap(),
+                "manifest {status}"
+            );
+            assert_eq!(submit_table_counts(&backend, &tenant)[..2], [1, 1]);
+        }
+
+        // Once the manifest is done the submission expires like any other.
+        backend
+            .get_connection()
+            .unwrap()
+            .execute("UPDATE bulk_manifests SET status = 'completed'", [])
+            .unwrap();
+        let report =
+            sweep_expired_submissions(&*backend, &*output, later, StdDuration::ZERO, 100).await;
+        assert_eq!(report.purged, 1);
+        assert_eq!(submit_table_counts(&backend, &tenant), [0, 0, 0]);
     }
 
     /// An abandoned in-progress submission is aborted first (its `updated_at`
