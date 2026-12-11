@@ -177,15 +177,21 @@ Security model (default-deny):
   pinned to the validated addresses (this defeats DNS rebinding). By default a name
   that resolves to a private, loopback, link-local, or otherwise non-public address
   is **blocked**. Non-public includes the IPv6 documentation, benchmarking,
-  discard-only, ORCHID / DRIP identifier and SRv6 SID ranges. An IPv6 address
+  discard-only, ORCHID / DRIP identifier and SRv6 SID ranges, and every other
+  IPv6 address outside global unicast `2000::/3` (unallocated or reserved
+  space). An IPv6 address
   that carries an IPv4 address (IPv4-mapped, IPv4-compatible, IPv4-translated,
-  NAT64, 6to4, Teredo, ISATAP) is judged by that IPv4 address.
+  NAT64, 6to4, Teredo, ISATAP) is judged by that IPv4 address. Outside
+  `2000::/3` only the IPv4-mapped, IPv4-compatible, IPv4-translated and NAT64
+  `64:ff9b::/96` forms can pass, so a NAT64 address that carries a public IPv4
+  address stays reachable.
 - **Internal servers and load balancers** (e.g. Traefik) addressed by hostname are
   supported via `SOF_RESOLVE_ALLOW_PRIVATE_ADDRESSES=true` /
   `--resolve-allow-private-addresses`, which permits allowlisted hosts to resolve
   to RFC1918 / IPv6-ULA addresses (and the deprecated IPv6 site-local
   `fec0::/10`). Even then, **loopback and link-local (including
-  the `169.254.169.254` cloud-metadata endpoint) remain blocked**. Allowlisting a
+  the `169.254.169.254` cloud-metadata endpoint) remain blocked**, and so does
+  the unallocated IPv6 space outside `2000::/3`. Allowlisting a
   literal IP (e.g. `https://10.0.0.5/r4`) is also accepted as an explicit operator
   decision.
 - `http://` is permitted only where an `http://` base is explicitly allowlisted;
@@ -313,7 +319,7 @@ Types come from the `type` declared on each ViewDefinition column (a value that 
 
 Parquet and Arrow IPC are encoded incrementally: the schema is fixed before the first row, rows are encoded in batches, and a Parquet row group is written each time its encoded size reaches the configured row group size. Memory therefore stays bounded by about one row group rather than the whole result, and `$sql-run` sends the response as the row groups are written. If a row fails after the response has started, the body is aborted instead of ending in a truncated file with a clean `200`. When a maximum file size is set, splitting happens between batches, so a file can exceed the limit by one batch plus the footer. The first file keeps the plain name and later files are numbered `_002`, `_003` (there is no `_001`).
 
-On the HTTP side, a streamed Parquet or Arrow response has no `Content-Length` and uses chunked transfer encoding. The request timeout covers only the handler, not the body, so a slow client is bounded by backpressure rather than by a timeout. Arrow responses are still subject to response compression. If the client disconnects, encoding stops and the row stream is dropped. Typed columns accept numeric and boolean text (some runners return text); a value that does not fit its declared type is an error naming the column (the response is then aborted, as for any mid-stream error), while a misfit in an inferred column becomes null. For a `$sql-run` with a ViewDefinition subject, `json`, `csv` and `fhir` responses stream the same way once a result has more than 100 rows (100 rows or fewer are returned as an ordinary buffered response); a row error after the first 100 rows aborts the body, and `HFS_REQUEST_TIMEOUT` no longer bounds a streamed run after that point. The Binary envelope, inline resources and SQLQuery/Library subjects are still built in memory.
+On the HTTP side, a streamed Parquet or Arrow response has no `Content-Length` and uses chunked transfer encoding. For a `$sql-run` with a ViewDefinition subject, `HFS_REQUEST_TIMEOUT` covers the streamed body too: a body that is not complete that long after the request started is aborted and the statement behind it is stopped, and so is a body the client takes nothing of for that long. Use `$sql-export` for results that take longer. Arrow responses are still subject to response compression. If the client disconnects, encoding stops and the row stream is dropped. Typed columns accept numeric and boolean text (some runners return text); a value that does not fit its declared type is an error naming the column (the response is then aborted, as for any mid-stream error), while a misfit in an inferred column becomes null. For a `$sql-run` with a ViewDefinition subject, `json`, `csv` and `fhir` responses stream the same way once a result has more than 100 rows (100 rows or fewer are returned as an ordinary buffered response); a row error after the first 100 rows aborts the body, and so does reaching `HFS_REQUEST_TIMEOUT`. The Binary envelope, inline resources and SQLQuery/Library subjects are still built in memory.
 
 ---
 
