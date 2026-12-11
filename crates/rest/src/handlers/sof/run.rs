@@ -1308,6 +1308,9 @@ fn content_type_headers(ct: ContentType) -> (&'static str, &'static str) {
     }
 }
 
+/// The largest `_limit` a ViewDefinition run accepts without `Prefer: peek`.
+pub(crate) const MAX_VIEW_LIMIT: usize = 10_000;
+
 /// Audit item #10: enforces the `1..=10000` `_limit` cap (matches
 /// sof-server). The spec leaves `_limit` unbounded; both binaries adopt
 /// the same deployment-policy safety cap so a client gets the same
@@ -1319,9 +1322,9 @@ fn validate_limit(limit: Option<usize>) -> Result<(), RestError> {
                 message: "_limit parameter must be greater than 0".to_string(),
             });
         }
-        if n > 10000 {
+        if n > MAX_VIEW_LIMIT {
             return Err(RestError::BadRequest {
-                message: "_limit parameter cannot exceed 10000".to_string(),
+                message: format!("_limit parameter cannot exceed {MAX_VIEW_LIMIT}"),
             });
         }
     }
