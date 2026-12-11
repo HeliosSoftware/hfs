@@ -43,7 +43,14 @@ impl TerminologyAccess {
     /// token was not accepted all grant nothing. A request with no principal
     /// gets both kinds only when `open` — authentication is off, so there is
     /// no caller to judge — and neither otherwise.
-    pub(crate) fn for_request(principal: Option<&Principal>, open: bool) -> Self {
+    ///
+    /// `unverified` is whether the session gate marked the request
+    /// (`login::Unverified`): the FHIR API refuses the session's token,
+    /// whatever its scopes, so it gets neither kind (#3677).
+    pub(crate) fn for_request(principal: Option<&Principal>, unverified: bool, open: bool) -> Self {
+        if unverified {
+            return Self::NONE;
+        }
         match principal {
             Some(principal) => Self {
                 value_set: may_search(principal, "ValueSet"),
@@ -103,7 +110,7 @@ mod tests {
     }
 
     fn access(scopes: &str) -> TerminologyAccess {
-        TerminologyAccess::for_request(Some(&principal(scopes)), false)
+        TerminologyAccess::for_request(Some(&principal(scopes)), false, false)
     }
 
     #[test]
@@ -142,7 +149,7 @@ mod tests {
     fn a_principal_is_judged_by_its_scopes_whatever_the_posture() {
         let openid = principal("openid");
         assert_eq!(
-            TerminologyAccess::for_request(Some(&openid), true),
+            TerminologyAccess::for_request(Some(&openid), false, true),
             TerminologyAccess::NONE
         );
     }
@@ -150,13 +157,28 @@ mod tests {
     #[test]
     fn no_principal_is_shown_both_kinds_only_with_authentication_off() {
         assert_eq!(
-            TerminologyAccess::for_request(None, true),
+            TerminologyAccess::for_request(None, false, true),
             TerminologyAccess::ALL
         );
         assert_eq!(
-            TerminologyAccess::for_request(None, false),
+            TerminologyAccess::for_request(None, false, false),
             TerminologyAccess::NONE
         );
+    }
+
+    #[test]
+    fn an_unverified_session_is_shown_neither_kind_whatever_its_scopes() {
+        let granted = principal("system/*.rs user/ValueSet.rs user/ConceptMap.rs");
+        for open in [false, true] {
+            assert_eq!(
+                TerminologyAccess::for_request(Some(&granted), true, open),
+                TerminologyAccess::NONE
+            );
+            assert_eq!(
+                TerminologyAccess::for_request(None, true, open),
+                TerminologyAccess::NONE
+            );
+        }
     }
 
     #[test]

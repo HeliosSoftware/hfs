@@ -2296,7 +2296,10 @@ fn lowercase_ui_prefix(uri: &axum::http::Uri) -> Option<String> {
 ///
 /// The terminology server is the one upstream a page asks with the server's
 /// own credentials, so the request also runs with the kinds its caller may
-/// search there in scope ([`terminology_access::TerminologyAccess`]).
+/// search there in scope ([`terminology_access::TerminologyAccess`]). The
+/// session gate ([`login::require_session`]) is the layer outside this one,
+/// so its principal and its [`login::Unverified`] marker are already in the
+/// request's extensions here.
 async fn scope_request_authorization(
     State(state): State<WebState>,
     request: axum::extract::Request,
@@ -2310,6 +2313,7 @@ async fn scope_request_authorization(
         .authorization;
     let access = terminology_access::TerminologyAccess::for_request(
         request.extensions().get::<helios_auth::Principal>(),
+        request.extensions().get::<login::Unverified>().is_some(),
         state.login.is_none() && !bearer_only_auth(),
     );
     conformance::with_request_authorization(

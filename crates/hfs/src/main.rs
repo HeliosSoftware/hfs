@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 mod env_names;
 mod env_values;
+mod stored_type_check;
 mod worker_shutdown;
 
 use helios_audit::{
@@ -1514,6 +1515,7 @@ async fn start_mongodb(
     attach_login_sessions(auth_state.as_ref(), backend.clone());
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
     spawn_mongodb_search_param_refresh(backend.clone(), &config);
     spawn_mongodb_deferred_index_repair(
         backend.clone(),
@@ -1531,6 +1533,8 @@ async fn start_mongodb(
     // MongoDB primary; embedded SQLite sidecar for bulk-export job state.
     #[cfg(feature = "sqlite")]
     let export_sidecar = build_embedded_job_store(&config)?;
+    #[cfg(feature = "sqlite")]
+    spawn_sqlite_wal_maintenance(export_sidecar.clone());
     let export_bundle = {
         #[cfg(feature = "sqlite")]
         {
@@ -1727,6 +1731,7 @@ async fn serve(
     // inside it ran while requests were still in flight and lost every audit
     // event and span they produced. Flush on a serve error too.
     if let Some(state) = audit_state {
+        helios_rest::flush_failed_auth_summaries(&*state.sink, &state.config.source_observer).await;
         lifecycle::record_shutdown(&*state.sink, &state.config.source_observer).await;
         state.sink.flush().await;
     }
@@ -1930,6 +1935,26 @@ fn patient_name_search_support(mode: StorageBackendMode) -> helios_ui::PatientNa
     }
 }
 
+/// The startup warning for a server that runs without authentication and
+/// accepts tenants nobody provisioned (#3538), or `None` otherwise.
+///
+/// Such a caller names its own tenant, so a cap or limit counted per tenant
+/// does not bound it; the server-wide budgets for requests without
+/// authentication do, and every such caller draws on the same ones.
+fn anonymous_job_budget_warning(
+    auth_enabled: bool,
+    require_provisioned_tenant: bool,
+) -> Option<&'static str> {
+    (!auth_enabled && !require_provisioned_tenant).then_some(
+        "Authentication is disabled and HFS_TENANT_REQUIRE_PROVISIONED=false: a caller chooses \
+         its tenant, so per-tenant caps and limits do not bound it. Only the server-wide budgets \
+         HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS, HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS and \
+         HFS_EXPORT_MAX_JOBS_ANONYMOUS bound jobs started without authentication, and all \
+         callers share them: one caller can hold every place. Enable authentication, or set \
+         HFS_TENANT_REQUIRE_PROVISIONED=true so only provisioned tenants are accepted.",
+    )
+}
+
 /// Initializes the authentication subsystem from environment configuration.
 ///
 /// When audit is enabled, the auth middleware uses an `AuditBridge` to record
@@ -2027,6 +2052,10 @@ async fn init_auth_with_audit(
         sessions,
         public_base_url: public_base_url.to_string(),
     });
+
+    if audit_config.backend != AuditBackend::None {
+        helios_rest::spawn_failed_auth_summary_flush(&auth_state);
+    }
 
     Ok((auth_config, Some(auth_state)))
 }
@@ -2347,6 +2376,13 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
+    if let Some(message) = anonymous_job_budget_warning(
+        auth_config.enabled,
+        config.multitenancy.require_provisioned_tenant,
+    ) {
+        warn!("{message}");
+    }
+
     let audit_config = AuditConfig::from_env();
 
     info!(
@@ -2505,6 +2541,10 @@ where
 /// 200–250 MB/s, so a slower check lets it reach gigabytes between passes. A
 /// pass that finds readers or writers in the way gives up after a second and
 /// the next one retries.
+///
+/// The same pass finishes a tenant purge whose own checkpoint was held up
+/// (#3667), so it also runs for the bulk-export sidecar of a MongoDB or S3
+/// primary.
 #[cfg(feature = "sqlite")]
 fn spawn_sqlite_wal_maintenance(backend: Arc<SqliteBackend>) {
     tokio::spawn(async move {
@@ -3028,6 +3068,7 @@ async fn start_sqlite(
     attach_login_sessions(auth_state.as_ref(), backend.clone());
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
     spawn_sqlite_search_param_refresh(backend.clone(), &config);
     spawn_sqlite_wal_maintenance(backend.clone());
     let wal_backend = backend.clone();
@@ -3181,7 +3222,8 @@ fn prepare_embedded_job_store_file(job_db: &std::path::Path) -> anyhow::Result<(
 ///
 /// Isolated from FHIR resource data either way.
 ///
-/// The caller keeps the returned backend to fold its WAL back at shutdown with
+/// The caller keeps the returned backend to run [`spawn_sqlite_wal_maintenance`]
+/// for it and to fold its WAL back at shutdown with
 /// [`checkpoint_sqlite_wal_at_shutdown`], as the SQLite primary does.
 ///
 /// Only compiled for backends that can't host job state themselves and so need
@@ -4014,7 +4056,7 @@ async fn build_bulk_submit(
         _ => {}
     }
     #[cfg(feature = "ui")]
-    helios_ui::set_bulk_submit_trusted_providers(trusted_providers.origins());
+    helios_ui::set_bulk_submit_trusted_providers(trusted_providers.providers());
     let token_provider: Option<Arc<dyn helios_persistence::core::FileTokenProvider>> = match (
         cfg.client_id.as_deref(),
         cfg.private_key.as_deref(),
@@ -4452,6 +4494,7 @@ async fn start_sqlite_elasticsearch(
     // (empty /SearchParameter and /CompartmentDefinition, and empty UI viewers).
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the SQLite primary (Elasticsearch is
     // search-only), so it is wired from the underlying `sqlite` backend even
@@ -4609,6 +4652,7 @@ async fn start_postgres(
     attach_login_sessions(auth_state.as_ref(), backend.clone());
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
     spawn_postgres_search_param_refresh(backend.clone(), &config);
     spawn_postgres_materialized_views(backend.clone(), &config);
 
@@ -4826,6 +4870,7 @@ async fn start_postgres_elasticsearch(
     // seeding it directly would leave the conformance resources unsearchable.
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the PostgreSQL primary (Elasticsearch
     // is search-only), so it is wired from the underlying `pg` backend even
@@ -5066,6 +5111,7 @@ async fn start_mongodb_elasticsearch(
     // seeding it directly would leave the conformance resources unsearchable.
     let observability = helios_rest::WriteObservability::new();
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the MongoDB primary (Elasticsearch is
     // search-only), so it is wired from the underlying `mongo` backend even
@@ -5077,6 +5123,8 @@ async fn start_mongodb_elasticsearch(
     // MongoDB primary; embedded SQLite sidecar for bulk-export job state.
     #[cfg(feature = "sqlite")]
     let export_sidecar = build_embedded_job_store(&config)?;
+    #[cfg(feature = "sqlite")]
+    spawn_sqlite_wal_maintenance(export_sidecar.clone());
     let export_bundle = {
         #[cfg(feature = "sqlite")]
         {
@@ -5229,6 +5277,7 @@ async fn start_s3(
     // idempotent: a tenant that already holds the set costs one LIST-backed
     // count per type on later starts.
     seed_conformance_resources(&*backend, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(backend.clone(), config.default_tenant.clone());
 
     // Second handle to the same backend (S3Backend clones share the client)
     // for the web UI's tenant-maintenance read/write path.
@@ -5528,6 +5577,7 @@ async fn start_s3_elasticsearch(
     )
     .await;
     seed_conformance_resources(&*composite, &config, Some(observability.observers.as_ref())).await;
+    stored_type_check::spawn(composite.clone(), config.default_tenant.clone());
 
     // The per-user settings store lives on the S3 primary (Elasticsearch is
     // search-only), so it is wired from the underlying `s3` backend even though
@@ -5564,6 +5614,8 @@ async fn start_s3_elasticsearch(
     // `ops` and `settings_store` are each consumed exactly once.
     #[cfg(feature = "sqlite")]
     let export_sidecar = build_embedded_job_store(&config)?;
+    #[cfg(feature = "sqlite")]
+    spawn_sqlite_wal_maintenance(export_sidecar.clone());
     let bulk_export = {
         #[cfg(feature = "sqlite")]
         {
@@ -5738,6 +5790,27 @@ mod tests {
         ] {
             assert!(logged.contains(host), "`{host}` missing from {logged}");
         }
+    }
+
+    #[test]
+    fn anonymous_job_budget_warning_needs_auth_off_and_unprovisioned_tenants_accepted() {
+        let warning = anonymous_job_budget_warning(false, false)
+            .expect("authentication off and any tenant accepted");
+        for variable in [
+            "HFS_TENANT_REQUIRE_PROVISIONED",
+            "HFS_BULK_EXPORT_MAX_CONCURRENT_ANONYMOUS",
+            "HFS_BULK_SUBMIT_MAX_CONCURRENT_ANONYMOUS",
+            "HFS_EXPORT_MAX_JOBS_ANONYMOUS",
+        ] {
+            assert!(
+                warning.contains(variable),
+                "`{variable}` missing: {warning}"
+            );
+        }
+
+        assert_eq!(anonymous_job_budget_warning(false, true), None);
+        assert_eq!(anonymous_job_budget_warning(true, false), None);
+        assert_eq!(anonymous_job_budget_warning(true, true), None);
     }
 
     #[test]
