@@ -86,7 +86,7 @@ variable records it in a debug build.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HFS_SERVER_PORT` | 8080 | Server port |
-| `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind |
+| `HFS_SERVER_HOST` | 127.0.0.1 | Host to bind. With authentication off (`HFS_AUTH_ENABLED`), any other address than loopback is logged as a warning at startup: any peer that can reach the listener can read and write every tenant's resources |
 | `HFS_BASE_URL` | http://localhost:8080 | Public HTTP(S) base for response links and `Location` headers |
 | `HFS_LOG_LEVEL` | info | Log level (error, warn, info, debug, trace) |
 | `HFS_UI_ENABLED` | true | Serve the web UI at `/ui`; `false` for headless deployments (`/ui` then returns 404 + OperationOutcome) |
