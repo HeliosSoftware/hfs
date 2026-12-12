@@ -24,7 +24,7 @@ use helios_persistence::TenantId;
 use helios_persistence::core::{FileTokenProvider, SubmitInputFetcher};
 use helios_rest::bulk_submit_fetcher::HttpSubmitInputFetcher;
 use helios_rest::bulk_submit_oauth::{
-    JwtClientCredentialsTokenProvider, ProviderTenants, TrustedProviders,
+    JwtClientCredentialsTokenProvider, ProviderClients, ProviderTenants, TrustedProviders,
 };
 use serde_json::json;
 use tokio::io::AsyncReadExt;
@@ -161,6 +161,7 @@ fn fetcher(origin: &str) -> HttpSubmitInputFetcher {
         trusted.clone(),
         ProviderTenants::parse([format!("{origin}/oauth=t"), format!("{origin}/org-b=t")])
             .expect("tenants parse"),
+        ProviderClients::default(),
     )
     .expect("parse ES384 key");
     HttpSubmitInputFetcher::new(
@@ -183,6 +184,7 @@ async fn open(
     let (mut reader, _) = fetcher
         .open_file_stream(
             &tenant(),
+            None,
             &format!("{origin}{path}"),
             &[],
             true,
@@ -234,6 +236,7 @@ async fn a_manifest_redirect_to_a_path_not_mapped_to_the_tenant_is_not_followed(
     let err = fetcher
         .fetch_manifest(
             &tenant(),
+            None,
             &format!("{origin}/org-b/manifest.json"),
             &[],
             &metadata_urls(&origin),
@@ -259,6 +262,7 @@ async fn the_size_probe_does_not_follow_a_redirect_with_the_token() {
     let size = fetcher
         .file_size(
             &tenant(),
+            None,
             &format!("{origin}/org-b/to-org-a.ndjson"),
             &[],
             true,
@@ -325,6 +329,7 @@ async fn a_file_without_a_token_still_follows_redirects_on_the_client() {
     let (mut reader, _) = fetcher
         .open_file_stream(
             &tenant(),
+            None,
             &format!("{origin}/org-b/to-org-a.ndjson"),
             &[],
             false,
@@ -339,5 +344,52 @@ async fn a_file_without_a_token_still_follows_redirects_on_the_client() {
     assert_eq!(
         org_a_requests(&seen),
         [("/org-a/Patient.ndjson".to_string(), false)]
+    );
+}
+
+/// With the tenant mapped to the whole origin and `/org-a` restricted to
+/// another client (`HFS_BULK_SUBMIT_PROVIDER_CLIENTS`), a same-origin
+/// redirect to `/org-a` of a submission owned by an unlisted client is not
+/// followed: the client list applies to the hop as well.
+#[tokio::test]
+async fn a_file_redirect_to_a_path_restricted_to_another_client_is_not_followed() {
+    let (storage, _) = spawn_storage().await;
+    let (origin, seen) = spawn_provider(&storage).await;
+    let trusted = TrustedProviders::default().allowing_private_networks(true);
+    let tokens = JwtClientCredentialsTokenProvider::new_with_trusted_providers(
+        "hfs-client",
+        TEST_ES384_PKCS8,
+        "ES384",
+        trusted.clone(),
+        ProviderTenants::parse([format!("{origin}=t")]).expect("tenants parse"),
+        ProviderClients::parse([format!("{origin}/org-a=client-a")]).expect("clients parse"),
+    )
+    .expect("parse ES384 key");
+    let fetcher = HttpSubmitInputFetcher::new(
+        Some(tokens as Arc<dyn FileTokenProvider>),
+        "system/*.rs".to_string(),
+    )
+    .with_trusted_providers(trusted);
+
+    let err = match fetcher
+        .open_file_stream(
+            &tenant(),
+            Some("client-b"),
+            &format!("{origin}/org-b/to-org-a.ndjson"),
+            &[],
+            true,
+            &metadata_urls(&origin),
+            None,
+        )
+        .await
+    {
+        Ok(_) => panic!("the redirect to /org-a is refused"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("HFS_BULK_SUBMIT_PROVIDER_CLIENTS"), "{err}");
+    assert!(
+        org_a_requests(&seen).is_empty(),
+        "{:?}",
+        org_a_requests(&seen)
     );
 }

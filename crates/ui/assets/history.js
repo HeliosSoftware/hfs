@@ -13,6 +13,8 @@
   "use strict";
 
   /* The effective tenant, stamped by the server (#344); FHIR calls carry it. */
+  /* FHIR reads skip the HTTP cache: its key has neither the tenant nor the
+     session (#3765). */
   var TENANT = (document.querySelector('meta[name="hfs-tenant"]') || {}).content || "";
   function fhirHeaders(extra) {
     var h = { Accept: "application/fhir+json" };
@@ -57,6 +59,7 @@
 
     fetch("/" + type + "/" + id + "/_history", {
       headers: fhirHeaders(),
+      cache: "no-store",
     })
       .then(function (response) {
         if (response.status === 404) throw new Error("not-found");
@@ -323,7 +326,7 @@
     }
     feedStatus.hidden = true;
     feedMore.hidden = true;
-    fetch(url, { headers: fhirHeaders() })
+    fetch(url, { headers: fhirHeaders(), cache: "no-store" })
       .then(function (response) {
         if (!response.ok) throw new Error(String(response.status));
         return response.json();

@@ -87,7 +87,7 @@ async fn serve(build: impl FnOnce(SocketAddr) -> (String, String)) -> SocketAddr
 
 async fn read_all(fetcher: &HttpSubmitInputFetcher, url: &str, key: Option<&Value>) -> String {
     let (mut reader, _len) = fetcher
-        .open_file_stream(&tenant(), url, &[], false, &[], key)
+        .open_file_stream(&tenant(), None, url, &[], false, &[], key)
         .await
         .expect("open file stream");
     let mut out = String::new();
@@ -137,6 +137,7 @@ async fn encrypted_manifest_and_file_round_trip() {
     let manifest = fetcher
         .fetch_manifest(
             &tenant(),
+            None,
             &format!("http://{addr}/manifest.json"),
             &[],
             &[],
@@ -161,6 +162,7 @@ async fn plaintext_manifest_is_tolerated_but_plaintext_file_is_not() {
     let manifest = fetcher
         .fetch_manifest(
             &tenant(),
+            None,
             &format!("http://{addr}/manifest.json"),
             &[],
             &[],
@@ -174,6 +176,7 @@ async fn plaintext_manifest_is_tolerated_but_plaintext_file_is_not() {
     let err = fetcher
         .open_file_stream(
             &tenant(),
+            None,
             &manifest.output[0].url,
             &[],
             false,
@@ -190,6 +193,7 @@ async fn plaintext_manifest_is_tolerated_but_plaintext_file_is_not() {
     let err = self::fetcher()
         .open_file_stream(
             &tenant(),
+            None,
             &manifest.output[0].url,
             &[],
             false,
@@ -214,6 +218,7 @@ async fn unencrypted_submission_is_unaffected() {
     let manifest = fetcher
         .fetch_manifest(
             &tenant(),
+            None,
             &format!("http://{addr}/manifest.json"),
             &[],
             &[],
@@ -235,6 +240,7 @@ async fn wrong_key_fails_the_authentication_tag() {
     let manifest = fetcher
         .fetch_manifest(
             &tenant(),
+            None,
             &format!("http://{addr}/manifest.json"),
             &[],
             &[],
@@ -245,6 +251,7 @@ async fn wrong_key_fails_the_authentication_tag() {
     let err = fetcher
         .open_file_stream(
             &tenant(),
+            None,
             &manifest.output[0].url,
             &[],
             false,
@@ -264,6 +271,7 @@ async fn unusable_key_material_is_rejected_without_a_fetch() {
     let err = fetcher()
         .open_file_stream(
             &tenant(),
+            None,
             "http://127.0.0.1:1/never.ndjson",
             &[],
             false,
@@ -281,7 +289,14 @@ async fn unusable_key_material_is_rejected_without_a_fetch() {
 async fn fetcher_is_usable_behind_arc_as_a_trait_object() {
     let fetcher: Arc<dyn SubmitInputFetcher> = Arc::new(fetcher());
     let err = fetcher
-        .fetch_manifest(&tenant(), "http://127.0.0.1:1/nope.json", &[], &[], None)
+        .fetch_manifest(
+            &tenant(),
+            None,
+            "http://127.0.0.1:1/nope.json",
+            &[],
+            &[],
+            None,
+        )
         .await
         .expect_err("connection refused");
     // No trusted providers are listed, so the transport detail stays in the

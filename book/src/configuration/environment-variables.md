@@ -13,6 +13,7 @@ At startup, `hfs` logs a warning for each `HFS_*` variable that is set but that 
 | `HFS_ALLOWED_HOSTS` | (empty) | Host names requests may be addressed to, comma-separated; `*` turns the check off. A request whose `Host` header names another host is refused with `421`, which stops a web page from reaching a loopback-only server through DNS rebinding. Ports are not compared. A request with more than one `Host` header is refused with `400`, whatever this is set to. Empty: checked only when `HFS_SERVER_HOST` is a loopback address (an IPv4-mapped one such as `::ffff:127.0.0.1` included), and then `localhost`, loopback addresses and the host of `HFS_BASE_URL` are allowed; any other bind is not checked. Loopback names and the `HFS_BASE_URL` host stay allowed when names are listed. Behind a reverse proxy that forwards the public `Host` to a loopback-bound HFS, set `HFS_BASE_URL` or list the name here. |
 | `HFS_LOG_LEVEL` | `info` | Log level: `error`, `warn`, `info`, `debug`, `trace` |
 | `HFS_BASE_URL` | `http://localhost:8080` | Public HTTP(S) base for Location headers and Bundle links |
+| `HFS_PUBLIC_URL_FROM_REQUEST` | `false` | Build response links and `Location` from the request's address, keeping the `HFS_BASE_URL` path: the `Host` header, or `X-Forwarded-Proto`/`-Host`/`-Port` when the connection comes from a proxy in `HFS_TRUSTED_PROXIES`. The host must be a loopback name, the `HFS_BASE_URL` host or a name in `HFS_ALLOWED_HOSTS`; any other request gets `HFS_BASE_URL` links |
 | `HFS_DATA_DIR` | `./data` | Path to FHIR data directory (search parameters) |
 | `HFS_SEARCH_PARAM_CACHE_TTL` | `3600` | Seconds between refreshes of the in-memory SearchParameter registry from storage. In a cluster, a SearchParameter POSTed to one node becomes visible to the others within this interval. `0` disables the periodic refresh. |
 | `HFS_DASHBOARD_RECONCILE_SECS` | `30` | Seconds between Home dashboard reconcile passes against storage (CLI `--dashboard-reconcile-interval-secs`). Whole seconds, must be `> 0`; `0` or a non-numeric value is a startup error. A tenant's full recount is additionally spaced to at most every max(interval, 10 × its last recount duration); also how soon a failed background seed is retried. |
@@ -24,7 +25,8 @@ include a deployment path prefix, such as `https://example.com/fhir`, but it
 must not include credentials, a query string, or a fragment. HFS normalizes a
 trailing slash and rejects invalid values before it starts. Configure the
 public address explicitly behind a proxy. Request `Host`, `Forwarded`, and
-`X-Forwarded-*` headers do not change advertised URLs.
+`X-Forwarded-*` headers do not change advertised URLs, unless
+`HFS_PUBLIC_URL_FROM_REQUEST` is on.
 
 ## Limits
 

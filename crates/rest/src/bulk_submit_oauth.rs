@@ -26,6 +26,10 @@
 //! endpoint and of the URL the token is attached to; with no mapping, no
 //! submission obtains a token.
 //!
+//! **Clients:** at a location the operator restricted to listed clients in
+//! `HFS_BULK_SUBMIT_PROVIDER_CLIENTS` ([`ProviderClients`], #3249), HFS uses
+//! its client identity only for a submission owned by one of them.
+//!
 //! **Redirects:** the client follows none by itself. A redirect answered by
 //! the token endpoint is an error, so the signed client assertion is posted
 //! only to the endpoint it was minted for. A redirect of the metadata GET is
@@ -457,6 +461,12 @@ struct ProviderLocation {
     path: String,
 }
 
+impl std::fmt::Display for ProviderLocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.origin, self.path)
+    }
+}
+
 impl ProviderLocation {
     /// Parses `scheme://host[:port]` or `scheme://host[:port]/path`. A query
     /// or fragment is refused, and so is a path with an encoded separator, a
@@ -510,12 +520,145 @@ impl ProviderLocation {
                 .strip_prefix(self.path.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
+
+    /// The path prefix as [`path_readings`] reads a URL path, for matching
+    /// one of its readings; empty for an origin-only location.
+    fn path_reading(&self) -> String {
+        if self.path.is_empty() {
+            String::new()
+        } else {
+            normalize_path_once(&self.path).to_lowercase()
+        }
+    }
+}
+
+/// The paths a Data Provider might serve for the URL path `path`: as
+/// written, then decoded once, twice and so on until decoding changes
+/// nothing (at most four times), each with backslashes read as slashes, `;`
+/// parameters dropped, empty and `.` segments removed, `..` segments
+/// applied, and in lower case. Used where missing a reading would fail open
+/// ([`ProviderClients`]).
+fn path_readings(path: &str) -> Vec<String> {
+    let mut readings = vec![resolve_segments(path).to_lowercase()];
+    let mut current = path.to_string();
+    for _ in 0..4 {
+        let next = normalize_path_once(&current);
+        let reading = next.to_lowercase();
+        if !readings.contains(&reading) {
+            readings.push(reading);
+        }
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    readings
+}
+
+/// Percent-decodes `path` once and resolves its segments
+/// ([`resolve_segments`]).
+fn normalize_path_once(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            decoded.push((high * 16 + low) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    resolve_segments(&String::from_utf8_lossy(&decoded))
+}
+
+/// Resolves the segments of a path without decoding it: `/` and `\` both
+/// separate, a segment's `;` parameters are dropped, empty and `.` segments
+/// are removed and `..` removes the segment before it. Returns `/` for an
+/// empty result and never a trailing slash.
+fn resolve_segments(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split(['/', '\\']) {
+        match segment.split(';').next().unwrap_or_default() {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    if segments.is_empty() {
+        return "/".to_string();
+    }
+    segments.iter().fold(String::new(), |mut out, segment| {
+        out.push('/');
+        out.push_str(segment);
+        out
+    })
+}
+
+/// Whether the path reading `reading` is at or below the location reading
+/// `prefix` by whole segments; an empty prefix (an origin-only location)
+/// covers every reading.
+fn reading_is_below(reading: &str, prefix: &str) -> bool {
+    prefix.is_empty()
+        || reading
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Whether a URL path carries a percent-encoded `/` or `\`.
 fn has_encoded_separator(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     path.contains("%2f") || path.contains("%5c")
+}
+
+/// Parses `location=name1|name2` entries into each location and the names
+/// bound to it. The location is an origin with an optional path prefix
+/// ([`ProviderLocation::parse`]); an entry with no `=` is refused as not
+/// `form`, and one naming no `noun` is refused too. A location listed twice
+/// is bound to the names of both entries.
+fn parse_location_bindings<S: AsRef<str>>(
+    entries: impl IntoIterator<Item = S>,
+    form: &str,
+    noun: &str,
+) -> Result<Vec<(ProviderLocation, Vec<String>)>, String> {
+    let mut bindings: Vec<(ProviderLocation, Vec<String>)> = Vec::new();
+    for entry in entries {
+        let entry = entry.as_ref().trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (location, names) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("'{entry}' is not {form}"))?;
+        let location = ProviderLocation::parse(location.trim())?;
+        let names: Vec<String> = names
+            .split('|')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .collect();
+        if names.is_empty() {
+            return Err(format!("'{entry}' names no {noun}"));
+        }
+        match bindings.iter_mut().find(|(listed, _)| *listed == location) {
+            Some((_, listed)) => {
+                for name in names {
+                    if !listed.contains(&name) {
+                        listed.push(name);
+                    }
+                }
+            }
+            None => bindings.push((location, names)),
+        }
+    }
+    Ok(bindings)
 }
 
 /// Whether a URL path carries a `;` or a percent-encoded percent sign
@@ -570,37 +713,9 @@ impl ProviderTenants {
     /// is an entry naming no tenant. A location listed twice is bound to the
     /// tenants of both entries.
     pub fn parse<S: AsRef<str>>(entries: impl IntoIterator<Item = S>) -> Result<Self, String> {
-        let mut bindings: Vec<(ProviderLocation, Vec<String>)> = Vec::new();
-        for entry in entries {
-            let entry = entry.as_ref().trim();
-            if entry.is_empty() {
-                continue;
-            }
-            let (location, tenants) = entry
-                .split_once('=')
-                .ok_or_else(|| format!("'{entry}' is not origin=tenant1|tenant2"))?;
-            let location = ProviderLocation::parse(location.trim())?;
-            let tenants: Vec<String> = tenants
-                .split('|')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(String::from)
-                .collect();
-            if tenants.is_empty() {
-                return Err(format!("'{entry}' names no tenant"));
-            }
-            match bindings.iter_mut().find(|(listed, _)| *listed == location) {
-                Some((_, listed)) => {
-                    for tenant in tenants {
-                        if !listed.contains(&tenant) {
-                            listed.push(tenant);
-                        }
-                    }
-                }
-                None => bindings.push((location, tenants)),
-            }
-        }
-        Ok(Self { bindings })
+        Ok(Self {
+            bindings: parse_location_bindings(entries, "origin=tenant1|tenant2", "tenant")?,
+        })
     }
 
     /// `true` when no provider is mapped.
@@ -646,6 +761,121 @@ impl ProviderTenants {
                 origin: origin_of(url).unwrap_or_else(|| redact_url(url)),
                 tenant: tenant.as_str().to_string(),
             })
+        }
+    }
+}
+
+/// The Data Provider locations at which the operator lets HFS use its
+/// outbound client identity only on behalf of listed clients. Parsed from
+/// `HFS_BULK_SUBMIT_PROVIDER_CLIENTS`, one `location=client1|client2` entry
+/// per location (#3249). A location is written and matched as in
+/// [`ProviderTenants`]; a client is the access token's `sub`, byte for byte,
+/// the identity HFS records as the submission's owner.
+///
+/// This narrows [`ProviderTenants`], it does not replace it: a URL must be
+/// at a location mapped to the submission's tenant there, and, when a
+/// location listed here covers it, the submission's client must be listed
+/// for that location as well. When several listed locations cover a URL
+/// (an origin and a path under it), the one with the longest path decides.
+/// A location no entry covers is not restricted to any client. With
+/// authentication disabled there is no client, so a restricted location
+/// admits no submission.
+///
+/// Without it, every client of a mapped tenant could name any provider
+/// mapped to that tenant and have what that provider releases to HFS
+/// ingested under a submission it owns. Empty (the default) restricts no
+/// location.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderClients {
+    bindings: Vec<(ProviderLocation, Vec<String>)>,
+}
+
+impl ProviderClients {
+    /// Parses `location=client1|client2` entries. The location is an origin
+    /// with an optional path prefix; a query or fragment is refused, and so
+    /// is an entry naming no client. A location listed twice admits the
+    /// clients of both entries.
+    pub fn parse<S: AsRef<str>>(entries: impl IntoIterator<Item = S>) -> Result<Self, String> {
+        Ok(Self {
+            bindings: parse_location_bindings(entries, "location=client1|client2", "client")?,
+        })
+    }
+
+    /// `true` when no location is restricted to clients.
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+    }
+
+    /// The location that refuses `client` at `url`, or `None` when no listed
+    /// location covers `url` or every one that decides lists `client`.
+    ///
+    /// Unlike [`ProviderTenants`], where a URL no location covers is refused,
+    /// a URL no location covers is unrestricted here, so matching must not
+    /// miss a URL the provider serves from a restricted path. The path is
+    /// therefore read every way a lenient server might read it
+    /// ([`path_readings`]: percent-decoded once or more, with empty and dot
+    /// segments, `;` parameters and backslashes resolved, in any case), and
+    /// for each reading the most specific listed location of the URL's
+    /// origin that covers it must list `client`. A URL that does not parse
+    /// is covered by no location; [`ProviderTenants`] refuses it.
+    fn refusing_location(&self, url: &str, client: Option<&str>) -> Option<&ProviderLocation> {
+        let url = reqwest::Url::parse(url).ok()?;
+        let origin = url.origin().ascii_serialization();
+        let same_origin: Vec<_> = self
+            .bindings
+            .iter()
+            .filter(|(location, _)| location.origin == origin)
+            .map(|(location, clients)| (location, location.path_reading(), clients))
+            .collect();
+        if same_origin.is_empty() {
+            return None;
+        }
+        let listed = |clients: &Vec<String>| {
+            client.is_some_and(|client| clients.iter().any(|c| c == client))
+        };
+        path_readings(url.path()).iter().find_map(|reading| {
+            let (location, _, clients) = same_origin
+                .iter()
+                .filter(|(_, prefix, _)| reading_is_below(reading, prefix))
+                .max_by_key(|(_, prefix, _)| prefix.len())?;
+            (!listed(clients)).then_some(*location)
+        })
+    }
+
+    /// Whether HFS may use its outbound identity for `url` on behalf of
+    /// `client` (`None`: no authenticated client, or no recorded owner).
+    pub fn permits(&self, url: &str, client: Option<&str>) -> bool {
+        self.refusing_location(url, client).is_none()
+    }
+
+    /// Why HFS may not use its identity for `url` on behalf of `client`, or
+    /// `None` when it may. The reason names the restricted location, never
+    /// the clients it lists.
+    pub fn refusal(&self, url: &str, client: Option<&str>) -> Option<String> {
+        let location = self.refusing_location(url, client)?;
+        Some(match client {
+            Some(client) => format!(
+                "is at {location}, which the server operator restricts to listed clients, and \
+                 client '{client}' is not one of them: the operator lists the clients of each \
+                 Data Provider in HFS_BULK_SUBMIT_PROVIDER_CLIENTS ({location}={client})"
+            ),
+            None => format!(
+                "is at {location}, which the server operator restricts to the clients listed \
+                 in HFS_BULK_SUBMIT_PROVIDER_CLIENTS, and the request has no authenticated \
+                 client"
+            ),
+        })
+    }
+
+    /// Refuses `url` when a restricted location covering it does not list
+    /// `client`. The error names that location.
+    fn require(&self, url: &str, client: Option<&str>) -> Result<(), FileTokenError> {
+        match self.refusing_location(url, client) {
+            None => Ok(()),
+            Some(location) => Err(FileTokenError::UnboundClient {
+                location: location.to_string(),
+                client: client.map(str::to_string),
+            }),
         }
     }
 }
@@ -699,6 +929,7 @@ pub struct JwtClientCredentialsTokenProvider {
     kid: Option<String>,
     trusted_providers: TrustedProviders,
     provider_tenants: ProviderTenants,
+    provider_clients: ProviderClients,
     /// Cache of `(tenant, token_endpoint, scope) -> (token, expiry)`: a
     /// token obtained for one tenant's submission never serves another's.
     cache: Mutex<HashMap<TokenKey, (String, Instant)>>,
@@ -720,18 +951,21 @@ impl JwtClientCredentialsTokenProvider {
             signing_alg,
             TrustedProviders::default(),
             ProviderTenants::default(),
+            ProviderClients::default(),
             ClientTimeouts::default(),
         )
     }
 
-    /// [`Self::new`] with the operator's trusted provider origins and the
-    /// providers mapped to each tenant.
+    /// [`Self::new`] with the operator's trusted provider origins, the
+    /// providers mapped to each tenant, and the provider locations
+    /// restricted to listed clients.
     pub fn new_with_trusted_providers(
         client_id: &str,
         private_key_pem: &str,
         signing_alg: &str,
         trusted_providers: TrustedProviders,
         provider_tenants: ProviderTenants,
+        provider_clients: ProviderClients,
     ) -> Option<Arc<Self>> {
         Self::new_with(
             client_id,
@@ -739,6 +973,7 @@ impl JwtClientCredentialsTokenProvider {
             signing_alg,
             trusted_providers,
             provider_tenants,
+            provider_clients,
             ClientTimeouts::default(),
         )
     }
@@ -756,18 +991,21 @@ impl JwtClientCredentialsTokenProvider {
             signing_alg,
             TrustedProviders::default(),
             ProviderTenants::default(),
+            ProviderClients::default(),
             timeouts,
         )
     }
 
     /// [`Self::new`] with the trusted provider origins, the providers mapped
-    /// to each tenant, and the request bounds.
+    /// to each tenant, the provider locations restricted to listed clients,
+    /// and the request bounds.
     pub fn new_with(
         client_id: &str,
         private_key_pem: &str,
         signing_alg: &str,
         trusted_providers: TrustedProviders,
         provider_tenants: ProviderTenants,
+        provider_clients: ProviderClients,
         timeouts: ClientTimeouts,
     ) -> Option<Arc<Self>> {
         let (alg, key) = match signing_alg {
@@ -800,6 +1038,7 @@ impl JwtClientCredentialsTokenProvider {
             kid,
             trusted_providers,
             provider_tenants,
+            provider_clients,
             cache: Mutex::new(HashMap::new()),
         }))
     }
@@ -971,6 +1210,7 @@ impl FileTokenProvider for JwtClientCredentialsTokenProvider {
     async fn token(
         &self,
         tenant: &TenantId,
+        owner: Option<&str>,
         oauth_metadata_urls: &[String],
         scope: &str,
         destination: &str,
@@ -988,6 +1228,7 @@ impl FileTokenProvider for JwtClientCredentialsTokenProvider {
             .require_resolved(&metadata_origin)
             .await?;
         self.provider_tenants.require(metadata_url, tenant)?;
+        self.provider_clients.require(metadata_url, owner)?;
 
         let token_endpoint = self.discover_token_endpoint(tenant, metadata_url).await?;
         let token_origin = origin_of(&token_endpoint).ok_or_else(|| {
@@ -1002,6 +1243,7 @@ impl FileTokenProvider for JwtClientCredentialsTokenProvider {
         // The client assertion is presented at the token endpoint, which the
         // metadata names: it must be at a location mapped to the tenant too.
         self.provider_tenants.require(&token_endpoint, tenant)?;
+        self.provider_clients.require(&token_endpoint, owner)?;
 
         let destination_origin = origin_of(destination).ok_or_else(|| {
             FileTokenError::Unavailable(format!(
@@ -1022,6 +1264,7 @@ impl FileTokenProvider for JwtClientCredentialsTokenProvider {
         // to a request at a location mapped to the tenant, whichever provider
         // the authorization server also issues tokens for.
         self.provider_tenants.require(destination, tenant)?;
+        self.provider_clients.require(destination, owner)?;
 
         let cache_key = (tenant.clone(), token_endpoint.clone(), scope.to_string());
 
@@ -1444,6 +1687,7 @@ gMMPIjEueYREkCGj6cILnLaP5hAey+Q7JjRgVO6Xqf0u2uCO6yn8UTU=\n\
             "ES384",
             TrustedProviders::default().allowing_private_networks(true),
             ProviderTenants::default(),
+            ProviderClients::default(),
             ClientTimeouts::default(),
         )
         .unwrap()
@@ -1582,6 +1826,7 @@ gMMPIjEueYREkCGj6cILnLaP5hAey+Q7JjRgVO6Xqf0u2uCO6yn8UTU=\n\
                 format!("http://no-such-host.invalid:{}=t", server.address().port()),
             ])
             .unwrap(),
+            ProviderClients::default(),
             ClientTimeouts::default(),
         )
         .unwrap();
@@ -1592,6 +1837,7 @@ gMMPIjEueYREkCGj6cILnLaP5hAey+Q7JjRgVO6Xqf0u2uCO6yn8UTU=\n\
             let err = provider
                 .token(
                     &TenantId::new("t"),
+                    None,
                     std::slice::from_ref(&metadata),
                     "system/*.rs",
                     "https://files.example.org/a.ndjson",
@@ -2136,6 +2382,222 @@ CbOPbIKiVSNWN6XfYk/ZDEU=
             Err(FileTokenError::UnboundProvider {
                 origin: "https://ehr.example".to_string(),
                 tenant: "tx".to_string(),
+            })
+        );
+    }
+
+    // ---- client-restricted locations (HFS_BULK_SUBMIT_PROVIDER_CLIENTS) ----
+
+    #[test]
+    fn provider_clients_admit_only_the_listed_clients_at_a_restricted_location() {
+        let clients =
+            ProviderClients::parse(["https://ehr.example/org-a=client-a|client-b"]).unwrap();
+        assert!(!clients.is_empty());
+        let url = "https://ehr.example/org-a/bulk/manifest.json?sig=1";
+        assert!(clients.permits(url, Some("client-a")));
+        assert!(clients.permits(url, Some("client-b")));
+        assert!(!clients.permits(url, Some("client-c")));
+        assert!(!clients.permits(url, Some("Client-A")));
+        assert!(
+            !clients.permits(url, None),
+            "no authenticated client matches a restricted location"
+        );
+        for unrestricted in [
+            "https://ehr.example/org-b/bulk/manifest.json",
+            "https://ehr.example/org-a-2/manifest.json",
+            "https://ehr.example/",
+            "https://other.example/org-a/manifest.json",
+        ] {
+            assert!(
+                clients.permits(unrestricted, Some("client-c")),
+                "{unrestricted}"
+            );
+            assert!(clients.permits(unrestricted, None), "{unrestricted}");
+        }
+    }
+
+    #[test]
+    fn provider_clients_cover_every_spelling_of_a_restricted_path() {
+        let clients = ProviderClients::parse(["https://ehr.example/org-a=client-a"]).unwrap();
+        for spelled in [
+            "https://ehr.example/ORG-A/m.json",
+            "https://ehr.example/Org-a",
+            "https://ehr.example/org-%61/m.json",
+            "https://ehr.example/org%2Da/m.json",
+            "https://ehr.example/org%2da",
+            "https://ehr.example//org-a/m.json",
+            "https://ehr.example/org-a//m.json",
+            "https://ehr.example/org-a;v=1/m.json",
+            "https://ehr.example/org-a%2Fm.json",
+            "https://ehr.example/org-b%2F..%2Forg-a/m.json",
+            "https://ehr.example/org-b%5C..%5Corg-a/m.json",
+            "https://ehr.example/org-b/..;/org-a/m.json",
+            "https://ehr.example/org-b%252F..%252Forg-a/m.json",
+            "https://ehr.example/org-%2561/m.json",
+            "https://ehr.example/%2e%2e/org-a/m.json",
+            "https://ehr.example/x/%2e%2e/org-a",
+        ] {
+            assert!(!clients.permits(spelled, Some("client-b")), "{spelled}");
+            assert!(!clients.permits(spelled, None), "{spelled}");
+            assert!(clients.permits(spelled, Some("client-a")), "{spelled}");
+        }
+        for unrestricted in [
+            "https://ehr.example/org-b/m%20n.json",
+            "https://ehr.example/org-ab",
+            "https://ehr.example/org-a-2/m.json",
+            "https://ehr.example/org-%62",
+            "https://ehr.example/org-a%2D2/m.json",
+            "https://ehr.example/org-b/%",
+            "https://ehr.example/org-b/%zz",
+        ] {
+            assert!(
+                clients.permits(unrestricted, Some("client-b")),
+                "{unrestricted}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_clients_a_spelling_that_reads_as_a_more_specific_location_decides_too() {
+        let clients = ProviderClients::parse([
+            "https://ehr.example=client-a|client-b",
+            "https://ehr.example/org-a=client-a",
+        ])
+        .unwrap();
+        assert!(clients.permits("https://ehr.example/org-b/m.json", Some("client-b")));
+        assert!(!clients.permits("https://ehr.example/org-%61/m.json", Some("client-b")));
+        assert!(!clients.permits("https://ehr.example//ORG-A/m.json", Some("client-b")));
+        assert!(clients.permits("https://ehr.example/org-%61/m.json", Some("client-a")));
+    }
+
+    #[test]
+    fn path_readings_decode_until_stable() {
+        assert_eq!(path_readings("/a/b"), ["/a/b"]);
+        assert_eq!(path_readings("/"), ["/"]);
+        assert_eq!(path_readings("/A//b/"), ["/a/b"]);
+        assert_eq!(
+            path_readings("/x%252Fy"),
+            ["/x%252fy", "/x%2fy", "/x/y"],
+            "each decoding is a reading"
+        );
+        assert_eq!(path_readings("/a/../../b"), ["/b"]);
+        assert_eq!(path_readings("/a;p=1/b;q"), ["/a/b"]);
+        assert_eq!(
+            path_readings("/a/..%2Fb"),
+            ["/a/..%2fb", "/b"],
+            "a server that does not decode reads the segment as written"
+        );
+    }
+
+    #[test]
+    fn provider_clients_the_most_specific_location_decides() {
+        let clients = ProviderClients::parse([
+            "https://ehr.example=client-a",
+            "https://ehr.example/org-b=client-b",
+        ])
+        .unwrap();
+        assert!(clients.permits("https://ehr.example/org-b/m.json", Some("client-b")));
+        assert!(!clients.permits("https://ehr.example/org-b/m.json", Some("client-a")));
+        assert!(clients.permits("https://ehr.example/org-a/m.json", Some("client-a")));
+        assert!(!clients.permits("https://ehr.example/org-a/m.json", Some("client-b")));
+        assert!(
+            !clients.permits(
+                "https://ehr.example/org-a/..%2Forg-b/m.json",
+                Some("client-b")
+            ),
+            "a path that may be read as another one is decided by the origin entry"
+        );
+    }
+
+    #[test]
+    fn provider_clients_merge_entries_for_one_location() {
+        let clients = ProviderClients::parse([
+            "https://ehr.example/org-a=client-a",
+            " https://EHR.example:443/org-a/ = client-b ",
+            "",
+        ])
+        .unwrap();
+        assert_eq!(clients.bindings.len(), 1);
+        assert!(clients.permits("https://ehr.example/org-a/m.json", Some("client-a")));
+        assert!(clients.permits("https://ehr.example/org-a/m.json", Some("client-b")));
+        assert!(ProviderClients::parse(["", "  "]).unwrap().is_empty());
+        assert!(
+            ProviderClients::parse(Vec::<String>::new())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn provider_clients_refuse_malformed_entries() {
+        for (entry, reason) in [
+            ("https://p.example", "is not location=client1|client2"),
+            ("https://p.example=", "names no client"),
+            ("https://p.example=|", "names no client"),
+            ("https://p.example/fhir?a=c1", "has a query or fragment"),
+            ("https://p.example/a%2Fb=c1", "percent-encoded slash"),
+            ("p.example=c1", "is not an absolute URL"),
+            ("data:text/plain,hi=c1", "has no host"),
+        ] {
+            let err = ProviderClients::parse([entry]).expect_err(entry);
+            assert!(err.contains(reason), "{entry}: {err}");
+        }
+    }
+
+    #[test]
+    fn provider_clients_refusal_names_the_location_and_never_the_query() {
+        let clients = ProviderClients::parse(["https://ehr.example/org-a=client-a"]).unwrap();
+        assert_eq!(
+            clients.refusal(
+                "https://ehr.example/org-a/m.json?sig=secret123",
+                Some("client-a")
+            ),
+            None
+        );
+        let reason = clients
+            .refusal(
+                "https://ehr.example/org-a/m.json?sig=secret123",
+                Some("client-c"),
+            )
+            .expect("an unlisted client is refused");
+        assert!(reason.contains("https://ehr.example/org-a"), "{reason}");
+        assert!(reason.contains("'client-c'"), "{reason}");
+        assert!(
+            reason.contains("HFS_BULK_SUBMIT_PROVIDER_CLIENTS"),
+            "{reason}"
+        );
+        assert!(!reason.contains("client-a"), "{reason}");
+        assert!(!reason.contains("secret123"), "{reason}");
+
+        let reason = clients
+            .refusal("https://ehr.example/org-a/m.json", None)
+            .expect("no client is refused");
+        assert!(reason.contains("no authenticated client"), "{reason}");
+    }
+
+    #[test]
+    fn provider_clients_require_reports_the_location_and_the_owner() {
+        let clients = ProviderClients::parse(["https://ehr.example/org-a=client-a"]).unwrap();
+        assert_eq!(
+            clients.require("https://ehr.example/org-a/m.json", Some("client-a")),
+            Ok(())
+        );
+        assert_eq!(
+            clients.require("https://ehr.example/org-b/m.json", None),
+            Ok(())
+        );
+        assert_eq!(
+            clients.require("https://ehr.example/org-a/m.json?sig=1", Some("client-c")),
+            Err(FileTokenError::UnboundClient {
+                location: "https://ehr.example/org-a".to_string(),
+                client: Some("client-c".to_string()),
+            })
+        );
+        assert_eq!(
+            clients.require("https://ehr.example/org-a/m.json", None),
+            Err(FileTokenError::UnboundClient {
+                location: "https://ehr.example/org-a".to_string(),
+                client: None,
             })
         );
     }

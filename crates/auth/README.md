@@ -106,6 +106,10 @@ History follows SMART App Launch 2.2 (#2980): `r` covers read, vread and instanc
 
 This applies to `PATCH [type]/[id]`, `PATCH [type]?[criteria]` and the `PATCH` entries of a batch or transaction. An `r` grant from a `patient/` scope counts on `PATCH [type]/[id]` for a resource in the launch patient's compartment; on the conditional form and in a Bundle only an `r` grant outside `patient/` counts.
 
+`$meta-add` and `$meta-delete` are authorized with `u` too, and validate the stored resource with its changed `meta`. Their `422` is answered the same way: without an `r` grant that covers the resource, each issue keeps its `severity`, `code` and `expression`, and its text is the fixed sentence (#3883). The withheld text is logged at `debug` on the server.
+
+What stays visible is whether a write was accepted, and the `expression` of a failed check. A token with `u` and no `r` can add a `meta.profile` claim (by `PATCH` or `$meta-add`) for a profile that fixes an element to a value, and tell from `200` or `422` whether the stored element holds that value. This is accepted as part of enforcing validation on update: a client granted update without read is rare, and a deployment that needs to keep such a client from learning stored values should not enforce validation for it (#3884).
+
 ### Asynchronous job routes
 
 The poll, result, download and cancel routes of an asynchronous job are not resource operations, and the middleware does not judge them as such: `/export-status/{job}`, `/export-file/{job}/{part}` (`$export`), `/export/{job}/status`, `/export/{job}/result`, `/export/{job}/{file}` (`$sql-export`), `/bulk-submit-status/{token}` and `/bulk-submit-file/{token}/{part}` (`$bulk-submit`). Each handler authorizes the caller itself (#2660):

@@ -18,7 +18,7 @@ use axum::{
 use helios_persistence::TenantId;
 use helios_persistence::core::{FileTokenError, FileTokenProvider};
 use helios_rest::bulk_submit_oauth::{
-    JwtClientCredentialsTokenProvider, ProviderTenants, TrustedProviders,
+    JwtClientCredentialsTokenProvider, ProviderClients, ProviderTenants, TrustedProviders,
 };
 
 // Test-only PKCS#8 P-384 private key (ES384). Not used anywhere else.
@@ -83,12 +83,14 @@ async fn through_a_proxy_a_metadata_redirect_to_a_name_that_resolves_inward_is_n
         trusted,
         ProviderTenants::parse([format!("{FRONT}=t"), format!("{INWARD}=t")])
             .expect("test origins parse"),
+        ProviderClients::default(),
     )
     .expect("parse ES384 key");
 
     let err = provider
         .token(
             &TenantId::new("t"),
+            None,
             &[format!("{FRONT}/metadata")],
             "system/*.rs",
             &format!("{FRONT}/bulk/manifest.json"),

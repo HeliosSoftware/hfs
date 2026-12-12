@@ -17,7 +17,7 @@ use axum::{
 use helios_persistence::TenantId;
 use helios_persistence::core::{FileTokenError, FileTokenProvider};
 use helios_rest::bulk_submit_oauth::{
-    JwtClientCredentialsTokenProvider, ProviderTenants, TrustedProviders,
+    JwtClientCredentialsTokenProvider, ProviderClients, ProviderTenants, TrustedProviders,
 };
 use serde_json::json;
 
@@ -51,6 +51,7 @@ fn provider(origins: &[&str]) -> Arc<JwtClientCredentialsTokenProvider> {
         TrustedProviders::default().allowing_private_networks(true),
         ProviderTenants::parse(origins.iter().map(|origin| format!("{origin}=t")))
             .expect("test origins parse"),
+        ProviderClients::default(),
     )
     .expect("parse ES384 key")
 }
@@ -176,6 +177,7 @@ async fn token_from(
     provider
         .token(
             &tenant(),
+            None,
             &[metadata_url],
             "system/*.rs",
             &format!("{destination_origin}/bulk/manifest.json"),

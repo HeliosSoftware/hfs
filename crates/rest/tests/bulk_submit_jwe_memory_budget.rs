@@ -106,6 +106,7 @@ type Reader = Box<dyn AsyncBufRead + Send + Unpin>;
 async fn open(f: &HttpSubmitInputFetcher, addr: SocketAddr) -> Result<Reader, String> {
     f.open_file_stream(
         &tenant(),
+        None,
         &format!("http://{addr}/f1.ndjson"),
         &[],
         false,

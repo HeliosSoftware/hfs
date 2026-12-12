@@ -28,6 +28,8 @@
   "use strict";
 
   /* The effective tenant, stamped by the server (#344); FHIR calls carry it. */
+  /* FHIR reads skip the HTTP cache: its key has neither the tenant nor the
+     session (#3765). */
   var TENANT = (document.querySelector('meta[name="hfs-tenant"]') || {}).content || "";
   function fhirHeaders(extra) {
     var h = { Accept: "application/fhir+json" };
@@ -238,7 +240,7 @@
       return Promise.resolve();
     }
     var resource = resourceId
-      ? fetch("/" + resourceType + "/" + resourceId, { headers: fhirHeaders() })
+      ? fetch("/" + resourceType + "/" + resourceId, { headers: fhirHeaders(), cache: "no-store" })
           .then(function (response) {
             if (!response.ok) throw new Error(String(response.status));
             return response.json();
@@ -265,6 +267,7 @@
     if (!versionsHost || !resourceId) return;
     fetch("/" + resourceType + "/" + resourceId + "/_history", {
       headers: fhirHeaders(),
+      cache: "no-store",
     })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (bundle) {
@@ -416,7 +419,7 @@
         // probe or dialog. A failed probe never blocks the save.
         var exists = false;
         try {
-          var probe = await fetch(target.url + "?_elements=id", { method: "GET", headers: fhirHeaders() });
+          var probe = await fetch(target.url + "?_elements=id", { method: "GET", headers: fhirHeaders(), cache: "no-store" });
           exists = window.HfsSaveTarget.existsFromStatus(probe.status);
         } catch (probeError) { exists = false; }
         if (exists && !await window.HfsConfirm.ask(

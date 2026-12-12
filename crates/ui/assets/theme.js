@@ -59,7 +59,11 @@
   // 2. Reconcile with the server-side settings document (source of truth):
   //    a roamed choice from another device wins over the local cache.
   if (window.fetch) {
-    fetch(SETTINGS, { headers: { Accept: "application/json" }, credentials: "same-origin" })
+    fetch(SETTINGS, {
+      headers: { Accept: "application/json" },
+      credentials: "same-origin",
+      cache: "no-store",
+    })
       .then(function (response) {
         return response.ok ? response.json() : null;
       })

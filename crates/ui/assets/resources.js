@@ -12,6 +12,8 @@
   "use strict";
 
   /* The effective tenant, stamped by the server (#344); FHIR calls carry it. */
+  /* FHIR reads skip the HTTP cache: its key has neither the tenant nor the
+     session (#3765). */
   var TENANT = (document.querySelector('meta[name="hfs-tenant"]') || {}).content || "";
   function fhirHeaders(extra) {
     var h = { Accept: "application/fhir+json" };
@@ -248,7 +250,7 @@
     openModal();
     if (window.HfsCombobox) window.HfsCombobox.destroy(editorBody);
     editorBody.innerHTML = "";
-    fetch("/" + type + "/" + id, { headers: fhirHeaders() })
+    fetch("/" + type + "/" + id, { headers: fhirHeaders(), cache: "no-store" })
       .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
       .then(renderEditor)
       .then(function (ok) {
@@ -326,7 +328,7 @@
     if (current.id || target.method !== "PUT" || !window.HfsSaveTarget.isValidId(target.id)) {
       return Promise.resolve(true);
     }
-    return fetch(target.url + "?_elements=id", { method: "GET", headers: fhirHeaders() })
+    return fetch(target.url + "?_elements=id", { method: "GET", headers: fhirHeaders(), cache: "no-store" })
       .then(function (r) { return window.HfsSaveTarget.existsFromStatus(r.status); })
       .catch(function () { return false; })
       .then(function (exists) {
@@ -437,6 +439,7 @@
       current.type + "/" + current.id;
     fetch("/" + current.type + "/" + current.id + "/_history", {
       headers: fhirHeaders(),
+      cache: "no-store",
     })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (bundle) { renderVersions((bundle && bundle.entry) || []); })

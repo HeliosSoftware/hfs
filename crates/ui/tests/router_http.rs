@@ -9453,6 +9453,122 @@ async fn shared_builder_asset_is_served_and_the_legacy_asset_is_absent() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
+/// The argument text of every `fetch(` call in a script. Calls named in a
+/// comment are skipped.
+fn fetch_calls(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let mut calls = Vec::new();
+    let mut from = 0;
+    while let Some(found) = source[from..].find("fetch(") {
+        let start = from + found;
+        let open = start + "fetch(".len();
+        from = open;
+        let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+        let before = source[line_start..start].trim_start();
+        if before.starts_with("//")
+            || before.starts_with("/*")
+            || before.starts_with('*')
+            || before.contains(" //")
+        {
+            continue;
+        }
+        if start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[start - 1], b'_' | b'$' | b':'))
+        {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut quote: Option<u8> = None;
+        let mut end = open;
+        while end < bytes.len() && depth > 0 {
+            let byte = bytes[end];
+            match quote {
+                Some(q) => {
+                    if byte == b'\\' {
+                        end += 1;
+                    } else if byte == q {
+                        quote = None;
+                    }
+                }
+                None => match byte {
+                    b'"' | b'\'' | b'`' => quote = Some(byte),
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    _ => {}
+                },
+            }
+            end += 1;
+        }
+        assert_eq!(depth, 0, "unbalanced fetch call: {}", &source[start..]);
+        calls.push(&source[open..end - 1]);
+    }
+    calls
+}
+
+/// A `fetch` call with no `method`, or with `method: "GET"`.
+fn is_read(call: &str) -> bool {
+    match call.split_once("method:") {
+        None => true,
+        Some((_, rest)) => rest.trim_start().starts_with(r#""GET""#),
+    }
+}
+
+// #3765: a response a script reads is stored under its URL alone, so the
+// browser can answer Back with rows read for another tenant or session.
+// Every read a script makes therefore skips the HTTP cache.
+#[test]
+fn script_reads_skip_the_http_cache() {
+    let sample = r#"a(); fetch("/x(", { headers: h() }).then(b); // fetch("/c")
+        // Never fetch("")
+        return fetch(u, { method: "POST", body: f(1) });
+        fetch(u + "?_elements=id", { method: "GET", cache: "no-store" });"#;
+    let calls = fetch_calls(sample);
+    assert_eq!(
+        calls,
+        [
+            r#""/x(", { headers: h() }"#,
+            r#"u, { method: "POST", body: f(1) }"#,
+            r#"u + "?_elements=id", { method: "GET", cache: "no-store" }"#,
+        ]
+    );
+    assert!(is_read(calls[0]));
+    assert!(!is_read(calls[1]));
+    assert!(is_read(calls[2]));
+
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let mut reads = 0;
+    let mut cached = Vec::new();
+    for entry in std::fs::read_dir(&assets).expect("assets directory") {
+        let path = entry.expect("assets entry").path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !name.ends_with(".js") || name.ends_with(".min.js") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        for call in fetch_calls(&source) {
+            if !is_read(call) {
+                continue;
+            }
+            reads += 1;
+            if !call.contains(r#"cache: "no-store""#) {
+                cached.push(format!("{name}: fetch({call})"));
+            }
+        }
+    }
+    assert!(reads > 0, "no read found under {}", assets.display());
+    assert!(
+        cached.is_empty(),
+        "reads without `cache: \"no-store\"`:\n{}",
+        cached.join("\n")
+    );
+}
+
 // #1723: navigation metadata follows native posts and fragment replacements,
 // independently of the resource document and the editor's current selection.
 fn paired_navigation_source() -> helios_ui::StaticConformanceSource {

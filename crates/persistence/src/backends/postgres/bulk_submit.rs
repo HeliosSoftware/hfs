@@ -2567,7 +2567,11 @@ impl SubmitWorkerStorage for PostgresBackend {
             .query(
                 "SELECT manifest_url, fhir_base_url, output_format, file_request_headers,
                         oauth_metadata_urls, file_encryption_key, last_processed_line,
-                        import_directives, submission_metadata
+                        import_directives, submission_metadata,
+                        (SELECT s.owner_subject FROM bulk_submissions s
+                         WHERE s.tenant_id = bulk_manifests.tenant_id
+                           AND s.submitter = bulk_manifests.submitter
+                           AND s.submission_id = bulk_manifests.submission_id)
                 FROM bulk_manifests
                 WHERE tenant_id = $1 AND submitter = $2 AND submission_id = $3
                   AND manifest_id = $4 AND status = 'processing'
@@ -2594,6 +2598,7 @@ impl SubmitWorkerStorage for PostgresBackend {
         let last_processed_line: i64 = row.get(6);
         let import_json: Option<String> = row.get(7);
         let metadata_json: Option<String> = row.get(8);
+        let owner_subject: Option<String> = row.get(9);
 
         let file_request_headers: Vec<(String, String)> = headers_json
             .as_deref()
@@ -2655,6 +2660,7 @@ impl SubmitWorkerStorage for PostgresBackend {
             file_resume_lines,
             completed_output_files,
             fhir_version,
+            owner_subject,
         })
     }
 

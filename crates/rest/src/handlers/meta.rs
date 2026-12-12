@@ -37,6 +37,7 @@ use tracing::debug;
 use crate::error::{RestError, RestResult};
 use crate::extractors::{FhirResource, TenantExtractor};
 use crate::handlers::extract_patient_from_resource;
+use crate::handlers::patch::StoredContentGrant;
 use crate::middleware::conditional::ConditionalHeaders;
 use crate::middleware::content_type::negotiate_format;
 use crate::patient_compartment::PatientCompartment;
@@ -98,6 +99,7 @@ pub async fn meta_add_handler<S>(
     Path((resource_type, id)): Path<(String, String)>,
     tenant: TenantExtractor,
     compartment: PatientCompartment,
+    principal: Option<axum::Extension<helios_auth::Principal>>,
     conditional: ConditionalHeaders,
     headers: HeaderMap,
     FhirResource(body): FhirResource,
@@ -114,6 +116,7 @@ where
         },
         &tenant,
         &compartment,
+        principal.as_ref().map(|p| &p.0),
         &conditional,
         &headers,
         &body,
@@ -128,6 +131,7 @@ pub async fn meta_delete_handler<S>(
     Path((resource_type, id)): Path<(String, String)>,
     tenant: TenantExtractor,
     compartment: PatientCompartment,
+    principal: Option<axum::Extension<helios_auth::Principal>>,
     conditional: ConditionalHeaders,
     headers: HeaderMap,
     FhirResource(body): FhirResource,
@@ -144,6 +148,7 @@ where
         },
         &tenant,
         &compartment,
+        principal.as_ref().map(|p| &p.0),
         &conditional,
         &headers,
         &body,
@@ -167,11 +172,13 @@ impl MetaChange {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn change_meta<S>(
     state: &AppState<S>,
     change: MetaChange,
     tenant: &TenantExtractor,
     compartment: &PatientCompartment,
+    principal: Option<&helios_auth::Principal>,
     conditional: &ConditionalHeaders,
     headers: &HeaderMap,
     body: &Value,
@@ -223,7 +230,10 @@ where
     }
 
     // A profile added is a profile the resource now claims; check the write
-    // as update and patch do.
+    // as update and patch do. The validated resource is the stored one, so a
+    // caller that may not read it is not given the issue text (#3883), as on
+    // PATCH (#3743).
+    let read = StoredContentGrant::of(principal, resource_type);
     state
         .validation()
         .check_write(
@@ -232,7 +242,14 @@ where
             resource_type,
             &content,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            read.validation_refusal(
+                || state.storage().search_param_registry(tenant.context()),
+                &existing,
+                error,
+            )
+        })?;
 
     let stored = match change.operation {
         // Everything already present is still present, so the merge an update
