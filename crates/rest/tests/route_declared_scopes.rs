@@ -2,8 +2,9 @@
 //! dispatches it to (#3464): the table of declared routes resolves every path
 //! to the route axum matches, and under URL-path tenant routing — where the
 //! layer runs before the tenant prefix is stripped — a tenant-prefixed request
-//! needs what the same request needs without the prefix. Over SQLite with the
-//! real router, auth and authorization middleware.
+//! needs what the same request needs without the prefix. A grant that rests
+//! on a `patient/` scope is confined as that route declares (#3788). Over
+//! SQLite with the real router, auth and authorization middleware.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum_test::TestServer;
 use helios_audit::ExclusionFilter;
-use helios_auth::{AuthConfig, AuthError, AuthProvider, Principal, ScopeSet};
+use helios_auth::{AuthConfig, AuthError, AuthProvider, LaunchContext, Principal, ScopeSet};
 use helios_persistence::backends::sqlite::{SqliteBackend, SqliteBackendConfig};
 use helios_rest::config::{MultitenancyConfig, TenantRoutingMode};
 use helios_rest::routing::requirements;
@@ -27,6 +28,8 @@ const SYSTEM: &str = "system-token";
 const OBS_READ: &str = "obs-read-token";
 /// `user/Observation.u`: update only.
 const OBS_UPDATE: &str = "obs-update-token";
+/// `patient/*.cruds` with `patient = p1`.
+const P1: &str = "p1-token";
 /// The tenant every token is bound to, and the URL prefix that names it.
 const TENANT: &str = "acme";
 
@@ -38,10 +41,11 @@ impl AuthProvider for StubProvider {
         let token = authorization_header
             .strip_prefix("Bearer ")
             .ok_or(AuthError::InvalidSignature)?;
-        let scopes = match token {
-            SYSTEM => "system/*.cruds",
-            OBS_READ => "user/Observation.rs",
-            OBS_UPDATE => "user/Observation.u",
+        let (scopes, patient) = match token {
+            SYSTEM => ("system/*.cruds", None),
+            OBS_READ => ("user/Observation.rs", None),
+            OBS_UPDATE => ("user/Observation.u", None),
+            P1 => ("patient/*.cruds", Some("p1")),
             _ => return Err(AuthError::InvalidSignature),
         };
         Ok(Principal {
@@ -50,6 +54,10 @@ impl AuthProvider for StubProvider {
             tenant_id: Some(TENANT.to_string()),
             scopes: ScopeSet::parse(scopes),
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            launch_context: patient.map(|p| LaunchContext {
+                patient: Some(p.to_string()),
+                ..Default::default()
+            }),
             ..Default::default()
         })
     }
@@ -262,6 +270,55 @@ async fn the_tenant_prefixed_operations_keep_their_scopes() {
         "{}",
         purge.text()
     );
+}
+
+#[tokio::test]
+async fn a_tenant_prefixed_patient_scope_is_confined_as_the_route_behind_the_prefix_declares() {
+    let server = url_tenant_server();
+    seed(&server).await;
+    let refusal = "is not available under a patient/ scope";
+
+    for (method, path) in [
+        (Method::GET, "/Observation/_history"),
+        (Method::DELETE, "/Observation"),
+        (Method::DELETE, "/Observation/obs-2/_history"),
+        (Method::GET, "/Observation/$expand"),
+        (Method::GET, "/Patient/p2/Observation"),
+        (Method::GET, "/Encounter/p1/Observation"),
+        (Method::GET, "/Patient/p2/$everything"),
+        (Method::GET, "/Patient/p1/$unknown"),
+    ] {
+        // `_x` is a tenant prefix too, and `p1` as a prefix is not the
+        // launch patient.
+        for tenant in [TENANT, "_x", "p1"] {
+            let url = format!("/{tenant}{path}");
+            let response = server
+                .method(method.clone(), &url)
+                .add_header(AUTHORIZATION, bearer(P1))
+                .await;
+            assert_eq!(
+                response.status_code(),
+                StatusCode::FORBIDDEN,
+                "{method} {url}"
+            );
+            assert!(
+                response.text().contains(refusal),
+                "{method} {url}: {}",
+                response.text()
+            );
+        }
+    }
+
+    for path in ["/Observation", "/Patient/p1/Observation"] {
+        let url = format!("/{TENANT}{path}");
+        let response = server.get(&url).add_header(AUTHORIZATION, bearer(P1)).await;
+        assert_ne!(
+            response.status_code(),
+            StatusCode::FORBIDDEN,
+            "GET {url}: {}",
+            response.text()
+        );
+    }
 }
 
 /// Answers with the route template axum matched, in place of the handler.

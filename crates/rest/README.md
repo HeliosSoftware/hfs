@@ -143,6 +143,14 @@ with `410 Gone`. `$purge` removes the bytes, which is what erasure requirements
   reports `500` with a failure `AuditEvent` (outcome `8`) naming the backend, so
   the purge stays retryable rather than destroying the system of record while
   leaving a searchable copy behind.
+- On a SQLite primary, an instance `$purge` and a type `$purge` erase to the
+  same standard as a tenant purge (`DELETE /admin/tenants/{id}?purge=true`):
+  SQLite's `secure_delete` and the FTS5 `secure-delete` option are on for the
+  purge, so the deleted rows and full-text entries are overwritten with zeros,
+  and the write-ahead log is folded back and truncated after the commit
+  (#3821). The checkpoint waits up to 5 seconds for other readers and writers.
+  If it cannot finish, the purge still answers `200`, a `warn` is logged, and
+  the purged rows stay in the `-wal` file until the next checkpoint.
 
 **`$reindex`** rebuilds the search index from the stored resources, which is
 needed after a `SearchParameter` is added or changed — existing resources were
@@ -788,11 +796,16 @@ unspecified address, nor to the reserved and special-purpose ranges
 multicast, `240.0.0.0/4`, NAT64 `64:ff9b:1::/48`, IPv6 discard-only
 `100::/64`, benchmarking `2001:2::/48`, the non-routable identifier ranges
 `2001:10::/28`, `2001:20::/28` and `2001:30::/28`, the IPv6 documentation
-ranges `2001:db8::/32` and `3fff::/20`, SRv6 SIDs `5f00::/16`). An IPv6
+ranges `2001:db8::/32` and `3fff::/20`, SRv6 SIDs `5f00::/16`, and every
+other IPv6 address outside global unicast `2000::/3`, which is unallocated or
+reserved space). An IPv6
 address that carries an IPv4 address (IPv4-mapped, IPv4-compatible,
 IPv4-translated `::ffff:0:0:0/96`, NAT64 `64:ff9b::/96`, 6to4, Teredo, or an
 ISATAP interface identifier `0:5efe:a.b.c.d` / `200:5efe:a.b.c.d` under any
-prefix) is judged by that IPv4 address. A URL whose host is such an address is refused before any
+prefix) is judged by that IPv4 address. Outside `2000::/3` only the
+IPv4-mapped, IPv4-compatible, IPv4-translated and NAT64 `64:ff9b::/96` forms
+can pass, so a NAT64 address that carries a public IPv4 address stays
+reachable. A URL whose host is such an address is refused before any
 request, a kick-off naming one is `400`, and a host name is resolved through a
 resolver that drops those addresses, so a name that points inward, or rebinds
 to an inward address, has nothing to connect to. The submitter reads the same
@@ -809,7 +822,11 @@ host, and refuses it when any address it resolves to is such an address: the
 proxy, not HFS, picks the address it connects to, so a Data Provider whose
 name carries both a public and a private record is refused behind a proxy. The
 submitter reads the same error for that name as for any other failed fetch;
-which name was refused is in the server log at `warn`. HFS cannot check what
+which name was refused is in the server log at `warn`. The name is checked
+last, after the `fileEncryptionKey` is resolved and the access token is
+obtained, so a request refused for its key or its token reads the same
+whatever its host resolves to. A token may therefore be requested for a file
+whose host is then refused; that token is not sent. HFS cannot check what
 the proxy resolves: a name only the proxy can resolve, or one that answers
 differently the second time, is the proxy's to refuse, and startup logs a
 `warn` saying so. The proxy's own host may be on a private address.
@@ -1036,6 +1053,16 @@ A statement past one is a `422` carrying SQLite's message. SQLite's other
 limits keep their defaults; the values and the reasons are documented on
 `MAX_SQL_VALUE_BYTES` in `crates/sof/src/sqlquery/engine.rs`. PostgreSQL is
 not affected.
+
+The rows read from one such statement (the query's own, and each SQL View the
+embedded engine runs) may hold at most 256 MiB of values in total
+(`MAX_SQL_RESULT_BYTES`, not configurable). Text counts its bytes, a BLOB the
+bytes of its base64 form, a number 8 bytes. A result past it is a `422` that
+names the limit (`result exceeds the limit of 268435456 bytes of values for one
+SQL statement`); unlike the row limit it does not cut the result. This bounds
+what the server buffers of a result. It does not bound what SQLite holds while
+the statement runs (a sort or a materialised subquery over large values);
+that is bounded by the row limits and `HFS_SOF_SQLQUERY_TIMEOUT_SECS`.
 
 Cancelling a job (`DELETE` on the status URL) deletes its already-written
 partial shards immediately and stops the job. A job still waiting for an
