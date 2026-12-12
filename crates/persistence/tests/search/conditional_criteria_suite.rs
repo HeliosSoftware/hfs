@@ -372,6 +372,7 @@ pub async fn prefix_like_criteria_name_the_right_resource<S>(
                 if_none_match: None,
                 if_none_exist: Some(criteria.to_string()),
                 full_url: Some("urn:uuid:incoming".to_string()),
+                update_only: false,
             };
             let outcome = match backend
                 .process_transaction(&tenant, vec![entry], version)

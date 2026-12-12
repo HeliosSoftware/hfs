@@ -153,6 +153,7 @@ impl SubscriptionEngine {
         );
         let ws_manager = Arc::new(
             WebSocketManager::new()
+                .with_queue_capacity(config.ws_client_queue_capacity)
                 .with_max_queued_bytes(config.ws_max_queued_bytes)
                 .with_max_queued_bytes_per_tenant(
                     config
@@ -272,9 +273,21 @@ impl SubscriptionEngine {
         &self.core.manager
     }
 
+    /// Returns the configuration the engine runs with, invalid limits already
+    /// replaced.
+    pub fn config(&self) -> &SubscriptionConfig {
+        &self.core.config
+    }
+
     /// Returns a reference to the WebSocket manager.
     pub fn ws_manager(&self) -> &Arc<WebSocketManager> {
         &self.core.ws_manager
+    }
+
+    /// Longest a bound WebSocket stream may live
+    /// (`HFS_SUBSCRIPTION_WS_MAX_STREAM_LIFETIME_SECS`).
+    pub fn ws_max_stream_lifetime(&self) -> std::time::Duration {
+        self.core.config.ws_max_stream_lifetime
     }
 
     /// Returns a reference to the WebSocket binding token manager.

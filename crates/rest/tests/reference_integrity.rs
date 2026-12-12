@@ -651,6 +651,7 @@ async fn authenticated_server() -> TestServer {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let server = TestServer::new(helios_rest::create_app_with_auth(
         backend(),

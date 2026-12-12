@@ -3799,6 +3799,102 @@ async fn expand_tolerates_an_expansion_without_contains() {
     assert_eq!(body["codes"].as_array().unwrap().len(), 0);
 }
 
+/// A loopback terminology server whose `GET /ValueSet/$expand` always answers
+/// one code. Returns its base URL and the count of requests it answered.
+async fn counting_terminology() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counted = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/ValueSet/$expand",
+        axum::routing::get(move || {
+            let hits = Arc::clone(&counted);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    [("content-type", "application/fhir+json")],
+                    r#"{"resourceType":"ValueSet","expansion":{"contains":[
+                        {"system":"http://loinc.org","code":"8302-2","display":"Body height"}
+                    ]}}"#,
+                )
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), hits)
+}
+
+/// `GET /ui/editor/expand` for a caller whose principal carries `scopes`
+/// (`None`: no principal at all, as with authentication off). Returns the
+/// status, the body, and how many requests the terminology server received.
+async fn expand_as(scopes: Option<&str>) -> (StatusCode, String, usize) {
+    let (base, hits) = counting_terminology().await;
+    let mut app = app_with_terminology(Some(base));
+    if let Some(scopes) = scopes {
+        app = app.layer(axum::Extension(helios_auth::Principal {
+            subject: "clinician".to_string(),
+            issuer: "https://idp.example.com".to_string(),
+            scopes: helios_auth::ScopeSet::parse(scopes),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            ..Default::default()
+        }));
+    }
+    let response = app
+        .oneshot(
+            Request::get("/ui/editor/expand?url=http%3A%2F%2Floinc.org%2Fvs&filter=he")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = body_text(response).await;
+    (status, body, hits.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// The proxy asks the terminology server with the server's own credentials,
+/// so a caller who may not search `ValueSet` gets the "no terminology server"
+/// answer and causes no request (#3773).
+#[tokio::test]
+async fn expand_for_a_caller_who_may_not_search_value_sets_returns_no_content_and_asks_nothing() {
+    for scopes in [
+        "",
+        "openid",
+        "user/Patient.cruds user/Observation.cruds",
+        "user/ConceptMap.rs",
+        "patient/*.rs",
+        "user/ValueSet.c",
+        "user/ValueSet.r",
+    ] {
+        let (status, body, hits) = expand_as(Some(scopes)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{scopes}");
+        assert!(body.is_empty(), "{scopes}: {body}");
+        assert_eq!(hits, 0, "{scopes}: the terminology server was asked");
+    }
+}
+
+#[tokio::test]
+async fn expand_for_a_caller_who_may_search_value_sets_proxies_the_expansion() {
+    for scopes in ["user/ValueSet.rs", "user/*.rs", "system/*.rs"] {
+        let (status, body, hits) = expand_as(Some(scopes)).await;
+        assert_eq!(status, StatusCode::OK, "{scopes}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["codes"][0]["code"], "8302-2", "{scopes}");
+        assert_eq!(hits, 1, "{scopes}");
+    }
+}
+
+/// With authentication off there is no caller to judge: the proxy answers.
+#[tokio::test]
+async fn expand_with_authentication_off_proxies_the_expansion() {
+    let (status, body, hits) = expand_as(None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["codes"][0]["code"], "8302-2");
+    assert_eq!(hits, 1);
+}
+
 /// An add that names a slice routes through `add_slice_element`. Core schemas
 /// carry no slice definitions, so the seed lookup finds nothing and the item
 /// is appended blank — same outcome as a plain add, via the slice branch.

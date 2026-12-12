@@ -483,10 +483,10 @@ fn purge_fts_rows(
     Ok(())
 }
 
-/// Turns the FTS5 `secure-delete` option on for the full-text tables a tenant
-/// purge deletes from, `resource_fts` directly and `search_index_fts` through
-/// the `search_index` triggers, and returns the tables it changed for
-/// [`restore_fts_secure_delete`] (#3666).
+/// Turns the FTS5 `secure-delete` option on for the full-text tables a purge
+/// (of a tenant, a type or one resource) deletes from, `resource_fts` directly
+/// and `search_index_fts` through the `search_index` triggers, and returns the
+/// tables it changed for [`restore_fts_secure_delete`] (#3666).
 ///
 /// Without the option an FTS5 delete only adds a delete marker, and the term
 /// stays in its segment until a merge rewrites that segment. With it, the
@@ -3790,8 +3790,12 @@ impl PurgableStorage for SqliteBackend {
         resource_type: &str,
         id: &str,
     ) -> StorageResult<()> {
-        let mut conn = self.get_connection()?;
+        let conn = self.get_connection()?;
         let tenant_id = tenant.tenant_id().as_str();
+        // Same erasure steps as `purge_tenant_data`: zero what the deletes
+        // free, here and in the FTS5 segments, then fold the WAL back (#3821).
+        let _secure_delete =
+            super::wal::SecureDeleteGuard::enable(&conn).or_query_error("purge secure delete")?;
 
         // One transaction for the whole purge. Previously these were four
         // independent autocommit statements, so a failure (or a crash) partway
@@ -3801,9 +3805,9 @@ impl PurgableStorage for SqliteBackend {
         // one, because a retry hits the not-found guard below and reports
         // `NotFound` while the residue remains. IMMEDIATE for the same
         // read-then-write / WAL reason as `purge_tenant_data`.
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| internal_error(format!("purge begin: {e}")))?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| internal_error(format!("purge begin: {e}")))?;
 
         // Check if resource exists (in any state)
         let exists: bool = tx
@@ -3831,6 +3835,8 @@ impl PurgableStorage for SqliteBackend {
                 }));
             }
         }
+
+        let fts_secure_delete = enable_fts_secure_delete(&tx)?;
 
         // Delete from resources table
         tx.execute(
@@ -3883,20 +3889,27 @@ impl PurgableStorage for SqliteBackend {
         )
         .or_query_error("purge sync failures")?;
 
+        restore_fts_secure_delete(&tx, &fts_secure_delete)?;
         tx.commit()
             .map_err(|e| internal_error(format!("purge commit: {e}")))?;
+        if self.wal_path().is_some() {
+            super::wal::checkpoint_after_purge(&conn, tenant_id, self.purge_truncate_owed());
+        }
 
         Ok(())
     }
 
     async fn purge_all(&self, tenant: &TenantContext, resource_type: &str) -> StorageResult<u64> {
-        let mut conn = self.get_connection()?;
+        let conn = self.get_connection()?;
         let tenant_id = tenant.tenant_id().as_str();
+        let _secure_delete = super::wal::SecureDeleteGuard::enable(&conn)
+            .or_query_error("purge_all secure delete")?;
 
         // Single transaction — see `purge` for the rationale.
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| internal_error(format!("purge_all begin: {e}")))?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| internal_error(format!("purge_all begin: {e}")))?;
+        let fts_secure_delete = enable_fts_secure_delete(&tx)?;
 
         // Count how many we're about to delete
         let count: i64 = tx
@@ -3955,8 +3968,12 @@ impl PurgableStorage for SqliteBackend {
         )
         .or_query_error("purge sync failures")?;
 
+        restore_fts_secure_delete(&tx, &fts_secure_delete)?;
         tx.commit()
             .map_err(|e| internal_error(format!("purge_all commit: {e}")))?;
+        if self.wal_path().is_some() {
+            super::wal::checkpoint_after_purge(&conn, tenant_id, self.purge_truncate_owed());
+        }
 
         Ok(count as u64)
     }
@@ -4462,6 +4479,10 @@ impl BundleProvider for SqliteBackend {
                                 status: entry_result.status,
                                 outcome: entry_result.outcome.clone().unwrap_or_default(),
                             });
+                        } else if let Some(refusal) =
+                            crate::core::update_create_refusal(idx, entry, &entry_result)
+                        {
+                            patch_error = Some(refusal);
                         }
                         error_info = Some((
                             idx,
@@ -4645,6 +4666,11 @@ impl SqliteBackend {
                         Some(existing) => crate::core::conditional_update_entry(
                             tx.update(existing, resource).await?,
                         ),
+                        // Nothing matched, so this would create: refused
+                        // when the entry may only update (#3611).
+                        None if entry.update_only => {
+                            crate::core::update_create_refused_entry(&entry.url)
+                        }
                         None => BundleEntryResult::created(
                             tx.create(&target.resource_type, resource).await?,
                         ),
@@ -4674,6 +4700,11 @@ impl SqliteBackend {
                         let updated = tx.update(&existing, resource).await?;
                         Ok(BundleEntryResult::updated(updated))
                     }
+                    // No current resource, so this would create or restore:
+                    // refused when the entry may only update (#3611).
+                    None if entry.update_only => Ok(crate::core::update_create_refused_entry(
+                        &format!("{resource_type}/{id}"),
+                    )),
                     None => {
                         let mut resource_with_id = resource;
                         resource_with_id["id"] = serde_json::json!(id);
@@ -9278,6 +9309,156 @@ mod tests {
         assert!(missing.is_none());
     }
 
+    /// #3775: the bulk-export claim waits for a pooled connection on a
+    /// blocking thread, and a pool that stays busy is an empty poll.
+    #[tokio::test(flavor = "current_thread")]
+    async fn export_claim_waits_for_a_pooled_connection_off_the_runtime() {
+        use crate::core::bulk_export::{BulkExportStorage, ExportRequest, StartExportInput};
+        use crate::core::bulk_export_worker::{ExportClaimStrategy, WorkerId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let job_id = backend
+            .start_export(
+                &tenant,
+                StartExportInput {
+                    request: ExportRequest::system(),
+                    transaction_time: Utc::now(),
+                    request_url: "http://localhost/$export".to_string(),
+                    owner_subject: None,
+                    fhir_version: FhirVersion::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let worker = WorkerId::new("worker-a");
+        let lease_duration = std::time::Duration::from_secs(60);
+
+        let (release, holder) = hold_only_connection(&backend);
+        let skipped = backend
+            .claim_next(&worker, lease_duration, 3)
+            .await
+            .expect("a busy pool is not an error");
+        assert!(skipped.is_none());
+        release.send(()).unwrap();
+        holder.join().unwrap();
+
+        let lease = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.claim_next(&worker, lease_duration, 3),
+        )
+        .await
+        .expect("the queued job is claimed");
+        assert_eq!(lease.job_id, job_id);
+    }
+
+    /// #3775: the same for the bulk-submit manifest claim.
+    #[tokio::test(flavor = "current_thread")]
+    async fn submit_claim_waits_for_a_pooled_connection_off_the_runtime() {
+        use crate::core::bulk_export_worker::WorkerId;
+        use crate::core::bulk_submit::{BulkSubmitProvider, SubmissionId};
+        use crate::core::bulk_submit_worker::SubmitClaimStrategy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        let submission = SubmissionId::generate("claim-off-the-runtime");
+        backend
+            .create_submission(&tenant, &submission, None)
+            .await
+            .unwrap();
+        let manifest_id = backend
+            .add_manifest(
+                &tenant,
+                &submission,
+                Some("http://provider/manifest.json"),
+                None,
+            )
+            .await
+            .unwrap()
+            .manifest_id;
+        let worker = WorkerId::new("submit-worker-a");
+        let lease_duration = std::time::Duration::from_secs(60);
+
+        let (release, holder) = hold_only_connection(&backend);
+        let skipped = backend
+            .claim_next_manifest(&worker, lease_duration)
+            .await
+            .expect("a busy pool is not an error");
+        assert!(skipped.is_none());
+        release.send(()).unwrap();
+        holder.join().unwrap();
+
+        let lease = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.claim_next_manifest(&worker, lease_duration),
+        )
+        .await
+        .expect("the pending manifest is claimed");
+        assert_eq!(lease.manifest_id, manifest_id);
+    }
+
+    /// #3775: the job counts the dashboard's reconcile loop reads wait for a
+    /// pooled connection on a blocking thread. The export count gives up on a
+    /// pool that stays busy.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dashboard_job_counts_wait_for_a_pooled_connection_off_the_runtime() {
+        use crate::core::bulk_export::{
+            BulkExportStorage, ExportRequest, ExportStatus, StartExportInput,
+        };
+        use crate::core::bulk_submit::{BulkSubmitProvider, SubmissionId};
+        use crate::core::bulk_submit_worker::SubmitWorkerStorage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = one_connection_backend(&dir);
+        let tenant = create_test_tenant();
+        backend
+            .start_export(
+                &tenant,
+                StartExportInput {
+                    request: ExportRequest::system(),
+                    transaction_time: Utc::now(),
+                    request_url: "http://localhost/$export".to_string(),
+                    owner_subject: None,
+                    fhir_version: FhirVersion::default(),
+                },
+            )
+            .await
+            .unwrap();
+        backend
+            .create_submission(&tenant, &SubmissionId::generate("job-counts"), None)
+            .await
+            .unwrap();
+
+        let (release, holder) = hold_only_connection(&backend);
+        let busy = backend
+            .count_exports_by_status(&tenant, ExportStatus::Accepted)
+            .await;
+        assert!(
+            matches!(
+                busy,
+                Err(crate::error::StorageError::Backend(
+                    crate::error::BackendError::PoolExhausted { .. }
+                ))
+            ),
+            "{busy:?}"
+        );
+        release.send(()).unwrap();
+        holder.join().unwrap();
+
+        let queued = answer_while_the_pool_is_exhausted(
+            &backend,
+            backend.count_exports_by_status(&tenant, ExportStatus::Accepted),
+        )
+        .await;
+        assert_eq!(queued, 1);
+        let submissions =
+            answer_while_the_pool_is_exhausted(&backend, backend.count_active_submissions(&tenant))
+                .await;
+        assert_eq!(submissions, 1);
+    }
+
     /// A point read on the in-memory database finishes on the first poll: yielding
     /// between a request's read and its write would let another read overlap the
     /// write, which the shared cache fails with `SQLITE_LOCKED`.
@@ -12701,6 +12882,7 @@ mod tests {
             if_none_exist: None,
             full_url: None,
             criteria: None,
+            update_only: false,
         };
 
         let tx_result = backend
@@ -12750,6 +12932,7 @@ mod tests {
                 if_none_exist: None,
                 full_url: None,
                 criteria: None,
+                update_only: false,
             },
             // This should fail (duplicate ID)
             BundleEntry {
@@ -12761,6 +12944,7 @@ mod tests {
                 if_none_exist: None,
                 full_url: None,
                 criteria: None,
+                update_only: false,
             },
         ];
 
@@ -12793,6 +12977,7 @@ mod tests {
                 if_none_exist: None,
                 full_url: None,
                 criteria: None,
+                update_only: false,
             },
             BundleEntry {
                 method: BundleMethod::Post,
@@ -12803,6 +12988,7 @@ mod tests {
                 if_none_exist: None,
                 full_url: None,
                 criteria: None,
+                update_only: false,
             },
         ];
 

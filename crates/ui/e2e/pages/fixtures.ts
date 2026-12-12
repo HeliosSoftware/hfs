@@ -14,6 +14,7 @@ import { BulkImportPage } from "./bulk-import";
 import { BulkExportPage } from "./bulk-export";
 import { CapabilityStatementPage } from "./capability-statement";
 import { SqlExportPage } from "./sql-export";
+import { collectPolicyViolations } from "./csp";
 
 // Dialog policy (#1240, #1667). Two kinds of "are you sure?" exist:
 //
@@ -144,7 +145,13 @@ export const test = base.extend<Fixtures>({
   // anything else. Any response status is fine, and a network-level failure
   // (refused connection, timeout) is caught rather than propagated — none of
   // that is worth ever taking down a test over.
-  page: async ({ page }, use) => {
+  //
+  // A Content-Security-Policy violation the page logs fails the test in
+  // teardown (#3679): the browser only logs it, and the blocked control
+  // would otherwise quietly do nothing.
+  page: async ({ page, baseURL }, use) => {
+    const policyViolations = collectPolicyViolations(page, baseURL);
+
     try {
       await page.request.patch("/_user/settings", {
         headers: { "Content-Type": "application/json" },
@@ -181,6 +188,10 @@ export const test = base.extend<Fixtures>({
     expect(
       policy.failures(),
       "unexpected native dialogs or unused one-shot dialog expectations (#1771)",
+    ).toEqual([]);
+    expect(
+      policyViolations,
+      "the page logged Content-Security-Policy violations (#3679)",
     ).toEqual([]);
   },
   chrome: async ({ page }, use) => use(new AppChrome(page)),

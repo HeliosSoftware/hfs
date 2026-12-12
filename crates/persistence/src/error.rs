@@ -629,6 +629,19 @@ pub enum TransactionError {
         outcome: serde_json::Value,
     },
 
+    /// A `PUT` entry marked [`update_only`](crate::core::BundleEntry::update_only)
+    /// found no current resource to update — the id was never stored, the
+    /// resource is deleted, or the entry's criteria matched nothing — and was
+    /// refused rather than created under the client's id (#3611). The bundle
+    /// rolled back.
+    #[error("update-as-create refused at entry {index}: PUT {target}")]
+    UpdateCreateRefused {
+        /// Zero-based index of the refused entry.
+        index: usize,
+        /// What the entry addressed: `Type/id`, or `Type?criteria`.
+        target: String,
+    },
+
     /// A conditional entry's `ifMatch` was not satisfied by the resource its
     /// criteria resolved to — or its criteria resolved to nothing, which no
     /// `ifMatch` (`*` included) is satisfied by (#1381). Raised while the

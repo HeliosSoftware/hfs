@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "../fixtures";
 
 // D5/D6 guardrail for HTS Phase 1. Mirrors crates/ui/e2e/tests/no-cdn.spec.ts
 // so the "no off-origin requests, no inline scripts, no uncaught page errors"
