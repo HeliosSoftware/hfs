@@ -200,6 +200,7 @@ async fn server(version: FhirVersion) -> TestServer {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: "http://localhost:8080".to_string(),
+        trusted_proxies: Default::default(),
     });
     let app = helios_rest::routing::fhir_routes::create_routes(state)
         .layer(axum::middleware::from_fn_with_state(

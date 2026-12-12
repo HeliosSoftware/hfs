@@ -24,6 +24,7 @@ use helios_audit::{AuditAction, AuditEventBuilder, AuditSink, DenialRecorded, Ex
 
 use crate::audit::AttributeToPrincipal;
 use crate::error::ForbiddenReason;
+use crate::extractors::{TrustedProxies, client_addr};
 use helios_auth::{
     AccessScope, AuthConfig, AuthError, AuthProvider, FhirOperation, Principal, SmartPermissions,
     SmartScopePolicy,
@@ -66,6 +67,11 @@ pub struct AuthMiddlewareState {
     /// that rewrites `Host`, a browser's `Origin` names this, not `Host`, so
     /// the session cookie's same-origin check accepts either.
     pub public_base_url: String,
+    /// The reverse proxies in front of the server (`HFS_TRUSTED_PROXIES`). A
+    /// failed authentication on a connection from one of them is counted
+    /// under, and reported with, the client address in its `X-Forwarded-For`
+    /// (#3774). Empty trusts no forwarding header.
+    pub trusted_proxies: TrustedProxies,
 }
 
 /// Paths that are exempt from authentication.
@@ -326,6 +332,9 @@ struct OriginRefusal<'a> {
 }
 
 /// Logs and audits one failed authentication, within the peer's budget.
+///
+/// `peer` is the address the request is attributed to: the TCP peer, or the
+/// client a trusted proxy forwarded the request for (`HFS_TRUSTED_PROXIES`).
 ///
 /// The first [`FAILED_AUTH_REPORTED_PER_WINDOW`] failures from a peer in a
 /// [`FAILED_AUTH_WINDOW`] each write an AuditEvent with outcome `8` (unless
@@ -632,7 +641,9 @@ pub async fn auth_middleware(
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip());
+        .map(|ConnectInfo(addr)| {
+            client_addr(addr.ip(), request.headers(), &auth_state.trusted_proxies)
+        });
 
     // Skip auth for exempt paths
     if is_exempt_path(&path) {
@@ -3130,6 +3141,7 @@ mod tests {
             tenant_url_routing: false,
             sessions: None,
             public_base_url: "http://localhost:8080".to_string(),
+            trusted_proxies: Default::default(),
         })
     }
 

@@ -129,6 +129,7 @@ fn harness() -> Harness {
         tenant_url_routing: false,
         sessions: None,
         public_base_url: BASE_URL.to_string(),
+        trusted_proxies: Default::default(),
     });
     let app = helios_rest::create_app_with_auth_and_bulk_export(
         Arc::clone(&backend),
