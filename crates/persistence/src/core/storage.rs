@@ -834,6 +834,17 @@ pub trait ResourceStorage: Send + Sync {
         None
     }
 
+    /// Returns the store that keeps the authority of each `Subscription`'s
+    /// last writer (#3021), when the backend keeps it.
+    ///
+    /// The default implementation returns `None`: every Subscription is then
+    /// unrecorded.
+    fn subscription_authority_store(
+        &self,
+    ) -> Option<Arc<dyn crate::core::subscription_authority::SubscriptionAuthorityStore>> {
+        None
+    }
+
     /// Returns a whole-type scan for backends that have no search index.
     ///
     /// A backend without search cannot answer `url=` lookups, yet the

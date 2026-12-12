@@ -78,6 +78,17 @@ async fn sqlite_sof_terminology_store_suite() {
     sof_terminology_suite::run_all(&backend, "sof-term", None).await;
 }
 
+#[path = "common/subscription_authority_suite.rs"]
+mod subscription_authority_suite;
+
+/// #3021: the Subscription writer-authority store contract every primary
+/// backend shares.
+#[tokio::test]
+async fn sqlite_subscription_authority_store_suite() {
+    let backend = create_backend();
+    subscription_authority_suite::run_all(&backend, "sub-auth").await;
+}
+
 /// The backend-agnostic conditional-criteria suite (#1312). `#[path]` resolves
 /// relative to this file, the same arrangement the other backends' binaries
 /// use for their shared suites.

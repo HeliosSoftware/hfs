@@ -1038,6 +1038,11 @@ where
             };
             let sub_config =
                 subscription_dispatch_config(sub_config, |name| std::env::var(name).ok());
+            let sub_config =
+                subscription_authority_config(sub_config, |name| std::env::var(name).ok());
+            let authority_policy = sub_config
+                .max_authority_age
+                .map(|max_age| (max_age, sub_config.unrecorded_authority));
             // The engine attaches this to messaging deliveries for listed
             // receivers only: the messaging token when one is set, else the
             // outbound provider built above (static bearer when
@@ -1077,6 +1082,38 @@ where
                 engine
                     .with_status_store(Arc::clone(&storage_arc)
                         as Arc<dyn helios_persistence::core::ResourceStorage>);
+            // The authority of each Subscription's last writer (#3021), kept
+            // beside the resources in the primary store.
+            let authority_store = storage_arc.subscription_authority_store();
+            let authority_recorded = authority_store.is_some();
+            let engine = match authority_store {
+                Some(store) => engine.with_authority_store(store),
+                None => engine,
+            };
+            if let Some((max_age, unrecorded)) = authority_policy {
+                let max_age_secs = max_age.as_secs();
+                let unrecorded = unrecorded.as_str();
+                if !authority_recorded {
+                    warn!(
+                        max_age_secs,
+                        unrecorded,
+                        backend = storage_arc.backend_name(),
+                        "HFS_SUBSCRIPTION_MAX_AUTHORITY_AGE_SECS is set but this storage backend records no Subscription writer authority, so every Subscription is unrecorded"
+                    );
+                } else if auth_state.is_none() {
+                    warn!(
+                        max_age_secs,
+                        unrecorded,
+                        "HFS_SUBSCRIPTION_MAX_AUTHORITY_AGE_SECS is set but authentication is disabled: no writer authority is recorded, so every Subscription written from now on is unrecorded"
+                    );
+                } else {
+                    info!(
+                        max_age_secs,
+                        unrecorded,
+                        "Subscriptions turn off once their writer's authority was recorded longer ago than HFS_SUBSCRIPTION_MAX_AUTHORITY_AGE_SECS"
+                    );
+                }
+            }
             // Reported from the engine rather than the config flag, so the line
             // reflects what is actually wired: it reads OFF if either the flag is
             // false or no store was attached.
@@ -1617,6 +1654,41 @@ fn subscription_dispatch_config(
     config
 }
 
+/// `HFS_SUBSCRIPTION_MAX_AUTHORITY_AGE_SECS` and
+/// `HFS_SUBSCRIPTION_UNRECORDED_AUTHORITY` (#3021). An unset, empty or `0`
+/// maximum leaves it off; invalid text is logged and leaves the default.
+#[cfg(feature = "subscriptions")]
+fn subscription_authority_config(
+    mut config: helios_subscriptions::SubscriptionConfig,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> helios_subscriptions::SubscriptionConfig {
+    const MAX_AGE: &str = "HFS_SUBSCRIPTION_MAX_AUTHORITY_AGE_SECS";
+    const UNRECORDED: &str = "HFS_SUBSCRIPTION_UNRECORDED_AUTHORITY";
+    if let Some(raw) = lookup(MAX_AGE).filter(|raw| !raw.trim().is_empty()) {
+        match raw.trim().parse::<u64>() {
+            Ok(0) => config.max_authority_age = None,
+            Ok(secs) => config.max_authority_age = Some(std::time::Duration::from_secs(secs)),
+            Err(_) => warn!(
+                setting = MAX_AGE,
+                configured = raw.as_str(),
+                "Invalid maximum subscription authority age; no maximum applies"
+            ),
+        }
+    }
+    if let Some(raw) = lookup(UNRECORDED).filter(|raw| !raw.trim().is_empty()) {
+        match helios_subscriptions::UnrecordedAuthority::parse(&raw) {
+            Some(policy) => config.unrecorded_authority = policy,
+            None => warn!(
+                setting = UNRECORDED,
+                configured = raw.as_str(),
+                effective = config.unrecorded_authority.as_str(),
+                "Invalid unrecorded subscription authority setting; expected keep or stop"
+            ),
+        }
+    }
+    config
+}
+
 #[cfg(feature = "subscriptions")]
 fn subscription_u32_from_env(name: &str, default: u32) -> u32 {
     subscription_number_from_env(name, env_value::EXPECTED_U32).unwrap_or(default)
@@ -2102,6 +2174,46 @@ mod subscription_dispatch_config_tests {
         assert_eq!(size(Some(" 25 ")), 25);
         assert_eq!(size(Some("many")), default);
         assert_eq!(size(Some("-1")), default);
+    }
+
+    #[test]
+    fn authority_env_is_off_by_default_and_ignores_garbage() {
+        use helios_subscriptions::UnrecordedAuthority;
+        use std::time::Duration;
+
+        let config = |max_age: Option<&str>, unrecorded: Option<&str>| {
+            subscription_authority_config(
+                helios_subscriptions::SubscriptionConfig::default(),
+                |name| match name {
+                    "HFS_SUBSCRIPTION_MAX_AUTHORITY_AGE_SECS" => max_age.map(str::to_string),
+                    "HFS_SUBSCRIPTION_UNRECORDED_AUTHORITY" => unrecorded.map(str::to_string),
+                    _ => None,
+                },
+            )
+        };
+        let unset = config(None, None);
+        assert_eq!(unset.max_authority_age, None);
+        assert_eq!(unset.unrecorded_authority, UnrecordedAuthority::Keep);
+
+        assert_eq!(
+            config(Some(" 86400 "), None).max_authority_age,
+            Some(Duration::from_secs(86_400))
+        );
+        for off in ["0", "", "a day", "-5"] {
+            assert_eq!(config(Some(off), None).max_authority_age, None, "{off:?}");
+        }
+        assert_eq!(
+            config(None, Some(" STOP ")).unrecorded_authority,
+            UnrecordedAuthority::Stop
+        );
+        assert_eq!(
+            config(None, Some("keep")).unrecorded_authority,
+            UnrecordedAuthority::Keep
+        );
+        assert_eq!(
+            config(None, Some("drop")).unrecorded_authority,
+            UnrecordedAuthority::Keep
+        );
     }
 
     #[test]

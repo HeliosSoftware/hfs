@@ -454,6 +454,14 @@ where
         "Resource patched"
     );
 
+    super::subscription_authority::record_writer(
+        &state,
+        tenant.context(),
+        &resource_type,
+        stored.id(),
+        principal.as_ref().map(|p| &p.0),
+    )
+    .await;
     super::write_event::report(
         &state,
         tenant.context(),
@@ -667,6 +675,14 @@ where
                     stored.content(),
                 );
             }
+            super::subscription_authority::record_writer(
+                &state,
+                tenant.context(),
+                &resource_type,
+                stored.id(),
+                principal.as_ref().map(|p| &p.0),
+            )
+            .await;
             // Announced like the instance patch above (#862).
             super::write_event::report(
                 &state,
