@@ -1153,6 +1153,12 @@ impl ResourceStorage for CompositeStorage {
         self.primary.sof_terminology_store()
     }
 
+    fn subscription_authority_store(
+        &self,
+    ) -> Option<Arc<dyn crate::core::subscription_authority::SubscriptionAuthorityStore>> {
+        self.primary.subscription_authority_store()
+    }
+
     #[instrument(skip(self, tenant, resource), fields(resource_type = %resource_type))]
     async fn create(
         &self,

@@ -359,6 +359,14 @@ where
         terminology,
     )
     .await;
+    super::subscription_authority::record_writer(
+        &state,
+        tenant.context(),
+        &resource_type,
+        stored.id(),
+        principal.as_ref().map(|p| &p.0),
+    )
+    .await;
     // A create — including the restore of a deleted resource, which storage
     // reports as created — adds a live resource; a plain update does not.
     super::write_event::report(
@@ -573,6 +581,14 @@ where
             tenant.context(),
             stored.id(),
             terminology,
+        )
+        .await;
+        super::subscription_authority::record_writer(
+            &state,
+            tenant.context(),
+            &resource_type,
+            stored.id(),
+            principal.as_ref().map(|p| &p.0),
         )
         .await;
     }

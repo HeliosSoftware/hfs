@@ -1559,7 +1559,7 @@ impl PostgresBackend {
     /// [`count_by_tenant`](crate::core::ResourceStorage::count_by_tenant).
     /// Its `is_deleted = FALSE` filter implies the predicate of the partial
     /// index `idx_resources_live_tenant (tenant_id, fhir_version,
-    /// resource_type)` (schema v49, #1911; widened in schema v59), so it can
+    /// resource_type)` (schema v49, #1911; widened in schema v60), so it can
     /// be answered by an index-only scan of that narrow index.
     ///
     /// `#[doc(hidden)] pub` only so tests can `EXPLAIN` the exact statement

@@ -55,6 +55,9 @@ mod sof_terminology_suite;
 #[path = "common/sof_peek.rs"]
 mod sof_peek;
 
+#[path = "common/subscription_authority_suite.rs"]
+mod subscription_authority_suite;
+
 const DEFAULT_MINIO_IMAGE: &str = "ghcr.io/coollabsio/minio";
 const DEFAULT_MINIO_TAG: &str = "RELEASE.2025-10-15T17-29-55Z";
 const DEFAULT_MINIO_ROOT_USER: &str = "minioadmin";
@@ -2571,6 +2574,17 @@ async fn test_minio_sof_terminology_store_suite() {
         }) as futures::future::BoxFuture<'static, usize>
     };
     sof_terminology_suite::run_all(&harness.backend, "sof-term", Some(&residue)).await;
+}
+
+/// #3021: the Subscription writer-authority store contract on the real SDK
+/// path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_minio_subscription_authority_store_suite() {
+    if skip_if_disabled("test_minio_subscription_authority_store_suite") {
+        return;
+    }
+    let harness = make_prefix_backend("subscription-authority").await;
+    subscription_authority_suite::run_all(&harness.backend, "sub-auth").await;
 }
 
 /// #1912: on the real SDK path, the tenant-scoped `MaxKeys=1` probe answers as

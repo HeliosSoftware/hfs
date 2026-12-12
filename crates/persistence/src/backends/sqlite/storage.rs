@@ -673,6 +673,13 @@ impl ResourceStorage for SqliteBackend {
         Some(std::sync::Arc::new(self.clone()))
     }
 
+    fn subscription_authority_store(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::core::subscription_authority::SubscriptionAuthorityStore>>
+    {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+
     fn sof_runner(&self) -> Option<std::sync::Arc<dyn crate::core::sof_runner::SofRunner>> {
         use crate::sof::sqlite::SqliteInDbRunner;
         let fhir_version = self.config().fhir_version;
@@ -1681,6 +1688,9 @@ impl ResourceStorage for SqliteBackend {
                     // by registry id, so neither the cascade nor a tenant_id
                     // filter on resources reaches them.
                     super::sof_terminology::purge_tenant_in_txn(&tx, id)?;
+                    // The recorded authority of the tenant's Subscription
+                    // writers (#3021).
+                    super::subscription_authority::purge_tenant_in_txn(&tx, id)?;
                     // Per-user settings are keyed by user, not tenant, so they are not swept
                     // by the deletes above — but a client stores PHI-derived query strings in
                     // them, which belong to this tenant (issue #313). Same transaction: this
@@ -9167,6 +9177,12 @@ mod tests {
                (tenant_id, resource_type, resource_id, backend_id, operation,
                 first_failed_at, last_failed_at, last_error)
              VALUES (?1, 'Patient', 'p1', 'es', 'create', ?2, ?2, 'boom')",
+            params![tenant, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO subscription_authority (tenant_id, subscription_id, data, recorded_at)
+             VALUES (?1, 's1', '{}', ?2)",
             params![tenant, now],
         )
         .unwrap();

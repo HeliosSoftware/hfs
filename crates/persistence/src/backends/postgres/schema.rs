@@ -15,7 +15,7 @@ use crate::error::{BackendError, StorageResult};
 ///
 /// A build refuses to start on a database that records a newer version, and
 /// never lowers the recorded one (#2367).
-pub const SCHEMA_VERSION: i32 = 59;
+pub const SCHEMA_VERSION: i32 = 60;
 
 /// Advisory-lock key serializing schema migration across HFS instances sharing
 /// one database. Arbitrary but must stay stable across releases.
@@ -1230,9 +1230,10 @@ async fn migrate_schema(
             55 => migrate_v55_to_v56(client, fresh).await?,
             56 => migrate_v56_to_v57(client).await?,
             57 => migrate_v57_to_v58(client).await?,
-            // Not transactional: concurrent index build + swap; the common loop
-            // stamps the v59 marker only after the new index is verified valid.
             58 => migrate_v58_to_v59(client).await?,
+            // Not transactional: concurrent index build + swap; the common loop
+            // stamps the v60 marker only after the new index is verified valid.
+            59 => migrate_v59_to_v60(client).await?,
             _ => {
                 return Err(pg_error(format!("Unknown schema version: {}", version)));
             }
@@ -1412,6 +1413,17 @@ fn search_parameter_epoch_ddl() -> Vec<String> {
          ON CONFLICT (tenant_id) DO NOTHING"
     ));
     statements
+}
+
+/// v58 -> v59 (#3021): `subscription_authority`, the authority of each
+/// Subscription's last writer, kept outside the resource so no client write
+/// can change it.
+async fn migrate_v58_to_v59(client: &deadpool_postgres::Client) -> StorageResult<()> {
+    client
+        .batch_execute(super::subscription_authority::CREATE_TABLE_SQL)
+        .await
+        .map_err(|e| pg_error(format!("Migration v58->v59 failed: {e}")))?;
+    Ok(())
 }
 
 /// v53 -> v54: index `bulk_submissions(updated_at)` for the expired-submission
@@ -6003,16 +6015,16 @@ async fn migrate_v47_to_v48(client: &mut deadpool_postgres::Client) -> StorageRe
     Ok(())
 }
 
-/// The partial index v49 adds (and v59 widens) for live-resource counts:
+/// The partial index v49 adds (and v60 widens) for live-resource counts:
 /// cross-tenant [`PostgresBackend::COUNT_BY_TENANT_SQL`](super::PostgresBackend::COUNT_BY_TENANT_SQL)
 /// and per-type / per-version `_summary=count` queries.
 const LIVE_TENANT_COUNT_INDEX_NAME: &str = "idx_resources_live_tenant";
 
-/// Temporary index name used by [`migrate_v58_to_v59`] so the existing v49
-/// index stays online while the widened v59 index is built `CONCURRENTLY`.
-const LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME: &str = "idx_resources_live_tenant_v59";
+/// Temporary index name used by [`migrate_v59_to_v60`] so the existing v49
+/// index stays online while the widened v60 index is built `CONCURRENTLY`.
+const LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME: &str = "idx_resources_live_tenant_v60";
 
-/// Whether `index_name` exists in the current schema with exactly the v59
+/// Whether `index_name` exists in the current schema with exactly the v60
 /// shape: a valid, ready, live, non-unique btree on
 /// `resources (tenant_id, fhir_version, resource_type)` in each column's
 /// native collation, with no expression and the predicate `is_deleted = false`.
@@ -6020,7 +6032,7 @@ const LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME: &str = "idx_resources_live_tenant_v
 /// `Some(false)` means one exists on `resources` but is invalid or has another
 /// shape (such as v49's single-column `(tenant_id)` index or an interrupted
 /// concurrent build).
-async fn live_tenant_count_index_v59_state(
+async fn live_tenant_count_index_v60_state(
     client: &deadpool_postgres::Client,
     index_name: &str,
 ) -> StorageResult<Option<bool>> {
@@ -6057,11 +6069,11 @@ async fn live_tenant_count_index_v59_state(
 }
 
 /// Checks whether [`LIVE_TENANT_COUNT_INDEX_NAME`] exists with the current
-/// (v59) shape.
+/// (v60) shape.
 async fn live_tenant_count_index_state(
     client: &deadpool_postgres::Client,
 ) -> StorageResult<Option<bool>> {
-    live_tenant_count_index_v59_state(client, LIVE_TENANT_COUNT_INDEX_NAME).await
+    live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_NAME).await
 }
 
 /// Returns an error if a relation named `name` exists in the current schema
@@ -6096,11 +6108,11 @@ async fn reject_non_resources_index_collision(
 
 /// v48 -> v49: `idx_resources_live_tenant` for live-resource counts (#1911).
 ///
-/// Originally built as `(tenant_id) WHERE is_deleted = FALSE`; as of v59 this
+/// Originally built as `(tenant_id) WHERE is_deleted = FALSE`; as of v60 this
 /// step directly builds the widened `(tenant_id, fhir_version, resource_type)`
 /// shape so fresh databases and upgrades from <= v48 avoid building the narrow
-/// index only to immediately rebuild it in [`migrate_v58_to_v59`]. Databases
-/// already at v49..v58 are upgraded online by [`migrate_v58_to_v59`].
+/// index only to immediately rebuild it in [`migrate_v59_to_v60`]. Databases
+/// already at v49..v59 are upgraded online by [`migrate_v59_to_v60`].
 async fn migrate_v48_to_v49(client: &deadpool_postgres::Client) -> StorageResult<()> {
     let failed = |e: &dyn std::fmt::Display| pg_error(format!("Migration v48->v49 failed: {e}"));
     let must_drop = match live_tenant_count_index_state(client)
@@ -6183,7 +6195,7 @@ async fn migrate_v48_to_v49(client: &deadpool_postgres::Client) -> StorageResult
     }
 }
 
-/// v58 -> v59: widen `idx_resources_live_tenant` from `(tenant_id)` to
+/// v59 -> v60: widen `idx_resources_live_tenant` from `(tenant_id)` to
 /// `(tenant_id, fhir_version, resource_type) WHERE is_deleted = FALSE`.
 ///
 /// ## Motivation
@@ -6203,25 +6215,25 @@ async fn migrate_v48_to_v49(client: &deadpool_postgres::Client) -> StorageResult
 ///
 /// ## Online swap & recovery
 ///
-/// Builds `idx_resources_live_tenant_v59` `CONCURRENTLY` (`ShareUpdateExclusiveLock`,
+/// Builds `idx_resources_live_tenant_v60` `CONCURRENTLY` (`ShareUpdateExclusiveLock`,
 /// ~2.9 s on 2.88M rows) while the existing v49 index stays online, then drops
-/// the old index `CONCURRENTLY` (zero gap because `_v59` is already valid and
-/// serving queries) and renames `_v59` to `idx_resources_live_tenant`. Every
-/// interrupted state (invalid `_v59`, crash after build before drop, crash
+/// the old index `CONCURRENTLY` (zero gap because `_v60` is already valid and
+/// serving queries) and renames `_v60` to `idx_resources_live_tenant`. Every
+/// interrupted state (invalid `_v60`, crash after build before drop, crash
 /// between drop and rename) recovers cleanly on the next startup.
-async fn migrate_v58_to_v59(client: &mut deadpool_postgres::Client) -> StorageResult<()> {
-    let failed = |e: &dyn std::fmt::Display| pg_error(format!("Migration v58->v59 failed: {e}"));
-    reject_non_resources_index_collision(client, LIVE_TENANT_COUNT_INDEX_NAME, "v58->v59").await?;
-    reject_non_resources_index_collision(client, LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME, "v58->v59")
+async fn migrate_v59_to_v60(client: &mut deadpool_postgres::Client) -> StorageResult<()> {
+    let failed = |e: &dyn std::fmt::Display| pg_error(format!("Migration v59->v60 failed: {e}"));
+    reject_non_resources_index_collision(client, LIVE_TENANT_COUNT_INDEX_NAME, "v59->v60").await?;
+    reject_non_resources_index_collision(client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME, "v59->v60")
         .await?;
 
-    if live_tenant_count_index_v59_state(client, LIVE_TENANT_COUNT_INDEX_NAME)
+    if live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_NAME)
         .await
         .map_err(|e| failed(&e))?
         == Some(true)
     {
         // Clean up any leftover temp index from an external pre-build.
-        if live_tenant_count_index_v59_state(client, LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME)
+        if live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME)
             .await
             .map_err(|e| failed(&e))?
             .is_some()
@@ -6237,7 +6249,7 @@ async fn migrate_v58_to_v59(client: &mut deadpool_postgres::Client) -> StorageRe
                 .map_err(|e| failed(&format!("disable statement_timeout: {e}")))?;
             let drop_res = client
                 .batch_execute(&format!(
-                    "DROP INDEX CONCURRENTLY IF EXISTS {LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME}"
+                    "DROP INDEX CONCURRENTLY IF EXISTS {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}"
                 ))
                 .await;
             let restore = client
@@ -6266,7 +6278,7 @@ async fn migrate_v58_to_v59(client: &mut deadpool_postgres::Client) -> StorageRe
         .map_err(|e| failed(&format!("disable statement_timeout: {e}")))?;
 
     let swap = async {
-        match live_tenant_count_index_v59_state(client, LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME)
+        match live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME)
             .await?
         {
             Some(true) => {
@@ -6275,17 +6287,17 @@ async fn migrate_v58_to_v59(client: &mut deadpool_postgres::Client) -> StorageRe
             }
             Some(false) => {
                 tracing::warn!(
-                    "Rebuilding unusable {LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME} during v58->v59"
+                    "Rebuilding unusable {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME} during v59->v60"
                 );
                 client
                     .batch_execute(&format!(
-                        "DROP INDEX CONCURRENTLY IF EXISTS {LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME}"
+                        "DROP INDEX CONCURRENTLY IF EXISTS {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}"
                     ))
                     .await
                     .map_err(|e| failed(&e))?;
                 client
                     .batch_execute(&format!(
-                        "CREATE INDEX CONCURRENTLY {LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME}
+                        "CREATE INDEX CONCURRENTLY {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}
                          ON resources (tenant_id, fhir_version, resource_type)
                          WHERE is_deleted = FALSE"
                     ))
@@ -6295,7 +6307,7 @@ async fn migrate_v58_to_v59(client: &mut deadpool_postgres::Client) -> StorageRe
             None => {
                 client
                     .batch_execute(&format!(
-                        "CREATE INDEX CONCURRENTLY {LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME}
+                        "CREATE INDEX CONCURRENTLY {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}
                          ON resources (tenant_id, fhir_version, resource_type)
                          WHERE is_deleted = FALSE"
                     ))
@@ -6304,16 +6316,16 @@ async fn migrate_v58_to_v59(client: &mut deadpool_postgres::Client) -> StorageRe
             }
         }
 
-        if live_tenant_count_index_v59_state(client, LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME)
+        if live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME)
             .await?
             != Some(true)
         {
             return Err(failed(&format!(
-                "{LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME} is not a usable index after the build"
+                "{LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME} is not a usable index after the build"
             )));
         }
 
-        // Drop the old v49 index concurrently (zero query gap: `_v59` is
+        // Drop the old v49 index concurrently (zero query gap: `_v60` is
         // already valid and covering every live-tenant count query).
         client
             .batch_execute(&format!(
@@ -6322,14 +6334,14 @@ async fn migrate_v58_to_v59(client: &mut deadpool_postgres::Client) -> StorageRe
             .await
             .map_err(|e| failed(&e))?;
 
-        // Rename `_v59` into place under a short bounded lock_timeout retry.
+        // Rename `_v60` into place under a short bounded lock_timeout retry.
         const RENAME_ATTEMPTS: u32 = 60;
         for attempt in 1..=RENAME_ATTEMPTS {
             let rename_res: Result<(), tokio_postgres::Error> = async {
                 let tx = client.transaction().await?;
                 tx.batch_execute("SET LOCAL lock_timeout = '2s'").await?;
                 tx.batch_execute(&format!(
-                    "ALTER INDEX {LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME}
+                    "ALTER INDEX {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}
                      RENAME TO {LIVE_TENANT_COUNT_INDEX_NAME}"
                 ))
                 .await?;
@@ -6343,7 +6355,7 @@ async fn migrate_v58_to_v59(client: &mut deadpool_postgres::Client) -> StorageRe
                         && attempt < RENAME_ATTEMPTS =>
                 {
                     tracing::warn!(
-                        "Migration v58->v59: waiting to rename {LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME}, attempt {attempt}"
+                        "Migration v59->v60: waiting to rename {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}, attempt {attempt}"
                     );
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
@@ -6363,24 +6375,24 @@ async fn migrate_v58_to_v59(client: &mut deadpool_postgres::Client) -> StorageRe
 
     if let Err(error) = swap {
         if let Err(restore_error) = restore {
-            tracing::warn!(%restore_error, "Could not restore statement_timeout after v59 failure");
+            tracing::warn!(%restore_error, "Could not restore statement_timeout after v60 failure");
         }
         if matches!(
-            live_tenant_count_index_v59_state(client, LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME).await,
+            live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME).await,
             Ok(Some(false))
         ) && let Err(drop_error) = client
             .batch_execute(&format!(
-                "DROP INDEX CONCURRENTLY IF EXISTS {LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME}"
+                "DROP INDEX CONCURRENTLY IF EXISTS {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}"
             ))
             .await
         {
-            tracing::warn!(%drop_error, "Could not drop the invalid {LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME}");
+            tracing::warn!(%drop_error, "Could not drop the invalid {LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME}");
         }
         return Err(error);
     }
     restore.map_err(|e| failed(&format!("restore statement_timeout: {e}")))?;
 
-    match live_tenant_count_index_v59_state(client, LIVE_TENANT_COUNT_INDEX_NAME)
+    match live_tenant_count_index_v60_state(client, LIVE_TENANT_COUNT_INDEX_NAME)
         .await
         .map_err(|e| failed(&e))?
     {
@@ -9108,7 +9120,7 @@ mod postgres_integration_migrations {
             .await
             .expect("migrate v57 to v58");
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 59);
+        assert_eq!(SCHEMA_VERSION, 60);
 
         async fn epochs(client: &deadpool_postgres::Client) -> Vec<(String, i64)> {
             client
@@ -9192,7 +9204,7 @@ mod postgres_integration_migrations {
             .await
             .expect("migrate v54 to v55");
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 59);
+        assert_eq!(SCHEMA_VERSION, 60);
         for (i, vector) in vectors.iter().enumerate() {
             let got: Option<String> = client
                 .query_one(
@@ -9359,7 +9371,7 @@ mod postgres_integration_migrations {
             .await
             .expect("migrate v55 to v56");
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 59);
+        assert_eq!(SCHEMA_VERSION, 60);
 
         async fn assert_state(client: &deadpool_postgres::Client) {
             {
@@ -11265,14 +11277,14 @@ mod postgres_integration_migrations {
             "CREATE INDEX injection did not outlast the session timeout: {elapsed:?}"
         );
         assert_eq!(get_schema_version(&client).await.unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 59);
+        assert_eq!(SCHEMA_VERSION, 60);
         assert_eq!(
             live_tenant_count_index_state(&client).await.unwrap(),
             Some(true)
         );
         let definition = index_definition(&client, LIVE_TENANT_COUNT_INDEX_NAME)
             .await
-            .expect("v49/v59 index must exist");
+            .expect("v49/v60 index must exist");
         assert!(
             definition.contains("USING btree (tenant_id, fhir_version, resource_type)")
                 && definition.contains("WHERE (is_deleted = false)"),
@@ -11441,16 +11453,16 @@ mod postgres_integration_migrations {
         assert_eq!(statement_timeout(&client).await, "900ms");
     }
 
-    /// v58 -> v59 widens an existing v49 `(tenant_id)` index online via a
-    /// concurrent `_v59` temp build + swap, survives a short `statement_timeout`,
+    /// v59 -> v60 widens an existing v49 `(tenant_id)` index online via a
+    /// concurrent `_v60` temp build + swap, survives a short `statement_timeout`,
     /// restores the session timeout, is idempotent on replay, and recovers from
-    /// both an invalid `_v59` leftover and a crash between `DROP` and `RENAME`.
+    /// both an invalid `_v60` leftover and a crash between `DROP` and `RENAME`.
     #[tokio::test]
-    async fn postgres_integration_v58_to_v59_widens_live_tenant_index_and_recovers() {
+    async fn postgres_integration_v59_to_v60_widens_live_tenant_index_and_recovers() {
         let _guard = POSTGRES_TEST_LOCK.lock().await;
         let backend = create_database(
             shared_pg().await,
-            &format!("hfs_v59_test_{}", uuid::Uuid::new_v4().simple()),
+            &format!("hfs_v60_test_{}", uuid::Uuid::new_v4().simple()),
         )
         .await;
         let mut client = backend.get_client().await.unwrap();
@@ -11459,7 +11471,7 @@ mod postgres_integration_migrations {
             .expect("initialize current schema fixture");
         seed_live_and_deleted_resources(&client).await;
 
-        // Rewind the fixture to v58 with the legacy 1-column v49 index.
+        // Rewind the fixture to v59 with the legacy 1-column v49 index.
         client
             .batch_execute(
                 "DROP INDEX idx_resources_live_tenant;
@@ -11468,9 +11480,9 @@ mod postgres_integration_migrations {
             )
             .await
             .expect("stage legacy v49 live-tenant index");
-        force_schema_version(&client, 58)
+        force_schema_version(&client, 59)
             .await
-            .expect("mark fixture as v58");
+            .expect("mark fixture as v59");
         assert_eq!(
             live_tenant_count_index_state(&client).await.unwrap(),
             Some(false)
@@ -11480,31 +11492,31 @@ mod postgres_integration_migrations {
         client
             .batch_execute(
                 "SET statement_timeout = '900ms';
-                 CREATE FUNCTION delay_v59_create_index() RETURNS event_trigger
+                 CREATE FUNCTION delay_v60_create_index() RETURNS event_trigger
                  LANGUAGE plpgsql AS $$
                  BEGIN
                      PERFORM pg_sleep(1.2);
                  END
                  $$;
-                 CREATE EVENT TRIGGER delay_v59_create_index
+                 CREATE EVENT TRIGGER delay_v60_create_index
                  ON ddl_command_start WHEN TAG IN ('CREATE INDEX')
-                 EXECUTE FUNCTION delay_v59_create_index();",
+                 EXECUTE FUNCTION delay_v60_create_index();",
             )
             .await
-            .expect("install delayed v59 CREATE INDEX injection");
+            .expect("install delayed v60 CREATE INDEX injection");
 
         let started = tokio::time::Instant::now();
         initialize_schema(&mut client)
             .await
-            .expect("migrate v58 to v59");
+            .expect("migrate v59 to v60");
         let elapsed = started.elapsed();
         client
             .batch_execute(
-                "DROP EVENT TRIGGER delay_v59_create_index;
-                 DROP FUNCTION delay_v59_create_index();",
+                "DROP EVENT TRIGGER delay_v60_create_index;
+                 DROP FUNCTION delay_v60_create_index();",
             )
             .await
-            .expect("remove delayed v59 CREATE INDEX injection");
+            .expect("remove delayed v60 CREATE INDEX injection");
         assert!(
             elapsed >= Duration::from_millis(1_100),
             "CREATE INDEX injection did not outlast the session timeout: {elapsed:?}"
@@ -11515,7 +11527,7 @@ mod postgres_integration_migrations {
             Some(true)
         );
         assert_eq!(
-            live_tenant_count_index_v59_state(&client, LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME)
+            live_tenant_count_index_v60_state(&client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME)
                 .await
                 .unwrap(),
             None,
@@ -11523,39 +11535,39 @@ mod postgres_integration_migrations {
         );
         assert_eq!(statement_timeout(&client).await, "900ms");
 
-        // Idempotent replay from v58 keeps the exact same valid OID.
+        // Idempotent replay from v59 keeps the exact same valid OID.
         let oid = index_oid(&client, LIVE_TENANT_COUNT_INDEX_NAME).await;
-        force_schema_version(&client, 58).await.unwrap();
+        force_schema_version(&client, 59).await.unwrap();
         initialize_schema(&mut client)
             .await
-            .expect("replay v58 to v59 over valid v59 index");
+            .expect("replay v59 to v60 over valid v60 index");
         assert_eq!(index_oid(&client, LIVE_TENANT_COUNT_INDEX_NAME).await, oid);
         assert_eq!(statement_timeout(&client).await, "900ms");
 
-        // Recovery 1: invalid leftover `_v59` alongside legacy 1-column index.
+        // Recovery 1: invalid leftover `_v60` alongside legacy 1-column index.
         client
             .batch_execute(
                 "DROP INDEX idx_resources_live_tenant;
                  CREATE INDEX idx_resources_live_tenant ON resources (tenant_id)
                      WHERE is_deleted = FALSE;
-                 CREATE INDEX idx_resources_live_tenant_v59
+                 CREATE INDEX idx_resources_live_tenant_v60
                      ON resources (tenant_id, fhir_version, resource_type)
                      WHERE is_deleted = FALSE;
                  UPDATE pg_index SET indisvalid = FALSE
-                     WHERE indexrelid = 'idx_resources_live_tenant_v59'::regclass;",
+                     WHERE indexrelid = 'idx_resources_live_tenant_v60'::regclass;",
             )
             .await
-            .expect("stage invalid v59 temp index");
-        force_schema_version(&client, 58).await.unwrap();
+            .expect("stage invalid v60 temp index");
+        force_schema_version(&client, 59).await.unwrap();
         initialize_schema(&mut client)
             .await
-            .expect("recover from invalid v59 temp index");
+            .expect("recover from invalid v60 temp index");
         assert_eq!(
             live_tenant_count_index_state(&client).await.unwrap(),
             Some(true)
         );
         assert_eq!(
-            live_tenant_count_index_v59_state(&client, LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME)
+            live_tenant_count_index_v60_state(&client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME)
                 .await
                 .unwrap(),
             None
@@ -11564,12 +11576,12 @@ mod postgres_integration_migrations {
         // Recovery 2: crash between DROP old and RENAME temp reuses the temp OID.
         client
             .batch_execute(
-                "ALTER INDEX idx_resources_live_tenant RENAME TO idx_resources_live_tenant_v59;",
+                "ALTER INDEX idx_resources_live_tenant RENAME TO idx_resources_live_tenant_v60;",
             )
             .await
             .expect("stage post-drop pre-rename state");
-        let temp_oid = index_oid(&client, LIVE_TENANT_COUNT_INDEX_V59_TEMP_NAME).await;
-        force_schema_version(&client, 58).await.unwrap();
+        let temp_oid = index_oid(&client, LIVE_TENANT_COUNT_INDEX_V60_TEMP_NAME).await;
+        force_schema_version(&client, 59).await.unwrap();
         initialize_schema(&mut client)
             .await
             .expect("finish rename without rebuilding");

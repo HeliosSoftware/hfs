@@ -66,6 +66,9 @@ mod postgres_tls;
 #[path = "common/sof_terminology_suite.rs"]
 mod sof_terminology_suite;
 
+#[path = "common/subscription_authority_suite.rs"]
+mod subscription_authority_suite;
+
 /// The backend-agnostic full-text purge-completeness scenarios (issue #386),
 /// shared verbatim with the SQLite suite that owns the file.
 ///
@@ -5836,6 +5839,8 @@ mod postgres_integration {
          VALUES ($1, 'http://example.org/vs', 'valueset', 1, NOW())",
         "INSERT INTO sof_terminology_refs (tenant_id, library_id, canonical) \
          VALUES ($1, 'lib', 'http://example.org/vs')",
+        "INSERT INTO subscription_authority (tenant_id, subscription_id, data, recorded_at) \
+         VALUES ($1, 'seed-sub', '{}'::jsonb, NOW())",
         "INSERT INTO bulk_submissions (tenant_id, submitter, submission_id, created_at, updated_at) \
          VALUES ($1, 'sub', 'sid', NOW(), NOW())",
         "INSERT INTO bulk_manifests (tenant_id, submitter, submission_id, manifest_id, added_at) \
@@ -37904,6 +37909,13 @@ mod postgres_integration {
             }) as futures::future::BoxFuture<'static, usize>
         };
         super::sof_terminology_suite::run_all(&backend, &base, Some(&residue)).await;
+    }
+
+    /// #3021: the Subscription writer-authority store contract.
+    #[tokio::test]
+    async fn postgres_integration_subscription_authority_store_suite() {
+        let backend = create_backend().await;
+        super::subscription_authority_suite::run_all(&backend, &unique_base("sub_auth")).await;
     }
 
     /// #2185: a Library write with no terminology to record or release must

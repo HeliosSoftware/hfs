@@ -1395,7 +1395,7 @@ mod reindex_groups_tests {
             "count_by_tenant must read idx_resources_live_tenant\n{text}"
         );
 
-        // v59: versioned per-type `_summary=count` also resolves via an
+        // v60: versioned per-type `_summary=count` also resolves via an
         // Index Only Scan of `idx_resources_live_tenant` instead of scanning
         // the `resources` heap.
         let tx = client.transaction().await.expect("begin versioned count");
@@ -1427,7 +1427,7 @@ mod reindex_groups_tests {
         let tx = client.transaction().await.expect("begin generic read");
         tx.batch_execute(
             "SET LOCAL plan_cache_mode = force_generic_plan;
-             PREPARE hfs_v59_point_read(text, text, text) AS
+             PREPARE hfs_v60_point_read(text, text, text) AS
                  SELECT version_id, data, last_updated, fhir_version
                  FROM resources
                  WHERE tenant_id = $1 AND resource_type = $2
@@ -1438,7 +1438,7 @@ mod reindex_groups_tests {
         let point_plan: Vec<String> = tx
             .query(
                 &format!(
-                    "EXPLAIN (COSTS OFF) EXECUTE hfs_v59_point_read('{prefix}-0', 'Patient', '0')"
+                    "EXPLAIN (COSTS OFF) EXECUTE hfs_v60_point_read('{prefix}-0', 'Patient', '0')"
                 ),
                 &[],
             )
@@ -1447,7 +1447,7 @@ mod reindex_groups_tests {
             .iter()
             .map(|row| row.get(0))
             .collect();
-        tx.batch_execute("DEALLOCATE hfs_v59_point_read")
+        tx.batch_execute("DEALLOCATE hfs_v60_point_read")
             .await
             .expect("deallocate");
         tx.rollback().await.expect("rollback");
@@ -1695,6 +1695,13 @@ impl ResourceStorage for PostgresBackend {
     fn sof_terminology_store(
         &self,
     ) -> Option<std::sync::Arc<dyn crate::core::sof_terminology::SofTerminologyStore>> {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+
+    fn subscription_authority_store(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::core::subscription_authority::SubscriptionAuthorityStore>>
+    {
         Some(std::sync::Arc::new(self.clone()))
     }
 
@@ -2606,6 +2613,8 @@ impl ResourceStorage for PostgresBackend {
         }
         // SQL query terminology relations are tenant-keyed rows (#2185).
         super::sof_terminology::purge_tenant_in_txn(&tx, id).await?;
+        // The recorded authority of the tenant's Subscription writers (#3021).
+        super::subscription_authority::purge_tenant_in_txn(&tx, id).await?;
         let settings = PostgresBackend::purge_tenant_settings_in_txn(&tx, id).await?;
         tx.commit().await.or_query_error("purge commit")?;
         client.mark_settled();

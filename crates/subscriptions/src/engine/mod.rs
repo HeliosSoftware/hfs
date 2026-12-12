@@ -5,6 +5,7 @@
 //! after resource writes, with synchronous lifecycle changes and bounded DATA
 //! ingress feeding independent subscription queues.
 
+mod authority;
 mod dispatch;
 pub mod retry;
 pub use dispatch::DispatchSnapshot;
@@ -14,7 +15,7 @@ use std::sync::{Arc, RwLock};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use helios_persistence::core::ResourceStorage;
+use helios_persistence::core::{ResourceStorage, SubscriptionAuthorityStore};
 use helios_persistence::error::StorageError;
 use helios_persistence::tenant::{TenantContext, TenantId, TenantPermissions};
 use tokio::sync::Semaphore;
@@ -73,6 +74,9 @@ struct EngineCore {
     /// a subscriber outage) cannot drain the primary backend's connection pool
     /// and take reads down with it.
     status_write_slots: Arc<Semaphore>,
+    /// Where the authority of each Subscription's last writer is recorded
+    /// (#3021). `None` leaves every Subscription unrecorded.
+    authority_store: RwLock<Option<Arc<dyn SubscriptionAuthorityStore>>>,
     /// Rolling per-subscription delivery counters (#586) — the operator page's
     /// last-24-hours figures. In-memory, like the rest of the engine's state.
     delivery_stats: Arc<crate::delivery_stats::DeliveryStats>,
@@ -214,6 +218,7 @@ impl SubscriptionEngine {
             public_base_url_for_tenant,
             status_store: RwLock::new(None),
             status_write_slots,
+            authority_store: RwLock::new(None),
             delivery_stats: Arc::new(crate::delivery_stats::DeliveryStats::new()),
         });
         Self { core, scheduler }
@@ -243,6 +248,25 @@ impl SubscriptionEngine {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(storage);
         self
+    }
+
+    /// Attaches the store that records the authority of each Subscription's
+    /// last writer (#3021). The server writes a record on every authenticated
+    /// Subscription write; the engine reads it before each handshake and
+    /// notification when [`SubscriptionConfig::max_authority_age`] is set,
+    /// and removes it when the Subscription is deleted or purged.
+    pub fn with_authority_store(self, store: Arc<dyn SubscriptionAuthorityStore>) -> Self {
+        *self
+            .core
+            .authority_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(store);
+        self
+    }
+
+    /// The store attached with [`Self::with_authority_store`], if any.
+    pub fn authority_store(&self) -> Option<Arc<dyn SubscriptionAuthorityStore>> {
+        self.core.authority_store()
     }
 
     /// Whether server-driven status transitions are written back to storage.
@@ -433,6 +457,7 @@ impl SubscriptionEngine {
             event_type: ResourceEventType::Delete,
             resource: None,
             previous_resource: None,
+            timestamp: chrono::Utc::now(),
         };
         let _ = self.handle_control(view);
         // After the deregistration, so a delivery that was still in flight
@@ -463,6 +488,7 @@ impl SubscriptionEngine {
             },
             resource: notice.resource.as_ref(),
             previous_resource: notice.previous.as_ref(),
+            timestamp: write.at,
         };
         if let Some(activation) = self.handle_control(view) {
             if let Some(snapshot) = activation {
@@ -540,6 +566,7 @@ struct EventView<'a> {
     event_type: ResourceEventType,
     resource: Option<&'a serde_json::Value>,
     previous_resource: Option<&'a serde_json::Value>,
+    timestamp: chrono::DateTime<chrono::Utc>,
 }
 impl<'a> From<&'a ResourceEvent> for EventView<'a> {
     fn from(event: &'a ResourceEvent) -> Self {
@@ -552,6 +579,7 @@ impl<'a> From<&'a ResourceEvent> for EventView<'a> {
             event_type: event.event_type,
             resource: event.resource.as_ref(),
             previous_resource: event.previous_resource.as_ref(),
+            timestamp: event.timestamp,
         }
     }
 }
@@ -630,6 +658,7 @@ impl EngineCore {
                 let removed = self.manager.deregister(&tenant_id, subscription_id);
                 self.ws_manager
                     .remove_all_clients(&tenant_id, subscription_id);
+                self.forget_authority(&tenant_id, subscription_id, event.timestamp);
                 info!(
                     tenant_id,
                     subscription_id, removed, "Subscription deregistered"
@@ -1023,6 +1052,10 @@ impl EngineCore {
         let sub_id = &subscription.id;
         let handshake_max_attempts = self.config.handshake_max_attempts.max(1);
 
+        if !self.authority_admits(snapshot, scheduler).await {
+            return;
+        }
+
         // Build handshake notification.
         let public_base_url = (self.public_base_url_for_tenant)(&subscription.tenant_id);
         let handshake_bundle = match notification::build_handshake(subscription, &public_base_url) {
@@ -1234,6 +1267,10 @@ impl EngineCore {
         let subscription = &snapshot.subscription;
         let tenant_id = &subscription.tenant_id;
         let sub_id = &subscription.id;
+
+        if !self.authority_admits(snapshot, scheduler).await {
+            return;
+        }
 
         let dispatcher: &dyn ChannelDispatcher = match subscription.channel.channel_type {
             ChannelType::RestHook => self.rest_hook_channel.as_ref(),
