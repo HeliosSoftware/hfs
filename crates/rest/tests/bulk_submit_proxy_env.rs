@@ -94,7 +94,14 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
     assert!(error.contains("the reason is in the server log"), "{error}");
     // The submitter wrote a literal address, so that refusal says why.
     let error = fetcher
-        .fetch_manifest(&tenant, "http://127.0.0.1:1/manifest.json", &[], &[], None)
+        .fetch_manifest(
+            &tenant,
+            None,
+            "http://127.0.0.1:1/manifest.json",
+            &[],
+            &[],
+            None,
+        )
         .await
         .expect_err("a literal loopback address is refused")
         .to_string();
@@ -142,6 +149,7 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
         let manifest = fetcher
             .fetch_manifest(
                 &tenant,
+                None,
                 &format!("http://{host}:1/manifest.json?sig=secret123"),
                 &unreachable,
                 &[],
@@ -153,6 +161,7 @@ async fn a_proxied_fetch_refuses_a_name_that_resolves_inward_and_reaches_a_proxy
         let file = match fetcher
             .open_file_stream(
                 &tenant,
+                None,
                 &format!("http://{host}:1/file.ndjson?sig=secret123"),
                 &unreachable,
                 false,

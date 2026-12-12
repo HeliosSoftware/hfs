@@ -499,6 +499,7 @@ async fn a_destination_only_origin_is_refused_as_the_metadata_origin_before_disc
     let err = provider(&[&entry], &[&auth, &files])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{files}/bulk/manifest.json"),
@@ -525,7 +526,7 @@ async fn a_destination_only_origin_is_refused_as_the_token_endpoint() {
     let destination = format!("{files}/bulk/Patient.ndjson");
 
     let err = provider(&[&entry], &[&auth, &files])
-        .token(&tenant(), &discovery, "system/*.rs", &destination)
+        .token(&tenant(), None, &discovery, "system/*.rs", &destination)
         .await
         .unwrap_err();
     assert_eq!(
@@ -543,7 +544,7 @@ async fn a_destination_only_origin_is_refused_as_the_token_endpoint() {
 
     // Listed bare as well, the same origin is a provider.
     let token = provider(&[&entry, &files], &[&auth, &files])
-        .token(&tenant(), &discovery, "system/*.rs", &destination)
+        .token(&tenant(), None, &discovery, "system/*.rs", &destination)
         .await;
     assert_eq!(token.as_deref(), Ok("tok"));
     assert_eq!(files_token_hits.load(Ordering::SeqCst), 1);
@@ -573,6 +574,7 @@ async fn a_metadata_redirect_to_a_destination_only_origin_is_not_followed() {
     let err = provider(&[&entry], &[&auth, &files])
         .token(
             &tenant(),
+            None,
             &discovery,
             "system/*.rs",
             &format!("{files}/bulk/manifest.json"),
