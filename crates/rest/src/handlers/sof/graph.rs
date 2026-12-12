@@ -1082,6 +1082,11 @@ pub(crate) async fn execute_plan_counting(
                                         secs: limits.timeout_secs,
                                     }
                                 }
+                                Some(SourceFailure::InvalidView(message)) => {
+                                    SqlQueryError::MalformedLibrary(format!(
+                                        "dependency view '{view_label}': {message}"
+                                    ))
+                                }
                                 None => SqlQueryError::SourceStream(text),
                             },
                             other => other,
@@ -1549,12 +1554,14 @@ async fn run_select_with_timeout(
 }
 
 /// How a dependency's row stream failed, when the kind matters to the answer:
-/// the store was unavailable (503, #2048) or it stopped the view's statement
-/// at its time limit (504, #2577). Any other row error is a server fault.
+/// the store was unavailable (503, #2048), it stopped the view's statement
+/// at its time limit (504, #2577), or the runner refused the view while
+/// evaluating it (422, #3776). Any other row error is a server fault.
 #[derive(Debug, Clone)]
 enum SourceFailure {
     Unavailable(String),
     Timeout(String),
+    InvalidView(String),
 }
 
 /// Where materializing a leaf dependency failed: starting its view
@@ -1589,6 +1596,9 @@ fn adapt_row_stream(
                 }
                 SofError::Timeout(message) => {
                     let _ = failure.set(SourceFailure::Timeout(message.clone()));
+                }
+                SofError::InvalidViewDefinition(message) => {
+                    let _ = failure.set(SourceFailure::InvalidView(message.clone()));
                 }
                 _ => {}
             }
@@ -2653,6 +2663,9 @@ mod tests {
         TimeoutAtStart,
         /// One good row, then a `Timeout` row error.
         TimeoutMidStream,
+        /// One good row, then an `InvalidViewDefinition` row error (the
+        /// in-process engine refusing the view on a resource).
+        InvalidViewMidStream,
     }
 
     /// A `SofRunner` whose store fails the way `failure` says.
@@ -2663,6 +2676,7 @@ mod tests {
     const UNAVAILABLE_TEXT: &str = "failed to read object body after 3 attempts: connection reset";
     const TIMEOUT_TEXT: &str =
         "row error: ERROR (SQLSTATE 57014): canceling statement due to statement timeout";
+    const ROW_BUDGET_TEXT: &str = "one resource expands to more than 1000000 row combinations";
 
     #[async_trait]
     impl SofRunner for FailingStoreRunner {
@@ -2693,6 +2707,10 @@ mod tests {
                 StoreFailure::TimeoutMidStream => vec![
                     Ok(json!({"id": "p0"})),
                     Err(SofError::Timeout(TIMEOUT_TEXT.to_string())),
+                ],
+                StoreFailure::InvalidViewMidStream => vec![
+                    Ok(json!({"id": "p0"})),
+                    Err(SofError::InvalidViewDefinition(ROW_BUDGET_TEXT.to_string())),
                 ],
             };
             Ok(Box::pin(futures::stream::iter(rows)))
@@ -2782,6 +2800,22 @@ mod tests {
             assert_eq!(code, "timeout");
             assert!(message.contains("5-second"), "names the budget: {message}");
         }
+    }
+
+    /// #3776: a view the runner refuses while evaluating it (a resource past
+    /// its row combination budget) is the caller's to fix: the run answers
+    /// 422 with the runner's message, not 500.
+    #[tokio::test]
+    async fn a_view_refused_while_it_is_evaluated_is_a_422() {
+        let err = run_plan_over_failing_store(StoreFailure::InvalidViewMidStream).await;
+        let SqlQueryError::MalformedLibrary(ref message) = err else {
+            panic!("expected MalformedLibrary, got {err:?}");
+        };
+        assert!(message.contains(ROW_BUDGET_TEXT), "{message}");
+        assert_eq!(
+            sqlquery_err_to_rest(err).client_response().0,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 
     /// A `SofRunner` that records the statement budget it was given and
