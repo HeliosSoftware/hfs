@@ -1863,6 +1863,11 @@ jobs:
   # and Linux ARM64 are cross-compiled on Linux agents, macOS builds on the
   # Mac. The jobs below publish what it uploads (`hfs-<target>`,
   # `pysof-<target>`, `test_report`).
+  #
+  # Every self-hosted job from here to the deploys asks for the `release`
+  # label (#2743): agents registered for release jobs only, which must never
+  # run pull-request jobs. These jobs are tag-only, so a pull-request run of
+  # this file never requests that label.
   build:
     name: Build Release
     needs:
@@ -1879,7 +1884,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, release]
     needs: [build]
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
@@ -1945,7 +1950,7 @@ jobs:
 
   release:
     name: Create GitHub Release
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, release]
     needs: [build]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
@@ -2048,7 +2053,7 @@ jobs:
   # ── Docker Images ──────────────────────────────────────────────
   docker-build:
     name: Build Docker ${{ matrix.image }} (${{ matrix.arch }})
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, release]
     needs: [build]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
@@ -2154,7 +2159,7 @@ jobs:
 
   docker-manifests:
     name: Push Docker manifest (${{ matrix.image }})
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, release]
     needs: [docker-build]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:

@@ -100,4 +100,6 @@ After the tag is pushed, GitHub Actions will automatically:
 - Build pysof wheels for multiple platforms (Linux, Windows, macOS)
 - Publish pysof to PyPI (if `PYPI_API_TOKEN` secret is configured)
 
+The self-hosted build and publish jobs run only on runners with the `release` label (`[self-hosted, Linux, release]` and `[self-hosted, macOS, release]`), which must be online and must not serve pull-request jobs; see "Release runners" in [`docker-and-release`](.claude/skills/docker-and-release/SKILL.md). Without them the release jobs stay queued.
+
 
