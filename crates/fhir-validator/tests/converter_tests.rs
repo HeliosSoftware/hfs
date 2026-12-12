@@ -245,6 +245,83 @@ fn carries_informational_mirrors_and_short_labels() {
     assert_eq!(note["mustSupport"], Value::Null);
 }
 
+#[test]
+fn carries_max_length_and_value_bounds() {
+    let sd = json!({
+        "resourceType": "StructureDefinition",
+        "url": "http://example.org/StructureDefinition/Bounded",
+        "name": "Bounded",
+        "kind": "resource",
+        "derivation": "specialization",
+        "type": "Bounded",
+        "snapshot": { "element": [
+            { "path": "Bounded", "min": 0, "max": "*" },
+            {
+                "path": "Bounded.code",
+                "min": 0, "max": "1",
+                "type": [{ "code": "string" }],
+                "maxLength": 8
+            },
+            {
+                "path": "Bounded.onset",
+                "min": 0, "max": "1",
+                "type": [{ "code": "date" }],
+                "minValueDate": "2020-01-01",
+                "maxValueDate": "2020-12-31"
+            },
+            {
+                "path": "Bounded.value[x]",
+                "min": 0, "max": "1",
+                "type": [{ "code": "integer" }, { "code": "Quantity" }]
+            },
+            {
+                "path": "Bounded.value[x]",
+                "id": "Bounded.value[x]:valueInteger",
+                "sliceName": "valueInteger",
+                "min": 0, "max": "1",
+                "type": [{ "code": "integer" }],
+                "minValueInteger": 1
+            }
+        ]}
+    });
+    let conversion = convert(&sd).expect("conversion");
+    let value = serde_json::to_value(&conversion.schema).unwrap();
+    let elements = &value["elements"];
+
+    assert_eq!(elements["code"]["maxLength"], json!(8));
+    assert_eq!(elements["onset"]["minValue"], json!("2020-01-01"));
+    assert_eq!(elements["onset"]["maxValue"], json!("2020-12-31"));
+    assert_eq!(elements["valueInteger"]["minValue"], json!(1));
+    assert_eq!(elements["valueInteger"]["maxValue"], Value::Null);
+    assert_eq!(elements["valueQuantity"]["minValue"], Value::Null);
+}
+
+#[test]
+fn ignores_a_malformed_max_length() {
+    for malformed in [json!("8"), json!(-1), json!(1.5)] {
+        let sd = json!({
+            "resourceType": "StructureDefinition",
+            "url": "http://example.org/StructureDefinition/Bounded",
+            "name": "Bounded",
+            "kind": "resource",
+            "derivation": "specialization",
+            "type": "Bounded",
+            "snapshot": { "element": [
+                { "path": "Bounded", "min": 0, "max": "*" },
+                {
+                    "path": "Bounded.code",
+                    "min": 0, "max": "1",
+                    "type": [{ "code": "string" }],
+                    "maxLength": malformed
+                }
+            ]}
+        });
+        let conversion = convert(&sd).expect("a malformed maxLength does not fail the conversion");
+        let value = serde_json::to_value(&conversion.schema).unwrap();
+        assert_eq!(value["elements"]["code"]["maxLength"], Value::Null);
+    }
+}
+
 // ── issue #424: Element.id-derived ids are `string`, not `id` ──────────────
 //
 // The FHIRPath `System.String` code carries a `structuredefinition-fhir-type`

@@ -101,6 +101,9 @@ fn declared_fields(ctx: Ctx) -> BTreeSet<String> {
             choice_of: Some(String::new()),
             fixed: Some(Value::Null),
             pattern: Some(Value::Null),
+            max_length: Some(0),
+            min_value: Some(Value::Null),
+            max_value: Some(Value::Null),
             binding: Some(Binding {
                 value_set: String::new(),
                 strength: None,
@@ -166,7 +169,13 @@ fn expected_absent(ctx: Ctx) -> BTreeSet<String> {
         // treats "not an array" as "must be singular" (`engine/walk.rs`) —
         // stricter than the format's tri-state, so nothing is lost on packs we
         // generate ourselves.
-        Ctx::Schema => &["scalar"],
+        //
+        // `maxLength`, `minValue` and `maxValue` appear in the core spec only
+        // on primitive `.value` elements (the `integer` / `integer64` ranges,
+        // the 1 MiB `string` length), which the primitive converter does not
+        // carry. The engine's primitive checks enforce the integer ranges; the
+        // string length is not enforced. Profiles set them.
+        Ctx::Schema => &["scalar", "maxLength", "minValue", "maxValue"],
         // Unexercised rather than unimplemented: the core spec bundles contain
         // no re-slicing, so an IG corpus would be needed to cover these.
         // (`order` used to live here — the converter now emits it under

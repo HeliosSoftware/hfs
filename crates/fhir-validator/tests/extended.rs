@@ -3,8 +3,9 @@
 //!
 //! These fixtures pin behavior the upstream conformance suite leaves
 //! unspecified: `excluded`, numeric array cardinality messages, fixed/pattern
-//! messages, slicing rules (closed/openAtEnd/ordered/@default, prohibited
-//! `max: 0` slices), primitive-extension sidecars (`_field`),
+//! messages, `maxLength` / `minValue` / `maxValue`, slicing rules
+//! (closed/openAtEnd/ordered/@default, prohibited `max: 0` slices),
+//! primitive-extension sidecars (`_field`),
 //! `elementReference` recursion, required-satisfied-by-choice-branch, and
 //! slice matchers (`type` / `profile` / `binding` / `exists` / `extension`,
 //! reslicing).
@@ -49,6 +50,11 @@ fn extended_slice_matchers() {
 #[test]
 fn extended_exists_extension_matchers() {
     run_extended("exists_extension_matchers.json");
+}
+
+#[test]
+fn extended_value_keywords() {
+    run_extended("value_keywords.json");
 }
 
 #[test]

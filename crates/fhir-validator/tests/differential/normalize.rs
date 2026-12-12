@@ -48,7 +48,7 @@ pub enum StructuralClass {
     Presence,
     /// Unknown element, wrong JSON container type, unresolvable schema.
     Structure,
-    /// fixed/pattern/primitive/choice value constraints.
+    /// fixed/pattern/primitive/bounds/choice value constraints.
     Value,
     /// Slice matching/order (closed/openAtEnd/ordered).
     Slicing,
@@ -77,9 +77,8 @@ pub fn class_of_ours(kind: &str) -> StructuralClass {
         }
         "required" | "excluded" => StructuralClass::Presence,
         "unknown-element" | "type" | "unknown-schema" => StructuralClass::Structure,
-        "fixed-value" | "pattern-value" | "primitive-value" | "choice" | "choice-excluded" => {
-            StructuralClass::Value
-        }
+        "fixed-value" | "pattern-value" | "primitive-value" | "max-length" | "min-value"
+        | "max-value" | "choice" | "choice-excluded" => StructuralClass::Value,
         "slice-unmatched" | "slice-order" => StructuralClass::Slicing,
         // Deferred effects — never produced by `validate_sync`, but classed
         // out-of-scope defensively so a future wiring change cannot silently
@@ -244,6 +243,9 @@ mod tests {
         assert_eq!(class_of_ours("min"), StructuralClass::Cardinality);
         assert_eq!(class_of_ours("unknown-element"), StructuralClass::Structure);
         assert_eq!(class_of_ours("primitive-value"), StructuralClass::Value);
+        assert_eq!(class_of_ours("max-length"), StructuralClass::Value);
+        assert_eq!(class_of_ours("min-value"), StructuralClass::Value);
+        assert_eq!(class_of_ours("max-value"), StructuralClass::Value);
         assert_eq!(class_of_ours("slice-order"), StructuralClass::Slicing);
         // Deferred effects are out of scope even though validate_sync never emits them.
         assert_eq!(

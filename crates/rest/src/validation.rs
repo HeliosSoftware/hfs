@@ -1080,9 +1080,12 @@ impl TerminologyProvider for RemoteTerminologyProvider {
 pub fn to_outcome_issue(error: &ValidationError) -> Issue {
     let code = match error.kind {
         ErrorKind::Required => IssueType::Required,
-        ErrorKind::FixedValue | ErrorKind::PatternValue | ErrorKind::PrimitiveValue => {
-            IssueType::Value
-        }
+        ErrorKind::FixedValue
+        | ErrorKind::PatternValue
+        | ErrorKind::PrimitiveValue
+        | ErrorKind::MaxLength
+        | ErrorKind::MinValue
+        | ErrorKind::MaxValue => IssueType::Value,
         ErrorKind::FhirpathConstraint => IssueType::Invariant,
         // A known extension outside its declared context (#615): invalid
         // content by placement, not a structural malformation.
@@ -1516,6 +1519,72 @@ mod slice_binding_tests {
         assert_eq!(slice_issues("laboratory").await, vec![]);
         let short = slice_issues("not-in-the-value-set").await;
         assert_eq!(short.len(), 1, "{short:?}");
+    }
+}
+
+#[cfg(test)]
+mod value_bound_tests {
+    use super::*;
+    use helios_fhir_validator::ErrorKind;
+
+    const PROFILE: &str = "http://example.org/StructureDefinition/bounded-patient";
+
+    /// A Patient profile that bounds a name's length, the birth date and the
+    /// number of births.
+    fn bounded_patient_profile() -> Value {
+        json!({
+            "resourceType": "StructureDefinition",
+            "id": "bounded-patient",
+            "url": PROFILE,
+            "name": "BoundedPatient",
+            "status": "active",
+            "kind": "resource",
+            "abstract": false,
+            "type": "Patient",
+            "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Patient",
+            "derivation": "constraint",
+            "differential": { "element": [
+                { "id": "Patient", "path": "Patient" },
+                { "id": "Patient.name.family", "path": "Patient.name.family", "maxLength": 5 },
+                { "id": "Patient.birthDate", "path": "Patient.birthDate",
+                  "minValueDate": "1900-01-01" },
+                { "id": "Patient.multipleBirth[x]", "path": "Patient.multipleBirth[x]",
+                  "type": [{ "code": "integer" }], "maxValueInteger": 9 }
+            ] }
+        })
+    }
+
+    /// Each bound a stored profile sets is reported as a `value` issue.
+    #[tokio::test]
+    async fn a_stored_profile_reports_its_bounds_as_value_issues() {
+        let service = ValidationService::new();
+        service.upsert_stored_profile("t", FhirVersion::R4, &bounded_patient_profile());
+        let patient = json!({
+            "resourceType": "Patient",
+            "name": [{ "family": "Abcdef" }],
+            "birthDate": "1899-12-31",
+            "multipleBirthInteger": 10
+        });
+        let issues = service
+            .validate_resource(
+                FhirVersion::R4,
+                &patient,
+                vec![PROFILE.to_string()],
+                Some("t"),
+            )
+            .await;
+
+        for kind in [
+            ErrorKind::MaxLength,
+            ErrorKind::MinValue,
+            ErrorKind::MaxValue,
+        ] {
+            let issue = issues
+                .iter()
+                .find(|issue| issue.kind == kind)
+                .unwrap_or_else(|| panic!("no {kind:?} issue in {issues:?}"));
+            assert_eq!(to_outcome_issue(issue).code, IssueType::Value, "{kind:?}");
+        }
     }
 }
 
