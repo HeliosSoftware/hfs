@@ -42,6 +42,7 @@ use super::bundle_lock_plan::{BundleLockMode, MAX_BUNDLE_LOCK_KEYS, plan_bundle_
 use super::cached::{execute_cached, query_cached, query_opt_cached};
 use super::cleanup::{GuardedClient, ReindexAdmission};
 use super::lock_protocol::{acquire_exclusive_write_gate, acquire_shared_write_locks};
+use super::schema::SEARCH_PARAMETER_EPOCH_TABLE;
 use super::search::writer::{IndexRow, PostgresSearchIndexWriter};
 use super::search_impl::invalid_cursor;
 
@@ -371,6 +372,142 @@ mod reindex_groups_tests {
             .query_one("SELECT 1", &[])
             .await
             .expect("replacement usable");
+    }
+
+    /// The single-key lock path sends the shared gate and the resource key
+    /// back to back (`pipelined_gate_and_key`). When the gate statement fails
+    /// (here a `lock_timeout` behind a held exclusive gate), the error
+    /// reported is the gate's, and the key statement, already on the wire,
+    /// takes nothing.
+    ///
+    /// The "takes nothing" half is checked while the writer is still blocked
+    /// on the gate, not after the failure: once the gate statement errors,
+    /// PostgreSQL aborts the transaction and releases its transaction-level
+    /// advisory locks, so a check made afterwards would pass even if the key
+    /// had been taken first. While the gate request waits, the writer must
+    /// hold no granted advisory lock and the key must be free.
+    #[tokio::test]
+    async fn pipelined_gate_failure_reports_the_gate_and_takes_no_key() {
+        use crate::backends::postgres::lock_protocol::{TENANT_GATE_NAMESPACE, gate_key};
+        use crate::error::{BackendError, StorageError};
+
+        let tenant = "pipelined-gate-fail";
+        let backend = backend(1).await;
+        let observer = self::backend(2).await;
+
+        // Another session holds the tenant's exclusive gate.
+        let mut holder = observer.get_client().await.expect("holder connection");
+        let holder_tx = holder.transaction().await.expect("holder begin");
+        holder_tx
+            .query_one(
+                "SELECT pg_advisory_xact_lock($1, $2)",
+                &[&TENANT_GATE_NAMESPACE, &gate_key(tenant).unwrap()],
+            )
+            .await
+            .expect("holder takes the exclusive gate");
+
+        // The writer blocks on the gate with a long lock_timeout, so the
+        // checks below run while it is still waiting.
+        let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+        let writer = backend.clone();
+        let task = tokio::spawn(async move {
+            let mut client = writer.guarded_client().await.expect("writer connection");
+            let transaction = client.transaction().await.expect("writer begin");
+            transaction
+                .batch_execute("SET LOCAL lock_timeout = '5s'")
+                .await
+                .expect("writer lock_timeout");
+            let pid: i32 = transaction
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .expect("writer pid")
+                .get(0);
+            pid_tx.send(pid).expect("test awaits pid");
+            acquire_shared_write_locks(&transaction, tenant, &[("Patient", "gated")]).await
+        });
+        let pid = timeout(Duration::from_secs(10), pid_rx)
+            .await
+            .expect("writer started")
+            .expect("writer pid");
+
+        let mut checker = observer.get_client().await.expect("checker connection");
+        timeout(Duration::from_secs(4), async {
+            loop {
+                let waiting: bool = checker
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks
+                          WHERE pid = $1 AND locktype = 'advisory'
+                            AND mode = 'ShareLock' AND NOT granted)",
+                        &[&pid],
+                    )
+                    .await
+                    .expect("inspect writer wait")
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("writer waits on the shared gate");
+
+        // Still blocked on the gate: the key statement, already on the wire,
+        // has not run, so the writer holds no advisory lock and the key is
+        // free for another session.
+        let held: i64 = checker
+            .query_one(
+                "SELECT count(*) FROM pg_locks
+                  WHERE pid = $1 AND locktype = 'advisory' AND granted",
+                &[&pid],
+            )
+            .await
+            .expect("inspect writer locks")
+            .get(0);
+        assert_eq!(held, 0, "the gate-blocked writer holds no advisory lock");
+        let check_tx = checker.transaction().await.expect("checker begin");
+        let key_free: bool = check_tx
+            .query_one(
+                "SELECT pg_try_advisory_xact_lock($1, $2)",
+                &[
+                    &RESOURCE_LOCK_NAMESPACE,
+                    &resource_key(tenant, "Patient", "gated").unwrap(),
+                ],
+            )
+            .await
+            .expect("try the resource key")
+            .get(0);
+        assert!(key_free, "the key statement must not have taken the key");
+        check_tx.rollback().await.expect("checker releases the key");
+        assert!(
+            !task.is_finished(),
+            "the writer must still be blocked on the gate during the checks"
+        );
+
+        // Keep the gate held until the writer's lock_timeout fires.
+        let err = timeout(Duration::from_secs(15), task)
+            .await
+            .expect("writer lock_timeout fired")
+            .expect("writer task")
+            .expect_err("the gate is held, so the gate statement times out");
+        holder_tx.rollback().await.expect("holder rollback");
+        match &err {
+            StorageError::Backend(BackendError::Internal { message, .. }) => {
+                assert!(
+                    message.starts_with("failed to acquire shared write gate lock"),
+                    "the gate's error is the one reported, got {message:?}"
+                );
+                assert!(
+                    message.contains("55P03"),
+                    "the gate's lock_timeout SQLSTATE, got {message:?}"
+                );
+            }
+            other => panic!("expected the gate's Internal lock error, got {other:?}"),
+        }
+
+        timeout(Duration::from_secs(10), backend.wait_postgres_cleanup())
+            .await
+            .expect("failed writer cleaned up");
     }
 
     #[tokio::test]
@@ -1258,7 +1395,7 @@ mod reindex_groups_tests {
             "count_by_tenant must read idx_resources_live_tenant\n{text}"
         );
 
-        // v58: versioned per-type `_summary=count` also resolves via an
+        // v59: versioned per-type `_summary=count` also resolves via an
         // Index Only Scan of `idx_resources_live_tenant` instead of scanning
         // the `resources` heap.
         let tx = client.transaction().await.expect("begin versioned count");
@@ -1290,7 +1427,7 @@ mod reindex_groups_tests {
         let tx = client.transaction().await.expect("begin generic read");
         tx.batch_execute(
             "SET LOCAL plan_cache_mode = force_generic_plan;
-             PREPARE hfs_v58_point_read(text, text, text) AS
+             PREPARE hfs_v59_point_read(text, text, text) AS
                  SELECT version_id, data, last_updated, fhir_version
                  FROM resources
                  WHERE tenant_id = $1 AND resource_type = $2
@@ -1301,7 +1438,7 @@ mod reindex_groups_tests {
         let point_plan: Vec<String> = tx
             .query(
                 &format!(
-                    "EXPLAIN (COSTS OFF) EXECUTE hfs_v58_point_read('{prefix}-0', 'Patient', '0')"
+                    "EXPLAIN (COSTS OFF) EXECUTE hfs_v59_point_read('{prefix}-0', 'Patient', '0')"
                 ),
                 &[],
             )
@@ -1310,7 +1447,7 @@ mod reindex_groups_tests {
             .iter()
             .map(|row| row.get(0))
             .collect();
-        tx.batch_execute("DEALLOCATE hfs_v58_point_read")
+        tx.batch_execute("DEALLOCATE hfs_v59_point_read")
             .await
             .expect("deallocate");
         tx.rollback().await.expect("rollback");
@@ -1369,6 +1506,10 @@ ON CONFLICT (tenant_id, resource_type, resource_id) DO UPDATE \
 SET narrative_tsvector = EXCLUDED.narrative_tsvector, content_tsvector = EXCLUDED.content_tsvector \
 WHERE resource_fts.content_tsvector IS DISTINCT FROM EXCLUDED.content_tsvector \
    OR resource_fts.narrative_tsvector IS DISTINCT FROM EXCLUDED.narrative_tsvector";
+
+/// Removes a resource's FTS row when it has no searchable text.
+const FTS_DELETE_SQL: &str =
+    "DELETE FROM resource_fts WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3";
 
 /// The page writer's version of [`FTS_UPSERT_SQL`]: the same row for up to
 /// [`FTS_BATCH_SIZE`] resources per statement.
@@ -2412,12 +2553,18 @@ impl ResourceStorage for PostgresBackend {
         // These deletes are the only thing that removes the dependent rows:
         // `search_index` has no foreign key to `resources` (schema v24) and
         // nothing cascades. Same order as purge/purge_all.
+        let epoch_delete =
+            format!("DELETE FROM {SEARCH_PARAMETER_EPOCH_TABLE} WHERE tenant_id = $1");
         for sql in [
             "DELETE FROM search_index WHERE tenant_id = $1",
             "DELETE FROM search_index_dirty WHERE tenant_id = $1",
             "DELETE FROM resource_fts WHERE tenant_id = $1",
             "DELETE FROM resource_history WHERE tenant_id = $1",
             "DELETE FROM resources WHERE tenant_id = $1",
+            // After `resources`, whose SearchParameter deletes bump it. A
+            // cached overlay fingerprint includes the row's `xmin`, so a row
+            // re-created later at a lower epoch still reads as a change.
+            epoch_delete.as_str(),
         ] {
             tx.execute(sql, &[&id])
                 .await
@@ -3263,6 +3410,32 @@ impl PostgresBackend {
     }
 
     /// A failed `to_tsvector` statement aborts its savepoint, not the mutation.
+    ///
+    /// `SAVEPOINT`, the FTS statement and `RELEASE SAVEPOINT` are sent back to
+    /// back and answered together, so the success path costs one round trip
+    /// instead of three. The FTS statement is prepared (through the
+    /// connection's statement cache) *before* anything is sent, so each of the
+    /// three requests is fully written to the connection's request queue on its
+    /// future's first poll; `join3` polls them in argument order, tokio-postgres
+    /// writes requests in queue order and PostgreSQL runs one connection's
+    /// messages strictly in order. The server therefore sees exactly the
+    /// sequence the awaited version sent.
+    ///
+    /// On failure the end state is the old one too. If the FTS statement fails,
+    /// the transaction is aborted and the pipelined `RELEASE` fails with
+    /// `25P02` without touching the savepoint stack, which is the state the old
+    /// code left before it decided what to do: a `program_limit_exceeded`
+    /// still rolls back to `guarded_fts`, retries truncated and releases; any
+    /// other error is still returned with the transaction aborted.
+    ///
+    /// Precondition: `client` must be inside an open transaction. Every
+    /// caller runs it in the mutation's transaction. There a `SAVEPOINT`
+    /// fails only when the transaction is already aborted, which makes the
+    /// other two fail with `25P02` as well, and it is reported as before.
+    /// Outside a transaction the guard does not hold: `SAVEPOINT` fails with
+    /// `25P01` (`no_active_sql_transaction`), but the pipelined FTS statement
+    /// has already been sent and runs, and autocommits, as its own implicit
+    /// transaction before the error is seen.
     pub(super) async fn index_fts_content_guarded<C>(
         &self,
         client: &C,
@@ -3277,34 +3450,67 @@ impl PostgresBackend {
         if !self.fts_table_exists(client).await? {
             return Ok(());
         }
-        client
-            .batch_execute("SAVEPOINT guarded_fts")
-            .await
-            .map_err(|e| internal_error(format!("Failed to create FTS savepoint: {e}")))?;
-        let result = self
-            .index_fts_content_page(client, tenant_id, resource_type, resource_id, resource)
-            .await;
-        let result = match result {
-            Ok(()) => Ok(()),
-            Err(PageFtsError::ProgramLimitExceeded { content, .. }) => {
-                client
-                    .batch_execute("ROLLBACK TO SAVEPOINT guarded_fts")
-                    .await
-                    .map_err(|e| {
-                        internal_error(format!("Failed to rollback FTS savepoint: {e}"))
-                    })?;
-                Self::retry_truncated_fts(client, tenant_id, resource_type, resource_id, &content)
-                    .await
-            }
-            Err(PageFtsError::Other(error)) => Err(error),
+        let content = extract_searchable_content(resource);
+        let sql = if content.is_empty() {
+            FTS_DELETE_SQL
+        } else {
+            FTS_UPSERT_SQL
         };
-        if result.is_ok() {
-            client
-                .batch_execute("RELEASE SAVEPOINT guarded_fts")
-                .await
-                .map_err(|e| internal_error(format!("Failed to release FTS savepoint: {e}")))?;
+        let statement = client
+            .prepare_cached(sql)
+            .await
+            .map_err(|e| Self::fatal_fts_error(e, &content))?;
+        let upsert_params: [&(dyn tokio_postgres::types::ToSql + Sync); 5] = [
+            &resource_id,
+            &resource_type,
+            &tenant_id,
+            &content.narrative,
+            &content.full_content,
+        ];
+        let delete_params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
+            [&tenant_id, &resource_type, &resource_id];
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = if content.is_empty() {
+            &delete_params
+        } else {
+            &upsert_params
+        };
+        let (savepoint, fts, release) = futures::future::join3(
+            client.batch_execute("SAVEPOINT guarded_fts"),
+            client.execute(&statement, params),
+            client.batch_execute("RELEASE SAVEPOINT guarded_fts"),
+        )
+        .await;
+        savepoint.map_err(|e| internal_error(format!("Failed to create FTS savepoint: {e}")))?;
+        match fts {
+            Ok(_) => {
+                release.map_err(|e| internal_error(format!("Failed to release FTS savepoint: {e}")))
+            }
+            Err(error) => match Self::page_fts_error(error, content) {
+                PageFtsError::ProgramLimitExceeded { content, .. } => {
+                    client
+                        .batch_execute("ROLLBACK TO SAVEPOINT guarded_fts")
+                        .await
+                        .map_err(|e| {
+                            internal_error(format!("Failed to rollback FTS savepoint: {e}"))
+                        })?;
+                    Self::retry_truncated_fts(
+                        client,
+                        tenant_id,
+                        resource_type,
+                        resource_id,
+                        &content,
+                    )
+                    .await?;
+                    client
+                        .batch_execute("RELEASE SAVEPOINT guarded_fts")
+                        .await
+                        .map_err(|e| {
+                            internal_error(format!("Failed to release FTS savepoint: {e}"))
+                        })
+                }
+                PageFtsError::Other(error) => Err(error),
+            },
         }
-        result
     }
 
     /// Whether `resource_fts` exists, asked of the catalog at most once.
@@ -3416,7 +3622,7 @@ impl PostgresBackend {
         if content.is_empty() {
             execute_cached(
                 client,
-                "DELETE FROM resource_fts WHERE tenant_id = $1 AND resource_type = $2 AND resource_id = $3",
+                FTS_DELETE_SQL,
                 &[&tenant_id, &resource_type, &resource_id],
             )
             .await?;
@@ -3493,21 +3699,27 @@ impl PostgresBackend {
             .await
         {
             Ok(()) => Ok(()),
-            Err(error)
-                if error.code()
-                    == Some(&tokio_postgres::error::SqlState::PROGRAM_LIMIT_EXCEEDED) =>
-            {
-                Err(PageFtsError::ProgramLimitExceeded { error, content })
-            }
-            Err(error) if content.is_empty() => {
-                let message = format!("Failed to delete empty FTS index: {error}");
-                Err(PageFtsError::Other(internal_postgres_error(message, error)))
-            }
-            Err(error) => {
-                let message = format!("Failed to insert FTS content: {error}");
-                Err(PageFtsError::Other(internal_postgres_error(message, error)))
-            }
+            Err(error) => Err(Self::page_fts_error(error, content)),
         }
+    }
+
+    /// Classifies a failed FTS statement for `content`: the 1 MB `tsvector`
+    /// cap is retryable truncated, anything else is fatal.
+    fn page_fts_error(error: tokio_postgres::Error, content: SearchableContent) -> PageFtsError {
+        if error.code() == Some(&tokio_postgres::error::SqlState::PROGRAM_LIMIT_EXCEEDED) {
+            return PageFtsError::ProgramLimitExceeded { error, content };
+        }
+        PageFtsError::Other(Self::fatal_fts_error(error, &content))
+    }
+
+    /// A failed FTS statement for `content` as a storage error.
+    fn fatal_fts_error(error: tokio_postgres::Error, content: &SearchableContent) -> StorageError {
+        let message = if content.is_empty() {
+            format!("Failed to delete empty FTS index: {error}")
+        } else {
+            format!("Failed to insert FTS content: {error}")
+        };
+        internal_postgres_error(message, error)
     }
 
     /// Writes one FTS group. Its arrays are dropped before the caller replays

@@ -126,6 +126,18 @@ in-process engine refuse the same views with the same `InvalidViewDefinition`
 message (`422`). Raising the limit means changing that one constant; the
 largest view in the repository's fixtures (`ConditionFlat`) crosses four.
 
+That count does not see the data. At run time `RunLimits`
+(`crates/sof/src/run_limits.rs`) bounds it: every combination the `expand_*`
+functions build is charged with `run_limits::charge_row_combination`, counted
+per resource (`resource_scope` in `generate_row_combinations`), and a resource
+past `MAX_ROW_COMBINATIONS_PER_RESOURCE` (1,000,000) fails the run with
+`InvalidViewDefinition` (#3776). The same call checks for cancellation. Only
+runs with `RunLimits` installed are affected: `run_blocking` (inline runs,
+`sof-server`) and `InProcessSofRunner` in `helios-persistence` (stored data on
+S3), which cancels its limits when the caller drops the row stream. A new
+caller that awaits the engine from a server must install `RunLimits` and
+cancel them when its request ends; `sof-cli` and `pysof` install none.
+
 The ViewDefinition editor's own `POST /ui/sql/view-definitions/lint` and
 `POST /ui/sql/view-definitions/complete` endpoints (`helios-ui`, see
 `/work-with-ui`) build directly on this module — `/lint` translates `code` +

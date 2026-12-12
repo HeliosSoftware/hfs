@@ -37,7 +37,8 @@ pub mod topics;
 // Re-export key types for convenience.
 pub use channels::messaging::MessagingChannel;
 pub use channels::ws_manager::{WebSocketManager, WsBindRefused, WsClientReceiver};
-pub use channels::ws_token::WsBindingTokenManager;
+pub use channels::ws_token::{WsBinding, WsBindingTokenManager};
+pub use channels::ws_unbound::{UnboundWsRefusal, UnboundWsSlot};
 pub use config::{MessagingSettings, SubscriptionConfig};
 pub use delivery_stats::{DeliveryStats, DeliveryWindow};
 pub use engine::{DispatchSnapshot, SubscriptionEngine};

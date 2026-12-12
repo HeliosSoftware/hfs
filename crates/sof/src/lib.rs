@@ -221,7 +221,10 @@ pub use remote_resolver::{
     AllowedBaseUrl, DenyReason, FetchDecision, RemoteResolveConfig, is_blocked_address,
     is_disallowed_ip, parse_allowed_base_urls,
 };
-pub use run_limits::{MAX_REPEAT_NODES_PER_RUN, RunLimits, run_blocking, with_run_limits};
+pub use run_limits::{
+    MAX_REPEAT_NODES_PER_RUN, MAX_ROW_COMBINATIONS_PER_RESOURCE, RunLimits, run_blocking,
+    with_run_limits,
+};
 pub use sqlquery::{
     BINDABLE_PARAMETER_TYPES, BoundParam, ColumnFhirType, DependsOnView, InMemorySqlEngine,
     LibraryParameter, NativeDialect, Placeholder, QueryResult, ScanError, ScanResult,
@@ -3456,14 +3459,18 @@ where
     collect_all_columns(selects, all_columns)?;
 
     // Second pass: generate all row combinations
-    let mut row_combinations = vec![RowCombination {
-        values: vec![None; all_columns.len()],
-    }];
+    let columns: &[String] = all_columns;
+    let row_combinations = run_limits::resource_scope(|| {
+        let mut row_combinations = vec![RowCombination {
+            values: vec![None; columns.len()],
+        }];
 
-    for select in selects {
-        row_combinations =
-            expand_select_combinations(context, select, &row_combinations, all_columns, variables)?;
-    }
+        for select in selects {
+            row_combinations =
+                expand_select_combinations(context, select, &row_combinations, columns, variables)?;
+        }
+        Ok::<_, SofError>(row_combinations)
+    })?;
 
     // Convert to ProcessedRow format
     Ok(row_combinations
@@ -3557,7 +3564,7 @@ where
     let mut new_combinations = Vec::new();
 
     for existing_combo in existing_combinations {
-        run_limits::check_cancelled()?;
+        run_limits::charge_row_combination()?;
         let mut new_combo = existing_combo.clone();
 
         // Add values from this select's columns
@@ -3685,7 +3692,7 @@ where
             let item_vars = vars_with_row_index(variables, 0);
             let mut new_combinations = Vec::new();
             for existing_combo in existing_combinations {
-                run_limits::check_cancelled()?;
+                run_limits::charge_row_combination()?;
                 let mut new_combo = existing_combo.clone();
 
                 if let Some(columns) = select.column() {
@@ -3734,7 +3741,7 @@ where
         let item_vars = vars_with_row_index(variables, idx);
 
         for existing_combo in existing_combinations {
-            run_limits::check_cancelled()?;
+            run_limits::charge_row_combination()?;
             let mut new_combo = existing_combo.clone();
 
             // Evaluate columns in the context of the iteration item
@@ -3788,7 +3795,7 @@ where
             // For each iteration item, we need to start with the combinations that have
             // the correct column values for this forEach scope
             for existing_combo in existing_combinations {
-                run_limits::check_cancelled()?;
+                run_limits::charge_row_combination()?;
                 // Find the combination that corresponds to this iteration item
                 // by looking at the values we set for columns in this forEach scope
                 let mut base_combo = existing_combo.clone();
@@ -3858,7 +3865,7 @@ where
 
             // For each iteration item, process all unionAll selects
             for existing_combo in existing_combinations {
-                run_limits::check_cancelled()?;
+                run_limits::charge_row_combination()?;
                 let mut base_combo = existing_combo.clone();
 
                 // Update the base combination with column values for this iteration item
@@ -4231,7 +4238,7 @@ where
     // Process each existing combination, emitting one row per traversed node (cross product).
     for existing_combo in existing_combinations {
         for (idx, node) in nodes.iter().enumerate() {
-            run_limits::check_cancelled()?;
+            run_limits::charge_row_combination()?;
             // Each traversed node gets its own `%rowIndex` (its position in the flattened list).
             let item_vars = vars_with_row_index(variables, idx);
             let node_context = create_iteration_context(node, &item_vars, context);

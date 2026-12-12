@@ -17,6 +17,11 @@
 //! `JoinHandle` is watched by [`watch_row_producer`](crate::core::sof_runner::watch_row_producer)
 //! so a panic reaches the consumer as an `Err` item instead of a silent end
 //! of stream.
+//!
+//! The engine runs under [`helios_sof::RunLimits`] (#3776). Dropping the row
+//! stream cancels them, so a run whose request timed out or whose client went
+//! away stops inside the chunk it is evaluating, not only between chunks. The
+//! limits also bound the row combinations one resource may expand to.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,8 +33,8 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use helios_fhir::FhirVersion;
 use helios_sof::{
-    CompartmentFilter, PreparedViewDefinition, ResourceChunk, RunLimits, compartment_reference_ids,
-    parse_view_definition_for_version, with_run_limits,
+    CompartmentFilter, MAX_ROW_COMBINATIONS_PER_RESOURCE, PreparedViewDefinition, ResourceChunk,
+    RunLimits, compartment_reference_ids, parse_view_definition_for_version, with_run_limits,
 };
 use serde_json::{Map, Value};
 use tokio::sync::Notify;
@@ -240,6 +245,8 @@ pub struct InProcessSofRunner {
     resolver: Option<Arc<dyn StorageReferenceResolver>>,
     /// Optional per-run time budget installed by [`SofRunner::with_statement_timeout`].
     statement_timeout: Option<Duration>,
+    /// Row combinations the engine may build for one resource (#3776).
+    max_row_combinations: usize,
 }
 
 impl InProcessSofRunner {
@@ -258,7 +265,14 @@ impl InProcessSofRunner {
             runner_name,
             resolver: None,
             statement_timeout: None,
+            max_row_combinations: MAX_ROW_COMBINATIONS_PER_RESOURCE,
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_row_combinations(mut self, max_row_combinations: usize) -> Self {
+        self.max_row_combinations = max_row_combinations;
+        self
     }
 
     /// Enables storage-backed `resolve()`: relative `Type/id` references in the
@@ -576,6 +590,7 @@ impl SofRunner for InProcessSofRunner {
             runner_name: self.runner_name,
             resolver: self.resolver.clone(),
             statement_timeout: self.statement_timeout,
+            max_row_combinations: self.max_row_combinations,
         }))
     }
 
@@ -586,6 +601,7 @@ impl SofRunner for InProcessSofRunner {
             runner_name: self.runner_name,
             resolver: self.resolver.clone(),
             statement_timeout: Some(budget),
+            max_row_combinations: self.max_row_combinations,
         }))
     }
 
@@ -771,12 +787,17 @@ impl SofRunner for InProcessSofRunner {
 
         // Keep aggregate repeat-node accounting uncapped for in-process runs
         // (both full and sliced) so large corpora never regress against the
-        // pre-peek runner; RunLimits is installed solely for cancellation and
-        // deadline enforcement.
-        let limits = Arc::new(match deadline {
-            Some(d) => RunLimits::with_max_repeat_nodes_and_deadline(usize::MAX, d),
-            None => RunLimits::with_max_repeat_nodes(usize::MAX),
-        });
+        // pre-peek runner: the run reads a whole stored type, so the `repeat`
+        // node budget of one request does not apply. RunLimits is installed
+        // for cancellation, deadline enforcement and the per-resource row
+        // budget (#3776).
+        let limits = Arc::new(
+            match deadline {
+                Some(d) => RunLimits::with_max_repeat_nodes_and_deadline(usize::MAX, d),
+                None => RunLimits::with_max_repeat_nodes(usize::MAX),
+            }
+            .with_max_row_combinations(self.max_row_combinations),
+        );
         let cancel_notify = Arc::new(Notify::new());
         let timer = deadline.map(|d| {
             let timer_limits = Arc::clone(&limits);
@@ -813,6 +834,26 @@ impl SofRunner for InProcessSofRunner {
 
         let scan_limits = Arc::clone(&limits);
         let scan_notify = Arc::clone(&cancel_notify);
+
+        // Cancels the engine when the caller drops the row stream (#3776). The
+        // task ends with the engine (`engine_done` is dropped), so its sender
+        // clone does not keep the stream open. The guard on the returned
+        // stream cancels in the same way and also stops the deadline timer.
+        let (engine_done, engine_ended) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn({
+            let limits = Arc::clone(&limits);
+            let notify = Arc::clone(&cancel_notify);
+            let stream_tx = row_tx.clone();
+            async move {
+                let stream_dropped = std::pin::pin!(stream_tx.closed());
+                if let futures::future::Either::Left(_) =
+                    futures::future::select(stream_dropped, engine_ended).await
+                {
+                    limits.cancel();
+                    notify.notify_waiters();
+                }
+            }
+        });
 
         // Async scan task: drive the cursor, apply the `since` filter per resource,
         // accumulate batches of CHUNK_SIZE, pre-resolve external refs per batch,
@@ -948,6 +989,7 @@ impl SofRunner for InProcessSofRunner {
         // Blocking engine task: apply the compartment filter (CPU-bound FHIRPath
         // evaluation) and drive PreparedViewDefinition::process_chunk_with_external.
         let producer = tokio::task::spawn_blocking(move || {
+            let _engine_done = engine_done;
             with_run_limits(Arc::clone(&engine_limits), move || {
                 let columns = prepared.columns().to_vec();
                 let mut emitted = 0usize;
@@ -1270,6 +1312,167 @@ mod tests {
 
     fn tenant() -> TenantContext {
         TenantContext::new(TenantId::new("t1"), TenantPermissions::full_access())
+    }
+
+    /// A Questionnaire with `items` top-level items.
+    fn wide_questionnaire(id: usize, items: usize) -> Value {
+        let mut questionnaire = json!({
+            "resourceType": "Questionnaire",
+            "id": format!("q{id}"),
+            "status": "active"
+        });
+        if items > 0 {
+            questionnaire["item"] = (0..items)
+                .map(|i| json!({"linkId": format!("i{i}"), "type": "display"}))
+                .collect();
+        }
+        questionnaire
+    }
+
+    /// `siblings` sibling `forEach` selects over a Questionnaire's items,
+    /// followed by `last` when given.
+    fn sibling_view(siblings: usize, last: Option<Value>) -> Value {
+        let mut selects: Vec<Value> = (0..siblings)
+            .map(|i| {
+                json!({
+                    "forEach": "item",
+                    "column": [{"name": format!("c{i}"), "path": "linkId"}]
+                })
+            })
+            .collect();
+        selects.extend(last);
+        json!({
+            "resourceType": "ViewDefinition",
+            "resource": "Questionnaire",
+            "status": "active",
+            "select": selects
+        })
+    }
+
+    /// #3776: sibling iterations over large arrays end the run as an invalid
+    /// ViewDefinition once one resource passes its row combination budget,
+    /// instead of expanding it to 30^5 rows.
+    #[tokio::test]
+    async fn a_resource_past_its_row_budget_fails_the_run() {
+        let runner = InProcessSofRunner::new(
+            StaticScan::of(vec![wide_questionnaire(0, 30)]),
+            FhirVersion::R4,
+            "test",
+        )
+        .with_max_row_combinations(5_000);
+        let mut stream = runner
+            .run_view(&tenant(), sibling_view(5, None), ViewFilters::default())
+            .await
+            .expect("run_view");
+        let mut rows = 0;
+        let mut error = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(_) => rows += 1,
+                Err(e) => error = Some(e),
+            }
+        }
+        assert_eq!(rows, 0);
+        assert!(
+            matches!(
+                error,
+                Some(SofError::InvalidViewDefinition(ref m))
+                    if m.contains("more than 5000 row combinations")
+            ),
+            "got {error:?}"
+        );
+
+        // The same resource under a budget it fits still yields its rows.
+        let rows = collect_view_rows(&runner, sibling_view(2, None), ViewFilters::default()).await;
+        assert_eq!(rows.len(), 900);
+    }
+
+    /// Reports the drop of the stream it travels in.
+    struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// A scan of Questionnaires whose stream carries a [`DropSignal`].
+    struct SignalScan {
+        resources: Vec<Value>,
+        signal: Mutex<Option<DropSignal>>,
+    }
+
+    #[async_trait]
+    impl ResourceScan for SignalScan {
+        async fn scan_resources(
+            &self,
+            _tenant: &TenantContext,
+            _resource_type: &str,
+        ) -> Result<ResourceStream, SofError> {
+            let signal = self.signal.lock().unwrap().take();
+            let items = self.resources.clone();
+            Ok(Box::pin(futures::StreamExt::map(
+                futures::stream::iter(items),
+                move |item| {
+                    let _travels_with_the_stream = &signal;
+                    Ok::<Value, SofError>(item)
+                },
+            )))
+        }
+
+        async fn read_resources(
+            &self,
+            _tenant: &TenantContext,
+            _resource_type: &str,
+            _ids: &[String],
+        ) -> Result<Vec<Value>, SofError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// #3776: dropping the row stream (a request that timed out, a client
+    /// that went away) stops the engine inside the chunk it is evaluating.
+    ///
+    /// The first chunk holds resources that each stay under the row budget
+    /// but together take long to expand. The scan has more chunks than the
+    /// resource channel holds, so its task stays parked on the channel, with
+    /// the scan stream, until the engine ends and drops the receiver.
+    #[tokio::test]
+    async fn dropping_the_row_stream_stops_the_engine_inside_a_chunk() {
+        const HEAVY: usize = 48;
+        let mut resources: Vec<Value> = (0..HEAVY).map(|id| wide_questionnaire(id, 900)).collect();
+        resources.extend(
+            (HEAVY..(RESOURCE_CHANNEL_BUFFER + 4) * CHUNK_SIZE).map(|id| wide_questionnaire(id, 0)),
+        );
+        let (engine_gone, engine_ended) = tokio::sync::oneshot::channel::<()>();
+        let scan = Arc::new(SignalScan {
+            resources,
+            signal: Mutex::new(Some(DropSignal(Some(engine_gone)))),
+        });
+        let runner = InProcessSofRunner::new(scan, FhirVersion::R4, "test");
+
+        // Each heavy resource builds 900 + 810,000 combinations and the last
+        // select drops them all, so the run holds no rows.
+        let view = sibling_view(
+            2,
+            Some(json!({
+                "forEach": "item.where(linkId = 'none')",
+                "column": [{"name": "none", "path": "linkId"}]
+            })),
+        );
+        let stream = runner
+            .run_view(&tenant(), view, ViewFilters::default())
+            .await
+            .expect("run_view");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(stream);
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), engine_ended)
+            .await
+            .expect("the engine should stop soon after its row stream is dropped")
+            .expect("the scan stream was dropped");
     }
 
     /// The PR #410 example views (and the in-DB runners' corner cases) give
