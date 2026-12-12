@@ -36,6 +36,12 @@
 //! followed hop by hop, and only to a URL that passes the same checks as the
 //! `oauthMetadataUrl` itself, the tenant mapping included.
 //!
+//! The file fetcher's clients do follow redirects. The tenant mapping and the
+//! client list are checked for the URL a token is requested for, not for a
+//! redirect of that request, so the clients that send the token follow no
+//! hop the token would travel on: one within the host and port it redirects
+//! from (#3733).
+//!
 //! **Response size:** a metadata document or a token response larger than
 //! 1 MiB is not read past that size, and no token is obtained.
 
@@ -159,6 +165,11 @@ const DESTINATION_ONLY: &str = "is at an origin HFS_BULK_SUBMIT_TRUSTED_PROVIDER
 
 /// Redirect hops followed, as reqwest's default policy allows.
 const MAX_REDIRECTS: usize = 10;
+
+/// Why a redirect of a request that carries the access token was not
+/// followed, in the transport error of that request.
+const TOKEN_REDIRECT: &str = "redirected to a URL on the host that was sent the access token; \
+     a request that carries the token is not redirected within one host and port";
 
 /// Reduces a configured entry to its origin. The entry must be an absolute
 /// URL with a host and nothing after it: a path, query or fragment is
@@ -386,17 +397,35 @@ impl TrustedProviders {
     /// With no list and private networks allowed, reqwest's default policy
     /// applies.
     pub(crate) fn redirect_policy(&self) -> reqwest::redirect::Policy {
-        self.redirect_policy_when(self.names_are_resolved_by_a_proxy())
+        self.redirect_policy_when(self.names_are_resolved_by_a_proxy(), false)
     }
 
-    fn redirect_policy_when(&self, proxied: bool) -> reqwest::redirect::Policy {
-        if self.is_empty() && !self.guards_addresses() {
+    /// [`Self::redirect_policy`] for a client whose requests carry the
+    /// file-retrieval token (#3733). The token source admits the URL a token
+    /// is requested for, by tenant and by client; it never sees where a
+    /// redirect leads. So a hop the client would send the token on is not
+    /// followed: one to the host and port of the URL it redirects from
+    /// ([`hop_keeps_authorization`]). A hop to another host or port is
+    /// followed as before, without the token.
+    pub(crate) fn token_redirect_policy(&self) -> reqwest::redirect::Policy {
+        self.redirect_policy_when(self.names_are_resolved_by_a_proxy(), true)
+    }
+
+    fn redirect_policy_when(
+        &self,
+        proxied: bool,
+        carries_token: bool,
+    ) -> reqwest::redirect::Policy {
+        if !carries_token && self.is_empty() && !self.guards_addresses() {
             return reqwest::redirect::Policy::default();
         }
         let trusted = self.clone();
         reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= MAX_REDIRECTS {
                 return attempt.error("too many redirects");
+            }
+            if carries_token && hop_keeps_authorization(&attempt) {
+                return attempt.error(TOKEN_REDIRECT);
             }
             match trusted.refusal(attempt.url().as_str()) {
                 None if proxied && hop_resolves_inward(&attempt) => attempt.error(format!(
@@ -645,6 +674,19 @@ fn parse_location_bindings<S: AsRef<str>>(
     Ok(bindings)
 }
 
+/// Whether the client sends the `Authorization` header of the request on a
+/// redirect hop. reqwest decides each hop from the request's own headers and
+/// drops the header only when the hop leaves the host or port of the URL it
+/// redirects from, so a hop within one host carries it even after an earlier
+/// hop to another host went without.
+fn hop_keeps_authorization(attempt: &reqwest::redirect::Attempt<'_>) -> bool {
+    let next = attempt.url();
+    attempt.previous().last().is_some_and(|from| {
+        from.host_str() == next.host_str()
+            && from.port_or_known_default() == next.port_or_known_default()
+    })
+}
+
 /// Whether a URL path carries a `;` or a percent-encoded percent sign
 /// (`%25`). A server that strips path parameters reads `..;/` as `../`,
 /// and one that decodes twice reads `%252f` as `/`.
@@ -676,7 +718,8 @@ fn hop_resolves_inward(attempt: &reqwest::redirect::Attempt<'_>) -> bool {
 /// Every URL HFS uses its identity for must be at a location mapped to the
 /// submission's tenant: the `oauthMetadataUrl`, the token endpoint the
 /// metadata names, and each URL the token is attached to (the `manifestUrl`
-/// and the manifest's output URLs). A provider whose authorization server
+/// and the manifest's output URLs; a redirect of such a request never
+/// carries the token, #3733). A provider whose authorization server
 /// and data sit at different locations is listed under each. An origin-only
 /// entry for an authorization server that several providers share therefore
 /// grants its tenants nothing at those providers' data locations.
@@ -1635,7 +1678,7 @@ gMMPIjEueYREkCGj6cILnLaP5hAey+Q7JjRgVO6Xqf0u2uCO6yn8UTU=\n\
             .await;
         let client = |proxied: bool| {
             reqwest::Client::builder()
-                .redirect(TrustedProviders::default().redirect_policy_when(proxied))
+                .redirect(TrustedProviders::default().redirect_policy_when(proxied, false))
                 .no_proxy()
                 .build()
                 .unwrap()
