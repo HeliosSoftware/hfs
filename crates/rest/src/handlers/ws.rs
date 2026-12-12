@@ -14,7 +14,12 @@
 //! otherwise park the handler in `send` for as long as it keeps the socket
 //! open while its notification queue fills.
 //!
-//! A bound client that misses the send deadline, or that the subscription
+//! A notification must reach a bound client within
+//! `HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS` of being queued, so a client that
+//! accepts every frame in time but stays behind cannot hold its queued
+//! notifications in memory.
+//!
+//! A bound client that misses either deadline, or that the subscription
 //! engine drops because its queue is full, is closed with code 1008 and the
 //! reason `client-too-slow`. Every close frame is sent within
 //! [`CLOSE_TIMEOUT`], so a peer that is not reading gets a dropped connection
@@ -268,6 +273,7 @@ async fn handle_ws_connection(
     };
     let ws_manager = Arc::clone(engine.ws_manager());
     let send_timeout = engine.config().ws_send_timeout;
+    let delivery_timeout = engine.config().ws_delivery_timeout;
 
     info!(
         tenant_id = %tenant_id,
@@ -328,7 +334,7 @@ async fn handle_ws_connection(
                 break Some(deadline.end.closing());
             }
             // Notification from the subscription engine.
-            notification = rx.recv() => {
+            notification = rx.recv_queued() => {
                 match notification {
                     // The manager released this client: it let its queue
                     // fill and was dropped, or the subscription went away.
@@ -342,9 +348,22 @@ async fn handle_ws_connection(
                         );
                         break release_closing(rx.was_too_slow(), deadline);
                     }
-                    Some(payload) => {
-                        match Utf8Bytes::try_from(payload) {
-                            Ok(msg) => match send_within_deadline(&mut socket, msg, send_timeout).await {
+                    Some(notification) => {
+                        let Some(send_limit) = send_deadline(
+                            notification.queued_at.elapsed(),
+                            send_timeout,
+                            delivery_timeout,
+                        ) else {
+                            warn!(
+                                client_id = %client_id,
+                                subscription_id = %subscription_id,
+                                delivery_timeout_ms = delivery_timeout.as_millis() as u64,
+                                "A notification was not delivered to the client within the delivery timeout after it was queued; closing"
+                            );
+                            break Some(CLIENT_TOO_SLOW);
+                        };
+                        match Utf8Bytes::try_from(notification.payload) {
+                            Ok(msg) => match send_within_deadline(&mut socket, msg, send_limit.duration).await {
                                 Ok(()) => {}
                                 Err(SendFailure::Disconnected) => {
                                     debug!(
@@ -356,7 +375,10 @@ async fn handle_ws_connection(
                                 Err(SendFailure::Stalled) => {
                                     warn!(
                                         client_id = %client_id,
-                                        deadline_ms = send_timeout.as_millis() as u64,
+                                        deadline_ms = send_limit.duration.as_millis() as u64,
+                                        limit = send_limit.limit.name(),
+                                        send_timeout_ms = send_timeout.as_millis() as u64,
+                                        delivery_timeout_ms = delivery_timeout.as_millis() as u64,
                                         "Client did not accept a notification within the deadline; closing"
                                     );
                                     break Some(CLIENT_TOO_SLOW);
@@ -439,6 +461,59 @@ async fn handle_ws_connection(
 enum SendFailure {
     Disconnected,
     Stalled,
+}
+
+/// Which limit bounds the send of one notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendLimit {
+    /// `HFS_SUBSCRIPTION_WS_SEND_TIMEOUT_MS`.
+    SendTimeout,
+    /// What is left of `HFS_SUBSCRIPTION_WS_DELIVERY_TIMEOUT_MS`.
+    DeliveryTimeout,
+}
+
+impl SendLimit {
+    /// The name logged when a send runs out of time.
+    fn name(self) -> &'static str {
+        match self {
+            Self::SendTimeout => "send-timeout",
+            Self::DeliveryTimeout => "delivery-timeout",
+        }
+    }
+}
+
+/// How long one send may take, and which limit set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SendDeadline {
+    duration: Duration,
+    limit: SendLimit,
+}
+
+/// How long the send of a notification that was queued `waited` ago may take:
+/// the send timeout, or what is left of the delivery timeout if that is less.
+/// `None` once nothing is left of it.
+///
+/// Notifications are sent in the order they were queued, so bounding the one
+/// being sent also bounds every one behind it.
+fn send_deadline(
+    waited: Duration,
+    send_timeout: Duration,
+    delivery_timeout: Duration,
+) -> Option<SendDeadline> {
+    let remaining = delivery_timeout.saturating_sub(waited);
+    if remaining.is_zero() {
+        None
+    } else if remaining < send_timeout {
+        Some(SendDeadline {
+            duration: remaining,
+            limit: SendLimit::DeliveryTimeout,
+        })
+    } else {
+        Some(SendDeadline {
+            duration: send_timeout,
+            limit: SendLimit::SendTimeout,
+        })
+    }
 }
 
 /// Sends one text frame, giving up after `deadline`: a peer that stops reading
@@ -603,10 +678,40 @@ mod tests {
     use chrono::Utc;
 
     use super::{
-        BindingTokenRejection, CLIENT_TOO_SLOW, ClosedConnections, StreamDeadline, StreamEnd,
-        TRIM_AFTER_CLOSED_CONNECTIONS, parse_bind_with_token_message, release_closing,
-        stream_deadline, time_until, validate_binding_token_for_request,
+        BindingTokenRejection, CLIENT_TOO_SLOW, ClosedConnections, SendDeadline, SendLimit,
+        StreamDeadline, StreamEnd, TRIM_AFTER_CLOSED_CONNECTIONS, parse_bind_with_token_message,
+        release_closing, send_deadline, stream_deadline, time_until,
+        validate_binding_token_for_request,
     };
+
+    #[test]
+    fn a_send_is_bounded_by_both_the_send_and_the_delivery_timeout() {
+        let send = Duration::from_secs(30);
+        let delivery = Duration::from_secs(120);
+        let by_send = Some(SendDeadline {
+            duration: send,
+            limit: SendLimit::SendTimeout,
+        });
+        assert_eq!(send_deadline(Duration::ZERO, send, delivery), by_send);
+        assert_eq!(
+            send_deadline(Duration::from_secs(90), send, delivery),
+            by_send
+        );
+        assert_eq!(
+            send_deadline(Duration::from_secs(119), send, delivery),
+            Some(SendDeadline {
+                duration: Duration::from_secs(1),
+                limit: SendLimit::DeliveryTimeout,
+            }),
+            "what is left of the delivery timeout"
+        );
+        for overdue in [120, 121, 7200] {
+            assert_eq!(
+                send_deadline(Duration::from_secs(overdue), send, delivery),
+                None
+            );
+        }
+    }
 
     #[test]
     fn a_released_client_is_told_why_unless_its_subscription_went_away() {
