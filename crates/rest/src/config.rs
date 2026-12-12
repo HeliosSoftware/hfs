@@ -19,6 +19,7 @@
 //! | `HFS_CORS_HEADERS` | Content-Type,Authorization,Accept,If-Match,If-None-Match,Prefer,Content-Encoding | Allowed headers |
 //! | `HFS_DEFAULT_TENANT` | default | Default tenant ID |
 //! | `HFS_BASE_URL` | http://localhost:8080 | Server base URL |
+//! | `HFS_PUBLIC_URL_FROM_REQUEST` | false | Build links in a response from the address the request came in on (`Host`, or `X-Forwarded-*` from a proxy in `HFS_TRUSTED_PROXIES`), keeping the `HFS_BASE_URL` path; the host must be one `HFS_ALLOWED_HOSTS` admits |
 //! | `HFS_NL_SEARCH_ENABLED` | true | Natural-language search master switch: `false` removes the feature entirely (no endpoint, no UI affordance) |
 //! | `HFS_NL_SEARCH_API_KEY` | (unset) | LLM provider API key. Present → NL search functional; absent (with ENABLED) → UI shows the setup/teaser state |
 //! | `HFS_NL_SEARCH_MODEL` | claude-opus-4-8 | LLM model id for query translation |
@@ -2139,6 +2140,18 @@ pub struct ServerConfig {
     )]
     pub base_url: String,
 
+    /// Build the links in a response from the address the request came in on,
+    /// keeping the path of `HFS_BASE_URL`. Off: every link uses `HFS_BASE_URL`.
+    ///
+    /// The address is the `Host` header. `X-Forwarded-Proto`, `-Host` and
+    /// `-Port` replace it only when the connection comes from a proxy listed
+    /// in `HFS_TRUSTED_PROXIES`. The resulting host must be a loopback name,
+    /// the host of `HFS_BASE_URL` or a name in `HFS_ALLOWED_HOSTS` (`*` for
+    /// any), on every bind address; a request that names any other host gets
+    /// `HFS_BASE_URL` links.
+    #[arg(long, env = "HFS_PUBLIC_URL_FROM_REQUEST", default_value = "false")]
+    pub public_url_from_request: bool,
+
     /// Database connection string.
     #[arg(long, env = "HFS_DATABASE_URL", hide_env_values = true)]
     pub database_url: Option<String>,
@@ -2845,6 +2858,7 @@ impl fmt::Debug for ServerConfig {
             cors_headers,
             default_tenant,
             base_url,
+            public_url_from_request,
             database_url,
             enable_request_id,
             return_gone,
@@ -2942,6 +2956,7 @@ impl fmt::Debug for ServerConfig {
             .field("cors_headers", cors_headers)
             .field("default_tenant", default_tenant)
             .field("base_url", base_url)
+            .field("public_url_from_request", public_url_from_request)
             .field(
                 "database_url",
                 &database_url
@@ -3213,6 +3228,7 @@ impl Default for ServerConfig {
             cors_headers: "Content-Type,Authorization,Accept,If-Match,If-None-Match,If-None-Exist,If-Modified-Since,Prefer,X-Tenant-ID,Content-Encoding".to_string(),
             default_tenant: "default".to_string(),
             base_url: "http://localhost:8080".to_string(),
+            public_url_from_request: false,
             database_url: None,
             enable_request_id: true,
             return_gone: true,
@@ -3617,6 +3633,7 @@ impl ServerConfig {
             cors_headers: "*".to_string(),
             default_tenant: "test-tenant".to_string(),
             base_url: "http://localhost:0".to_string(),
+            public_url_from_request: false,
             database_url: None,
             enable_request_id: false,
             return_gone: true,

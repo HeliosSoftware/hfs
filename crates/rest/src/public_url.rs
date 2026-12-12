@@ -4,6 +4,8 @@ use url::{Host, Url};
 
 use helios_persistence::types::SearchBundle;
 
+use crate::middleware::allowed_hosts::AllowedHosts;
+
 /// A validated public base URL.
 ///
 /// Path components are appended through [`Url::path_segments_mut`] so tenant,
@@ -114,6 +116,65 @@ impl PublicUrl {
         url.to_string()
     }
 
+    /// This base on `scheme://authority`, keeping its path. `None` when the
+    /// result is not a valid public base.
+    pub(crate) fn with_origin(&self, scheme: &str, authority: &str) -> Option<Self> {
+        if !matches!(scheme, "http" | "https")
+            || authority.is_empty()
+            || authority.contains(['/', '?', '#', '@', '\\', ' '])
+        {
+            return None;
+        }
+        Self::parse(&format!("{scheme}://{authority}{}", self.url.path())).ok()
+    }
+
+    /// The base a client used for this request, or `None` to keep this one.
+    ///
+    /// The host is the `Host` header and the scheme is this base's. Only when
+    /// `forwarded` is set (the connection comes from a proxy listed in
+    /// `HFS_TRUSTED_PROXIES`) do `X-Forwarded-Proto`, `-Host` and `-Port`
+    /// replace them, so a client cannot choose the address in its links by
+    /// sending those headers itself.
+    ///
+    /// Either way the host must be one `link_hosts` allows; a host the server
+    /// does not answer to never reaches a link.
+    pub(crate) fn for_request(
+        &self,
+        headers: &axum::http::HeaderMap,
+        forwarded: bool,
+        link_hosts: &AllowedHosts,
+    ) -> Option<Self> {
+        let first = |name: &str| {
+            headers
+                .get(name)?
+                .to_str()
+                .ok()?
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        let forwarded_header = |name: &str| if forwarded { first(name) } else { None };
+        let scheme = forwarded_header("x-forwarded-proto")
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| self.url.scheme().to_string());
+        let mut authority = forwarded_header("x-forwarded-host")
+            .or_else(|| first("host"))?
+            .to_string();
+        if let Some(port) = forwarded_header("x-forwarded-port") {
+            let has_port = authority
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| !p.ends_with(']'));
+            if !has_port && port.bytes().all(|b| b.is_ascii_digit()) {
+                authority = format!("{authority}:{port}");
+            }
+        }
+        if !link_hosts.allows(&authority) {
+            return None;
+        }
+        self.with_origin(&scheme, &authority)
+    }
+
     /// Returns whether the advertised host resolves syntactically to loopback.
     pub(crate) fn is_loopback(&self) -> bool {
         self.url.host().is_some_and(|host| match host {
@@ -134,6 +195,143 @@ mod tests {
     use super::*;
     use helios_persistence::types::BundleEntry;
     use serde_json::json;
+
+    fn headers(pairs: &[(&str, &str)]) -> axum::http::HeaderMap {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
+            .collect()
+    }
+
+    fn any_host() -> AllowedHosts {
+        AllowedHosts::new("127.0.0.1", "*", None)
+    }
+
+    #[test]
+    fn request_base_comes_from_the_host_and_keeps_the_path() {
+        let base = PublicUrl::parse("http://hfs.ns.svc.cluster.local:8080/fhir").unwrap();
+        let url = base
+            .for_request(&headers(&[("host", "localhost:8093")]), false, &any_host())
+            .unwrap();
+        assert_eq!(url.as_str(), "http://localhost:8093/fhir");
+        assert_eq!(
+            url.with_segments(["Patient", "p1"]),
+            "http://localhost:8093/fhir/Patient/p1"
+        );
+    }
+
+    #[test]
+    fn request_base_prefers_forwarded_headers_from_a_trusted_proxy() {
+        let base = PublicUrl::parse("http://hfs:8080").unwrap();
+        let url = base
+            .for_request(
+                &headers(&[
+                    ("host", "hfs:8080"),
+                    ("x-forwarded-proto", "HTTPS, http"),
+                    ("x-forwarded-host", "fhir.example.org, proxy"),
+                    ("x-forwarded-port", "8443"),
+                ]),
+                true,
+                &any_host(),
+            )
+            .unwrap();
+        assert_eq!(url.as_str(), "https://fhir.example.org:8443");
+        let url = base
+            .for_request(
+                &headers(&[
+                    ("x-forwarded-host", "fhir.example.org:9000"),
+                    ("x-forwarded-port", "8443"),
+                ]),
+                true,
+                &any_host(),
+            )
+            .unwrap();
+        assert_eq!(url.as_str(), "http://fhir.example.org:9000");
+        let url = base
+            .for_request(&headers(&[("host", "[::1]:8093")]), false, &any_host())
+            .unwrap();
+        assert_eq!(url.as_str(), "http://[::1]:8093");
+    }
+
+    #[test]
+    fn request_base_ignores_forwarded_headers_from_any_other_peer() {
+        let base = PublicUrl::parse("http://hfs:8080").unwrap();
+        let url = base
+            .for_request(
+                &headers(&[
+                    ("host", "localhost:8093"),
+                    ("x-forwarded-proto", "https"),
+                    ("x-forwarded-host", "evil.test"),
+                    ("x-forwarded-port", "8443"),
+                ]),
+                false,
+                &any_host(),
+            )
+            .unwrap();
+        assert_eq!(url.as_str(), "http://localhost:8093");
+        assert!(
+            base.for_request(
+                &headers(&[("x-forwarded-host", "evil.test")]),
+                false,
+                &any_host()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn request_base_is_limited_to_the_hosts_the_server_answers_to() {
+        let base = PublicUrl::parse("http://hfs.ns.svc.cluster.local:8080/fhir").unwrap();
+        // The list for links is in force on every bind, listed names or not.
+        for listed in ["", "fhir.example.org"] {
+            let hosts = AllowedHosts::new("127.0.0.1", listed, Some(base.as_str()));
+            for (name, value, forwarded) in [
+                ("host", "evil.test", false),
+                ("host", "10.0.0.5:8080", false),
+                ("x-forwarded-host", "evil.test", true),
+            ] {
+                assert!(
+                    base.for_request(&headers(&[(name, value)]), forwarded, &hosts)
+                        .is_none(),
+                    "{name}: {value} with {listed:?}"
+                );
+            }
+            for host in ["localhost:8093", "hfs.ns.svc.cluster.local:8080"] {
+                assert!(
+                    base.for_request(&headers(&[("host", host)]), false, &hosts)
+                        .is_some(),
+                    "{host} with {listed:?}"
+                );
+            }
+        }
+        let hosts = AllowedHosts::new("127.0.0.1", "fhir.example.org", Some(base.as_str()));
+        let url = base
+            .for_request(
+                &headers(&[("x-forwarded-host", "fhir.example.org")]),
+                true,
+                &hosts,
+            )
+            .unwrap();
+        assert_eq!(url.as_str(), "http://fhir.example.org/fhir");
+    }
+
+    #[test]
+    fn request_base_rejects_what_is_not_a_plain_host() {
+        let base = PublicUrl::parse("http://hfs:8080/fhir").unwrap();
+        for bad in [
+            &[("host", "evil.test/x")][..],
+            &[("host", "user@evil.test")],
+            &[("host", "a b")],
+            &[("host", "")],
+            &[("host", "ok.test"), ("x-forwarded-proto", "ftp")],
+            &[],
+        ] {
+            assert!(
+                base.for_request(&headers(bad), true, &any_host()).is_none(),
+                "{bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn preserves_prefix_and_encodes_appended_segments() {

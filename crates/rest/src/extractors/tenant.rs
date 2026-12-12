@@ -69,6 +69,7 @@ pub struct TenantExtractor {
     source: TenantSource,
     url_routed: bool,
     resolved: ResolvedTenant,
+    request_base: Option<crate::public_url::PublicUrl>,
 }
 
 impl TenantExtractor {
@@ -79,6 +80,7 @@ impl TenantExtractor {
             context: TenantContext::new(tenant_id_obj.clone(), TenantPermissions::full_access()),
             source,
             url_routed: source.is_url_based(),
+            request_base: None,
             resolved: ResolvedTenant {
                 tenant_id: tenant_id_obj.clone(),
                 source,
@@ -101,6 +103,7 @@ impl TenantExtractor {
             source: resolved.source,
             url_routed,
             resolved,
+            request_base: None,
         }
     }
 
@@ -120,6 +123,12 @@ impl TenantExtractor {
     /// Returns a reference to the tenant context.
     pub fn context(&self) -> &TenantContext {
         &self.context
+    }
+
+    /// The base the client used for this request, when
+    /// `HFS_PUBLIC_URL_FROM_REQUEST` is on and the request names a valid host.
+    pub(crate) fn request_base(&self) -> Option<&crate::public_url::PublicUrl> {
+        self.request_base.as_ref()
     }
 
     /// Returns the tenant ID as a string.
@@ -176,8 +185,20 @@ where
         parts: &mut Parts,
         state: &AppState<S>,
     ) -> Result<Self, Self::Rejection> {
-        let extractor = Self::resolve(parts, state).await?;
+        let mut extractor = Self::resolve(parts, state).await?;
         enforce_provisioned(state, &extractor).await?;
+        if state.config().public_url_from_request {
+            // Forwarding headers count only from a proxy the operator listed.
+            let from_trusted_proxy = parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .is_some_and(|peer| state.config().trusted_proxies.contains(peer.0.ip()));
+            extractor.request_base = state.public_url().for_request(
+                &parts.headers,
+                from_trusted_proxy,
+                state.link_hosts(),
+            );
+        }
         // Tell the audit middleware which tenant this request acted on, so its
         // event can be tagged with it (#1515).
         if let Some(slot) = parts.extensions.get::<helios_audit::AuditTenant>() {
